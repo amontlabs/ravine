@@ -565,6 +565,9 @@ pub const ComputerState = enum(u8) {
     /// deadline. It stays so until its helper is seen gone, or a stop proves it.
     not_observed = 11,
 };
+/// Why a computer is paused that nobody asked to pause: the disk of the machine it runs on had no
+/// room for what its programs wrote, or failed in another way.
+pub const PauseCause = enum(u8) { disk_full = 1, disk_failed = 2 };
 /// What a port of your Mac reaches: a sign-in's one-shot callback, a forward to one port of the
 /// computer, or the computer's preview proxy (`guest_port` 0), at most one per computer.
 pub const PortKind = enum(u8) { oneshot_callback = 1, forward = 2, preview = 3 };

@@ -68,6 +68,7 @@ pub const Law = enum {
     stale_answer_ignored,
     ask_lines_follow_the_helper,
     dead_helper_never_shown_alive,
+    pause_seen_lands,
     delete_converges,
     restore_swaps_only_after_its_save,
     restored_disk_is_the_checkpoint,
@@ -133,6 +134,7 @@ pub const registry: std.EnumArray(Law, Entry) = .init(.{
     .stale_answer_ignored = .{ .kind = .safety, .says = "A link asked for or an exit told by a helper of another generation than the computer's current one changes nothing." },
     .ask_lines_follow_the_helper = .{ .kind = .safety, .says = "A request the current helper of a computer that listens holds opens one line of its ask, or joins the open line of its fingerprint; a yes spent closes the line of its number; a hold that ends at Ravine's limit, by its program or by a stop leaves its held line not answered; each change takes the computer's next ask revision, and nothing else changes." },
     .dead_helper_never_shown_alive = .{ .kind = .safety, .says = "Once the current helper of a computer is seen gone, the computer is stopped at once, or, held by an operation, once that operation ends: never running, paused or not observed." },
+    .pause_seen_lands = .{ .kind = .safety, .says = "The word of a computer's current helper that it holds the computer paused shows one paused that was shown running with no operation holding it, and changes nothing else; any other word of a pause changes nothing." },
     .delete_converges = .{ .kind = .safety, .says = "A deletion asks every computer that may hold the secret to wipe it; while it is under way the secret is attached nowhere and held only where it wipes it; and it ends done only with no holder and no attachment of it left." },
     .restore_swaps_only_after_its_save = .{ .kind = .safety, .says = "A restore's swap is asked of a driver only once its save is taken." },
     .restored_disk_is_the_checkpoint = .{ .kind = .safety, .says = "A restore that ends done leaves its computer at the checkpoint it restored, gone back to it." },
@@ -831,6 +833,7 @@ pub const transition_laws = [_]TransitionLaw{
     .{ .law = .stale_answer_ignored, .holds = staleAnswerIgnored },
     .{ .law = .ask_lines_follow_the_helper, .holds = askLinesFollowTheHelper },
     .{ .law = .dead_helper_never_shown_alive, .holds = deadHelperNeverShownAlive },
+    .{ .law = .pause_seen_lands, .holds = pauseSeenLands },
     .{ .law = .delete_converges, .holds = deleteConverges },
     .{ .law = .restore_swaps_only_after_its_save, .holds = restoreSwapsOnlyAfterItsSave },
     .{ .law = .restored_disk_is_the_checkpoint, .holds = restoredDiskIsTheCheckpoint },
@@ -1107,7 +1110,7 @@ fn relistened(t: *const Transition) ?ids.ComputerId {
     const l = switch (t.input.*) {
         .observation => |*o| switch (o.*) {
             .helper_listening => |*l| l,
-            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .listeners_seen => return null,
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .listeners_seen, .computer_paused => return null,
         },
         .register, .request, .driver, .clock, .extension_part => return null,
     };
@@ -1184,7 +1187,7 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
     const port = switch (t.input.*) {
         .observation => |o| switch (o) {
             .port_finished => |ref| ref.port,
-            .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return false,
+            .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return false,
         },
         .register, .request, .driver, .clock, .extension_part => return false,
     };
@@ -1232,7 +1235,7 @@ fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
                     else => null,
                 };
             },
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return null,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return null,
         },
         .register, .request, .extension_part => return null,
     }
@@ -2154,7 +2157,7 @@ pub fn endsRunOf(t: *const Transition, computer: ids.ComputerId) bool {
                 const c = rowOf(&t.before.computers, computer) orelse return false;
                 return e.computer == computer and e.helper_gen == c.helper_gen and moves.exited(c.state) == .stopped and c.op == null;
             },
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return false,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return false,
         },
         // The end of an operation that held the computer while its helper exited.
         .driver => {
@@ -2237,7 +2240,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                             // table, makes room for a new one.
                             .observation => |o| switch (o) {
                                 .link_requested => |*l| if (!pushedOut(t.before, l.computer, e.link)) return "a new link pushed out another link than the oldest of its computer at its share, or of a full table",
-                                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return "a link expired on an observation that asks for none",
+                                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return "a link expired on an observation that asks for none",
                             },
                             .register, .request, .driver, .extension_part => return "a link expired on an input that is neither the clock nor a new link",
                         }
@@ -2262,7 +2265,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
         const asked = switch (t.input.*) {
             .observation => |*o| switch (o.*) {
                 .link_requested => |*l| l,
-                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return "a link is pending that no program asked for",
+                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return "a link is pending that no program asked for",
             },
             .register, .request, .driver, .clock, .extension_part => return "a link is pending that no program asked for",
         };
@@ -2523,6 +2526,7 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
         .observation => |o| switch (o) {
             .link_requested => |*l| .{ l.computer, l.helper_gen },
             .computer_exited => |e| .{ e.computer, e.helper_gen },
+            .computer_paused => |p| .{ p.computer, p.helper_gen },
             .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return null,
         },
         .register, .request, .driver, .clock, .extension_part => return null,
@@ -2535,7 +2539,7 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
     const exit = switch (t.input.*) {
         .observation => |o| switch (o) {
             .computer_exited => true,
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => false,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => false,
         },
         .register, .request, .driver, .clock, .extension_part => false,
     };
@@ -2574,7 +2578,7 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
             const was = rowOf(&t.before.computers, l.computer) orelse return changedAs(t, &empty_change);
             if (was.helper_gen != l.helper_gen or moves.beingMadeOrDropped(was.state)) return changedAs(t, &empty_change);
         },
-        .link_requested, .port_finished, .computer_exited, .listeners_seen => return null,
+        .link_requested, .port_finished, .computer_exited, .listeners_seen, .computer_paused => return null,
     }
     its_case.* = true;
     const c = freshChange();
@@ -2616,7 +2620,7 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
             c.computer = l.computer;
             c.relistens = l.computer;
         },
-        .link_requested, .port_finished, .computer_exited, .listeners_seen => unreachable,
+        .link_requested, .port_finished, .computer_exited, .listeners_seen, .computer_paused => unreachable,
     }
     return changedAs(t, c);
 }
@@ -2640,7 +2644,7 @@ fn deadHelperNeverShownAlive(t: *const Transition, its_case: *bool) ?[]const u8 
                     if (!m.helper_exited) return "the exit of a held computer's helper was not kept";
                 } else if (now.state != .stopped) return "a computer whose helper exited is not stopped";
             },
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         },
         .driver => {
             const op = endedOperation(t) orelse return null;
@@ -2654,6 +2658,27 @@ fn deadHelperNeverShownAlive(t: *const Transition, its_case: *bool) ?[]const u8 
         .register, .request, .clock, .extension_part => {},
     }
     return null;
+}
+
+fn pauseSeenLands(t: *const Transition, its_case: *bool) ?[]const u8 {
+    const p = switch (t.input.*) {
+        .observation => |*o| switch (o.*) {
+            .computer_paused => |*p| p,
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return null,
+        },
+        .register, .request, .driver, .clock, .extension_part => return null,
+    };
+    const was = rowOf(&t.before.computers, p.computer) orelse return changedAs(t, &empty_change);
+    if (was.helper_gen != p.helper_gen or was.op != null) return changedAs(t, &empty_change);
+    switch (was.state) {
+        .running => {},
+        .setting_up, .stopped, .starting, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => return changedAs(t, &empty_change),
+    }
+    its_case.* = true;
+    const c = freshChange();
+    c.computer = p.computer;
+    c.state = .paused;
+    return changedAs(t, c);
 }
 
 fn deleteConverges(t: *const Transition, its_case: *bool) ?[]const u8 {
@@ -7141,6 +7166,10 @@ pub const Planted = enum {
     holder_left_out_of_delete,
     deleting_secret_still_attached,
     dead_helper_running_after_its_operation,
+    /// A computer its helper holds paused stays shown running.
+    pause_seen_shown_running,
+    /// A pause lands on a computer an operation holds.
+    pause_lands_under_an_operation,
     swap_before_save,
     restored_elsewhere,
     fork_of_a_source_being_restored,
@@ -7207,6 +7236,7 @@ pub fn caughtBy(fault: Planted) Law {
         .dead_helper_shown_running => .dead_helper_never_shown_alive,
         .holder_left_out_of_delete, .deleting_secret_still_attached => .delete_converges,
         .dead_helper_running_after_its_operation => .dead_helper_never_shown_alive,
+        .pause_seen_shown_running, .pause_lands_under_an_operation => .pause_seen_lands,
         .swap_before_save => .restore_swaps_only_after_its_save,
         .restored_elsewhere => .restored_disk_is_the_checkpoint,
         .fork_of_a_source_being_restored => .fork_holds_its_source,
@@ -7332,6 +7362,8 @@ pub fn plant(fault: Planted, b: *Bench) void {
         .deleting_secret_still_attached => state.attachments.appendAssumeCapacity(b.before.attachments.items[0]),
         // The checkpoint that held the computer ends, and the computer is shown running.
         .dead_helper_running_after_its_operation => state.computers.items[0].state = .running,
+        .pause_seen_shown_running => state.computers.items[0].state = .running,
+        .pause_lands_under_an_operation => state.computers.items[0].state = .paused,
         // The swap is asked with the save.
         .swap_before_save => {
             const op = &state.operations.items[state.operations.len - 1];
@@ -7471,6 +7503,7 @@ pub fn plantedIn(fault: Planted) Where {
         .dead_helper_shown_running => .transition,
         .holder_left_out_of_delete, .deleting_secret_still_attached => .transition,
         .dead_helper_running_after_its_operation => .transition,
+        .pause_seen_shown_running, .pause_lands_under_an_operation => .transition,
         .swap_before_save => .transition,
         .restored_elsewhere => .transition,
         .fork_of_a_source_being_restored => .transition,
@@ -7662,6 +7695,14 @@ pub fn reachFor(fault: Planted, b: *Bench) Bench.Error!void {
                 error.TooLong => return error.InvalidInput,
             }) });
         },
+        .pause_seen_shown_running, .pause_lands_under_an_operation => {
+            const computer = try setUp(b, name);
+            _ = try b.call(.{ .computers_start = .{ .computer = computer } });
+            try b.drive(.ok);
+            // A checkpoint holds a computer that runs.
+            if (fault == .pause_lands_under_an_operation) _ = try b.call(.{ .checkpoints_create = .{ .computer = computer, .label = null } });
+            try b.observe(.{ .computer_paused = .{ .computer = computer, .helper_gen = 1, .cause = .disk_full } });
+        },
         .dead_helper_running_after_its_operation => {
             const computer = try setUp(b, name);
             _ = try b.call(.{ .computers_start = .{ .computer = computer } });
@@ -7815,7 +7856,7 @@ fn reportAloneOpensNothing(t: *const Transition, its_case: *bool) ?[]const u8 {
     switch (t.input.*) {
         .observation => |*o| switch (o.*) {
             .listeners_seen => its_case.* = true,
-            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => {},
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .computer_paused => {},
         },
         .register, .request, .driver, .clock, .extension_part => {},
     }
@@ -8029,7 +8070,7 @@ test "every fault planted in a transition is caught by its law, and the same tra
         try testing.expect(b.check() != null);
         caught += 1;
     }
-    try testing.expectEqual(@as(usize, 43), caught);
+    try testing.expectEqual(@as(usize, 45), caught);
 }
 
 test "a port of your Mac refused as busy moves the next open to another, and every law holds" {
@@ -8779,7 +8820,7 @@ test "a law is counted only for a transition that is one of its cases" {
             .app_shows_only_real_states, .saved_state_round_trips, .restart_rebuilds_the_same_state => 0,
             .refused_input_never_reaches_the_core, .read_agrees_with_state, .operations_end_once_drivers_answer => 0,
             .links_resolve_once_their_time_passed, .clients_catch_up => 0,
-            .narrowing_not_rolled_back, .stale_answer_ignored, .dead_helper_never_shown_alive, .delete_converges => 0,
+            .narrowing_not_rolled_back, .stale_answer_ignored, .dead_helper_never_shown_alive, .pause_seen_lands, .delete_converges => 0,
             .ask_lines_follow_the_helper => 0,
             .restore_swaps_only_after_its_save, .restored_disk_is_the_checkpoint, .fork_holds_its_source => 0,
             .grandchild_holds_its_source, .checkpoints_read_back_as_taken, .ports_end_once_their_time_passed => 0,

@@ -1159,16 +1159,16 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 8, with its checksum made: refused by name, never dropped as a tail.
+    // The next format, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 8, .little);
+    std.mem.writeInt(u16, newer[32..34], codec.slot_format_version + 1, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 8 without its checksum: damage.
+    // The next format without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 8, .little);
+    std.mem.writeInt(u16, newer[32..34], codec.slot_format_version + 1, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
     // Formats 1 to 5, the layouts before v6: refused by name, never read as damage.
     for ([_]u16{ 1, 2, 3, 4, 5 }) |older| {
@@ -1178,14 +1178,14 @@ test "a slot or a state of another format is refused by name, and damage is neve
         try testing.expectError(error.VersionUnsupported, codec.decodeSlot(old_slot[0..slot.len], &body));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{old_slot[0..slot.len]}));
     }
-    // Format 6 is accepted and replays cleanly (migrated == true) for v6-compatible inputs.
-    {
-        var v6_slot = log.slots[0];
-        std.mem.writeInt(u16, v6_slot[32..34], 6, .little);
-        codec.resealSlot(v6_slot[0..slot.len]);
-        const decoded_slot = try codec.decodeSlot(v6_slot[0..slot.len], &body);
-        try testing.expectEqual(@as(u16, 6), decoded_slot.format_version);
-        const rep = try codec.replay(.none, back, saved, &.{v6_slot[0..slot.len]});
+    // Formats 6 and 7 are read and replay cleanly (migrated == true) for inputs those formats have.
+    for ([_]u16{ 6, 7 }) |older| {
+        var old_slot = log.slots[0];
+        std.mem.writeInt(u16, old_slot[32..34], older, .little);
+        codec.resealSlot(old_slot[0..slot.len]);
+        const decoded_slot = try codec.decodeSlot(old_slot[0..slot.len], &body);
+        try testing.expectEqual(older, decoded_slot.format_version);
+        const rep = try codec.replay(.none, back, saved, &.{old_slot[0..slot.len]});
         try testing.expect(rep.migrated);
         try testing.expectEqual(@as(usize, 1), rep.applied);
     }
@@ -1204,7 +1204,7 @@ test "a slot or a state of another format is refused by name, and damage is neve
     defer testing.allocator.free(state_copy);
     // A state is saved as format 12, and a slot as format 7: each has its own version.
     try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, log.slots[0][32..34], .little));
     // Format 13, without and then with its checksum made.
     std.mem.writeInt(u16, state_copy[8..10], 13, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -4729,5 +4729,86 @@ test "what one input cannot hold opens at once with the next tick" {
         try tickToDeadline(&h);
     }
     try testing.expectEqual(@as(usize, opened), h.state.ports.len);
+    try h.follow();
+}
+
+// ---------------------------------------------------------------------------------------------
+// A computer its helper paused by itself
+// ---------------------------------------------------------------------------------------------
+
+fn pausedSeen(computer: ids.ComputerId, helper_gen: u32, cause: ?api.PauseCause) input.Raw {
+    return .{ .observation = .{ .computer_paused = .{ .computer = computer, .helper_gen = helper_gen, .cause = cause } } };
+}
+
+test "a running computer its helper holds paused is shown paused, once, and a resume takes it on" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    // The helper before this one says nothing of this run.
+    try h.run(pausedSeen(m.base, gen - 1, .disk_full));
+    try testing.expect(!h.out.changed);
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+    try h.run(pausedSeen(m.base, gen, .disk_full));
+    try testing.expectEqual(api.ComputerState.paused, stateOf(&h, m.base));
+    const told = h.state.ring.last;
+    // Each time it is asked again it answers the same, and nothing new is told.
+    try h.run(pausedSeen(m.base, gen, .disk_full));
+    try testing.expect(!h.out.changed);
+    try testing.expectEqual(told, h.state.ring.last);
+    try h.follow();
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .computers = .{ .@"resume" = .{ .computer = m.base } } }));
+    const resuming = h.lastEffect();
+    // What it said before the resume, and is read during it, lands nothing.
+    try h.run(pausedSeen(m.base, gen, .disk_full));
+    try testing.expect(!h.out.changed);
+    try h.finish(resuming, .ok);
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+    try h.follow();
+}
+
+test "a pause whose answer never came is shown once the helper says that it holds the computer paused" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .computers = .{ .pause = .{ .computer = m.base } } }));
+    const pause = h.lastEffect();
+    try h.run(pausedSeen(m.base, gen, null));
+    try testing.expect(!h.out.changed);
+    try h.finish(pause, .gave_up);
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+    try h.run(pausedSeen(m.base, gen, null));
+    try testing.expectEqual(api.ComputerState.paused, stateOf(&h, m.base));
+    try h.follow();
+}
+
+test "a pause seen while a checkpoint holds the computer waits for its end, and none lands on a computer that stopped" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+    const taking = h.lastEffect();
+    try h.run(pausedSeen(m.base, gen, .disk_full));
+    try testing.expect(!h.out.changed);
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+    try h.finish(taking, .ok);
+    try h.run(pausedSeen(m.base, gen, .disk_full));
+    try testing.expectEqual(api.ComputerState.paused, stateOf(&h, m.base));
+    // Not observed after a stop that gave up, and stopped after one that was done.
+    for ([_]core.effects.DriverOutcome{ .gave_up, .ok }, 1..) |outcome, n| {
+        _ = try acceptedOf(try h.call(m.session, m.next + n, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+        const stopping = h.lastEffect();
+        try h.run(pausedSeen(m.base, gen, .disk_full));
+        try testing.expect(!h.out.changed);
+        try h.finish(stopping, outcome);
+        try h.run(pausedSeen(m.base, gen, .disk_full));
+        try testing.expect(!h.out.changed);
+    }
+    try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+    // Nor on one the engine does not hold.
+    try h.run(pausedSeen(ids.make(ids.ComputerId, ids.raw(m.base) + 1), 1, .disk_full));
+    try testing.expect(!h.out.changed);
     try h.follow();
 }

@@ -37,7 +37,7 @@ const State = state_mod.State;
 pub const state_format_version: u16 = 12;
 pub const state_formats_read = [_]u16{ 11, 12 };
 /// The format of a slot of the log this build writes, and the ones it reads.
-/// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
+/// Version 8: the observation of a computer its helper holds paused. Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
 /// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
 /// Version 5: `computers.import`, a setup's copy-in, the failures of an import and the summary a
@@ -47,8 +47,8 @@ pub const state_formats_read = [_]u16{ 11, 12 };
 /// calls on rules and asks, and the observations of held requests. Version 2: an observation
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
-pub const slot_format_version: u16 = 7;
-pub const slot_formats_read = [_]u16{ 6, 7 };
+pub const slot_format_version: u16 = 8;
+pub const slot_formats_read = [_]u16{ 6, 7, 8 };
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
@@ -418,6 +418,16 @@ fn encodeSlotVersion(slot: Slot, body: *const input.Body, out: *[limits.log_slot
     return out[0..size];
 }
 
+fn slotBodyIsV7(body: *const input.Body) bool {
+    return switch (body.*) {
+        .register, .request, .driver, .clock, .extension_part => true,
+        .observation => |*obs| switch (obs.*) {
+            .computer_paused => false,
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => true,
+        },
+    };
+}
+
 fn slotBodyIsV6(body: *const input.Body) bool {
     return switch (body.*) {
         .register, .driver, .clock, .extension_part => true,
@@ -427,7 +437,7 @@ fn slotBodyIsV6(body: *const input.Body) bool {
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_close, .network_read_host, .network_unread_host, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .computers_import, .network_grant_service, .network_revoke_service => true,
         },
         .observation => |*obs| switch (obs.*) {
-            .listeners_seen => false,
+            .listeners_seen, .computer_paused => false,
             .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => true,
         },
     };
@@ -467,6 +477,7 @@ fn decodeSlotBody(bytes: []const u8, slot: Slot, body: *input.Body) SlotError!vo
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.LogDamaged,
     };
     if (slot.format_version == 6 and !slotBodyIsV6(body)) return error.LogDamaged;
+    if (slot.format_version == 7 and !slotBodyIsV7(body)) return error.LogDamaged;
 }
 
 /// Reads a slot of the log; its input goes into `body`.
@@ -591,6 +602,7 @@ fn reportsOnWhatIsGivenOut(state: *const State, body: *const input.Body) bool {
             .hold_ended => |*e| return helperGivenOut(state, e.computer, e.helper_gen),
             .helper_listening => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
             .listeners_seen => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+            .computer_paused => |*p| return helperGivenOut(state, p.computer, p.helper_gen),
         },
         .register, .request, .clock, .extension_part => return false,
     }
@@ -841,6 +853,20 @@ test "v11 state with ports, port operations, and port_opening events migrates cl
     const v7_obs: input.Body = .{ .observation = .{ .listeners_seen = .{ .computer = comp, .helper_gen = 2, .listeners = .{} } } };
     const bad_v6 = try encodeSlotV6(.{ .input = 6, .save = 3, .history = st.history, .wall_ns = 1, .awake_ns = 1 }, &v7_obs, &slot_buf);
     try testing.expectError(error.LogDamaged, decodeSlot(bad_v6, &decoded_body));
+}
+
+test "a slot of an older format is read, and never with an observation that format does not have" {
+    var buf: [limits.log_slot_size]u8 = undefined;
+    var body: input.Body = undefined;
+    const slot: Slot = .{ .input = 6, .save = 3, .history = ids.make(ids.HistoryId, 7), .wall_ns = 1, .awake_ns = 1 };
+    const computer = ids.make(ids.ComputerId, 1);
+    const listeners: input.Body = .{ .observation = .{ .listeners_seen = .{ .computer = computer, .helper_gen = 2, .listeners = .{} } } };
+    const paused: input.Body = .{ .observation = .{ .computer_paused = .{ .computer = computer, .helper_gen = 2, .cause = .disk_full } } };
+    try testing.expectEqual(@as(u16, 7), (try decodeSlot(try encodeSlotVersion(slot, &listeners, &buf, 7), &body)).format_version);
+    try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 7), &body));
+    try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 6), &body));
+    try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, &buf), &body)).format_version);
+    try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
 }
 
 test "v11 state and v8 projection with legacy 49152 forward host_port migrate and pass invariants" {

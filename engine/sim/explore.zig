@@ -775,7 +775,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
                 }
                 if (before.links.len == limits.links or share == limits.links_per_computer) met(races, .full_links_push_the_oldest_out);
             },
-            .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         },
         .register => |r| switch (r.origin) {
             .host => if (before.sessions.len == limits.sessions and t.after.sessions.len == limits.sessions) met(races, .register_pushed_a_session_out),
@@ -2042,6 +2042,13 @@ const Moves = struct {
             .helper_listening => for (state.computers.constSlice()) |*c| {
                 for ([_]u32{ c.helper_gen, c.helper_gen -| 1 }) |helper_gen| {
                     try m.add(.{ .observation = .{ .helper_listening = .{ .computer = c.id, .helper_gen = helper_gen } } });
+                }
+            },
+            // The current helper of each computer holds it paused, for a full disk; or the one before
+            // it did.
+            .computer_paused => for (state.computers.constSlice()) |*c| {
+                for ([_]u32{ c.helper_gen, c.helper_gen -| 1 }) |helper_gen| {
+                    try m.add(.{ .observation = .{ .computer_paused = .{ .computer = c.id, .helper_gen = helper_gen, .cause = .disk_full } } });
                 }
             },
             // Of the computer's current helper: nothing, and a port a pre-grant may cover; of the

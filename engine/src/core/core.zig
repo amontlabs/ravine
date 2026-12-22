@@ -3133,6 +3133,15 @@ fn setComputerState(ctx: *Ctx, id: ids.ComputerId, to: api.ComputerState) Error!
     try emit(ctx, .computer_state, .{ .computer = id, .state = to });
 }
 
+/// The helper of `c` holds it paused, and nobody asked for that: the row says so, once.
+fn pauseLands(ctx: *Ctx, c: *const api.ComputerRow) Error!void {
+    switch (c.state) {
+        .running => try setComputerState(ctx, c.id, .paused),
+        // Paused already, or in none of the states a pause lands on (`moves.pauses`).
+        .paused, .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
+    }
+}
+
 /// Removes a computer and every row that belongs to it.
 fn removeComputer(ctx: *Ctx, id: ids.ComputerId) Error!void {
     const state = ctx.state;
@@ -3670,6 +3679,18 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
         },
         .helper_listening => |*l| try helperListening(ctx, l),
         .listeners_seen => |*l| try listenersSeen(ctx, l),
+        .computer_paused => |*p| if (state_mod.indexOf(&state.computers, p.computer)) |index| {
+            const c = &state.computers.items[index];
+            // An older helper says nothing of the run there is now, and an operation that holds the
+            // computer says at its end where it is: the driver asks the helper again after it.
+            if (p.helper_gen != c.helper_gen or c.op != null) return;
+            switch (moves.pauseSeen(c.state)) {
+                .lands => try pauseLands(ctx, c),
+                .ignored => {},
+            }
+        } else {
+            // A computer the engine no longer holds changes nothing.
+        },
     }
 }
 

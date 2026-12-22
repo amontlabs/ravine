@@ -71,6 +71,11 @@ pub const Sink = struct {
     /// (`ports-reached-from-your-mac`): one left out would leave the engine wrong until the set
     /// changes again.
     listener_sets: [core.limits.computers]?Numbered(core.input.ListenersSeen) = @splat(null),
+    /// One place per computer: the last answer of its helper that it holds the computer paused. A
+    /// later one takes its place and a number of its own, so it is taken after the result of an
+    /// operation that was put here before it. None is ever refused: the engine would show the
+    /// computer running.
+    pauses: [core.limits.computers]?Numbered(core.input.ComputerPaused) = @splat(null),
     /// The computers the engine holds: only their helpers' exits are kept. Never more than the
     /// engine holds, so never more than there are places.
     live: [core.limits.computers]core.ids.ComputerId = undefined,
@@ -110,7 +115,8 @@ pub const Sink = struct {
         if (self.wake) |w| w.signal();
     }
 
-    /// Takes in what a driver saw. A helper's exit is never refused, nor a set of listeners.
+    /// Takes in what a driver saw. A helper's exit is never refused, nor a set of listeners, nor a
+    /// pause.
     pub fn observe(self: *Sink, observation: Observation) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -124,6 +130,7 @@ pub const Sink = struct {
             },
             .computer_exited => |e| self.exited(e),
             .listeners_seen => |*l| self.listened(l),
+            .computer_paused => |p| self.paused(p),
         }
         self.next_seq += 1;
         if (self.wake) |w| w.signal();
@@ -183,6 +190,27 @@ pub const Sink = struct {
         self.listener_sets[free.?] = .{ .seq = self.next_seq, .item = l.* };
     }
 
+    /// Keeps `p` in its computer's place, in place of the one there. A pause of a computer the
+    /// engine does not hold takes no place, so each of those it holds always finds one.
+    fn paused(self: *Sink, p: core.input.ComputerPaused) void {
+        if (!self.isLive(p.computer)) return;
+        var free: ?usize = null;
+        for (&self.pauses, 0..) |*slot, i| {
+            const held = slot.* orelse {
+                if (free == null) free = i;
+                continue;
+            };
+            if (held.item.computer != p.computer) continue;
+            // An older generation's word says nothing once a newer one spoke.
+            if (held.item.helper_gen > p.helper_gen) return;
+            slot.* = .{ .seq = self.next_seq, .item = p };
+            return;
+        }
+        // At most one place per computer the engine holds, and no more computers than places.
+        std.debug.assert(free != null);
+        self.pauses[free.?] = .{ .seq = self.next_seq, .item = p };
+    }
+
     /// The computers the engine holds, as it holds them now: the loop tells the sink after
     /// every input. An exit waiting of any other is let go, and a later one is not kept.
     pub fn setLive(self: *Sink, computers: []const core.ids.ComputerId) void {
@@ -201,6 +229,11 @@ pub const Sink = struct {
                 slot.* = null;
             };
         }
+        for (&self.pauses) |*slot| {
+            if (slot.*) |held| if (!self.isLive(held.item.computer)) {
+                slot.* = null;
+            };
+        }
     }
 
     fn isLive(self: *const Sink, computer: core.ids.ComputerId) bool {
@@ -215,9 +248,9 @@ pub const Sink = struct {
             const same = switch (ending) {
                 .port_finished => |p| switch (queued.*) {
                     .port_finished => |q| p.port == q.port,
-                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => false,
+                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => false,
                 },
-                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => false,
+                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => false,
             };
             if (same) return true;
         }
@@ -228,7 +261,7 @@ pub const Sink = struct {
     pub fn take(self: *Sink) ?Pending {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const From = union(enum) { results, observations, endings, exit: usize, listeners: usize };
+        const From = union(enum) { results, observations, endings, exit: usize, listeners: usize, pause: usize };
         var oldest: u64 = std.math.maxInt(u64);
         var from: ?From = null;
         if (self.results.peek()) |r| {
@@ -251,6 +284,10 @@ pub const Sink = struct {
             oldest = l.seq;
             from = .{ .listeners = i };
         };
+        for (self.pauses, 0..) |slot, i| if (slot) |p| if (p.seq < oldest) {
+            oldest = p.seq;
+            from = .{ .pause = i };
+        };
         return switch (from orelse return null) {
             .results => .{ .driver = self.results.pop().?.item },
             .observations => .{ .observation = self.observations.pop().?.item },
@@ -264,6 +301,11 @@ pub const Sink = struct {
                 const l = self.listener_sets[i].?.item;
                 self.listener_sets[i] = null;
                 break :blk .{ .observation = .{ .listeners_seen = l } };
+            },
+            .pause => |i| blk: {
+                const p = self.pauses[i].?.item;
+                self.pauses[i] = null;
+                break :blk .{ .observation = .{ .computer_paused = p } };
             },
         };
     }
@@ -714,7 +756,7 @@ test "a flood of links never keeps out a port that finished or a helper that exi
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .port_finished, .computer_exited => endings += 1,
-            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -751,7 +793,7 @@ test "a helper's exit always finds its place, however many ports ended before it
                 exits += 1;
                 try std.testing.expect(e.helper_gen == 1 or e.helper_gen == 2);
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -782,7 +824,7 @@ test "a computer dropped long ago never takes a live computer's place, however m
                 try std.testing.expect(@backingInt(e.computer) >= 1000);
                 seen += 1;
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -809,7 +851,7 @@ test "a dropped computer's exit gives way to a live one's, never the other way r
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .computer_exited => |e| seen[@backingInt(e.computer)] = true,
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -842,7 +884,7 @@ test "both helpers of a computer whose swap is out keep their exits: the one it 
                 try std.testing.expect(e.helper_gen == 4 or e.helper_gen == 5);
                 seen[@backingInt(e.computer)][e.helper_gen - 4] = true;
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -1010,5 +1052,43 @@ test "results and observations leave the sink in the order they came" {
     while (n <= core.limits.operations) : (n += 1) try std.testing.expectEqual(n, @backingInt(sink.take().?.driver.effect));
     k = 1;
     while (k <= Sink.observations_capacity) : (k += 1) try std.testing.expectEqual(k, sink.take().?.observation.link_requested.helper_gen);
+    try std.testing.expect(sink.take() == null);
+}
+
+test "a pause always finds its computer's place: the later one replaces it and takes its turn anew, and a computer let go keeps none" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    const first: core.ids.ComputerId = @fromBackingInt(1);
+    const second: core.ids.ComputerId = @fromBackingInt(2);
+    const stranger: core.ids.ComputerId = @fromBackingInt(3);
+    sink.setLive(&.{ first, second });
+
+    const row: EffectRow = .{ .id = @fromBackingInt(1), .op = @fromBackingInt(1), .effect = .{ .resume_computer = .{ .computer = first } } };
+    try sink.observe(.{ .computer_paused = .{ .computer = first, .helper_gen = 1, .cause = null } });
+    try sink.complete(&row, .ok);
+    // The later word stands alone, and after the result that came between the two.
+    try sink.observe(.{ .computer_paused = .{ .computer = first, .helper_gen = 1, .cause = .disk_full } });
+    try std.testing.expectEqual(@as(u64, 1), @backingInt(sink.take().?.driver.effect));
+    try std.testing.expectEqual(api.PauseCause.disk_full, sink.take().?.observation.computer_paused.cause.?);
+    try std.testing.expect(sink.take() == null);
+
+    // An earlier generation's word never replaces a newer one's.
+    try sink.observe(.{ .computer_paused = .{ .computer = first, .helper_gen = 2, .cause = null } });
+    try sink.observe(.{ .computer_paused = .{ .computer = first, .helper_gen = 1, .cause = .disk_full } });
+    try std.testing.expectEqual(@as(u32, 2), sink.take().?.observation.computer_paused.helper_gen);
+    try std.testing.expect(sink.take() == null);
+
+    // Observations that fill their places leave a pause its own.
+    var n: u32 = 0;
+    while (n < Sink.observations_capacity) : (n += 1) try sink.observe(.{ .link_requested = .{ .computer = first, .helper_gen = 1, .url = try engine.api.Url.init("https://example.com") } });
+    try sink.observe(.{ .computer_paused = .{ .computer = second, .helper_gen = 1, .cause = .disk_failed } });
+    try sink.observe(.{ .computer_paused = .{ .computer = stranger, .helper_gen = 1, .cause = .disk_full } });
+    while (n > 0) : (n -= 1) try std.testing.expect(sink.take().?.observation == .link_requested);
+    try std.testing.expectEqual(second, sink.take().?.observation.computer_paused.computer);
+    try std.testing.expect(sink.take() == null);
+
+    try sink.observe(.{ .computer_paused = .{ .computer = second, .helper_gen = 1, .cause = .disk_full } });
+    sink.setLive(&.{first});
     try std.testing.expect(sink.take() == null);
 }
