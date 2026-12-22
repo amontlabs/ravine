@@ -1708,9 +1708,10 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     };
     if (systemctl) |run| {
         if (try stopService(arena.allocator(), run, lib_real)) |pid| {
-            defer gpa.free(kept_data);
             const why = "the engine is still running as process {d}, and systemctl --user did not answer to stop it, so nothing was removed. Run kill {d}, then run this again.";
-            return .{ .outcome = .failed, .detail = try std.fmt.allocPrint(gpa, why, .{ pid, pid }) };
+            const detail = try std.fmt.allocPrint(gpa, why, .{ pid, pid });
+            gpa.free(kept_data);
+            return .{ .outcome = .failed, .detail = detail };
         }
     }
     try expectNoEngine(kept_data);
@@ -3022,6 +3023,19 @@ test "with no systemd to ask, an engine of the programs' folder is found by its 
             try testing.expectEqual(UninstallOutcome.failed, res.outcome);
             var want_buf: [32]u8 = undefined;
             try testing.expect(std.mem.indexOf(u8, res.detail.?, try std.fmt.bufPrint(&want_buf, "kill {d}", .{pid})) != null);
+            // With no memory at any point, what is held is freed, and once.
+            if (!over_ssh) {
+                for (0..64) |fail_index| {
+                    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+                    if (uninstallLocalWith(failing.allocator(), rig.home, null, FakeSystemd.run)) |got| {
+                        var whole = got;
+                        whole.deinit(failing.allocator());
+                        try testing.expect(!failing.has_induced_failure);
+                    } else |err| try testing.expectEqual(error.OutOfMemory, err);
+                    try testing.expectEqual(failing.allocations, failing.deallocations);
+                    if (!failing.has_induced_failure) break;
+                } else return error.TestUnexpectedResult;
+            }
             _ = c.kill(pid, c.SIG.KILL);
             _ = proc.wait(pid);
             runs = false;
