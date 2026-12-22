@@ -1231,11 +1231,29 @@ pub const Observer = struct {
             if (std.mem.eql(u8, ob, nb)) continue;
             const o = ext4.Inode.parse(ob) catch continue;
             const n = ext4.Inode.parse(nb) catch continue;
-            self.inodeChanged(seq, b, first + @as(u32, @intCast(i)), &o, &n);
+            self.inodeChanged(seq, b, first + @as(u32, @intCast(i)), &o, &n, besides(ob, nb, &o, &n));
         }
     }
 
-    fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode) void {
+    /// What of a changed inode its line does not say.
+    fn besides(ob: []const u8, nb: []const u8, o: *const ext4.Inode, n: *const ext4.Inode) types.Beside {
+        const time = ext4.Inode.differs(ob, nb, .time);
+        const owner = ext4.Inode.differs(ob, nb, .owner);
+        const attributes = ext4.Inode.differs(ob, nb, .attributes);
+        // The kernel cuts a file with no name left once no program holds it open, over as many
+        // transactions as it takes, and gives it no new time until it is done.
+        const going = n.links == 0 and n.size == 0 and !time and !owner and !attributes and o.mode == n.mode and
+            (o.size != 0 or !std.mem.eql(u8, &o.iblock, &n.iblock));
+        return .{
+            .accessed = ext4.Inode.onlyAccessed(ob, nb),
+            .freed = !n.inUse() or going,
+            .time = time,
+            .owner = owner,
+            .attributes = attributes,
+        };
+    }
+
+    fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode, beside: types.Beside) void {
         const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
         const exts = self.learn(seq, ino, n);
         const blocks_moved = !std.mem.eql(u8, &o.iblock, &n.iblock) and n.inUse();
@@ -1250,20 +1268,20 @@ pub const Observer = struct {
                 .mode = o.mode != n.mode,
                 .mtime = o.mtime != n.mtime,
             };
-            self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .mode = n.mode, .size = n.size, .metadata = true }));
+            self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .beside = beside, .mode = n.mode, .size = n.size, .metadata = true }));
         }
         if (blocks_moved) {
-            if (exts) |e| self.blocksChanged(seq, key, n, e);
+            if (exts) |e| self.blocksChanged(seq, key, n, e, .{ .freed = beside.freed });
         }
     }
 
     /// A change of a file's blocks: the data blocks its extents now hold, as file data, in as
     /// many facts as they need; one with none for a file that holds no block.
-    fn blocksChanged(self: *Observer, seq: u32, key: types.FileKey, n: *const ext4.Inode, exts: []const ext4.Extent) void {
+    fn blocksChanged(self: *Observer, seq: u32, key: types.FileKey, n: *const ext4.Inode, exts: []const ext4.Extent, beside: types.Beside) void {
         const per = types.limits.ranges_per_fact;
         const needed = @max(1, (exts.len + per - 1) / per);
         for (0..needed) |k| {
-            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .mode = n.mode, .size = n.size };
+            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .beside = beside, .mode = n.mode, .size = n.size };
             const of = exts[k * per ..][0..@min(per, exts.len - k * per)];
             for (of, 0..) |e, i| f.ranges[i] = .{ .start = e.pblk, .len = e.len };
             f.range_count = @intCast(of.len);
@@ -2070,6 +2088,55 @@ test "an in-place write that differs from the committed copy is a gap, and the c
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 1), r.facts(.create));
     try testing.expectEqual(@as(usize, 0), r.facts(.unlink));
+}
+
+test "a change says what of its inode the line does not: a read, a freeing, an owner, an attribute" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try r.makeFile(11, "a", 30);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    const inode = r.logical[image.itable_block * block_size + 10 * image.inode_size ..][0..image.inode_size];
+    // Each case sets bytes of the inode, one commit after the other.
+    const cases = [_]struct { set: []const [2]usize, want: types.Beside }{
+        .{ .set = &.{.{ 8, 1 }}, .want = .{ .accessed = true } },
+        .{ .set = &.{ .{ 141, 1 }, .{ 12, 1 }, .{ 36, 1 } }, .want = .{ .accessed = true } },
+        // Only the change time moved: something changed that is said nowhere in the inode.
+        .{ .set = &.{.{ 12, 2 }}, .want = .{} },
+        .{ .set = &.{.{ 137, 1 }}, .want = .{ .time = true } },
+        .{ .set = &.{ .{ 2, 5 }, .{ 9, 1 } }, .want = .{ .owner = true } },
+        .{ .set = &.{.{ 122, 5 }}, .want = .{ .owner = true } },
+        // The immutable flag, one ext4 sets itself, an attribute in the inode, one in a block.
+        .{ .set = &.{.{ 32, 0x10 }}, .want = .{ .attributes = true } },
+        .{ .set = &.{.{ 33, 0x10 }}, .want = .{} },
+        .{ .set = &.{.{ 200, 7 }}, .want = .{ .attributes = true } },
+        .{ .set = &.{.{ 104, 40 }}, .want = .{ .attributes = true } },
+        // With a block of attributes, a time of access beside a change time hides none of them.
+        .{ .set = &.{ .{ 8, 2 }, .{ 12, 3 } }, .want = .{} },
+        .{ .set = &.{.{ 8, 3 }}, .want = .{ .accessed = true } },
+        // Cut with a name left, then with none and a new time: a program's. With none and no new
+        // time the kernel frees it, and so it is once it has a time of deletion.
+        .{ .set = &.{.{ 4, 0 }}, .want = .{} },
+        .{ .set = &.{ .{ 4, 9 }, .{ 26, 0 } }, .want = .{} },
+        .{ .set = &.{ .{ 4, 0 }, .{ 136, 9 } }, .want = .{ .time = true } },
+        .{ .set = &.{.{ 4, 9 }}, .want = .{} },
+        .{ .set = &.{.{ 4, 0 }}, .want = .{ .freed = true } },
+        .{ .set = &.{.{ 20, 1 }}, .want = .{ .freed = true } },
+    };
+    for (cases, 0..) |c, i| {
+        r.rec.events.clearRetainingCapacity();
+        for (c.set) |x| inode[x[0]] = @intCast(x[1]);
+        try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        // Written in place, it leaves the log room for the next.
+        try j.checkpoint(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        errdefer std.debug.print("case {d}\n", .{i});
+        const f = r.rec.find(.change) orelse return error.NoFact;
+        try testing.expectEqual(c.want, f.beside);
+    }
 }
 
 test "a journal superblock written while a transaction is in flight keeps its blocks" {

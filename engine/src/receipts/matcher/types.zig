@@ -199,6 +199,22 @@ pub const What = packed struct(u8) {
     _pad: u4 = 0,
 };
 
+/// What the disk source knows of a changed inode beside what its line says. For the matcher alone.
+pub const Beside = packed struct(u8) {
+    /// Nothing differs but the time of last access, set or moved by a read.
+    accessed: bool = false,
+    /// The inode is free, or its freeing began: no name is left and its content goes with no
+    /// time of change, which only the kernel does.
+    freed: bool = false,
+    /// The time of the last change of content differs, also within the same second.
+    time: bool = false,
+    /// The owner or the group differs.
+    owner: bool = false,
+    /// An extended attribute, a flag a program sets or the project differs.
+    attributes: bool = false,
+    _pad: u3 = 0,
+};
+
 /// A range of 4 KiB blocks of the partition.
 pub const Blocks = struct { start: u64, len: u64 };
 
@@ -212,6 +228,8 @@ pub const FileFact = struct {
     /// Absent for `unowned` blocks.
     file: ?FileKey = null,
     what: What = .{},
+    /// Said to the matcher, and not in the record's line.
+    beside: Beside = .{},
     mode: u16 = 0,
     size: u64 = 0,
     /// The name made (`create`, `link`, `rename`'s new one) or removed (`unlink`).
