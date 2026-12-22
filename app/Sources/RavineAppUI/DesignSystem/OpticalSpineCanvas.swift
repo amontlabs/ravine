@@ -417,6 +417,8 @@ final class OpticalSpineCanvasNSView: NSView {
     var onJumpToStratumTime: (@MainActor (Int, Int64) -> Void)?
 
     private var model: OpticalSpineModel?
+    /// The clock's now when the view was last handed a model or refreshed itself. Nil when the
+    /// computer is not live.
     private var liveNowNs: Int64?
     private var hoverPoint: CGPoint?
     private var lastReadout: OpticalSpineReadout?
@@ -527,7 +529,7 @@ final class OpticalSpineCanvasNSView: NSView {
     private var columns = GrainBenchColumns()
     private var appliedLens: ComputerLens?
 
-    /// The axis last drawn, with the live end where the clock put it.
+    /// The axis the images and the overlays over them were last drawn on.
     private(set) var drawnAxis: SpineAxis?
     /// How many images were drawn, for tests.
     private(set) var drawnImageCount = 0
@@ -607,11 +609,8 @@ final class OpticalSpineCanvasNSView: NSView {
             cancelActiveDrag()
         }
         if old?.computerId != next.computerId { drawnAxis = nil }
-        // The live end follows the clock when lines arrive and on the view's own refresh: a lens
-        // or a selection moves nothing.
-        if old?.computerId != next.computerId || old?.isLive != next.isLive || old?.grainVersion != next.grainVersion {
-            liveNowNs = nil
-        }
+        if old?.computerId != next.computerId || old?.isLive != next.isLive { liveNowNs = nil }
+        if next.isLive { liveNowNs = max(liveNowNs ?? .min, clock()) }
         if appliedLens != next.activeLens {
             applyLensEmphasis(next.activeLens)
         }
@@ -632,21 +631,23 @@ final class OpticalSpineCanvasNSView: NSView {
     // MARK: Axis
 
     /// The bench's axis now: from the oldest moment shown to the newest, or to the clock's now
-    /// while the computer is live, and never less than a minute. The live end stays where it was
-    /// drawn until it has moved one whole point; a line past it counts in the last column.
+    /// while the computer is live, and never less than a minute. The pointer reads its times here,
+    /// so the newest line is always within its reach.
     private func axis(for m: OpticalSpineModel) -> SpineAxis {
         var end = m.t1Ns
-        if m.isLive {
-            let now = liveNowNs ?? clock()
-            liveNowNs = now
-            end = max(end, now)
-        }
-        let next = SpineAxis(t0: m.t0Ns, t1: max(end, m.t0Ns &+ SpineAxis.leastSpanNs), width: bounds.width)
-        if m.isLive, let drawn = drawnAxis, drawn.t0 == next.t0, drawn.width == next.width, drawn.t1 <= next.t1,
-           TimelineAxis.span(drawn.t1, next.t1) < drawn.nanosecondsPerPoint {
-            return drawn
-        }
-        return next
+        if m.isLive, let liveNowNs { end = max(end, liveNowNs) }
+        return SpineAxis(t0: m.t0Ns, t1: max(end, m.t0Ns &+ SpineAxis.leastSpanNs), width: bounds.width)
+    }
+
+    /// The axis to draw the images on: the one they are drawn on until the live end has moved one
+    /// whole point, so a new line does not draw all of them again. A line past its end counts in
+    /// the last column.
+    private func imageAxis(for m: OpticalSpineModel) -> SpineAxis {
+        let next = axis(for: m)
+        guard m.isLive, let drawn = drawnAxis, drawn.t0 == next.t0, drawn.width == next.width, drawn.t1 <= next.t1,
+              TimelineAxis.span(drawn.t1, next.t1) < drawn.nanosecondsPerPoint
+        else { return next }
+        return drawn
     }
 
     // MARK: Rendering
@@ -666,7 +667,7 @@ final class OpticalSpineCanvasNSView: NSView {
         guard let m = model, bounds.width >= 8, bounds.height > 0 else { return }
         let scale = pixelScale
         let palette = effectivePalette
-        let axis = axis(for: m)
+        let axis = imageAxis(for: m)
         let span = previewSpan ?? m.activeSpan
         drawnAxis = axis
 
@@ -876,8 +877,7 @@ final class OpticalSpineCanvasNSView: NSView {
     }
 
     private func refreshOverlaysOnly() {
-        guard let m = model, bounds.width >= 8, bounds.height > 0 else { return }
-        let axis = axis(for: m)
+        guard let m = model, let axis = drawnAxis, bounds.width >= 8, bounds.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layoutDynamicOverlays(
