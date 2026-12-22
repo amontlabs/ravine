@@ -1701,7 +1701,13 @@ fn turn(x: *Lane, y: *Lane, wait_ms: i32) bool {
         const left: i32 = @intCast(send_timeout_ms -| (nowMs() -| l.since) + 1);
         wait = if (wait < 0) left else @min(wait, left);
     };
-    const ready = io.socket.pollMany(&fds, wait) catch return false;
+    const began = nowMs();
+    const ready = while (true) {
+        const left: i32 = if (wait < 0) -1 else @intCast(@as(u64, @intCast(wait)) -| (nowMs() -| began));
+        const n = io.socket.pollMany(&fds, left) catch return false;
+        // None ready before the time is up: a signal interrupted the wait, which goes on.
+        if (n > 0 or left == 0) break n;
+    };
     if (ready == 0 and x.pending() == 0 and y.pending() == 0) return false;
     if (fds[0].revents != 0) x.read();
     if (fds[1].revents != 0) y.read();
@@ -3216,6 +3222,43 @@ test "a program that refuses an upload from its head is heard, though the body's
     var got: [256]u8 = undefined;
     const n = try io.socket.recvFull(e.client, &got);
     try testing.expectEqualStrings("HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo big", got[0..n]);
+}
+
+test "a signal that interrupts the relay's wait ends neither a request nor a raw connection" {
+    // `poll` ends for a signal whose handler does nothing, whatever its flags.
+    const Quiet = struct {
+        fn heard(_: c.SIG) callconv(.c) void {}
+    };
+    var old: std.posix.Sigaction = undefined;
+    const quiet: std.posix.Sigaction = .{ .handler = .{ .handler = Quiet.heard }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.USR2, &quiet, &old);
+    defer std.posix.sigaction(.USR2, &old, null);
+    for ([_]bool{ true, false }) |http_request| {
+        const e = try Ends.make();
+        defer sys.close(e.client);
+        const relay = if (http_request)
+            try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 0, 5000 })
+        else
+            try std.Thread.spawn(.{}, Ends.both, .{&e});
+        defer relay.join();
+        defer sys.close(e.server);
+        // The relay waits for the program, which has nothing to say yet.
+        for (0..10) |_| {
+            sys.sleepMs(5);
+            _ = c.pthread_kill(relay.getHandle(), .USR2);
+        }
+        sys.sleepMs(5);
+        Ends.write(e.server, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+        const want = if (http_request)
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        else
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+        io.socket.setTimeouts(e.client, 5000);
+        var got: [128]u8 = undefined;
+        try testing.expectEqual(want.len, try io.socket.recvFull(e.client, got[0..want.len]));
+        try testing.expectEqualStrings(want, got[0..want.len]);
+        _ = c.shutdown(e.client, c.SHUT.WR);
+    }
 }
 
 test "a connection that is not HTTP carries much both ways at once" {
