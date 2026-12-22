@@ -1038,30 +1038,29 @@ struct OverviewForkCurve: Equatable, Sendable {
 
 // MARK: - CoreGraphics Text Helper
 
-private enum OverviewCGText {
-    static func width(_ text: String, font: NSFont) -> CGFloat {
-        let attr = NSAttributedString(string: text, attributes: [.font: font])
-        let line = CTLineCreateWithAttributedString(attr)
-        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-    }
+/// One line of text, laid out once to be measured and then drawn in a y-flipped context.
+private struct OverviewLabel {
+    let width: CGFloat
+    private let line: CTLine
+    private let ascent: CGFloat
+    private let descent: CGFloat
 
-    /// Draws crisp, right-side-up text in a y-flipped CoreGraphics context centered vertically at `centerY`.
-    static func draw(
-        _ text: String, font: NSFont, color: CGColor, x: CGFloat, centerY: CGFloat, in ctx: CGContext
-    ) {
-        let attr = NSAttributedString(
+    init(_ text: String, font: NSFont) {
+        line = CTLineCreateWithAttributedString(NSAttributedString(
             string: text,
-            attributes: [.font: font, .foregroundColor: NSColor(cgColor: color) ?? NSColor.white]
-        )
-        let line = CTLineCreateWithAttributedString(attr)
+            attributes: [.font: font, NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true]))
         var ascent: CGFloat = 0
         var descent: CGFloat = 0
-        var leading: CGFloat = 0
-        CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
-        let baselineY = centerY + (ascent - descent) / 2
+        width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+        self.ascent = ascent
+        self.descent = descent
+    }
+
+    func draw(x: CGFloat, centerY: CGFloat, color: CGColor, in ctx: CGContext) {
         ctx.saveGState()
+        ctx.setFillColor(color)
         ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        ctx.textPosition = CGPoint(x: x, y: centerY + (ascent - descent) / 2)
         CTLineDraw(line, ctx)
         ctx.restoreGState()
     }
@@ -1151,13 +1150,12 @@ final class OverviewAxisCanvasNSView: NSView {
 
         // Precompute Clay crosshair pill bounds so colliding ticks & NOW text stay hidden under it.
         var pillRect: CGRect?
-        var pillText: String?
+        var pillLabel: OverviewLabel?
         if let crossNs = crosshairNs, let cx = crossX {
-            let s = WorkbenchFormat.clock(ns: crossNs)
-            let tw = OverviewCGText.width(s, font: font)
-            let bx = max(0, min(W - tw - 10, cx - tw / 2 - 5))
-            pillRect = CGRect(x: bx, y: 4, width: tw + 10, height: 16)
-            pillText = s
+            let label = OverviewLabel(WorkbenchFormat.clock(ns: crossNs), font: font)
+            let bx = max(0, min(W - label.width - 10, cx - label.width / 2 - 5))
+            pillRect = CGRect(x: bx, y: 4, width: label.width + 10, height: 16)
+            pillLabel = label
         }
 
         // Adaptive HH:MM ticks
@@ -1172,7 +1170,8 @@ final class OverviewAxisCanvasNSView: NSView {
             guardCount += 1
             let tx = range.x(for: t, width: W).rounded()
             let s = WorkbenchFormat.hourMinute(ns: t)
-            let tw = OverviewCGText.width(s, font: font)
+            let label = OverviewLabel(s, font: font)
+            let tw = label.width
             let l0 = max(4, tx - tw / 2)
 
             ctx.setFillColor(tickColor)
@@ -1181,7 +1180,7 @@ final class OverviewAxisCanvasNSView: NSView {
             let hitsNow = abs(tx - nx) < tw + 14 || s == nowTxt
             let hitsPill = pillRect.map { l0 < $0.maxX + 6 && l0 + tw > $0.minX - 6 } ?? false
             if !hitsNow && !hitsPill {
-                OverviewCGText.draw(s, font: font, color: textColor, x: l0, centerY: 12, in: ctx)
+                label.draw(x: l0, centerY: 12, color: textColor, in: ctx)
             }
             let (next, overflow) = t.addingReportingOverflow(stepNs)
             tick = overflow ? nil : next
@@ -1189,24 +1188,25 @@ final class OverviewAxisCanvasNSView: NSView {
 
         // NOW timestamp & 7pt tick (neutral ink, or amber while recorder is behind)
         do {
-            let tw = OverviewCGText.width(nowTxt, font: font)
-            let n0 = min(W - tw - 2, nx - tw / 2)
             let nowSwatch = recorderBehind ? palette.swatch(.amber) : palette.swatch(.ink)
+            let label = OverviewLabel(nowTxt, font: font)
+            let tw = label.width
+            let n0 = min(W - tw - 2, nx - tw / 2)
             let hitsPill = pillRect.map { n0 < $0.maxX + 4 && n0 + tw > $0.minX - 4 } ?? false
             if !hitsPill {
-                OverviewCGText.draw(nowTxt, font: font, color: nowSwatch.opacity(0.9).cgColor, x: n0, centerY: 12, in: ctx)
+                label.draw(x: n0, centerY: 12, color: nowSwatch.opacity(0.9).cgColor, in: ctx)
             }
             ctx.setFillColor(nowSwatch.cgColor)
             ctx.fill(CGRect(x: nx.rounded(), y: h - 7, width: 1, height: 7))
         }
 
         // Solid Clay crosshair pill + connector down to the lanes
-        if let pill = pillRect, let s = pillText, let cx = crossX {
+        if let pill = pillRect, let label = pillLabel, let cx = crossX {
             let clay = palette.swatch(.clay).cgColor
             ctx.setFillColor(clay)
             ctx.addPath(CGPath(roundedRect: pill, cornerWidth: 3, cornerHeight: 3, transform: nil))
             ctx.fillPath()
-            OverviewCGText.draw(s, font: font, color: palette.swatch(.e1).cgColor, x: pill.minX + 5, centerY: 12.5, in: ctx)
+            label.draw(x: pill.minX + 5, centerY: 12.5, color: palette.swatch(.e1).cgColor, in: ctx)
             ctx.setFillColor(clay)
             ctx.fill(CGRect(x: cx.rounded(), y: 20, width: 1, height: h - 20))
         }
@@ -2025,8 +2025,8 @@ final class OverviewTimelineCanvasNSView: NSView {
             let sx = range.x(for: mk.createdAtNs, width: W).rounded()
             let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
             let offset: CGFloat = isRing ? 5 : 3
-            let text = "#\(mk.id)"
-            let tw = OverviewCGText.width(text, font: monoFont)
+            let label = OverviewLabel("#\(mk.id)", font: monoFont)
+            let tw = label.width
             let candidates = forkSources.contains(mk.id) ? [sx - offset - tw, sx + offset] : [sx + offset, sx - offset - tw]
             guard let r0 = candidates.first(where: { left in
                 let right = left + tw
@@ -2037,7 +2037,7 @@ final class OverviewTimelineCanvasNSView: NSView {
             }) else { continue }
             placed.append((r0, r0 + tw))
             let color = mk.trigger == .asked ? ink2.cgColor : palette.swatch(.ink3).cgColor
-            OverviewCGText.draw(text, font: monoFont, color: color, x: r0, centerY: labelY, in: ctx)
+            label.draw(x: r0, centerY: labelY, color: color, in: ctx)
         }
     }
 
