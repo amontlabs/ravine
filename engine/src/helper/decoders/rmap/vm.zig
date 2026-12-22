@@ -97,8 +97,14 @@ pub fn Reader(comptime Sink: type) type {
         key_hash: [256]u8,
         /// Whether a string's pieces are under way, so that the next piece is not its first.
         in_string: bool = false,
-        /// The slots `mark` wrote for the string under way, one bit each.
-        marked: u64 = 0,
+        /// What `mark` wrote for the string under way. A string is one value in however many
+        /// pieces, so it writes a slot as often as the piece that marked it most: the bits are
+        /// the slots marked by the string and by its last piece, and the counts of a slot hold
+        /// only while its bit is set.
+        string_marked: u64 = 0,
+        piece_marked: u64 = 0,
+        string_marks: [program.regs_max]u8 = undefined,
+        piece_marks: [program.regs_max]u8 = undefined,
         /// The first rule whose event and path match the string under way: every piece of it lies
         /// at one path, so the rules before are passed over from its second piece on.
         string_rule: usize = 0,
@@ -144,7 +150,8 @@ pub fn Reader(comptime Sink: type) type {
                 if (self.key_hash[slot] == 0) self.key_hash[slot] = @intCast(k);
             }
             self.in_string = false;
-            self.marked = 0;
+            self.string_marked = 0;
+            self.piece_marked = 0;
             self.string_rule = s.rules.end();
             self.string_piece_idx = 0;
             self.scratch_next_piece = 0;
@@ -233,7 +240,8 @@ pub fn Reader(comptime Sink: type) type {
                 .string => |p| {
                     ctx.piece = p;
                     ctx.first = !self.in_string;
-                    if (ctx.first) self.marked = 0;
+                    if (ctx.first) self.string_marked = 0;
+                    self.piece_marked = 0;
                     self.in_string = !p.last;
                     // A string starts the scratch again, whatever an earlier string left in it.
                     if (ctx.first) {
@@ -599,12 +607,7 @@ pub fn Reader(comptime Sink: type) type {
                     },
                     .other => |r| self.slotOther(r),
                     .mark => |r| switch (self.kindOfEvent(ctx)) {
-                        // A string is one write, however many pieces it comes in.
-                        .piece => {
-                            const bit = @as(u64, 1) << @intCast(r);
-                            if (self.marked & bit == 0) self.st.regs[r].writes +|= 1;
-                            self.marked |= bit;
-                        },
+                        .piece => self.markPiece(r),
                         .other => self.st.regs[r].writes +|= 1,
                     },
                     .reset => |range| self.resetRegs(range),
@@ -719,6 +722,20 @@ pub fn Reader(comptime Sink: type) type {
             }
         }
 
+        /// One more mark of the slot by this piece: a write only past the most that any piece of
+        /// the string made before it.
+        fn markPiece(self: *Self, r: Reg) void {
+            const bit = @as(u64, 1) << @intCast(r);
+            const by_piece = if (self.piece_marked & bit != 0) self.piece_marks[r] +| 1 else 1;
+            const by_string = if (self.string_marked & bit != 0) self.string_marks[r] else 0;
+            self.piece_marked |= bit;
+            self.piece_marks[r] = by_piece;
+            if (by_piece <= by_string) return;
+            self.string_marked |= bit;
+            self.string_marks[r] = by_piece;
+            self.st.regs[r].writes +|= 1;
+        }
+
         fn slotOther(self: *Self, r: Reg) void {
             self.st.regs[r].writes +|= 1;
             self.st.regs[r].other = true;
@@ -728,7 +745,9 @@ pub fn Reader(comptime Sink: type) type {
             for (self.prog.resets[range.from..range.end()]) |r| {
                 if (r == self.side.scratch) self.scratch_ok = false;
                 self.st.regs[r] = .{};
-                self.marked &= ~(@as(u64, 1) << @intCast(r));
+                const bit = @as(u64, 1) << @intCast(r);
+                self.string_marked &= ~bit;
+                self.piece_marked &= ~bit;
             }
         }
 

@@ -1185,3 +1185,47 @@ test "a string marks a slot once, however it is cut" {
         try testing.expectEqualStrings("program.messages=10\n", out.items);
     }
 }
+
+test "two marks of a slot on one string are two writes, however it is cut" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  doc slot s 8
+        \\  doc slot t 8
+        \\  doc slot u 8
+        \\  doc counter n
+        \\  proc again { mark t }
+        \\  on string a { if last { mark s mark s } }
+        \\  on string b { mark t do again }
+        \\  on number a { mark s mark s }
+        \\  on string c { mark u if last { reset u mark u } }
+        \\  on string d { mark s take t mark u if last { mark u } }
+        \\  on begin number bool null d { take t }
+        \\  on document end {
+        \\    if s one { add n 1 } if s unclear { add n 2 }
+        \\    if t one { add n 10 } if t unclear { add n 20 }
+        \\    if u one { add n 100 } if u unclear { add n 200 }
+        \\    account messages n
+        \\  }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for ([_][2][]const u8{
+        .{ "{\"a\":\"text\"}", "program.messages=2\n" },
+        .{ "{\"b\":\"text\"}", "program.messages=20\n" },
+        .{ "{\"a\":7}", "program.messages=2\n" },
+        // A slot set back is written again from nothing.
+        .{ "{\"c\":\"text\"}", "program.messages=100\n" },
+        .{ "{\"d\":\"text\"}", "program.messages=211\n" },
+        // What was written before the string counts.
+        .{ "{\"b\":\"\",\"d\":\"text\"}", "program.messages=221\n" },
+        .{ "{\"d\":\"one\",\"a\":\"two\"}", "program.messages=212\n" },
+    }) |case| {
+        for (1..case[0].len + 1) |size| {
+            errdefer std.log.err("{s} in pieces of {d}", .{ case[0], size });
+            try readInPieces(p, .request, .json, case[0], size, &out);
+            try testing.expectEqualStrings(case[1], out.items);
+        }
+    }
+}

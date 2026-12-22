@@ -153,7 +153,7 @@ ended.
 | `add R VALUE` | Adds text to a text register (`piece`, `text`, `key`, a string or a register), or a number to a counter (`len`, `count`, a number or a counter). |
 | `set R`, `unset R`, `set R = VALUE` | Sets a flag, a text, a counter, a `u32`, or an index from the number read (`count`). `set open[i]` and `unset open[i]` set and clear a bit. |
 | `reset A, B` | Sets registers back. |
-| `take S`, `other S`, `mark S` | Writes a slot: the value read (a string's piece, or any other value as no string), a value that is no string, or one write with no text. |
+| `take S`, `other S`, `mark S` | Writes a slot: the value read (a string's piece, or any other value as no string), a value that is no string, or one write with no text. A string is one value, however many pieces the network cuts it into: `mark S` run again for a later piece of it writes nothing more, and two `mark S` run for one piece are two writes. |
 | `capture` | On `begin`: the value's bytes, as written, go to `on raw`. |
 | `fact …`, `account …` | Writes a fact, or a line of the program's account (`../facts.zig`). A fact of `text` that was cut is followed by `cut=` and its name. |
 | `declare RUNNER KIND` | Writes a `tool_declared` fact and counts the tool: `program`, `provider`, `unknown`, or a table's answer. |
