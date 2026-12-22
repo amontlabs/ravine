@@ -279,6 +279,8 @@ pub const Runner = struct {
     reached_ready: bool = false,
     /// The shipped roots, being read from the start on.
     roots_load: ?*mac_roots.Load = null,
+    /// The last of the hook's faults told to the engine and the record. Under `mutex`.
+    faults_told: u32 = 0,
     roots_buf: sys.PathBuf = undefined,
     threads: [4]?std.Thread = @splat(null),
 
@@ -841,6 +843,7 @@ pub const Runner = struct {
         if (!r.hook_ready) return;
         r.hook.mutex.lock();
         const fault = r.hook.paused_by_fault;
+        const faults = r.hook.faults;
         r.hook.mutex.unlock();
         if (!fault) return;
         switch (r.phase) {
@@ -854,11 +857,20 @@ pub const Runner = struct {
                 r.phase = .paused;
                 // Its held requests end as at any pause, saying so.
                 r.net.endHolds();
-                if (r.serving) r.server.push(.paused_by_fault);
-                if (r.link) |l| l.storageFault();
+                r.tellFault(faults);
             },
-            .waiting, .holding, .paused, .exited => {},
+            // Met by a change the guest had asked for before it was paused: libkrun does not stop
+            // the disk's worker with the vCPUs.
+            .paused => if (faults != r.faults_told) r.tellFault(faults),
+            .waiting, .holding, .exited => {},
         }
+    }
+
+    /// Tells the engine and the record of a disk fault, the hook's `n`th.
+    fn tellFault(r: *Runner, n: u32) void {
+        r.faults_told = n;
+        if (r.serving) r.server.push(.paused_by_fault);
+        if (r.link) |l| l.storageFault();
     }
 
     /// The report rings drained into the matcher, once the guest's kernel has laid them out.
@@ -1384,13 +1396,30 @@ pub const Runner = struct {
             .paused => {},
             .waiting, .holding, .exited => return refused,
         }
-        // The store takes changes before the guest makes one: a write of the first moment, met by a
-        // store still paused, would fail inside the computer, and a fault it met would be lost.
+        // The guest may write before the resume is answered: that change ends the fault the computer
+        // was paused for, and a fault it meets is a new one, for the next tick.
+        // What it was paused for is told first, when no tick came since.
+        if (r.hook_ready) {
+            r.hook.beginResume();
+            r.hook.mutex.lock();
+            const faults = r.hook.faults;
+            r.hook.mutex.unlock();
+            if (faults != r.faults_told) r.tellFault(faults);
+        }
+        const reply: control.Reply = if (h.resumeWait(pause_timeout_ms, null)) .ok else |err| switch (err) {
+            // Some vCPUs run, and the others as each answers: the computer runs, though not all of
+            // it within the time given.
+            error.ResumeLate => failed,
+            // None runs, and none will.
+            else => {
+                if (r.hook_ready) r.hook.stayPaused();
+                return failed;
+            },
+        };
         if (r.hook_ready) r.hook.unpause();
-        h.resumeWait(pause_timeout_ms, null) catch return failed;
         r.phase = .booted;
         r.reached.setPaused(false);
-        return .ok;
+        return reply;
     }
 
     fn checkpoint(r: *Runner, id: u64) control.Reply {

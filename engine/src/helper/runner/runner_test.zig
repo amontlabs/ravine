@@ -58,6 +58,8 @@ const FakeState = struct {
     /// A block the guest writes as soon as its vCPUs run again, before the resume returns, and
     /// how that write went.
     write_on_resume: ?u64 = null,
+    /// What a waited resume answers, once it wrote what `write_on_resume` asks; null: it is done.
+    resume_says: ?[:0]const u8 = null,
     resume_write: ?anyerror!void = null,
     runs: u32 = 0,
     vcpus: u8 = 0,
@@ -99,6 +101,7 @@ const FakeState = struct {
         s.pauses.store(0, .release);
         s.resumes.store(0, .release);
         s.write_on_resume = null;
+        s.resume_says = null;
         s.resume_write = null;
         s.runs = 0;
         s.vcpus = 0;
@@ -229,7 +232,12 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         fn error_result(_: krun.KrunError) callconv(.c) u64 {
             return krun.error_vmm_internal;
         }
-        fn error_message(_: krun.KrunError, _: krun.KrunPushStr) callconv(.c) void {}
+        fn error_message(_: krun.KrunError, writer: krun.KrunPushStr) callconv(.c) void {
+            const text = st().resume_says orelse return;
+            const w: *const krun.KrunVtableHandle = @ptrCast(@alignCast(writer orelse return));
+            const vt: *const krun.KrunPushStrVtable = @ptrCast(@alignCast(w.vtable_ptr orelse return));
+            _ = (vt.push orelse return)(@constCast(w.user_data), .{ .data = text.ptr, .len = text.len });
+        }
         fn destroy(h: krun.KrunHandle) callconv(.c) void {
             st().free(h);
         }
@@ -368,14 +376,16 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
             _ = st().pauses.fetchAdd(1, .acq_rel);
             return krun.result_success;
         }
-        fn resume_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+        fn resume_wait(_: krun.KrunVmmHandle, _: u32, err: *krun.KrunError) callconv(.c) krun.KrunResult {
             const s = st();
             _ = s.resumes.fetchAdd(1, .acq_rel);
             if (s.write_on_resume) |block| {
                 const bytes: [storage.ext4.block_size]u8 = @splat('R');
                 s.resume_write = s.guestWrite(block * storage.ext4.block_size, &bytes);
             }
-            return krun.result_success;
+            if (s.resume_says == null) return krun.result_success;
+            err.* = s.new();
+            return krun.error_vmm_internal;
         }
         fn shutdown(_: krun.KrunVmmHandle, _: *krun.KrunError) callconv(.c) krun.KrunResult {
             const s = st();
@@ -2532,6 +2542,94 @@ fn caseResumeAfterFault(slot: usize) !void {
     try run.stop();
 }
 
+/// A copy that failed: the store takes no change, and the helper has the computer to pause.
+fn copyFailed(r: *managed.Runner) void {
+    r.hook.mutex.lock();
+    r.hook.store.paused = true;
+    r.hook.fault();
+    r.hook.mutex.unlock();
+    r.mutex.lock();
+    r.pauseOnFault();
+    r.mutex.unlock();
+}
+
+fn caseResumeRefusedAfterFault(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    copyFailed(run.r);
+    // Withdrawn, or refused, whether or not the disk's worker still had a change of the guest's to
+    // make: libkrun does not stop it with the vCPUs.
+    for ([_][:0]const u8{ "resume: timed out and withdrawn; it will not happen", "resume: the event loop stopped while carrying it out" }) |says| {
+        for ([_]?u64{ null, 301 }) |queued| {
+            fake.resume_says = says;
+            fake.write_on_resume = queued;
+            try expectErr(.failed, try ask(run.r, .@"resume"));
+            try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+            run.r.hook.mutex.lock();
+            defer run.r.hook.mutex.unlock();
+            try testing.expect(run.r.hook.store.paused and run.r.hook.paused_by_fault);
+        }
+    }
+    fake.resume_says = null;
+    try expectOk(try ask(run.r, .@"resume"));
+    try (fake.resume_write orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    try testing.expect(!run.r.hook.paused_by_fault);
+    try run.stop();
+}
+
+fn caseResumeLateAfterFault(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    copyFailed(run.r);
+    // Some vCPUs run, and the others as each answers.
+    fake.resume_says = "resume: 1 of 4 vCPUs did not answer; the VM runs again as each vCPU asked to resume answers";
+    fake.write_on_resume = 301;
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    try (fake.resume_write orelse return error.TestUnexpectedResult);
+    // It runs, and the helper says so: a fault from here on pauses it again.
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    try testing.expect(!run.r.hook.paused_by_fault and !run.r.reached.paused.load(.acquire));
+    try expectOk(try ask(run.r, .@"resume"));
+    copyFailed(run.r);
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try run.stop();
+}
+
+fn caseFaultWhilePausedIsTold(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    try expectOk(try ask(run.r, .pause));
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const line = link.snapshot(.disk_tap).next_n;
+    // A change the guest had asked for before the pause fails after it.
+    copyFailed(run.r);
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+    // Told once, however many of the helper's ticks see it.
+    run.r.mutex.lock();
+    run.r.pauseOnFault();
+    run.r.mutex.unlock();
+    try testing.expectEqual(line + 1, link.snapshot(.disk_tap).next_n);
+    try run.stop();
+}
+
 fn caseFaultPauseEndsHolds(slot: usize) !void {
     const hold = @import("boundary").hold;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
@@ -2652,6 +2750,9 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
         caseResumeAfterFault,
+        caseResumeRefusedAfterFault,
+        caseResumeLateAfterFault,
+        caseFaultWhilePausedIsTold,
         caseFaultPauseEndsHolds,
         caseCheckpointPastMatcherMoments,
         caseConsoleLastLine,

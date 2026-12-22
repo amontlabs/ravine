@@ -80,6 +80,10 @@ pub const Hook = struct {
     next_req_id: u64 = 1,
     /// A copy or a flush failed: the helper pauses the computer.
     paused_by_fault: bool = false,
+    /// How many times `paused_by_fault` rose: the helper tells each fault once.
+    faults: u32 = 0,
+    /// A resume under way, from `beginResume` to its answer.
+    resuming: ?Resuming = null,
     /// A change was let through and libkrun has not said it is done.
     in_flight: bool = false,
     /// Moments waiting for the change in flight: `before` lets no new change through meanwhile.
@@ -99,6 +103,14 @@ pub const Hook = struct {
         return .{ .ctx = self, .before = before, .written = written, .done = done };
     }
 
+    /// What the pause was as a resume began, put back when the resume is refused.
+    const Resuming = struct {
+        store_paused: bool,
+        by_fault: bool,
+        /// A change came since: the fault before the resume is over, and any flag is a new one's.
+        went_on: bool = false,
+    };
+
     fn of(ctx: *anyopaque) *Hook {
         return @ptrCast(@alignCast(ctx));
     }
@@ -117,6 +129,12 @@ pub const Hook = struct {
         defer self.mutex.unlock();
         // A moment asked for is made before the next change.
         while (self.moment_waiters > 0) self.settled.wait(&self.mutex);
+        // The guest may run before the resume that lets it is answered: its first change does not
+        // meet the fault the computer was paused for.
+        if (self.resuming) |*r| if (!r.went_on) {
+            r.went_on = true;
+            self.endFault();
+        };
         switch (kind) {
             .write => self.stats.writes += 1,
             .write_zeroes => self.stats.zeroes += 1,
@@ -166,7 +184,7 @@ pub const Hook = struct {
         self.stats.failed += 1;
         switch (err) {
             error.OutOfRange => {},
-            else => self.paused_by_fault = true,
+            else => self.fault(),
         }
         return .fail;
     }
@@ -277,18 +295,48 @@ pub const Hook = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const taken = self.store.flushDisk() catch |err| {
-            self.paused_by_fault = true;
+            self.fault();
             return err;
         };
         @memcpy(out[0..taken.len], taken);
         return out[0..taken.len];
     }
 
-    /// The computer goes on after a pause for a fault the helper dealt with.
+    /// A copy or a flush failed. Under `mutex`.
+    pub fn fault(self: *Hook) void {
+        if (!self.paused_by_fault) self.faults += 1;
+        self.paused_by_fault = true;
+    }
+
+    fn endFault(self: *Hook) void {
+        self.store.unpause();
+        self.paused_by_fault = false;
+    }
+
+    /// The computer is about to be resumed. The fault it was paused for ends with the first change
+    /// that comes, or with `unpause`; `stayPaused` says that the resume was refused.
+    pub fn beginResume(self: *Hook) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.resuming = .{ .store_paused = self.store.paused, .by_fault = self.paused_by_fault };
+    }
+
+    /// The computer runs again. A fault met since `beginResume` is a new one, and stays.
     pub fn unpause(self: *Hook) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.store.unpause();
-        self.paused_by_fault = false;
+        const went_on = if (self.resuming) |r| r.went_on else false;
+        self.resuming = null;
+        if (!went_on) self.endFault();
+    }
+
+    /// The computer stays paused: the store and the flag are as they were, or worse.
+    pub fn stayPaused(self: *Hook) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const was = self.resuming orelse return;
+        self.resuming = null;
+        if (was.store_paused) self.store.paused = true;
+        if (was.by_fault) self.paused_by_fault = true;
     }
 };
