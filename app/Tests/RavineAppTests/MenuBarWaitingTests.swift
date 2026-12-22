@@ -34,11 +34,19 @@ import Testing
         try await h.settle(devbox, remote, "the links of devbox")
         #expect(MenuBarWaiting(fleet: h.fleet).badge == "4")
         #expect(MenuBarWaiting(fleet: h.fleet).accessibilityLabel == "Ravine, 4 waiting")
+        // The panel lists this Mac's links one by one, and says where the rest waits.
+        #expect(MenuBarWaiting(fleet: h.fleet).places == [.init(host: devbox, text: "devbox: 1 held request, 2 links")])
+        _ = h.localEngine.holdRequest(localId, host: "api.github.com")
+        _ = h.localEngine.holdRequest(localId, host: "example.com", path: "/longer")
+        try await h.eventually("the held requests of this Mac") { h.fleet.pendingAsks.count == 3 }
+        #expect(MenuBarWaiting(fleet: h.fleet).places.map(\.text) == ["This Mac: 2 held requests", "devbox: 1 held request, 2 links"])
+        #expect(MenuBarWaiting(fleet: h.fleet).badge == "6")
 
         // Nothing of a server not reached can be answered: neither its requests nor its links.
         remote.crash()
         try await h.eventually("devbox offline") { !h.fleet.reachability(of: devbox).isLive }
-        #expect(MenuBarWaiting(fleet: h.fleet).badge == "1")
+        #expect(MenuBarWaiting(fleet: h.fleet).badge == "3")
+        #expect(MenuBarWaiting(fleet: h.fleet).places.map(\.host) == [.local])
         await h.cleanUp()
     }
 }

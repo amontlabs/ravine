@@ -3,9 +3,10 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// The panel under the menu bar item: the connection, the browser links that wait for the
-/// owner with their two answers, every computer with what can be done to it without the
-/// window, and the way to the window.
+/// The panel under the menu bar item: the connection, what waits for the owner (this Mac's
+/// browser links with their two answers, then a line for each server with what else waits
+/// there), every computer with what can be done to it without the window, and the way to the
+/// window.
 struct MenuBarDeck: View {
     let store: RavineStore
     let fleet: FleetStore
@@ -21,12 +22,13 @@ struct MenuBarDeck: View {
     var body: some View {
         let links = store.projection?.links ?? []
         let peers = store.fleetSummary.computers
+        let places = MenuBarWaiting(fleet: fleet).places
 
         VStack(alignment: .leading, spacing: 0) {
             connection
             Hairline()
 
-            if !links.isEmpty {
+            if !links.isEmpty || !places.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHeader("Waiting for you", color: palette.amberText)
                     ForEach(links.prefix(Self.linkLimit), id: \.id) { link in
@@ -37,6 +39,24 @@ struct MenuBarDeck: View {
                             .buttonStyle(.plain)
                             .font(.ravine(.small))
                             .foregroundStyle(palette.ink2)
+                    }
+                    ForEach(places) { place in
+                        Button { openOverview(on: place.host) } label: {
+                            HStack(spacing: 8) {
+                                Text(verbatim: place.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink)
+                        .help("Answer in Overview")
                     }
                 }
                 .padding(12)
@@ -137,10 +157,10 @@ struct MenuBarDeck: View {
         }
     }
 
-    private func openOverview() {
+    private func openOverview(on host: HostID = .local) {
         shell.close()
-        fleet.select(host: .local)
-        store.showOverview()
+        fleet.select(host: host)
+        fleet.store(for: host)?.showOverview()
         RavineMainWindow.bringForward(openWindow)
     }
 }

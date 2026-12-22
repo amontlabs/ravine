@@ -400,15 +400,31 @@ public struct RavineAppScenes: Scene {
 /// What the menu bar item says is waiting for the owner: the requests held and the links asked to
 /// open, on every server reached. Nothing of a server not reached can be answered.
 struct MenuBarWaiting: Equatable {
+    /// What waits on one server that the panel under the menu bar item does not list one by one.
+    struct Place: Equatable, Identifiable {
+        let host: HostID
+        let text: String
+        var id: HostID { host }
+    }
+
     let count: Int
+    /// This Mac's held requests, and what waits on every other server. This Mac's links are not
+    /// here: the panel lists each with its answers.
+    let places: [Place]
 
     @MainActor
     init(fleet: FleetStore) {
-        let links = fleet.hosts.reduce(0) { sum, host in
-            guard fleet.reachability(of: host).isLive else { return sum }
-            return sum + (fleet.store(for: host)?.projection?.links.count ?? 0)
+        var count = 0
+        var places: [Place] = []
+        for host in fleet.hosts where fleet.reachability(of: host).isLive {
+            guard let store = fleet.store(for: host), let links = store.projection?.links.count else { continue }
+            let held = store.heldRequests.values.reduce(0, +)
+            count += held + links
+            let words = WaitingWords.of(held: held, links: host.isRemote ? links : 0)
+            if !words.isEmpty { places.append(Place(host: host, text: "\(host.displayName): \(words)")) }
         }
-        count = fleet.pendingAsks.count + links
+        self.count = count
+        self.places = places
     }
 
     /// Beside the mark; nil while nothing waits.
