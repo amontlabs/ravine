@@ -908,6 +908,39 @@ test "a write after a cut in one transaction keeps its account: its data lands a
     }
 }
 
+test "a write after a cut keeps its account also where other data landed in the commit before" {
+    var w = try W.init();
+    defer w.deinit();
+    // B's data lands, which ends the account of every write before it.
+    try w.rep(200, write(notes, 20));
+    try w.expect(try w.commit(20, &.{ inodeChange(notes, .{ .size = true, .mtime = true }, 7), blocksFact(notes, 7, 6000, 1) }), .{ .matched = run_b });
+    // B writes again, then A cuts the file and writes it: `echo hi > notes`.
+    try w.rep(200, write(notes, 21));
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 21, .size = 0 } });
+    try w.rep(100, write(notes, 21));
+    const cut = try w.commit(21, &.{inodeChange(notes, .{ .size = true, .mtime = true }, 0)});
+    try w.expect(cut, .{ .matched = run_a });
+    const lands = try w.commit(22, &.{ inodeChange(notes, .{ .size = true }, 3), blocksFact(notes, 3, 6001, 1) });
+    for (0..2) |k| try w.expect(lands + k, .{ .matched = run_a });
+}
+
+test "a file's creation with no name shown and one with a name in one commit each have their own answer" {
+    // Where the disk source forgot a directory, a file made with no name shown can be the one a report
+    // names there; one made with a name it shows cannot.
+    for ([_]bool{ false, true }) |named_first| {
+        var w = try W.init();
+        defer w.deinit();
+        w.m.forgetBlocks(700, 19);
+        const key: FileKey = .{ .dev = root_dev, .ino = 3300, .gen = 1 };
+        try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = try entry(700, "unseen") } });
+        const nameless: FileFact = .{ .op = .create, .file = key, .mode = 0o600 };
+        const named: FileFact = .{ .op = .create, .file = key, .mode = 0o600, .entry = try entry(500, "seen") };
+        const f = try w.commit(20, if (named_first) &.{ named, nameless } else &.{ nameless, named });
+        try w.expect(f + @intFromBool(named_first), .{ .unattributed = .gap });
+        try w.expect(f + @intFromBool(!named_first), .{ .unattributed = .no_report });
+    }
+}
+
 test "a raw write is spent on the first commit after it: A's later writeback of the block is A's" {
     var w = try W.init();
     defer w.deinit();
