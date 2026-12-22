@@ -2755,8 +2755,62 @@ pub const Engine = struct {
         return .reply;
     }
 
-    /// Said after a name written escaped (`recorder.named`), where it may read as another does.
-    const escaped_note = " (escaped)";
+    /// The names of one answer as a person reads them, each text by itself: no two are the same.
+    const Names = struct {
+        arena: std.mem.Allocator,
+        guard: ?*const recorder.search.Guard,
+        /// The most bytes a text may take.
+        max: usize,
+        given: std.StringHashMapUnmanaged(void) = .empty,
+        /// How many names were told apart by a number, by what they read as without it.
+        numbered: std.StringHashMapUnmanaged(usize) = .empty,
+
+        const more = "\u{2026}";
+
+        /// The text of `name`: cut to fit, with `…` where it is; and, with `noted`, or when another
+        /// name reads the same, whether it is written escaped, the digest a cut one is known by,
+        /// and last a number. A name can be the very text another is given with its note, so a
+        /// text given before is never given again. It is searched last, as it is handed out.
+        fn give(n: *Names, name: *const recorder.named.Shown, noted: bool) error{OutOfMemory}![]const u8 {
+            const known_by = name.digest[0..@min(name.digest.len, 64)];
+            const said = known_by.len > 0 or name.escaped;
+            if (!noted or !said) {
+                const plain = try n.written(name, "");
+                if (!(try n.given.getOrPut(n.arena, plain)).found_existing) return plain;
+            }
+            const words = try std.mem.join(n.arena, ", ", if (known_by.len > 0 and name.escaped)
+                &.{ known_by, "escaped" }
+            else if (known_by.len > 0) &.{known_by} else if (name.escaped) &.{"escaped"} else &.{});
+            const base = try n.written(name, words);
+            const count = try n.numbered.getOrPutValue(n.arena, base, if (said) 0 else 1);
+            while (true) {
+                count.value_ptr.* += 1;
+                const number = count.value_ptr.*;
+                const text = if (number == 1)
+                    base
+                else if (said)
+                    try n.written(name, try std.fmt.allocPrint(n.arena, "{s}, {d}", .{ words, number }))
+                else
+                    try n.written(name, try std.fmt.allocPrint(n.arena, "{d}", .{number}));
+                if (!(try n.given.getOrPut(n.arena, text)).found_existing) return text;
+            }
+        }
+
+        fn written(n: *Names, name: *const recorder.named.Shown, words: []const u8) error{OutOfMemory}![]const u8 {
+            const note = if (words.len == 0) "" else try std.fmt.allocPrint(n.arena, " ({s})", .{words});
+            var text = name.text;
+            // A placeholder may be longer than what it stands for.
+            var room = n.max - note.len;
+            while (true) : (room -|= 64) {
+                const whole = !name.cut and text.len <= room;
+                const begins = if (whole) text else io.printable.cut(text, room -| more.len);
+                text = try std.mem.concat(n.arena, u8, &.{ begins, if (whole) "" else more, note });
+                text = try recorder.search.cleaned(n.arena, n.guard, text, .{ .escaped = name.escaped });
+                if (text.len <= n.max) return text;
+                text = name.text;
+            }
+        }
+    };
 
     /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
     /// reached and was refused.
@@ -2774,6 +2828,7 @@ pub const Engine = struct {
         const held = self.guard();
         const guarded = if (held) |*g| g else null;
         for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
+            var names: Names = .{ .arena = arena.allocator(), .guard = guarded, .max = api.Host.capacity };
             // Hosts that are one with the values taken out are listed once.
             var listed: std.StringHashMapUnmanaged(void) = .empty;
             for (pair[0].items.items) |*host| {
@@ -2785,10 +2840,10 @@ pub const Engine = struct {
                 name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped, .cut = name.cut });
                 const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
                 if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
-                const text = try std.mem.concat(arena.allocator(), u8, &.{ name.text, if (name.escaped) escaped_note else "" });
-                // A name the boundary saw that is no host the API names is left out.
-                const h = api.Host.init(try recorder.search.cleaned(arena.allocator(), guarded, text, .{ .escaped = name.escaped })) catch continue;
-                pair[1].append(h) catch |err| switch (err) {
+                pair[1].append(api.Host.init(try names.give(&name, name.escaped)) catch |err| switch (err) {
+                    // `Names` gives at most the bound.
+                    error.TooLong => unreachable,
+                }) catch |err| switch (err) {
                     error.Full => break,
                 };
             }
@@ -3061,53 +3116,52 @@ pub const Engine = struct {
         return .reply;
     }
 
-    /// `rows`, each with its file's name as a person reads it in place of its key, sorted by it. A
-    /// name cut in its line, or longer than a row holds, is its start and `…`. Where two rows read
-    /// alike, the one whose name is written escaped says so, and one cut in its line gives the
-    /// digest it is known by. What `guarded` finds is taken out of each, as it is handed out.
+    /// `rows`, each with its file's name as a person reads it in place of its key, sorted by it:
+    /// no two read alike (`Names`). Where a name written escaped, or cut in its line, would read as
+    /// another, it says that it is, or which it is.
     fn shownRows(arena: std.mem.Allocator, rows: []const DiffFold, guarded: ?*const recorder.search.Guard) error{OutOfMemory}![]const DiffFold {
         const Row = struct {
             fold: DiffFold,
             name: recorder.named.Shown,
+            alike: bool = false,
+
+            /// Whether its text is its name, whole.
+            fn whole(r: *const @This()) bool {
+                return !r.name.escaped and !r.name.cut and r.name.text.len <= api.Path.capacity;
+            }
 
             fn lessThan(_: void, a: @This(), b: @This()) bool {
                 return switch (std.mem.order(u8, a.fold.path, b.fold.path)) {
                     .lt => true,
                     .gt => false,
-                    .eq => if (a.name.escaped != b.name.escaped) b.name.escaped else std.mem.lessThan(u8, a.name.digest, b.name.digest),
+                    .eq => if (a.whole() != b.whole()) a.whole() else if (a.name.escaped != b.name.escaped) b.name.escaped else switch (std.mem.order(u8, a.name.digest, b.name.digest)) {
+                        .lt => true,
+                        .gt => false,
+                        .eq => std.mem.lessThan(u8, a.name.text, b.name.text),
+                    },
                 };
             }
         };
+        var names: Names = .{ .arena = arena, .guard = guarded, .max = api.Path.capacity };
         const list = try arena.alloc(Row, rows.len);
         for (rows, list) |row, *n| {
             n.* = .{ .fold = row, .name = try recorder.named.shown(arena, row.path) };
-            n.fold.path = try cutPath(arena, n.name.text, n.name.cut, "");
+            n.fold.path = try names.written(&n.name, "");
         }
         std.mem.sort(Row, list, {}, Row.lessThan);
-        const out = try arena.alloc(DiffFold, rows.len);
-        for (list, out, 0..) |n, *row, i| {
-            row.* = n.fold;
-            const alike = (i > 0 and std.mem.eql(u8, list[i - 1].fold.path, n.fold.path)) or
+        for (list, 0..) |*n, i| {
+            n.alike = (i > 0 and std.mem.eql(u8, list[i - 1].fold.path, n.fold.path)) or
                 (i + 1 < list.len and std.mem.eql(u8, list[i + 1].fold.path, n.fold.path));
-            if (!alike) continue;
-            const known_by = if (n.name.digest.len > 0) try std.fmt.allocPrint(arena, " ({s})", .{n.name.digest[0..@min(n.name.digest.len, 64)]}) else "";
-            const note = try std.mem.concat(arena, u8, &.{ known_by, if (n.name.escaped) escaped_note else "" });
-            if (note.len > 0) row.path = try cutPath(arena, n.name.text, n.name.cut, note);
         }
-        for (list, out) |n, *row| {
-            const text = try recorder.search.cleaned(arena, guarded, row.path, .{ .escaped = n.name.escaped });
-            row.path = io.printable.cut(text, api.Path.capacity);
+        // The names that are their own text have it first.
+        for ([_]bool{ true, false }) |whole| {
+            for (list) |*n| if (n.whole() == whole) {
+                n.fold.path = try names.give(&n.name, n.alike);
+            };
         }
+        const out = try arena.alloc(DiffFold, rows.len);
+        for (list, out) |*n, *row| row.* = n.fold;
         return out;
-    }
-
-    /// `text` and `note` in what a row holds of a path: whole, or, `is_cut` already or too long,
-    /// its start and `…`.
-    fn cutPath(arena: std.mem.Allocator, text: []const u8, is_cut: bool, note: []const u8) error{OutOfMemory}![]const u8 {
-        const more = "\u{2026}";
-        const max = api.Path.capacity - note.len;
-        if (!is_cut and text.len <= max) return if (note.len == 0) text else std.mem.concat(arena, u8, &.{ text, note });
-        return std.mem.concat(arena, u8, &.{ io.printable.cut(text, max - more.len), more, note });
     }
 
     /// Every row of the diff `d` asks for, sorted by path, made in `out` with their paths. Null
@@ -7270,6 +7324,42 @@ test "a file made by an older helper and removed by a newer one is gone from a d
     try std.testing.expectEqual(@as(usize, 0), e.reply.read.checkpoints_diff.rows.len);
 }
 
+test "a host whose shown name is longer than the list holds is in the list, cut" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    // 60 bytes that are no characters, 61, two of 70 that begin alike, and a text of 300.
+    for ([_]struct { usize, u8 }{ .{ 60, 255 }, .{ 61, 255 }, .{ 70, 255 }, .{ 70, 254 } }) |host| {
+        var list: std.ArrayList(u8) = .empty;
+        for (0..host[0] - 1) |_| try list.appendSlice(arena, "255,");
+        try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.allocPrint(arena, "host=[{s}{d}]", .{ list.items, host[1] }) });
+    }
+    const long: [300]u8 = @splat('a');
+    try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .text = try std.fmt.allocPrint(arena, "host=\"{s}\"", .{&long}) });
+    try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = @fromBackingInt(1) } } }, api.version));
+    const seen = e.reply.read.network_list_hosts.seen.constSlice();
+    try std.testing.expectEqual(@as(usize, 5), seen.len);
+    try std.testing.expect(std.mem.endsWith(u8, seen[0].slice(), "\\xff (escaped)"));
+    for (seen[1..4], [_][]const u8{ "\u{2026} (escaped)", "\u{2026} (escaped, 2)", "\u{2026} (escaped, 3)" }) |*host, end| {
+        try std.testing.expect(std.mem.startsWith(u8, host.slice(), "\\xff\\xff") and std.mem.endsWith(u8, host.slice(), end));
+    }
+    try std.testing.expect(std.mem.endsWith(u8, seen[4].slice(), "a\u{2026}"));
+}
+
 /// The ways a program may spell a value it knows in the name of a file or a host, as bytes: some
 /// hold it, some only spell it once they are written.
 fn spelled(arena: std.mem.Allocator, r: std.Random, value: []const u8, secret: api.SecretId) ![]const u8 {
@@ -7470,10 +7560,12 @@ test "no name a program chooses puts a secret's value in the record, a page, a d
         try Check.cleanJson(&forms, arena, "a bundle's record", sim.contents("/out/b/record.jsonl").?);
         try Check.cleanJson(&forms, arena, "a bundle's diffs", sim.contents("/out/b/diffs.json").?);
         var row: ?u32 = null;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
         while (true) {
             try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = row } } }, api.version));
             for (e.reply.read.checkpoints_diff.rows.constSlice()) |*one| {
                 try Check.clean(&forms, "a row", one.path.slice());
+                try std.testing.expect(!(try seen.getOrPut(arena, try arena.dupe(u8, one.path.slice()))).found_existing);
             }
             row = e.reply.read.checkpoints_diff.next orelse break;
         }
@@ -7520,11 +7612,14 @@ test "two names are one file of a diff only when their bytes are: an escaped nam
         .{ .before = &.{create ++ "\"path\":[47,92,255],\"size\":4"}, .span = &.{unlink ++ "\"path\":\"/\\\\\\\\\\\\xff\",\"path_escaped\":true,\"size\":0"}, .want = "-/\\\\\\xff 4 null;" },
         // Said to be escaped, and not as a name is: a name of its own.
         .{ .span = &.{ create ++ "\"path\":\"/w/\\\\q\",\"path_escaped\":true,\"size\":4", create ++ "\"path\":\"/w/\\\\q\",\"size\":3" }, .want = "+/w/\\q null 3;+/w/\\q (escaped) null 4;" },
+        // A name that is the text another is given with its note.
+        .{ .span = &.{ create ++ list ++ ",\"size\":4", create ++ text ++ ",\"size\":3", create ++ "\"path\":\"/w/\\\\xff (escaped)\",\"size\":5" }, .want = "+/w/\\xff null 3;+/w/\\xff (escaped, 2) null 4;+/w/\\xff (escaped) null 5;" },
+        .{ .span = &.{ create ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":4", create ++ cut ++ ",\"path_digest\":\"ffeeddcc00112233\",\"size\":5", create ++ "\"path\":\"/long\u{2026} (00112233aabbccdd)\",\"size\":6" }, .want = "+/long\u{2026} (00112233aabbccdd, 2) null 4;+/long\u{2026} (ffeeddcc00112233) null 5;+/long\u{2026} (00112233aabbccdd) null 6;" },
         // Two paths cut alike, of one length: the digest tells them apart, and says a third line
         // is of the first.
         .{ .span = &.{ create ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":4", unlink ++ cut ++ ",\"path_digest\":\"ffeeddcc00112233\",\"size\":0", "\"op\":\"write\"," ++ cut ++ ",\"path_digest\":\"00112233aabbccdd\",\"size\":7" }, .want = "+/long\u{2026} (00112233aabbccdd) null 7;-/long\u{2026} (ffeeddcc00112233) null null;" },
         // Without one, its length; and a whole path that reads as the cut one is another file.
-        .{ .span = &.{ create ++ cut ++ ",\"size\":4", create ++ "\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":9001,\"size\":5", create ++ "\"path\":\"/long\",\"size\":6" }, .want = "+/long null 6;+/long\u{2026} null 4;+/long\u{2026} null 5;" },
+        .{ .span = &.{ create ++ cut ++ ",\"size\":4", create ++ "\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":9001,\"size\":5", create ++ "\"path\":\"/long\",\"size\":6" }, .want = "+/long null 6;+/long\u{2026} null 4;+/long\u{2026} (2) null 5;" },
     });
     for (cases.items, 0..) |c, i| {
         var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = std.testing.allocator };
