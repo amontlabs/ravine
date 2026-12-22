@@ -2748,16 +2748,12 @@ pub const Engine = struct {
     }
 
     /// The line `at` of the record of `p`, read again and checked against its hash, its text held
-    /// by `loaded`. Reuses `seg_fd` when given so list reads keep the active segment open.
+    /// by `loaded`.
     fn lineAt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located) RecordError!*const receipts.Line {
-        return self.lineAtWith(arena, loaded, p, at, null);
-    }
-
-    fn lineAtWith(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located, seg_fd: ?*recorder.SegmentFd) RecordError!*const receipts.Line {
         // Only a record holds a line.
         const scope = p.scope orelse return error.Damaged;
         try loaded.texts.ensureUnusedCapacity(self.gpa, 1);
-        const text = try if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at);
+        const text = try scope.readLineWith(self.gpa, &loaded.seg_fd, at);
         loaded.texts.appendAssumeCapacity(text);
         const lines = try receipts.parseLines(arena, text);
         if (lines.len != 1) return error.Damaged;
@@ -2770,8 +2766,6 @@ pub const Engine = struct {
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
         const p = try self.indexed(arena.allocator(), q.computer);
-        var seg_fd: recorder.SegmentFd = .{};
-        defer seg_fd.close();
         self.reply.* = .{ .read = .{ .checkpoints_list = .{ .rows = .{}, .next = null } } };
         const out = &self.reply.read.checkpoints_list;
         const taken = p.taken();
@@ -2781,8 +2775,8 @@ pub const Engine = struct {
                 out.next = out.rows.items[out.rows.len - 1].id;
                 break;
             }
-            // Only the line of each checkpoint listed is read, reusing the open segment fd.
-            const line = try self.lineAtWith(arena.allocator(), &loaded, &p, m.at, &seg_fd);
+            // Only the line of each checkpoint listed is read.
+            const line = try self.lineAt(arena.allocator(), &loaded, &p, m.at);
             // A label is text from outside, recorded as it was before any secret whose value it
             // holds was added: a page that would hand one out is refused, as a page of the
             // record is.
@@ -3154,8 +3148,6 @@ pub const Engine = struct {
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
         const p = try self.indexed(arena.allocator(), l.computer);
-        var seg_fd: recorder.SegmentFd = .{};
-        defer seg_fd.close();
         self.reply.* = .{ .read = .{ .receipts_list = .{ .rows = .{}, .next = null } } };
         const out = &self.reply.read.receipts_list;
         const taken = p.taken();
@@ -3178,7 +3170,7 @@ pub const Engine = struct {
                 out.next = out.rows.items[out.rows.len - 1].id;
                 break;
             }
-            const line = try self.lineAtWith(arena.allocator(), &loaded, &p, to.at, &seg_fd);
+            const line = try self.lineAt(arena.allocator(), &loaded, &p, to.at);
             // The title holds the label: refused as `checkpointList` refuses it, and as the
             // receipt that ends at this checkpoint is.
             if (self.linesLeak(line[0..1])) return self.refuse(.not_allowed);
@@ -3201,8 +3193,11 @@ pub const Engine = struct {
     /// of its receipt point into them.
     const Loaded = struct {
         texts: std.ArrayList([]u8) = .empty,
+        /// The segment read last, kept open: lines read one by one are mostly of one segment.
+        seg_fd: recorder.SegmentFd = .{},
 
         fn deinit(l: *Loaded, gpa: std.mem.Allocator) void {
+            l.seg_fd.close();
             for (l.texts.items) |t| gpa.free(t);
             l.texts.deinit(gpa);
         }
@@ -3294,14 +3289,11 @@ pub const Engine = struct {
     }
 
     /// The cutoffs the checkpoint line `at` of `scope` names, its text read, checked and let go.
-    fn cutsAtScope(self: *Engine, scope: *const recorder.Scope, at: recorder.Located, seg_fd: ?*recorder.SegmentFd, scratch_opt: ?*std.heap.ArenaAllocator) recorder.QueryError!receipts.Cutoffs {
-        const text = try if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at);
+    /// `arena` holds the line while it is read.
+    fn cutsAt(self: *Engine, arena: std.mem.Allocator, seg_fd: *recorder.SegmentFd, scope: *const recorder.Scope, at: recorder.Located) recorder.QueryError!receipts.Cutoffs {
+        const text = try scope.readLineWith(self.gpa, seg_fd, at);
         defer self.gpa.free(text);
-        var local_scratch: std.heap.ArenaAllocator = .init(self.gpa);
-        defer local_scratch.deinit();
-        const scratch = scratch_opt orelse &local_scratch;
-        _ = scratch.reset(.retain_capacity);
-        const lines = try receipts.parseLines(scratch.allocator(), text);
+        const lines = try receipts.parseLines(arena, text);
         if (lines.len != 1) return error.Damaged;
         return .of(&lines[0]);
     }
@@ -3315,8 +3307,8 @@ pub const Engine = struct {
             const window = try self.spanOf(arena, loaded, &pc.p, pc.readAfter(), pc.upto);
             const lines = if (pc.cut) |c| blk: {
                 const scope = pc.p.scope orelse return error.Damaged;
-                const end_cuts = try self.cutsAtScope(scope, c.end, null, null);
-                const from_cuts: receipts.Cutoffs = if (c.from) |f| try self.cutsAtScope(scope, f, null, null) else .{};
+                const end_cuts = try self.cutsAt(arena, &loaded.seg_fd, scope, c.end);
+                const from_cuts: receipts.Cutoffs = if (c.from) |f| try self.cutsAt(arena, &loaded.seg_fd, scope, f) else .{};
                 var kept: std.ArrayList(receipts.Line) = .empty;
                 for (window) |*l| if (receipts.inStretch(l, pc.after, &from_cuts, &end_cuts)) try kept.append(arena, l.*);
                 break :blk kept.items;
@@ -4458,7 +4450,8 @@ const PieceSource = struct {
     }
 
     fn cutsOf(src: *PieceSource, scope: *const recorder.Scope, at: recorder.Located) Error!receipts.Cutoffs {
-        return src.engine.cutsAtScope(scope, at, &src.seg_fd, src.arena()) catch |err| switch (err) {
+        _ = src.arena().reset(.retain_capacity);
+        return src.engine.cutsAt(src.scratch(), &src.seg_fd, scope, at) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
         };
