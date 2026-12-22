@@ -127,25 +127,42 @@ const Folder = struct {
     io: std.Io,
     dir: std.Io.Dir,
 
-    const Found = union(enum) { missing, too_large, text: []u8 };
+    const Found = union(enum) { missing, link, too_large, text: []u8 };
 
-    /// The file `name`, of at most `max` bytes. Only a regular file is opened: a pipe would hold
-    /// the import until something wrote to it. One that is not there or can't be read is
-    /// `missing`: the engine is never sent it, and nothing here can say it is wrong.
+    /// The file `name`, of at most `max` bytes. It is opened once, and what was opened is looked
+    /// at and read: a link is not followed, so no word of a file elsewhere is ever quoted, and
+    /// opening a pipe waits for nobody. One that is not there, is no plain file or can't be read
+    /// is `missing`: the engine is never sent it, and nothing here can say it is wrong.
     fn read(f: Folder, gpa: Allocator, name: []const u8, max: usize) Oom!Found {
-        const info = f.dir.statFile(f.io, name, .{}) catch return .missing;
+        const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true };
+        const fd = std.posix.openat(f.dir.handle, name, flags, 0) catch |err| switch (err) {
+            error.SymLinkLoop => return .link,
+            else => return .missing,
+        };
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        defer file.close(f.io);
+        const info = file.stat(f.io) catch return .missing;
         switch (info.kind) {
             .file => {},
             else => return .missing,
         }
-        const text = f.dir.readFileAlloc(f.io, name, gpa, .limited(max + 1)) catch |err| switch (err) {
+        var reader = file.reader(f.io, &.{});
+        const text = reader.interface.allocRemaining(gpa, .limited(max)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return .too_large,
-            else => return .missing,
+            error.ReadFailed => return .missing,
         };
         return .{ .text = text };
     }
 };
+
+/// A file beside the manifest that is a link.
+fn linkRefused(name: []const u8) Refused {
+    var r: Refused = .of(manifest.reasonName(error.BadPath), null);
+    r.nameIt(name);
+    r.say("this is a link to another place, which Ravine does not follow: put the file itself beside the manifest", .{});
+    return r;
+}
 
 /// Checks what the manifest at `path` brings beside itself: the reading maps and the panels it
 /// names, and the panels written in it. The first one refused, or null: also when `bytes` is no
@@ -176,6 +193,7 @@ pub fn checkFiles(gpa: Allocator, path: []const u8, bytes: []const u8) Oom!?Refu
 fn checkBeside(gpa: Allocator, folder: Folder, m: *const manifest.Manifest) Oom!?Refused {
     for (m.decoders) |name| switch (try folder.read(gpa, name, rmap.compiler.bytes_max)) {
         .missing => {},
+        .link => return linkRefused(name),
         .too_large => {
             var r: Refused = .of("tooMuchWork", null);
             r.nameIt(name);
@@ -191,6 +209,7 @@ fn checkBeside(gpa: Allocator, folder: Folder, m: *const manifest.Manifest) Oom!
         .spec => {},
         .file => |name| switch (try folder.read(gpa, name, panels.spec.spec_max)) {
             .missing => {},
+            .link => return linkRefused(name),
             .too_large => {
                 var r: Refused = .of("specTooLarge", null);
                 r.nameIt(name);

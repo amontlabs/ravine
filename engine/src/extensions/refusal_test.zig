@@ -154,6 +154,9 @@ test "a map or a panel beside a manifest that is refused is named, with its line
 
     try e.put("b.rvn", "reading t\nroute ends \"/t\"\nframing json\nrequest {\n  when big = last\n  on string a { }\n}\n");
     try e.expect(bytes, "b.rvn, line 5: the \"when\" named \"big\" is never used: use it in a rule, or remove it.");
+    // A file as long as one may be is read, and one byte more is not.
+    try e.put("b.rvn", good_map ++ comptime blanks(512 * 1024 - good_map.len));
+    try e.expect(bytes, null);
     try e.put("b.rvn", comptime blanks(512 * 1024 + 1));
     try e.expect(bytes, "b.rvn: the map is too long: at most 65536 words and signs and 512 KiB are read, counting a \"proc\" or a \"when\" again each time it is used.");
     try e.put("b.rvn", good_map);
@@ -190,6 +193,30 @@ test "a pipe beside a manifest does not hold the import" {
     defer gpa.free(path);
     try testing.expectEqual(@as(c_int, 0), mkfifo(path, 0o600));
     try e.expect(with(",\n  \"decoders\": [\"a.rvn\"]"), null);
+}
+
+test "a link beside a manifest is refused as a link, and nothing of what it leads to is read" {
+    var e: Extension = try .init();
+    defer e.deinit();
+    const token = "not-a-real-token-0123456789abcdef";
+    try e.put("elsewhere", token);
+    try e.tmp.dir.symLink(testing.io, "elsewhere", "a.rvn", .{});
+    const bytes = with(",\n  \"decoders\": [\"a.rvn\"],\n  \"panels\": [\"p.json\"]");
+    try e.expect(bytes, "a.rvn: this is a link to another place, which Ravine does not follow: put the file itself beside the manifest.");
+    // One that leads to a good file, to a folder or to nothing is a link too.
+    for ([_][]const u8{ "good", ".", "nowhere" }) |to| {
+        try e.put("good", good_map);
+        try e.tmp.dir.deleteFile(testing.io, "a.rvn");
+        try e.tmp.dir.symLink(testing.io, to, "a.rvn", .{});
+        try e.expect(bytes, "a.rvn: this is a link to another place, which Ravine does not follow: put the file itself beside the manifest.");
+    }
+    try e.tmp.dir.deleteFile(testing.io, "a.rvn");
+    try e.tmp.dir.symLink(testing.io, "elsewhere", "p.json", .{});
+    try e.expect(bytes, "p.json: this is a link to another place, which Ravine does not follow: put the file itself beside the manifest.");
+    // A folder of that name is no file.
+    try e.tmp.dir.deleteFile(testing.io, "p.json");
+    try e.tmp.dir.createDir(testing.io, "a.rvn", .default_dir);
+    try e.expect(bytes, null);
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
