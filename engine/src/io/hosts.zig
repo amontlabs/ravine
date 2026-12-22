@@ -143,7 +143,9 @@ pub const LoadError = error{
 
 pub const AddError = error{ Invalid, Duplicate, Full, OutOfMemory };
 
-pub const SaveError = error{ WriteFailed, NameTooLong, OutOfMemory };
+/// `NotFlushed`: the list is in place, and its name in the directory may not be on the disk: a power
+/// cut can put the older list back. After any other error the list is as it was.
+pub const SaveError = error{ NotFlushed, WriteFailed, NameTooLong, OutOfMemory };
 
 /// Exclusive advisory lock on `{data}/.hosts.json.lock`, serializing read-modify-write across
 /// `ravine` and the Mac app. Released on `release` (or when the process ends).
@@ -340,6 +342,11 @@ pub const Registry = struct {
     /// it, private to the user, flushed, then renamed over it. The directory is made, private to
     /// the user, when it is not there; its parent must be.
     pub fn save(self: *const Registry, gpa: std.mem.Allocator, data: []const u8) SaveError!void {
+        return self.saveWith(&sys.real, gpa, data);
+    }
+
+    /// `save`, on the machine `ops`.
+    fn saveWith(self: *const Registry, ops: *const sys.Sys, gpa: std.mem.Allocator, data: []const u8) SaveError!void {
         var dir_buf: sys.PathBuf = undefined;
         const dir = try sys.pathZ(&dir_buf, "{s}", .{std.mem.trimEnd(u8, data, "/")});
         var aw: std.Io.Writer.Allocating = .init(gpa);
@@ -353,13 +360,17 @@ pub const Registry = struct {
         aw.writer.writeAll("\n") catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
-        try sys.mkdirPrivate(dir);
-        try sys.writeFileAtomic(dir, file_name, aw.written());
+        try ops.mkdirPrivate(dir);
+        try ops.replaceFile(dir, file_name, aw.written());
+        ops.flushDir(dir) catch |err| switch (err) {
+            error.WriteFailed => return error.NotFlushed,
+        };
     }
 };
 
 const testing = std.testing;
 const testdir = @import("testdir.zig");
+const sim_sys = @import("sim_sys.zig");
 
 test "a host's name is a computer's name, and never this machine's" {
     for ([_][]const u8{ "devbox", "a", "mac-mini", "h2", "x-" }) |ok| try testing.expect(validName(ok));
@@ -491,6 +502,52 @@ test "the list is written whole, private, and read back as it was" {
     defer after.deinit();
     try testing.expectEqual(@as(usize, 1), after.hosts.items.len);
     try testing.expect(after.find("devbox") == null);
+}
+
+test "a list whose save fails is the old one, but for a flush of the directory, which leaves the new one in place" {
+    const gpa = testing.allocator;
+    const effects = [_]sim_sys.Effect{ .fail, .fail_dropping };
+    for (effects) |effect| {
+        var sim: sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/data");
+        const ops = sim.ops();
+        var reg: Registry = .init(gpa);
+        defer reg.deinit();
+        try reg.add(.{ .name = "devbox", .ssh_target = "h", .added_at_ns = 1 });
+        try reg.saveWith(&ops, gpa, "/data");
+        try reg.add(.{ .name = "mini", .ssh_target = "h", .added_at_ns = 2 });
+        const calls = sim.calls;
+        var unflushed: u32 = 0;
+        var at: u64 = 1;
+        while (true) : (at += 1) {
+            var tried = try sim.clone(gpa);
+            defer tried.deinit();
+            const tried_ops = tried.ops();
+            tried.fault = .{ .at = calls + at, .effect = effect };
+            const flushes = tried.op_calls.get(.flush_dir);
+            const saved = reg.saveWith(&tried_ops, gpa, "/data");
+            const holds_new = std.mem.indexOf(u8, tried.contents("/data/" ++ file_name).?, "mini") != null;
+            if (tried.fault != null) {
+                try saved;
+                break;
+            }
+            if (tried.op_calls.get(.flush_dir) > flushes) {
+                unflushed += 1;
+                try testing.expectError(error.NotFlushed, saved);
+                try testing.expect(holds_new);
+                // The next save puts its name on the disk too.
+                try reg.saveWith(&tried_ops, gpa, "/data");
+                tried.crash();
+                tried.restart();
+                try testing.expect(std.mem.indexOf(u8, tried.contents("/data/" ++ file_name).?, "mini") != null);
+            } else if (saved) |_| {} else |err| {
+                try testing.expectEqual(error.WriteFailed, err);
+                try testing.expect(!holds_new);
+            }
+        }
+        try testing.expectEqual(@as(u32, 1), unflushed);
+    }
 }
 
 test "a host is added once, by a name and a target the list takes, and the list has a bound" {

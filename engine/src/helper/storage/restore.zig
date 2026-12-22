@@ -86,11 +86,13 @@ pub fn finish(store: *delta.Store) Error!void {
     try reopen(store);
 }
 
-/// The live disk is a new file, and its segment has no delta yet.
+/// The live disk is a new file, and its segment has no delta yet. The file open before is closed
+/// once the new one is open: the store holds an open disk at every moment, and closes each once.
 fn reopen(store: *delta.Store) Error!void {
     store.closeOpen();
+    const disk = try store.s.open(chain_mod.disk_name);
     store.s.close(store.disk);
-    store.disk = try store.s.open(chain_mod.disk_name);
+    store.disk = disk;
 }
 
 /// Steps 1 to 3: everything up to the commit.
@@ -289,4 +291,37 @@ test "a restore stops cleanly at the most bases a folder holds" {
     _ = try store.flushDisk();
     try testing.expectError(error.TooMany, run(&store, first, first + 1));
     try testing.expect(sim.contents(chain_mod.restore_tmp) == null);
+}
+
+test "a restore whose new disk does not open keeps the old one open, once, until the restore is finished" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    try store.moment(2);
+    _ = try store.flushDisk();
+    // The opens of a restore: the marker, the disk made and its deltas; then the new disk.
+    const before = sim.op_calls[@backingInt(io_mod.Op.open)];
+    {
+        var other = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer other.deinit();
+        try delta.testDisk(&other, 4);
+        var twin = try delta.Store.init(testing.allocator, other.storage(), .{}, .{});
+        defer twin.deinit();
+        try twin.moment(1);
+        _ = try twin.flushDisk();
+        try twin.moment(2);
+        _ = try twin.flushDisk();
+        const start = other.op_calls[@backingInt(io_mod.Op.open)];
+        try run(&twin, 1, 2);
+        sim.fault = .{ .at = before + other.op_calls[@backingInt(io_mod.Op.open)] - start, .op = .open, .effect = .no_space };
+    }
+    try testing.expectError(error.Unfinished, run(&store, 1, 2));
+    // The store's file is open still: closing it again would close whatever took its number since.
+    try testing.expectEqual(@as(u64, 4 * index.block_size), try store.s.size(store.disk));
+    try finish(&store);
+    try testing.expectEqual(@as(u64, 4 * index.block_size), try store.s.size(store.disk));
 }

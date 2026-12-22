@@ -48,7 +48,8 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     case sessionEvicted(session: UInt64)
     case callRefused(CallRefused)
     case computerAdded(ComputerAdded)
-    case computerState(computer: UInt64, state: ComputerState)
+    /// `pauseCause` is why it is paused, when nobody asked for it.
+    case computerState(computer: UInt64, state: ComputerState, pauseCause: PauseCause? = nil)
     case computerDropped(computer: UInt64)
     case computerCheckpoint(ComputerCheckpoint)
     case networkMode(computer: UInt64, mode: NetworkMode)
@@ -197,7 +198,7 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     private enum Keys: String, CodingKey { case kind, data }
     private enum DataKeys: String, CodingKey {
         case session, computer, state, mode, host, secret, name, link, outcome, port, op
-        case helperGen, policyEpoch, ackedEpoch, id, on, grant, rows
+        case helperGen, policyEpoch, ackedEpoch, id, on, grant, rows, pauseCause
     }
     private struct ListenerPayload: Decodable { let port: UInt16; let loopbackOnly: Bool; let passed: Bool }
 
@@ -220,7 +221,7 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .sessionEvicted: self = try withFields { .sessionEvicted(session: try f($0, .session)) }
         case .callRefused: self = .callRefused(try data(CallRefused.self))
         case .computerAdded: self = .computerAdded(try data(ComputerAdded.self))
-        case .computerState: self = try withFields { .computerState(computer: try f($0, .computer), state: try f($0, .state)) }
+        case .computerState: self = try withFields { .computerState(computer: try f($0, .computer), state: try f($0, .state), pauseCause: try $0.decodeIfPresent(PauseCause.self, forKey: .pauseCause)) }
         case .computerDropped: self = try withFields { .computerDropped(computer: try f($0, .computer)) }
         case .computerCheckpoint: self = .computerCheckpoint(try data(ComputerCheckpoint.self))
         case .networkMode: self = try withFields { .networkMode(computer: try f($0, .computer), mode: try f($0, .mode)) }
@@ -319,11 +320,19 @@ public enum FollowResult: Hashable, Sendable {
 
     private struct Events: Decodable {
         let events: [EventRecord]
+        /// The operations of the imports among them that copied a folder Git ignores.
+        let ignoredFoldersCopied: [UInt64]?
     }
 
-    /// `{"v":9,"events":[...]}`.
+    /// `{"v":10,"events":[...]}`, with `"ignored_folders_copied":[...]` when there is one.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
-        try RavineJSON.decode(Events.self, from: data).events
+        let told = try RavineJSON.decode(Events.self, from: data)
+        guard let ignored = told.ignoredFoldersCopied else { return told.events }
+        return told.events.map { record in
+            guard case .filesImported(var line) = record.event, ignored.contains(line.op) else { return record }
+            line.ignoredFolder = true
+            return EventRecord(seq: record.seq, endsInput: record.endsInput, event: .filesImported(line))
+        }
     }
 }
 

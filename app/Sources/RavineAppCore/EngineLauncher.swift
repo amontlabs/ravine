@@ -539,7 +539,7 @@ public final class EngineLauncher: Sendable {
             }
 
             if ContinuousClock.now >= deadline {
-                throw lastError
+                throw .stillStarting
             }
             Thread.sleep(forTimeInterval: sleepSeconds)
         }

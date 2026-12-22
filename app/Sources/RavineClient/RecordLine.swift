@@ -1,3 +1,4 @@
+internal import CRavineClient
 import Foundation
 
 /// Whether a record line is a fact Ravine saw from outside the computer, or a report a program
@@ -142,6 +143,10 @@ public enum RecordLineKind: Hashable, Sendable {
     case yesSpent
     /// A host the boundary connected to again for a request it let through.
     case hostReconnected
+    /// A host the boundary could not reach for a request it let through, and why.
+    case hostNotReached
+    /// A yes of yours the boundary had no room to keep: not used, the same request takes it again.
+    case yesNotKept
     /// A host the boundary reached, as records of the first version name it.
     case network
     /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
@@ -166,7 +171,7 @@ public enum RecordLineKind: Hashable, Sendable {
     public static let boundary: [RecordLineKind] = [
         .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
         .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-        .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved,
+        .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved,
     ]
 
     private static let namedByRaw: [String: RecordLineKind] = Dictionary(uniqueKeysWithValues: named.map { ($0.rawValue, $0) })
@@ -197,6 +202,7 @@ public enum RecordLineKind: Hashable, Sendable {
         case .secretRemoved: "secret_removed"; case .reply: "reply"; case .replyRewritten: "reply_rewritten"
         case .websocket: "websocket"; case .held: "held"; case .holdEnded: "hold_ended"
         case .yesSpent: "yes_spent"; case .hostReconnected: "host_reconnected"; case .network: "network"
+        case .yesNotKept: "yes_not_kept"; case .hostNotReached: "host_not_reached"
         case .service: "service"; case .serviceCall: "service_call"
         case .headerSet: "header_set"; case .headerRemoved: "header_removed"
         case .other(let s): s
@@ -234,6 +240,25 @@ public enum RecordSource: Hashable, Sendable {
 
 /// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it. A line whose
 /// source is an engine event is a fact, and only such a line names an engine event's kind.
+extension RecordLine {
+    /// Whether the line says that something may be missing from the record: a gap of the disk is one
+    /// only when its reason is a loss, as the engine sorts it (`ravine_record_disk_gap_is_loss`). The log
+    /// a kernel found at its start and wrote in place is none.
+    public var isLoss: Bool {
+        switch kind {
+        case .gap, .silence: return true
+        case .diskGap:
+            guard let reason = fields["reason"]?.stringValue else { return true }
+            var loss = true
+            let status = withRavineStr(reason) { ravine_record_disk_gap_is_loss($0, &loss) }
+            var message = status.message
+            _ = consumeBuffer(&message)
+            return loss
+        default: return false
+        }
+    }
+}
+
 public struct RecordLine: Hashable, Sendable {
     /// The version every stored line is written with. It is the record's own, not the
     /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).

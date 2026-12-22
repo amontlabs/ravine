@@ -118,7 +118,7 @@ pub const VerifyError = error{
 };
 
 /// Loads `{data_dir}/base/user_ca` + `user_ca.pub` if already present, or creates them once under
-/// `{data_dir}/base/prep.lock`. Never overwrites an existing CA keypair.
+/// `{data_dir}/base/prep.lock` (`ensureCaInBaseLocked`). Never overwrites a private key.
 pub fn ensureCa(gpa: std.mem.Allocator, data_dir: []const u8) CaError!Ca {
     const trimmed = std.mem.trimEnd(u8, data_dir, "/");
     var data_buf: sys.PathBuf = undefined;
@@ -127,66 +127,152 @@ pub fn ensureCa(gpa: std.mem.Allocator, data_dir: []const u8) CaError!Ca {
     const base_z = sys.pathZ(&base_buf, "{s}/base", .{trimmed}) catch return error.NameTooLong;
 
     // Fast path without taking `prep.lock` when a valid CA pair already exists on disk.
-    if (loadCaInBase(gpa, base_z)) |maybe_ca| {
+    if (loadCaInBase(gpa, &sys.real, base_z)) |maybe_ca| {
         if (maybe_ca) |ca| return ca;
     } else |err| switch (err) {
         error.Untrusted => return error.Untrusted,
         error.OutOfMemory => return error.OutOfMemory,
         error.NameTooLong => return error.NameTooLong,
-        // Re-check under `prep.lock` in case a concurrent creator just wrote `user_ca.pub`
-        // before linking `user_ca`.
+        // Looked at again under `prep.lock`: a creator may be between the two halves, or was stopped
+        // there.
         error.Damaged, error.ReadFailed => {},
         error.Busy, error.EntropyFailed, error.WriteFailed => return err,
     }
 
-    sys.mkdirPrivate(data_z) catch return error.WriteFailed;
-    sys.mkdirPrivate(base_z) catch return error.WriteFailed;
+    try makeBase(&sys.real, data_z, base_z);
     var lock = try clients.takeLock(base_z);
     defer lock.release();
     return ensureCaInBaseLocked(gpa, base_z);
 }
 
+/// Makes the folder the key is kept in, and the data directory when it is not there, each with its
+/// entry on the disk: a stop would take a folder away with a key already given.
+fn makeBase(ops: *const sys.Sys, data: [:0]const u8, base: [:0]const u8) CaError!void {
+    try makeDir(ops, data, std.fs.path.dirname(data) orelse ".");
+    try makeDir(ops, base, data);
+}
+
+/// Makes the directory `path` in `parent` when it is not there. One whose entry could not be flushed
+/// is taken away again, so that the next call makes it anew: the system may have dropped the entry,
+/// and no later flush would write it. The entry of one found is flushed too, for a call before this
+/// one may have stopped before it did; a folder that has long been there refuses no key for that.
+fn makeDir(ops: *const sys.Sys, path: [:0]const u8, parent: []const u8) CaError!void {
+    var parent_buf: sys.PathBuf = undefined;
+    const parent_z = sys.pathZ(&parent_buf, "{s}", .{parent}) catch return error.NameTooLong;
+    if (ops.stat(path)) |_| {
+        ops.flushDir(parent_z) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        return;
+    } else |err| switch (err) {
+        error.NotFound => {},
+        error.NameTooLong => return error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+    }
+    try ops.mkdirPrivate(path);
+    ops.flushDir(parent_z) catch |err| {
+        ops.rmdir(path) catch |rmdir_err| switch (rmdir_err) {
+            // The call already failed and says so.
+            error.WriteFailed => {},
+        };
+        return err;
+    };
+}
+
 /// Loads or creates `{base_dir}/user_ca` + `{base_dir}/user_ca.pub`. Caller MUST hold
-/// `{base_dir}/prep.lock` (as `base_image.ensureReady` does). Never overwrites an existing key.
+/// `{base_dir}/prep.lock` (as `base_image.ensureReady` does).
+///
+/// A private key there is never overwritten by another. It is on the disk before the public half
+/// is made from it, so a stop at any moment leaves none, the private half alone, or both. Found
+/// alone it is written again, for the flush of its name may have failed, and then the public half.
+///
+/// Until a base image is there nothing trusts a public half: one that is alone, or not the private
+/// half's, is replaced. Once one is there its computers trust that key, and it is `Damaged`.
 pub fn ensureCaInBaseLocked(gpa: std.mem.Allocator, base_dir: []const u8) CaError!Ca {
+    return ensureCaOn(gpa, &sys.real, base_dir);
+}
+
+/// `ensureCaInBaseLocked`, on the machine `ops`.
+fn ensureCaOn(gpa: std.mem.Allocator, ops: *const sys.Sys, base_dir: []const u8) CaError!Ca {
     const trimmed = std.mem.trimEnd(u8, base_dir, "/");
     var dir_buf: sys.PathBuf = undefined;
     const dir_z = sys.pathZ(&dir_buf, "{s}", .{trimmed}) catch return error.NameTooLong;
 
-    if (try loadCaInBase(gpa, dir_z)) |ca| return ca;
+    if (loadCaInBase(gpa, ops, dir_z)) |maybe_ca| {
+        if (maybe_ca) |ca| return ca;
+    } else |err| switch (err) {
+        // Halves that do not go together: which of them is there says what can be done.
+        error.Damaged => {},
+        error.Busy, error.Untrusted, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong, error.OutOfMemory => return err,
+    }
 
-    var gen = keygen.generate(gpa, ca_comment) catch |err| switch (err) {
+    const private = try readCaFile(gpa, ops, dir_z, ca_private_name, true);
+    defer if (private) |p| {
+        std.crypto.secureZero(u8, p);
+        gpa.free(p);
+    };
+    const public = try fileThere(ops, dir_z, ca_public_name);
+    if (public and try imageThere(ops, dir_z)) return error.Damaged;
+
+    var gen = if (private) |pem| blk: {
+        var kp = keygen.parsePrivateKey(gpa, pem) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidKey => return error.Damaged,
+        };
+        defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+        var seed = kp.secret_key.seed();
+        defer std.crypto.secureZero(u8, &seed);
+        break :blk keygen.generateFromSeed(gpa, seed, 1, ca_comment);
+    } else keygen.generate(gpa, ca_comment);
+    const made = if (gen) |*g| g else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EntropyFailed, error.IdentityElement => return error.EntropyFailed,
     };
-    defer gen.deinit(gpa);
-
-    var kp = keygen.parsePrivateKey(gpa, gen.private_pem) catch |err| switch (err) {
+    defer made.deinit(gpa);
+    const pem = private orelse made.private_pem;
+    var kp = keygen.parsePrivateKey(gpa, pem) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidKey => return error.EntropyFailed,
     };
     errdefer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+    const public_line = try gpa.dupe(u8, made.public_line);
+    errdefer gpa.free(public_line);
 
-    var pub_path_buf: sys.PathBuf = undefined;
-    const pub_path = sys.pathZ(&pub_path_buf, "{s}/{s}", .{ dir_z, ca_public_name }) catch return error.NameTooLong;
-    const pub_copy = try gpa.dupe(u8, gen.public_line);
-    errdefer gpa.free(pub_copy);
-
-    // Publish public half first, then private half atomically without overwriting (`writeFileNew`).
-    switch (try sys.writeFileNew(dir_z, ca_public_name, gen.public_line)) {
-        .written => {},
-        .kept => return error.Damaged,
-    }
-    errdefer sys.unlink(pub_path) catch |err| switch (err) {
-        // Best-effort cleanup so a failed private key write never leaves an orphaned user_ca.pub.
-        error.WriteFailed => {},
+    try ops.writeFileAtomic(dir_z, ca_private_name, pem);
+    ops.writeFileAtomic(dir_z, ca_public_name, public_line) catch |err| {
+        // Its name may be there and not on the disk: the next call would take the two halves as
+        // they are, and put in an image a key a stop then takes away.
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}/{s}", .{ dir_z, ca_public_name }) catch return err;
+        ops.unlink(path) catch |unlink_err| switch (unlink_err) {
+            // The call already failed and says so.
+            error.WriteFailed => {},
+        };
+        return err;
     };
-    switch (try sys.writeFileNew(dir_z, ca_private_name, gen.private_pem)) {
-        .written => {},
-        .kept => return error.Damaged,
-    }
+    return .{ .keypair = kp, .public_line = public_line };
+}
 
-    return .{ .keypair = kp, .public_line = pub_copy };
+/// Whether anything stands at `name` in `dir`.
+fn fileThere(ops: *const sys.Sys, dir: [:0]const u8, name: []const u8) CaError!bool {
+    return try infoOf(ops, dir, name) != null;
+}
+
+/// Whether a base image is there: its computers trust the public half that was there when it was
+/// made (`drivers/base_image.zig`).
+fn imageThere(ops: *const sys.Sys, dir: [:0]const u8) CaError!bool {
+    const info = try infoOf(ops, dir, "disk.raw") orelse return false;
+    return info.kind != .file or info.size > 0;
+}
+
+fn infoOf(ops: *const sys.Sys, dir: [:0]const u8, name: []const u8) CaError!?sys.Info {
+    var path_buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&path_buf, "{s}/{s}", .{ dir, name }) catch return error.NameTooLong;
+    return ops.stat(path) catch |err| switch (err) {
+        error.NotFound => null,
+        error.NameTooLong => error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => error.ReadFailed,
+    };
 }
 
 /// Signs `subject_pubkey_line` using the server's user CA under `{data_dir}/base/`, creating the
@@ -446,15 +532,15 @@ fn parseValidEd25519Public(line: []const u8) error{InvalidKey}!Ed25519.PublicKey
 /// exists. Returns `error.Damaged` if one half is missing, corrupt, or mismatched, and
 /// `error.Untrusted` if either file is a symlink, not a regular file, another user's, or has
 /// unsafe permissions (`0o077` on private key, `0o022` on public key).
-fn loadCaInBase(gpa: std.mem.Allocator, base_dir: [:0]const u8) CaError!?Ca {
-    const priv_opt = try readCaFile(gpa, base_dir, ca_private_name, true);
+fn loadCaInBase(gpa: std.mem.Allocator, ops: *const sys.Sys, base_dir: [:0]const u8) CaError!?Ca {
+    const priv_opt = try readCaFile(gpa, ops, base_dir, ca_private_name, true);
     var priv_wiped = false;
     defer if (priv_opt) |priv| {
         if (!priv_wiped) std.crypto.secureZero(u8, priv);
         gpa.free(priv);
     };
 
-    const pub_opt = try readCaFile(gpa, base_dir, ca_public_name, false);
+    const pub_opt = try readCaFile(gpa, ops, base_dir, ca_public_name, false);
     var pub_owned = true;
     defer if (pub_owned) {
         if (pub_opt) |pub_bytes| gpa.free(pub_bytes);
@@ -485,25 +571,32 @@ fn loadCaInBase(gpa: std.mem.Allocator, base_dir: [:0]const u8) CaError!?Ca {
     return .{ .keypair = kp, .public_line = normalized };
 }
 
-fn readCaFile(gpa: std.mem.Allocator, dir: [:0]const u8, name: []const u8, private: bool) CaError!?[]u8 {
+/// The bytes of the file `name`, null when none is there. As `sys.readTrustedFile`: a regular file
+/// of this user's that no one else can write, nor read when it is `private`, and never through a
+/// link.
+fn readCaFile(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, name: []const u8, private: bool) CaError!?[]u8 {
+    const there = try infoOf(ops, dir, name) orelse return null;
+    if (there.kind != .file) return error.Untrusted;
     var path_buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&path_buf, "{s}/{s}", .{ dir, name }) catch return error.NameTooLong;
-    const loaded = (sys.readTrustedFile(gpa, path, .{
-        .forbidden_mode = if (private) 0o077 else 0o022,
-        .max_bytes = ca_file_max,
-        .wipe_on_err = private,
-    }) catch |err| return switch (err) {
-        error.NameTooLong => error.NameTooLong,
-        error.NotRegular, error.NotYours, error.ModeForbidden => error.Untrusted,
-        error.TooLarge => error.Damaged,
-        error.ReadFailed => error.ReadFailed,
-        error.OutOfMemory => error.OutOfMemory,
-    }) orelse return null;
-    if (loaded.bytes.len == 0) {
-        gpa.free(loaded.bytes);
-        return error.Damaged;
+    const fd = ops.open(path, .read) catch |err| switch (err) {
+        error.NotFound => return null,
+        error.NameTooLong => return error.NameTooLong,
+        error.OpenFailed, error.AlreadyExists, error.AccessDenied => return error.ReadFailed,
+    };
+    defer ops.close(fd);
+    const info = ops.fstat(fd) catch return error.ReadFailed;
+    if (info.kind != .file or info.uid != ops.geteuid()) return error.Untrusted;
+    if (info.mode & @as(u32, if (private) 0o077 else 0o022) != 0) return error.Untrusted;
+    if (info.size == 0 or info.size > ca_file_max) return error.Damaged;
+    const bytes = try gpa.alloc(u8, @intCast(info.size));
+    errdefer {
+        if (private) std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
     }
-    return loaded.bytes;
+    const n = ops.readFull(fd, bytes) catch return error.ReadFailed;
+    if (n != bytes.len) return error.ReadFailed;
+    return bytes;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -652,13 +745,22 @@ test "ensureCa creates CA once with strict permissions, reuses it, and refuses c
     try testing.expectError(error.Untrusted, ensureCa(gpa, data));
     try sys.chmod(pub_path, 0o600);
 
-    // Missing public half is Damaged and leaves private key intact.
+    // A public half that is not there is made again from the private one, which stays as it was.
     try sys.unlink(pub_path);
-    try testing.expectError(error.Damaged, ensureCa(gpa, data));
+    var third = try ensureCa(gpa, data);
+    defer third.deinit(gpa);
+    try testing.expectEqualStrings(first.public_line, third.public_line);
     const priv_after = try sys.readFileAlloc(gpa, priv_path, ca_file_max);
     defer gpa.free(priv_after);
     try testing.expectEqualStrings(priv_before, priv_after);
-    try testing.expectError(error.NotFound, sys.stat(pub_path));
+    const pub_after = try sys.readFileAlloc(gpa, pub_path, ca_file_max);
+    defer gpa.free(pub_after);
+    try testing.expectEqualStrings(first.public_line, pub_after);
+
+    // From here on there is a base image, whose computers trust a public half.
+    var image_buf: sys.PathBuf = undefined;
+    try writeRawFile(try sys.pathZ(&image_buf, "{s}/base/disk.raw", .{data}), "image", 0o600);
+    try sys.unlink(pub_path);
 
     // Mismatched public key is Damaged.
     var other = try keygen.generateFromSeed(gpa, @splat(0x77), 2, ca_comment);
@@ -861,4 +963,111 @@ test "verifyClientCert rejects tampered signatures, wrong subject, wrong CA, wro
         defer ca1_gen.deinit(gpa);
         try testing.expectError(error.CaMismatch, verifyClientCert(gpa, c, subject.public_line, ca1_gen.public_line));
     }
+}
+
+test "a server is given one signing key, whatever call of making it fails or stops, and is refused none while no image trusts one" {
+    const From = enum { no_folder, folder_not_flushed, nothing, public_alone, private_alone, both, two_keys, image_and_both, image_and_private, image_and_public, image_and_two_keys };
+    const Public = [Ed25519.PublicKey.encoded_length]u8;
+    const dir = "/data/base";
+    const effects = std.enums.values(io.sim_sys.Effect);
+    const Case = struct {
+        var struck: std.atomic.Value(u32) = .init(0);
+
+        /// As `ensureCa`, but for the lock, which is the system's own.
+        fn ask(gpa: std.mem.Allocator, ops: *const sys.Sys, base: [:0]const u8) CaError!Ca {
+            if (loadCaInBase(gpa, ops, base)) |found| {
+                if (found) |ca| return ca;
+            } else |err| if (err != error.Damaged) return err;
+            try makeBase(ops, "/data", base);
+            return ensureCaOn(gpa, ops, base);
+        }
+
+        fn run(idx: usize, gpa: std.mem.Allocator, _: void) anyerror!void {
+            const from = std.enums.values(From)[idx];
+            var mine = try keygen.generateFromSeed(gpa, @splat(0x11), 1, ca_comment);
+            defer mine.deinit(gpa);
+            var other = try keygen.generateFromSeed(gpa, @splat(0x22), 1, ca_comment);
+            defer other.deinit(gpa);
+            for (effects) |effect| for (0..switch (effect) {
+                .fail, .fail_partial, .fail_dropping => 2,
+                // The fault is a stop already.
+                .crash, .crash_after, .torn, .crash_partial, .crash_zero_fill, .crash_out_of_order => 1,
+            }) |turn| {
+                // The machine stops after the calls of one turn, or of the other.
+                var at: u64 = 1;
+                while (true) : (at += 1) {
+                    var sim: io.sim_sys.SimSys = .init(gpa, .{ .seed = at });
+                    defer sim.deinit();
+                    const ops = sim.ops();
+                    switch (from) {
+                        .no_folder => {},
+                        // As a call that stopped, and not the machine, leaves it.
+                        .folder_not_flushed => for ([_][:0]const u8{ "/data", dir }) |path| try ops.mkdirPrivate(path),
+                        else => sim.mkdirDurable(dir),
+                    }
+                    const private = switch (from) {
+                        .private_alone, .both, .two_keys, .image_and_both, .image_and_private, .image_and_two_keys => true,
+                        .no_folder, .folder_not_flushed, .nothing, .public_alone, .image_and_public => false,
+                    };
+                    const public: ?[]const u8 = switch (from) {
+                        .both, .image_and_both, .public_alone, .image_and_public => mine.public_line,
+                        .two_keys, .image_and_two_keys => other.public_line,
+                        .no_folder, .folder_not_flushed, .nothing, .private_alone, .image_and_private => null,
+                    };
+                    const image = switch (from) {
+                        .image_and_both, .image_and_private, .image_and_public, .image_and_two_keys => true,
+                        .no_folder, .folder_not_flushed, .nothing, .public_alone, .private_alone, .both, .two_keys => false,
+                    };
+                    if (private) sim.writeDurable(dir ++ "/" ++ ca_private_name, mine.private_pem);
+                    if (public) |line| sim.writeDurable(dir ++ "/" ++ ca_public_name, line);
+                    if (image) sim.writeDurable(dir ++ "/disk.raw", "image");
+
+                    sim.fault = .{ .at = at, .effect = effect };
+                    // What an image trusts, or a private half says, is the key there is.
+                    // The calls the first two take: a later one only loads what they left.
+                    var two: u64 = 0;
+                    var given: ?Public = if (private) (try parseValidEd25519Public(mine.public_line)).bytes else null;
+                    // Calls one after another, one of them struck. The machine stops after some of them,
+                    // whether they gave a key, which is then there still, or failed.
+                    for (0..3) |call| {
+                        if (call == 2) two = sim.calls;
+                        const before = sim.struck;
+                        if (ask(gpa, &ops, dir)) |made| {
+                            var ca = made;
+                            defer ca.deinit(gpa);
+                            const key = ca.keypair.public_key.bytes;
+                            if (given) |g| try testing.expectEqualSlices(u8, &g, &key);
+                            given = key;
+                            try testing.expectEqualSlices(u8, &key, &(try parseValidEd25519Public(ca.public_line)).bytes);
+                            // The key goes in the first image, and the directory is flushed with it.
+                            if (!image and call == 1) sim.writeDurable(dir ++ "/disk.raw", "image");
+                        } else |err| switch (from) {
+                            // Its computers trust a key whose private half is gone, or is not this one.
+                            .image_and_public, .image_and_two_keys => try testing.expect(err == error.Damaged or (sim.struck and !before)),
+                            else => try testing.expect(sim.struck and !before and (err == error.WriteFailed or err == error.ReadFailed)),
+                        }
+                        if (sim.crashed) sim.restart() else if (call % 2 == turn) {
+                            sim.crashAs(@fromBackingInt(@as(u2, @intCast((at / 2) % 4))));
+                            sim.restart();
+                        }
+                    }
+                    const past_the_last = sim.fault != null or at > two;
+                    sim.fault = null;
+                    switch (from) {
+                        .image_and_public, .image_and_two_keys => {
+                            // Refused each time, and left as they were.
+                            try testing.expectEqualStrings(public.?, sim.contents(dir ++ "/" ++ ca_public_name).?);
+                            try testing.expectError(error.Damaged, ensureCaOn(gpa, &ops, dir));
+                        },
+                        else => try testing.expect(given != null),
+                    }
+                    try sim.expectNoLeaks();
+                    if (past_the_last) break;
+                    _ = struck.fetchAdd(1, .monotonic);
+                }
+            };
+        }
+    };
+    try testdir.runCasesParallel(std.enums.values(From).len, {}, Case.run);
+    try testing.expect(Case.struck.load(.monotonic) > 500);
 }

@@ -589,7 +589,7 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     defer gpa.free(flake);
     const script = nix.buildScriptAlloc(gpa, flake, resolved.nix_version, &lock.content_hash) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FlakeEndsScript => {
+        error.FlakeEndsScript, error.UntrustedNix => {
             report.failure = .script;
             return error.BuildFailed;
         },

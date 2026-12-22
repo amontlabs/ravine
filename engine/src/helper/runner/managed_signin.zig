@@ -4,19 +4,22 @@
 //! - **Links.** The guest's `BROWSER` connects to the Mac's vsock port `browser_port`, which
 //!   libkrun connects to `{computer}/signin.sock`, and writes one `SILK` frame. The link is read
 //!   again here (`signin.browser.decode`) and only a link that reads is sent to the monitors as
-//!   `link_requested`. Nothing is opened here: the engine asks the owner first.
+//!   `link_requested`, and kept until an engine has it (`owed`). Nothing is opened here: the engine
+//!   asks the owner first.
 //! - **Callback ports.** `open_port` binds the link's `redirect_uri` port on the Mac's loopback
 //!   (`signin.listener`), served on a thread of its own until `close_port`. Its one forward goes to
 //!   the same port in the computer through the Mac's vsock port `callback_port`, which libkrun
 //!   connects to the guest's port of the same number: the helper writes `SILC`, the port in two
 //!   bytes, most significant first, then the browser's request, ends its side, and reads the reply
-//!   to its end. No byte of it reaches the browser, which `signin.listener` answers. When the forward is done, `port_finished` goes to the monitors, and again
-//!   when the port closes before one came.
+//!   to its end. No byte of it reaches the browser, which `signin.listener` answers. When the
+//!   forward is done, `port_finished` goes to the monitors, or as the port closes when none came,
+//!   and again each time an engine asks again while the port is still open here.
 
 const std = @import("std");
 const io = @import("io");
 const daemon = @import("helper_daemon");
 const signin = @import("signin");
+const owed = @import("owed.zig");
 const serve = @import("serve.zig");
 
 const c = std.c;
@@ -41,6 +44,8 @@ pub const frame_timeout_ms = 2_000;
 /// The links sent by the guest's `BROWSER`, read off `{computer}/signin.sock`.
 pub const Links = struct {
     server: *serve.Server,
+    /// The links the engine has not said it has.
+    owed: *owed.Links,
     listener: control.Listener,
     frame_timeout_ms: u32 = frame_timeout_ms,
     worker: serve.UnixSocketWorker = undefined,
@@ -79,8 +84,7 @@ pub const Links = struct {
         var got: usize = 0;
         while (got < buf.len) {
             if (signin.browser.decode(buf[0..got])) |d| {
-                l.sent += 1;
-                l.server.push(.{ .link_requested = .{ .url = d.link } });
+                l.send(d.link, began);
                 return;
             } else |err| switch (err) {
                 error.Incomplete => {},
@@ -103,11 +107,18 @@ pub const Links = struct {
             got += more;
         }
         if (signin.browser.decode(buf[0..got])) |d| {
-            l.sent += 1;
-            l.server.push(.{ .link_requested = .{ .url = d.link } });
+            l.send(d.link, began);
         } else |_| {
             l.refused += 1;
         }
+    }
+
+    fn send(l: *Links, url: []const u8, at_ns: u64) void {
+        l.sent += 1;
+        // A frame holds no link longer than one that is kept.
+        var link = owed.Link.init(url, at_ns) orelse return;
+        defer link.forget();
+        l.owed.say(l.server, &link, at_ns);
     }
 };
 
@@ -119,7 +130,7 @@ pub const Port = struct {
     wake: sys.Wake = undefined,
     thread: std.Thread = undefined,
     closing: std.atomic.Value(bool) = .init(false),
-    /// `port_finished` was sent for it.
+    /// Its forward is done, or it closed without one: `port_finished` is sent for it.
     finished: std.atomic.Value(bool) = .init(false),
 
     fn hooks(p: *Port) listener.Hooks {
@@ -258,6 +269,24 @@ pub const Ports = struct {
         port.wake.deinit();
         port.finish();
         p.gpa.destroy(port);
+    }
+
+    /// Says again which of the ports open here are finished: the engine that asked for one may have
+    /// been away as it finished, and takes a port it no longer holds for nothing.
+    pub fn finishedAgain(p: *Ports) void {
+        var ids: [ports_max]u64 = undefined;
+        var n: usize = 0;
+        {
+            p.mutex.lock();
+            defer p.mutex.unlock();
+            for (p.slots) |slot| {
+                const s = slot orelse continue;
+                if (!s.finished.load(.acquire)) continue;
+                ids[n] = s.id;
+                n += 1;
+            }
+        }
+        for (ids[0..n]) |id| p.server.push(.{ .port_finished = .{ .port_id = id } });
     }
 
     pub fn isOpen(p: *Ports, id: u64) bool {

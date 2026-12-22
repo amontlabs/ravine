@@ -1299,9 +1299,9 @@ pub fn World(comptime core_fault: core.Planted) type {
                         if (live_gen == e.helper_gen) exit = .{ .computer = e.computer, .gen = e.helper_gen };
                     }
                 },
-                // A helper holds, spends a yes, ends a hold or is reached again only while it
-                // runs, in a computer that runs.
-                inline .held, .yes_spent, .hold_ended, .helper_listening => |*h| {
+                // A helper holds, spends a yes, ends a hold, is reached again or says that it holds
+                // the computer paused only while it runs, in a computer that runs.
+                inline .held, .yes_spent, .hold_ended, .helper_listening, .computer_paused => |*h| {
                     h.computer = w.running(h.computer, h.helper_gen);
                     h.helper_gen = w.helperGen(h.computer, h.helper_gen);
                     if (w.isDead(h.computer, h.helper_gen)) return;

@@ -2,8 +2,9 @@
 //! `forking-a-computer`, `file-changes-from-outside-v2`): the root of the `storage` module.
 //! `delta.zig` keeps checkpoints as copy-before-write deltas of `disk.raw`; `restore.zig`,
 //! `fork.zig` and `thin.zig` restore, fork and drop them; `observer.zig` reads ext4's journal off
-//! the write hook and says what changed as `matcher.FileFact`s. `storage-sim`
-//! (`engine/sim/storage_sim.zig`) checks the rules of the trial `RavineCheckpoints` on them.
+//! the write hook and says what changed as `matcher.FileFact`s, by the names `names.zig` keeps of
+//! the disk. `storage-sim` (`engine/sim/storage_sim.zig`) checks the rules of the trial
+//! `RavineCheckpoints` on them.
 
 const std = @import("std");
 
@@ -20,7 +21,12 @@ pub const jbd2 = @import("jbd2.zig");
 pub const image = @import("image.zig");
 pub const scrub = @import("scrub.zig");
 pub const scrub_files = @import("scrub_files.zig");
+pub const scrub_names = @import("scrub_names.zig");
+pub const scrub_pem = @import("scrub_pem.zig");
+pub const scrub_sqlite = @import("scrub_sqlite.zig");
+pub const scrub_tokens = @import("scrub_tokens.zig");
 pub const fork = @import("fork.zig");
+pub const names = @import("names.zig");
 pub const observer = @import("observer.zig");
 pub const diskprep = @import("diskprep.zig");
 
@@ -58,7 +64,12 @@ test {
     _ = image;
     _ = scrub;
     _ = scrub_files;
+    _ = scrub_names;
+    _ = scrub_pem;
+    _ = scrub_sqlite;
+    _ = scrub_tokens;
     _ = fork;
+    _ = names;
     _ = observer;
     _ = diskprep;
     _ = @import("fuzz_test.zig");

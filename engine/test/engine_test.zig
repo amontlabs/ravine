@@ -335,8 +335,9 @@ test "a record ahead of the engine's log stops the start" {
 }
 
 test "a saved state of a later or an earlier format is refused by name" {
-    // 2..10 are older formats before v11; 13 is a later format. Format 11 is migrated on load.
-    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 13 }) |format| {
+    // 2..10 are older formats before v11; one past the newest is a later format. Format 11 is
+    // migrated on load, and 12 is the one written with no computer paused for its disk.
+    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, core.codec.state_format_version + 1 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();
@@ -347,7 +348,7 @@ test "a saved state of a later or an earlier format is refused by name" {
         const p = try tmp.sub(&buf, "engine/state.a");
         const bytes = try sys.readFileAlloc(gpa, p, core.codec.state_size_max);
         defer gpa.free(bytes);
-        try std.testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, bytes[8..10], .little));
+        try std.testing.expectEqual(core.codec.state_format_uncaused, std.mem.readInt(u16, bytes[8..10], .little));
         std.mem.writeInt(u16, bytes[8..10], format, .little);
         core.codec.resealState(bytes);
         {
@@ -1303,10 +1304,10 @@ test "Hello.versions negotiates highest shared version across live clients and f
     const refused = try cl8.call(&.{ .ports = .{ .grant = .{ .computer = comp, .first = 5000, .last = 5010 } } });
     try testing.expectEqual(api.Reply{ .refused = .version_unsupported }, refused);
 
-    // 3. Non-overlapping breaking versions ([7], [10]) fail closed with error.VersionUnsupported.
+    // 3. Non-overlapping breaking versions ([7], [11]) fail closed with error.VersionUnsupported.
     try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{7} }));
-    try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{10} }));
-    try testing.expectError(error.VersionUnsupported, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{10} }));
+    try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{11} }));
+    try testing.expectError(error.VersionUnsupported, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{11} }));
 }
 
 test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 while preserving computers, checkpoints, history, and secrets" {
@@ -1350,7 +1351,7 @@ test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 wh
         try sys.writeFileAtomic(try tmp.sub(&pbuf, "engine"), "log", "");
     }
 
-    // Boot Engine on the v11 state file: migrates to v12 and keeps everything intact!
+    // Boot Engine on the v11 state file: migrates to today's format and keeps everything intact!
     {
         const r = try support.Running.start(gpa, opts);
         defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
@@ -1373,8 +1374,87 @@ test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 wh
         var pbuf: sys.PathBuf = undefined;
         const migrated = try sys.readFileAlloc(gpa, try tmp.sub(&pbuf, "engine/state.b"), core.codec.state_size_max);
         defer gpa.free(migrated);
-        try testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, migrated[8..10], .little));
+        try testing.expectEqual(core.codec.state_format_uncaused, std.mem.readInt(u16, migrated[8..10], .little));
     }
+}
+
+test "a computer its helper paused is told with why to a client that knows it, and paused alone, with no reading again, to an older one" {
+    var tmp = try support.TmpDir.make("eng-paused");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+    defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
+
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+    defer cl.close();
+    try testing.expectEqual(@as(u16, 10), cl.negotiatedVersion());
+    const comp = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("work"), .network_mode = .limited } } }))).computer.computer;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = comp } } }));
+    try support.waitIdle(tmp.path());
+
+    const Way = struct { offered: []const u16, version: u16, cause: ?api.PauseCause };
+    const ways = [_]Way{
+        .{ .offered = &.{10}, .version = 10, .cause = .disk_full },
+        .{ .offered = &.{ 8, 9 }, .version = 9, .cause = null },
+        .{ .offered = &.{8}, .version = 8, .cause = null },
+    };
+    var followers: [ways.len]*client_mod.Follower = undefined;
+    for (&followers, ways) |*f, way| {
+        f.* = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = way.offered });
+        try testing.expectEqual(way.version, f.*.negotiatedVersion());
+    }
+    defer for (followers) |f| f.close();
+    const gen = followers[0].view().computers.items[0].helper_gen;
+    try mock.observe(.{ .computer_paused = .{ .computer = comp, .helper_gen = gen, .cause = .disk_full } });
+    for (followers, ways) |f, way| {
+        for (0..40) |_| {
+            switch (try f.poll(200)) {
+                .resynced => return error.TestUnexpectedResult,
+                .events, .none => {},
+            }
+            if (f.view().computers.items[0].state == .paused) break;
+        }
+        try testing.expectEqual(api.ComputerState.paused, f.view().computers.items[0].state);
+        try testing.expectEqual(way.cause, f.view().computers.items[0].pause_cause);
+    }
+
+    // What each reads says the same: the whole state, the list of computers and one of them.
+    for (ways) |way| {
+        const reader = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = way.offered });
+        defer reader.close();
+        const snap = (try reader.snapshot()).ok;
+        defer gpa.destroy(snap);
+        try testing.expectEqual(way.cause, snap.computers.items[0].pause_cause);
+        const list = try reader.readReply(&.{ .computers = .list });
+        defer gpa.destroy(list);
+        try testing.expectEqual(api.ComputerState.paused, list.computers_list.rows.items[0].state);
+        try testing.expectEqual(way.cause, list.computers_list.rows.items[0].pause_cause);
+        const one = try reader.readReply(&.{ .computers = .{ .get = .{ .computer = comp } } });
+        defer gpa.destroy(one);
+        try testing.expectEqual(way.cause, one.computers_get.pause_cause);
+    }
+
+    // An event version 8 has not reaches a client of version 9 as it reaches one of today's.
+    _ = try accepted(try cl.call(&.{ .ports = .{ .grant = .{ .computer = comp, .first = 4000, .last = 4010 } } }));
+    for (followers[0..2]) |f| {
+        for (0..40) |_| {
+            switch (try f.poll(200)) {
+                .resynced => return error.TestUnexpectedResult,
+                .events, .none => {},
+            }
+            if (f.view().port_grants.len == 1) break;
+        }
+        try testing.expectEqual(@as(u16, 1), f.view().port_grants.len);
+    }
+
+    // It is resumed as one you paused, and says no more why it was.
+    _ = try accepted(try cl.call(&.{ .computers = .{ .@"resume" = .{ .computer = comp } } }));
+    try support.waitIdle(tmp.path());
+    const snap = (try cl.snapshot()).ok;
+    defer gpa.destroy(snap);
+    try testing.expectEqual(api.ComputerState.running, snap.computers.items[0].state);
+    try testing.expectEqual(null, snap.computers.items[0].pause_cause);
 }
 
 test "protocol v8 follower stays live without ProtocolViolation across preview port open, state transitions, and close" {
@@ -1452,4 +1532,144 @@ test "protocol v8 follower stays live without ProtocolViolation across preview p
         }
     }
     try testing.expect(saw_open);
+}
+
+/// Reads what the preview `port` asks for: the engine's answer, or its refusal.
+fn previewKey(cl: *client_mod.Client, port: api.PortId) !union(enum) { said: api.PreviewKey, refused: api.ErrorCode } {
+    const r = try cl.readReply(&.{ .ports = .{ .preview_key = .{ .port = port } } });
+    defer gpa.destroy(r);
+    return switch (client_mod.replyAs(.ports_preview_key, r)) {
+        .answer => |said| .{ .said = said.* },
+        .refused => |code| .{ .refused = code },
+        .other => error.TestUnexpectedResult,
+    };
+}
+
+fn expectNoKey(code: api.ErrorCode, cl: *client_mod.Client, port: api.PortId) !void {
+    switch (try previewKey(cl, port)) {
+        .refused => |got| try testing.expectEqual(code, got),
+        .said => return error.TestUnexpectedResult,
+    }
+}
+
+test "an open preview's key is the answer to one read, and is in no list, snapshot, event or file" {
+    var tmp = try support.TmpDir.make("eng-preview-key");
+    defer tmp.remove();
+    const key: []const u8 = &drivers.MockDriver.preview_key;
+    {
+        var mock: drivers.MockDriver = .{};
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+        defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
+        const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+        defer cl.close();
+        const f = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0 });
+        defer f.close();
+        const created = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("web"), .network_mode = .limited } } }));
+        const comp = created.computer.computer;
+        try support.waitIdle(tmp.path());
+        _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = comp } } }));
+        try support.waitIdle(tmp.path());
+        const forward = try accepted(try cl.call(&.{ .ports = .{ .open = .{ .computer = comp, .guest_port = 3000, .kind = .forward } } }));
+        try support.waitIdle(tmp.path());
+
+        // Held, so that the port is read while it opens and while it closes.
+        mock.mutex.lock();
+        mock.mode = .hold;
+        mock.mutex.unlock();
+        const opened = try accepted(try cl.call(&.{ .ports = .{ .open = .{ .computer = comp, .guest_port = 0, .kind = .preview } } }));
+        const port = opened.port.port;
+        try expectNoKey(.operation_under_way, cl, port);
+        try testing.expectEqual(@as(usize, 1), mock.release(.ok));
+        try support.waitIdle(tmp.path());
+        switch (try previewKey(cl, port)) {
+            .said => |said| switch (said) {
+                .key => |*text| try testing.expectEqualStrings(key, text.slice()),
+                .none, .forgotten => return error.TestUnexpectedResult,
+            },
+            .refused => return error.TestUnexpectedResult,
+        }
+        // A forward, a port there is none of, and a client that knows no preview.
+        try expectNoKey(.unknown_port, cl, forward.port.port);
+        try expectNoKey(.unknown_port, cl, @fromBackingInt(999));
+        const cl8 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 7, 8 } });
+        defer cl8.close();
+        try expectNoKey(.unknown_port, cl8, port);
+
+        const list = try cl.readReply(&.{ .ports = .{ .list = .{ .computer = comp } } });
+        defer gpa.destroy(list);
+        try testing.expectEqual(@as(u16, 2), list.ports_list.rows.len);
+        const listed = try io.json.alloc(gpa, api.PortList, &list.ports_list);
+        defer gpa.free(listed);
+        try testing.expect(std.mem.indexOf(u8, listed, key) == null);
+        const snap = (try cl.snapshot()).ok;
+        defer gpa.destroy(snap);
+        try testing.expectEqual(@as(u16, 2), snap.ports.len);
+        // The snapshot as it goes over the socket.
+        const wire = try gpa.alloc(u8, comptime api.maxEncodedSize(client_mod.Projection));
+        defer gpa.free(wire);
+        try testing.expect(std.mem.indexOf(u8, try api.encodeToBuffer(client_mod.Projection, snap, wire), key) == null);
+        for (0..40) |_| {
+            if (f.view().ports.len == 2 and f.view().ports.items[1].state == .open) break;
+            switch (try f.poll(200)) {
+                .events => for (f.applied.items) |*rec| {
+                    const said = try io.json.alloc(gpa, api.EventRecord, rec);
+                    defer gpa.free(said);
+                    try testing.expect(std.mem.indexOf(u8, said, key) == null);
+                },
+                .resynced, .none => {},
+            }
+        } else return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, try api.encodeToBuffer(client_mod.Projection, f.view(), wire), key) == null);
+
+        _ = try accepted(try cl.call(&.{ .ports = .{ .close = .{ .port = port } } }));
+        try expectNoKey(.operation_under_way, cl, port);
+        try testing.expectEqual(@as(usize, 1), mock.release(.ok));
+        try support.waitIdle(tmp.path());
+        try expectNoKey(.unknown_port, cl, port);
+    }
+    var at: sys.PathBuf = undefined;
+    try testing.expect(try support.findInFiles(gpa, tmp.path(), "web", &at) != null);
+    try testing.expectEqual(@as(?[]const u8, null), try support.findInFiles(gpa, tmp.path(), key, &at));
+}
+
+test "a preview with no key, and one whose key the engine forgot, are told apart" {
+    const Case = enum { no_function, none, forgotten };
+    const Says = struct {
+        fn none(_: *anyopaque, _: core.ids.ComputerId, _: core.ids.PortId) api.PreviewKey {
+            return .none;
+        }
+        fn forgotten(_: *anyopaque, _: core.ids.ComputerId, _: core.ids.PortId) api.PreviewKey {
+            return .forgotten;
+        }
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var tmp = try support.TmpDir.make("eng-preview-none");
+        defer tmp.remove();
+        var mock: drivers.MockDriver = .{};
+        var driver = mock.driver();
+        driver.preview_key_fn = switch (case) {
+            .no_function => null,
+            .none => Says.none,
+            .forgotten => Says.forgotten,
+        };
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+        defer r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
+        const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+        defer cl.close();
+        const created = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("web"), .network_mode = .limited } } }));
+        try support.waitIdle(tmp.path());
+        _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = created.computer.computer } } }));
+        try support.waitIdle(tmp.path());
+        const opened = try accepted(try cl.call(&.{ .ports = .{ .open = .{ .computer = created.computer.computer, .guest_port = 0, .kind = .preview } } }));
+        try support.waitIdle(tmp.path());
+        switch (try previewKey(cl, opened.port.port)) {
+            .said => |said| switch (said) {
+                .none => try testing.expect(case != .forgotten),
+                .forgotten => try testing.expect(case == .forgotten),
+                .key => return error.TestUnexpectedResult,
+            },
+            .refused => return error.TestUnexpectedResult,
+        }
+    }
 }

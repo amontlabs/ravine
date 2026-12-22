@@ -43,6 +43,7 @@ struct FakeState: Hashable, Sendable {
         var askRevision: UInt64 = 0
         /// The ports of the Mac the computer is granted, in the order granted.
         var services: [Service] = []
+        var pauseCause: PauseCause? = nil
     }
 
     struct Service: Hashable, Sendable {
@@ -276,6 +277,14 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var secretValuesReceived: [String?] = []
     /// Every call of a client that reached the engine, in order: a read's key, or "action".
     private(set) var callOrder: [String] = []
+    /// What each open preview asks for, by its port, as the engine's driver holds it: a preview not
+    /// in it is `forgotten`. An engine that starts again holds none (`forgetPreviewKeys`).
+    private var previewKeys: [UInt64: PreviewKey] = [:]
+    /// What a preview opened from now on asks for; nil gives each a key of its own.
+    var previewsAsk: PreviewKey?
+    /// The Mac port a preview opened from now on gets, as a preview closed and opened again gets the
+    /// lowest free one; nil gives each another.
+    var previewHostPort: UInt16?
     /// The kind of every operation started, in order.
     private(set) var startedKinds: [OperationKind] = []
 
@@ -877,8 +886,35 @@ final class FakeEngine: @unchecked Sendable {
     }
 
     private func setState(_ c: UInt64, _ s: ComputerState) -> (RavineEventKind, [String: Any]) {
-        if let i = index(c) { state.computers[i].state = s }
-        return (.computerState, ["computer": c, "state": s.rawValue])
+        var cause: PauseCause?
+        if let i = index(c) {
+            state.computers[i].state = s
+            // As the core: kept while an operation may put the pause back, and gone otherwise.
+            if ![.paused, .resuming, .stopping, .restoring].contains(s) { state.computers[i].pauseCause = nil }
+            cause = state.computers[i].pauseCause
+        }
+        return (.computerState, ["computer": c, "state": s.rawValue, "pause_cause": cause.map { $0.rawValue as Any } ?? NSNull()])
+    }
+
+    /// Another client resumed `c`, whether or not this app is connected, and its helper paused it
+    /// again before any client was told of either.
+    func resumedByAnother(_ c: UInt64, thenPaused cause: PauseCause) {
+        locked {
+            guard let i = index(c), state.computers[i].state == .paused, state.computers[i].op == nil else { return }
+            input([setState(c, .running)])
+            state.computers[i].pauseCause = cause
+            input([setState(c, .paused)])
+        }
+    }
+
+    /// The helper of computer `c` paused it for the disk under it, and nobody asked for that. As the
+    /// core, it takes it only of a computer that runs with no operation on it.
+    func pauseForDisk(_ c: UInt64, _ cause: PauseCause) {
+        locked {
+            guard let i = index(c), state.computers[i].state == .running, state.computers[i].op == nil else { return }
+            state.computers[i].pauseCause = cause
+            input([setState(c, .paused)])
+        }
     }
 
     private func tick() -> Int64 {
@@ -1219,7 +1255,8 @@ final class FakeEngine: @unchecked Sendable {
             throw .failed(.portBusy, message: "")
         }
         let p = id()
-        let host = UInt16(40_000 + p % 1000)
+        let host = (kind == .preview ? previewHostPort : nil) ?? UInt16(40_000 + p % 1000)
+        if kind == .preview { previewKeys[p] = previewsAsk ?? .key(Self.previewKey(p)) }
         state.ports.append(.init(id: p, computer: c, guestPort: guest, hostPort: host, kind: kind, state: .opening, grantedBy: grantedBy))
         let opening: (RavineEventKind, [String: Any]) = (.portOpening, [
             "id": p, "computer": c, "guest_port": guest, "host_port": host, "kind": kind.rawValue, "state": "opening",
@@ -1297,11 +1334,27 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// The key of preview `p`: another for each opening.
+    static func previewKey(_ p: UInt64) -> PreviewKeyText { PreviewKeyText(String(format: "%064llx", p))! }
+
+    /// The engine started again: its driver holds no key of a preview opened before.
+    func forgetPreviewKeys() { locked { previewKeys.removeAll() } }
+
+    /// As the engine's `ports.preview_key`. Called with `cond` held.
+    func previewKey(of p: UInt64) throws(RavineError) -> PreviewKey {
+        guard let row = state.ports.first(where: { $0.id == p }), row.kind == .preview else {
+            throw .failed(.unknownPort, message: "unknown_port")
+        }
+        guard row.state == .open else { throw .failed(.operationUnderWay, message: "operation_under_way") }
+        return previewKeys[p] ?? .forgotten
+    }
+
     func closePort(_ p: UInt64) throws(RavineError) -> RavineAcceptedResult {
         guard let i = state.ports.firstIndex(where: { $0.id == p }), state.ports[i].state == .open else {
             throw .failed(.unknownPort, message: "")
         }
         state.ports[i].state = .closing
+        previewKeys[p] = nil
         let c = state.ports[i].computer
         let op = start(.closePort, computer: c, holds: false, after: [(.portState, ["port": p, "state": "closing", "computer": c])]) { e, _ in
             guard let j = e.state.ports.firstIndex(where: { $0.id == p }) else { return [] }
@@ -1837,6 +1890,9 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     }
     func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.closePort(port) }
+    }
+    func portsPreviewKey(port: UInt64) throws(RavineError) -> PreviewKey {
+        try engine.read(self, key: "previewKey:\(port)") { e throws(RavineError) in try e.previewKey(of: port) }
     }
     func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.grantPorts(computer, first, last) }

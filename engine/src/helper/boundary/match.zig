@@ -52,8 +52,6 @@ pub const Set = struct {
     table: scan.Table,
     /// The longest form.
     longest: usize,
-    /// Bytes that can end a partial prefix of length `1..w-1` of any form: O(1) reject in `pending`.
-    pending_bytes: std.StaticBitSet(256),
     /// Each secret's public prefix, as `SecretIn.public` gives it.
     publics: [][]const u8 = &.{},
 
@@ -123,15 +121,7 @@ pub const Set = struct {
             return err;
         };
         for (secrets, publics) |sec, *p| p.* = if (sec.public.len <= 32) sec.public else "";
-        var pending_bytes: std.StaticBitSet(256) = .empty;
-        for (all) |f| {
-            const limit = switch (options.mode) {
-                .runs => f.text.len - 1,
-                .whole => w - 1,
-            };
-            for (f.text[0..limit]) |b| pending_bytes.set(b);
-        }
-        return .{ .mode = options.mode, .w = @intCast(w), .builts = builts, .forms = all, .table = table, .longest = longest, .pending_bytes = pending_bytes, .publics = publics };
+        return .{ .mode = options.mode, .w = @intCast(w), .builts = builts, .forms = all, .table = table, .longest = longest, .publics = publics };
     }
 
     /// The length of the public prefix to record with a removal of `form` at `offset` that
@@ -234,6 +224,22 @@ pub const Matcher = struct {
         std.debug.assert(verifiers.len >= set.forms.len);
         for (verifiers) |*v| v.* = .{};
         return .{ .set = set, .verifiers = verifiers[0..set.forms.len] };
+    }
+
+    /// Goes on from where `from` is, a search for the same set.
+    pub fn follow(m: *Matcher, from: *const Matcher) void {
+        const verifiers = m.verifiers;
+        m.* = from.*;
+        m.verifiers = verifiers;
+        @memcpy(verifiers, from.verifiers);
+    }
+
+    /// Whether every match this search finds from here on, `other` finds too, its stream being the
+    /// same from here on.
+    pub fn goesOnAs(m: *const Matcher, other: *const Matcher) bool {
+        for (m.verifiers) |v| if (v.active) return false;
+        return std.mem.eql(u8, m.tail[0..m.tail_len], other.tail[0..other.tail_len]) and
+            std.mem.eql(u32, m.trail[0..m.trail_len], other.trail[0..other.trail_len]);
     }
 
     /// Takes the next bytes of the stream, and tells `sink` what they complete:
@@ -406,32 +412,6 @@ pub const Matcher = struct {
         }
         return from;
     }
-
-    /// Whether the stream so far ends with what could be the start of a match. When it does not,
-    /// no match can cover any byte taken so far.
-    pub fn pending(m: *const Matcher) bool {
-        const set = m.set;
-        const w: usize = set.w;
-        if (isWhole(set.mode)) {
-            for (m.verifiers) |v| {
-                if (v.active) return true;
-            }
-        }
-        if (m.tail_len == 0 or !set.pending_bytes.isSet(m.tail[m.tail_len - 1])) return false;
-        var k: usize = 1;
-        while (k <= m.tail_len) : (k += 1) {
-            const suffix = m.tail[m.tail_len - k .. m.tail_len];
-            for (set.forms) |f| {
-                switch (set.mode) {
-                    // A window that starts with these `k` bytes: they lie in the form with `w - k`
-                    // more bytes after them.
-                    .runs => if (std.mem.find(u8, f.text[0 .. f.text.len - (w - k)], suffix) != null) return true,
-                    .whole => if (std.mem.eql(u8, f.text[0..k], suffix)) return true,
-                }
-            }
-        }
-        return false;
-    }
 };
 
 const testing = std.testing;
@@ -572,31 +552,5 @@ test "base64 at every alignment and in both alphabets, cut anywhere, decodes to 
             try codec.Decoder.decode(dec[0..n], out[0..text.len]);
             try testing.expectEqualSlices(u8, want[0..n], dec[0..n]);
         }
-    }
-}
-
-test "pending says whether the end of the stream could still grow into a match" {
-    const value = "0123456789abcdefghijklmnopqrstuv";
-    const mask_ = "********************************".*;
-    const secrets = [_]SecretIn{.{ .value = value, .mask = &mask_ }};
-    inline for (.{ Mode.runs, Mode.whole }) |mode| {
-        var set = try Set.init(testing.allocator, &secrets, .{ .mode = mode });
-        defer set.deinit(testing.allocator);
-        var vs: [8]Verifier = undefined;
-        var m = Matcher.init(&set, &vs);
-        var out: [64]u8 = undefined;
-        var p: Patch = .{ .set = &set, .out = &out };
-        m.feed("{\"a\":1}\n", &p);
-        try testing.expect(!m.pending());
-        m.feed("x 0123", &p);
-        try testing.expect(m.pending());
-        m.feed("!", &p);
-        try testing.expect(!m.pending());
-        // The end of the value is the start of nothing.
-        m.feed("stuv", &p);
-        try testing.expect(!m.pending());
-        // A part from the middle starts a run, and starts no whole value.
-        m.feed(" ghij", &p);
-        try testing.expectEqual(mode == .runs, m.pending());
     }
 }

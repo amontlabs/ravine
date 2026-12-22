@@ -106,7 +106,7 @@ enum RecordLineWords {
         case .service, .serviceCall, .headerSet, .headerRemoved: return service(line)
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
-             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .hostReconnected:
+             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached:
             return boundary(line, on: host)
         }
     }
@@ -230,12 +230,27 @@ enum RecordLineWords {
         switch line.kind {
         case .gap:
             if let missing = f["missing"]?.whole ?? f["dropped"]?.whole {
-                return "\(WorkbenchFormat.number(missing)) \(missing == 1 ? "line" : "lines") missing from the record"
+                let lines: RecordPhrase = "\(WorkbenchFormat.number(missing)) \(missing == 1 ? "line" : "lines")"
+                // Said by a start that found the record incomplete. Lines after the lost ones are
+                // counted too, whole or not, and so are those the same start then writes again.
+                func lost(_ why: RecordPhrase) -> RecordPhrase {
+                    lines + (missing == 1 ? " was" : " were") + " lost here because part of the record " + why
+                        + ". Ravine wrote again what it still knew."
+                }
+                switch f["cause"]?.stringValue {
+                case "not_on_disk": return lost("never reached the disk")
+                case "changed": return lost("was changed or taken away on the disk")
+                default: return lines + " missing from the record"
+                }
             }
             guard let after = f["after"]?.whole else { return nil }
             return "Lines missing from the record after a source's line \(WorkbenchFormat.number(after))"
                 + why(f["cause"]?.stringValue)
-        case .diskGap: return "Changes on the disk may be missing" + why(f["reason"]?.stringValue)
+        case .diskGap:
+            guard line.isLoss else {
+                return "The computer's disk was left with changes in its log; they were written in place at its start"
+            }
+            return "Changes on the disk may be missing" + why(f["reason"]?.stringValue)
         case .silence:
             guard let after = f["after"]?.whole else { return "A source said nothing for longer than it should" }
             return "A source said nothing after its line \(WorkbenchFormat.number(after)) for longer than it should"
@@ -344,7 +359,9 @@ enum RecordLineWords {
             case nil: return nil
             }
         case .yesSpent: return "Your yes was used by the request it allows"
+        case .yesNotKept: return "Your yes was not used: it stays for the same request"
         case .hostReconnected: return host.map { "Connected to \($0) again" }
+        case .hostNotReached: return host.map { "Did not reach \($0)\(reason)" }
         default: return nil
         }
     }
@@ -377,7 +394,11 @@ enum RecordLineWords {
             if let verdict = text("verdict") {
                 out = out + " \(["allow": "allowed", "deny": "denied"][verdict] ?? plain(verdict))"
             }
-            if text("by") == "you" {
+            // A call refused whatever the rules say was not refused by the rule, or the person, that
+            // let it go on: the reason says what did.
+            if text("verdict") == "refused", let why = text("why") {
+                out = out + ", \(plain(why))"
+            } else if text("by") == "you" {
                 out = out + " by you"
             } else if let rule = text("rule") {
                 out = out + " by \(name: rule)"

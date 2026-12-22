@@ -42,7 +42,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":9,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":10,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -949,7 +949,7 @@ fn readActionBytes(
     };
 }
 
-/// Writes every page of a paged read as `{"v":9,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":10,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -969,7 +969,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":9,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":10,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -1200,7 +1200,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
             e.owes_resync = true;
         },
         .events => |n| {
-            o.events_json = jsonBufWith(@as([]const api.EventRecord, f.applied.items), writeRecords) catch |err| switch (err) {
+            o.events_json = eventsJson(e.where, f.applied.items) catch |err| switch (err) {
                 // The events were applied and cannot be handed out: the caller is told to read
                 // the whole state again, never left without them.
                 error.OutOfMemory => {
@@ -1216,15 +1216,39 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":9,"events":[...]}`.
-fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
+const Told = struct { records: []const api.EventRecord, ignored: []const u64 };
+
+/// What a follow hands out of `records`, with the imports among them that copied a folder Git
+/// ignores: the engine's driver leaves that beside the computer (`io.import_notes`), where only a
+/// program of the same machine reads it.
+fn eventsJson(where: Where, records: []const api.EventRecord) error{OutOfMemory}!RavineBuf {
+    var ignored: std.ArrayList(u64) = .empty;
+    defer ignored.deinit(g.gpa);
+    switch (where) {
+        .ssh => {},
+        .local => |data| for (records) |*r| {
+            const line = client_mod.eventCase("files_imported", &r.event) orelse continue;
+            const notes = try io.import_notes.read(g.gpa, data, line);
+            defer notes.deinit(g.gpa);
+            if (notes.ignored) try ignored.append(g.gpa, @backingInt(line.op));
+        },
+    }
+    return jsonBufWith(Told{ .records = records, .ignored = ignored.items }, writeRecords);
+}
+
+/// `{"v":10,"events":[...]}`, and `"ignored_folders_copied":[...]` when there is one.
+fn writeRecords(jw: *json.Stringify, told: Told) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(json.form_version);
     try jw.objectField("events");
     try jw.beginArray();
-    for (records) |*r| try json.write(jw, api.EventRecord, r);
+    for (told.records) |*r| try json.write(jw, api.EventRecord, r);
     try jw.endArray();
+    if (told.ignored.len > 0) {
+        try jw.objectField("ignored_folders_copied");
+        try jw.write(told.ignored);
+    }
     try jw.endObject();
 }
 
@@ -1637,6 +1661,10 @@ pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf
     return readActionJson(h, out, .ports, .list, &.{ .computer = recordOf(computer) });
 }
 
+pub export fn ravine_ports_preview_key(h: RavineClient, port: u64, out: ?*RavineBuf) RavineStatus {
+    return readActionJson(h, out, .ports, .preview_key, &.{ .port = idOf(api.PortId, port) });
+}
+
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const k = std.enums.fromInt(api.PortKind, kind) orelse return refused(.invalid_input);
@@ -1980,6 +2008,14 @@ pub export fn ravine_extension_files_check(manifest_path: RavineStr, manifest_js
         .file = refused_file.file(),
         .about = refused_file.text(&buf, std.fs.path.basename(path)),
     });
+}
+
+pub export fn ravine_record_disk_gap_is_loss(reason: RavineStr, out_loss: ?*bool) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_loss orelse return looseArg(gpa, "out_loss is NULL");
+    o.* = true;
+    o.* = api.StoredKind.diskGapIsLoss(strOf(reason) orelse return looseArg(gpa, "reason"));
+    return ok();
 }
 
 pub export fn ravine_extension_refusal_about(manifest_path: RavineStr, manifest_json: RavineStr, reason: RavineStr, field: RavineStr, out_text: ?*RavineBuf) RavineStatus {
@@ -2811,7 +2847,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":9,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":10,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

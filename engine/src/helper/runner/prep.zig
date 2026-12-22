@@ -74,9 +74,9 @@ const Prep = struct {
         const p: *Prep = @ptrCast(@alignCast(ctx));
         return switch (cmd.*) {
             .stop => if (p.stop()) .ok else .{ .err = .{ .code = .failed } },
-            // A prep boot holds no request.
-            .ping, .ask_again => .ok,
-            .status => .{ .status = .{ .generation = 0, .phase = if (p.stop_asked.load(.acquire)) .exited else .booted, .policy_epoch = 0 } },
+            // A prep boot holds no request, and says nothing by itself.
+            .ping, .ask_again, .numbered, .taken => .ok,
+            .status, .status_why => .{ .status = .{ .generation = 0, .phase = if (p.stop_asked.load(.acquire)) .exited else .booted, .policy_epoch = 0 } },
             .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .pause, .@"resume", .checkpoint, .fork, .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .connect, .lifeline, .register_launch, .answer => .{ .err = .{ .code = .refused } },
         };
     }

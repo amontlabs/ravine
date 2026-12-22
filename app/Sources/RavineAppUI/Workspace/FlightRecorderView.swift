@@ -69,7 +69,7 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
         case .control, .gap, .diskGap, .silence, .report, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network:
             return .control
         }
     }
@@ -122,7 +122,7 @@ enum WorkspaceRecordText {
         case .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             parts.append("\(line.kind.rawValue)")
         default: break
         }
@@ -217,11 +217,11 @@ enum WorkbenchRecordFormatter {
         case .fileChange: return DesignCopy.KindLabel.fileChange
         case .hostReached: return DesignCopy.KindLabel.hostReached
         case .report: return DesignCopy.KindLabel.report
-        case .gap, .diskGap, .silence: return DesignCopy.KindLabel.gap
+        case .gap, .diskGap, .silence: return row.line.isLoss ? DesignCopy.KindLabel.gap : DesignCopy.KindLabel.control
         case .control, .event, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved: return DesignCopy.KindLabel.control
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved: return DesignCopy.KindLabel.control
         }
     }
 
@@ -358,7 +358,7 @@ enum WorkbenchRecordFormatter {
                 switch f["state"]?.stringValue {
                 // A resume and a restore end in this state too.
                 case "running": return "Running"
-                case "paused": return "Paused"
+                case "paused": return DesignCopy.StateWord.paused(f["pause_cause"]?.stringValue.flatMap(PauseCause.init(rawValue:)))
                 case "stopped": return "Stopped"
                 case let state?: return state.replacingOccurrences(of: "_", with: " ").capitalized
                 default: return WorkspaceRecordText.summary(line, on: host)
@@ -421,7 +421,7 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             let text = controlText(line, on: host, port: port)
             return text == words.text ? words : "\(text)"
         case .report: return reportPhrase(line, on: host) + " unverified report"
@@ -571,7 +571,7 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             appendWords(controlText(line, on: host, port: port))
             if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
                 // The call's own words already say "by you".

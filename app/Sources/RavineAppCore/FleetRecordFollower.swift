@@ -10,6 +10,8 @@ public struct FleetComputerSummary: Equatable, Sendable, Identifiable {
     public let recentRefusedCount: Int
     public let hasRecentGap: Bool
     public let hasVerifyFailure: Bool
+    /// Why it is paused, when nobody asked for it.
+    public var pauseCause: PauseCause? = nil
 }
 
 public struct FleetSummary: Equatable, Sendable {

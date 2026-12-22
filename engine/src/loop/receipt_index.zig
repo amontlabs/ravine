@@ -9,6 +9,7 @@
 //! reader (`recorder.Scope.walk`), and read as a receipt reads it (`receipts.parseLines`).
 
 const std = @import("std");
+const io = @import("io");
 const recorder = @import("recorder");
 const receipts = @import("receipts");
 
@@ -32,8 +33,11 @@ pub const Hosts = struct {
 
     pub const Host = struct {
         key: []u8,
-        /// A line holds its name as text, and not only as the list of its bytes.
-        as_text: bool,
+        /// The first line that names it.
+        at: u64,
+        /// The first line that holds its name as text, null when every one holds only the list of
+        /// its bytes.
+        text_at: ?u64,
     };
 
     pub fn deinit(self: *Hosts, gpa: std.mem.Allocator) void {
@@ -50,21 +54,44 @@ pub const Hosts = struct {
         return null;
     }
 
-    /// Keeps `host` when it is new and there is room.
-    fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8, as_text: bool) error{OutOfMemory}!void {
+    /// Keeps `host`, which line `at` names, when it is new and there is room.
+    fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8, at: u64, as_text: bool) error{OutOfMemory}!void {
+        const text_at = if (as_text) at else null;
         if (self.find(host)) |h| {
-            h.as_text = h.as_text or as_text;
+            h.text_at = h.text_at orelse text_at;
             return;
         }
         if (self.items.items.len >= hosts_max) return;
         try self.items.ensureUnusedCapacity(gpa, 1);
-        self.items.appendAssumeCapacity(.{ .key = try gpa.dupe(u8, host), .as_text = as_text });
+        self.items.appendAssumeCapacity(.{ .key = try gpa.dupe(u8, host), .at = at, .text_at = text_at });
+    }
+
+    /// Forgets what the lines after `last` say.
+    fn keepTo(self: *Hosts, gpa: std.mem.Allocator, last: u64) void {
+        while (self.items.items.len > 0) {
+            const h = self.items.items[self.items.items.len - 1];
+            if (h.at <= last) break;
+            gpa.free(h.key);
+            self.items.items.len -= 1;
+        }
+        for (self.items.items) |*h| if (h.text_at) |at| if (at > last) {
+            h.text_at = null;
+        };
     }
 };
+
+/// A checkpoint the record shows the computer went back to: its number, and its line's.
+pub const Restored = struct { checkpoint: u64, at: u64 };
 
 pub const Index = struct {
     /// The index holds what lines 1 to `upto` say.
     upto: u64 = 0,
+    /// Those of them that were durable when they were read, lines 1 to `durable`: a scope that goes
+    /// back keeps them.
+    durable: u64 = 0,
+    /// The times the scope had gone back when it was read (`recorder.Scope.backs`): lines the index
+    /// read after `durable` may since be others.
+    backs: u64 = 0,
     /// The checkpoints taken, oldest first.
     taken: std.ArrayList(Taken) = .empty,
     /// The first fact `computer_added` the engine wrote, if the record holds one.
@@ -72,25 +99,32 @@ pub const Index = struct {
     /// The time of the record's first line.
     first_time_ns: ?i64 = null,
     /// A line that does not read as a receipt reads a line: every read of the checkpoints and
-    /// receipts of the record is refused, as when it was read whole. A line once read and checked
-    /// never changes, so neither does this.
+    /// receipts of the record is refused, as when it was read whole. It is the line after `upto`,
+    /// and stays so while the scope does not go back (`backs`).
     unreadable: bool = false,
-    restored_at: u64 = 0,
-    restored_to: ?u64 = null,
+    /// The checkpoints the computer went back to, oldest first.
+    restored: std.ArrayList(Restored) = .empty,
     /// The hosts the computer reached, and those the boundary refused it.
     seen: Hosts = .{},
     denied: Hosts = .{},
 
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         self.taken.deinit(gpa);
+        self.restored.deinit(gpa);
         self.seen.deinit(gpa);
         self.denied.deinit(gpa);
         self.* = .{};
     }
 
     /// Reads the lines of `scope` the index does not hold yet. A read that fails part way keeps
-    /// the lines read before it, each whole.
+    /// the lines read before it, each whole. Of a scope that went back since, the lines that were
+    /// not durable are read again.
     pub fn refresh(self: *Index, gpa: std.mem.Allocator, scope: *const recorder.Scope) recorder.QueryError!void {
+        if (scope.backs != self.backs) {
+            self.keepTo(gpa, self.durable);
+            self.backs = scope.backs;
+        }
+        defer self.durable = @min(self.upto, scope.mark.next_seq - 1);
         if (self.unreadable) return;
         const head = scope.head() orelse return;
         if (head.seq <= self.upto) return;
@@ -98,6 +132,26 @@ pub const Index = struct {
         defer arena.deinit();
         var reader: Reader = .{ .gpa = gpa, .arena = &arena, .index = self };
         try scope.walk(gpa, self.upto + 1, .{}, &reader, Reader.take);
+    }
+
+    /// Forgets what the lines after `last` say.
+    fn keepTo(self: *Index, gpa: std.mem.Allocator, last: u64) void {
+        while (self.taken.getLastOrNull()) |t| {
+            if (t.at.seq <= last) break;
+            self.taken.items.len -= 1;
+        }
+        while (self.restored.getLastOrNull()) |r| {
+            if (r.at <= last) break;
+            self.restored.items.len -= 1;
+        }
+        if (self.added) |at| if (at.seq > last) {
+            self.added = null;
+        };
+        if (last == 0) self.first_time_ns = null;
+        self.seen.keepTo(gpa, last);
+        self.denied.keepTo(gpa, last);
+        self.unreadable = false;
+        self.upto = last;
     }
 
     /// The checkpoint `checkpoint` among those taken, the first if the record shows it twice.
@@ -133,6 +187,7 @@ const Reader = struct {
         _ = r.arena.reset(.retain_capacity);
         // Room for the line's checkpoint first: a line read is noted whole, or not at all.
         try index.taken.ensureUnusedCapacity(r.gpa, 1);
+        try index.restored.ensureUnusedCapacity(r.gpa, 1);
         const lines = receipts.parseLines(r.arena.allocator(), line.bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged => {
@@ -161,17 +216,17 @@ const Reader = struct {
                         return false;
                     },
                 } else if (index.taken.getLastOrNull()) |previous| previous.checkpoint else null;
+                const restored = index.restored.getLastOrNull();
                 index.taken.appendAssumeCapacity(.{
                     .checkpoint = checkpoint,
                     .time_ns = l.time_ns,
                     .at = line.at,
                     .parent = parent,
-                    .restored_at = if (parent != null and parent == index.restored_to) index.restored_at else 0,
+                    .restored_at = if (restored) |last| (if (parent == last.checkpoint) last.at else 0) else 0,
                     .has_cutoffs = receipts.Cutoffs.of(l).len > 0,
                 });
             } else {
-                index.restored_at = line.at.seq;
-                index.restored_to = checkpoint;
+                index.restored.appendAssumeCapacity(.{ .checkpoint = checkpoint, .at = line.at.seq });
             }
         }
         if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
@@ -179,7 +234,7 @@ const Reader = struct {
             var name_buf: std.ArrayList(u8) = .empty;
             if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
                 const list = if (deniedLine(l)) &index.denied else &index.seen;
-                try list.note(r.gpa, host, receipts.strField(l.object, "host") != null);
+                try list.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null);
             }
         }
         if (index.first_time_ns == null) index.first_time_ns = l.time_ns;
@@ -205,4 +260,171 @@ pub fn takenMark(l: *const receipts.Line) bool {
         .bool => |b| b,
         .null, .integer, .float, .number_string, .string, .array, .object => false,
     };
+}
+test "a checkpoint whose line was taken back is listed once, where its line then is" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try recorder.Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    var index: Index = .{};
+    defer index.deinit(gpa);
+    const Fields = struct {
+        checkpoint: ?u64,
+
+        pub fn writeFields(f: @This(), jw: *io.json.Stringify) io.json.Error!void {
+            if (f.checkpoint) |c| {
+                try jw.objectField("checkpoint");
+                try jw.write(c);
+                try jw.objectField("taken");
+                try jw.write(true);
+            }
+        }
+    };
+    const at = 1_764_288_000_000_000_000;
+    try scope.append(at, "computer_added", .{ .engine_event = .{ .seq = 1, .history = 1 } }, Fields{ .checkpoint = null });
+    try scope.commit();
+    // Read while its line waits for a flush, which then fails.
+    try scope.append(at, "computer_checkpoint", .{ .engine_event = .{ .seq = 2, .history = 1 } }, Fields{ .checkpoint = 7 });
+    try index.refresh(gpa, &scope);
+    try std.testing.expectEqual(@as(u64, 2), index.taken.items[index.takenOf(7).?].at.seq);
+    sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail_dropping };
+    try std.testing.expectError(error.WriteFailed, scope.commit());
+    try index.refresh(gpa, &scope);
+    try std.testing.expectEqual(@as(usize, 0), index.taken.items.len);
+    // Another source's line comes first, then the checkpoint's again.
+    try scope.append(at, "gap", .{ .outside_fact = .recorder }, Fields{ .checkpoint = null });
+    try scope.append(at, "computer_checkpoint", .{ .engine_event = .{ .seq = 2, .history = 1 } }, Fields{ .checkpoint = 7 });
+    try scope.commit();
+    try index.refresh(gpa, &scope);
+    try std.testing.expectEqual(@as(usize, 1), index.taken.items.len);
+    try std.testing.expectEqual(@as(u64, 3), index.taken.items[0].at.seq);
+    try std.testing.expectEqual(@as(u64, 1), index.added.?.seq);
+}
+
+/// A line's own fields, as JSON without its braces.
+const RawText = struct {
+    text: []const u8,
+
+    pub fn writeFields(f: RawText, jw: *io.json.Stringify) io.json.Error!void {
+        var it = std.mem.tokenizeScalar(u8, f.text, ';');
+        while (it.next()) |field| {
+            const at = std.mem.indexOfScalar(u8, field, '=').?;
+            try jw.objectField(field[0..at]);
+            try jw.print("{s}", .{field[at + 1 ..]});
+        }
+    }
+};
+
+test "a scope that went back is read on from its last durable line, not again from its start" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try recorder.Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    var index: Index = .{};
+    defer index.deinit(gpa);
+    const at = 1_764_288_000_000_000_000;
+    const text: [1000]u8 = @splat('x');
+    // Twenty blocks and more.
+    for (0..20 * recorder.block_size / text.len) |_| try scope.append(at, "gap", .{ .outside_fact = .recorder }, RawText{ .text = "note=\"" ++ text ++ "\"" });
+    try scope.commit();
+    try index.refresh(gpa, &scope);
+    const whole = index.upto;
+    // A disk that stays broken: each try of a source ends in a failed flush, and a read follows.
+    for (0..5) |_| {
+        try scope.append(at, "computer_checkpoint", .{ .engine_event = .{ .seq = 1, .history = 1 } }, RawText{ .text = "checkpoint=7;taken=true" });
+        try index.refresh(gpa, &scope);
+        try std.testing.expectEqual(@as(usize, 1), index.taken.items.len);
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail };
+        try std.testing.expectError(error.WriteFailed, scope.commit());
+        const before = sim.op_calls.get(.pread);
+        try index.refresh(gpa, &scope);
+        try std.testing.expectEqual(@as(usize, 0), index.taken.items.len);
+        try std.testing.expectEqual(whole, index.upto);
+        try std.testing.expectEqual(before, sim.op_calls.get(.pread));
+    }
+}
+
+test "an index of a scope that goes back holds what one made afresh does" {
+    const gpa = std.testing.allocator;
+    const at = 1_764_288_000_000_000_000;
+    const Case = struct { kind: []const u8, text: []const u8, engine: bool = true };
+    // The hosts are named as text in some lines and as the list of their bytes in others.
+    const cases = [_]Case{
+        .{ .kind = "computer_added", .text = "computer_id=1" },
+        .{ .kind = "computer_checkpoint", .text = "checkpoint=1;taken=true" },
+        .{ .kind = "computer_checkpoint", .text = "checkpoint=2;taken=true;parent=1" },
+        .{ .kind = "computer_checkpoint", .text = "checkpoint=3;taken=true;parent=2" },
+        .{ .kind = "computer_checkpoint", .text = "checkpoint=1;taken=false" },
+        .{ .kind = "computer_checkpoint", .text = "checkpoint=2;taken=false" },
+        .{ .kind = "computer_state", .text = "running=true" },
+        .{ .kind = "host_reached", .text = "host=\"a\"", .engine = false },
+        .{ .kind = "host_reached", .text = "host=[97]", .engine = false },
+        .{ .kind = "host_reached", .text = "host=[98]", .engine = false },
+        .{ .kind = "host_reached", .text = "host=\"b\";way=\"refused\"", .engine = false },
+        .{ .kind = "host_reached", .text = "host=[98];denied=true", .engine = false },
+        // A number no checkpoint has: the record does not read past it.
+        .{ .kind = "computer_checkpoint", .text = "checkpoint=4;taken=true;parent=0" },
+    };
+    const same = struct {
+        fn hosts(want: *const Hosts, got: *const Hosts) !void {
+            try std.testing.expectEqual(want.items.items.len, got.items.items.len);
+            for (want.items.items, got.items.items) |w, g| {
+                try std.testing.expectEqualStrings(w.key, g.key);
+                try std.testing.expectEqual(w.at, g.at);
+                try std.testing.expectEqual(w.text_at, g.text_at);
+            }
+        }
+    };
+    var went_back: u64 = 0;
+    var unreadable: u64 = 0;
+    for (0..300) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const r = prng.random();
+        var sim: io.sim_sys.SimSys = .init(gpa, .{ .seed = seed });
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        var scope = try recorder.Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        var index: Index = .{};
+        defer index.deinit(gpa);
+        for (0..40) |step| {
+            switch (r.uintLessThan(u32, 8)) {
+                0 => try scope.commit(),
+                1 => if (scope.dirty) {
+                    sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail };
+                    try std.testing.expectError(error.WriteFailed, scope.commit());
+                    went_back += 1;
+                },
+                else => {
+                    // The line that does not read is a rare one.
+                    const c = cases[r.uintLessThan(usize, if (r.uintLessThan(u32, 8) == 0) cases.len else cases.len - 1)];
+                    const source: recorder.Source = if (c.engine) .{ .engine_event = .{ .seq = step + 1, .history = 1 } } else .{ .outside_fact = .boundary };
+                    try scope.append(at + @as(i64, @intCast(step)), c.kind, source, RawText{ .text = c.text });
+                },
+            }
+            if (r.boolean()) continue;
+            try index.refresh(gpa, &scope);
+            var fresh: Index = .{};
+            defer fresh.deinit(gpa);
+            try fresh.refresh(gpa, &scope);
+            try std.testing.expectEqual(fresh.upto, index.upto);
+            try std.testing.expectEqual(fresh.unreadable, index.unreadable);
+            try std.testing.expectEqual(fresh.first_time_ns, index.first_time_ns);
+            try std.testing.expectEqual(fresh.added, index.added);
+            try std.testing.expectEqualSlices(Restored, fresh.restored.items, index.restored.items);
+            try std.testing.expectEqual(fresh.taken.items.len, index.taken.items.len);
+            for (fresh.taken.items, index.taken.items) |want, got| try std.testing.expectEqual(want, got);
+            try same.hosts(&fresh.seen, &index.seen);
+            try same.hosts(&fresh.denied, &index.denied);
+            unreadable += @intFromBool(index.unreadable);
+        }
+    }
+    try std.testing.expect(went_back > 300 and unreadable > 30);
 }

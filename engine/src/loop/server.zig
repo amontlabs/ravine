@@ -1425,6 +1425,11 @@ pub const Engine = struct {
         const raw: input.Raw = switch (pending) {
             .driver => |d| .{ .driver = d },
             .observation => |o| .{ .observation = o },
+            .said => |s| {
+                // Told only once it is in the log: an engine that dies before is told it again.
+                if (try self.rt.fromHelper(s.observation, s.said, DriverSink{ .engine = self })) self.opts.driver.taken(s.said);
+                return;
+            },
         };
         try self.rt.fromDriver(raw, DriverSink{ .engine = self });
     }
@@ -1512,7 +1517,8 @@ pub const Engine = struct {
                 .events => {
                     const records = self.batch.constSlice();
                     if (records.len == 0) return;
-                    if (c.negotiated_version < api.version) {
+                    // Version 9 has every event of today's, one of them with less in it.
+                    if (c.negotiated_version == 8) {
                         for (records) |*r| {
                             if (!self.eventIsV8ForState(st, r)) {
                                 // A v9-only event (including .port_state / .port_closed of a
@@ -1532,8 +1538,13 @@ pub const Engine = struct {
                             // `n` is at most the message's capacity.
                             error.Full => break,
                         };
-                        if (c.negotiated_version == 8) {
-                            const body = api.encodeEventsV8(&msg, self.out_buf[api.header_size..]) catch |err| switch (err) {
+                        const older: ?(api.EncodeError![]u8) = switch (c.negotiated_version) {
+                            8 => api.encodeEventsV8(&msg, self.out_buf[api.header_size..]),
+                            9 => api.encodeEventsV9(&msg, self.out_buf[api.header_size..]),
+                            else => null,
+                        };
+                        if (older) |encoded| {
+                            const body = encoded catch |err| switch (err) {
                                 error.NoSpace => return self.closeConn(c),
                             };
                             self.queue(c, socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .events, 0, 0, &socket.no_nonce, body.len));
@@ -1615,10 +1626,11 @@ pub const Engine = struct {
                     error.OutOfMemory => return self.closeOutOfMemory(c),
                 };
                 defer self.gpa.free(buf);
-                const bytes = (if (c.negotiated_version == 8)
-                    core.codec.encodeProjectionV8(self.projection, buf)
-                else
-                    api.encodeToBuffer(core.projection.Projection, self.projection, buf)) catch |err| switch (err) {
+                const bytes = (switch (c.negotiated_version) {
+                    8 => core.codec.encodeProjectionV8(self.projection, buf),
+                    9 => core.codec.encodeProjectionV9(self.projection, buf),
+                    else => api.encodeToBuffer(core.projection.Projection, self.projection, buf),
+                }) catch |err| switch (err) {
                     error.NoSpace => return self.closeOutOfMemory(c),
                 };
                 self.sendChunked(c, msg, .state, bytes);
@@ -1639,8 +1651,13 @@ pub const Engine = struct {
     }
 
     fn sendReply(self: *Engine, c: *Conn, msg: *const socket.Message) void {
-        if (c.negotiated_version == 8) {
-            const body = api.encodeReplyBodyV8(self.reply, self.out_buf[api.header_size..]) catch |err| switch (err) {
+        const older: ?(api.EncodeError![]u8) = switch (c.negotiated_version) {
+            8 => api.encodeReplyBodyV8(self.reply, self.out_buf[api.header_size..]),
+            9 => api.encodeReplyBodyV9(self.reply, self.out_buf[api.header_size..]),
+            else => null,
+        };
+        if (older) |encoded| {
+            const body = encoded catch |err| switch (err) {
                 error.NoSpace => return self.closeConn(c),
             };
             self.queue(c, socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .reply, msg.header.session, msg.header.number, &socket.no_nonce, body.len));
@@ -1816,6 +1833,22 @@ pub const Engine = struct {
                     appendByComputer(&list.rows, st.ports.constSlice(), f.computer);
                     appendByComputer(&list.listeners, st.listeners.constSlice(), f.computer);
                     appendByComputer(&list.grants, st.port_grants.constSlice(), f.computer);
+                    return .reply;
+                },
+                .preview_key => |r| {
+                    const i = indexOf(&st.ports, r.port) orelse return self.refuse(.unknown_port);
+                    const row = &st.ports.items[i];
+                    switch (row.kind) {
+                        // A client of protocol v8 is told of no preview.
+                        .preview => if (negotiated_version == 8) return self.refuse(.unknown_port),
+                        .oneshot_callback, .forward => return self.refuse(.unknown_port),
+                    }
+                    switch (row.state) {
+                        .open => {},
+                        .opening, .closing => return self.refuse(.operation_under_way),
+                    }
+                    const d = &self.opts.driver;
+                    self.reply.* = .{ .read = .{ .ports_preview_key = if (d.preview_key_fn) |of| of(d.ctx, row.computer, row.id) else .none } };
                     return .reply;
                 },
             },
@@ -2848,7 +2881,7 @@ pub const Engine = struct {
                 // A host recorded before a secret whose value it holds was added: refused, as a
                 // page of the record that holds it is. One that no line holds as plain text is
                 // shown with the value taken out, as that page shows it.
-                if (host.as_text and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
+                if (host.text_at != null and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
                 name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
                 const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
                 if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
@@ -4118,6 +4151,7 @@ fn summaryOf(row: *const api.ComputerRow, driver: drivers.Driver) api.ComputerSu
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
         .services = row.services,
+        .pause_cause = row.pause_cause,
     };
 }
 
@@ -4348,7 +4382,7 @@ fn labelOf(l: *const receipts.Line) ?api.Label {
 /// The protocol's kind of a fact line, or null for a line that is not one of a receipt's facts.
 fn factKind(l: *const receipts.Line) ?api.FactKind {
     if (!l.is_fact) return null;
-    return switch (recorder.kindIndex(false, l.kind)) {
+    return switch (receipts.kindOf(l).queryKind(false)) {
         .model_call => .model_call,
         .tool_call => .tool_call,
         .file_change => .file_change,
@@ -6507,7 +6541,7 @@ test "the index takes a checkpoint, goes back to one, and finds a computer's fir
     try std.testing.expectEqual(@as(?u64, null), only.parent);
     try std.testing.expectEqual(@as(u64, 0), only.restored_at);
     try std.testing.expectEqual(@as(?recorder.Located, null), p.index.added);
-    try std.testing.expectEqual(@as(?u64, null), p.index.restored_to);
+    try std.testing.expectEqual(@as(usize, 0), p.index.restored.items.len);
     // The engine's own `computer_added` line is the computer's first.
     try scope.append(t, "computer_added", engineSource(e), RawFields{ .text = "computer_id=80" });
     try scope.commit();
@@ -6874,6 +6908,229 @@ fn silences(e: *Engine) !usize {
     defer out.deinit(std.testing.allocator);
     _ = try e.rt.recording.existingScope(1).?.query(std.testing.allocator, .{}, &out);
     return std.mem.count(u8, out.items, "\"kind\":\"silence\"");
+}
+
+/// A helper's end of one link to the record's socket, sending for one source of one computer, the
+/// engine on a simulated machine.
+const TestLink = struct {
+    fd: sys.Fd,
+    computer: u64,
+    origin: recorder.counts.Origin,
+
+    fn open(e: *Engine, path: [:0]const u8, computer: u64, origin: recorder.counts.Origin) !TestLink {
+        const l: TestLink = .{ .fd = try socket.connect(path), .computer = computer, .origin = origin };
+        errdefer socket.close(l.fd);
+        try socket.setNonBlocking(l.fd);
+        try turn(e);
+        return l;
+    }
+
+    /// One turn of the engine's loop, for the record's links.
+    fn turn(e: *Engine) !void {
+        var fds: [record_server.conns_max + 1]socket.PollFd = undefined;
+        const n = e.records.fillPoll(&fds);
+        _ = try socket.pollMany(fds[0..n], 0);
+        e.records.onPoll(fds[0..n], e.now_ns);
+    }
+
+    /// Sends `f`, has the engine take it, and returns what it answers: null for nothing.
+    fn send(l: *const TestLink, e: *Engine, f: recorder.counts.Frame) !?recorder.counts.Reply {
+        var buf: [512]u8 = undefined;
+        const body = try recorder.counts.encode(buf[record_server.envelope_size..], f);
+        std.mem.writeInt(u32, buf[0..4], @intCast(8 + 2 + body.len), .little);
+        std.mem.writeInt(u64, buf[4..12], l.computer, .little);
+        buf[12] = switch (l.origin) {
+            .outside_fact => 0,
+            .inside_report => 1,
+        };
+        buf[13] = switch (l.origin) {
+            .outside_fact => |who| @backingInt(who),
+            .inside_report => |who| @backingInt(who),
+        };
+        const all = buf[0 .. record_server.envelope_size + body.len];
+        try std.testing.expectEqual(all.len, try socket.sendSome(l.fd, all));
+        try turn(e);
+        return l.take();
+    }
+
+    /// The next answer; null when none waits. `LinkClosed` when the engine closed the link.
+    fn take(l: *const TestLink) !?recorder.counts.Reply {
+        var got: [record_server.reply_size]u8 = undefined;
+        const n = try socket.recvSome(l.fd, &got) orelse return null;
+        if (n == 0) return error.LinkClosed;
+        try std.testing.expectEqual(got.len, n);
+        const a = std.mem.readInt(u64, got[15..23], .little);
+        const b = std.mem.readInt(u64, got[23..31], .little);
+        const d = std.mem.readInt(u64, got[31..39], .little);
+        return .{ .origin = l.origin, .what = switch (got[14]) {
+            1 => .{ .welcome = .{ .count = a, .last_held = b, .process = d } },
+            2 => .{ .ack = .{ .count = a, .last = b } },
+            3 => .{ .ended = .{ .count = a, .last = b } },
+            4 => .{ .stale = .{ .count = a } },
+            else => return error.TestUnexpectedResult,
+        } };
+    }
+
+    fn line(l: *const TestLink, e: *Engine, count: u64, n: u64) !?recorder.counts.Reply {
+        var buf: [64]u8 = undefined;
+        return l.send(e, .{ .line = .{ .count = count, .n = n, .kind = "host_reached", .fields = try std.fmt.bufPrint(&buf, "{{\"host\":\"h{d}.org\"}}", .{n}) } });
+    }
+
+    fn hello(l: *const TestLink, e: *Engine, resume_count: ?u64) !?recorder.counts.Reply {
+        return l.send(e, .{ .hello = .{ .process = 9, .version = 1, .resume_count = resume_count } });
+    }
+};
+
+/// How often each of the numbers 1 to `n` of `count` is in the record of `computer`, no gap
+/// among them.
+fn expectEachOnce(e: *Engine, computer: u64, count: u64, n: u64) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    const scope = e.rt.recording.existingScope(computer).?;
+    try std.testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+    _ = try scope.query(std.testing.allocator, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.items, "\"kind\":\"gap\""));
+    for (1..n + 1) |k| {
+        var buf: [96]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, try std.fmt.bufPrint(&buf, "\"kind\":\"host_reached\",\"count\":{{\"id\":{d},\"n\":{d}}}", .{ count, k })));
+    }
+}
+
+test "a flush of a record that fails closes the links of that computer's sources and no other's, and what they send again is there once" {
+    const gpa = std.testing.allocator;
+    // Whether the record then goes on by itself, or refuses its sources until a start.
+    for ([_]bool{ false, true }) |refuses| for ([_]io.sim_sys.Effect{ .fail, .fail_dropping }) |effect| {
+        var dir = try io.testdir.make();
+        defer dir.remove();
+        var path_buf: [sys.path_max]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/record.sock", .{dir.path()}, 0);
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        e.records = try record_server.Server.open(gpa, path, e.recordTarget(), 60_000, 60_000);
+        defer e.records.close();
+        for ([_][]const u8{ "main", "second" }) |name| {
+            try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(name), .network_mode = .limited } } });
+        }
+        const boundary = try TestLink.open(e, path, 1, .{ .outside_fact = .boundary });
+        defer socket.close(boundary.fd);
+        const tap = try TestLink.open(e, path, 1, .{ .outside_fact = .disk_tap });
+        defer socket.close(tap.fd);
+        const other = try TestLink.open(e, path, 2, .{ .outside_fact = .boundary });
+        defer socket.close(other.fd);
+        for ([_]*const TestLink{ &boundary, &tap, &other }, [_]u64{ 1, 2, 1 }) |l, count| {
+            try std.testing.expectEqual(count, (try l.hello(e, null)).?.what.welcome.count);
+            try std.testing.expectEqual(@as(u64, 1), (try l.line(e, count, 1)).?.what.ack.last);
+        }
+        (try e.rt.recording.countsFor(1)).log.refuses = refuses;
+        // The next flush is of the line, and not of the header of another segment.
+        e.rt.recording.existingScope(1).?.segment_size_max = recorder.segment_size_max_default;
+
+        sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = effect };
+        try std.testing.expectError(error.LinkClosed, boundary.line(e, 1, 2));
+        try std.testing.expect(sim.struck);
+        try std.testing.expectError(error.LinkClosed, tap.take());
+        try std.testing.expectEqual(@as(?recorder.counts.Reply, null), try other.take());
+        try std.testing.expectEqual(@as(u64, 2), (try other.line(e, 1, 2)).?.what.ack.last);
+
+        const again = try TestLink.open(e, path, 1, .{ .outside_fact = .boundary });
+        defer socket.close(again.fd);
+        try std.testing.expectEqual(@as(u64, 1), (try again.hello(e, 1)).?.what.welcome.last_held);
+        if (refuses) {
+            try std.testing.expectError(error.LinkClosed, again.line(e, 1, 2));
+            // What the engine itself writes of the computer is written, and the engine goes on.
+            const before = e.rt.recording.existingScope(1).?.head().?.seq;
+            try h.run(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+            try std.testing.expect(e.rt.recording.existingScope(1).?.head().?.seq > before);
+        } else {
+            try std.testing.expectEqual(@as(u64, 2), (try again.line(e, 1, 2)).?.what.ack.last);
+        }
+
+        // The machine stops, and the engine starts again: its sources take their counts up.
+        sim.crash();
+        sim.restart();
+        e.dropIndexes();
+        e.rt.close(.crash);
+        try e.rt.open(gpa, &ops, .{ .data = "/data", .segment_size_max = 700 });
+        const held: u64 = if (refuses) 1 else 2;
+        for ([_]u64{ 1, 2 }, [_]u64{ held, 2 }) |computer, last| {
+            const l = try TestLink.open(e, path, computer, .{ .outside_fact = .boundary });
+            defer socket.close(l.fd);
+            try std.testing.expectEqual(last, (try l.hello(e, 1)).?.what.welcome.last_held);
+            for (last + 1..4) |n| try std.testing.expectEqual(n, (try l.line(e, 1, n)).?.what.ack.last);
+            try expectEachOnce(e, computer, 1, 3);
+            if (computer == 1) try expectEachOnce(e, 1, 2, 1);
+        }
+    };
+}
+
+test "a source that ended its count and lost the answer hears that it ended when it asks again, on another link or after a start" {
+    const gpa = std.testing.allocator;
+    var dir = try io.testdir.make();
+    defer dir.remove();
+    var path_buf: [sys.path_max]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/record.sock", .{dir.path()}, 0);
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.records = try record_server.Server.open(gpa, path, e.recordTarget(), 60_000, 60_000);
+    defer e.records.close();
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    {
+        const l = try TestLink.open(e, path, 1, boundary);
+        defer socket.close(l.fd);
+        _ = try l.hello(e, null);
+        for (1..4) |n| _ = try l.line(e, 1, n);
+        // The answer is on its way when the link goes.
+        try std.testing.expectEqual(@as(u64, 3), (try l.send(e, .{ .end = .{ .count = 1, .last = 3 } })).?.what.ended.last);
+    }
+    try TestLink.turn(e);
+    for ([_]bool{ false, true }) |start| {
+        if (start) {
+            sim.crash();
+            sim.restart();
+            e.dropIndexes();
+            e.rt.close(.crash);
+            try e.rt.open(gpa, &ops, .{ .data = "/data", .segment_size_max = 700 });
+        }
+        const before = if (e.rt.recording.existingScope(1).?.head()) |head| head.seq else 0;
+        const l = try TestLink.open(e, path, 1, boundary);
+        defer socket.close(l.fd);
+        try std.testing.expectEqual(@as(u64, 3), (try l.hello(e, 1)).?.what.ended.last);
+        // Another process, and a count nobody ended, are told nothing of it.
+        try std.testing.expectEqual(@as(u64, 1), (try l.send(e, .{ .hello = .{ .process = 10, .version = 1, .resume_count = 1 } })).?.what.stale.count);
+        try std.testing.expectEqual(@as(u64, 7), (try l.hello(e, 7)).?.what.stale.count);
+        try std.testing.expectEqual(before, e.rt.recording.existingScope(1).?.head().?.seq);
+    }
+    try expectEachOnce(e, 1, 1, 3);
+
+    // A count the recorder closed itself is not one that ended: its source may hold more of it.
+    {
+        const l = try TestLink.open(e, path, 1, boundary);
+        defer socket.close(l.fd);
+        const count = (try l.hello(e, null)).?.what.welcome.count;
+        _ = try l.line(e, count, 1);
+        // A number it already holds.
+        _ = try l.line(e, count, 1);
+        try std.testing.expectEqual(count, (try l.hello(e, count)).?.what.stale.count);
+    }
 }
 
 test "the rows of a diff go with the client that reads it, whichever page it leaves at, and not with another" {
@@ -8207,8 +8464,8 @@ test "hello negotiates highest shared version in Hello.versions, enforces negoti
         try std.testing.expectEqual(@as(u16, 9), w.version);
     }
 
-    // Case 3: non-overlapping [7] or [10] fails closed with ErrorMsg.version_unsupported.
-    for ([_]u16{ 7, 10 }) |bad_ver| {
+    // Case 3: non-overlapping [7] or [11] fails closed with ErrorMsg.version_unsupported.
+    for ([_]u16{ 7, 11 }) |bad_ver| {
         var fds: [2]sys.Fd = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
         defer sys.close(fds[1]);

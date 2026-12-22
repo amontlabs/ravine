@@ -1,15 +1,22 @@
 //! The fork's scrub as a fuzz target (`fuzz-untrusted-parsers`): its journal replay, its walk of
 //! directories, inodes and the orphan list, its punch of free blocks and its token overwrite all
 //! read bytes the guest wrote. Any bytes laid over a formatted disk take the scrub to an answer,
-//! with no crash or hang; when it says the disk is scrubbed, no token is left on it.
+//! with no crash or hang; when it says the disk is scrubbed, no token is left on it but in a block
+//! of names, where one can start in a name and read on past it, and a second scrub changes nothing.
 //!
 //! An input is the bytes, and eight bytes: which block of the disk they start at, and how they
 //! are laid.
+//!
+//! The second target lays them over a database, its log or its journal, in memory: the scrub ends, a
+//! second one changes nothing, and each byte it changed is a zero or part of a checksum.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
+const ext4 = @import("ext4.zig");
 const image = @import("image.zig");
 const scrub = @import("scrub.zig");
+const sqlite = @import("scrub_sqlite.zig");
+const make = @import("scrub_sqlite_test.zig");
 const Smith = std.testing.Smith;
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -33,12 +40,16 @@ fn entry(list: *std.ArrayList([]const u8), data: []const u8, knob: u64) error{Ou
     try list.append(gpa, out);
 }
 
-/// A formatted disk holding a token in a file, and committed transactions that go round the end
+/// A formatted disk holding a token in a file, which links lead to, and committed transactions that go round the end
 /// of the journal and wait for their replay.
 fn seed() ![]u8 {
     const disk = try gpa.alloc(u8, blocks * bs);
     try image.format(disk, true);
     try image.makeFile(disk, 11, 30, image.root_block, "login.json", token ++ "v1abc");
+    // The scrub looks for logins under `/root`, through a link held in its inode and one in a block.
+    try image.makeDir(disk, 12, 37, image.root_ino, image.root_block, "root");
+    try image.makeLink(disk, 13, 37, ".codex", ".", 0);
+    try image.makeLink(disk, 14, 37, "auth.json", "/root/.codex/.codex/.codex/.codex/.codex/.codex/.codex/../login.json", 38);
     const logical = try gpa.dupe(u8, disk);
     defer gpa.free(logical);
     var touched: std.ArrayList(u64) = .empty;
@@ -70,7 +81,53 @@ fn fuzzScrub(_: void, smith: *Smith) anyerror!void {
     defer s.close(h);
     try s.pwrite(h, disk, 0);
     scrub.scrub(gpa, s, h, &.{token}) catch return;
-    try testing.expect(!scrub.holdsToken(sim.contents("fork.tmp") orelse "", &.{token}));
+    try expectScrubbed(&sim, s, h);
+}
+
+/// That the disk just scrubbed holds no token, but in the blocks of names, and that a second scrub
+/// finds nothing to change.
+fn expectScrubbed(sim: *io_mod.SimStorageIo, s: io_mod.StorageIo, h: io_mod.Handle) !void {
+    const out = try gpa.dupe(u8, sim.contents("fork.tmp") orelse return error.TestUnexpectedResult);
+    defer gpa.free(out);
+    const named = blocksOfNames(s, h, out) catch |err| switch (err) {
+        // The bytes put a token over the superblock's magic, which went with it: no fork mounts it.
+        error.NotExt4 => return,
+        else => |e| return e,
+    };
+    for (0..blocks) |b| {
+        if (!named.isSet(b)) try testing.expect(!scrub.holdsToken(out[b * bs ..][0..bs], &.{token}));
+    }
+    scrub.scrub(gpa, s, h, &.{token}) catch return;
+    try testing.expectEqualSlices(u8, out, sim.contents("fork.tmp") orelse "");
+}
+
+/// The blocks of the inode table, and those of folders, targets and attributes.
+fn blocksOfNames(s: io_mod.StorageIo, h: io_mod.Handle, disk: []const u8) !std.StaticBitSet(blocks) {
+    var named: std.StaticBitSet(blocks) = .empty;
+    var from: ext4.IoBlockReader = .{ .s = s, .h = h, .blocks = blocks };
+    var geo = try ext4.Geo.parse(gpa, disk[1024..2048], from.reader());
+    defer geo.deinit(gpa);
+    for (1..geo.inodes_count + 1) |i| {
+        const loc = try geo.inodeLoc(@intCast(i));
+        const bytes = disk[@intCast(loc.block * bs + loc.off)..][0..geo.inode_size];
+        named.set(@intCast(loc.block));
+        const inode = try ext4.Inode.parse(bytes);
+        const attributes = ext4.le32(bytes, 104);
+        if (attributes < blocks) named.set(attributes);
+        switch (inode.kind()) {
+            .dir, .link => {},
+            .file, .other => continue,
+        }
+        if (inode.flags & ext4.extents_flag == 0) {
+            for (0..15) |k| if (ext4.le32(&inode.iblock, 4 * k) < blocks) named.set(ext4.le32(&inode.iblock, 4 * k));
+            continue;
+        }
+        var exts: [16]ext4.Extent = undefined;
+        var tree: [16]u64 = undefined;
+        const got = ext4.extents(&geo, &inode, from.reader(), &exts, &tree) catch continue;
+        for (exts[0..got.extents]) |e| named.setRangeValue(.{ .start = @intCast(e.pblk), .end = @intCast(e.pblk + e.len) }, true);
+    }
+    return named;
 }
 
 test "fuzz the fork's scrub" {
@@ -93,6 +150,9 @@ test "fuzz the fork's scrub" {
     defer gpa.free(sb);
     std.mem.writeInt(u32, sb[1024 + 0xE8 ..][0..4], 11, .little);
     try entry(&corpus, sb, 0);
+    // The folder that holds the links, and the target held in a block, which leads to itself.
+    try entry(&corpus, disk[37 * bs ..][0..bs], 37);
+    try entry(&corpus, "/root/auth.json/../auth.json", 38);
     try testing.fuzz({}, fuzzScrub, .{ .corpus = corpus.items });
 }
 
@@ -111,4 +171,171 @@ test "a journal shorter than its inode is replayed and punched whole" {
     try scrub.scrub(gpa, s, h, &.{"NOT-THE-TOKEN"});
     const out = sim.contents("fork.tmp") orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.allEqual(u8, out[(image.journal_block + 12) * bs ..][0 .. 4 * bs], 0));
+}
+
+/// A database of small pages, the log of its commits and the journal of the last of them.
+const Files = struct {
+    database: []const u8,
+    log: []const u8,
+    journal: []const u8,
+
+    fn build(a: std.mem.Allocator) !Files {
+        var prng = std.Random.DefaultPrng.init(3);
+        const r = prng.random();
+        var secrets: make.Secrets = .{ .a = a, .r = r };
+        const states = try make.growing(a, r, &secrets, .{ .page = 512, .maps = true, .spare = 4, .deleted = 3 }, 24, 6);
+        var wal = try make.Log.start(a, 512, true, 5);
+        for (states[2..], states[1 .. states.len - 1]) |is, was| try wal.commit(was, is, true);
+        return .{ .database = states[1], .log = wal.out.items, .journal = try make.journalOf(a, 512, states[0], states[1], 5) };
+    }
+};
+
+/// How the bytes are laid: in one piece, or eight by eight at places the knob picks.
+fn lay(file: []u8, data: []const u8, knob: u64) void {
+    if (knob & 4 == 0) {
+        const at = (knob >> 8) % file.len;
+        const n = @min(data.len, file.len - at);
+        @memcpy(file[@intCast(at)..][0..n], data[0..n]);
+        return;
+    }
+    var prng = std.Random.DefaultPrng.init(knob);
+    var rest = data;
+    while (rest.len > 0) {
+        const at = prng.random().uintLessThan(usize, file.len);
+        const n = @min(rest.len, 8, file.len - at);
+        @memcpy(file[at..][0..n], rest[0..n]);
+        rest = rest[n..];
+    }
+}
+
+/// Writes the checksums that a guest would, which knows them: SQLite and the scrub read on past what
+/// was laid.
+fn seal(file: []u8, is_log: bool) void {
+    const page: usize = make.get32(file, if (is_log) 8 else 24);
+    if (page < 512 or page > 65536) return;
+    if (is_log) {
+        const big = file[3] & 1 != 0;
+        var sum = make.Log.sumOf(.{ 0, 0 }, file[0..24], big);
+        for (sum, 0..) |v, i| make.put32(file, 24 + 4 * i, v);
+        var at: usize = 32;
+        while (at + 24 + page <= file.len) : (at += 24 + page) {
+            @memcpy(file[at + 8 ..][0..8], file[16..24]);
+            sum = make.Log.sumOf(sum, file[at..][0..8], big);
+            sum = make.Log.sumOf(sum, file[at + 24 ..][0..page], big);
+            for (sum, 0..) |v, i| make.put32(file, at + 16 + 4 * i, v);
+        }
+        return;
+    }
+    const sector: usize = make.get32(file, 20);
+    if (sector < 32 or sector > 65536) return;
+    var at = sector;
+    while (at + 8 + page <= file.len) : (at += 8 + page) {
+        var sum = make.get32(file, 12);
+        var k = page - 200;
+        while (k > 0) : (k -|= 200) sum +%= file[at + 4 + k];
+        make.put32(file, at + 4 + page, sum);
+    }
+}
+
+fn fuzzDatabase(_: void, smith: *Smith) anyerror!void {
+    var buf: [2048]u8 = undefined;
+    const in = take(smith, &buf);
+    try scrubLaid(in.data, in.knob);
+}
+
+/// The two lowest bits of the knob pick the file the bytes land in, and whether the log or the journal
+/// is there, and the fourth gives that one checksums that hold.
+fn scrubLaid(data: []const u8, knob: u64) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const from: Files = try .build(a);
+    const beside = if (knob & 1 == 0) from.log else from.journal;
+    const laid = [2][]u8{ try a.dupe(u8, from.database), try a.dupe(u8, beside) };
+    lay(laid[@intCast(knob >> 1 & 1)], data, knob);
+    if (knob & 8 != 0) seal(laid[1], knob & 1 == 0);
+    var held = [2]make.Memory{ try .of(a, laid[0]), try .of(a, laid[1]) };
+    try scrubPair(&held, knob & 1 == 0);
+    // The checksums are in the log's frames and at the end of each of the journal's pages.
+    var sums: std.DynamicBitSetUnmanaged = try .initEmpty(a, held[1].blocks.len);
+    if (knob & 1 == 0) {
+        const page = make.get32(laid[1], 8);
+        var at: usize = 32;
+        while (page > 0 and at + 24 <= laid[1].len) : (at += 24 + @as(usize, page)) sums.setRangeValue(.{ .start = at + 16, .end = at + 24 }, true);
+    } else {
+        const sector = @max(make.get32(laid[1], 20), 1);
+        const page = make.get32(laid[1], 24);
+        var at: usize = sector;
+        while (std.math.isPowerOfTwo(sector) and at + 4 + page + 4 <= laid[1].len) {
+            sums.setRangeValue(.{ .start = at + 4 + page, .end = at + 8 + page }, true);
+            at += 8 + @as(usize, page);
+            const head = std.mem.alignForward(usize, at, sector);
+            if (head + 28 <= laid[1].len and sqlite.Journal.isStart(laid[1][head..])) at = head + sector;
+        }
+    }
+    for (laid, held, 0..) |was, is, i| {
+        for (was, is.blocks[0..was.len], 0..) |x, y, k| {
+            if (x != y and y != 0 and !(i == 1 and sums.isSet(k))) return error.TestUnexpectedResult;
+        }
+        try testing.expect(std.mem.allEqual(u8, is.blocks[was.len..], 0));
+    }
+    const once = [2][]const u8{ try a.dupe(u8, held[0].blocks), try a.dupe(u8, held[1].blocks) };
+    try scrubPair(&held, knob & 1 == 0);
+    for (once, held) |x, y| try testing.expect(std.mem.eql(u8, x, y.blocks));
+}
+
+fn scrubPair(held: *[2]make.Memory, is_log: bool) !void {
+    const room = try sqlite.Room.create(gpa);
+    defer gpa.destroy(room);
+    var files = [2]sqlite.File{ held[0].file(), held[1].file() };
+    var group: sqlite.Group = .{};
+    const start = held[1].blocks[0..sqlite.magic.len];
+    if (std.mem.startsWith(u8, held[0].blocks, sqlite.magic)) group.database = &files[0];
+    if (is_log and sqlite.Log.isStart(start)) group.log = &files[1];
+    if (!is_log and (sqlite.Journal.isStart(held[1].blocks) or sqlite.Journal.isBlank(held[1].blocks))) group.journal = &files[1];
+    if (group.database == null and group.log == null and group.journal == null) return;
+    switch (try sqlite.scrub(gpa, room, &scrub.login_token_prefixes, group, true)) {
+        .read => {},
+        .plain => |h| try sqlite.seal(room, &h),
+    }
+}
+
+test "fuzz the scrub of a database, its log and its journal" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const from: Files = try .build(arena.allocator());
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (corpus.items) |e| gpa.free(e);
+        corpus.deinit(gpa);
+    }
+    // The files as they are, a page of each laid over another, and a header of ones.
+    try entry(&corpus, "", 0);
+    try entry(&corpus, "", 1);
+    try entry(&corpus, from.database[512..1536], 512 * 5 << 8);
+    try entry(&corpus, from.log[32..600], (32 + 536 * 3) << 8 | 2);
+    try entry(&corpus, from.journal[512..1024], (512 + 520 * 2) << 8 | 3);
+    try entry(&corpus, &@as([24]u8, @splat(0xFF)), 28 << 8 | 1);
+    try entry(&corpus, &@as([64]u8, @splat(1)), 7 << 8 | 4);
+    // The same bytes in a log and a journal whose checksums hold.
+    try entry(&corpus, from.database[512..1536], (32 + 536 * 3) << 8 | 10);
+    try entry(&corpus, &@as([64]u8, @splat(1)), 7 << 8 | 15);
+    // A file that leaves 8 bytes of each page free, below a log that leaves none.
+    try entry(&corpus, &.{8}, 20 << 8);
+    try testing.fuzz({}, fuzzDatabase, .{ .corpus = corpus.items });
+}
+
+test "random bytes over a database, its log and its journal" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    for (0..200) |_| {
+        var data: [600]u8 = undefined;
+        const n = r.uintLessThan(usize, data.len);
+        r.bytes(data[0..n]);
+        // Small numbers name pages and places that are there.
+        if (r.boolean()) for (data[0..n], 0..) |*c, i| {
+            c.* = if (i % 4 == 3) c.* % 64 else if (i % 4 == 2) c.* % 2 else 0;
+        };
+        try scrubLaid(data[0..n], r.int(u64));
+    }
 }

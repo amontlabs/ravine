@@ -26,7 +26,9 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 9: a computer's listening ports are
+/// The protocol version this definition describes. Version 10: a computer its helper paused for its
+/// disk says so (`ComputerRow.pause_cause`), and it may go from running to paused with no pause of
+/// yours. Version 9: a computer's listening ports are
 /// reported (`listeners_changed`), a port is opened as a forward or as the computer's preview
 /// (`ports.open`), and ports are pre-granted and revoked by range (`ports.grant`,
 /// `ports.revoke`); a port's row says who granted it. Version 8: you may grant a computer a channel
@@ -46,10 +48,10 @@ pub const limits_profile = @import("build_options").limits_profile;
 /// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
-pub const version: u16 = 9;
+pub const version: u16 = 10;
 /// The versions a reader of this build accepts, oldest first. Any other is refused with
 /// `version_unsupported`.
-pub const versions_read = [_]u16{ 8, 9 };
+pub const versions_read = [_]u16{ 8, 9, 10 };
 
 /// The highest protocol version present in both `offered` and `versions_read`, or null when the
 /// two sets do not overlap.
@@ -366,6 +368,7 @@ pub const TextKind = enum {
     service_name,
     field_key,
     field_value,
+    preview_key,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -565,6 +568,9 @@ pub const ComputerState = enum(u8) {
     /// deadline. It stays so until its helper is seen gone, or a stop proves it.
     not_observed = 11,
 };
+/// Why a computer is paused that nobody asked to pause: the disk of the machine it runs on had no
+/// room for what its programs wrote, or failed in another way.
+pub const PauseCause = enum(u8) { disk_full = 1, disk_failed = 2 };
 /// What a port of your Mac reaches: a sign-in's one-shot callback, a forward to one port of the
 /// computer, or the computer's preview proxy (`guest_port` 0), at most one per computer.
 pub const PortKind = enum(u8) { oneshot_callback = 1, forward = 2, preview = 3 };
@@ -804,6 +810,9 @@ pub const ComputerRow = struct {
     /// network mode (`host-service-channel`). A grant is in the row once its helper applied it,
     /// and out of it from your revoke on. A fork starts with none.
     services: List(ServiceGrant, services_max) = .{},
+    /// Why the computer is paused, when nobody asked for it: kept while an operation that may leave
+    /// it paused holds it, and null once it runs again or stopped.
+    pause_cause: ?PauseCause = null,
 };
 
 pub const SecretRow = struct {
@@ -886,6 +895,12 @@ pub const ComputerFilter = struct { computer: ?ComputerId };
 pub const SecretRef = struct { secret: SecretId };
 pub const LinkRef = struct { link: LinkId };
 pub const PortRef = struct { port: PortId };
+/// The key a preview's proxy asks for, as its helper made it.
+pub const PreviewKeyText = Text(64, .preview_key);
+/// What the engine says of an open preview's key. `none`: its helper is of before keys, and the
+/// proxy serves any program of the Mac. `forgotten`: the engine started again since the preview
+/// opened, and no longer knows; closed and opened again, it has a key the engine knows.
+pub const PreviewKey = union(enum(u8)) { key: PreviewKeyText = 1, none: void = 2, forgotten: void = 3 };
 pub const SessionRef = struct { session: SessionId };
 
 pub const Follow = struct { history: HistoryId, after: EventSeq };
@@ -1025,8 +1040,12 @@ pub const StoredKind = enum {
     hold_ended,
     /// A yes the boundary spent on the request it let through.
     yes_spent,
+    /// A yes of yours the boundary had no room to keep: not spent, the same request takes it again.
+    yes_not_kept,
     /// A host the boundary connected to again for a request it let through.
     host_reconnected,
+    /// A host the boundary could not reach for a request it let through, and why.
+    host_not_reached,
     /// A host the boundary reached, as records of the first version name it.
     network,
     /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
@@ -1039,6 +1058,9 @@ pub const StoredKind = enum {
     header_set,
     /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
     header_removed,
+    /// A `disk_gap` line whose reason is no loss (`diskGapIsLoss`): the log a kernel found at its start
+    /// and wrote back.
+    log_written_back,
     /// The name of an engine event (`Event`).
     event,
     /// Any other name, as a source wrote it.
@@ -1052,13 +1074,43 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
-            .held, .hold_ended, .yes_spent, .host_reconnected => return k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => return k,
             .service, .service_call, .header_set, .header_removed => return k,
-            // These two name no stored kind: a line that writes them is read as any other name.
-            .event, .other => return .other,
+            // These name no stored kind: a line that writes them is read as any other name.
+            .log_written_back, .event, .other => return .other,
         };
         if (std.meta.stringToEnum(std.meta.Tag(Event), name) != null) return .event;
         return .other;
+    }
+
+    /// The kind of the stored line `line`, which names the kind `name`: a line of the disk's gaps is one
+    /// only when its reason is a loss.
+    pub fn ofLine(name: []const u8, line: []const u8) StoredKind {
+        const k = of(name);
+        if (!std.mem.eql(u8, name, "disk_gap")) return k;
+        const key = "\"reason\":\"";
+        const at = (std.mem.indexOf(u8, line, key) orelse return k) + key.len;
+        const end = std.mem.indexOfScalarPos(u8, line, at, '"') orelse return k;
+        return k.ofReason(line[at..end]);
+    }
+
+    /// The kind of a line of kind `k` whose field `reason` is `reason`.
+    pub fn ofReason(k: StoredKind, reason: ?[]const u8) StoredKind {
+        return switch (k) {
+            .disk_gap => if (diskGapIsLoss(reason orelse return k)) k else .log_written_back,
+            .model_call, .tool_call, .file_change, .host_reached, .control, .gap, .silence, .report => k,
+            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back, .event, .other => k,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => k,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => k,
+            .service, .service_call, .header_set, .header_removed => k,
+        };
+    }
+
+    /// Whether a `disk_gap` line of `reason` says that changes of the disk may be missing. The helper's
+    /// observer names its reasons (`GapReason`), and a reason no reader knows is a loss.
+    pub fn diskGapIsLoss(reason: []const u8) bool {
+        return !std.mem.eql(u8, reason, "written_back");
     }
 
     /// The bit a query asks for this kind by. Reports are one kind whatever they name, and every
@@ -1073,9 +1125,10 @@ pub const StoredKind = enum {
             .host_reached => .host_reached,
             .gap, .disk_gap, .silence => .gap,
             .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .control,
+            .log_written_back => .control,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
-            .held, .hold_ended, .yes_spent, .host_reconnected => .control,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .control,
             .service, .service_call, .header_set, .header_removed => .control,
         };
     }
@@ -1088,10 +1141,10 @@ pub const StoredKind = enum {
         return switch (k) {
             .gap, .disk_gap, .silence => .gap,
             .model_call, .tool_call, .file_change, .host_reached, .control => .fact,
-            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .fact,
+            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back => .fact,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
-            .held, .hold_ended, .yes_spent, .host_reconnected => .fact,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .fact,
             .service, .service_call, .header_set, .header_removed => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
@@ -1175,7 +1228,9 @@ pub const CheckpointsRead = union(enum(u8)) { list: CheckpointsQuery = 2, diff: 
 pub const LinksMutation = union(enum(u8)) { approve: LinkRef = 2, deny: LinkRef = 3 };
 pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
 pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3, grant: PortRange = 4, revoke: PortRange = 5 };
-pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
+/// `preview_key`: what an open preview asks for before it serves anyone, for who shows it. It is in
+/// no row, event or snapshot: this read is the one way out of the engine for a key.
+pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1, preview_key: PortRef = 6 };
 /// A null computer reads the engine's own record, which holds every event.
 pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4 };
 pub const ReceiptsRead = union(enum(u8)) {
@@ -1494,7 +1549,8 @@ pub const ComputerAdded = struct {
     parent_checkpoint: ?CheckpointId,
     op: ?OperationId,
 };
-pub const ComputerStateChanged = struct { computer: ComputerId, state: ComputerState };
+/// `pause_cause` is the row's from this event on: null for a state it is not kept in.
+pub const ComputerStateChanged = struct { computer: ComputerId, state: ComputerState, pause_cause: ?PauseCause = null };
 /// A computer is now at `checkpoint`: one just taken of it (`taken`), or one it went back to.
 /// `parent` is the checkpoint it was at before, null when it was at none: of a checkpoint just
 /// taken, the checkpoint it descends from. `label` is the text a checkpoint just taken was asked
@@ -1651,6 +1707,9 @@ pub const ComputerSummary = struct {
     /// The ports of your Mac the computer is granted, each with its label and grant id, as its
     /// row holds them.
     services: List(ServiceGrant, services_max) = .{},
+    /// Why the computer is paused, when nobody asked for it: kept while an operation that may leave
+    /// it paused holds it, and null once it runs again or stopped.
+    pause_cause: ?PauseCause = null,
 };
 pub const ComputerList = struct { rows: List(ComputerSummary, 32) };
 pub const SshInfo = struct {
@@ -1757,6 +1816,7 @@ pub const ReadReply = union(enum(u8)) {
     panels_list: Chunk = 23,
     /// What a panel shows of a computer's record, as the evaluator writes it, in parts.
     panels_show: Chunk = 24,
+    ports_preview_key: PreviewKey = 26,
 };
 
 /// An extension imported: its id, and the digest of its manifest, which installing it shows.
@@ -2063,6 +2123,124 @@ pub fn encodeToBuffer(comptime T: type, value: *const T, buf: []u8) EncodeError!
 }
 
 // ---------------------------------------------------------------------------------------------
+// Protocol v9 compatibility codecs (shared by wire v9 negotiation and saved state v12 migration),
+// and by v8's: what version 10 added, neither has
+// ---------------------------------------------------------------------------------------------
+
+/// The one field version 10 added, to the rows that hold a computer's state and to its event.
+const v10_field = "pause_cause";
+
+/// Encodes a value of a type that has a `pause_cause` in protocol v9 / state v12 layout: without it.
+pub fn encodeUncaused(w: anytype, comptime T: type, value: *const T) EncodeError!void {
+    comptime std.debug.assert(@hasField(T, v10_field));
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| {
+        if (comptime !std.mem.eql(u8, name, v10_field)) try encode(w, F, &@field(value, name));
+    }
+}
+
+/// Decodes a value of protocol v9 / state v12 layout. Why a computer is paused is not known.
+pub fn decodeUncaused(comptime T: type, r: *Reader, out: *T) DecodeError!void {
+    comptime std.debug.assert(@hasField(T, v10_field));
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |name, F| {
+        if (comptime !std.mem.eql(u8, name, v10_field)) try decodeInto(F, r, &@field(out, name));
+    }
+    @field(out, v10_field) = null;
+}
+
+/// Encodes a list of such values.
+pub fn encodeListUncaused(w: anytype, list: anytype) EncodeError!void {
+    try writeInt(w, u16, list.len);
+    for (list.constSlice()) |*item| try encodeUncaused(w, @TypeOf(list.*).Item, item);
+}
+
+pub fn decodeListUncaused(r: *Reader, out: anytype) DecodeError!void {
+    const List_ = @TypeOf(out.*);
+    const count = try r.int(u16);
+    if (count > List_.capacity) return error.TooLong;
+    out.len = count;
+    for (out.items[0..count]) |*item| try decodeUncaused(List_.Item, r, item);
+}
+
+/// The state `ev` says a computer is in now; null of any other event.
+pub fn stateTold(ev: *const Event) ?*const ComputerStateChanged {
+    return switch (eventV8Kind(tagOf(Event, ev))) {
+        .computer_state => constCaseOf(Event, "computer_state", ev),
+        .port_opening, .v9_only, .call_refused, .operation_finished, .files_imported, .common => null,
+    };
+}
+
+/// Encodes `ev` in protocol v9 / state v12 layout. Every event of today's is one of v9's.
+pub fn encodeEventV9(w: anytype, ev: *const Event) EncodeError!void {
+    switch (eventV8Kind(tagOf(Event, ev))) {
+        .computer_state => {
+            try writeInt(w, u8, @backingInt(std.meta.Tag(Event).computer_state));
+            try encodeUncaused(w, ComputerStateChanged, constCaseOf(Event, "computer_state", ev));
+        },
+        .port_opening, .v9_only, .call_refused, .operation_finished, .files_imported, .common => try encode(w, Event, ev),
+    }
+}
+
+/// Decodes a protocol v9 / state v12 `Event`.
+pub fn decodeEventV9(r: *Reader, out: *Event) DecodeError!void {
+    const tag = std.enums.fromInt(std.meta.Tag(Event), try r.int(u8)) orelse return error.InvalidTag;
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    switch (eventV8Kind(tag)) {
+        .computer_state => {
+            out.* = .{ .computer_state = undefined };
+            try decodeUncaused(ComputerStateChanged, r, caseOf(Event, "computer_state", out));
+        },
+        .port_opening, .v9_only, .call_refused, .operation_finished, .files_imported, .common => try decodeUnionPayload(Event, tag, r, out),
+    }
+}
+
+pub fn encodeEventRecordV9(w: anytype, rec: *const EventRecord) EncodeError!void {
+    try encode(w, EventSeq, &rec.seq);
+    try encode(w, bool, &rec.ends_input);
+    try encodeEventV9(w, &rec.event);
+}
+
+pub fn decodeEventRecordV9(r: *Reader, out: *EventRecord) DecodeError!void {
+    try decodeInto(EventSeq, r, &out.seq);
+    try decodeInto(bool, r, &out.ends_input);
+    try decodeEventV9(r, &out.event);
+}
+
+pub fn encodeEventsV9(events: *const Events, buf: []u8) EncodeError![]u8 {
+    return encodeEventsOlder(events, buf, encodeEventRecordV9);
+}
+
+pub noinline fn decodeEventsV9(bytes: []const u8, out: *Events) DecodeError!void {
+    return decodeEventsOlder(bytes, out, decodeEventRecordV9);
+}
+
+fn encodeEventsOlder(events: *const Events, buf: []u8, comptime encodeRecord: anytype) EncodeError![]u8 {
+    var w: BufferWriter = .{ .buf = buf };
+    try encode(&w, HistoryId, &events.history);
+    try writeInt(&w, u16, events.records.len);
+    for (events.records.constSlice()) |*rec| try encodeRecord(&w, rec);
+    return w.written();
+}
+
+fn decodeEventsOlder(bytes: []const u8, out: *Events, comptime decodeRecord: anytype) DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: Reader = .{ .bytes = bytes };
+    try decodeInto(HistoryId, &r, &out.history);
+    const count = try r.int(u16);
+    if (count > events_per_message_max) return error.TooLong;
+    out.records.len = count;
+    for (out.records.items[0..count]) |*rec| try decodeRecord(&r, rec);
+    try r.finish();
+}
+
+pub fn encodeReplyBodyV9(body: *const ReplyBody, buf: []u8) EncodeError![]u8 {
+    return encodeReplyBodyOlder(9, body, buf);
+}
+
+pub noinline fn decodeReplyBodyV9(bytes: []const u8, out: *ReplyBody) DecodeError!void {
+    return decodeReplyBodyOlder(9, bytes, out);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Protocol v8 compatibility codecs (shared by wire v8 negotiation and saved state v11 migration)
 // ---------------------------------------------------------------------------------------------
 
@@ -2152,7 +2330,8 @@ fn outcomeIsV8(outcome: OperationOutcome) bool {
     };
 }
 
-const EventV8Kind = enum { port_opening, v9_only, call_refused, operation_finished, files_imported, common };
+/// The events whose layout or codes an older protocol has otherwise, each by itself.
+const EventV8Kind = enum { port_opening, v9_only, call_refused, operation_finished, files_imported, computer_state, common };
 
 fn eventV8Kind(tag: std.meta.Tag(Event)) EventV8Kind {
     return switch (tag) {
@@ -2161,14 +2340,20 @@ fn eventV8Kind(tag: std.meta.Tag(Event)) EventV8Kind {
         .call_refused => .call_refused,
         .operation_finished => .operation_finished,
         .files_imported => .files_imported,
-        .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => .common,
+        .computer_state => .computer_state,
+        .session_registered, .session_evicted, .computer_added, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => .common,
     };
 }
 
-fn readReplyIsPortsList(tag: std.meta.Tag(ReadReply)) bool {
+/// The replies whose layout an older protocol has otherwise, each by itself.
+const ReadReplyOlderKind = enum { ports_list, computers_list, computers_get, common };
+
+fn readReplyOlderKind(tag: std.meta.Tag(ReadReply)) ReadReplyOlderKind {
     return switch (tag) {
-        .ports_list => true,
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
+        .ports_list => .ports_list,
+        .computers_list => .computers_list,
+        .computers_get => .computers_get,
+        .engine_status, .ports_preview_key, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
     };
 }
 
@@ -2180,7 +2365,7 @@ pub fn eventIsV8(ev: *const Event) bool {
         .operation_finished => outcomeIsV8(constCaseOf(Event, "operation_finished", ev).outcome),
         .files_imported => outcomeIsV8(constCaseOf(Event, "files_imported", ev).outcome),
         .v9_only => false,
-        .common => true,
+        .computer_state, .common => true,
     };
 }
 
@@ -2192,7 +2377,7 @@ pub fn encodeEventV8(w: anytype, ev: *const Event) EncodeError!void {
             try writeInt(w, u8, @backingInt(Tag.port_opening));
             try encodePortRowV8(w, constCaseOf(Event, "port_opening", ev));
         },
-        .v9_only, .call_refused, .operation_finished, .files_imported, .common => try encode(w, Event, ev),
+        .v9_only, .call_refused, .operation_finished, .files_imported, .computer_state, .common => try encodeEventV9(w, ev),
     }
 }
 
@@ -2207,6 +2392,10 @@ pub fn decodeEventV8(r: *Reader, out: *Event) DecodeError!void {
             out.* = .{ .port_opening = undefined };
             try decodePortRowV8(r, caseOf(Event, "port_opening", out));
             return;
+        },
+        .computer_state => {
+            out.* = .{ .computer_state = undefined };
+            try decodeUncaused(ComputerStateChanged, r, caseOf(Event, "computer_state", out));
         },
         .call_refused, .operation_finished, .files_imported, .common => {
             try decodeUnionPayload(Event, tag, r, out);
@@ -2228,44 +2417,55 @@ pub fn decodeEventRecordV8(r: *Reader, out: *EventRecord) DecodeError!void {
 }
 
 pub fn encodeEventsV8(events: *const Events, buf: []u8) EncodeError![]u8 {
-    var w: BufferWriter = .{ .buf = buf };
-    try encode(&w, HistoryId, &events.history);
-    try writeInt(&w, u16, events.records.len);
-    for (events.records.constSlice()) |*rec| try encodeEventRecordV8(&w, rec);
-    return w.written();
+    return encodeEventsOlder(events, buf, encodeEventRecordV8);
 }
 
 pub noinline fn decodeEventsV8(bytes: []const u8, out: *Events) DecodeError!void {
-    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
-    var r: Reader = .{ .bytes = bytes };
-    try decodeInto(HistoryId, &r, &out.history);
-    const count = try r.int(u16);
-    if (count > events_per_message_max) return error.TooLong;
-    out.records.len = count;
-    for (out.records.items[0..count]) |*rec| try decodeEventRecordV8(&r, rec);
-    try r.finish();
+    return decodeEventsOlder(bytes, out, decodeEventRecordV8);
 }
 
 pub fn encodeReplyBodyV8(body: *const ReplyBody, buf: []u8) EncodeError![]u8 {
+    return encodeReplyBodyOlder(8, body, buf);
+}
+
+pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeError!void {
+    return decodeReplyBodyOlder(8, bytes, out);
+}
+
+/// Encodes a reply in the layout of protocol `older`, 8 or 9.
+fn encodeReplyBodyOlder(comptime older: u16, body: *const ReplyBody, buf: []u8) EncodeError![]u8 {
     var w: BufferWriter = .{ .buf = buf };
     const Tag = std.meta.Tag(ReplyBody);
     switch (tagOf(ReplyBody, body)) {
         .call, .stop_engine => try encode(&w, ReplyBody, body),
         .read => {
             const read_reply = constCaseOf(ReplyBody, "read", body);
-            if (readReplyIsPortsList(tagOf(ReadReply, read_reply))) {
-                try writeInt(&w, u8, @backingInt(Tag.read));
-                try writeInt(&w, u8, @backingInt(std.meta.Tag(ReadReply).ports_list));
-                try encodePortListV8(&w, constCaseOf(ReadReply, "ports_list", read_reply));
-            } else {
-                try encode(&w, ReplyBody, body);
+            const RTag = std.meta.Tag(ReadReply);
+            switch (readReplyOlderKind(tagOf(ReadReply, read_reply))) {
+                .ports_list => if (older == 8) {
+                    try writeInt(&w, u8, @backingInt(Tag.read));
+                    try writeInt(&w, u8, @backingInt(RTag.ports_list));
+                    try encodePortListV8(&w, constCaseOf(ReadReply, "ports_list", read_reply));
+                } else try encode(&w, ReplyBody, body),
+                .computers_list => {
+                    try writeInt(&w, u8, @backingInt(Tag.read));
+                    try writeInt(&w, u8, @backingInt(RTag.computers_list));
+                    try encodeListUncaused(&w, &constCaseOf(ReadReply, "computers_list", read_reply).rows);
+                },
+                .computers_get => {
+                    try writeInt(&w, u8, @backingInt(Tag.read));
+                    try writeInt(&w, u8, @backingInt(RTag.computers_get));
+                    try encodeUncaused(&w, ComputerSummary, constCaseOf(ReadReply, "computers_get", read_reply));
+                },
+                .common => try encode(&w, ReplyBody, body),
             }
         },
     }
     return w.written();
 }
 
-pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeError!void {
+/// Decodes a reply in the layout of protocol `older`, 8 or 9.
+fn decodeReplyBodyOlder(comptime older: u16, bytes: []const u8, out: *ReplyBody) DecodeError!void {
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     var r: Reader = .{ .bytes = bytes };
     const Tag = std.meta.Tag(ReplyBody);
@@ -2275,7 +2475,7 @@ pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeErro
             out.* = .{ .call = undefined };
             const call_reply = caseOf(ReplyBody, "call", out);
             try decodeInto(Reply, &r, call_reply);
-            if (!replyIsV8(call_reply)) return error.InvalidTag;
+            if (older == 8 and !replyIsV8(call_reply)) return error.InvalidTag;
         },
         .stop_engine => {
             out.* = .{ .stop_engine = undefined };
@@ -2283,7 +2483,7 @@ pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeErro
             try decodeInto(EngineStopReply, &r, stop);
             switch (stop.*) {
                 .stopping => {},
-                .refused => |code| if (!errorCodeIsV8(code)) return error.InvalidTag,
+                .refused => |code| if (older == 8 and !errorCodeIsV8(code)) return error.InvalidTag,
             }
         },
         .read => {
@@ -2291,19 +2491,31 @@ pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeErro
             const rr = caseOf(ReplyBody, "read", out);
             const RTag = std.meta.Tag(ReadReply);
             const rtag = std.enums.fromInt(RTag, try r.int(u8)) orelse return error.InvalidTag;
-            if (readReplyIsPortsList(rtag)) {
-                rr.* = .{ .ports_list = undefined };
-                try decodePortListV8(&r, caseOf(ReadReply, "ports_list", rr));
-            } else {
-                try decodeUnionPayload(ReadReply, rtag, &r, rr);
-                switch (rtag) {
-                    .refused => if (!errorCodeIsV8(constCaseOf(ReadReply, "refused", rr).*)) return error.InvalidTag,
-                    .extensions_import => switch (constCaseOf(ReadReply, "extensions_import", rr).*) {
-                        .imported => {},
-                        .refused => |*ref| if (!errorCodeIsV8(ref.code)) return error.InvalidTag,
-                    },
-                    .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {},
-                }
+            switch (readReplyOlderKind(rtag)) {
+                .ports_list => {
+                    rr.* = .{ .ports_list = undefined };
+                    const list = caseOf(ReadReply, "ports_list", rr);
+                    if (older == 8) try decodePortListV8(&r, list) else try decodeInto(PortList, &r, list);
+                },
+                .computers_list => {
+                    rr.* = .{ .computers_list = undefined };
+                    try decodeListUncaused(&r, &caseOf(ReadReply, "computers_list", rr).rows);
+                },
+                .computers_get => {
+                    rr.* = .{ .computers_get = undefined };
+                    try decodeUncaused(ComputerSummary, &r, caseOf(ReadReply, "computers_get", rr));
+                },
+                .common => {
+                    try decodeUnionPayload(ReadReply, rtag, &r, rr);
+                    if (older == 8) switch (rtag) {
+                        .refused => if (!errorCodeIsV8(constCaseOf(ReadReply, "refused", rr).*)) return error.InvalidTag,
+                        .extensions_import => switch (constCaseOf(ReadReply, "extensions_import", rr).*) {
+                            .imported => {},
+                            .refused => |*ref| if (!errorCodeIsV8(ref.code)) return error.InvalidTag,
+                        },
+                        .engine_status, .ports_preview_key, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {},
+                    };
+                },
             }
         },
     }
@@ -2442,18 +2654,20 @@ test "a header round-trips and its reserved bytes must be zero" {
 
     var bad = bytes;
 
-    // Versions outside `versions_read` (8, 9) are refused on non-hello frames.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 10 }) |other| {
+    // Versions outside `versions_read` (8, 9, 10) are refused on non-hello frames.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 11 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
     }
-    // Version 8 is accepted on any frame now that `versions_read` holds `{ 8, 9 }`.
-    bad = bytes;
-    std.mem.writeInt(u16, bad[4..6], 8, .little);
-    try testing.expectEqual(@as(u16, 8), (try decodeHeader(&bad)).version);
+    // Versions 8 and 9 are accepted on any frame, as `versions_read` holds `{ 8, 9, 10 }`.
+    for ([_]u16{ 8, 9 }) |older| {
+        bad = bytes;
+        std.mem.writeInt(u16, bad[4..6], older, .little);
+        try testing.expectEqual(older, (try decodeHeader(&bad)).version);
+    }
     // `hello` frames with any version >= 1 decode so handshake version negotiation inspects `Hello.versions`.
-    for ([_]u16{ 1, 7, 8, 9, 10 }) |ver| {
+    for ([_]u16{ 1, 7, 8, 9, 10, 11 }) |ver| {
         const hh: Header = .{ .version = ver, .kind = .hello, .body_size = 0, .body_crc = crc32c(""), .session = 0, .number = 0 };
         encodeHeader(hh, &bad);
         try testing.expectEqual(ver, (try decodeHeader(&bad)).version);
@@ -2464,9 +2678,10 @@ test "a header round-trips and its reserved bytes must be zero" {
 
     try testing.expectEqual(@as(?u16, 8), negotiateVersion(&.{ 7, 8 }));
     try testing.expectEqual(@as(?u16, 9), negotiateVersion(&.{ 8, 9 }));
-    try testing.expectEqual(@as(?u16, 9), negotiateVersion(&.{ 8, 9, 10 }));
+    try testing.expectEqual(@as(?u16, 10), negotiateVersion(&.{ 8, 9, 10 }));
+    try testing.expectEqual(@as(?u16, 10), negotiateVersion(&.{ 9, 10, 11 }));
     try testing.expectEqual(@as(?u16, null), negotiateVersion(&.{7}));
-    try testing.expectEqual(@as(?u16, null), negotiateVersion(&.{10}));
+    try testing.expectEqual(@as(?u16, null), negotiateVersion(&.{11}));
     try testing.expectEqual(@as(?u16, null), negotiateVersion(&.{}));
 
     try testing.expectEqual(FrameVerdict{ .refuse = .version_unsupported }, headerVerdict(error.VersionUnsupported));
@@ -2642,6 +2857,63 @@ test "v8 codecs reject v9 error codes and v9 accepted reply tags" {
     try testing.expectError(error.InvalidTag, decodeReplyBodyV8(try encodeToBuffer(ReplyBody, &v9_err_call, &buf), reply_out));
     const v9_read_refused: ReplyBody = .{ .read = .{ .refused = .port_grant_overlaps } };
     try testing.expectError(error.InvalidTag, decodeReplyBodyV8(try encodeToBuffer(ReplyBody, &v9_read_refused, &buf), reply_out));
+}
+
+test "protocol 9 has every word of why a computer is paused left out, and nothing else changed" {
+    const gpa = testing.allocator;
+    var buf: [1024]u8 = undefined;
+    const paused: Event = .{ .computer_state = .{ .computer = ids.make(ComputerId, 7), .state = .paused, .pause_cause = .disk_full } };
+    var w: BufferWriter = .{ .buf = &buf };
+    try encodeEventV9(&w, &paused);
+    // The event's number, the computer, its state: what protocol 9 always had.
+    try testing.expectEqualSlices(u8, &.{ @backingInt(std.meta.Tag(Event).computer_state), 7, 0, 0, 0, 0, 0, 0, 0, @backingInt(ComputerState.paused) }, w.written());
+    inline for (.{ decodeEventV9, decodeEventV8 }) |decodeOlder| {
+        var r: Reader = .{ .bytes = w.written() };
+        var out: Event = undefined;
+        try decodeOlder(&r, &out);
+        try r.finish();
+        try testing.expectEqual(ComputerState.paused, out.computer_state.state);
+        try testing.expectEqual(null, out.computer_state.pause_cause);
+    }
+
+    const body = try gpa.create(ReplyBody);
+    defer gpa.destroy(body);
+    const back = try gpa.create(ReplyBody);
+    defer gpa.destroy(back);
+    const out_buf = try gpa.alloc(u8, comptime maxEncodedSize(ReplyBody));
+    defer gpa.free(out_buf);
+    const summary: ComputerSummary = .{
+        .id = ids.make(ComputerId, 7),
+        .name = try ComputerName.init("work"),
+        .state = .paused,
+        .network_mode = .limited,
+        .ssh_alias = try SshAlias.init("work"),
+        .last_checkpoint = null,
+        .parent_computer = null,
+        .parent_checkpoint = null,
+        .op = null,
+        .pause_cause = .disk_failed,
+    };
+    body.* = .{ .read = .{ .computers_get = summary } };
+    const whole = (try encodeToBuffer(ReplyBody, body, out_buf)).len;
+    inline for (.{ encodeReplyBodyV9, encodeReplyBodyV8 }, .{ decodeReplyBodyV9, decodeReplyBodyV8 }) |encodeOlder, decodeOlder| {
+        const bytes = try encodeOlder(body, out_buf);
+        // A cause is one byte that says there is one, then the cause.
+        try testing.expectEqual(whole - 2, bytes.len);
+        try decodeOlder(bytes, back);
+        try testing.expectEqual(ComputerState.paused, back.read.computers_get.state);
+        try testing.expectEqual(null, back.read.computers_get.pause_cause);
+    }
+    body.* = .{ .read = .{ .computers_list = .{ .rows = .{} } } };
+    for (0..2) |_| try body.read.computers_list.rows.append(summary);
+    inline for (.{ encodeReplyBodyV9, encodeReplyBodyV8 }, .{ decodeReplyBodyV9, decodeReplyBodyV8 }) |encodeOlder, decodeOlder| {
+        try decodeOlder(try encodeOlder(body, out_buf), back);
+        try testing.expectEqual(2, back.read.computers_list.rows.len);
+        for (back.read.computers_list.rows.constSlice()) |*row| {
+            try testing.expectEqual(null, row.pause_cause);
+            try testing.expect(row.name.eql(&summary.name));
+        }
+    }
 }
 
 test "an accepted reply holds what its call names and nothing else" {

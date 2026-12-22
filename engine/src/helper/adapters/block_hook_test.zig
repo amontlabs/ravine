@@ -6,6 +6,7 @@ const std = @import("std");
 const daemon = @import("helper_daemon");
 const storage = @import("storage");
 const bh = @import("block_hook.zig");
+const sys = @import("io").sys;
 
 const krun = daemon.krun;
 const delta = storage.delta;
@@ -94,7 +95,6 @@ const Rig = struct {
 
     /// Waits, 10 s at most, until `n` calls of the control thread wait for the hook or hold it.
     fn awaitCallers(r: *Rig, n: u32) !void {
-        const sys = @import("io").sys;
         for (0..2000) |_| {
             if (r.hook.callers.load(.acquire) == n) return;
             sys.sleepMs(5);
@@ -217,17 +217,17 @@ test "what a command says of a fault while the worker makes a change waits for n
     // As in the middle of a change: the worker has the lock, and none of these asks for it.
     r.hook.mutex.lock();
     defer r.hook.mutex.unlock();
-    r.hook.fault();
+    r.hook.fault(false);
     try testing.expectEqual(@as(u32, 1), r.hook.faults());
     r.hook.beginResume();
     // The copy of a change that came before the resume fails now: the answer leaves it.
-    r.hook.fault();
+    r.hook.fault(false);
     r.hook.unpause();
     try testing.expect(r.hook.pausedByFault());
     try testing.expectEqual(@as(u32, 2), r.hook.faults());
     // Refused after a fault of its own: paused for one or the other, and counted once.
     r.hook.beginResume();
-    r.hook.fault();
+    r.hook.fault(false);
     r.hook.stayPaused();
     try testing.expect(r.hook.pausedByFault());
     try testing.expectEqual(@as(u32, 3), r.hook.faults());
@@ -343,6 +343,16 @@ const Watch = struct {
         w.obs = try observer.Observer.init(gpa, w.mr.reader(), w.heard.sink(), 7, .{});
     }
 
+    /// The guest writes `blocks` of `disk`, each on its own.
+    fn land(w: *Watch, r: *Rig, disk: []const u8, blocks: []const u64) !void {
+        for (blocks) |b| {
+            const data = disk[@intCast(b * bs)..][0..bs];
+            try testing.expectEqual(krun.HookVerdict.capture, r.before(.write, b * bs, bs));
+            @memcpy(w.img[@intCast(b * bs)..][0..bs], data);
+            try r.land(b * bs, data, true);
+        }
+    }
+
     fn deinit(w: *Watch) void {
         w.obs.deinit();
         w.heard.deinit();
@@ -425,6 +435,48 @@ test "the filesystem starts where it starts on the disk: bytes before it are not
     try testing.expectEqualSlices(u64, &.{30}, got.items);
 }
 
+test "a change that failed is a gap, and what was kept of where it went is not believed" {
+    // The kernel's own write of a copy to the journal, of which half landed: with its bytes asked for, or
+    // as zeroes.
+    for ([_]krun.WriteKind{ .write, .write_zeroes, .discard }) |kind| {
+        var r: Rig = undefined;
+        try r.init(80, false);
+        defer r.deinit();
+        var w: Watch = undefined;
+        try w.init(64);
+        defer w.deinit();
+        r.hook.observer = &w.obs;
+        const logical = try gpa.dupe(u8, w.img);
+        defer gpa.free(logical);
+        const disk = try gpa.dupe(u8, w.img);
+        defer gpa.free(disk);
+        var touched: std.ArrayList(u64) = .empty;
+        defer touched.deinit(gpa);
+        var j: image.Journal = .{};
+        // Its superblock and one transaction before.
+        logical[46 * bs] = 1;
+        try j.commit(logical, disk, &.{46}, &touched, gpa);
+        try w.land(&r, disk, touched.items);
+        touched.clearRetainingCapacity();
+        try image.makeFile(logical, 11, 40, image.root_block, "a", "one");
+        try j.commit(logical, disk, &.{ image.inodeBlock(11), image.root_block }, &touched, gpa);
+        const copies = touched.items[0 .. touched.items.len - 1];
+        try w.land(&r, disk, copies);
+        w.heard.events.clearRetainingCapacity();
+        const at = copies[copies.len - 1];
+        _ = r.before(kind, at * bs, bs);
+        @memset(w.img[@intCast(at * bs)..][0 .. bs / 2], 0);
+        try r.done(kind, at * bs, bs, false);
+        try testing.expectEqual(@as(usize, 1), w.heard.events.items.len);
+        try testing.expectEqual(at, w.heard.events.items[0].gap.block);
+        try testing.expectEqual(@as(u64, 1), r.hook.stats.failed_after);
+        // Its commit block gives a transaction that the disk does not hold.
+        try w.land(&r, disk, touched.items[touched.items.len - 1 ..]);
+        for (w.heard.events.items) |e| try testing.expect(e != .fact);
+        try testing.expect(w.heard.events.items.len > 1);
+    }
+}
+
 test "zeros reach the observer only once they landed, and never from a change that failed" {
     var r: Rig = undefined;
     try r.init(5000, false);
@@ -436,13 +488,15 @@ test "zeros reach the observer only once they landed, and never from a change th
     // `before` tells the observer nothing: the zeros have not landed.
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write_zeroes, 30 * bs, 2 * bs));
     try testing.expectEqual(@as(usize, 0), w.heard.events.items.len);
-    // It failed: the observer still hears nothing.
+    // It failed: the observer hears of no zeros, and that nobody knows what is there.
     try r.done(.write_zeroes, 30 * bs, 2 * bs, false);
-    try testing.expectEqual(@as(usize, 0), w.heard.events.items.len);
+    try testing.expectEqual(@as(usize, 1), w.heard.events.items.len);
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.discard, 30 * bs, 2 * bs));
     try r.done(.discard, 30 * bs, 2 * bs, false);
-    try testing.expectEqual(@as(usize, 0), w.heard.events.items.len);
+    try testing.expectEqual(@as(usize, 2), w.heard.events.items.len);
+    try testing.expectEqual(@as(usize, 2), w.heard.gaps(.partial_block));
     try testing.expectEqual(@as(u64, 2), r.hook.stats.failed_after);
+    w.heard.events.clearRetainingCapacity();
     // It landed: two blocks of zeros.
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write_zeroes, 30 * bs, 2 * bs));
     try r.done(.write_zeroes, 30 * bs, 2 * bs, true);
@@ -498,7 +552,7 @@ test "a moment waits for the change in flight to be done, landed or failed, and 
             r.hook.mutex.unlock();
             if (waited == i + 1) break;
             std.Thread.yield() catch {};
-            @import("io").sys.sleepMs(1);
+            sys.sleepMs(1);
         }
         try testing.expect(!asker.finished.load(.acquire));
         try testing.expectEqual(@as(?u64, id - 1), r.store.openId());
@@ -558,7 +612,7 @@ test "a moment waiting for the change in flight comes before the guest's next ch
         r.hook.mutex.lock();
         waited = r.hook.stats.moments_waited;
         r.hook.mutex.unlock();
-        if (waited == 0) @import("io").sys.sleepMs(1);
+        if (waited == 0) sys.sleepMs(1);
     }
     try testing.expectEqual(@as(u64, 1), waited);
     // The worker ends its change and at once asks for the next: the moment is made between.
@@ -1033,4 +1087,166 @@ test "a computer that goes on is not paused for the fault it was resumed from, a
     r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 8 * bs, bs));
     try testing.expect(r.hook.pausedByFault());
+}
+
+/// A disk whose reads wait until they are let go, as a slow drive's do, but those of the thread
+/// that writes, `writer`: the observer looks at the disk itself as a commit lands.
+const SlowDisk = struct {
+    mr: MemReader,
+    writer: std.Thread.Id,
+    mutex: sys.Mutex = .{},
+    moved: sys.Cond = .{},
+    slow: bool = false,
+    waiting: bool = false,
+
+    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
+        const d: *SlowDisk = @ptrCast(@alignCast(ctx));
+        if (std.Thread.getCurrentId() != d.writer) {
+            d.mutex.lock();
+            defer d.mutex.unlock();
+            d.waiting = d.slow;
+            d.moved.broadcast();
+            while (d.slow) d.moved.wait(&d.mutex);
+            d.waiting = false;
+        }
+        return d.mr.reader().get(b, out);
+    }
+
+    fn set(d: *SlowDisk, slow: bool) void {
+        d.mutex.lock();
+        defer d.mutex.unlock();
+        d.slow = slow;
+        d.moved.broadcast();
+    }
+
+    fn untilWaiting(d: *SlowDisk) void {
+        d.mutex.lock();
+        defer d.mutex.unlock();
+        while (!d.waiting) d.moved.wait(&d.mutex);
+    }
+};
+
+/// The thread that reads the disk's names, as the helper runs it.
+const NamesThread = struct {
+    hook: *bh.Hook,
+    obs: *observer.Observer,
+    stop: std.atomic.Value(bool) = .init(false),
+    failed: bool = false,
+
+    fn run(t: *NamesThread) void {
+        var reader = observer.NameReader.init(gpa, t.obs, t.hook.guard()) catch {
+            t.failed = true;
+            return;
+        };
+        defer reader.deinit();
+        while (!t.stop.load(.acquire)) {
+            while (reader.step()) {}
+            t.hook.waitNames(&t.stop);
+        }
+    }
+};
+
+test "the guest's writes land while the names of a slow disk are read, and each has its path after" {
+    var r: Rig = undefined;
+    try r.init(64, false);
+    defer r.deinit();
+    var heard: Heard = .{};
+    defer heard.deinit();
+    const img = try gpa.alloc(u8, 64 * bs);
+    defer gpa.free(img);
+    try image.format(img, true);
+    // The base disk holds /home/f1.
+    try image.makeDir(img, 12, 40, image.root_ino, image.root_block, "home");
+    try image.makeFile(img, 13, 41, 40, "f1", "one");
+    const logical = try gpa.dupe(u8, img);
+    defer gpa.free(logical);
+    // What the observer reads: each block lands there as it is told.
+    const seen = try gpa.dupe(u8, img);
+    defer gpa.free(seen);
+    var disk: SlowDisk = .{ .mr = .{ .img = seen }, .writer = std.Thread.getCurrentId() };
+    defer disk.moved.deinit();
+    var obs = try observer.Observer.init(gpa, .{ .ctx = &disk, .read = SlowDisk.read }, heard.sink(), 7, .{});
+    defer obs.deinit();
+    r.hook.observer = &obs;
+    var names: NamesThread = .{ .hook = &r.hook, .obs = &obs };
+    disk.set(true);
+    const t = try std.Thread.spawn(.{}, NamesThread.run, .{&names});
+    disk.untilWaiting();
+    // The names are being read, and the drive does not answer: the guest's file is written.
+    try image.makeFile(logical, 14, 42, 40, "f2", "two");
+    image.writeInode(logical, 12, 0x41ED, bs, 2, 40, 1, 1);
+    logical[image.inodeBlock(12) * bs + 11 * image.inode_size + 16] = 9;
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(gpa);
+    var j: image.Journal = .{};
+    try j.commit(logical, img, &.{ image.inodeBlock(12), 40 }, &touched, gpa);
+    for (touched.items) |b| {
+        try testing.expectEqual(krun.HookVerdict.capture, r.before(.write, b * bs, bs));
+        const at: usize = @intCast(b * bs);
+        @memcpy(seen[at..][0..bs], img[at..][0..bs]);
+        try r.land(b * bs, seen[at..][0..bs], true);
+    }
+    disk.set(false);
+    var buf: [observer.path_max]u8 = undefined;
+    for (0..5000) |_| {
+        r.hook.mutex.lock();
+        const wait = obs.namesWait();
+        r.hook.mutex.unlock();
+        if (!wait) break;
+        sys.sleepMs(1);
+    }
+    r.hook.mutex.lock();
+    try testing.expectEqualStrings("/home/f1", obs.path(13, &buf));
+    try testing.expectEqualStrings("/home/f2", obs.path(14, &buf));
+    r.hook.mutex.unlock();
+    names.stop.store(true, .release);
+    r.hook.wakeNames();
+    t.join();
+    try testing.expect(!names.failed);
+    try testing.expectEqual(@as(usize, 0), heard.gaps(.table_full));
+}
+
+test "a disk with no room and another failure are told apart, each until the computer goes on" {
+    var r: Rig = undefined;
+    try r.init(64, true);
+    defer r.deinit();
+    const Why = bh.Hook.Why;
+    try testing.expectEqual(null, r.hook.faultWhy());
+    r.sim.fault = .{ .at = r.sim.op_calls[@backingInt(sio.Op.write)] + 1, .op = .write, .effect = .no_space };
+    try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 0, bs));
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    // Another met while it stands is not a second one, and takes nothing back of the first.
+    r.hook.fault(false);
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    // The next, once the computer went on, is of its own kind.
+    r.hook.beginResume();
+    r.hook.unpause();
+    try testing.expectEqual(null, r.hook.faultWhy());
+    r.hook.fault(false);
+    try testing.expectEqual(Why.failed, r.hook.faultWhy());
+    // So is one met before a resume is answered, whatever the resume was from.
+    r.hook.beginResume();
+    r.hook.fault(true);
+    r.hook.unpause();
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    r.hook.beginResume();
+    r.hook.fault(false);
+    r.hook.unpause();
+    try testing.expectEqual(Why.failed, r.hook.faultWhy());
+    // A disk that runs out of room while the computer is paused for another failure says so.
+    r.hook.fault(true);
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    // A resume refused, though a change came meanwhile, leaves it paused for what it was.
+    r.hook.beginResume();
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 2 * bs, bs));
+    try r.done(.write, 2 * bs, bs, true);
+    try testing.expectEqual(null, r.hook.faultWhy());
+    r.hook.stayPaused();
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
+    r.hook.unpause();
+    // A flush of the disk that fails says the same as a copy.
+    r.sim.fault = .{ .at = r.fullsyncs() + 1, .op = .fullsync, .effect = .no_space };
+    var taken: [delta.moments_max]u64 = undefined;
+    try testing.expectError(error.NoSpace, r.hook.flushDisk(&taken));
+    try testing.expectEqual(Why.no_space, r.hook.faultWhy());
 }

@@ -373,6 +373,9 @@ pub const RecipeArgs = union(enum) {
     remove: []const u8,
     build: struct { name: []const u8, paths: RecipePaths },
     import_and_build: []const u8,
+    /// Whether this `ravine` asks about the commits of a lock it is sent: another machine's asks
+    /// this one before it sends one.
+    holds_locks,
     stamp: struct { name: []const u8, dir: []const u8, disk_mib: ?u64 },
 };
 
@@ -1130,6 +1133,8 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
         req.what = .{ .recipe = .{ .remove = words[1] } };
     } else if (len == 2 and sameName(action, "import_and_build")) {
         req.what = .{ .recipe = .{ .import_and_build = words[1] } };
+    } else if (len == 1 and sameName(action, "holds_locks")) {
+        req.what = .{ .recipe = .holds_locks };
     }
     return req;
 }

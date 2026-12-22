@@ -226,8 +226,15 @@ pub const registry = [_]Artifact{
         .pattern = "computers/<id>/boundary.log",
         .kind = .diagnostic_log,
         .writer = "src/helper/runner/managed_net.zig (boundary.record)",
-        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig dumps its tail",
+        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig reads it and dumps its tail",
         .purpose = "The boundary's own lines, also sent to the recorder",
+    },
+    .{
+        .pattern = "computers/<id>/boundary.log.1",
+        .kind = .diagnostic_log,
+        .writer = "src/helper/runner/managed_net.zig (boundary.record), once boundary.log is full",
+        .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig reads it and dumps its tail",
+        .purpose = "The lines before those of boundary.log",
     },
     .{
         .pattern = "computers/<id>/gvproxy.log",
@@ -239,9 +246,9 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/helper.log",
         .kind = .diagnostic_log,
-        .writer = "launchd (launchd.plist), or systemd-run and the helper in its scope, from src/drivers/helper.zig",
+        .writer = "launchd (launchd.plist), or systemd-run and the helper in its scope, from src/drivers/helper.zig; src/helper/daemon/daemon.zig (logLine)",
         .consumer = "operator diagnostics",
-        .purpose = "The helper's standard output and error as a launchd job or in a systemd scope",
+        .purpose = "The helper's standard output and error as a launchd job or in a systemd scope, why a fork of the computer was not made, and which file of one held a private key that is cut",
     },
     .{
         .pattern = "computers/<id>/helper.plist",
@@ -356,6 +363,20 @@ pub const registry = [_]Artifact{
         .purpose = "An import whose stage the computer said is whole: its digest, its nonce and the summary of what was sent",
     },
     .{
+        .pattern = "computers/<id>/imports/<hex>.why",
+        .kind = .internal_state,
+        .writer = "src/drivers/import/journal.zig (writeNote), when the walk of the Mac stopped over one file, or went on without a folder above it",
+        .consumer = "src/command/calls.zig (importAndWait), which prints it beside what the record holds",
+        .purpose = "Which file of the Mac stopped an import, by its operation, or which folder it could not open, and why, in words",
+    },
+    .{
+        .pattern = "computers/<id>/imports/<hex>.ignored",
+        .kind = .internal_state,
+        .writer = "src/drivers/import/journal.zig (writeNote), when the folder chosen is one Git ignores",
+        .consumer = "src/command/calls.zig (importAndWait), and src/client/c.zig (ravine_engine_follow) for the app",
+        .purpose = "That Git ignores the folder an import copied, by its operation",
+    },
+    .{
         .pattern = "computers/<id>/answers.log",
         .kind = .internal_state,
         .writer = "src/helper/boundary/hold.zig (via src/helper/runner/managed_net.zig)",
@@ -425,7 +446,8 @@ pub fn orphanCount(items: []const Artifact) usize {
 /// the directory's file system whether it shares blocks with two files it removes
 /// (`storage.io.probeReflink`). The recipes are there too, which `ravine` keeps
 /// (`src/recipes/store.zig`): their registry, the disk kept for each, the claims a setup takes
-/// its disk from (`src/recipes/claim.zig`), and the build computers' own data directory.
+/// its disk from (`src/recipes/claim.zig`), what is known of the nixpkgs commits of their locks
+/// (`src/recipes/checked.zig`), and the build computers' own data directory.
 pub const engine_owned = [_][]const u8{
     "LAYOUT",
     "engine/",
@@ -433,6 +455,7 @@ pub const engine_owned = [_][]const u8{
     "run/engine.sock",
     "extensions/",
     "recipes/",
+    "on-nixpkgs-unstable/",
     "rb/",
     "secrets.vault",
     "secrets.key",
@@ -774,7 +797,7 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
     const c = "computers/c-00000000c0ffee01/";
     // A computer missing its folder.
     try std.testing.expectError(error.MissingComputerFolder, verifyDataDir(gpa, dir.path(), id));
-    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", "ssh/config", "ssh/remote.conf", "ssh/ravine.conf", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
+    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", c ++ "imports/000000000000002a.why", c ++ "imports/000000000000002a.ignored", "ssh/config", "ssh/remote.conf", "ssh/ravine.conf", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "on-nixpkgs-unstable/a1-b2", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
     // The control socket, a socket indeed.
     var hb: sys.PathBuf = undefined;
     try sys.mkdirPrivate(try sys.pathZ(&hb, "{s}/h", .{dir.path()}));

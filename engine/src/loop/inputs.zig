@@ -264,6 +264,8 @@ fn fromOutside(comptime kind: api.TextKind) bool {
         .manifest, .manifest_reason, .manifest_field => false,
         // The panel a read names is never in the state either.
         .panel_id => false,
+        // The key of a preview is the driver's, and in no input.
+        .preview_key => false,
     };
 }
 
@@ -311,7 +313,7 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
                 return true;
             },
             // A port number says nothing a value could hide in.
-            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return false,
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => return false,
         },
         .frame, .driver, .clock, .extension_part => return false,
     }
@@ -341,7 +343,7 @@ pub fn redactObservation(vault: *const Vault, raw: *input.Raw) Taken {
                 }
                 return .keep;
             },
-            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => {},
         },
         .frame, .driver, .clock, .extension_part => {},
     }

@@ -133,7 +133,7 @@ extension RavineStore {
         if let action = actions[.computer(computer.id)] {
             return action.isUnknown ? "Outcome unknown" : action.kind.progressText
         }
-        return computer.state.title
+        return computer.state.title(computer.pauseCause)
     }
 }
 

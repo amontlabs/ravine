@@ -280,14 +280,16 @@ const Channel = struct {
         const by: []const u8 = if (f.by.len == 0) "" else std.fmt.bufPrint(&by_buf, ",\"by\":\"{s}\"", .{f.by}) catch "";
         var override_buf: [40]u8 = undefined;
         const override: []const u8 = if (!f.override.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{f.override.word()}) catch "";
+        const path = self.shared.record.shown(&path_buf, f.path, 300);
         const line = "\"kind\":\"service-call\",\"id\":{d},\"call\":{d},\"port\":{d},\"label\":\"{s}\",\"grant\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"verdict\":\"{s}\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}{s}{s}";
         const args = .{
-            self.id,                        self.calls,                                           self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
-            rec.esc(&method_buf, f.method), rec.esc(&path_buf, f.path[0..@min(f.path.len, 300)]), f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
-            f.rule,                         f.version,                                            field,      by,                                override,
+            self.id,                        self.calls,     self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
+            rec.esc(&method_buf, f.method), path orelse "", f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
+            f.rule,                         f.version,      field,      by,                                override,
         };
         switch (when) {
-            .before_the_call => return self.shared.record.put(line, args),
+            // Without its path the line does not say which call went on.
+            .before_the_call => return path != null and self.shared.record.put(line, args),
             .of_a_refusal => {
                 self.shared.record.write(line, args);
                 return true;
@@ -417,6 +419,9 @@ const Channel = struct {
                 }
                 var b = hold.Fingerprint.Begun.ofService(self.port, self.entry.grant, method, request.target.of(head));
                 b.overridesOf(&request, head);
+                self.shared.clearShown(&b.f, method, request.target.of(head)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.Closed,
+                };
                 var fp = b.finish(hold.bodyHash(self.wire.items));
                 fp.keepFields(call.fields);
                 fp.heldBy(got.rule, null);
@@ -466,7 +471,10 @@ const Channel = struct {
         f.verdict = "allow";
         if (!self.fact(f) or !self.recordEdits(&rewritten)) {
             self.keepYes(yes, &held);
-            self.answer("503 Service Unavailable", "Ravine did not forward this call: it could not be written in the record first.");
+            // The computer's record may hold the call as one that goes on: it says now that it did not.
+            f.verdict = "refused";
+            f.why = "not-recorded";
+            self.refuse(f, "503 Service Unavailable", "Ravine did not forward this call: it could not be written in the record first.");
             return false;
         }
         if (yes) |y| {
@@ -506,7 +514,7 @@ const Channel = struct {
     fn recordEdits(self: *Channel, sent: *const Rewritten) bool {
         if (sent.host_was) |was| {
             var was_buf: [400]u8 = undefined;
-            if (!self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, rec.esc(&was_buf, was[0..@min(was.len, 200)]) })) return false;
+            if (!self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, self.shared.record.shown(&was_buf, was, 200) orelse return false })) return false;
         }
         if (sent.origins == 0) return true;
         return self.shared.record.put("\"kind\":\"header-removed\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"origin\",\"count\":{d}", .{ self.id, self.calls, self.port, sent.origins });
@@ -1880,6 +1888,87 @@ test "a call a rule holds goes on once you allow it once, and is refused when yo
     try testing.expect(std.mem.find(u8, lines, "\"how\":\"you\"") != null);
 }
 
+/// What the hold's hook is told of a held call.
+const HeldTold = struct {
+    path_buf: [hold.path_shown_max]u8 = undefined,
+    path_len: usize = 0,
+
+    fn events(self: *HeldTold) relay.Shared.HoldEvents {
+        return .{ .ctx = self, .held = held, .spent = spent, .ended = ended };
+    }
+    fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
+        const self: *HeldTold = @ptrCast(@alignCast(ctx));
+        self.path_len = fp.path().len;
+        @memcpy(self.path_buf[0..self.path_len], fp.path());
+    }
+    fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
+    fn ended(_: *anyopaque, _: hold.Key, _: hold.Ended) void {}
+};
+
+test "a held call's ask, its lines and the answers log hold no value of a secret its path does, nor a part of one" {
+    const value = "VAL-k-0123456789abcdef";
+    const cleared: [value.len]u8 = @splat('*');
+    const secrets = "{\"name\":\"k\",\"computer\":\"c1\",\"placeholder\":\"PH-k-0123456789abcdef\",\"value\":\"" ++ value ++ "\",\"hosts\":[\"api.example.com\"],\"places\":[\"header:x-api-key\"]}";
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var rules_buf: [512]u8 = undefined;
+    var cfg_buf: [4096]u8 = undefined;
+    const plain = try policyText(&cfg_buf, 1, "limited", service.port, 1, try withPort(&rules_buf,
+        \\{"id":"show","action":"hold","host":"","service":PORT,"path_prefix":"/api/show"}
+    , service.port));
+    const with_secret = try std.mem.replaceOwned(u8, testing.allocator, plain, "\"roots\":\"r\",", "\"roots\":\"r\",\"secrets\":[" ++ secrets ++ "],");
+    defer testing.allocator.free(with_secret);
+    try testing.expect(std.mem.find(u8, with_secret, value) != null);
+    var b: Bench = .{ .h = undefined };
+    try b.open(with_secret);
+    defer b.close();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-service-log-{x}", .{rnd}, 0);
+    if (c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = c.unlink(log_path.ptr);
+        _ = c.rmdir(dir.ptr);
+    }
+    try b.h.shared.useHoldLog(dir);
+    var told: HeldTold = .{};
+    b.h.shared.hold_events = told.events();
+    var buf: [4096]u8 = undefined;
+    const start = "/api/show/";
+    // Whole in what an ask shows; across the end of what an ask shows, 256 bytes; across the end of
+    // what the line of a call keeps, 300.
+    inline for (.{ "", @as([240]u8, @splat('a')), @as([280]u8, @splat('a')) }) |fill| {
+        const target = start ++ fill ++ value ++ "/x";
+        const shown = start ++ fill ++ cleared ++ "/x";
+        const p = try b.connect(service.port);
+        defer net.close(p.fd);
+        try p.write("POST " ++ target ++ " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}");
+        try waitParked(b.h, 1);
+        try testing.expectEqualStrings(shown[0..@min(shown.len, hold.path_shown_max)], told.path_buf[0..told.path_len]);
+        // The hold ends, and the yes that comes after is kept, with the path the rules match.
+        b.h.shared.holds.endAll();
+        try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try p.message(&buf)));
+        var begun = hold.Fingerprint.Begun.ofService(service.port, 1, "POST", target);
+        _ = try b.h.shared.holds.answer(.{ .key = begun.finish(hold.bodyHash("{}")).key, .gen = 1, .answer = .once, .version = 1 });
+    }
+    try testing.expectEqual(@as(usize, 3), b.h.shared.holds.counts().late);
+    const lines = try b.lines();
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, lines, "\"kind\":\"held\""));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, lines, "\"kind\":\"service-call\""));
+    try testing.expect(std.mem.find(u8, lines, "VAL-k") == null);
+    var file_buf: [16384]u8 = undefined;
+    const fd = c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = c.close(fd);
+    const file = file_buf[0..@intCast(@max(0, c.read(fd, &file_buf, file_buf.len)))];
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, file, " S"));
+    try testing.expect(std.mem.find(u8, file, std.fmt.comptimePrint("{x}", .{value})) == null);
+}
+
 test "your yes lets a held call go whose rules read more fields than its ask keeps" {
     var service: FakeService = .{};
     try service.start();
@@ -1936,6 +2025,24 @@ test "in a closed computer the channel still serves a granted call, while the ne
     try testing.expectEqual(@as(u32, 2), service.connects.load(.acquire));
 }
 
+test "a granted service that answers in HTTP/1.0 is reached as any other, one call a connection" {
+    var server = try relay.PythonServer.start();
+    defer server.stop();
+    var rules_buf: [256]u8 = undefined;
+    var cfg_buf: [1024]u8 = undefined;
+    var b: Bench = .{ .h = undefined };
+    try b.open(try policyText(&cfg_buf, 1, "limited", server.port, 1, try withPort(&rules_buf, all_rule, server.port)));
+    defer b.close();
+    const p = try b.connect(server.port);
+    defer net.close(p.fd);
+    try p.write("GET /page.html HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    var buf: [4096]u8 = undefined;
+    const reply = try p.message(&buf);
+    try testing.expectEqualStrings("HTTP/1.0 200", statusOf(reply));
+    try testing.expect(std.mem.endsWith(u8, reply, relay.PythonServer.page));
+    try testing.expect(try p.ended());
+}
+
 test "a call to a granted service nothing listens on is refused and recorded" {
     const free = try net.listenTcp(net.Address.loopback(0));
     const port = net.boundPort(free);
@@ -1972,6 +2079,58 @@ test "a call whose fact cannot be written is refused and never reaches the servi
     try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
     // With the record back, the same call goes on.
     try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf)));
+}
+
+test "the computer's record says a call went nowhere when boundary.log did not take its line" {
+    const Kept = struct {
+        buf: [4096]u8 = undefined,
+        len: usize = 0,
+        fn take(ctx: *anyopaque, line: []const u8) void {
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(line.len, k.buf.len - k.len);
+            @memcpy(k.buf[k.len..][0..n], line[0..n]);
+            k.len += n;
+        }
+    };
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    const unwritable = c.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+    try testing.expect(unwritable >= 0);
+    defer _ = c.close(unwritable);
+    const kept_fd = b.h.record.fd;
+    var kept: Kept = .{};
+    b.h.record.fd = unwritable;
+    b.h.record.on_line = .{ .ctx = &kept, .line_fn = Kept.take };
+    var buf: [4096]u8 = undefined;
+    const reply = try b.call(service.port, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    b.h.record.fd = kept_fd;
+    b.h.record.on_line = null;
+    try testing.expectEqualStrings("HTTP/1.1 503", statusOf(reply));
+    const lines = kept.buf[0..kept.len];
+    const last = lines[std.mem.findLast(u8, lines, "\"kind\":\"service-call\"").?..];
+    try testing.expect(std.mem.find(u8, last, "\"path\":\"/api/tags\"") != null);
+    try testing.expect(std.mem.find(u8, last, "\"verdict\":\"refused\",\"why\":\"not-recorded\"") != null);
+}
+
+test "a call whose long path there is no memory to search goes nowhere" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    const gpa = b.h.record.gpa;
+    b.h.record.gpa = testing.failing_allocator;
+    var buf: [4096]u8 = undefined;
+    const long: [400]u8 = comptime @splat('a');
+    const reply = b.call(service.port, "GET /" ++ long ++ " HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
+    b.h.record.gpa = gpa;
+    try testing.expectEqualStrings("HTTP/1.1 503", statusOf(try reply));
+    try testing.expectEqualStrings("", service.received());
 }
 
 test "the list of granted ports is the policy's in force, one per line" {

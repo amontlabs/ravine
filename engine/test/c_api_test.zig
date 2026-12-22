@@ -1496,6 +1496,68 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     try r.stop(gpa);
 }
 
+test "a follow says which of the imports it tells copied a folder that Git ignores" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-ignored");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
+    try support.waitIdle(tmp.path());
+    try expectOk(ravine.ravine_computers_start(a, 1, &acc));
+    try support.waitIdle(tmp.path());
+
+    // What the driver leaves of an import, for whichever operation it turns out to be.
+    const imports = "/computers/c-0000000000000001/imports";
+    for ([_][]const u8{ "/computers", "/computers/c-0000000000000001", imports }) |sub| {
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}{s}", .{ tmp.path(), sub }));
+    }
+    const Case = struct { kind: []const u8, failed: bool = false, says: bool };
+    const cases = [_]Case{
+        .{ .kind = "why", .says = false },
+        .{ .kind = "ignored", .says = true },
+        // Nothing was copied.
+        .{ .kind = "ignored", .failed = true, .says = false },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        for (0..16) |op| {
+            var dir_buf: sys.PathBuf = undefined;
+            var name_buf: [32]u8 = undefined;
+            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), "Git ignores this folder. It was copied because you chose it.\n");
+        }
+        mock.import_answer = if (case.failed) .{ .failed = .destination_exists } else null;
+        gpa.free(try snapshotOf(a));
+        const spec: ravine.RavineImportSpec = .{ .source = str("/Users/me/app/build"), .dest = str("build"), .include_ignored = false, .include_env = false, .https_remotes = false };
+        try expectOk(ravine.ravine_computers_import(a, 1, &spec, &acc));
+        try support.waitIdle(tmp.path());
+        const told = for (0..100) |_| {
+            var f: ravine.RavineFollow = undefined;
+            try expectOk(ravine.ravine_engine_follow(a, 100, &f));
+            defer _ = ravine.ravine_buf_free(&f.events_json);
+            try testing.expect(f.kind != ravine.follow_resync);
+            if (f.kind != ravine.follow_events or std.mem.indexOf(u8, bufText(&f.events_json), "\"files_imported\"") == null) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
+            defer parsed.deinit();
+            const copied = parsed.value.object.get("ignored_folders_copied") orelse break false;
+            try testing.expectEqual(@as(usize, 1), copied.array.items.len);
+            try testing.expectEqual(@as(i64, @intCast(acc.op)), copied.array.items[0].integer);
+            break true;
+        } else return error.Timeout;
+        try testing.expectEqual(case.says, told);
+    }
+    stopped = true;
+    try r.stop(gpa);
+}
+
 const BlockedFollow = struct {
     handle: ravine.RavineClient,
     status: ravine.RavineStatus = undefined,
@@ -2399,7 +2461,7 @@ const exported = [_][]const u8{
     "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",      "ravine_ssh_include_uninstall",
     "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",          "ravine_host_sync_ssh",
     "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",             "ravine_server_install",
-    "ravine_server_uninstall",
+    "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2424,7 +2486,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 93), exported.len);
+    try testing.expectEqual(@as(usize, 95), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2944,7 +3006,15 @@ fn everyFunction() !void {
         defer gpa.free(of_main);
         try expectHolds(of_main, "\"kind\":\"forward\",\"state\":\"open\"");
         try expectHolds(of_main, "\"kind\":\"preview\",\"state\":\"open\"");
+        // The list names no key: it is the answer to a read of its own, for a preview alone.
+        try testing.expect(std.mem.indexOf(u8, of_main, &drivers.MockDriver.preview_key) == null);
+        const key = try takeText(lib("ravine_ports_preview_key")(a, preview_port, &out), &out);
+        defer gpa.free(key);
+        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"kind\":\"key\",\"data\":\"" ++ drivers.MockDriver.preview_key ++ "\"}", key);
     }
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_preview_key")(a, forward_port, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_preview_key")(a, 99, &out));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), lib("ravine_ports_preview_key")(a, preview_port, null));
     // Pre-grants: kept as given, one overlapping refused, revoked only as granted.
     try expectOk(lib("ravine_ports_grant")(a, main, 3000, 3001));
     try expectCode(@backingInt(api.ErrorCode.port_grant_overlaps), lib("ravine_ports_grant")(a, main, 3001, 3005));
@@ -3323,6 +3393,12 @@ fn everyFunction() !void {
         try expectOk(lib("ravine_buf_free")(&about));
         defer _ = lib("ravine_buf_free")(&manifest_out);
         try checkManifestAnswer(shipped, bufText(&manifest_out));
+        // Nor does what a line of the disk's gaps is.
+        var is_loss = false;
+        for ([_][]const u8{ "written_back", "journal", "a reason of a later build" }, [_]bool{ false, true, true }) |reason, want| {
+            try expectOk(lib("ravine_record_disk_gap_is_loss")(str(reason), &is_loss));
+            try testing.expectEqual(want, is_loss);
+        }
     }
     try everyFunctionLooseAndServer(a, data);
 
@@ -3436,7 +3512,7 @@ noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const 
     var ver_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(lib("ravine_version_info")(&ver_out));
     defer _ = lib("ravine_buf_free")(&ver_out);
-    try expectHolds(bufText(&ver_out), "\"protocol\":9");
+    try expectHolds(bufText(&ver_out), "\"protocol\":10");
 
     var cfg_buf: sys.PathBuf = undefined;
     const missing_cfg = try sys.pathZ(&cfg_buf, "{s}/no-ssh-config", .{data});
@@ -4424,9 +4500,10 @@ test "ravine_version_info and ravine_client_protocol_version work and free clean
         try testing.expectEqual(@as(i64, api.version), obj.get("protocol").?.integer);
         try testing.expectEqual(@as(i64, 8), obj.get("min_protocol").?.integer);
         const versions = obj.get("versions").?.array.items;
-        try testing.expectEqual(@as(usize, 2), versions.len);
+        try testing.expectEqual(@as(usize, 3), versions.len);
         try testing.expectEqual(@as(i64, 8), versions[0].integer);
         try testing.expectEqual(@as(i64, 9), versions[1].integer);
+        try testing.expectEqual(@as(i64, 10), versions[2].integer);
     }
 
     // NULL out_json is refused with invalid_argument.
@@ -4850,7 +4927,7 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     for ([_]struct { seen: []const u8, reason: ?[]const u8, found: ?[]const u8 = null }{
         .{ .seen = "yes|yes|yes|yes|ravine 9.9.9, protocol 9|", .reason = "newer_installed", .found = "9.9.9" },
         .{ .seen = "yes|yes|no|yes||ravine 0.1.0, protocol 9", .reason = "engine_unknown" },
-        .{ .seen = "yes|yes|yes|yes|ravine 0.2.0, protocol 9|", .reason = null },
+        .{ .seen = std.fmt.comptimePrint("yes|yes|yes|yes|ravine 0.2.0, protocol {d}|", .{api.version}), .reason = null },
     }) |row| {
         var body_buf: [512]u8 = undefined;
         const body = try std.fmt.bufPrint(&body_buf, "printf 'DATA=/d\\nRAVINE_AT /home/me/.local/bin/ravine\\nRAVINE_SEEN {s}\\nRAVINE_READY\\n'\ncat >/dev/null", .{row.seen});

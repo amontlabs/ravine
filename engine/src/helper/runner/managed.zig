@@ -38,6 +38,7 @@ const daemon = @import("helper_daemon");
 const adapters = @import("helper_adapters");
 const storage = @import("storage");
 const matcher_mod = @import("matcher");
+const owed = @import("owed.zig");
 const serve = @import("serve.zig");
 const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
@@ -141,6 +142,9 @@ pub const Options = struct {
     lock_poll_ms: u32 = 100,
     /// How often the supervisor looks at gvproxy and the store.
     tick_ms: u32 = 250,
+    /// How long the start waits for the names of the disk, which give the guest's first changes
+    /// their paths. A disk with more names than are read by then starts with the rest unread.
+    names_wait_ms: u32 = 1000,
     /// The link of the computer's lines to the engine's recorder.
     record: record_mod.Options = .{},
     /// What a `signin.sock` sender has to finish its frame.
@@ -241,6 +245,10 @@ pub const Runner = struct {
     hook: block_hook.Hook = undefined,
     hook_ready: bool = false,
     block: krun.BlockHook = undefined,
+    /// The names the disk held at the start are read, as far as they can be.
+    names_read: std.atomic.Value(bool) = .init(false),
+    /// The start no longer waits for them, and the guest may run.
+    guest_runs: std.atomic.Value(bool) = .init(false),
 
     // The record.
     link: ?*record_mod.Link = null,
@@ -289,6 +297,10 @@ pub const Runner = struct {
     serving: bool = false,
     links: signin_mod.Links = undefined,
     links_running: bool = false,
+    /// What is said once, kept until the engine has it.
+    owed_numbers: owed.Numbers = .{},
+    owed_links: owed.Links,
+    owed_ends: owed.Ends,
     ports: signin_mod.Ports = undefined,
     ports_ready: bool = false,
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
@@ -303,7 +315,7 @@ pub const Runner = struct {
     /// `mutex`.
     unsure: bool = false,
     roots_buf: sys.PathBuf = undefined,
-    threads: [4]?std.Thread = @splat(null),
+    threads: [5]?std.Thread = @splat(null),
 
     /// A runner for computer `opts.computer` of `opts.data`, nothing opened yet.
     pub fn create(gpa: std.mem.Allocator, lib: *krun.Lib, opts: Options) error{ OutOfMemory, NameTooLong }!*Runner {
@@ -316,6 +328,8 @@ pub const Runner = struct {
             .hex = undefined,
             .helper = .init(opts.computer, opts.generation),
             .attached = .{ .computer = opts.computer },
+            .owed_links = .{ .numbers = &r.owed_numbers },
+            .owed_ends = .{ .numbers = &r.owed_numbers },
             .net = .{ .gpa = gpa, .computer_text = undefined, .roots = opts.roots, .ca_send_timeout_ms = opts.ca_send_timeout_ms },
         };
         lease.hex16(&r.hex, opts.computer);
@@ -371,6 +385,7 @@ pub const Runner = struct {
         r.dropHeldRoots();
         try r.buildMachine();
         try r.startControl();
+        r.awaitNames();
         {
             r.mutex.lock();
             defer r.mutex.unlock();
@@ -511,17 +526,35 @@ pub const Runner = struct {
             l.mutex.unlock();
         }
         r.bridge_ready = true;
-        // The observer reads ext4's journal; a disk it cannot read leaves the file facts out.
+        // The observer reads ext4's journal. A disk it cannot start on, or no memory to, leaves the file
+        // facts out: one gap says it for the whole run.
         const obs = try r.gpa.create(observer.Observer);
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{})) |o| {
+        // The key of the names' tables is drawn here: a guest that knew it could make them slow.
+        var key: [8]u8 = undefined;
+        try sys.randomBytes(&key);
+        const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names })) |o| {
             obs.* = o;
             r.obs = obs;
-        } else |err| switch (err) {
-            else => r.gpa.destroy(obs),
+        } else |err| {
+            r.gpa.destroy(obs);
+            r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
+            onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
         r.hook_ready = true;
         r.block = r.hook.blockHook();
+        if (r.obs != null) r.threads[4] = try std.Thread.spawn(.{}, namesLoop, .{r});
+    }
+
+    /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
+    fn awaitNames(r: *Runner) void {
+        defer r.guest_runs.store(true, .release);
+        if (r.threads[4] == null) return;
+        for (0..r.opts.names_wait_ms) |_| {
+            if (r.names_read.load(.acquire)) return;
+            sys.sleepMs(1);
+        }
     }
 
     fn onDiskEvent(ctx: *anyopaque, ev: observer.Event) void {
@@ -737,6 +770,7 @@ pub const Runner = struct {
         var sb: sys.PathBuf = undefined;
         r.links = .{
             .server = &r.server,
+            .owed = &r.owed_links,
             .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")),
             .frame_timeout_ms = r.opts.links_frame_timeout_ms,
         };
@@ -831,6 +865,7 @@ pub const Runner = struct {
         r.dropHeldRoots();
         if (r.wake) |*w| w.signal();
         if (r.signals) |*w| w.signal();
+        if (r.hook_ready) r.hook.wakeNames();
         // A checkpoint that waits for a change of the guest's is not made: the disk's worker ended
         // with the machine, and may never say that the change is done. Under the hook's lock, so
         // that one about to wait hears it.
@@ -850,6 +885,7 @@ pub const Runner = struct {
         r.reached_ready = false;
         if (r.serving) r.server.stop();
         r.serving = false;
+        r.owed_links.end();
         for (&r.threads) |*t| {
             if (t.*) |th| th.join();
             t.* = null;
@@ -913,6 +949,34 @@ pub const Runner = struct {
         };
     }
 
+    /// Reads the names of the disk for the paths of its changes: all of them at the start, and
+    /// again each time the observer lost track of them. While the guest runs, this thread rests
+    /// nine times as long as it read, whatever is left to read: a guest that gives it more and more
+    /// takes a tenth of a core at most.
+    fn namesLoop(r: *Runner) void {
+        const rest = 9;
+        defer r.names_read.store(true, .release);
+        const obs = r.obs orelse return;
+        // With no memory for it, a path says what it lacks.
+        var reader = observer.NameReader.init(r.gpa, obs, r.hook.guard()) catch return;
+        defer reader.deinit();
+        // What it read for and has not rested for yet: a sleep is a millisecond at least.
+        var to_rest: u64 = 0;
+        while (!r.stopping.load(.acquire)) {
+            const began = sys.tryAwakeNs() catch return;
+            const more = reader.step();
+            if (r.guest_runs.load(.acquire)) to_rest +|= ((sys.tryAwakeNs() catch return) -| began) *| rest;
+            const ms = to_rest / std.time.ns_per_ms;
+            if (ms > 0) {
+                r.sleepOrWake(std.math.cast(u32, @min(ms, std.math.maxInt(i32))) orelse return);
+                to_rest -= ms * std.time.ns_per_ms;
+            }
+            if (more) continue;
+            r.names_read.store(true, .release);
+            r.hook.waitNames(&r.stopping);
+        }
+    }
+
     /// gvproxy started again when it ended by itself, and the computer paused when the store
     /// failed a copy or a flush.
     fn tickLoop(r: *Runner) void {
@@ -920,11 +984,25 @@ pub const Runner = struct {
             r.sleepOrWake(r.opts.tick_ms);
             if (r.stopping.load(.acquire)) return;
             if (r.hook_ready) r.hook.nudge();
-            r.mutex.lock();
-            defer r.mutex.unlock();
-            r.restartGvproxy();
-            r.pauseOnFault();
+            r.tick();
+            // With no lock of the runner's: a monitor that does not read is waited for, briefly.
+            r.sayOwed();
         }
+    }
+
+    fn tick(r: *Runner) void {
+        r.mutex.lock();
+        defer r.mutex.unlock();
+        r.restartGvproxy();
+        r.pauseOnFault();
+    }
+
+    /// Says again what an engine that is there has not said it has (`owed`).
+    fn sayOwed(r: *Runner) void {
+        if (!r.serving) return;
+        const now = sys.tryAwakeNs() catch return;
+        r.owed_links.beatAt(&r.server, now, owed.beat_ns);
+        r.owed_ends.beatAt(&r.server, now, owed.beat_ns);
     }
 
     /// gvproxy that ended, started again (GvLease): with the newest of the policy the helper
@@ -1128,6 +1206,7 @@ pub const Runner = struct {
         var key_hex: [64]u8 = undefined;
         var body_hex: [64]u8 = undefined;
         const body: []const u8 = if (fp.read) hexOf(&body_hex, fp.body) else "";
+        owed.heldAgain(&r.owed_ends, fp.key);
         r.server.push(.{ .held = .{
             .fingerprint = hexOf(&key_hex, fp.key),
             .host = fp.host(),
@@ -1153,8 +1232,7 @@ pub const Runner = struct {
     fn endedEvent(ctx: *anyopaque, key: boundary.hold.Key, why: boundary.hold.Ended) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        var key_hex: [64]u8 = undefined;
-        r.server.push(.{ .hold_ended = .{ .fingerprint = hexOf(&key_hex, key), .how = @tagName(why) } });
+        r.owed_ends.say(&r.server, &.init(key, why), sys.tryAwakeNs() catch 0);
     }
 
     fn hexOf(buf: *[64]u8, bytes: [32]u8) []const u8 {
@@ -1167,6 +1245,13 @@ pub const Runner = struct {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         switch (cmd.*) {
             .ping => return .ok,
+            // The connection's server keeps it (`serve.Conn.replied`).
+            .numbered => return .ok,
+            .taken => |t| {
+                r.owed_links.taken(t.n);
+                r.owed_ends.taken(t.n);
+                return .ok;
+            },
             // The ports keep their own lock: a slow callback never holds up another command.
             .open_port => |o| {
                 r.ports.open(o.port_id, o.link_url) catch return refused;
@@ -1213,7 +1298,12 @@ pub const Runner = struct {
                 return .ok;
             },
             .ask_again => {
+                // What no engine said it has. The ends come before the requests held now.
+                const now = sys.tryAwakeNs() catch 0;
+                r.owed_links.again(&r.server, now);
+                r.owed_ends.again(&r.server, now);
                 r.net.askAgain();
+                r.ports.finishedAgain();
                 // The engine came back: it learns the computer's listeners again too.
                 r.reached.pushLast();
                 return .ok;
@@ -1256,9 +1346,9 @@ pub const Runner = struct {
             .pause, .@"resume", .attach_secret, .checkpoint, .fork => true,
             .apply_policy => |a| !a.narrowing,
             .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch > d.epoch else false,
-            .wipe_secret, .stop, .status, .ping => false,
+            .wipe_secret, .stop, .status, .status_why, .ping => false,
             // Decided before any lock.
-            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .register_launch, .connect, .lifeline => false,
+            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .connect, .lifeline => false,
         };
     }
 
@@ -1283,6 +1373,7 @@ pub const Runner = struct {
         return switch (cmd.*) {
             .ping => .ok,
             .status => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch } },
+            .status_why => .{ .status = .{ .generation = r.opts.generation, .phase = r.phase, .policy_epoch = r.helper.applied.epoch, .fault = r.pausedFor() } },
             .apply_policy => |a| r.applyPolicy(&a),
             .attach_secret => |a| r.attachSecret(&a),
             .detach_secret => |d| r.detachSecret(d.id),
@@ -1290,10 +1381,19 @@ pub const Runner = struct {
             .pause => r.pause(),
             .@"resume" => r.unpause(),
             // Taken before the lock, by `command`.
-            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .register_launch, .checkpoint, .fork => refused,
+            .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .checkpoint, .fork => refused,
             .stop => if (r.requestStop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
+        };
+    }
+
+    /// The disk fault the computer is paused for, as `status_why` names it; empty when it is not
+    /// paused, or for none.
+    pub fn pausedFor(r: *const Runner) []const u8 {
+        return switch (r.phase) {
+            .paused => if (!r.hook_ready) "" else if (r.hook.faultWhy()) |why| @tagName(why) else "",
+            .waiting, .holding, .booted, .exited => "",
         };
     }
 
@@ -1358,6 +1458,7 @@ pub const Runner = struct {
         var gv_applied = r.helper.applied;
         _ = r.helper.apply(&p);
         r.net.applyGvproxy(&gv_applied, &p) catch {
+            r.sayLine("gvproxy did not start again for policy {d}; the last program not started had error {d}: it is tried again at once", .{ p.epoch, daemon.spawn.lastRefusal() });
             // gvproxy starts again with it on the next tick.
             r.net.killGvproxy();
             return failed;
@@ -1701,7 +1802,11 @@ pub const Runner = struct {
             const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
                 std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
             if (!known) return error.Refused;
-            storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes) catch return error.Failed;
+            var line: [storage.fork.log_line_max]u8 = undefined;
+            var said: std.Io.Writer = .fixed(&line);
+            const result = storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said);
+            daemon.logLine(r.dir(), said.buffered());
+            result catch return error.Failed;
         }
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;

@@ -81,13 +81,13 @@ public enum EpistemicClassifier {
     public static func classify(recordLine line: RecordLine) -> EpistemicKind {
         if line.is == .report { return .report }
         switch line.kind {
-        case .gap, .diskGap, .silence: return .gap
+        case .gap, .diskGap, .silence: return line.isLoss ? .gap : .fact
         case .report: return .report
         case .event, .modelCall, .toolCall, .fileChange, .hostReached, .control,
              .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             return .fact
         // A kind this build does not know, such as the agent's summary of itself an older record
         // holds or a kind written after this build, is never shown as a fact.

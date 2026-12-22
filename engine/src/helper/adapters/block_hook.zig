@@ -10,7 +10,7 @@
 //! The observer is told only what landed, never what is about to: the bytes of a write as
 //! `written` hands them on, once they are on the disk (asked for only while an observer reads the
 //! disk), and the zeros of a write of zeroes or a discard once `done` says it succeeded (patch
-//! 0024). A change that failed tells it nothing more.
+//! 0024). A change that failed may have landed in part: it is told that nobody knows what is there.
 //!
 //! A moment is a swap between two changes (`checkpoint-per-system-v2`). From `before` letting a
 //! change through until `done` says it is over, landed or failed, a change is in flight; libkrun
@@ -43,6 +43,9 @@
 //! store: each takes `mutex`, which the guest may keep for as long as its change takes. The helper
 //! never waits for it while it holds the lock its commands are taken under. What it says and asks of
 //! a fault takes no lock (`Fault`).
+//! The thread that reads the names of the disk for the observer (`observer.NameReader`) takes the
+//! lock through `guard`, for the moments it touches the observer and never while it reads: no write
+//! waits for the disk's names.
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -98,7 +101,10 @@ const Fault = packed struct(u64) {
         /// A change came since: the fault before the resume is over, and any now is a new one.
         went_on,
     } = .no,
-    _: u28 = 0,
+    /// The disk had no room for the last one that counted, or for one met since. Says something
+    /// only while there is a fault.
+    full: bool = false,
+    _: u27 = 0,
 };
 
 pub const Hook = struct {
@@ -127,6 +133,8 @@ pub const Hook = struct {
     nudge_seen: u32 = 0,
     /// Signalled when the change at hand is done or refused, and at a nudge: for parked calls.
     settled: io.sys.Cond = .{},
+    /// Signalled when a change left the observer names of the disk to read.
+    names_wait: io.sys.Cond = .{},
     /// Signalled when a control thread leaves or parks: for the disk's worker.
     cleared: io.sys.Cond = .{},
     /// Called at the end of each `written` and `done`, once the observer said all it had to of it,
@@ -139,6 +147,7 @@ pub const Hook = struct {
     /// Frees the hook's conditions, once the machine stopped and no thread calls it.
     pub fn deinit(self: *Hook) void {
         self.settled.deinit();
+        self.names_wait.deinit();
         self.cleared.deinit();
     }
 
@@ -258,7 +267,8 @@ pub const Hook = struct {
         switch (err) {
             // The store takes no change while there is a fault, which was said as it came.
             error.OutOfRange, error.Paused => {},
-            else => self.fault(),
+            error.NoSpace => self.fault(true),
+            else => self.fault(false),
         }
         return .fail;
     }
@@ -278,18 +288,20 @@ pub const Hook = struct {
     }
 
     /// The change in flight is over. The zeros of a write of zeroes or a discard that succeeded
-    /// are what the disk now holds; one that failed changed what it changed, unknown, and the
-    /// observer reads on from the next change it sees. A write's bytes came through `written`.
+    /// are what the disk now holds. One that failed changed what it changed, unknown: the observer says
+    /// so, and believes nothing it kept of what was there. A write's bytes came through `written`.
     fn done(ctx: *anyopaque, kind: krun.WriteKind, offset: u64, len: u64, ok: bool) void {
         const self = of(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!ok) self.stats.failed_after += 1;
-        switch (kind) {
-            .write => {},
-            .write_zeroes, .discard => if (ok) {
-                if (self.observer) |obs| self.zeroesLanded(obs, offset, len);
-            },
+        if (self.observer) |obs| {
+            obs.beginCall();
+            defer obs.endCall();
+            if (!ok) self.notRead(obs, .partial_block, offset, len) else switch (kind) {
+                .write => {},
+                .write_zeroes, .discard => self.zeroesLanded(obs, offset, len),
+            }
         }
         if (self.after) |a| a.call(a.ctx);
         self.in_flight = false;
@@ -317,7 +329,7 @@ pub const Hook = struct {
             // The rest of a block whose start this change does not hold: said, never read as a
             // block of its own.
             self.stats.partial_block_gaps += 1;
-            obs.sink.emit(obs.sink.ctx, .{ .gap = .{ .reason = .partial_block, .block = rel / block_size } });
+            obs.unread(.partial_block, rel / block_size, 1);
             const skip: usize = @intCast(block_size - into);
             if (bytes.len <= skip) return;
             bytes = bytes[skip..];
@@ -325,18 +337,15 @@ pub const Hook = struct {
         }
         if (bytes.len % block_size != 0) self.stats.partial_block_gaps += 1;
         obs.written(rel / block_size, bytes);
+        if (obs.namesWait()) self.names_wait.broadcast();
     }
 
     /// A write of zeroes or a discard that landed: zeros, handed to the observer as they read, in
     /// pieces that end on blocks.
     fn zeroesLanded(self: *Hook, obs: *observer.Observer, offset: u64, len: u64) void {
-        obs.beginCall();
-        defer obs.endCall();
         if (len > zeroes_read_max) {
             self.stats.zeroes_unread += 1;
-            const block = if (offset >= self.fs_offset) (offset - self.fs_offset) / block_size else 0;
-            obs.sink.emit(obs.sink.ctx, .{ .gap = .{ .reason = .zeroes_unread, .block = block } });
-            return;
+            return self.notRead(obs, .zeroes_unread, offset, len);
         }
         var at = offset;
         var left = len;
@@ -350,6 +359,51 @@ pub const Hook = struct {
             at += n;
             left -= n;
         }
+    }
+
+    /// Tells the observer that what the disk holds at `offset..offset+len` is not read, for `reason`.
+    fn notRead(self: *Hook, obs: *observer.Observer, reason: observer.GapReason, offset: u64, len: u64) void {
+        const from = offset -| self.fs_offset;
+        const to = offset +| len -| self.fs_offset;
+        if (from == to) return;
+        const block = from / block_size;
+        obs.unread(reason, block, (to + block_size - 1) / block_size - block);
+        if (obs.namesWait()) self.names_wait.broadcast();
+    }
+
+    // --- The thread that reads the disk's names.
+
+    /// What holds the observer still for `observer.NameReader`.
+    pub fn guard(self: *Hook) observer.Guard {
+        return .{ .ctx = self, .lock = hold, .unlock = letGo };
+    }
+
+    fn hold(ctx: *anyopaque) void {
+        of(ctx).enter();
+    }
+
+    fn letGo(ctx: *anyopaque) void {
+        of(ctx).leave();
+    }
+
+    /// Waits until the observer has names to read, or `stop` is set and `wakeNames` called. It takes
+    /// the plain lock: the disk's worker waits for every thread that is in by `enter`, and this one
+    /// waits for the worker.
+    pub fn waitNames(self: *Hook, stop: *const std.atomic.Value(bool)) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (!stop.load(.acquire)) {
+            if (self.observer) |obs| {
+                if (obs.namesWait()) return;
+            }
+            self.names_wait.wait(&self.mutex);
+        }
+    }
+
+    pub fn wakeNames(self: *Hook) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.names_wait.broadcast();
     }
 
     // --- The helper's control threads.
@@ -411,7 +465,10 @@ pub const Hook = struct {
         self.enter();
         defer self.leave();
         const taken = self.store.flushDisk() catch |err| {
-            self.fault();
+            self.fault(switch (err) {
+                error.NoSpace => true,
+                else => false,
+            });
             return err;
         };
         @memcpy(out[0..taken.len], taken);
@@ -420,7 +477,14 @@ pub const Hook = struct {
 
     // --- Faults. None of these takes a lock.
 
-    const FaultEvent = enum { met, change_begins, resume_begins, resumed, refused };
+    const FaultEvent = union(enum) {
+        /// Whether the disk had no room.
+        met: bool,
+        change_begins,
+        resume_begins,
+        resumed,
+        refused,
+    };
 
     /// The word after `event`, and in its place.
     fn changeFault(self: *Hook, event: FaultEvent) Fault {
@@ -439,8 +503,10 @@ pub const Hook = struct {
             switch (event) {
                 // Met by a change that came before the resume under way, it is a new one all the
                 // same: the resume's answer does not end it.
-                .met => {
-                    if (!w.now or began) next.count +%= 1;
+                .met => |full| {
+                    const counts = !w.now or began;
+                    if (counts) next.count +%= 1;
+                    next.full = full or (!counts and w.full);
                     next.now = true;
                     if (began) next.resuming = .went_on;
                 },
@@ -467,9 +533,19 @@ pub const Hook = struct {
         }
     }
 
-    /// A copy or a flush failed: the helper pauses the computer.
-    pub fn fault(self: *Hook) void {
-        _ = self.changeFault(.met);
+    /// A copy or a flush failed, for want of room on the Mac's disk when `full`: the helper pauses
+    /// the computer.
+    pub fn fault(self: *Hook, full: bool) void {
+        _ = self.changeFault(.{ .met = full });
+    }
+
+    pub const Why = enum { no_space, failed };
+
+    /// What the computer is to be paused for, or null when `pausedByFault` is false.
+    pub fn faultWhy(self: *const Hook) ?Why {
+        const w: Fault = @bitCast(self.fault_word.load(.acquire));
+        if (!w.now) return null;
+        return if (w.full) .no_space else .failed;
     }
 
     /// Whether a copy or a flush failed and the computer is to be paused.

@@ -103,6 +103,8 @@ import Testing
             ("held", ["host": "a.example", "port": 5432, "method": "", "path": "", "fingerprint": "bb", "rule_version": 1]),
             ("hold_ended", ["id": 1, "how": "limit", "fingerprint": "bb"]), ("yes_spent", ["fingerprint": "bb", "line": 1]),
             ("host_reconnected", ["id": 1, "host": "a.example"]),
+            ("yes_not_kept", ["fingerprint": "bb", "line": 1]),
+            ("host_not_reached", ["why": "host-out-of-reach", "id": 1, "request": 1, "host": "a.example"]),
         ]
         let recorder: [(String, [String: Any])] = [
             ("mark", ["mark": "count_open", "count": ["id": 5, "source": ["outside": "disk_tap"]], "process": 1, "source_version": 1]),
@@ -110,6 +112,7 @@ import Testing
             ("gap", ["count": ["id": 5], "first": 3, "missing": 12]), ("gap", ["count": ["id": 5], "after": 3, "missing": NSNull(), "cause": "source_died"]),
             ("silence", ["count": ["id": 5], "after": 3]),
             ("disk_gap", ["reason": "table_full", "block": 0, "commit": 0, "ino": 0]),
+            ("disk_gap", ["reason": "written_back", "block": 0, "commit": 7, "ino": 0]),
             ("caller", ["session": 2, "caller_known": true, "pid": 3, "path": "/usr/local/bin/ravine", "signing": "adhoc", "identifier": NSNull(), "team_id": NSNull(), "signature_valid": true]),
             ("keychain_store", ["store": "memory", "why": "the engine's memory alone, lost when it stops"]),
         ]
@@ -120,10 +123,34 @@ import Testing
         }
     }
 
+    /// The log a kernel found at its start and wrote in place says nothing of missing changes.
+    @MainActor
+    @Test func aLogWrittenBackSaysWhatHappened() {
+        let line = Self.line("disk_gap", ["reason": "written_back", "commit": 7], outside: "disk_tap")
+        #expect(Self.shown(line) == "The computer's disk was left with changes in its log; they were written in place at its start")
+        let lost = Self.line("disk_gap", ["reason": "taken_back", "commit": 7], outside: "disk_tap")
+        #expect(Self.shown(lost) == "Changes on the disk may be missing: taken back")
+    }
+
     @Test func aMissingStretchIsCounted() {
         let gap = PresentedRecordLine(Self.line("gap", ["count": ["id": 5], "first": 3, "missing": 12], outside: "recorder"))
         #expect(WorkspaceRecordText.summary(gap.line) == "12 lines missing from the record")
         #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what VoiceOver reads")
+    }
+
+    /// The lines Ravine still knew follow the gap, written again: the words hold whether any was.
+    @Test func aRecordThatWasMendedSaysWhy() {
+        for (cause, why) in [
+            ("not_on_disk", "never reached the disk"), ("changed", "was changed or taken away on the disk"),
+        ] {
+            for (missing, lines) in [(1, "1 line was"), (4812, "\(WorkbenchFormat.number(4812)) lines were")] {
+                let gap = PresentedRecordLine(Self.line("gap", [
+                    "missing": missing, "first_line": 91, "cause": cause, "named": ["seq": 90 + missing, "hash": "00"], "kept": "000002.lost-91",
+                ], outside: "recorder"))
+                #expect(WorkspaceRecordText.summary(gap.line)
+                    == "\(lines) lost here because part of the record \(why). Ravine wrote again what it still knew.")
+            }
+        }
     }
 
     // MARK: Files

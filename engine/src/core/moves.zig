@@ -193,6 +193,45 @@ pub fn exited(state: api.ComputerState) Exit {
     return exits.get(state);
 }
 
+/// What the engine does when the current helper of a computer in `state` answers that it holds the
+/// computer paused, as it does by itself when the Mac's disk is full.
+pub const Pause = enum {
+    /// Nothing: an operation holds the computer and its end says where it is, or no helper runs.
+    ignored,
+    /// The computer is paused, and stays so until you resume or stop it.
+    lands,
+};
+
+/// There is no such table for a helper that answers that it runs: from a computer wrongly shown
+/// paused, a resume always works, and from one wrongly shown running nothing does.
+pub const pauses: std.EnumArray(api.ComputerState, Pause) = .init(.{
+    .setting_up = .ignored,
+    .stopped = .ignored,
+    .starting = .ignored,
+    .running = .lands,
+    .stopping = .ignored,
+    .pausing = .ignored,
+    .paused = .lands,
+    .resuming = .ignored,
+    .dropping = .ignored,
+    .restoring = .ignored,
+    // Only a stop or an exit says where one is that the engine lost sight of.
+    .not_observed = .ignored,
+});
+
+pub fn pauseSeen(state: api.ComputerState) Pause {
+    return pauses.get(state);
+}
+
+/// Whether a computer in `state` keeps why it is paused: it is, or an operation on it that may fail
+/// would put it back so.
+pub fn keepsPauseCause(state: api.ComputerState) bool {
+    return switch (state) {
+        .paused, .resuming, .stopping, .restoring => true,
+        .setting_up, .stopped, .starting, .running, .pausing, .dropping, .not_observed => false,
+    };
+}
+
 /// Whether a helper may run in a computer in `state`.
 pub fn mayRun(state: api.ComputerState) bool {
     return switch (state) {
@@ -278,6 +317,19 @@ test "a start or a stop that gave up leaves the computer not observed, never sto
     // Only a stop or an exit leaves `not_observed`, and both end at stopped.
     try std.testing.expectEqual(Step{ .refused = .invalid_state }, step(.start, .not_observed));
     try std.testing.expectEqual(Exit.stopped, exited(.not_observed));
+}
+
+test "a pause lands only on a computer that stays where it is, and that a resume then takes on" {
+    for (std.enums.values(api.ComputerState)) |state| {
+        switch (pauseSeen(state)) {
+            .lands => try std.testing.expect(settled(state) and listens(state)),
+            .ignored => {},
+        }
+    }
+    switch (step(.@"resume", .paused)) {
+        .moves => |m| try std.testing.expectEqual(End{ .state = .running }, m.done),
+        .refused => return error.TestUnexpectedResult,
+    }
 }
 
 test "an exit stops only a computer whose run no operation is ending" {

@@ -22,7 +22,8 @@ const Planted = @import("planted.zig").Planted;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
-/// The format of the saved state this build writes, and the ones it reads. Version 12: the
+/// The format of the saved state this build writes, and the ones it reads. Version 13: why a computer
+/// is paused that nobody asked to pause. Version 12: the
 /// listeners the computers report and the ports pre-granted on them, who granted each port, the
 /// generation an open names, whether a close must hold, and where the search for a free port of
 /// your Mac starts. Version 11: the
@@ -34,11 +35,17 @@ const State = state_mod.State;
 /// held request names. Version 8: the computers' rules and open asks, and a computer's asking on
 /// unlisted hosts. Version 7: a computer carries the hosts whose traffic is read. Version 6 had
 /// none.
-pub const state_format_version: u16 = 12;
-pub const state_formats_read = [_]u16{ 11, 12 };
-/// The format of a slot of the log this build writes, and the ones it reads.
-/// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
-/// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
+///
+/// A state is written in version 13 only while a computer has a cause (`formatOf`), and in version 12
+/// otherwise, byte for byte as the build before wrote it: that build then opens the directory.
+pub const state_format_version: u16 = 13;
+pub const state_format_uncaused: u16 = 12;
+pub const state_formats_read = [_]u16{ 11, 12, 13 };
+/// The newest format of a slot of the log this build writes, and the ones it reads. An input that
+/// needs nothing of version 8 is written in version 7.
+/// Version 8: the observation of a computer its helper holds paused. Version 7: calls that open a
+/// forward or a preview and pre-grant or revoke ports, and the observation of a computer's
+/// listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
 /// Version 5: `computers.import`, a setup's copy-in, the failures of an import and the summary a
 /// driver's result carries.
@@ -47,8 +54,9 @@ pub const state_formats_read = [_]u16{ 11, 12 };
 /// calls on rules and asks, and the observations of held requests. Version 2: an observation
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
-pub const slot_format_version: u16 = 7;
-pub const slot_formats_read = [_]u16{ 6, 7 };
+pub const slot_format_version: u16 = 8;
+pub const slot_format_plain: u16 = 7;
+pub const slot_formats_read = [_]u16{ 6, 7, 8 };
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
@@ -79,7 +87,18 @@ const s_last_input = 72;
 const s_last_event = 80;
 const s_body_size = 88;
 
+/// The format `state` is written in. Its computers alone decide: once none is paused for its disk, a
+/// save leaves out of the ring's past events why one was. The record has their lines by then, written
+/// before the input after them was taken, and no client is given the events without what they said
+/// (`events.Ring.clients_from`).
+pub fn formatOf(state: *const State) u16 {
+    for (state.computers.constSlice()) |*c| if (c.pause_cause != null) return state_format_version;
+    return state_format_uncaused;
+}
+
+/// Encodes `state` in the format it needs (`formatOf`).
 pub fn encodeState(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
+    if (formatOf(state) == state_format_uncaused) return encodeStateV12(state, save, buf);
     if (buf.len < state_header_size) return error.NoSpace;
     const body = try api.encodeToBuffer(State, state, buf[state_header_size..]);
     return writeStateHeader(state, save, state_format_version, buf, body.len);
@@ -108,11 +127,76 @@ fn stateChecksum(header: *const [state_header_size]u8, body: []const u8) [32]u8 
     return h.finalResult();
 }
 
+/// The format the header of a saved state names, 0 of one too short to have a header.
+pub fn savedFormat(bytes: []const u8) u16 {
+    if (bytes.len < state_header_size) return 0;
+    return std.mem.readInt(u16, bytes[s_format..][0..2], .little);
+}
+
+/// The format the header of a slot names.
+pub fn slotFormat(header: *const [slot_header_size]u8) u16 {
+    return std.mem.readInt(u16, header[l_format..][0..2], .little);
+}
+
 /// Checksums of the saved state and of a slot, for tests that build a valid file of another
 /// format.
 pub fn resealState(bytes: []u8) void {
     const sum = stateChecksum(bytes[0..state_header_size], bytes[state_header_size..]);
     bytes[s_checksum..][0..32].* = sum;
+}
+
+/// Encodes `state` in saved state format 12, which does not say why a computer is, or was, paused.
+pub fn encodeStateV12(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
+    if (buf.len < state_header_size) return error.NoSpace;
+    var w: api.BufferWriter = .{ .buf = buf[state_header_size..] };
+    try encodeStateBodyV12(&w, state);
+    return writeStateHeader(state, save, state_format_uncaused, buf, w.pos);
+}
+
+fn encodeStateBodyV12(w: anytype, state: *const State) api.EncodeError!void {
+    inline for (@typeInfo(State).@"struct".field_names, @typeInfo(State).@"struct".field_types) |name, F| {
+        switch (comptime sinceV12(name)) {
+            .computers => try api.encodeListUncaused(w, &state.computers),
+            .ring => try state.ring.encodeWireWith(w, api.encodeEventRecordV9),
+            .same => try api.encode(w, F, &@field(state, name)),
+        }
+    }
+}
+
+/// The digest of what a start must bring back of `state`: all of it but why, in the ring's events, a
+/// computer was paused, which a save made once none is leaves out (`formatOf`).
+pub fn keptDigest(state: *const State) [32]u8 {
+    var w: api.HashWriter = .{};
+    encodeKept(&w, state) catch |err| switch (err) {
+        // A HashWriter has no end, so it never runs out of space.
+        error.NoSpace => {},
+    };
+    return w.final();
+}
+
+fn encodeKept(w: anytype, state: *const State) api.EncodeError!void {
+    try encodeStateBodyV12(w, state);
+    for (state.computers.constSlice()) |*c| try api.encode(w, ?api.PauseCause, &c.pause_cause);
+}
+
+/// What format 13 changed of a state's field `name`: a computer's row, and the events of the ring.
+fn sinceV12(comptime name: []const u8) enum { computers, ring, same } {
+    if (std.mem.eql(u8, name, "computers")) return .computers;
+    if (std.mem.eql(u8, name, "ring")) return .ring;
+    return .same;
+}
+
+fn decodeStateBodyV12(body: []const u8, out: *State) api.DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: api.Reader = .{ .bytes = body };
+    inline for (@typeInfo(State).@"struct".field_names, @typeInfo(State).@"struct".field_types) |name, F| {
+        switch (comptime sinceV12(name)) {
+            .computers => try api.decodeListUncaused(&r, &out.computers),
+            .ring => try out.ring.decodeWireWith(&r, api.decodeEventRecordV9),
+            .same => try api.decodeInto(F, &r, &@field(out, name)),
+        }
+    }
+    try r.finish();
 }
 
 /// Encodes `state` in saved state format 11 (prior to listeners and port pre-grants), for
@@ -125,9 +209,10 @@ pub fn encodeStateV11(state: *const State, save: u64, buf: []u8) api.EncodeError
 }
 
 const v11_head = [_][]const u8{ "history", "last_input", "awake_ns", "next", "next_ask_line" };
-const v11_mid = [_][]const u8{ "computers", "secrets", "attachments", "links" };
+const v11_mid = [_][]const u8{ "secrets", "attachments", "links" };
 const v11_tail = [_][]const u8{ "failed_checkpoints", "secret_digests", "computer_marks", "holders", "rules", "ask_lines", "ask_times", "ask_gather_ns", "extensions", "extension_staging" };
-const v8_proj_head = [_][]const u8{ "history", "seq", "computers", "secrets", "attachments", "links" };
+const v8_proj_head = [_][]const u8{ "history", "seq" };
+const v8_proj_mid = [_][]const u8{ "secrets", "attachments", "links" };
 const v8_proj_tail = [_][]const u8{ "operations", "rules", "ask_lines", "extensions" };
 
 fn encodeFields(w: *api.BufferWriter, comptime T: type, value: *const T, comptime fields: []const []const u8) api.EncodeError!void {
@@ -141,6 +226,7 @@ fn decodeFields(r: *api.Reader, comptime T: type, out: *T, comptime fields: []co
 fn encodeStateBodyV11(w: *api.BufferWriter, state: *const State) api.EncodeError!void {
     try encodeFields(w, State, state, &v11_head);
     try api.encode(w, @FieldType(State, "sessions"), &state.sessions);
+    try api.encodeListUncaused(w, &state.computers);
     try encodeFields(w, State, state, &v11_mid);
     try api.encode(w, u16, &state.ports.len);
     for (state.ports.constSlice()) |*p| try api.encodePortRowV8(w, p);
@@ -249,6 +335,7 @@ fn decodeStateBodyV11(body: []const u8, out: *State) api.DecodeError!void {
             if (!api.replyIsV8(&last.reply)) return error.InvalidTag;
         }
     }
+    try api.decodeListUncaused(&r, &out.computers);
     try decodeFields(&r, State, out, &v11_mid);
     const ports_len = try r.int(u16);
     if (ports_len > limits.ports) return error.TooLong;
@@ -268,11 +355,37 @@ fn decodeStateBodyV11(body: []const u8, out: *State) api.DecodeError!void {
     try r.finish();
 }
 
+/// Encodes `proj` in protocol v9 `Projection` layout: a computer paused by its helper does not say
+/// why.
+pub fn encodeProjectionV9(proj: *const projection.Projection, buf: []u8) api.EncodeError![]u8 {
+    var w: api.BufferWriter = .{ .buf = buf };
+    inline for (@typeInfo(projection.Projection).@"struct".field_names, @typeInfo(projection.Projection).@"struct".field_types) |name, F| {
+        if (comptime std.mem.eql(u8, name, "computers")) {
+            try api.encodeListUncaused(&w, &proj.computers);
+        } else try api.encode(&w, F, &@field(proj, name));
+    }
+    return w.written();
+}
+
+/// Decodes a protocol v9 `Projection`.
+pub fn decodeProjectionV9(bytes: []const u8, out: *projection.Projection) api.DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: api.Reader = .{ .bytes = bytes };
+    inline for (@typeInfo(projection.Projection).@"struct".field_names, @typeInfo(projection.Projection).@"struct".field_types) |name, F| {
+        if (comptime std.mem.eql(u8, name, "computers")) {
+            try api.decodeListUncaused(&r, &out.computers);
+        } else try api.decodeInto(F, &r, &@field(out, name));
+    }
+    try r.finish();
+}
+
 /// Encodes `proj` in protocol v8 `Projection` layout (v8 `PortRow`, skipping `.preview` ports,
 /// omitting `listeners` and `port_grants`).
 pub fn encodeProjectionV8(proj: *const projection.Projection, buf: []u8) api.EncodeError![]u8 {
     var w: api.BufferWriter = .{ .buf = buf };
     try encodeFields(&w, projection.Projection, proj, &v8_proj_head);
+    try api.encodeListUncaused(&w, &proj.computers);
+    try encodeFields(&w, projection.Projection, proj, &v8_proj_mid);
     var port_count: u16 = 0;
     for (proj.ports.constSlice()) |*p| {
         if (api.portKindIsV8(p.kind)) port_count += 1;
@@ -290,6 +403,8 @@ pub fn decodeProjectionV8(bytes: []const u8, out: *projection.Projection) api.De
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     var r: api.Reader = .{ .bytes = bytes };
     try decodeFields(&r, projection.Projection, out, &v8_proj_head);
+    try api.decodeListUncaused(&r, &out.computers);
+    try decodeFields(&r, projection.Projection, out, &v8_proj_mid);
     const port_count = try r.int(u16);
     if (port_count > limits.ports) return error.TooLong;
     out.ports.len = port_count;
@@ -320,10 +435,11 @@ pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
         };
     } else {
-        decodeStateBodyV11(body, out) catch |err| switch (err) {
+        (if (format == 12) decodeStateBodyV12(body, out) else decodeStateBodyV11(body, out)) catch |err| switch (err) {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
         };
     }
+    out.ring.setClientsFrom();
     const saved: Saved = .{
         .history = ids.make(ids.HistoryId, std.mem.readInt(u128, header[s_history..][0..16], .little)),
         .save = std.mem.readInt(u64, header[s_save..][0..8], .little),
@@ -389,7 +505,12 @@ comptime {
 }
 
 pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_size]u8) api.EncodeError![]u8 {
-    return encodeSlotVersion(slot, body, out, slot_format_version);
+    return encodeSlotVersion(slot, body, out, slotFormatOf(body));
+}
+
+/// The format of the slot `body` is written in.
+pub fn slotFormatOf(body: *const input.Body) u16 {
+    return if (slotBodyIsV7(body)) slot_format_plain else slot_format_version;
 }
 
 /// Encodes a log slot in format 6 (prior to port pre-grants, preview ports, and listener
@@ -418,6 +539,16 @@ fn encodeSlotVersion(slot: Slot, body: *const input.Body, out: *[limits.log_slot
     return out[0..size];
 }
 
+fn slotBodyIsV7(body: *const input.Body) bool {
+    return switch (body.*) {
+        .register, .request, .driver, .clock, .extension_part => true,
+        .observation => |*obs| switch (obs.*) {
+            .computer_paused => false,
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => true,
+        },
+    };
+}
+
 fn slotBodyIsV6(body: *const input.Body) bool {
     return switch (body.*) {
         .register, .driver, .clock, .extension_part => true,
@@ -427,7 +558,7 @@ fn slotBodyIsV6(body: *const input.Body) bool {
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_close, .network_read_host, .network_unread_host, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .computers_import, .network_grant_service, .network_revoke_service => true,
         },
         .observation => |*obs| switch (obs.*) {
-            .listeners_seen => false,
+            .listeners_seen, .computer_paused => false,
             .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => true,
         },
     };
@@ -467,6 +598,7 @@ fn decodeSlotBody(bytes: []const u8, slot: Slot, body: *input.Body) SlotError!vo
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.LogDamaged,
     };
     if (slot.format_version == 6 and !slotBodyIsV6(body)) return error.LogDamaged;
+    if (slot.format_version == 7 and !slotBodyIsV7(body)) return error.LogDamaged;
 }
 
 /// Reads a slot of the log; its input goes into `body`.
@@ -488,8 +620,12 @@ pub const Replayed = struct {
     applied: usize,
     /// Whether the log ended at a slot whose checksum fails, dropped as the last write.
     dropped_torn_tail: bool,
-    /// Whether an older state or slot format was decoded during replay and migrated in memory.
+    /// Whether an older state or slot format was decoded during replay and migrated in memory: one
+    /// this build writes no more.
     migrated: bool = false,
+    /// Whether a slot of the log, one left from an older save among them, is of a format the build
+    /// before does not read.
+    newest_slots: bool = false,
 };
 
 /// Rebuilds the state from a saved state and the slots of the log, in the order of the log.
@@ -507,7 +643,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         .saved = saved,
         .applied = 0,
         .dropped_torn_tail = false,
-        .migrated = saved.format_version < state_format_version,
+        .migrated = saved.format_version < state_format_uncaused,
     };
     var body: input.Body = undefined;
     var outputs: core.Outputs = undefined;
@@ -543,7 +679,8 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
             error.Torn, error.LogDamaged => return error.LogDamaged,
             error.VersionUnsupported => return error.VersionUnsupported,
         };
-        if (slot.format_version < slot_format_version) result.migrated = true;
+        if (slot.format_version < slot_format_plain) result.migrated = true;
+        if (slot.format_version == slot_format_version) result.newest_slots = true;
         if (skip_at) |at| {
             if (at == i) break;
         }
@@ -553,7 +690,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         switch (body) {
             .clock => |c| {
                 var asked: AskedAgain = .{};
-                askedAgain(out, c.awake_ns, slots[i + 1 ..], &asked);
+                askedAgain(out, saved.save, c.awake_ns, slots[i + 1 ..], &asked);
                 for (asked.constSlice()) |op| setPortFinished(out, op, false);
                 try core.apply(out, &in, &outputs);
                 for (asked.constSlice()) |op| setPortFinished(out, op, true);
@@ -570,7 +707,10 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         if (out.last_input != slot.input) return error.LogDamaged;
         result.applied += 1;
     }
-    for (slots[stop..]) |later| try checkLeftOver(later, out.history, saved.save);
+    for (slots[stop..]) |later| {
+        const format = try checkLeftOver(later, out.history, saved.save) orelse continue;
+        if (format == slot_format_version) result.newest_slots = true;
+    }
     if (!invariants.stateHolds(out)) return error.StateDamaged;
     return result;
 }
@@ -591,6 +731,7 @@ fn reportsOnWhatIsGivenOut(state: *const State, body: *const input.Body) bool {
             .hold_ended => |*e| return helperGivenOut(state, e.computer, e.helper_gen),
             .helper_listening => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
             .listeners_seen => |*l| return helperGivenOut(state, l.computer, l.helper_gen),
+            .computer_paused => |*p| return helperGivenOut(state, p.computer, p.helper_gen),
         },
         .register, .request, .clock, .extension_part => return false,
     }
@@ -619,7 +760,7 @@ const AskedAgain = api.List(ids.OperationId, limits.operations);
 ///
 /// An older engine that stopped before one of the answers reads as this one: the clock then ends
 /// what that engine had asked again.
-fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *AskedAgain) void {
+fn askedAgain(state: *const State, save: u64, now: u64, later: []const []const u8, asked: *AskedAgain) void {
     for (state.operations.constSlice()) |*op| {
         if (op.waitingUntil()) |wait| {
             if (wait > now) continue;
@@ -634,7 +775,7 @@ fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => false,
         };
         if (!finished) continue;
-        if (!answeredIn(later, op.id, op.effect)) {
+        if (!answeredIn(later, state.history, save, op.id, op.effect)) {
             asked.len = 0;
             return;
         }
@@ -643,13 +784,15 @@ fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *
 }
 
 /// Whether a slot of `slots` holds a driver's answer to `effect` of `op`. A slot that does not
-/// read ends the log.
-fn answeredIn(slots: []const []const u8, op: ids.OperationId, effect: ids.EffectId) bool {
+/// read ends the log, and so does one of another save or history: what follows the log is what the
+/// saves before left there, which may hold an answer to the same effect.
+fn answeredIn(slots: []const []const u8, history: ids.HistoryId, save: u64, op: ids.OperationId, effect: ids.EffectId) bool {
     var body: input.Body = undefined;
     for (slots) |bytes| {
-        _ = decodeSlot(bytes, &body) catch |err| switch (err) {
+        const slot = decodeSlot(bytes, &body) catch |err| switch (err) {
             error.Torn, error.LogDamaged, error.VersionUnsupported => return false,
         };
+        if (slot.history != history or slot.save != save) return false;
         switch (body) {
             .driver => |*r| if (r.op == op and r.effect == effect) return true,
             .register, .request, .observation, .clock, .extension_part => {},
@@ -672,15 +815,16 @@ fn setPortFinished(state: *State, op: ids.OperationId, finished: bool) void {
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot
 /// of this save would be one after a hole, and a slot of a newer save means the saved state is
-/// older than its log.
-fn checkLeftOver(bytes: []const u8, history: ids.HistoryId, save: u64) ReplayError!void {
+/// older than its log. Returns its format, null of one that is torn.
+fn checkLeftOver(bytes: []const u8, history: ids.HistoryId, save: u64) ReplayError!?u16 {
     var body: input.Body = undefined;
     const slot = decodeSlot(bytes, &body) catch |err| switch (err) {
-        error.Torn => return,
+        error.Torn => return null,
         error.LogDamaged => return error.LogDamaged,
         error.VersionUnsupported => return error.VersionUnsupported,
     };
     if (slot.history == history and slot.save >= save) return error.LogDamaged;
+    return slot.format_version;
 }
 
 /// The fault `replay_drops_last_slot`: the position of the last slot of this save.
@@ -841,6 +985,91 @@ test "v11 state with ports, port operations, and port_opening events migrates cl
     const v7_obs: input.Body = .{ .observation = .{ .listeners_seen = .{ .computer = comp, .helper_gen = 2, .listeners = .{} } } };
     const bad_v6 = try encodeSlotV6(.{ .input = 6, .save = 3, .history = st.history, .wall_ns = 1, .awake_ns = 1 }, &v7_obs, &slot_buf);
     try testing.expectError(error.LogDamaged, decodeSlot(bad_v6, &decoded_body));
+}
+
+test "a state of format 12 is read, and a computer it holds paused does not say why" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    const c = &st.computers.items[2];
+    c.state = .paused;
+    c.pause_cause = .disk_full;
+    _ = try st.ring.append(&.{ .computer_state = .{ .computer = c.id, .state = .paused, .pause_cause = .disk_full } });
+    st.ring.markEnd();
+    try st.check();
+
+    try testing.expectEqual(@as(u16, 13), (try decodeState(try encodeState(st, 3, buf), back)).format_version);
+    try testing.expectEqual(api.PauseCause.disk_full, back.computers.items[2].pause_cause.?);
+
+    const v12 = try encodeStateV12(st, 3, buf);
+    const saved = try decodeState(v12, back);
+    try testing.expectEqual(@as(u16, 12), saved.format_version);
+    try testing.expectEqual(api.ComputerState.paused, back.computers.items[2].state);
+    try testing.expectEqual(null, back.computers.items[2].pause_cause);
+    try testing.expectEqual(st.listeners.len, back.listeners.len);
+    try testing.expectEqual(st.operations.len, back.operations.len);
+    try back.check();
+
+    const proj = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj);
+    const proj_back = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj_back);
+    proj.fill(st);
+    inline for (.{ encodeProjectionV9, encodeProjectionV8 }, .{ decodeProjectionV9, decodeProjectionV8 }) |encodeOlder, decodeOlder| {
+        try decodeOlder(try encodeOlder(proj, buf), proj_back);
+        try testing.expectEqual(api.ComputerState.paused, proj_back.computers.items[2].state);
+        try testing.expectEqual(null, proj_back.computers.items[2].pause_cause);
+        try proj_back.check();
+    }
+}
+
+/// The sum of what the build before why a computer is paused (0df8edb4d) wrote for the state and the
+/// inputs of the test below, which was run in it.
+const uncaused_sum = "ee765375f509e4c774cfdfbd4c88156954adad5920d63a9056fd6349cb9e2313";
+
+test "a state and a slot that say nothing of why a computer is paused are what the build before wrote, byte for byte" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    st.computers.items[2].state = .paused;
+    _ = try st.ring.append(&.{ .computer_state = .{ .computer = st.computers.items[2].id, .state = .paused } });
+    st.ring.markEnd();
+    try st.check();
+    var h: Sha256 = .init(.{});
+    h.update(try encodeState(st, 3, buf));
+    var slot_buf: [limits.log_slot_size]u8 = undefined;
+    const slot: Slot = .{ .input = 9, .save = 3, .history = st.history, .wall_ns = 5, .awake_ns = 6 };
+    const id = st.computers.items[2].id;
+    const bodies = [_]input.Body{
+        .{ .clock = .{ .awake_ns = 77 } },
+        .{ .driver = .{ .effect = @fromBackingInt(4), .op = @fromBackingInt(2), .outcome = .ok, .summary = null } },
+        .{ .observation = .{ .computer_exited = .{ .computer = id, .helper_gen = 1 } } },
+        .{ .observation = .{ .listeners_seen = .{ .computer = id, .helper_gen = 1, .listeners = .{} } } },
+    };
+    for (&bodies) |*body| h.update(try encodeSlot(slot, body, &slot_buf));
+    var sum: [32]u8 = undefined;
+    h.final(&sum);
+    try testing.expectEqualStrings(uncaused_sum, &std.fmt.bytesToHex(sum, .lower));
+}
+
+test "a slot of an older format is read, and never with an observation that format does not have" {
+    var buf: [limits.log_slot_size]u8 = undefined;
+    var body: input.Body = undefined;
+    const slot: Slot = .{ .input = 6, .save = 3, .history = ids.make(ids.HistoryId, 7), .wall_ns = 1, .awake_ns = 1 };
+    const computer = ids.make(ids.ComputerId, 1);
+    const listeners: input.Body = .{ .observation = .{ .listeners_seen = .{ .computer = computer, .helper_gen = 2, .listeners = .{} } } };
+    const paused: input.Body = .{ .observation = .{ .computer_paused = .{ .computer = computer, .helper_gen = 2, .cause = .disk_full } } };
+    try testing.expectEqual(@as(u16, 7), (try decodeSlot(try encodeSlotVersion(slot, &listeners, &buf, 7), &body)).format_version);
+    try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 7), &body));
+    try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 6), &body));
+    try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, &buf), &body)).format_version);
+    try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
 }
 
 test "v11 state and v8 projection with legacy 49152 forward host_port migrate and pass invariants" {

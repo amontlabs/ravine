@@ -278,11 +278,16 @@ public enum RavineError: Error, LocalizedError, Sendable, Equatable {
     case decodingFailed(String)
     /// An answer of a version of its form this build does not read.
     case unsupportedVersion(Int)
+    /// The engine this app started runs and does not answer yet: a kind of `engineUnreachable`.
+    case stillStarting
 
     /// The library's code, when the library returned one.
     public var code: RavineErrorCode? {
-        if case .failed(let code, _) = self { return code }
-        return nil
+        switch self {
+        case .failed(let code, _): code
+        case .stillStarting: .engineUnreachable
+        case .decodingFailed, .unsupportedVersion: nil
+        }
     }
 
     public var userMessage: String {
@@ -290,6 +295,7 @@ public enum RavineError: Error, LocalizedError, Sendable, Equatable {
         case .failed(let code, _): code.userMessage
         case .decodingFailed: "Ravine's engine sent an answer this app cannot read. Install the same release of both."
         case .unsupportedVersion(let v): "Ravine's engine answered in form \(v), which this app cannot read. Install the same release of both."
+        case .stillStarting: "Ravine's engine is starting. The first start after an update can take longer."
         }
     }
 

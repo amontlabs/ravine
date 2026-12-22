@@ -9,13 +9,17 @@
 //! 3. main's private SSH host keys and its agents' login files are removed, and the blocks of
 //!    files on the orphan list punched (`scrub_files.zig`);
 //! 4. every regular file is read in the order of its own blocks, and every copy of a known
-//!    program's token (its prefix and the token characters after it) and every PEM private key
-//!    (through its `-----END ... PRIVATE KEY-----` line, never past) is overwritten with zeros,
-//!    also when it runs from one block into another that is not next to it on the disk;
+//!    program's token (its prefix and the token characters after it, `scrub_tokens.zig`) and
+//!    every PEM private key (`scrub_pem.zig`) is overwritten with zeros, also when it runs from one
+//!    block into another that is not next to it on the disk. What is found of a key that is cut
+//!    goes, and `Where` says so;
+//!    The names in folders, the targets of links and extended attributes are scrubbed by their own
+//!    form (`scrub_names.zig`): no name is rewritten, and every checksum that held is written
+//!    again;
 //! 5. every block a group's bitmap marks free is punched: an earlier version of a login file,
 //!    written new and renamed over, stays in freed blocks;
-//! 6. the whole disk is read in its own order for the same tokens and keys: metadata, and blocks
-//!    no file names.
+//! 6. the whole disk is read in its own order for the same tokens and keys, but for the blocks of
+//!    names scrubbed in 4: other metadata, and blocks no file names.
 //!
 //! A group whose blocks were never initialized (`BLOCK_UNINIT`) never held a file's block on a
 //! main the guest did not forge; a guest that sets the flag over blocks holding data keeps them
@@ -28,13 +32,12 @@ const ext4 = @import("ext4.zig");
 const jbd2 = @import("jbd2.zig");
 const meta_csum = @import("csum.zig");
 const files = @import("scrub_files.zig");
+const token_forms = @import("scrub_tokens.zig");
 
 const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
 
-pub const token_span_max = files.token_span_max;
-pub const prefix_max = files.prefix_max;
-pub const pem_max = files.pem_max;
+pub const prefix_max = token_forms.prefix_max;
 /// The most journal extents followed.
 const journal_extents_max = 64;
 /// The most revoke records a journal replay keeps.
@@ -53,7 +56,16 @@ pub const login_token_prefixes = [_][]const u8{
     "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-", "xoxb-", "xoxp-", "ya29.",
 };
 
+pub const Where = files.Where;
+
 pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8) Error!void {
+    var where: Where = .{};
+    return scrubSaying(gpa, s, h, tokens, &where, .{});
+}
+
+/// Scrubs the disk; `where` holds what the scrub was at when it fails.
+pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8, where: *Where, planted: @import("delta.zig").Planted) Error!void {
+    where.enter(.filesystem);
     for (tokens) |t| if (t.len == 0 or t.len > prefix_max) return error.Journal;
     const size = try s.size(h);
     const blocks = size / block_size;
@@ -66,7 +78,9 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
     var clean = try std.DynamicBitSetUnmanaged.initEmpty(gpa, @intCast(blocks));
     defer clean.deinit(gpa);
     if (geo.journal_ino != 0) {
+        where.enter(.journal);
         if (try replay(gpa, s, h, &geo, &dr, &clean)) {
+            where.enter(.filesystem);
             // Replay wrote committed blocks in place (possibly descriptors or block 0): reload geo.
             try s.preadExact(h, &b0, 0);
             var after = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
@@ -78,14 +92,21 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
             geo = after;
         }
     }
-    var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048]);
+    var counter: files.Counter = .{ .from = dr.reader() };
+    var fs = try files.Fs.init(gpa, s, h, &geo, &counter, b0[1024..2048], where);
+    fs.planted = planted;
     defer fs.deinit();
     // The orphan list first: the removals put more files on it.
+    where.enter(.open_deleted_files);
     try fs.emptyOrphans();
+    where.enter(.logins);
     try fs.removeSecrets();
+    where.enter(.files);
     try fs.fileOrderPass(tokens, &clean);
+    where.enter(.free_blocks);
     try punchFree(s, h, &geo, &clean);
-    try overwriteTokens(gpa, s, h, size, tokens, &clean);
+    where.enter(.whole_disk);
+    if (try overwriteTokens(gpa, s, h, size, tokens, &clean, &fs.kept)) where.cut.add(0);
 }
 
 /// The journal's blocks, read when the replay first asks for each and kept in non-moving contiguous
@@ -335,7 +356,9 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, clean: *std.D
 
 /// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
 /// blocks before their punch, metadata, and blocks no file names. Skips sparse holes (`nextData`)
-/// and interior file/punched blocks already proven clean (`clean`).
+/// and interior file/punched blocks already proven clean (`clean`). A block of `kept` holds names
+/// or is the filesystem's own, and is scrubbed or checked already: the pass reads nothing of it, and
+/// what lies before it ends there. Returns whether a private key was found that is cut.
 fn overwriteTokens(
     gpa: std.mem.Allocator,
     s: StorageIo,
@@ -343,34 +366,43 @@ fn overwriteTokens(
     size: u64,
     tokens: []const []const u8,
     clean: ?*const std.DynamicBitSetUnmanaged,
-) Error!void {
+    kept: *const std.DynamicBitSetUnmanaged,
+) Error!bool {
     const chunk_blocks = 256;
     const chunk = chunk_blocks * block_size;
-    const buf = try gpa.alloc(u8, chunk + pem_max);
+    const look = files.look_blocks * block_size;
+    const buf = try gpa.alloc(u8, look + chunk + look);
     defer gpa.free(buf);
-    var dirty: [(chunk + pem_max) / block_size]bool = undefined;
-    var carry: files.Carry = .{};
+    var dirty: [chunk_blocks + 2 * files.look_blocks]bool = undefined;
+    var cut = false;
     var at: u64 = 0;
     while (at < size) {
-        if (!carry.active) {
-            if (clean) |c| {
-                var b: usize = @intCast(at / block_size);
-                while (b < c.bit_length and c.isSet(b)) b += 1;
-                const skipped = @as(u64, b) * block_size;
-                if (skipped > at) {
-                    at = @min(size, skipped);
-                    continue;
-                }
-            }
-            const next_off = (try s.nextData(h, at)) orelse break;
-            const aligned = (next_off / block_size) * block_size;
-            if (aligned > at) {
-                at = aligned;
+        // Where the next block of names is, as far as this turn reads.
+        const near: usize = @intCast(@min(@as(u64, kept.bit_length), at / block_size + buf.len / block_size + 1));
+        var stop_block: usize = @intCast(at / block_size);
+        while (stop_block < near and !kept.isSet(stop_block)) stop_block += 1;
+        const stop = if (stop_block < near) @min(size, @as(u64, stop_block) * block_size) else size;
+        if (stop == at) {
+            at += block_size;
+            continue;
+        }
+        if (clean) |c| {
+            var b: usize = @intCast(at / block_size);
+            while (b < c.bit_length and c.isSet(b)) b += 1;
+            const skipped = @as(u64, b) * block_size;
+            if (skipped > at) {
+                at = @min(size, skipped);
                 continue;
             }
         }
-        var span: u64 = @min(chunk, size - at);
-        if (!carry.active) if (clean) |c| {
+        const next_off = (try s.nextData(h, at)) orelse break;
+        const aligned = (next_off / block_size) * block_size;
+        if (aligned > at) {
+            at = aligned;
+            continue;
+        }
+        var span: u64 = @min(chunk, stop - at);
+        if (clean) |c| {
             const start_b: usize = @intCast(at / block_size);
             const max_b: usize = @intCast(@min(@as(u64, c.bit_length), (at + span) / block_size));
             var b = start_b;
@@ -386,22 +418,27 @@ fn overwriteTokens(
                     clean_run = 0;
                 }
             }
-        };
-        const want_len: usize = @intCast(@min(@as(u64, buf.len), @min(size - at, span + pem_max)));
-        const got = try s.pread(h, buf[0..want_len], at);
-        if (got == 0) break;
-        const starts: usize = @intCast(@min(@as(u64, got), span));
+        }
+        // What is found here is read whole, with what lies before it and after, up to a block of
+        // names.
+        var first: usize = @intCast(at / block_size);
+        for (0..files.look_blocks) |_| {
+            if (first == 0 or (first <= kept.bit_length and kept.isSet(first - 1))) break;
+            first -= 1;
+        }
+        const base = @as(u64, first) * block_size;
+        const got = try s.pread(h, buf[0..@intCast(@min(stop, at + span + look) - base)], base);
+        const from: usize = @intCast(at - base);
+        if (got <= from) break;
+        const starts = @min(got, from + @as(usize, @intCast(span)));
         const dirty_blocks = (got + block_size - 1) / block_size;
         @memset(dirty[0..dirty_blocks], false);
-        const final = at + got >= size;
-        // A token or key is found where it starts: in this chunk, read whole with what follows.
-        if (try files.scrubWindow(buf[0..got], starts, tokens, dirty[0..dirty_blocks], &carry, final)) {
-            try writeDirty(s, h, buf[0..got], at, dirty[0..dirty_blocks]);
-        }
-        // A key that runs on goes on in the next window, `starts` bytes later.
-        if (carry.active) carry.at -= starts;
-        at += starts;
+        const found = files.scrubWindow(buf[0..got], from, starts, tokens, dirty[0..dirty_blocks]);
+        if (found.changed) try writeDirty(s, h, buf[0..got], base, dirty[0..dirty_blocks]);
+        if (found.cut) cut = true;
+        at += starts - from;
     }
+    return cut;
 }
 
 /// Writes back the blocks of `buf`, read at `at`, that `dirty` marks, each run of them in one
@@ -427,7 +464,11 @@ fn writeDirty(s: StorageIo, h: io_mod.Handle, buf: []const u8, at: u64, dirty: [
 /// Whether any of `tokens` is anywhere in `bytes`: the simulator's and the tests' check.
 pub fn holdsToken(bytes: []const u8, tokens: []const []const u8) bool {
     for (tokens) |t| {
-        if (std.mem.indexOf(u8, bytes, t) != null) return true;
+        // Each turn looks at one place the prefix is at, past the last.
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes, at, t)) |i| : (at = i + 1) {
+            if (token_forms.tokenEnd(bytes, i, t) != null) return true;
+        }
     }
     return false;
 }
@@ -436,6 +477,10 @@ const testing = std.testing;
 
 test {
     _ = @import("scrub_fuzz_test.zig");
+    _ = @import("scrub_links_test.zig");
+    _ = @import("scrub_names_test.zig");
+    _ = @import("scrub_pem_test.zig");
+    _ = @import("scrub_sqlite_test.zig");
 }
 const image = @import("image.zig");
 
@@ -498,7 +543,7 @@ test "the scrub keeps the superblocks' checksums whole" {
     defer sim.deinit();
     const disk = try testImage();
     defer testing.allocator.free(disk);
-    image.sealChecksums(disk);
+    image.sealAll(disk);
     const logical = try testing.allocator.dupe(u8, disk);
     defer testing.allocator.free(logical);
     image.setBlockUsed(logical, 40, true);
@@ -517,6 +562,9 @@ test "the scrub keeps the superblocks' checksums whole" {
     try testing.expect(meta_csum.journalSuperOk(out[image.journal_block * block_size ..][0..1024]));
 }
 
+/// A made-up line of a key, as long as OpenSSL writes them.
+const rsa_line = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0";
+
 test "the scrub removes main's host keys, its agents' login files and private keys anywhere" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
@@ -525,7 +573,7 @@ test "the scrub removes main's host keys, its agents' login files and private ke
     const root = image.root_block;
     try image.makeDir(d, 13, 40, image.root_ino, root, "etc");
     try image.makeDir(d, 14, 41, 13, 40, "ssh");
-    const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/AAA=\n-----END OPENSSH PRIVATE KEY-----\n";
+    const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nb3BlbnNzaC1rZXk+/AAA=\n-----END OPENSSH PRIVATE KEY-----\n";
     try image.makeFile(d, 15, 42, 41, "ssh_host_ed25519_key", pem);
     try image.makeFile(d, 16, 43, 41, "ssh_host_ed25519_key.pub", "ssh-ed25519 AAAApublic host");
     try image.makeDir(d, 17, 44, image.root_ino, root, "root");
@@ -537,7 +585,7 @@ test "the scrub removes main's host keys, its agents' login files and private ke
     try image.makeDir(d, 23, 50, 22, 49, ".codex");
     try image.makeFile(d, 24, 51, 50, "auth.json", "{\"k\":\"codexsecret\"}");
     // A transcript quoting a private key.
-    try image.makeFile(d, 25, 52, root, "notes.txt", "said: -----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtD+/=\n-----END RSA PRIVATE KEY----- ok");
+    try image.makeFile(d, 25, 52, root, "notes.txt", "said: -----BEGIN RSA PRIVATE KEY-----\n" ++ rsa_line ++ "\nTUlJRXBRSUJBQUtD+/=\n-----END RSA PRIVATE KEY----- ok");
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
     for ([_][]const u8{ "b3BlbnNzaC1rZXk", "credsecret", "claudejsonsecret", "codexsecret", "TUlJRXBRSUJBQUtD", "BEGIN RSA PRIVATE" }) |secret| {
         if (std.mem.indexOf(u8, out, secret) != null) {
@@ -574,57 +622,6 @@ test "the scrub passes over a file where it looks for a directory" {
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
     for ([_][]const u8{ "claudejsonsecret", "anasecret" }) |secret| try testing.expect(std.mem.indexOf(u8, out, secret) == null);
     for ([_][]const u8{ "no directory", "no folder", "the homes" }) |kept| try testing.expect(std.mem.indexOf(u8, out, kept) != null);
-}
-
-/// Makes inode `ino` a symbolic link to `target`, named `name` in directory block `dir`.
-fn makeLink(d: []u8, ino: u32, dir: u64, name: []const u8, target: []const u8) !void {
-    image.writeInode(d, ino, 0xA1FF, target.len, 1, 0, 0, 1);
-    const inode = inodeBytes(d, ino);
-    // A short target lies in the inode itself, which then has no extents.
-    std.mem.writeInt(u32, inode[32..36], 0, .little);
-    @memset(inode[40..100], 0);
-    @memcpy(inode[40..][0..target.len], target);
-    image.setInodeUsed(d, ino, true);
-    try image.addEntry(d, dir, ino, name, 7);
-}
-
-test "the scrub refuses a disk with a link, or anything but a file, where it looks for a directory" {
-    const Case = enum { login_folder, a_home, root_home, homes, etc, ssh, pipe };
-    for (std.enums.values(Case)) |case| {
-        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
-        defer sim.deinit();
-        const d = try testImage();
-        defer testing.allocator.free(d);
-        const root = image.root_block;
-        // What the link leads to: a login file, whose token has no prefix the scrub knows, and a
-        // host key.
-        try image.makeDir(d, 13, 40, image.root_ino, root, "srv");
-        try image.makeDir(d, 14, 41, 13, 40, ".codex");
-        try image.makeFile(d, 15, 42, 41, "auth.json", "{\"refresh_token\":\"rt_codexsecret\"}");
-        try image.makeFile(d, 16, 43, 40, "ssh_host_ed25519_key", "a host key");
-        switch (case) {
-            .login_folder, .pipe => {
-                try image.makeDir(d, 17, 44, image.root_ino, root, "root");
-                try makeLink(d, 18, 44, ".codex", "/srv/.codex");
-                if (case == .pipe) std.mem.writeInt(u16, inodeBytes(d, 18)[0..2], 0x1180, .little);
-            },
-            .a_home => {
-                try image.makeDir(d, 17, 44, image.root_ino, root, "home");
-                try makeLink(d, 18, 44, "ana", "/srv");
-            },
-            .root_home => try makeLink(d, 18, root, "root", "/srv"),
-            .homes => try makeLink(d, 18, root, "home", "/"),
-            .etc => try makeLink(d, 18, root, "etc", "/srv"),
-            .ssh => {
-                try image.makeDir(d, 17, 44, image.root_ino, root, "etc");
-                try makeLink(d, 18, 44, "ssh", "/srv");
-            },
-        }
-        testing.expectError(error.Dirent, scrubbed(&sim, d, &.{"RAVINETOK-"})) catch |err| {
-            std.debug.print("not refused: {t}\n", .{case});
-            return err;
-        };
-    }
 }
 
 /// Gives directory block `b` its one record, of no inode, and marks the block in use.
@@ -778,7 +775,7 @@ fn orphanFileDiskWith(d: []u8, slots: []const u32, magic: u32, csum: bool, bad_s
     for (slots, 0..) |ino, i| std.mem.writeInt(u32, ob[i * 4 ..][0..4], ino, .little);
     std.mem.writeInt(u32, ob[ext4.orphan_block_magic_at..][0..4], magic, .little);
     if (csum) {
-        image.sealChecksums(d);
+        image.sealAll(d);
         meta_csum.sealOrphanBlock(meta_csum.seed(sb), orphan_ino, orphan_gen, orphan_block, ob);
         if (bad_sum) ob[block_size - 1] ^= 1;
         meta_csum.sealSuper(sb);
@@ -908,7 +905,7 @@ test "a private key across a file's blocks goes, and the text after it stays" {
     const d = try testImage();
     defer testing.allocator.free(d);
     try twoBlockFile(d);
-    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAkeybodyone+/\nAAAAkeybodytwo==\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT";
+    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAkeybodyone1+/" ++ rsa_line ++ "\nAAAAkeybodytwo==\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT";
     const split = 40;
     @memcpy(d[54 * block_size - split ..][0..split], key[0..split]);
     @memcpy(d[55 * block_size ..][0 .. key.len - split], key[split..]);
@@ -916,25 +913,6 @@ test "a private key across a file's blocks goes, and the text after it stays" {
     try testing.expect(std.mem.indexOf(u8, out, "keybodyone") == null);
     try testing.expect(std.mem.indexOf(u8, out, "keybodytwo") == null);
     try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
-}
-
-/// Gives directory block `b` of directory `dir` the tail that holds its checksum.
-fn addDirTail(d: []u8, b: u64) void {
-    const blk = d[b * block_size ..][0..block_size];
-    var at: usize = 0;
-    // The last record gives up the block's last 12 bytes.
-    for (0..block_size / 8) |_| {
-        const rec = std.mem.readInt(u16, blk[at + 4 ..][0..2], .little);
-        if (at + rec == block_size) {
-            std.mem.writeInt(u16, blk[at + 4 ..][0..2], rec - 12, .little);
-            break;
-        }
-        at += rec;
-    }
-    const t = blk[block_size - 12 ..];
-    @memset(t, 0);
-    std.mem.writeInt(u16, t[4..6], 12, .little);
-    t[7] = 0xDE;
 }
 
 fn inodeBytes(d: []u8, ino: u32) []u8 {
@@ -957,24 +935,14 @@ test "secrets are removed as ext4 removes files, and every checksum holds" {
     // A second name of the same file, which stays as an empty file.
     try image.addEntry(d, root, 20, "backup.json", 1);
     std.mem.writeInt(u16, inodeBytes(d, 20)[26..28], 2, .little);
-    image.sealChecksums(d);
-    const sb = d[1024..2048];
-    const seed = meta_csum.seed(sb);
-    for ([_]u64{ 41, 44, 45 }) |b| addDirTail(d, b);
-    const dirs = [_]struct { b: u64, ino: u32 }{ .{ .b = 41, .ino = 14 }, .{ .b = 44, .ino = 17 }, .{ .b = 45, .ino = 18 } };
-    for (dirs) |x| meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, x.ino, 1), d[x.b * block_size ..][0..block_size]);
-    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
-    meta_csum.sealSuper(sb);
-
+    image.sealAll(d);
     const out = try testing.allocator.dupe(u8, try scrubbed(&sim, d, &.{"RAVINETOK-"}));
     defer testing.allocator.free(out);
     for ([_][]const u8{ "hostkeysecret", "codexsecret", "claudesecret" }) |secret| {
         try testing.expect(std.mem.indexOf(u8, out, secret) == null);
     }
     const osb = out[1024..2048];
-    try testing.expect(meta_csum.superOk(osb));
-    for (dirs) |x| try testing.expect(meta_csum.dirBlockOk(meta_csum.inodeSeed(seed, x.ino, 1), out[x.b * block_size ..][0..block_size]));
-    for (1..30) |i| try testing.expect(meta_csum.inodeOk(seed, @intCast(i), inodeBytes(out, @intCast(i))));
+    try image.expectSealed(out);
     // Each removed file is on the orphan list with no size: the fork's kernel deletes the two
     // with no name left and empties the one that keeps its second name.
     var on_list: [3]u32 = undefined;
@@ -1006,22 +974,14 @@ const Tail = enum { none, good, bad };
 fn checksummedLogin(d: []u8, tail: Tail) !void {
     try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
     try image.makeFile(d, 20, 47, 44, ".claude.json", "claudesecret");
-    image.sealChecksums(d);
-    const seed = meta_csum.seed(d[1024..2048]);
     const blk = d[44 * block_size ..][0..block_size];
+    const no_tail = blk.*;
+    image.sealAll(d);
     switch (tail) {
-        .none => {},
-        .good, .bad => {
-            addDirTail(d, 44);
-            meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, 17, 1), blk);
-        },
-    }
-    switch (tail) {
+        .none => blk.* = no_tail,
+        .good => {},
         .bad => blk[block_size - 4] ^= 1,
-        .none, .good => {},
     }
-    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
-    meta_csum.sealSuper(d[1024..2048]);
 }
 
 test "on a checksummed filesystem, a directory block with no checksum tail or a bad one fails the scrub" {
@@ -1069,7 +1029,7 @@ test "a private key longer than 16 KiB goes whole, and the text after it stays" 
     try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
 }
 
-test "a private key with no end past 256 KiB fails the scrub" {
+test "a private key with no end goes as far as a key can, and refuses no fork" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     const d = try testing.allocator.alloc(u8, 112 * block_size);
@@ -1080,7 +1040,10 @@ test "a private key with no end past 256 KiB fails the scrub" {
     try text.appendSlice(testing.allocator, "-----BEGIN RSA PRIVATE KEY-----\n");
     while (text.items.len < 72 * block_size) try text.appendSlice(testing.allocator, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789+/\n");
     try bigFile(d, text.items[0 .. 72 * block_size]);
-    try testing.expectError(error.Pem, scrubbed(&sim, d, &.{"RAVINETOK-"}));
+    const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
+    const body = out[30 * block_size ..][0..files.pem.span_max];
+    try testing.expect(std.mem.indexOf(u8, body, "QUJDREVG") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "PRIVATE KEY") == null);
 }
 
 test "an orphan list that names a free inode fails the scrub" {
@@ -1107,23 +1070,25 @@ test "a private key with punctuation in its body goes whole, in one block or acr
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(testing.allocator);
         try text.appendNTimes(testing.allocator, 'n', at);
-        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone!bang\n# comment; (x)\nAAAAtwo?\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
+        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone" ++ rsa_line ++ "\n# comment; (x)!?\n" ++ rsa_line ++ "\nAAAAtwo\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
         try bigFile(d, text.items);
         const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-        for ([_][]const u8{ "AAAAone", "bang", "comment", "AAAAtwo", "PRIVATE KEY" }) |left| {
+        for ([_][]const u8{ "AAAAone", "TUlJ", "AAAAtwo", "PRIVATE KEY" }) |left| {
             if (std.mem.indexOf(u8, out, left) != null) {
                 std.debug.print("still there at {d}: {s}\n", .{ at, left });
                 return error.TestUnexpectedResult;
             }
         }
+        // It is no part of the key.
+        try testing.expect(std.mem.indexOf(u8, out, "# comment; (x)!?") != null);
         try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
     }
 }
 
 test "a key's end line across the edge of a window is read whole, and the text after it stays" {
-    // The file-order pass reads 64 blocks at a time, and wipes up to 80 bytes short of their end.
-    const cutoff = 64 * block_size - 80;
-    for ([_]usize{ 1, 3, 8, 9 }) |k| {
+    // The file-order pass reads 64 blocks at a time, and scans up to five short of their end.
+    const cutoff = 59 * block_size;
+    for ([_]usize{ 0, 1, 3, 8, 9, 40 }) |k| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
         defer sim.deinit();
         const d = try testing.allocator.alloc(u8, 112 * block_size);
@@ -1131,17 +1096,18 @@ test "a key's end line across the edge of a window is read whole, and the text a
         try image.format(d, true);
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(testing.allocator);
-        try text.appendNTimes(testing.allocator, 'n', 200 * 1024);
+        try text.appendNTimes(testing.allocator, 'n', cutoff - 12 * 1024);
         try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\n");
-        while (text.items.len < cutoff - k - 1) try text.append(testing.allocator, 'Q');
+        // Its last line is as long as the place of its end line asks.
+        while (text.items.len < cutoff - k - 200) try text.appendSlice(testing.allocator, rsa_line ++ "\n");
+        for (text.items.len..cutoff - k - 1) |i| try text.append(testing.allocator, rsa_line[i % rsa_line.len]);
         try text.append(testing.allocator, '\n');
-        text.shrinkRetainingCapacity(cutoff - k);
         try text.appendSlice(testing.allocator, "-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
         // More of the file, so a window ends inside the key.
         try text.appendNTimes(testing.allocator, 't', 2 * block_size);
         try bigFile(d, text.items);
         const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-        try testing.expect(std.mem.indexOf(u8, out, "QQQQ") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "TUlJ") == null);
         try testing.expect(std.mem.indexOf(u8, out, "PRIVATE KEY") == null);
         if (std.mem.indexOf(u8, out, "KEEP THIS TEXT\n") == null) {
             std.debug.print("text after the key lost with its end line {d} bytes before the edge\n", .{k});
@@ -1284,10 +1250,12 @@ test "a private key's markers in a program's bytes, with no key after them, are 
 
 test "a private key goes whole with CR LF, a blank line, a header line, or a NUL on a later line" {
     const keys = [_][]const u8{
-        "-----BEGIN RSA PRIVATE KEY-----\r\nTUlJRXBRSUJBQUtD\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
-        "-----BEGIN PRIVATE KEY-----\n\nTUlJRXBRSUJBQUtD\n-----END PRIVATE KEY-----\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\nTUlJRXBRSUJBQUtD\n-----END RSA PRIVATE KEY-----\n",
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/AAA=\nTUlJ\x00RXBRSUJBQUtD\n-----END OPENSSH PRIVATE KEY-----\n",
+        "-----BEGIN RSA PRIVATE KEY-----\r\n" ++ rsa_line ++ "\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
+        "-----BEGIN PRIVATE KEY-----\n\n" ++ rsa_line ++ "\n-----END PRIVATE KEY-----\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n" ++ rsa_line ++ "\n-----END RSA PRIVATE KEY-----\n",
+        // Nothing shows where the lines beside the NUL start and end: they stay. The first eight
+        // characters of the one before it show the end of the line above.
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n" ++ rsa_line ++ "\nAAAAabcd\x00" ++ "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5" ++ "\n" ++ rsa_line ++ "\nZm9vYmFy\n-----END OPENSSH PRIVATE KEY-----\n",
     };
     for (keys) |key| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
@@ -1298,7 +1266,7 @@ test "a private key goes whole with CR LF, a blank line, a header line, or a NUL
         const body = try std.fmt.bufPrint(&text, "before {s}after", .{key});
         try image.makeFile(d, 26, 30, image.root_block, "key.pem", body);
         const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-        for ([_][]const u8{ "BEGIN", "TUlJ", "PRIVATE KEY", "Proc-Type" }) |gone| {
+        for ([_][]const u8{ "BEGIN", "TUlJ", "Zm9v", "PRIVATE KEY" }) |gone| {
             if (std.mem.indexOf(u8, out, gone) != null) {
                 std.debug.print("still there: {s} of {s}\n", .{ gone, key[0..20] });
                 return error.TestUnexpectedResult;
@@ -1325,7 +1293,7 @@ test "the pass over the disk writes back only the blocks it changed" {
     @memcpy(bytes[size - 30 ..][0..21], "ghp_fedcba9876543210 ");
     try s.pwrite(h, bytes, 0);
     try s.fullsync(h);
-    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"}, null);
+    _ = try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"}, null, &.{});
     var written: usize = 0;
     for (sim.pending.items) |ch| switch (ch) {
         .write => |w| {
@@ -1387,4 +1355,394 @@ test "B10: login_token_prefixes covers OpenAI API key prefixes" {
     }
     try testing.expect(has_proj);
     try testing.expect(has_svc);
+}
+
+test "a file in more than four thousand pieces does not refuse the fork" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const pieces = 5000;
+    const per_leaf = 340;
+    const leaves = (pieces + per_leaf - 1) / per_leaf;
+    const first = 64;
+    const d = try testing.allocator.alloc(u8, (first + 2 * pieces) * block_size);
+    defer testing.allocator.free(d);
+    try image.format(d, true);
+    // A database written here and there: every block of the file is apart from the next. The tree is
+    // its root, one index block (30), and its leaves (31 on).
+    image.writeInode(d, 26, 0x8180, pieces * block_size, 1, 0, 0, 1);
+    image.setInodeUsed(d, 26, true);
+    const put16 = struct {
+        fn f(b: []u8, o: usize, v: usize) void {
+            std.mem.writeInt(u16, b[o..][0..2], @intCast(v), .little);
+        }
+    }.f;
+    const put32 = struct {
+        fn f(b: []u8, o: usize, v: usize) void {
+            std.mem.writeInt(u32, b[o..][0..4], @intCast(v), .little);
+        }
+    }.f;
+    const root = inodeBytes(d, 26)[40..100];
+    put16(root, 2, 1);
+    put16(root, 6, 2);
+    put32(root, 16, 30);
+    const top = d[30 * block_size ..][0..block_size];
+    put16(top, 0, 0xF30A);
+    put16(top, 2, leaves);
+    put16(top, 4, per_leaf);
+    put16(top, 6, 1);
+    for (0..leaves) |l| {
+        put32(top, 12 + 12 * l, l * per_leaf);
+        put32(top, 16 + 12 * l, 31 + l);
+        const leaf = d[(31 + l) * block_size ..][0..block_size];
+        const n = @min(per_leaf, pieces - l * per_leaf);
+        put16(leaf, 0, 0xF30A);
+        put16(leaf, 2, n);
+        put16(leaf, 4, per_leaf);
+        for (0..n) |i| {
+            put32(leaf, 12 + 12 * i, l * per_leaf + i);
+            put16(leaf, 16 + 12 * i, 1);
+            put32(leaf, 20 + 12 * i, first + 2 * (l * per_leaf + i));
+        }
+    }
+    // A token across the last two pieces.
+    const end = (first + 2 * (pieces - 1)) * block_size;
+    @memcpy(d[end - block_size - 7 ..][0..7], "RAVINET");
+    @memcpy(d[end..][0..15], "OK-v1fragsecret");
+    const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
+    try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
+}
+
+test "files that all say they hold the same blocks refuse the fork before each is read" {
+    for ([_]bool{ true, false }) |by_extents| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const blocks = 1024;
+        const d = try testing.allocator.alloc(u8, blocks * block_size);
+        defer testing.allocator.free(d);
+        try image.format(d, true);
+        // Root inside writes 50 inodes that each hold the disk's last 960 blocks.
+        for (12..62) |ino| {
+            if (by_extents) {
+                image.writeInode(d, @intCast(ino), 0x8180, 960 * block_size, 1, 64, 960, 1);
+            } else {
+                blockMapFile(d, @intCast(ino), 960 * block_size, &.{}, 40, 0, 0);
+            }
+            image.setInodeUsed(d, @intCast(ino), true);
+        }
+        if (!by_extents) for (0..960) |i| pointTo(d, 40, i, @intCast(64 + i));
+        const reads = sim.op_calls[@backingInt(io_mod.Op.read)];
+        if (scrubbed(&sim, d, &.{"RAVINETOK-"})) |_| return error.TestExpectedError else |err| try testing.expectEqual(error.Extent, err);
+        // Blocks read one at a time are at most a few times the disk's.
+        try testing.expect(sim.op_calls[@backingInt(io_mod.Op.read)] - reads < 6 * blocks);
+    }
+}
+
+test "a prefix that packed bytes hold by chance stays, on both sides of it packed bytes alone, and a token goes whole" {
+    var prng = std.Random.DefaultPrng.init(0x9ac);
+    const r = prng.random();
+    var kept: usize = 0;
+    const rounds = 40;
+    for (0..rounds) |_| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        try image.makeFile(d, 26, 30, image.root_block, "objects.pack", "");
+        std.mem.writeInt(u32, inodeBytes(d, 26)[4..8], block_size, .little);
+        const pack = d[30 * block_size ..][0..block_size];
+        r.bytes(pack);
+        // Each short prefix by itself among them, and a token as a program writes it.
+        const short = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "ya29.", "xoxb-", "xoxp-" };
+        for (short, 1..) |t, k| {
+            @memcpy(pack[k * 256 ..][0..t.len], t);
+            pack[k * 256 + t.len] = '\\';
+        }
+        const key = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        @memcpy(pack[3000..][0..key.len], key);
+        pack[3000 + key.len] = 0xF7;
+        const out = (try scrubbed(&sim, d, &login_token_prefixes))[30 * block_size ..][0..block_size];
+        try testing.expect(std.mem.indexOf(u8, out, "0123456789abcdef") == null);
+        for (short, 1..) |t, k| kept += @intFromBool(std.mem.eql(u8, out[k * 256 ..][0..t.len], t));
+        // Nothing but those and the token changes.
+        @memset(pack[3000..][0..key.len], 0);
+        for (short, 1..) |t, k| if (out[k * 256] == 0) @memset(pack[k * 256 ..][0..t.len], 0);
+        try testing.expectEqualSlices(u8, pack, out);
+    }
+    // One in seven hundred looks like text on a side.
+    try testing.expect(kept >= rounds * 8 - 3);
+}
+
+test "a folder elsewhere on the disk whose blocks cannot be read does not refuse the fork" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    try image.makeDir(d, 13, 40, image.root_ino, image.root_block, "broken");
+    std.mem.writeInt(u32, inodeBytes(d, 13)[60..64], 9999, .little);
+    try image.makeFile(d, 26, 30, image.root_block, "notes.txt", "RAVINETOK-v1abc");
+    try testing.expect(!holdsToken(try scrubbed(&sim, d, &.{"RAVINETOK-"}), &.{"RAVINETOK-"}));
+}
+
+test "a token that a text or a database splits is erased where its prefix is, however few characters come before the split" {
+    // Each text gives a program back one token, though its bytes hold no twelve of them together.
+    const texts = [_][]const u8{
+        // JSON's escapes, at once and after some characters; the same in shell, C, Python and JS.
+        "{\"token\":\"ghp_\\u0030123456789abcdefghijABCDEFGHIJ012345\"}",
+        "{\"token\":\"ghp_0123\\u003456789abcdefghijABCDEFGHIJ012345\"}",
+        "{\"line\":\"ghp_\\u001b[0m0123456789abcdefghij\"}",
+        "TOKEN=ghp_01\\\n23456789abcdefghijABCDEFGHIJ012345",
+        "t = 'ghp_\\x30123456789abcdefghijABCDEFGHIJ012345'",
+        // A terminal's colours, as `grep --color ghp_` leaves them in a log.
+        "\x1b[01;31mghp_\x1b[m\x1b[K0123456789abcdefghij",
+        // An address, a page, a mail, a line that was wrapped, and a text joined of two.
+        "https://x.example/?t=ghp_%30123456789abcdefghij",
+        "<b>ghp_</b>0123456789abcdefghijABCDEFGHIJ012345",
+        "<p>ghp_01&#50;3456789abcdefghijABCDEFGHIJ012345</p>",
+        "the token ghp_0=\r\n123456789abcdefghijABCDEFGHIJ012345",
+        "the token ghp_0=31=3223456789abcdefghijABCDEFGHIJ012345",
+        "  token: ghp_01234\n    56789abcdefghijABCDEFGHIJ012345",
+        "> ghp_01234\r\n> 56789abcdefghijABCDEFGHIJ012345",
+        "const t = \"ghp_\" + \"0123456789abcdefghijABCDEFGHIJ012345\";",
+        "TOKEN=\"ghp_\"0123456789abcdefghijABCDEFGHIJ012345",
+        "ghp_\xE2\x80\x8B0123456789abcdefghijABCDEFGHIJ012345",
+        "ghp_01\xE2\x81\xA023456789abcdefghijABCDEFGHIJ012345",
+        // What bash writes when a typed line reaches the edge of the terminal, a lone carriage
+        // return, and a terminal's reset.
+        "$ echo ghp_012 \r3456789abcdefghijABCDEFGHIJ012345",
+        "$ echo ghp_012\r3456789abcdefghijABCDEFGHIJ012345",
+        "ghp_\x1b(B\x1b[m0123456789abcdefghijABCDEFGHIJ012345",
+        // Texts joined in PHP, Lua, SQL and Rust, and one split in a comment and in a table.
+        "$t = 'ghp_' . '0123456789abcdefghijABCDEFGHIJ012345';",
+        "local t = \"ghp_\" .. \"0123456789abcdefghijABCDEFGHIJ012345\"",
+        "select 'ghp_' || '0123456789abcdefghijABCDEFGHIJ012345'",
+        "concat!(\"ghp_\", \"0123456789abcdefghijABCDEFGHIJ012345\")",
+        "# ghp_012\n# 3456789abcdefghijABCDEFGHIJ012345",
+        "\xE2\x94\x82 ghp_012 \xE2\x94\x82\n\xE2\x94\x82 3456789abcdefghijABCDEFGHIJ012345 \xE2\x94\x82",
+        // The end of a page of a database, whose next page is elsewhere: the number of that page.
+        "a long row of text, then the token ghp_0123456\x00\x00\x00\x37\x81\x5a\x07\x93\x04\x17\x82",
+        // The same with a blob before it in the row.
+        "\x91\xA4\xE1\x90\x8F\x9c\x81\x5a\x07\x93\x04\x17\x82\xF7\xC1\x88\xD2\xFEghp_0123456\x00\x00\x02\xB7\x81\x5a\x07\x93\x04\x17\x82\x91\xA4\xE1\x90\x8F\xF7\xC1",
+        "\x91\xA4\xE1\x90\x8F\x9c\x81\x5a\x07\x93\x04\x17\x82\xF7\xC1\x88\xD2\xFEghp_\x00\x00\x02\xB7\x81\x5a\x07\x93\x04\x17\x82\x91\xA4\xE1\x90\x8F\xF7\xC1",
+        "a long row of text, then the token ghp_\x00\x01\xF3\x9c\x81\x5a\x07\x93\x04\x17\x82\x91\xA4\xE1\x90\x8F",
+    };
+    var packed_bytes: [256]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x7e87);
+    prng.random().bytes(&packed_bytes);
+    for (texts) |text| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        // A cell of a database: what is not text lies on both sides.
+        var cell: [1024]u8 = undefined;
+        const content = try std.fmt.bufPrint(&cell, "{s}{s}{s}{s}{s}", .{ packed_bytes[0..128], "a line of text before it, ", text, ", and one after it", packed_bytes[128..] });
+        try image.makeFile(d, 26, 30, image.root_block, "chat.log", content);
+        const out = try scrubbed(&sim, d, &login_token_prefixes);
+        if (std.mem.indexOf(u8, out, "ghp_") != null) {
+            std.debug.print("still there: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a file in as many pieces as a disk can hold does not refuse the fork" {
+    // A disk of 2 GiB, its blocks on the machine's own files where nothing is written.
+    const pieces = (1 << 18) + 1;
+    const groups = 17;
+    const first = 1024;
+    for ([_]bool{ true, false }) |by_extents| {
+        var name: [64:0]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&name, "/tmp/ravine-scrub-pieces-{d}", .{std.c.getpid()}, 0);
+        _ = std.c.mkdir(path, 0o700);
+        defer _ = std.c.rmdir(path);
+        var posix = try io_mod.PosixStorageIo.init(path);
+        defer posix.deinit();
+        const s = posix.storage();
+        const h = try s.create("fork.tmp", false);
+        defer s.unlink("fork.tmp") catch {};
+        defer s.close(h);
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        const put32 = struct {
+            fn f(b: []u8, o: usize, v: u64) void {
+                std.mem.writeInt(u32, b[o..][0..4], @intCast(v), .little);
+            }
+        }.f;
+        // Sixteen groups more, with no inode or block in use by their flags.
+        const sb = d[1024..2048];
+        put32(sb, 0, groups * image.inodes);
+        put32(sb, 4, groups * 32768);
+        const gd = d[image.gdt_block * block_size ..][0..block_size];
+        for (1..groups) |g| {
+            @memcpy(gd[32 * g ..][0..32], gd[0..32]);
+            gd[32 * g + 0x12] = ext4.bg_inode_uninit | ext4.bg_block_uninit;
+        }
+        const blockAt = struct {
+            fn f(piece: u64, apart: bool) u64 {
+                return first + if (apart) 2 * piece else piece;
+            }
+        }.f;
+        // The nodes of the file's map lie from block 40 on, and are written as they are filled.
+        var node: ext4.Block = undefined;
+        var next: u64 = 512;
+        const count: u64 = if (by_extents) pieces else 65_600;
+        if (by_extents) {
+            image.writeInode(d, 26, 0x8180, pieces * block_size, 1, 0, 0, 1);
+            const root = inodeBytes(d, 26)[40..100];
+            const leaf_fill = 340;
+            const leaves = (pieces + leaf_fill - 1) / leaf_fill;
+            const tops = (leaves + leaf_fill - 1) / leaf_fill;
+            put32(root, 0, 0xF30A | @as(u64, tops) << 16);
+            put32(root, 4, 0x2_0004);
+            for (0..tops) |t| {
+                put32(root, 12 + 12 * t, t * leaf_fill * leaf_fill);
+                put32(root, 16 + 12 * t, 40 + t);
+                const under = @min(leaf_fill, leaves - t * leaf_fill);
+                @memset(&node, 0);
+                put32(&node, 0, 0xF30A | @as(u64, under) << 16);
+                put32(&node, 4, leaf_fill | 0x1_0000);
+                for (0..under) |l| {
+                    put32(&node, 12 + 12 * l, (t * leaf_fill + l) * leaf_fill);
+                    put32(&node, 16 + 12 * l, 64 + t * leaf_fill + l);
+                }
+                @memcpy(d[(40 + t) * block_size ..][0..block_size], &node);
+            }
+            for (0..leaves) |l| {
+                const held = @min(leaf_fill, pieces - l * leaf_fill);
+                @memset(&node, 0);
+                put32(&node, 0, 0xF30A | @as(u64, held) << 16);
+                put32(&node, 4, leaf_fill);
+                for (0..held) |i| {
+                    put32(&node, 12 + 12 * i, l * leaf_fill + i);
+                    put32(&node, 16 + 12 * i, 1);
+                    put32(&node, 20 + 12 * i, blockAt(l * leaf_fill + i, true));
+                }
+                try s.pwrite(h, &node, (64 + l) * block_size);
+            }
+        } else {
+            // Twelve direct blocks, one index block, and as many as it takes under a double one.
+            var direct: [12]u32 = undefined;
+            for (&direct, 0..) |*b, i| b.* = @intCast(blockAt(i, false));
+            blockMapFile(d, 26, count * block_size, &direct, 40, 41, 0);
+            const per = block_size / 4;
+            for (0..(count - 12 + per - 1) / per) |l| {
+                const at: u64 = if (l == 0) 40 else under: {
+                    put32(d[41 * block_size ..][0..block_size], 4 * (l - 1), next);
+                    next += 1;
+                    break :under next - 1;
+                };
+                @memset(&node, 0);
+                for (0..@min(per, count - 12 - l * per)) |i| put32(&node, 4 * i, blockAt(12 + l * per + i, false));
+                if (at == 40) @memcpy(d[40 * block_size ..][0..block_size], &node) else try s.pwrite(h, &node, at * block_size);
+            }
+        }
+        image.setInodeUsed(d, 26, true);
+        for (0..32768) |b| image.setBlockUsed(d, b, true);
+        try s.pwrite(h, d, 0);
+        // A token across the last two pieces, and the disk's end.
+        const last = blockAt(count - 1, by_extents) * block_size;
+        try s.pwrite(h, "RAVINET", blockAt(count - 2, by_extents) * block_size + block_size - 7);
+        try s.pwrite(h, "OK-v1fragsecret", last);
+        try s.pwrite(h, "\x00", groups * 32768 * block_size - 1);
+        try scrub(testing.allocator, s, h, &.{"RAVINETOK-"});
+        var out: [15]u8 = undefined;
+        try s.preadExact(h, &out, last);
+        try testing.expect(std.mem.allEqual(u8, &out, 0));
+    }
+}
+
+/// One table of a SQLite database as its file holds it: pages of 4 KiB, the first with the schema
+/// left out, the second the table's leaf. Row `k` of one text is long: `cuts[k]` bytes of its token
+/// are the last its leaf holds, and the rest is on a page of its own, whose number stands after
+/// them.
+const Rows = struct {
+    const usable = block_size;
+    const token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    /// What SQLite keeps of a long row on its leaf, for the lengths used here.
+    const local = 489;
+
+    fn varint(out: []u8, v: usize) usize {
+        out[0] = @intCast(v >> 7 | 0x80);
+        out[1] = @intCast(v & 0x7F);
+        return 2;
+    }
+
+    fn readVarint(b: []const u8, at: *usize) usize {
+        var v: usize = 0;
+        for (0..9) |_| {
+            const c = b[at.*];
+            at.* += 1;
+            v = v << 7 | (c & 0x7F);
+            if (c < 0x80) break;
+        }
+        return v;
+    }
+
+    /// Writes the row of the token cut after `cut` bytes as cell `k` of leaf page `leaf`, its rest
+    /// in page `rest`, numbered `number`.
+    fn put(leaf: []u8, k: usize, rest: []u8, number: u32, cut: usize) void {
+        // A record: the length of its header, the kind of its one column, the text.
+        const text_len = usable - 4 + local - 3;
+        var cell: [local + 16]u8 = undefined;
+        var n = varint(&cell, text_len + 3);
+        cell[n] = @intCast(k + 1);
+        n += 1;
+        const record = n;
+        cell[n] = 3;
+        n += 1;
+        n += varint(cell[n..], 13 + 2 * text_len);
+        var text: [usable + local]u8 = @splat('m');
+        for (0..text_len / 5) |w| text[5 * w] = ' ';
+        @memcpy(text[local - 3 - cut ..][0..token.len], token);
+        text[local - 3 - cut + token.len] = '.';
+        @memcpy(cell[n..][0 .. record + local - n], text[0 .. record + local - n]);
+        n = record + local;
+        std.mem.writeInt(u32, cell[n..][0..4], number, .big);
+        n += 4;
+        const at = usable - (k + 1) * (local + 16);
+        @memcpy(leaf[at..][0..n], cell[0..n]);
+        std.mem.writeInt(u16, leaf[8 + 2 * k ..][0..2], @intCast(at), .big);
+        std.mem.writeInt(u16, leaf[3..5], @intCast(k + 1), .big);
+        leaf[0] = 13;
+        std.mem.writeInt(u32, rest[0..4], 0, .big);
+        @memcpy(rest[4..usable], text[local - 3 ..][0 .. usable - 4]);
+    }
+
+    /// The text of row `k`, as SQLite reads it back.
+    fn read(leaf: []const u8, k: usize, file: []const u8, out: []u8) []u8 {
+        var at: usize = std.mem.readInt(u16, leaf[8 + 2 * k ..][0..2], .big);
+        const len = readVarint(leaf, &at);
+        _ = readVarint(leaf, &at);
+        @memcpy(out[0..local], leaf[at..][0..local]);
+        const page = std.mem.readInt(u32, leaf[at + local ..][0..4], .big);
+        @memcpy(out[local..len], file[(page - 1) * usable + 4 ..][0 .. len - local]);
+        return out[3..len];
+    }
+};
+
+test "a login in a long row of a SQLite database is broken in the fork wherever a page cuts it past its prefix" {
+    // Six rows on each leaf; each cut has a row.
+    const cuts = [_]usize{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 20, 39 };
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    const pages = 2 + cuts.len;
+    image.writeInode(d, 26, 0x8180, pages * block_size, 1, 30, pages, 1);
+    image.setInodeUsed(d, 26, true);
+    try image.addEntry(d, image.root_block, 26, "state.db", 1);
+    for (0..pages) |b| image.setBlockUsed(d, 30 + b, true);
+    const file = d[30 * block_size ..][0 .. pages * block_size];
+    for (cuts, 0..) |cut, k| Rows.put(file[k / 6 * block_size ..][0..block_size], k % 6, file[(2 + k) * block_size ..][0..block_size], @intCast(3 + k), cut);
+    var text: [2 * block_size]u8 = undefined;
+    for (cuts, 0..) |_, k| try testing.expect(std.mem.indexOf(u8, Rows.read(file[k / 6 * block_size ..][0..block_size], k % 6, file, &text), Rows.token) != null);
+    const out = (try scrubbed(&sim, d, &login_token_prefixes))[30 * block_size ..][0 .. pages * block_size];
+    for (cuts, 0..) |cut, k| {
+        const row = Rows.read(out[k / 6 * block_size ..][0..block_size], k % 6, out, &text);
+        errdefer std.debug.print("cut after {d}\n", .{cut});
+        try testing.expect(std.mem.indexOf(u8, row, Rows.token[4..]) == null or std.mem.indexOf(u8, row, "ghp_") == null);
+        // The rest of the row is there.
+        try testing.expect(std.mem.startsWith(u8, row, " mmmm mmmm"));
+        try testing.expect(std.mem.endsWith(u8, row, "mmmm"));
+    }
 }
