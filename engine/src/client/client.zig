@@ -1284,7 +1284,7 @@ fn decodeReplyChunkSlice(body: []const u8) error{ProtocolViolation}!?ReplyChunk 
         .panels_list => .panels_list,
         .panels_show => .panels_show,
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return null,
-        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return null,
+        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .ports_preview_key => return null,
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .extensions_import, .refused => return null,
     };
     return .{ .stream = stream, .chunk = try decodeChunkTail(&r) };
@@ -1427,7 +1427,7 @@ pub fn PageOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
     switch (tag) {
         .refused => @compileError("a refusal is no answer to a read"),
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => {},
-        .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => {},
+        .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .ports_preview_key, .record_query, .record_head => {},
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => {},
         .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => {},
     }
@@ -1446,7 +1446,7 @@ pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Rep
     return switch (api.tagOf(api.ReadReply, r)) {
         .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
-        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .ports_preview_key, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .extensions_list, .extensions_inspect, .extensions_import => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .panels_list, .panels_show => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
@@ -1458,7 +1458,7 @@ pub fn refusalOf(r: *api.ReadReply) ?api.ErrorCode {
     return switch (api.tagOf(api.ReadReply, r)) {
         .refused => api.caseOf(api.ReadReply, "refused", r).*,
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => null,
-        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify => null,
+        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .ports_preview_key, .record_query, .record_head, .record_verify => null,
         .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .extensions_import => null,
         .panels_list, .panels_show => null,
     };
@@ -2569,7 +2569,7 @@ fn statusHistory(c: anytype) Error!api.HistoryId {
     return switch (api.tagOf(api.ReadReply, r)) {
         .engine_status => api.caseOf(api.ReadReply, "engine_status", r).history,
         .refused, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => error.ProtocolViolation,
-        .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
+        .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .ports_preview_key, .record_query, .record_head => error.ProtocolViolation,
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
         .panels_list, .panels_show, .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
     };

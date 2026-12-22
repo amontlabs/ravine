@@ -65,7 +65,7 @@ fn classifyMutation(comptime group: []const u8, comptime action: []const u8) Mut
 const ReadCapability = enum {
     /// Answered purely from engine state / recorder without driver hooks.
     engine_only,
-    /// Depends on driver capability hooks (`ssh_info_fn` / `supports_diff`).
+    /// Depends on driver capability hooks (`ssh_info_fn` / `supports_diff` / `preview_key_fn`).
     driver_capability,
 };
 
@@ -74,6 +74,9 @@ fn classifyRead(comptime group: []const u8, comptime action: []const u8) ReadCap
         return .driver_capability;
     }
     if (std.mem.eql(u8, group, "checkpoints") and std.mem.eql(u8, action, "diff")) {
+        return .driver_capability;
+    }
+    if (std.mem.eql(u8, group, "ports") and std.mem.eql(u8, action, "preview_key")) {
         return .driver_capability;
     }
     // Every other read, the panels' among them, which fold the record the engine holds.
@@ -104,7 +107,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 read_count += 1;
             }
         }
-        if (read_count != 25) @compileError("expected 25 ReadCall variants; update contract matrix");
+        if (read_count != 26) @compileError("expected 26 ReadCall variants; update contract matrix");
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
