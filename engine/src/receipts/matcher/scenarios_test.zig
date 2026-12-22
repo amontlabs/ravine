@@ -719,6 +719,42 @@ test "a freeing seen before the making of its file, given back after a crash, sa
     try w.expect(freed, .{ .unattributed = .several_runs });
 }
 
+/// What is said of a file made with no name, or of a name removed, and of its inode freed three commits
+/// later, past a checkpoint; a report was lost before that of the first. `freed_first`: the freeing is
+/// given before it, as after a crash.
+fn freedPastCheckpoint(op: types.NameOp, freed_first: bool) ![2]FactOpinion {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2801, .gen = 1 };
+    const name = try entry(500, "x");
+    try w.lostAct();
+    try w.rep(100, .{ .name = .{ .op = op, .file = key, .tid = 21, .entry = name } });
+    const mark = w.n;
+    try w.rep(100, write(notes, 22));
+    try w.m.checkpoint(.{ .count = c, .kernel = w.n, .kernel_at_line = w.n, .commit = 22, .boundary = 0 });
+    const gone: FileFact = if (op == .tmpfile) .{ .op = .create, .file = key, .mode = 0o600, .metadata = true } else .{ .op = .unlink, .file = key, .entry = name };
+    const freed = inodeBeside(key, .{ .size = true }, 0, .{ .freed = true, .time = true });
+    if (freed_first) {
+        try w.m.commit(c, 24, w.n, 50, &.{freed});
+        _ = try w.m.decide();
+        try w.m.commit(c, 21, mark, 51, &.{gone});
+    } else {
+        try w.m.commit(c, 21, mark, 51, &.{gone});
+        try w.m.commit(c, 24, w.n, 50, &.{freed});
+    }
+    try w.m.delivered(c, 24);
+    _ = try w.m.decide();
+    const given = [2]FactOpinion{ w.m.ofFact(0).?, w.m.ofFact(1).? };
+    return if (freed_first) .{ given[1], given[0] } else given;
+}
+
+test "an inode freed past a checkpoint is what its making or its last removal is, whichever came first" {
+    for ([_]types.NameOp{ .tmpfile, .unlink }) |op| for ([_]bool{ false, true }) |freed_first| {
+        try testing.expectEqual([2]FactOpinion{ .{ .unattributed = .gap }, .{ .unattributed = .gap } }, try freedPastCheckpoint(op, freed_first));
+    };
+}
+
 /// The inode's slot of a file made and removed within one transaction: free before it and after it.
 fn slotOf(file: FileKey) FileFact {
     return inodeBeside(file, .{ .mode = true, .mtime = true }, 0, .{ .freed = true, .unused = true, .time = true });

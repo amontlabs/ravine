@@ -1667,9 +1667,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     if (self.opinionOfAct(act.of.?)) |was| {
                         const of = &self.acts[act.of.?];
                         const lost = self.forgot_in[act.count] or self.gapIn(a) or !self.m.hadRoom(self.given[act.fact.?].count) or of.count != act.count;
-                        // Given back after a crash, that act's window can hold a loss the freeing's does not.
-                        const late = was.eql(gap) and (self.gapIn(act.of.?) or !self.m.hadRoom(self.given[of.fact.?].count));
-                        if (!o.eql(was) and !(lost and o.eql(gap)) and !late)
+                        if (!o.eql(was) and !(lost and o.eql(gap)))
                             if (seen(fail(.freeing_follows, step, "act {d}, a freeing, shown as {any}, where act {d} left it with no name and is {any}", .{ a, o, act.of.?, was }))) |v| return v;
                     }
                 } else if (act.hidden and act.kind != .meta and (act.kind == .parts or (!act.claimed and act.said_by == 0 and !act.lands_a_data))) {

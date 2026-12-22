@@ -2364,12 +2364,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (removed < f.commit) {
                 if (said) |o| return sum.as(o);
                 // Given back after a crash, it comes after this one: what will be said of it.
-                if (open) |g| {
-                    var own: Summary = .{ .needs = self.facts[g].body.file.parts };
-                    try self.accountsFile(g, &own);
-                    sum.gap = own.gap or self.couldMiss(&self.facts[g]);
-                    return sum.as(own.opinion());
-                }
+                if (open) |g| return sum.as(try self.decideFact(g));
             }
             for (self.within(l.names, removed, removed)) |j| {
                 if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .all);
