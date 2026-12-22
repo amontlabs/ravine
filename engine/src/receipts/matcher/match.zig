@@ -958,20 +958,21 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return self.pending - self.pending_closed;
         }
 
-        /// The commits applied since the last flush can be held against every report numbered
-        /// below `mark_n`, the kernel's next number once the ring was read dry after they were
-        /// seen. `time` is the time then, on a clock that never goes back.
-        pub fn flush(self: *Self, c: Count, mark_n: Number, time: ?u64) Error!void {
+        /// The commits applied up to `through` since the last flush can be held against every report
+        /// numbered below `mark_n`, the kernel's next number once the ring was read past where it
+        /// stood after they were seen. `time` is the time then, on a clock that never goes back.
+        pub fn flush(self: *Self, c: Count, mark_n: Number, time: ?u64, through: Tid) Error!void {
             if (c >= self.counts.len) return error.UnknownCount;
             for (self.commits[0..self.commit_len]) |*s| {
-                if (s.count != c or s.mark != unmarked) continue;
+                if (s.count != c or s.mark != unmarked or s.commit > through) continue;
                 s.mark = mark_n;
                 s.time = time;
             }
             // The facts applied are the first given of those pending, so the last of the table, the
             // first at its very end: turned around and put before the others, they go down to the
             // facts to decide in the order they were given.
-            const n = self.pending_closed;
+            var n: u32 = 0;
+            while (n < self.pending_closed and self.facts[size.facts - 1 - n].commit <= through) n += 1;
             if (n > 0) {
                 const rest = self.pending - n;
                 const all = self.facts[size.facts - self.pending ..];
@@ -979,7 +980,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (rest > 0) std.mem.rotate(KeptFact, all, rest);
                 std.mem.copyForwards(KeptFact, self.facts[self.fact_len..][0..n], all[0..n]);
                 self.pending = rest;
-                self.pending_closed = 0;
+                self.pending_closed -= n;
                 for (0..n) |_| self.join(mark_n);
             }
             self.joinLeftOut();
@@ -1068,7 +1069,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn commit(self: *Self, c: Count, tid: Tid, mark_n: Number, first_line: u64, facts: []const FileFact) Error!void {
             for (facts, 0..) |*f, i| try self.fact(c, tid, first_line + i, f);
             try self.applied(c, tid);
-            try self.flush(c, mark_n, null);
+            try self.flush(c, mark_n, null, tid);
         }
 
         /// The same, with the time of the commit, in nanoseconds: a write's account of its data is
@@ -1076,7 +1077,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn commitTimed(self: *Self, c: Count, tid: Tid, time: u64, mark_n: Number, first_line: u64, facts: []const FileFact) Error!void {
             for (facts, 0..) |*f, i| try self.fact(c, tid, first_line + i, f);
             try self.applied(c, tid);
-            try self.flush(c, mark_n, time);
+            try self.flush(c, mark_n, time, tid);
         }
 
         /// The disk source has delivered every commit of count `c` up to `through`, those a

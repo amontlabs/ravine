@@ -643,6 +643,7 @@ test "the observer's facts go in by commit, with the mark after the drain, data 
     try testing.expectEqual(@as(u64, 1), r.b.stats.disk_unchecked);
     // Commit 7 is applied: its fact goes in with the next flush.
     r.b.onDiskEvent(.{ .commit = 7 });
+    r.drain();
     r.b.flushFacts();
     try testing.expectEqual(@as(usize, 5), r.m.factsSlice().len);
     try testing.expectEqual(@as(types.Tid, 7), r.m.factsSlice()[4].commit);
@@ -1039,6 +1040,7 @@ test "a drain and a flush with nothing new never make the matcher look at its op
     try testing.expect(r.m.unsettled);
     _ = try r.m.decide();
     r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
     r.b.flushFacts();
     try testing.expect(r.m.unsettled);
     try testing.expectEqual(@as(types.Tid, 5), (try r.m.counts.infoConst(0)).delivered);
@@ -1060,9 +1062,11 @@ test "a fact's line is the one it took on the disk tap, whatever took lines befo
     for (0..1025) |i| r.b.onDiskEvent(ev(6, fileFact(.change, 20 + i, 1000 + i)));
     r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 6, .ino = 9 } });
     r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
     r.b.flushFacts();
     r.b.onDiskEvent(ev(7, fileFact(.change, 12, 4)));
     r.b.onDiskEvent(.{ .commit = 7 });
+    r.drain();
     r.b.flushFacts();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 2 + 1025 + 1), facts.len);
@@ -1135,4 +1139,92 @@ test "each block written in place has its own line's opinion, however many the n
     r.b.flushFacts();
     _ = try r.m.decide();
     try expectEachMatched(r.m, 100, 2011);
+}
+
+test "a commit is judged only once every report made before it was read, however many drains that takes" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // The rings hold more than one drain reads: run A's write comes after 50 others.
+    for (0..50) |i| r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 400 + i, .gen = 1, .dev = 7, .tid = 4 });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    var drains: u32 = 0;
+    while (r.m.ofFact(0) == null) : (drains += 1) {
+        try testing.expect(drains < 20);
+        // The guest goes on, a report and a commit for each drain: neither holds the first back.
+        r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 500 + drains, .gen = 1, .dev = 7, .tid = 6 + drains });
+        _ = r.b.drainRings(&r.reader, r.k.region(), 8);
+        r.b.onDiskEvent(.{ .commit = 6 + drains });
+        r.b.flushFacts();
+        _ = try r.m.decide();
+    }
+    try testing.expect(drains > 2);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}
+
+/// A guest that goes on while the rings are read: as the first record of a file is handed on, a
+/// process starts and writes.
+const Busy = struct {
+    k: *Kernel,
+    done: bool = false,
+
+    fn sink(b: *Busy) ring_drain.Sink {
+        return .{ .ctx = b, .record = record_ };
+    }
+
+    fn record_(ctx: *anyopaque, rec: *const ring_drain.Record) void {
+        const b: *Busy = @ptrCast(@alignCast(ctx));
+        switch (rec.ring) {
+            .file => if (b.done) return,
+            .proc => return,
+        }
+        b.done = true;
+        b.k.emit(proc, .{ .kind = kind(.fork), .pser = 300, .tid = 100 });
+        b.k.emit(file, .{ .kind = kind(.write), .pser = 300, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    }
+};
+
+test "a process that starts and writes while the rings are read is known by its fork" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    var busy: Busy = .{ .k = &r.k };
+    r.b.tap = busy.sink();
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 10, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    try testing.expect(busy.done);
+    r.drain();
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    // Its fork is numbered before its write: it is run A's process.
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}
+
+test "reports the full ring dropped are a gap before any later record says so, and are counted once" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // The ring was full: the kernel counts three drops in its head, for the next record to carry.
+    const h = Kernel.headAt(file);
+    wr(u64, r.k.buf, h, rd(u64, r.k.buf, h) | (@as(u64, 3) << 32));
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(0).?);
+    // Two more are dropped, and then a record comes with all five.
+    const before = r.b.kernelNext();
+    wr(u64, r.k.buf, h, rd(u64, r.k.buf, h) & ~(@as(u64, 0xff_ffff) << 32));
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 12, .gen = 1, .dev = 7, .tid = 6, .drops = 5 });
+    r.drain();
+    try testing.expectEqual(before + 2 + 1, r.b.kernelNext());
 }

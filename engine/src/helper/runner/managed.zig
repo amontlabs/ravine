@@ -1013,6 +1013,7 @@ pub const Runner = struct {
         // The rings are read from the helper's own mapping, which stays until the end; with none,
         // only when the machine never ran, as `run` drops them when libkrun's loop ends.
         r.drainRingsLocked();
+        r.bridge.ringsGone();
         r.bridge.flushFacts();
         r.noteOpinions();
         const m = r.matcher orelse return;
@@ -1038,7 +1039,7 @@ pub const Runner = struct {
     /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
     /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
     fn drainRingsLocked(r: *Runner) void {
-        const region = r.region orelse return;
+        const region = r.region orelse return r.bridge.ringsGone();
         if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
         const reader = if (r.reader) |*x| x else return;
         for (0..drain_batches) |_| {

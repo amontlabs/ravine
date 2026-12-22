@@ -1062,7 +1062,7 @@ test "a transaction of more facts than the table holds: each has its line's opin
     // A write before it, which could have landed among the facts left out.
     try w.rep(100, write(notes, 4));
     try w.m.applied(0, 5);
-    try w.m.flush(0, w.n, null);
+    try w.m.flush(0, w.n, null, 5);
     try w.m.delivered(0, 5);
     _ = try w.m.decide();
     try w.take(&tally);

@@ -45,6 +45,13 @@
 //! cannot hold (a table full, a text longer than it keeps, a name with no text) is lost the
 //! same way at its own number, never dropped unsaid. The matcher refuses no loss.
 //!
+//! A process's own report comes before what it does: the kernel commits its fork before it runs.
+//! The rings are two, so before a record of the file ring is numbered the process ring is read up
+//! to where it stood. A commit of the disk is given its mark only once both rings were read past
+//! where they stood after it was applied, whatever a drain's budget: until then the report of the
+//! act behind one of its facts may be unread. What the kernel dropped by then and no record said
+//! yet stands in the ring's head, and is told lost at that moment, once.
+//!
 //! A record reserved before the last restore or fork (`stale`) is not fed to the new count; the
 //! drops it carries are counted lost in it, since nothing says which count they belonged to.
 //!
@@ -173,6 +180,9 @@ const Seqs = struct {
     }
 };
 
+/// A place of each ring, the drops its head counted there, and the last commit applied by then.
+const Goal = struct { at: [ring_drain.rings]u64, drops: [ring_drain.rings]u64, through: Tid };
+
 /// The root disk, as the kernel names it (`new_encode_dev`): every device number its kernel may
 /// give the disk the root filesystem lies on, and its size in bytes, past which no raw write
 /// lands. A file report on any of them names a file of the filesystem the disk source reads.
@@ -226,8 +236,18 @@ pub const Bridge = struct {
     /// The newest commit the observer applied or gave up: the disk source has said all it will of
     /// each up to it.
     said_through: ?Tid = null,
-    /// The matcher has facts or commits `flushFacts` did not give their mark yet.
-    unflushed: bool = false,
+    /// The last commit given its mark, and the last whose reports were all read.
+    flushed_through: Tid = 0,
+    read_through: Tid = 0,
+    /// Where the rings must be read to before the commits applied so far are given their mark.
+    goal: ?Goal = null,
+    /// The rings being read, for the process ring to be read before a file's record; null while
+    /// none is.
+    rings: ?struct { reader: *ring_drain.Reader, region: ring_drain.Region } = null,
+    /// A drain read them once: the reports of a commit may be in them.
+    has_rings: bool = false,
+    /// By ring, drops told lost from its head that the next record will say again.
+    told: [ring_drain.rings]u64 = @splat(0),
     /// The record line the next event of the disk takes: a fact and a gap take one each, a commit
     /// none. Whoever numbers the lines for the record sets it before an event whose line it knows.
     next_line: u64,
@@ -294,11 +314,15 @@ pub const Bridge = struct {
     }
 
     fn takeRecord(self: *Bridge, r: *const ring_drain.Record) void {
+        switch (r.ring) {
+            .file => self.readProcesses(),
+            .proc => {},
+        }
         if (self.tap) |t| t.record(t.ctx, r);
         self.stats.records += 1;
         const ring = matcherRing(r.ring);
-        const lost = lossBefore(r);
-        const line = self.reportLine(lost);
+        const line = self.reportLine(lossBefore(r));
+        const lost = lossBefore(r) - self.takeTold(r);
         if (r.stale) {
             self.stats.stale_skipped += 1;
             if (lost > 0) {
@@ -323,6 +347,14 @@ pub const Bridge = struct {
             .none => {},
             .lost => self.loseAt(ring, n, 1),
         }
+    }
+
+    /// The drops a record says that were told lost before it came.
+    fn takeTold(self: *Bridge, r: *const ring_drain.Record) u64 {
+        const told = &self.told[@backingInt(r.ring)];
+        const n = @min(told.*, r.gap_before);
+        told.* = 0;
+        return n;
     }
 
     /// The place of the line the record just read took, `lost` others before it; 0 when it took
@@ -619,20 +651,22 @@ pub const Bridge = struct {
         self.m.applied(self.count, tid) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };
-        self.unflushed = true;
     }
 
-    /// Gives the commits the observer applied the bridge's next number as their mark, and says the
-    /// disk source delivered up to the newest. The helper calls it once it drained the rings after
-    /// the facts were seen.
+    /// Gives the commits the observer applied the bridge's next number as their mark, those whose
+    /// reports were all read, and says the disk source delivered up to the last of them. The helper
+    /// calls it once it drained the rings after the facts were seen.
     pub fn flushFacts(self: *Bridge) void {
-        if (self.unflushed) {
-            self.unflushed = false;
-            self.m.flush(self.count, self.next, null) catch |err| switch (err) {
+        const applied_to = self.last_commit orelse self.flushed_through;
+        const ready = if (self.has_rings) self.read_through else applied_to;
+        if (ready > self.flushed_through) {
+            self.flushed_through = ready;
+            self.m.flush(self.count, self.next, null, ready) catch |err| switch (err) {
                 error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
             };
         }
-        const through = self.said_through orelse return;
+        const said = self.said_through orelse return;
+        const through = if (applied_to > self.flushed_through) @min(said, self.flushed_through) else said;
         // Told once: a lost commit keeps it as it is on every later flush.
         if (self.countInfo()) |info| if (info.delivered >= through) return;
         self.m.delivered(self.count, through) catch |err| switch (err) {
@@ -640,14 +674,64 @@ pub const Bridge = struct {
         };
     }
 
+    /// Nothing more will be read of the rings: what a commit waits for is not coming.
+    pub fn ringsGone(self: *Bridge) void {
+        self.has_rings = false;
+        self.goal = null;
+    }
+
     // --- The rings.
 
-    /// Drains both rings, at most `budget` slots of each, and settles.
+    /// Drains both rings, at most `budget` slots of each, and settles. The process ring is read
+    /// further when a record of the file ring asks for it.
     pub fn drainRings(self: *Bridge, reader: *ring_drain.Reader, region: ring_drain.Region, budget: usize) [2]ring_drain.Stop {
+        self.has_rings = true;
+        self.rings = .{ .reader = reader, .region = region };
+        defer self.rings = null;
+        if (self.goal == null) if (self.last_commit) |t| if (t > self.read_through) {
+            // The file ring's first: a process whose record is before it was reported before that.
+            const f = headOf(reader, region, .file);
+            const p = headOf(reader, region, .proc);
+            self.goal = .{ .at = .{ p.at, f.at }, .drops = .{ p.drops, f.drops }, .through = t };
+        };
         const a = reader.drain(region, .proc, budget, self.sink());
         const b = reader.drain(region, .file, budget, self.sink());
         self.settle();
+        if (self.goal) |g| if (reader.cursor[0] >= g.at[0] and reader.cursor[1] >= g.at[1]) {
+            for ([_]types.Ring{ .lifecycle, .act }, 0..) |ring, i| {
+                // The record that will say them is still to come.
+                if (reader.cursor[i] > g.at[i] or g.drops[i] <= self.told[i]) continue;
+                self.lose(ring, g.drops[i] - self.told[i]);
+                self.told[i] = g.drops[i];
+            }
+            self.settle();
+            self.read_through = g.through;
+            self.goal = null;
+        };
         return .{ a, b };
+    }
+
+    /// Where a ring's next record will be, and how many the kernel dropped since the last. A head
+    /// further than the ring holds is forged: nothing of it is waited for.
+    fn headOf(reader: *const ring_drain.Reader, region: ring_drain.Region, ring: ring_drain.Ring) struct { at: u64, drops: u64 } {
+        const i: usize = @backingInt(ring);
+        const word: *const u64 = @ptrCast(@alignCast(region[ring_drain.ring_ctl_off + i * ring_drain.ring_ctl_size + ring_drain.head_off ..].ptr));
+        const head = std.mem.littleToNative(u64, @atomicLoad(u64, word, .acquire));
+        const ahead = (head -% reader.cursor[i]) & ring_drain.seq_mask;
+        if (ahead > reader.layout.nslots[i]) return .{ .at = reader.cursor[i], .drops = 0 };
+        return .{ .at = reader.cursor[i] + ahead, .drops = (head >> 32) & ring_drain.drops_max };
+    }
+
+    /// Reads the process ring up to where it stands, before a record of the file ring is numbered.
+    fn readProcesses(self: *Bridge) void {
+        const rings = self.rings orelse return;
+        const until = headOf(rings.reader, rings.region, .proc).at;
+        while (rings.reader.cursor[0] < until) {
+            const from = rings.reader.cursor[0];
+            _ = rings.reader.drain(rings.region, .proc, @intCast(until - from), self.sink());
+            // A slot reserved and not written yet: the reader waits for it across drains.
+            if (rings.reader.cursor[0] == from) return;
+        }
     }
 
     /// A restore to the checkpoint whose moment is `to`, or a fork from it, while every vCPU is
@@ -690,6 +774,8 @@ pub const Bridge = struct {
             self.lostCommit(t, true);
             self.applied(t);
         }
+        // Everything the rings held was read.
+        if (self.last_commit) |t| self.read_through = @max(self.read_through, t);
         self.flushFacts();
         // Refused here, the generation stays, and the slots still reserved stay pinned.
         const c = try self.m.restore(to, self.next, disk_head);
@@ -700,6 +786,10 @@ pub const Bridge = struct {
         self.seqs = .{};
         self.last_commit = null;
         self.said_through = null;
+        self.flushed_through = to.commit;
+        self.read_through = to.commit;
+        self.goal = null;
+        self.told = @splat(0);
         return c;
     }
 };
