@@ -1438,17 +1438,17 @@ final class FleetHarness {
             #expect(startStage == .failStart(journalCommand: "ssh me@gpu-box journalctl --user -u ravine-engine -n 40"))
             #expect(try registry.load().isEmpty)
 
-            // 2b. Generic install failure (`file_in_way`, `tar_failed`) routes to .failInstall with the real reason.
+            // 2b. An install that stopped before the service is said with its own reason.
             stub.lock.withLock {
-                stub.nextResult = ServerInstallResult(outcome: .failed, detail: "file_in_way")
+                stub.nextResult = ServerInstallResult(
+                    outcome: .failed, detail: "A file is at ~/.local/bin/ravine on this server.", reason: .fileInWay)
             }
             let failInstallStage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
             guard case .failInstall(let failTitle, let failDetail) = failInstallStage else {
                 Issue.record("expected .failInstall for file_in_way, got \(failInstallStage)")
                 return
             }
-            #expect(failTitle.contains("File in the way"))
-            #expect(failDetail.contains("~/.local/bin/ravine"))
+            #expect(failTitle == "File in the way on gpu-box" && failDetail == "A file is at ~/.local/bin/ravine on gpu-box.")
             #expect(try registry.load().isEmpty)
 
             // 2c. Missing Linux bundle without custom installer routes to .failInstall (not .failStart).
@@ -2060,6 +2060,8 @@ final class FleetHarness {
             (.noFlock, "flock is missing on devbox."), (.noSystemd, "systemctl --user does not answer on devbox."),
             (.wrongFiles, "The server files are not of this release."), (.wentBack, "Ravine did not start on devbox."),
             (.noneRuns, "Ravine did not start on devbox."), (.stillStarting, "Ravine on devbox is still starting."),
+            (.fileInWay, "File in the way on devbox."), (.tarFailed, "Could not unpack files on devbox."),
+            (.badManifest, "The list of files did not reach devbox whole."), (.missingArgs, "The home folder on devbox is not known."),
             (.unfinished, "The install on devbox may still be finishing."), (.puttingBack, "Ravine on devbox is being put back."),
         ]
         for (reason, said) in reasons {
@@ -2070,6 +2072,9 @@ final class FleetHarness {
                 #expect(OnboardingCopy.installFailure(cut, hostName: "devbox") == said)
             }
         }
+        // A name of the script's that comes alone is no sentence.
+        #expect(OnboardingCopy.installFailure(ServerInstallResult(outcome: .failed, detail: "of_later"), hostName: "devbox")
+            == "Install failed on devbox (of_later).")
         let later = try JSONDecoder().decode(ServerInstallResult.self, from: Data(
             #"{"outcome":"service_start_failed","detail":"it is Monday on this server","reason":"of_later"}"#.utf8))
         #expect(later.reason == nil && OnboardingCopy.installFailure(later, hostName: "devbox") == "It is Monday on devbox.")
@@ -2164,15 +2169,16 @@ final class FleetHarness {
             #expect(installs() == 1)
         }
         // It says why, in the words Add server has for it, and goes on saying so after later checks.
-        try await updating([older], unsupported: true, ends: [.failed], detail: "file_in_way") { fleet, _, checks, _ in
+        let inWay = "A file is in the way on this server. Move or remove it, then run this again."
+        try await updating([older], unsupported: true, ends: [.failed], detail: inWay, reason: .fileInWay) { fleet, _, checks, _ in
             try await waitUntil("it is asked again since it failed") { checks() >= 6 }
             guard case .updateFailed(let from, let to, nil, let why) = fleet.reachability(of: devbox) else {
                 Issue.record("\(fleet.reachability(of: devbox))")
                 return
             }
             #expect(OnboardingCopy.updateFailedNote(hostName: "devbox", from: from, to: to, why: why)
-                == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). An existing file is in the way on devbox. "
-                + "Move or remove ~/.local/bin/ravine or ~/.local/lib/ravine and try again. "
+                == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). A file is in the way on devbox. "
+                + "Move or remove it, then run this again. "
                 + "It is tried again when you open Ravine again. ssh still works.")
         }
         #expect(OnboardingCopy.installFailure(ServerInstallResult(outcome: .failed, detail: "no space left"), hostName: "devbox")

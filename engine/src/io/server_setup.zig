@@ -412,6 +412,14 @@ pub const Reason = enum {
     /// The files are not those of the release they are installed as, or do not run there: nothing was
     /// installed.
     wrong_files,
+    /// Something no install made is where the link to `ravine` goes: nothing was installed.
+    file_in_way,
+    /// The archive of the files did not unpack there: nothing was installed.
+    tar_failed,
+    /// The list of the files did not get there whole: nothing was installed.
+    bad_manifest,
+    /// The script does not know the home folder there, or the release: nothing was changed.
+    missing_args,
     /// The engine did not start, and the release from before runs again.
     went_back,
     /// The engine did not start, and no other runs.
@@ -435,6 +443,10 @@ pub const Reason = enum {
             .no_flock => "The program flock, of the package util-linux, is missing on this server or does not work, and only it keeps two installs apart. Nothing was installed. Install it, then run this again.",
             .no_systemd => "The systemd of this user (systemctl --user) does not answer on this server, so Ravine could not start its engine. Nothing was installed. Sign in to the server as this user so that systemctl --user status answers, then run this again.",
             .wrong_files => "The files sent are not those of this release, or do not run on this server. Nothing was installed.",
+            .file_in_way => "A file that no install of Ravine made is at ~/.local/bin/ravine on this server, so nothing was installed. Move or remove it, then run this again.",
+            .tar_failed => "The files could not be unpacked on this server, so nothing was installed. Look there for free disk space, and for whether this user may write in ~/.local. Then run this again.",
+            .bad_manifest => "The list of the files did not reach this server whole, so nothing was installed. Run this again.",
+            .missing_args => "The home folder of this user is not known on this server, so nothing was changed. Set HOME there, then run this again.",
             .went_back => "Ravine did not start on this server, so what ran before runs there again.",
             .none_runs => "Ravine did not start on this server, and no other release runs there now. The computers and their data are kept.",
             .still_starting => "Ravine is on this server and its engine started, but it does not answer yet. Check again in a few minutes.",
@@ -849,12 +861,27 @@ const script_head: []const u8 =
     \\  NL='
     \\'
     \\  cleanup_stage() { :; }
+    \\  # Ends the script with the sentence $1, and the name of the reason when `refuse` left one. What it
+    \\  # made goes first: once nobody reads, the first word said ends it.
+    \\  REASON=""
     \\  stop() {
     \\    cleanup_stage
+    \\    if [ -n "$REASON" ]; then printf 'RAVINE_WHY %s\n' "$REASON"; fi
     \\    printf 'RAVINE_ERR %s\n' "$1"
     \\    exit 1
     \\  }
-    \\  case "$HOME" in ''|*"$NL"*) stop missing_args ;; esac
+    \\  # Stops for the reason named $1, which the sentence $2 says, or without one its own.
+    \\  refuse() {
+    \\    REASON="$1"
+    \\    SAID="${2:-}"
+    \\    if [ -n "$SAID" ]; then stop "$SAID"; fi
+    \\    case "$1" in
+    \\
+++ Reason.branches ++
+    \\    esac
+    \\    stop "$SAID"
+    \\  }
+    \\  case "$HOME" in ''|*"$NL"*) refuse missing_args ;; esac
     \\  # Leaves in OUT the path $1 with one slash wherever it has several.
     \\  squeeze() {
     \\    OUT="$1"
@@ -900,17 +927,6 @@ const script_head: []const u8 =
     \\  }
     \\  # What it starts does not keep the lock.
     \\  service() { systemctl --user "$@" 9>&-; }
-    \\  # Stops for the reason named $1, which the sentence $2 says, or without one its own.
-    \\  refuse() {
-    \\    printf 'RAVINE_WHY %s\n' "$1"
-    \\    SAID="${2:-}"
-    \\    if [ -n "$SAID" ]; then stop "$SAID"; fi
-    \\    case "$1" in
-    \\
-++ Reason.branches ++
-    \\    esac
-    \\    stop "$SAID"
-    \\  }
     \\  # Whether the link $1 leads into the programs' directory, with no `..` that leaves it.
     \\  leads_in() {
     \\    squeeze "$(readlink "$1" 2>/dev/null || true)"
@@ -1205,7 +1221,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  }
     \\  VER="$1"
     \\  DATA_ARG="${2:-}"
-    \\  if [ -z "$VER" ]; then stop missing_args; fi
+    \\  if [ -z "$VER" ]; then refuse missing_args "The release to install was not named, so nothing was changed. Run this again."; fi
     \\  # What an install cannot do without is asked for before it makes anything.
     \\  no_flock() {
     \\    refuse no_flock
@@ -1243,7 +1259,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  check_bin_target() {
     \\    if [ -L "$BIN" ] && leads_in "$BIN"; then return; fi
     \\    # Looked at last: an uninstall may take the link while it is read.
-    \\    if [ -e "$BIN" ] || [ -L "$BIN" ]; then stop file_in_way; fi
+    \\    if [ -e "$BIN" ] || [ -L "$BIN" ]; then refuse file_in_way; fi
     \\  }
     \\  check_bin_target
     \\  # The directory of a version is an install's to remove, and the link to it and the unit are
@@ -1291,15 +1307,15 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    fi
     \\    case "$fname" in
     \\      ravine|ravine-engine|ravine-helper|libkrun.so|gvproxy|vmlinux) ;;
-    \\      *) cleanup_stage; printf 'RAVINE_ERR bad_manifest\n'; exit 1 ;;
+    \\      *) refuse bad_manifest ;;
     \\    esac
     \\    if [ -z "$fhash" ]; then
-    \\      cleanup_stage; printf 'RAVINE_ERR bad_manifest\n'; exit 1
+    \\      refuse bad_manifest
     \\    fi
     \\    if ! printf '%s %s\n' "$fname" "$fhash" 2>/dev/null >>"$MANIFEST"; then stop "$TAKEN"; fi
     \\  done
     \\  if [ "$GOT_END" -ne 1 ]; then
-    \\    cleanup_stage; printf 'RAVINE_ERR truncated_manifest\n'; exit 1
+    \\    refuse bad_manifest
     \\  fi
     \\  # Once it has the files, the install goes on to its end though nobody listens any more.
     \\  trap '' HUP PIPE
@@ -1307,7 +1323,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
     \\  if ! tar -xf - -C "$STAGE"; then
     \\    if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
-    \\    stop tar_failed
+    \\    refuse tar_failed
     \\  fi
     \\  # It has them all. An uninstall takes the directory by a rename too: only one of the two is made.
     \\  READY="$LIB/.ready-$VER-$$"
@@ -2203,7 +2219,7 @@ const Push = struct {
         const why_prefix = "RAVINE_WHY ";
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
-                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting => self.reason = reason,
+                .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .still_starting => self.reason = reason,
                 // This machine finds these, and not the script.
                 .newer_installed, .engine_unknown, .unfinished, .putting_back => {},
             };
@@ -2328,7 +2344,7 @@ const Push = struct {
                         res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
                         return res;
                     },
-                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting, .unfinished, .putting_back => {},
+                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .still_starting, .unfinished, .putting_back => {},
                 };
                 res.detail = handOver(&self.detail);
                 if (res.detail == null) {
@@ -5626,7 +5642,8 @@ test "installServer refuses regular file, foreign symlink, or traversal symlink 
                 defer res.deinit(gpa);
                 if (idx == 3) return testing.expectEqual(InstallOutcome.ok, res.outcome);
                 try testing.expectEqual(InstallOutcome.failed, res.outcome);
-                try testing.expectEqualStrings("file_in_way", res.detail.?);
+                try testing.expectEqualStrings("file_in_way", @tagName(res.reason.?));
+                try testing.expect(std.mem.startsWith(u8, res.detail.?, "A file that no install of Ravine made is at ~/.local/bin/ravine on this server"));
                 var link_buf: [sys.path_max]u8 = undefined;
                 try testing.expectEqualStrings(target, try rig.linkAt(bin_path, &link_buf));
                 return rig.expectFile(lib_path ++ "/0.2.0/sentinel", "original-0.2.0");
@@ -5634,11 +5651,89 @@ test "installServer refuses regular file, foreign symlink, or traversal symlink 
             var res = try rig.install(gpa);
             defer res.deinit(gpa);
             try testing.expectEqual(InstallOutcome.failed, res.outcome);
-            try testing.expectEqualStrings("file_in_way", res.detail.?);
+            try testing.expectEqualStrings("file_in_way", @tagName(res.reason.?));
+            try testing.expect(std.mem.startsWith(u8, res.detail.?, "A file that no install of Ravine made is at ~/.local/bin/ravine on this server"));
             try rig.expectFile(bin_path, "user-owned-binary");
             try rig.expectNone(lib_path);
         }
     }.run);
+}
+
+test "the scripts name nothing to a person but in a sentence" {
+    for ([_][]const u8{ install_script, uninstall_script }) |script| {
+        var lines = std.mem.splitScalar(u8, script, '\n');
+        while (lines.next()) |line| {
+            // What follows is the text itself, quoted once it has a space, or a variable with one.
+            for ([_][]const u8{ "stop ", "RAVINE_ERR " }) |says| {
+                var from: usize = 0;
+                while (std.mem.indexOfPos(u8, line, from, says)) |at| : (from = at + says.len) {
+                    const text = line[at + says.len ..];
+                    const called = says[0] == 'R' or at == 0 or std.mem.indexOfScalar(u8, " ;", line[at - 1]) != null;
+                    if (!called or std.mem.indexOf(u8, line, "# ") != null or std.mem.indexOf(u8, line, "service stop") != null) continue;
+                    // The rest of the line is the text.
+                    if (text.len > 0 and (text[0] == '"' or text[0] == '%')) break;
+                    std.debug.print("{s}\n", .{line});
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+}
+
+test "an install that ends once nobody reads what it says leaves none of its files" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.serveRelease("0.3.0", false);
+    // The session's output ends as the server is ready: this machine has seen the newer release, and
+    // sends no hashes. What it sends ends a little later, when nobody reads any more. A write then
+    // ends the script, as on a server: the programs a test starts ignore that signal otherwise.
+    var body_buf: [1024]u8 = undefined;
+    var deaf_buf: sys.PathBuf = undefined;
+    const ssh = rig.ssh;
+    rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-deaf", try std.fmt.bufPrint(&body_buf,
+        \\HOME='{0s}'
+        \\PATH='{1s}:/usr/bin:/bin:/sbin'
+        \\export HOME PATH
+        \\shift
+        \\{{ {{ cat; sleep 0.3; }} | perl -e '$SIG{{PIPE}} = "DEFAULT"; exec @ARGV' /bin/sh "$@"; echo ended > '{2s}/ended.log'; }} | while IFS= read -r line; do
+        \\  printf '%s\n' "$line"
+        \\  if [ "$line" = RAVINE_READY ]; then exit; fi
+        \\done
+    , .{ rig.home, rig.bin, rig.td.path() }), &deaf_buf);
+    var res = try rig.install(gpa);
+    defer res.deinit(gpa);
+    rig.ssh = ssh;
+    try testing.expectEqual(Reason.newer_installed, res.reason.?);
+    try waitForLog(&rig, "ended.log", "ended", 1);
+    try rig.shell("[ \"$(ls -A \"$HOME/" ++ lib_path ++ "\")\" = 0.3.0 ]", .{});
+}
+
+test "an install of a user with no home folder, or whose files do not unpack, says so" {
+    const gpa = testing.allocator;
+    for ([_]enum { no_home, cannot_unpack }{ .no_home, .cannot_unpack }) |what| {
+        errdefer std.debug.print("{t}\n", .{what});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        switch (what) {
+            .no_home => {
+                var body_buf: [512]u8 = undefined;
+                rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-homeless", try std.fmt.bufPrint(&body_buf, "PATH='{s}:/usr/bin:/bin'\nHOME=\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{rig.bin}), &rig.ssh_buf);
+            },
+            .cannot_unpack => try rig.program("tar", "cat >/dev/null\nexit 2\n", .{}),
+        }
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.failed, res.outcome);
+        try testing.expectEqualStrings(if (what == .no_home) "missing_args" else "tar_failed", @tagName(res.reason.?));
+        try testing.expect(std.mem.startsWith(u8, res.detail.?, if (what == .no_home) "The home folder of this user is not known on this server" else "The files could not be unpacked on this server"));
+        if (what == .cannot_unpack) continue;
+        var gone = try rig.uninstall(gpa);
+        defer gone.deinit(gpa);
+        try testing.expect(std.mem.startsWith(u8, gone.detail.?, "The home folder of this user is not known on this server"));
+    }
 }
 
 test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_READY or RAVINE_STREAM" {

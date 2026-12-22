@@ -950,15 +950,11 @@ public final class FleetStore {
         return (8...9).contains(installedProtocol)
     }
 
-    public nonisolated static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
-        switch detail {
-        case "file_in_way": ("File in the way on \(hostName)", "An existing file is in the way on \(hostName). Move or remove ~/.local/bin/ravine or ~/.local/lib/ravine and try again.")
-        case "tar_failed": ("Could not unpack files on \(hostName)", "Unpacking the server files failed on \(hostName). Check free disk space and permissions in ~/.local.")
-        case "bad_manifest", "truncated_manifest": ("Incomplete install manifest", "The server received an incomplete manifest. Try installing again.")
-        case "missing_args": ("Install failed on \(hostName)", "Install arguments were missing. Try installing again.")
-        case let said? where !said.isEmpty: ("Install failed on \(hostName)", sentence(said, hostName: hostName))
-        default: ("Install failed on \(hostName)", "Install failed on \(hostName).")
-        }
+    private nonisolated static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
+        let title = "Install failed on \(hostName)"
+        guard let detail, !detail.isEmpty else { return (title, title + ".") }
+        // One word is a name of the script's, and no sentence.
+        return (title, detail.contains(" ") ? sentence(detail, hostName: hostName) : "\(title) (\(detail)).")
     }
 
     /// What the library says of "this server", as a sentence of its own that names `hostName`: here
@@ -980,6 +976,10 @@ public final class FleetStore {
         case .noFlock: "flock is missing on \(hostName)"
         case .noSystemd: "systemctl --user does not answer on \(hostName)"
         case .wrongFiles: "The server files are not of this release"
+        case .fileInWay: "File in the way on \(hostName)"
+        case .tarFailed: "Could not unpack files on \(hostName)"
+        case .badManifest: "The list of files did not reach \(hostName) whole"
+        case .missingArgs: "The home folder on \(hostName) is not known"
         case .wentBack, .noneRuns: "Ravine did not start on \(hostName)"
         case .stillStarting: "Ravine on \(hostName) is still starting"
         case .unfinished: "The install on \(hostName) may still be finishing"
@@ -1238,7 +1238,8 @@ public final class FleetStore {
                 addServerLastCheck = newer; addServerStage = .serverNewer(newer)
             case .engineUnknown: addServerStage = .leftAsIs(title: title, detail: detail)
             case .unfinished, .puttingBack, .stillStarting: addServerStage = .installUnknown(title: title, detail: detail)
-            case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .wentBack, .noneRuns, nil:
+            case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .tarFailed, .badManifest, .missingArgs,
+                 .wentBack, .noneRuns, nil:
                 addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
             }
         }
@@ -1488,7 +1489,8 @@ public final class FleetStore {
                 updateUnanswered(hostName, fromVersion: check.installedVersion, before: before, mayBeDoneLater: true)
                 return
             }
-        case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .wentBack, .noneRuns, nil: break
+        case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .tarFailed, .badManifest, .missingArgs,
+             .wentBack, .noneRuns, nil: break
         }
         updateEndKnown(hostName)
         if result?.outcome == .ok {
