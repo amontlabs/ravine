@@ -935,7 +935,7 @@ pub fn parseHead(head: []const u8) ?Head {
         const colon = std.mem.lastIndexOfScalar(u8, target, ':') orelse return null;
         const host = target[0..colon];
         if (!plainHost(host)) return null;
-        _ = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return null;
+        _ = http.parseHttpDecimal(u16, target[colon + 1 ..]) orelse return null;
         return .{ .connect = true, .host = host, .target_start = sp1 + 1, .target_end = sp2, .path_start = sp2 };
     }
     const scheme = "http://";
@@ -944,7 +944,7 @@ pub fn parseHead(head: []const u8) ?Head {
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
     const authority = rest[0..slash];
     const host = if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| blk: {
-        _ = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return null;
+        _ = http.parseHttpDecimal(u16, authority[colon + 1 ..]) orelse return null;
         break :blk authority[0..colon];
     } else authority;
     if (!plainHost(host)) return null;
@@ -1015,7 +1015,7 @@ pub fn lengthOf(head: []const u8) Length {
         if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return .chunked;
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             if (length != null) return .bad;
-            length = std.fmt.parseInt(usize, value, 10) catch return .bad;
+            length = http.parseHttpDecimal(usize, value) orelse return .bad;
         }
     }
     return if (length) |n| .{ .bytes = n } else .none;
@@ -2148,12 +2148,29 @@ test "a preview's plain request gets one reply, whose head says the connection c
     try testing.expectEqual(Length{ .bytes = 5 }, lengthOf("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n"));
     try testing.expectEqual(Length.chunked, lengthOf("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"));
     try testing.expectEqual(Length.bad, lengthOf("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"));
+    // A length is digits alone: what another reader refuses, or reads as another length, is no
+    // length.
+    for ([_][]const u8{ "1_0", "+5", "-0", "", "5, 5", "0x5" }) |bad| {
+        var head: [96]u8 = undefined;
+        try testing.expectEqual(Length.bad, lengthOf(try std.fmt.bufPrint(&head, "POST / HTTP/1.1\r\nContent-Length: {s}\r\n\r\n", .{bad})));
+    }
     var out: [256]u8 = undefined;
     try testing.expectEqualStrings(
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
         closingReply(&out, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 2\r\n\r\n").?,
     );
     try testing.expectEqual(@as(?[]const u8, null), closingReply(&out, "SSH-2.0-x\r\n\r\n"));
+}
+
+test "a port a proxied request names is digits alone" {
+    for ([_][]const u8{
+        "CONNECT 3000.c-0000000000000001.localhost:+80 HTTP/1.1\r\n\r\n",
+        "CONNECT example.com:4_43 HTTP/1.1\r\n\r\n",
+        "GET http://example.com:+80/ HTTP/1.1\r\n\r\n",
+        "GET http://example.com:8_0/ HTTP/1.1\r\n\r\n",
+    }) |head| try testing.expectEqual(@as(?Head, null), parseHead(head));
+    try testing.expect(parseHead("CONNECT example.com:443 HTTP/1.1\r\n\r\n") != null);
+    try testing.expect(parseHead("GET http://example.com:80/ HTTP/1.1\r\n\r\n") != null);
 }
 
 /// A boundary that answers every `CONNECT` itself and counts what it refused.
