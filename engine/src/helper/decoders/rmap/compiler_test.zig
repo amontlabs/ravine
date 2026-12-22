@@ -1161,3 +1161,27 @@ test "a path in parentheses with its condition is read as README.md says" {
     try readInPieces(p, .request, .json, "{\"tools\":[{\"type\":\"x\"}]}", 100, &out);
     try testing.expectEqualStrings("program.messages=1\n", out.items);
 }
+
+test "a string marks a slot once, however it is cut" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  doc slot s 8
+        \\  doc counter n
+        \\  doc slot at_end 8
+        \\  on string a { mark s if last { mark at_end } }
+        \\  on document end { if s one { add n 1 } if s unclear { add n 10 } if at_end one { add n 1 } account messages n }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const doc = "{\"a\":\"some longer text\"}";
+    for (1..doc.len + 1) |size| {
+        errdefer std.log.err("in pieces of {d}", .{size});
+        try readInPieces(p, .request, .json, doc, size, &out);
+        try testing.expectEqualStrings("program.messages=2\n", out.items);
+        // Two strings are two writes.
+        try readInPieces(p, .request, .json, "{\"a\":[\"\",\"longer text\"]}", size, &out);
+        try testing.expectEqualStrings("program.messages=10\n", out.items);
+    }
+}
