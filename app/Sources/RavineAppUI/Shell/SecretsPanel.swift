@@ -320,6 +320,14 @@ struct SecretsDockContent: View {
                             .help("Never shown again")
                     }
                 }
+                if secretHandle.refusesLines {
+                    formRow("") {
+                        Text("A value is one line: what you pasted has more, so it was left out.")
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.carmine)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             .disabled(sendingOwn)
 

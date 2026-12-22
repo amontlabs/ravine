@@ -19,6 +19,8 @@ final class SecretInputHandle {
     private(set) var isEmpty = true
     /// The number of characters typed, counted in UTF-16 units as AppKit counts them.
     private(set) var characterCount = 0
+    /// What was pasted last is of several lines, and was left out: a value is one line.
+    private(set) var refusesLines = false
     /// Called when the person presses Return in the field. While it is `nil`, Return is left to
     /// the window, so a panel's default button can take it.
     @ObservationIgnored var onSubmit: (@MainActor () -> Void)?
@@ -116,10 +118,16 @@ final class SecretInputHandle {
             reset()
             return
         }
+        refusesLines = false
         let count = (field.currentEditor() as? NSTextView)?.textStorage?.length
             ?? (field.stringValue as NSString).length
         characterCount = count
         isEmpty = count == 0
+    }
+
+    /// The field left out what was pasted, which is of several lines.
+    func fieldRefusedLines() {
+        refusesLines = true
     }
 
     func submit() {
@@ -127,6 +135,7 @@ final class SecretInputHandle {
     }
 
     private func reset() {
+        refusesLines = false
         isEmpty = true
         characterCount = 0
     }
@@ -201,6 +210,22 @@ final class SecretTextField: NSSecureTextField {
             guard let self else { return }
             self.window?.makeFirstResponder(self)
         }
+    }
+
+    /// Takes what is pasted as `ravine secrets add` does: one newline at the end is the end of the
+    /// copied line and not part of the value, and text of several lines is left out whole. AppKit
+    /// would put a space in the place of each newline, in a value nobody can see.
+    @objc(textView:shouldChangeTextInRange:replacementString:)
+    func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString text: String?) -> Bool {
+        guard let text, text.contains(where: \.isNewline) else { return true }
+        let line = text.last?.isNewline == true ? text.dropLast() : text[...]
+        guard !line.contains(where: \.isNewline) else {
+            owner?.fieldRefusedLines()
+            NSSound.beep()
+            return false
+        }
+        if !line.isEmpty { textView.insertText(String(line), replacementRange: range) }
+        return false
     }
 
     /// Settings of the field editor, which the window shares between its fields and which
