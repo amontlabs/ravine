@@ -253,6 +253,35 @@ test "the scrub refuses a disk with a pipe where it looks for a folder" {
     try refused(error.Dirent, d);
 }
 
+test "a login path that leads to one of the filesystem's own files refuses the fork, that file untouched" {
+    const Case = enum { journal, orphan_file };
+    for (std.enums.values(Case)) |case| {
+        const d = try testImage(64);
+        defer gpa.free(d);
+        try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
+        const ino: u32 = switch (case) {
+            .journal => image.journal_ino,
+            // As mke2fs makes it: one empty block, whose magic is its last eight bytes'.
+            .orphan_file => orphans: {
+                const sb = d[1024..2048];
+                std.mem.writeInt(u32, sb[0x5C..0x60], ext4.le32(sb, 0x5C) | ext4.compat_orphan_file, .little);
+                std.mem.writeInt(u32, sb[0x280..0x284], 12, .little);
+                image.writeInode(d, 12, 0x8180, block_size, 1, 57, 1, 1);
+                image.setInodeUsed(d, 12, true);
+                image.setBlockUsed(d, 57, true);
+                std.mem.writeInt(u32, d[57 * block_size + ext4.orphan_block_magic_at ..][0..4], ext4.orphan_block_magic, .little);
+                break :orphans 12;
+            },
+        };
+        // Root inside gives the file a name where a login is looked for.
+        try image.addEntry(d, 44, ino, ".claude.json", 1);
+        refused(error.Inode, d) catch |err| {
+            std.debug.print("not refused: {t}\n", .{case});
+            return err;
+        };
+    }
+}
+
 test "links that make the scrub read folders without end refuse the fork" {
     const d = try testImage(64 + 4096);
     defer gpa.free(d);

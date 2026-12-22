@@ -55,6 +55,8 @@ const name_max = 255;
 /// The flag of an inode that counts its blocks in blocks of the filesystem, not of 512 bytes.
 const huge_file_flag = 0x40000;
 pub const root_ino = 2;
+/// The lowest number ext4 gives the first inode of a file: those before are its own.
+const first_ino_min = 11;
 
 pub const Error = io_mod.Error || ext4.Error || error{
     OutOfMemory,
@@ -311,6 +313,7 @@ pub const Fs = struct {
             }
             const ino = (found orelse return null).ino;
             self.where.ino = ino;
+            if (self.reserved(ino)) return error.Inode;
             var raw: Block = undefined;
             const f = try self.load(ino, &raw);
             switch (f.inode.kind()) {
@@ -342,6 +345,15 @@ pub const Fs = struct {
             }
         }
         return error.Links;
+    }
+
+    /// Whether inode `ino` is the filesystem's own, as its journal, its resize inode or its orphan
+    /// file: the kernel opens none of them by a name, and one emptied as a login leaves a
+    /// filesystem that does not mount.
+    fn reserved(self: *const Fs, ino: u32) bool {
+        if (ino == root_ino) return false;
+        const first = @max(first_ino_min, ext4.le32(&self.sb, 0x54));
+        return ino < first or ino == self.geo.orphan_ino or ino == self.geo.journal_ino;
     }
 
     /// Whether `mode` is one of a file, a device, a pipe or a socket: an inode of no kind at all is
