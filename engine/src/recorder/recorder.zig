@@ -373,8 +373,8 @@ const SegmentStream = struct {
     }
 };
 
-/// What is between a segment's number and the number of the first line missing, in the name of a file
-/// set aside (`Scope.mend`).
+/// What is between a segment's number and the number of a line, the first missing or the next to
+/// write, in the name of a file set aside (`Scope.setAside`).
 pub const kept_infix = ".lost-";
 
 /// Why a line the head names is not read.
@@ -810,7 +810,7 @@ pub const Scope = struct {
                     try ops.unlink(p);
                     try ops.flushDir(self.dirZ());
                 } else {
-                    const first = if (r.mended) |m| m.first else self.next_seq;
+                    const first = if (from_mending) r.mended.?.first else self.next_seq;
                     const rest = try self.readRest(segments);
                     defer self.gpa.free(rest);
                     var kept_buf: [48]u8 = undefined;
@@ -1021,7 +1021,7 @@ pub const Scope = struct {
     }
 
     /// Copies `rest`, what the last segment read holds past its lines, into a file beside it, whose
-    /// name it returns; null when there is nothing. `first` is the first line missing.
+    /// name it returns; null when there is nothing. `first` is as for `setAside`.
     fn keepRest(self: *const Scope, buf: *[48]u8, rest: []const u8, first: u64) OpenError!?[]const u8 {
         if (rest.len == 0) return null;
         const name = try self.keptName(buf, @max(self.segment, 1), first, rest);
@@ -1033,7 +1033,8 @@ pub const Scope = struct {
     }
 
     /// Renames the segments after the last one read to names no reader takes for a segment. Any of
-    /// them a stop leaves, the next start sets aside again. `first` is the first line missing.
+    /// them a stop leaves, the next start sets aside again. `first` is the number of the line they
+    /// stood in place of: the first missing, or the next to write.
     ///
     /// When a call fails every segment gets its name back, for the next start to set aside: the
     /// failed flush may have dropped the renames, and no later one would make them durable. The disk
@@ -1071,9 +1072,10 @@ pub const Scope = struct {
         }
     }
 
-    /// A name to set segment `n` aside under, with what follows from line `first` on, that no reader of the record takes for a segment. One
-    /// that is taken holds what an earlier mending set aside: it is used again only for the same
-    /// bytes, `same`, as a start that stopped in the middle left them.
+    /// A name to set segment `n` aside under, or what follows its lines, that no reader of the
+    /// record takes for a segment. `first` is as for `setAside`. A name that is taken holds what an
+    /// earlier start set aside: it is used again only for the same bytes, `same`, as a start that
+    /// stopped in the middle left them.
     fn keptName(self: *const Scope, buf: *[48]u8, n: u32, first: u64, same: ?[]const u8) OpenError![]const u8 {
         var again: u32 = 1;
         while (true) : (again += 1) {
@@ -3572,6 +3574,68 @@ test "segments that go on from a line never acknowledged are set aside with the 
     try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
     try testing.expectEqualSlices(u8, first[ends[0]..], sim.contents("/rec/c1/000001.lost-2").?);
     try testing.expectEqualSlices(u8, second, sim.contents("/rec/c1/000002.lost-2").?);
+}
+
+/// The files set aside in the record's directory, in order of name: `name (bytes)` for each.
+fn listKept(gpa: std.mem.Allocator, ops: *const sys.Sys) ![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const names = try ops.listDir(arena.allocator(), "/rec/c1");
+    std.mem.sort([]u8, names, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (names) |name| {
+        if (std.mem.indexOf(u8, name, kept_infix) == null) continue;
+        var pbuf: sys.PathBuf = undefined;
+        const info = try ops.stat(try sys.pathZ(&pbuf, "/rec/c1/{s}", .{name}));
+        try out.print(gpa, "{s} ({d})\n", .{ name, info.size });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "a segment that does not follow is set aside under the line it stood after, not the one an earlier mending said was missing" {
+    const gpa = testing.allocator;
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var w: Writer = .{};
+    try w.run(&ops);
+    {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        _ = (try (Hole{ .line = 2, .how = .cut_before }).make(gpa, &sim, &scope)).?;
+    }
+    var stray: [segment.header_size + 40]u8 = @splat('x');
+    var path_buf: sys.PathBuf = undefined;
+    const last = blk: {
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(@as(u64, 2), scope.head().?.seq);
+        scope.segment_size_max = Writer.segment_size;
+        for (0..10) |n| try scope.append(t0 + 100, "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
+        try scope.commit();
+        segment.encodeHeader(.{ .computer = 1, .segment = scope.segment + 1, .first_seq = 5, .prev = @splat(7) }, stray[0..segment.header_size]);
+        break :blk scope.segment + 1;
+    };
+    const before = try listKept(gpa, &ops);
+    defer gpa.free(before);
+    sim.writeDurable(try sys.pathZ(&path_buf, "/rec/c1/{d:0>6}.ravinerec", .{last}), &stray);
+    var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    try testing.expectEqual(@as(u64, 12), scope.head().?.seq);
+    const after = try listKept(gpa, &ops);
+    defer gpa.free(after);
+    const added = try std.fmt.allocPrint(gpa, "{d:0>6}.lost-13 ({d})\n", .{ last, stray.len });
+    defer gpa.free(added);
+    const at = std.mem.indexOf(u8, after, added) orelse return error.TestUnexpectedResult;
+    const others = try std.mem.concat(gpa, u8, &.{ after[0..at], after[at + added.len ..] });
+    defer gpa.free(others);
+    try testing.expectEqualStrings(before, others);
 }
 
 /// A record left by an engine that took a failed flush of its lines as done, and stopped: the flush
