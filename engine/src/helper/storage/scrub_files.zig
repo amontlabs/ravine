@@ -873,21 +873,24 @@ pub const Fs = struct {
         const inode = try ext4.Inode.parse(bytes);
         const attributes = self.attributesBlock(bytes);
         if (attributes != 0 and self.geo.within(attributes, 1)) try self.scrubAttributes(attributes, tokens);
-        var changed = false;
+        // The fields end where a list of attributes starts; with no list, the rest is in use by
+        // nothing and is erased with them.
+        const extra: usize = if (bytes.len > 128) @min(bytes.len, 128 + @as(usize, ext4.le16(bytes, 128))) else 128;
+        const listed = names.holdsAttributes(bytes[extra..], .in_inode);
+        const fields = bytes[0..if (listed) extra else bytes.len];
+        var changed = listed and try names.scrubAttributes(bytes[extra..], .in_inode, tokens);
+        var target: usize = 0;
         switch (inode.kind()) {
             .link => if (inode.flags & ext4.inline_flag == 0) {
-                if (targetInInode(&inode, bytes)) {
-                    const size: usize = if (inode.size <= target_in_inode_max) @intCast(inode.size) else 0;
-                    changed = try names.scrubTarget(bytes[40..100], size, tokens);
-                } else try self.scrubTarget(&inode, tokens);
+                if (!targetInInode(&inode, bytes)) {
+                    try self.scrubTarget(&inode, tokens);
+                } else if (inode.size <= target_in_inode_max) target = @intCast(inode.size);
             },
             .file, .dir, .other => {},
         }
-        if (bytes.len > 128) {
-            const from = 128 + @as(usize, ext4.le16(bytes, 128));
-            if (from < bytes.len and try names.scrubAttributes(bytes[from..], .in_inode, tokens)) changed = true;
-        }
-        return changed;
+        if (target == 0) return try names.erase(fields, tokens) or changed;
+        if (try names.erase(fields[0..40], tokens)) changed = true;
+        return try names.scrubTarget(fields[40..], target, tokens) or changed;
     }
 
     /// The block of the attributes of the inode of bytes `bytes`, 0 for none.
@@ -1304,7 +1307,7 @@ pub fn pemStart(window: []const u8, i: usize) bool {
 
 /// Single-pass 2-byte SIMD scan over `window[0..starts]`, returning the earliest position where
 /// any of `tokens` matches and the earliest position `>= pem_from` where `"-----BEGIN "` matches.
-fn scanFirst(window: []const u8, starts: usize, pem_from: usize, tokens: []const []const u8) struct { tok: ?usize, pem: ?usize } {
+pub fn scanFirst(window: []const u8, starts: usize, pem_from: usize, tokens: []const []const u8) struct { tok: ?usize, pem: ?usize } {
     const begin = "-----BEGIN ";
     var pairs: [8][2]u8 = undefined;
     var npairs: usize = 0;

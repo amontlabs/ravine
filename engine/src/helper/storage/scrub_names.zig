@@ -47,6 +47,9 @@ pub fn erase(bytes: []u8, tokens: []const []const u8) error{Pem}!bool {
 /// says the block is one of the folder's index. A name that holds a key is an error, `ino` the file
 /// it names.
 pub fn scrubFolder(block: *ext4.Block, index: bool, tokens: []const []const u8, ino: *u32) Error!bool {
+    // Most blocks hold the start of no key, and a disk may hold a million names.
+    const any = files.scanFirst(block, block_size, 0, tokens);
+    if (any.tok == null and any.pem == null) return false;
     if (index) if (meta_csum.indexOf(block)) |x| return erase(block[x.used..x.end], tokens);
     var changed = false;
     var at: usize = 0;
@@ -151,6 +154,12 @@ pub fn scrubAttributes(bytes: []u8, list: Attributes, tokens: []const []const u8
         from = to;
     }
     return changed;
+}
+
+/// Whether the kernel reads a list of attributes in `bytes`.
+pub fn holdsAttributes(bytes: []const u8, list: Attributes) bool {
+    var all: [attributes_max]Attribute = undefined;
+    return attributesOf(bytes, list, &all) != null;
 }
 
 /// The attributes of `bytes`, and where their list ends; null when the kernel reads none there.

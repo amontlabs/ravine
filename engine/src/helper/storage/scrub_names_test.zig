@@ -260,6 +260,23 @@ test "a token in an inode no file uses goes, and in one that is no longer whole"
     try image.expectSealed(out);
 }
 
+test "a token in the fields of an inode goes, up to what is a name" {
+    const d = try testImage();
+    defer gpa.free(d);
+    // Root inside writes a token over what is no name: a file's map and times, and a link's fields
+    // past its target.
+    try image.makeLink(d, 15, 40, "page", "task-admin-list.tsx", 0);
+    @memcpy(image.inodeBytes(d, 14)[76..][0..24], key[0..24]);
+    @memcpy(image.inodeBytes(d, 14)[132..][0..40], key);
+    @memcpy(image.inodeBytes(d, 15)[80..][0..16], key[0..16]);
+    @memcpy(image.inodeBytes(d, 15)[132..][0..24], key[0..24]);
+    image.sealAll(d);
+    const out = try scrubbed(d);
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "ghp_") == null);
+    try testing.expectEqualSlices(u8, image.inodeBytes(d, 15)[0..80], image.inodeBytes(out, 15)[0..80]);
+}
+
 test "what lies before a block of names on the disk is erased up to it" {
     const d = try testImage();
     defer gpa.free(d);
