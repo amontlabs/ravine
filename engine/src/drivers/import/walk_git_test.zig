@@ -886,6 +886,10 @@ test "files imported: the excludes files a config names in every way Git reads a
         .{ .own = "[extensions]\n\tworktreeConfig = no\n[core]\n\texcludesFile = rules\n", .worktree = "[core]\n\texcludesFile = /dev/null\n", .secret = true },
         .{ .own = "[includeIf \"gitdir:/\"]\n\tpath = more\n", .secret = true },
         .{ .own = "[includeIf \"gitdir:./\"]\n\tpath = more\n", .secret = false },
+        // An empty pattern is every repository.
+        .{ .own = "[includeIf \"gitdir:\"]\n\tpath = more\n", .secret = true },
+        .{ .own = "[includeIf \"gitdir/i:\"]\n\tpath = more\n", .secret = true },
+        .{ .user = mine ++ "[includeIf \"gitdir:\"]\n\tpath = work.cfg\n", .secret = true },
         .{ .own = "[includeIf \"gitdir:/elsewhere/\"]\n\tpath = more\n", .secret = false },
         .{ .own = "[includeIf \"onbranch:tr*\"]\n\tpath = more\n", .secret = true },
         .{ .own = "[includeIf \"onbranch:main\"]\n\tpath = more\n", .secret = false },
@@ -1027,6 +1031,32 @@ test "files imported: a repository whose config places its files higher up ends 
         var walked = try walkTo(sub, &.{ .home = home });
         defer walked.deinit();
         try testing.expect(walked.holds("KEPT-FILE"));
+    }
+}
+
+test "files imported: a condition on where a repository is may hold through a link" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const home = try tmp.mkdir("home");
+    _ = try tmp.mkdir("home/elsewhere");
+    const repo = try tmp.mkdir("home/elsewhere/repo");
+    try fixture.symlink("elsewhere", try tmp.path("home/work"));
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("home/work.cfg", "[core]\n\texcludesFile = ~/rules\n");
+    _ = try tmp.writeFile("home/rules", "secret.txt\n");
+    _ = try tmp.writeFile("home/elsewhere/repo/secret.txt", "LEFT-SECRET");
+    _ = try tmp.writeFile("home/elsewhere/repo/keep.txt", "KEPT-FILE");
+    for ([_][]const u8{ "~/work/", "./work/", "./work/**/.git" }) |pattern| {
+        errdefer std.debug.print("gitdir:{s}\n", .{pattern});
+        const text = try std.fmt.allocPrint(tmp.arena.allocator(), "[includeIf \"gitdir:{s}\"]\n\tpath = work.cfg\n", .{pattern});
+        _ = try tmp.writeFile("home/.gitconfig", text);
+        // Reached through the link, as a person who keeps their work there has it.
+        const through = try std.fmt.allocPrint(tmp.arena.allocator(), "export PWD; cd -P '{s}' && cd work/repo && git check-ignore -q secret.txt", .{home});
+        const said = try fixture.run(tmp.arena.allocator(), &.{ "/bin/sh", "-c", through }, "", home);
+        try testing.expectEqual(@as(u8, 0), said.code);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(!walked.holds("LEFT-SECRET") and walked.holds("KEPT-FILE"));
     }
 }
 

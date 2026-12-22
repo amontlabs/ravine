@@ -1233,7 +1233,7 @@ const Config = struct {
             const section = e.header.name;
             if (e.header.sub) |condition| {
                 if (!is(section, "includeif") or !is(e.key, "path")) continue;
-                switch (try g.holds(condition, path)) {
+                switch (try g.holds(condition, by)) {
                     .no => if (g.reach == null) {
                         const named = (try g.resolve(e.value orelse continue, std.fs.path.dirnamePosix(path) orelse "/", by)) orelse continue;
                         defer g.gpa.free(named);
@@ -1359,17 +1359,17 @@ const Config = struct {
 
     const Holds = enum { yes, no, unknown };
 
-    /// Whether the condition of an `includeIf` in the config at `config` holds for the repository.
-    fn holds(g: *const Config, condition: []const u8, config: []const u8) Error!Holds {
+    /// Whether the condition of the `includeIf` at `by` holds for the repository.
+    fn holds(g: *const Config, condition: []const u8, by: Asked) Error!Holds {
         const gitdir = g.where.gitdir orelse return .no;
-        if (after(condition, "gitdir:")) |pattern| return g.gitdirHolds(pattern, gitdir, config, false);
-        if (after(condition, "gitdir/i:")) |pattern| return g.gitdirHolds(pattern, gitdir, config, true);
+        if (after(condition, "gitdir:")) |pattern| return g.gitdirHolds(pattern, gitdir, by, false);
+        if (after(condition, "gitdir/i:")) |pattern| return g.gitdirHolds(pattern, gitdir, by, true);
         if (after(condition, "onbranch:")) |pattern| {
             const branch = after(g.where.head orelse return .unknown, "refs/heads/") orelse return .no;
             // Git takes what is no branch's name for no branch. A repository that keeps its refs
             // in a table writes `.invalid` in place of its own.
             if (!isBranchName(branch)) return .unknown;
-            const whole = try withStars(g.gpa, "", pattern);
+            const whole = try withStars(g.gpa, "", "", pattern);
             defer g.gpa.free(whole);
             return if (ignore.wildmatch(whole, branch, true, false)) .yes else .no;
         }
@@ -1395,44 +1395,44 @@ const Config = struct {
         return if (std.mem.startsWith(u8, text, prefix)) text[prefix.len..] else null;
     }
 
-    /// `prefix` and `pattern`, with the `**` Git adds to one that ends with a slash.
-    fn withStars(gpa: std.mem.Allocator, prefix: []const u8, pattern: []const u8) error{OutOfMemory}![]u8 {
-        return std.mem.concat(gpa, u8, &.{ prefix, pattern, if (std.mem.endsWith(u8, pattern, "/")) "**" else "" });
+    /// `folder`, every byte of it taken as it is, then `start` and `pattern`, with the `**` Git adds
+    /// to what ends with a slash.
+    fn withStars(gpa: std.mem.Allocator, folder: []const u8, start: []const u8, pattern: []const u8) error{OutOfMemory}![]u8 {
+        var whole: std.ArrayList(u8) = .empty;
+        errdefer whole.deinit(gpa);
+        for (folder) |ch| {
+            if (std.mem.indexOfScalar(u8, "*?[\\", ch) != null) try whole.append(gpa, '\\');
+            try whole.append(gpa, ch);
+        }
+        for ([_][]const u8{ start, pattern }) |part| try whole.appendSlice(gpa, part);
+        if (std.mem.endsWith(u8, whole.items, "/")) try whole.appendSlice(gpa, "**");
+        return whole.toOwnedSlice(gpa);
     }
 
-    /// Whether `pattern` matches the repository's Git directory, as Git's `include_by_gitdir` asks
-    /// it of the real path. Git asks it too of the path the repository was reached by, which Ravine
-    /// does not know: where a link or a letter's case could make that match, it is `unknown`.
-    fn gitdirHolds(g: *const Config, given: []const u8, gitdir: []const u8, config: []const u8, fold: bool) Error!Holds {
-        const by: Asked = .{ .config = config, .line = 0 };
+    /// Whether the pattern `given` matches the repository's Git directory, as Git's
+    /// `include_by_gitdir` asks it of the real path. Git asks it too of the path the repository was
+    /// reached by, which Ravine does not know: where a letter's case, or a link the pattern names
+    /// without a star, could make that match, it is `unknown`.
+    fn gitdirHolds(g: *const Config, given: []const u8, gitdir: []const u8, by: Asked, fold: bool) Error!Holds {
         var real_buf: [sys.path_max]u8 = undefined;
-        const start: []const u8, const pattern: []const u8 = if (std.mem.startsWith(u8, given, "./"))
-            // From the folder the config really is in, its own stars and all.
-            .{ std.fs.path.dirnamePosix(realPath(config, &real_buf) orelse config) orelse "/", given[1..] }
-        else if (std.mem.startsWith(u8, given, "~"))
-            .{ "", given }
-        else if (given.len > 0 and given[0] == '/') .{ "", given } else .{ "**/", given };
-        const expanded = if (std.mem.startsWith(u8, given, "~")) (try g.resolve(given, null, by)) orelse return .no else try g.gpa.dupe(u8, pattern);
-        defer g.gpa.free(expanded);
-        const literal = std.mem.startsWith(u8, given, "./");
-        const whole = try withStars(g.gpa, if (literal) "" else start, expanded);
+        const whole = if (std.mem.startsWith(u8, given, "./"))
+            // From the folder the config really is in.
+            try withStars(g.gpa, std.fs.path.dirnamePosix(realPath(by.config, &real_buf) orelse by.config) orelse "/", "", given[1..])
+        else if (std.mem.startsWith(u8, given, "~")) blk: {
+            const expanded = (try g.resolve(given, null, by)) orelse return .no;
+            defer g.gpa.free(expanded);
+            break :blk try withStars(g.gpa, "", "", expanded);
+        } else try withStars(g.gpa, "", if (std.mem.startsWith(u8, given, "/")) "" else "**/", given);
         defer g.gpa.free(whole);
-        if (literal) {
-            if (gitdir.len < start.len) return .no;
-            const same = if (fold) std.ascii.eqlIgnoreCase(gitdir[0..start.len], start) else std.mem.eql(u8, gitdir[0..start.len], start);
-            if (!same) return .no;
-        }
-        const text = if (literal) gitdir[start.len..] else gitdir;
-        if (ignore.wildmatch(whole, text, true, fold)) return .yes;
-        if (literal) return .no;
-        if (ignore.wildmatch(whole, text, true, true)) return .unknown;
+        if (ignore.wildmatch(whole, gitdir, true, fold)) return .yes;
+        if (ignore.wildmatch(whole, gitdir, true, true)) return .unknown;
         // The folders before the first star, where links really lead.
         const star = std.mem.indexOfAny(u8, whole, "*?[\\") orelse whole.len;
         const slash = std.mem.lastIndexOfScalar(u8, whole[0..star], '/') orelse return .no;
         const led = realPath(whole[0..slash], &real_buf) orelse return .no;
-        const through = try std.mem.concat(g.gpa, u8, &.{ led, whole[slash..] });
+        const through = try withStars(g.gpa, led, "", whole[slash..]);
         defer g.gpa.free(through);
-        return if (ignore.wildmatch(through, text, true, true)) .unknown else .no;
+        return if (ignore.wildmatch(through, gitdir, true, true)) .unknown else .no;
     }
 };
 
