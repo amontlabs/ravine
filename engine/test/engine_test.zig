@@ -681,13 +681,24 @@ const World = struct {
 
     /// Waits until no operation is under way, then holds every follower against the engine's
     /// own state at the same event number.
+    /// Whether the engine has taken all that its driver said of the computers.
+    fn nothingWaits(w: *World) bool {
+        const sink = w.mock.sink orelse return true;
+        sink.mutex.lock();
+        defer sink.mutex.unlock();
+        return sink.observations.len == 0 and sink.endings.len == 0;
+    }
+
     fn check(w: *World) !void {
         const wait_t0 = sys.tryAwakeNs() catch 0;
         const limit_ns = 4 * @as(u64, core.limits.retry_wait_max_ns);
         var backoff: support.Backoff = .{};
         while (true) {
+            // Read before the status: the loop takes what a driver says and answers on one thread, so
+            // a status asked once nothing waits counts all that was said.
+            const heard = w.nothingWaits();
             const s = try w.status();
-            if (s.operations == 0) break;
+            if (heard and s.operations == 0) break;
             // A failed effect is asked again after a wait that doubles, up to
             // `limits.retry_wait_max_ns`: a few failures in a row take that long to settle.
             if ((sys.tryAwakeNs() catch 0) -| wait_t0 >= limit_ns) return error.Timeout;
