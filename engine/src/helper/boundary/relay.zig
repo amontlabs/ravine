@@ -4052,15 +4052,20 @@ const Exchange = struct {
         return keep;
     }
 
+    /// Reads more of a reply's body into `buf`. 0 at the end of what the host sends.
+    fn readReply(self: *Exchange, buf: []u8) OneError!usize {
+        var limit: Limit = .idle(self);
+        return self.readHost(buf, &limit) catch |err| switch (err) {
+            error.TimedOut => self.cut("host-fell-silent"),
+            error.Closed, error.Cut => error.Cut,
+        };
+    }
+
     /// Reads more of a reply into `rest` once nothing is left in it. False at the end of a reply
     /// that lasts until its host closes.
     fn moreOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8) OneError!bool {
         if (rest.len > 0) return true;
-        var limit: Limit = .idle(self);
-        const n = self.readHost(self.ubuf[0..read_max], &limit) catch |err| return switch (err) {
-            error.TimedOut => self.cut("host-fell-silent"),
-            error.Closed, error.Cut => error.Cut,
-        };
+        const n = try self.readReply(self.ubuf[0..read_max]);
         if (n == 0) {
             if (!kind.isUntilClose()) return self.cut("host-closed-before-the-end");
             // As much as Ravine knows: the program is told the same.
@@ -4303,9 +4308,8 @@ const Exchange = struct {
         // Read where it is kept: `head` still lies in `ubuf`, and goes on only once the body was
         // searched.
         while (have < wire.len) {
-            var limit: Limit = .idle(self);
-            const n = try self.readHost(wire[have..], &limit);
-            if (n == 0) return error.Cut;
+            const n = try self.readReply(wire[have..]);
+            if (n == 0) return self.cut("host-closed-before-the-end");
             have += n;
         }
         // Searched as it is decoded, 64 KiB at a time: a few kilobytes decode to gigabytes. The
