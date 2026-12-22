@@ -274,10 +274,11 @@ import Testing
             printf 'RAVINE_CHECK_BEGIN\\n'
             printf 'os=Linux\\narch=x86_64\\ndistro=Ubuntu 26.04\\nhome=/home/me\\ndata_dir=/d\\n'
             printf 'kvm_state=ok\\ncow_state=ok\\ncow_detail=XFS\\nlinger_state=on\\n'
-            printf 'ravine_path=/home/me/.local/bin/ravine\\nravine_version=%s\\nservice_active=yes\\nlib_exists=yes\\n' "$(cat '\(root.path)/in-path')"
+            printf 'ravine_path=/home/me/.local/bin/ravine\\nravine_version=%s\\nservice_active=%s\\nlib_exists=yes\\n' "$(cat '\(root.path)/in-path')" "$(cat '\(root.path)/active')"
             printf 'RAVINE_CHECK_END\\n'
             """)
-        func check(inPath: String, service: String?) throws -> ServerCheckResult {
+        func check(inPath: String, service: String?, active: Bool = true) throws -> ServerCheckResult {
+            try Data((active ? "yes" : "no").utf8).write(to: root.appendingPathComponent("active"))
             try Data(inPath.utf8).write(to: root.appendingPathComponent("in-path"))
             try Self.writeExecutable(release.appendingPathComponent("ravine"), contents: "#!/bin/sh\necho '\(service ?? "")'\n")
             try Self.writeExecutable(bin.appendingPathComponent("systemctl"), contents: service == nil
@@ -305,6 +306,15 @@ import Testing
             #expect(found.outcome == outcome && found.installedVersion == version && !found.hidesRunningEngine, "\(service)")
         }
         #expect(try check(inPath: "", service: nil).hidesRunningEngine)
+        // So is one that is stopped, or waits for its restart. One that tells nothing refuses nothing then:
+        // an install that failed leaves such a service behind.
+        for (service, outcome) in [
+            ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled), (same, .installed), (older, .olderInstalled),
+            (nil, .ready), ("gibberish", .ready),
+        ] {
+            let found = try check(inPath: "", service: service, active: false)
+            #expect(found.outcome == outcome && !found.hidesRunningEngine, "\(service ?? "none")")
+        }
         // The release in the path is replaced as well: none of the two is ever set back.
         #expect(try check(inPath: "ravine 0.3.0, protocol 10", service: older).outcome == .newerInstalled)
         #expect(try check(inPath: same, service: older).outcome == .olderInstalled)

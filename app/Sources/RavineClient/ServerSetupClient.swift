@@ -197,8 +197,8 @@ public struct ServerUninstallResult: Equatable, Sendable, Decodable {
 }
 
 /// Probes a remote server over SSH without changing anything on it (`ravine_server_check`), then asks
-/// a Linux server that has a `ravine`, or runs its service without one in its path, which release that
-/// service starts.
+/// a Linux server which release its service starts, also when the service is stopped or waits for its
+/// restart, or no `ravine` is in the path.
 public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVersion: String? = nil, sshPath: String? = nil) throws(RavineError) -> ServerCheckResult {
     var out = emptyBuf
     let status = withRavineStr(sshTarget) { t in
@@ -207,7 +207,7 @@ public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVe
         }
     }
     let check = try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
-    guard check.platform == .linux, check.installedVersion != nil || check.serviceActive else { return check }
+    guard check.platform == .linux, check.outcome != .unsupportedPlatform, check.outcome != .unreachable else { return check }
     let built = try readRavineVersionInfo()
     let mine = RavineVersionInfo(
         version: localVersion ?? built.version, protocolVersion: built.protocolVersion,
