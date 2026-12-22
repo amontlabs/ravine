@@ -336,6 +336,8 @@ const Fold = enum {
     mismatch,
     cancelled_out,
     kernel_gap,
+    /// The disk never said what they are to be held against.
+    nothing,
 };
 
 /// What the reports that account for one fact say, however many there are.
@@ -1334,7 +1336,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .none => |why| if (why == .kernel_gap) .kernel_gap else if (why == .nothing_to_compare) .matched else .cancelled_out,
             } else try self.fold(r.count, r.body.file().?, tid, below);
             switch (result) {
-                .matched => self.account(sum, j),
+                .matched, .nothing => self.account(sum, j),
                 // The report lost could be another run's, of the same act.
                 .kernel_gap => sum.gap = true,
                 .mismatch, .cancelled_out => {},
@@ -1458,7 +1460,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     continue;
                 };
                 switch (try self.fold(f.count, nm.file, c, f.mark)) {
-                    .matched, .cancelled_out => self.account(sum, j),
+                    .matched, .cancelled_out, .nothing => self.account(sum, j),
                     .kernel_gap => sum.gap = true,
                     .mismatch => {},
                 }
@@ -1686,6 +1688,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn foldAnew(self: *Self, c: Count, key: FileKey, tid: Tid, below: Number) Fold {
             var told: Change = .{};
             var made = false;
+            var names = false;
             var only_removed = true;
             var last_attr: ?u32 = null;
             var first_n: ?Number = null;
@@ -1696,6 +1699,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 switch (r.body) {
                     .name => |*nm| {
                         if (first_n == null) first_n = r.n;
+                        names = true;
                         told.sum +%= nm.change.sum;
                         if (creates(nm.op)) made = true;
                         switch (nm.op) {
@@ -1727,7 +1731,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (!told.eql(shown)) {
                 // The names of a file from before anything was seen are not known: nor is that the
                 // disk still shows the one said removed.
-                if (only_removed and !seen and self.namesAt(c, key, tid) == null) return .matched;
+                if (only_removed and !seen and self.namesAt(c, key, tid) == null) return .nothing;
                 return .mismatch;
             }
             if (last_attr) |a| {
@@ -1739,7 +1743,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (sa.size) |s| {
                         if (st.size != s and !self.writeAfter(a, tid, below)) return .mismatch;
                     }
-                }
+                } else if (!names) return .nothing;
             }
             return .matched;
         }
@@ -1846,6 +1850,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .mismatch => if (self.isNameHidden(r)) .{ .none = .disk_gap } else .mismatch,
                 .cancelled_out => .{ .none = .cancelled_out },
                 .kernel_gap => .{ .none = .kernel_gap },
+                .nothing => .{ .none = .nothing_to_compare },
             };
         }
 

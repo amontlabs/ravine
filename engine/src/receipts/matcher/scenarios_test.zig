@@ -1045,6 +1045,21 @@ test "a gap after a name's report, before a checkpoint its commit comes after, i
     try w.expect(f, .{ .unattributed = .gap });
 }
 
+test "a report the disk shows nothing about, of a file it never spoke of, is not matched" {
+    var w = try W.init();
+    defer w.deinit();
+    // A mode said to be set on a file of the image, and a name of it said to be removed: the disk
+    // passes the transaction and shows neither.
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 20, .mode = 0o600 } });
+    const mode = w.m.nextReport() - 1;
+    const other: FileKey = .{ .dev = root_dev, .ino = 1001, .gen = 1 };
+    try w.rep(100, .{ .name = .{ .op = .unlink, .file = other, .tid = 20, .entry = try entry(500, "old") } });
+    const gone = w.m.nextReport() - 1;
+    _ = try w.commit(20, &.{});
+    try testing.expectEqual(types.ReportOpinion{ .none = .nothing_to_compare }, w.m.ofReport(mode).?);
+    try testing.expectEqual(types.ReportOpinion{ .none = .nothing_to_compare }, w.m.ofReport(gone).?);
+}
+
 test "a file with more names than four keeps its opinions, and so does everything after it" {
     var w = try W.init();
     defer w.deinit();
