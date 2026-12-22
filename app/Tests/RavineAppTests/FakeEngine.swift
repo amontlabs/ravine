@@ -888,10 +888,11 @@ final class FakeEngine: @unchecked Sendable {
         return (.computerState, ["computer": c, "state": s.rawValue, "pause_cause": cause.map { $0.rawValue as Any } ?? NSNull()])
     }
 
-    /// The helper of computer `c` paused it for the disk under it, and nobody asked for that.
+    /// The helper of computer `c` paused it for the disk under it, and nobody asked for that. As the
+    /// core, it takes it only of a computer that runs with no operation on it.
     func pauseForDisk(_ c: UInt64, _ cause: PauseCause) {
         locked {
-            guard let i = index(c) else { return }
+            guard let i = index(c), state.computers[i].state == .running, state.computers[i].op == nil else { return }
             state.computers[i].pauseCause = cause
             input([setState(c, .paused)])
         }

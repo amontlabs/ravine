@@ -128,10 +128,23 @@ final class Harness {
         return false
     }
 
+    /// A notice of a computer paused for its disk stands for one that is, and there is one for each.
+    func checkPauses() {
+        let told = store.toasts.items.compactMap { item -> UInt64? in
+            if case .paused(let c) = item.about { return c }
+            return nil
+        }
+        let paused = (store.projection?.computers ?? []).filter { $0.pauseCause != nil }.map(\.id)
+        #expect(Set(told).count == told.count && Set(told).isSubset(of: paused), "told \(told), paused \(paused)")
+        // Those pushed out by newer notices are the only ones not told.
+        #expect(store.toasts.items.count == ToastQueue.capacity || Set(told) == Set(paused), "told \(told), paused \(paused)")
+    }
+
     /// Every rule of the protocol that holds whenever the store is converged and no call is
     /// on its way.
     func checkConverged() {
         #expect(violations.isEmpty, "\(violations)")
+        checkPauses()
         checkNoCrossHistoryMutation()
         let running = Set(engine.runningOps)
         for action in store.actions.underWay {
@@ -2825,13 +2838,14 @@ final class Harness {
         await h.stop()
         #expect(counts.count >= 8, "seed \(seed) ran only \(counts)")
         #expect(counts["gated-asks", default: 0] > 0, "seed \(seed) never asked reads at once")
+        #expect(counts["disk-full", default: 0] > 0, "seed \(seed) never paused a computer for its disk")
     }
 
     private func randomStep(_ h: Harness, _ rng: inout SplitMix64) async throws -> String {
         let p = h.engine.currentState
         let computers = p.computers.map(\.id)
         let anyComputer = computers.isEmpty ? nil : computers[Int(rng.next() % UInt64(computers.count))]
-        switch rng.next() % 21 {
+        switch rng.next() % 23 {
         case 0, 1, 2:
             guard let action = randomAction(p, anyComputer, &rng) else {
                 await h.store.submitAnswered(.setUpComputer(name: "c\(rng.next() % 1000)", networkMode: .limited))
@@ -2979,6 +2993,32 @@ final class Harness {
         case 19, 20:
             guard let c = anyComputer else { return "none" }
             return try await gatedAsks(h, c, &rng)
+        case 21, 22:
+            // A computer's disk fills, or one paused for it is resumed.
+            func carryOut(_ c: UInt64, _ kind: OperationKind) {
+                guard let op = try? h.engine.mutate(nil, { e throws(RavineError) in try e.lifecycle(c, kind) }).op else { return }
+                h.engine.finish(op)
+            }
+            func free() -> [FakeState.Computer] {
+                h.engine.currentState.computers.filter { $0.op == nil && [.stopped, .running, .paused].contains($0.state) }
+            }
+            if let c = free().first(where: { $0.pauseCause != nil })?.id, rng.next() % 2 == 0 {
+                carryOut(c, .resume)
+                return "resumed"
+            }
+            // One that runs with nothing under way on it, made when there is none. A rebuilt engine
+            // leaves the one it was setting up as it is.
+            if free().isEmpty { h.engine.finishAll() }
+            if free().isEmpty {
+                await h.store.submitAnswered(.setUpComputer(name: "d\(rng.next() % 1000)", networkMode: .limited))
+                h.engine.finishAll()
+            }
+            if !free().contains(where: { $0.state == .running }), let c = free().first {
+                carryOut(c.id, c.state == .paused ? .resume : .start)
+            }
+            guard let c = h.engine.currentState.computers.first(where: { $0.state == .running && $0.op == nil })?.id else { return "none" }
+            h.engine.pauseForDisk(c, rng.next() % 2 == 0 ? .diskFull : .diskFailed)
+            return "disk-full"
         default:
             guard let c = anyComputer else { return "none" }
             await h.store.loadCheckpoints(computer: c)
