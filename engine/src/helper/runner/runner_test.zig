@@ -2377,6 +2377,19 @@ fn changed(ino: u64, commit: u32) storage.observer.Event {
     return .{ .fact = .{ .commit = commit, .fact = f, .checksum_unchecked = false } };
 }
 
+/// The lines the opinions of facts name, one after the other.
+const FactLines = struct {
+    rest: []const u8,
+
+    fn next(it: *FactLines) ?u64 {
+        const key = "\"fact_line\":";
+        const at = std.mem.indexOf(u8, it.rest, key) orelse return null;
+        it.rest = it.rest[at + key.len ..];
+        const end = std.mem.indexOfScalar(u8, it.rest, ',') orelse return null;
+        return std.fmt.parseInt(u64, it.rest[0..end], 10) catch null;
+    }
+};
+
 fn opinionsText(w: *const World, out: []u8) ![]const u8 {
     var pb: sys.PathBuf = undefined;
     const fd = try sys.open(try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()}), .read);
@@ -2405,6 +2418,47 @@ fn caseDiskCommitDrainsRings(slot: usize) !void {
     try testing.expectEqual(@as(u32, 1), m.nextReport());
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
+    try run.stop();
+}
+
+/// An opinion says which line of the record it is about: a report's by its line among Ravine's
+/// kernel's, a fact's by its line and whose line that is, since the disk tap and the boundary each
+/// number their own.
+fn caseOpinionsNameTheirLines(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // Two reports: lines 1 and 2 of the kernel's. The second's file is on the disk.
+    rings.write(40, 0x99, 1);
+    rings.write(41, managed.root_devs[0], 1);
+    run.r.region = rings.buf;
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    // The disk tap's line 1 and the boundary's line 1.
+    hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 1, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = 41, .gen = 1 } }, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3), link.snapshot(.kernel_ring).next_n);
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    var matched: usize = 0;
+    var it = std.mem.splitScalar(u8, said, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"report_n\"") == null) continue;
+        const of_second = std.mem.indexOf(u8, line, "\"report_n\":2,") != null;
+        try testing.expect(of_second or std.mem.indexOf(u8, line, "\"report_n\":1,") != null);
+        const is_matched = std.mem.indexOf(u8, line, "\"opinion\":\"matched\"") != null;
+        try testing.expectEqual(of_second, is_matched);
+        if (is_matched) matched += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), matched);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"boundary\"") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"disk_tap\"") != null);
     try run.stop();
 }
 
@@ -2941,6 +2995,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseConnectSshAndRefusesOthers,
         caseSecretAttachDetachWipe,
         caseBurstOfRingRecords,
+        caseOpinionsNameTheirLines,
         caseAuthorityServedOnCaSock,
         caseDetachBoundaryFailed,
         casePolicyTimedOutRetry,
@@ -3397,6 +3452,12 @@ test "a policy and a connection's own thread wait for nothing the guest's disk h
     try expectOk(try said.reply);
     try testing.expect(said.done);
     try testing.expectEqual(@as(u64, 3), m.nextFact());
+    // Each opinion names its connection's line, in their order.
+    const text = try testing.allocator.alloc(u8, 16 << 10);
+    defer testing.allocator.free(text);
+    var lines: FactLines = .{ .rest = try opinionsText(&w, text) };
+    for (0..3) |i| try testing.expectEqual(first + i, lines.next());
+    try testing.expectEqual(null, lines.next());
     try run.stop();
 }
 
@@ -3430,6 +3491,16 @@ test "a connection recorded while another thread lets the matcher go is heard, w
         try testing.expectEqual(@as(usize, 0), link.connectionsWaiting());
     }
     try testing.expectEqual(@as(u64, 2 * rounds), m.nextFact());
+    const text = try testing.allocator.alloc(u8, 256 << 10);
+    defer testing.allocator.free(text);
+    var lines: FactLines = .{ .rest = try opinionsText(&w, text) };
+    var before: u64 = 0;
+    var said: usize = 0;
+    while (lines.next()) |line| : (said += 1) {
+        try testing.expect(line > before);
+        before = line;
+    }
+    try testing.expectEqual(@as(usize, 2 * rounds), said);
     try run.stop();
 }
 

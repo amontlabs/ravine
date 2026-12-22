@@ -225,6 +225,12 @@ pub const Heard = struct {
 };
 const is_test = @import("builtin").is_test;
 
+/// Asks for the place the next line of the kernel's reports takes in the record.
+pub const LinesAt = struct {
+    ctx: *anyopaque,
+    next: *const fn (ctx: *anyopaque) u64,
+};
+
 pub const Bridge = struct {
     m: *matcher.Matcher,
     count: Count,
@@ -258,6 +264,10 @@ pub const Bridge = struct {
     /// Reads every record as it is read, before the matcher hears it: the helper's lines of the
     /// kernel's reports for the record.
     tap: ?ring_drain.Sink = null,
+    /// Where the lines of the kernel's reports stand once `tap` read a record: the place the next
+    /// one takes. A record that took a line moved it past the records lost before it, and one more.
+    lines_at: ?LinesAt = null,
+    next_report_line: u64 = 1,
     heard: if (is_test) ?*Heard else void = if (is_test) null else {},
 
     /// A bridge over `m`, at the count `m` has open, with the record's next fact at `first_line`.
@@ -316,6 +326,7 @@ pub const Bridge = struct {
         self.stats.records += 1;
         const ring = matcherRing(r.ring);
         const lost = lossBefore(r);
+        const line = self.reportLine(lost);
         if (r.stale) {
             self.stats.stale_skipped += 1;
             if (lost > 0) {
@@ -336,10 +347,19 @@ pub const Bridge = struct {
             .proc => {},
         }
         switch (self.decode(r)) {
-            .report => |rep| self.feed(ring, n, rep.pser, rep.body),
+            .report => |rep| self.feed(ring, n, line, rep.pser, rep.body),
             .none => {},
             .lost => self.loseAt(ring, n, 1),
         }
+    }
+
+    /// The place of the line the record just read took, `lost` others before it; 0 when it took
+    /// none.
+    fn reportLine(self: *Bridge, lost: u64) u64 {
+        const at = self.lines_at orelse return 0;
+        const was = self.next_report_line;
+        self.next_report_line = at.next(at.ctx);
+        return if (self.next_report_line == was + lost + 1) self.next_report_line - 1 else 0;
     }
 
     /// Numbers lost just before a record: what the kernel dropped, at least one more when its
@@ -384,8 +404,8 @@ pub const Bridge = struct {
         };
     }
 
-    fn feed(self: *Bridge, ring: types.Ring, n: Number, pser: types.Serial, body: types.Body) void {
-        const report: types.Report = .{ .count = self.count, .n = n, .pser = pser, .body = body };
+    fn feed(self: *Bridge, ring: types.Ring, n: Number, line: u64, pser: types.Serial, body: types.Body) void {
+        const report: types.Report = .{ .count = self.count, .n = n, .pser = pser, .line = line, .body = body };
         self.m.report(report) catch |err| {
             switch (err) {
                 error.TooMany => self.stats.too_many += 1,

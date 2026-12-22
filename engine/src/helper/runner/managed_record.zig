@@ -646,18 +646,22 @@ pub const Link = struct {
         if (m.is_report) {
             l.streams[indexOf(.program_account)].putAs(m.kind, m.fields, .ordinary);
         } else {
-            const line_n = l.streams[indexOf(.boundary)].next_n;
+            const line_n = l.streams[indexOf(.boundary)].nextPlace();
             l.streams[indexOf(.boundary)].putAs(m.kind, m.fields, m.class);
             if (m.connection) |conn| conn_out.* = .{ .conn = conn, .line_n = line_n };
         }
         return true;
     }
 
-    /// What the record calls the disk tap's line at `place` now (`Numbered.lineAt`).
-    pub fn diskLine(l: *Link, place: u64) ?Numbered.Line {
+    /// What the record calls the line at `place` of source `s` now (`Numbered.lineAt`).
+    pub fn lineOf(l: *Link, s: Stream, place: u64) ?Numbered.Line {
         l.mutex.lock();
         defer l.mutex.unlock();
-        return l.streams[indexOf(.disk_tap)].lineAt(place);
+        return l.streams[indexOf(s)].lineAt(place);
+    }
+
+    pub fn diskLine(l: *Link, place: u64) ?Numbered.Line {
+        return l.lineOf(.disk_tap, place);
     }
 
     /// One event of the journal's observer; `obs` names a fact's paths. Returns the place of the
@@ -712,6 +716,18 @@ pub const Link = struct {
     /// What reads each record of the report rings before the matcher hears it.
     pub fn kernelTap(l: *Link) ring_drain.Sink {
         return .{ .ctx = l, .record = onKernelRecord };
+    }
+
+    /// Where the lines of the kernel's reports stand: the place the next one takes.
+    pub fn kernelLines(l: *Link) ring_matcher.LinesAt {
+        return .{ .ctx = l, .next = nextKernelPlace };
+    }
+
+    fn nextKernelPlace(ctx: *anyopaque) u64 {
+        const l: *Link = @ptrCast(@alignCast(ctx));
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        return l.streams[indexOf(.kernel_ring)].nextPlace();
     }
 
     fn onKernelRecord(ctx: *anyopaque, r: *const ring_drain.Record) void {
@@ -1543,8 +1559,8 @@ pub const Opinions = struct {
 
     /// Appends every opinion `m` wrote since the last call, some lines at a time, then has it let
     /// go of what is settled. Lines that could not be appended stay with the matcher for the next
-    /// call. `link` says what each fact's line is called in the record as its opinion is written:
-    /// the matcher lets go of no fact before that.
+    /// call. `link` says what each line is called in the record as its opinion is written: the
+    /// matcher lets go of no fact or report before that.
     pub fn catchUp(o: *Opinions, m: *matcher_mod.Matcher, link: ?*Link) void {
         var buf: [8 * 1024]u8 = undefined;
         var len: usize = 0;
@@ -1570,8 +1586,15 @@ pub const Opinions = struct {
 
     fn line(o: *const Opinions, buf: []u8, said: matcher_mod.Said, link: ?*Link) ?[]const u8 {
         return switch (said) {
-            .fact => |f| opinionLine(buf, o.process, f.index, if (link) |l| l.diskLine(f.line) else .{ .count = null, .n = f.line }, f.opinion),
-            .report => |r| reportOpinionLine(buf, o.process, r.index, r.count, r.n, r.opinion),
+            .fact => |f| {
+                const s: Stream = if (f.disk) .disk_tap else .boundary;
+                return opinionLine(buf, o.process, f.index, if (link) |l| l.lineOf(s, f.line) else .{ .count = null, .n = f.line }, s, f.opinion);
+            },
+            .report => |r| {
+                // A helper with no record names the report by the matcher's count and number.
+                const at: ?Numbered.Line = if (link) |l| l.lineOf(.kernel_ring, r.line) else .{ .count = r.count, .n = r.n };
+                return reportOpinionLine(buf, o.process, r.index, at, r.opinion);
+            },
         };
     }
 };
@@ -1597,18 +1620,21 @@ fn appendLineWith(fd: Fd, bytes: []const u8, write_fn: *const fn (Fd, []const u8
 
 /// The opinion of fact `index`. `line` null: the record has no number for its line, and `fact_line`
 /// is 0, which is no line's, since a reader older than this takes no opinion without the field.
-pub fn opinionLine(buf: []u8, process: u64, index: u32, line: ?Numbered.Line, opinion: types.FactOpinion) ?[]const u8 {
+/// `source` is whose line it is: each source numbers its own.
+pub fn opinionLine(buf: []u8, process: u64, index: u32, line: ?Numbered.Line, source: Stream, opinion: types.FactOpinion) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var jw: std.json.Stringify = .{ .writer = &w };
-    writeOpinion(&jw, process, index, line, opinion) catch return null;
+    writeOpinion(&jw, process, index, line, source, opinion) catch return null;
     w.writeByte('\n') catch return null;
     return w.buffered();
 }
 
-pub fn reportOpinionLine(buf: []u8, process: u64, index: u32, count: types.Count, n: types.Number, opinion: types.ReportOpinion) ?[]const u8 {
+/// The opinion of report `index`: `report_n` is the number of its line in the record, in the count
+/// `report_count`, and both are 0 when the record has no number for it.
+pub fn reportOpinionLine(buf: []u8, process: u64, index: u32, line: ?Numbered.Line, opinion: types.ReportOpinion) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var jw: std.json.Stringify = .{ .writer = &w };
-    writeReportOpinion(&jw, process, index, count, n, opinion) catch return null;
+    writeReportOpinion(&jw, process, index, line, opinion) catch return null;
     w.writeByte('\n') catch return null;
     return w.buffered();
 }
@@ -1620,13 +1646,14 @@ fn beginOpinionHeader(jw: *std.json.Stringify, process: u64) std.Io.Writer.Error
     try jwField(jw, "process", process);
 }
 
-fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Numbered.Line, opinion: types.FactOpinion) std.Io.Writer.Error!void {
+fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Numbered.Line, source: Stream, opinion: types.FactOpinion) std.Io.Writer.Error!void {
     try beginOpinionHeader(jw, process);
     try jwField(jw, "fact_index", index);
     try jwField(jw, "fact_line", if (line) |l| l.n else 0);
     // The recorder's count the number is of. Without it, the number is of the first count of the
     // process, which had no name yet: a number of a count lost since is never read as a later one's.
     if (line) |l| if (l.count) |count| try jwField(jw, "fact_count", count);
+    try jwField(jw, "fact_source", @tagName(source));
     try jw.objectField("opinion");
     switch (opinion) {
         .matched => |run| {
@@ -1644,12 +1671,12 @@ fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Number
     try jw.endObject();
 }
 
-fn writeReportOpinion(jw: *std.json.Stringify, process: u64, index: u32, count: types.Count, n: types.Number, opinion: types.ReportOpinion) std.Io.Writer.Error!void {
+fn writeReportOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Numbered.Line, opinion: types.ReportOpinion) std.Io.Writer.Error!void {
     try beginOpinionHeader(jw, process);
     try jwField(jw, "target", "report");
     try jwField(jw, "report_index", index);
-    try jwField(jw, "report_count", count);
-    try jwField(jw, "report_n", n);
+    try jwField(jw, "report_count", if (line) |l| l.count orelse 0 else 0);
+    try jwField(jw, "report_n", if (line) |l| l.n else 0);
     try jw.objectField("opinion");
     switch (opinion) {
         .matched => try jw.write("matched"),
@@ -1740,11 +1767,17 @@ test "an opinion names its fact's line in the count the line is in, and none of 
     try m.finish();
     var op = try Opinions.open(td.path(), 77);
     defer op.close();
+    // The file cannot be written for a while: the facts wait with the matcher until their opinions
+    // are, and are named as the record names them then.
+    const fd = op.fd;
+    op.fd = -1;
+    op.catchUp(m, l);
+    op.fd = fd;
     op.catchUp(m, l);
     var pb: sys.PathBuf = undefined;
     const text = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&pb, "{s}/opinions.jsonl", .{td.path()}), 16384);
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":0,\"fact_line\":0,\"opinion\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":0,\"fact_line\":0,\"fact_source\"") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":1,\"fact_line\":1,\"fact_count\":4,") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":2,\"fact_line\":2,\"fact_count\":4,") != null);
 }
@@ -2092,16 +2125,16 @@ test "a file fact names its path, or its inode, and a gap its reason" {
 test "an opinion is one line naming the matcher, the fact and what it decided" {
     var buf: [512]u8 = undefined;
     try testing.expectEqualStrings(
-        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":3,\"fact_line\":12,\"opinion\":{\"matched\":2}}\n",
-        opinionLine(&buf, 7, 3, .{ .count = null, .n = 12 }, .{ .matched = 2 }) orelse return error.TestUnexpectedResult,
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":3,\"fact_line\":12,\"fact_source\":\"disk_tap\",\"opinion\":{\"matched\":2}}\n",
+        opinionLine(&buf, 7, 3, .{ .count = null, .n = 12 }, .disk_tap, .{ .matched = 2 }) orelse return error.TestUnexpectedResult,
     );
     try testing.expectEqualStrings(
-        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":1,\"fact_count\":5,\"opinion\":{\"unattributed\":\"no_report\"}}\n",
-        opinionLine(&buf, 7, 0, .{ .count = 5, .n = 1 }, .{ .unattributed = .no_report }) orelse return error.TestUnexpectedResult,
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":1,\"fact_count\":5,\"fact_source\":\"disk_tap\",\"opinion\":{\"unattributed\":\"no_report\"}}\n",
+        opinionLine(&buf, 7, 0, .{ .count = 5, .n = 1 }, .disk_tap, .{ .unattributed = .no_report }) orelse return error.TestUnexpectedResult,
     );
     try testing.expectEqualStrings(
-        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":0,\"opinion\":\"unverified_touched\"}\n",
-        opinionLine(&buf, 7, 0, null, .unverified_touched) orelse return error.TestUnexpectedResult,
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":0,\"fact_source\":\"disk_tap\",\"opinion\":\"unverified_touched\"}\n",
+        opinionLine(&buf, 7, 0, null, .disk_tap, .unverified_touched) orelse return error.TestUnexpectedResult,
     );
 }
 
@@ -2382,7 +2415,7 @@ test "opinions of a session longer than the matcher's tables are all written, on
         if (line.len == 0) continue;
         var want: [160]u8 = undefined;
         if (std.mem.indexOf(u8, line, "\"fact_index\"") != null) {
-            const start = try std.fmt.bufPrint(&want, "{{\"classifier\":\"matcher\",\"version\":1,\"process\":77,\"fact_index\":{d},\"fact_line\":{d},\"opinion\":{{\"matched\":1}}}}", .{ facts, 5 * (facts + 1) });
+            const start = try std.fmt.bufPrint(&want, "{{\"classifier\":\"matcher\",\"version\":1,\"process\":77,\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"disk_tap\",\"opinion\":{{\"matched\":1}}}}", .{ facts, 5 * (facts + 1) });
             try testing.expectEqualStrings(start, line);
             facts += 1;
         } else reports += 1;

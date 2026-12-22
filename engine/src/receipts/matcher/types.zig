@@ -184,6 +184,8 @@ pub const Report = struct {
     n: Number,
     /// The process that made the report; 0 when it had no serial.
     pser: Serial,
+    /// The place of its line among all the lines of its source; 0 when it took none.
+    line: u64 = 0,
     body: Body,
 };
 

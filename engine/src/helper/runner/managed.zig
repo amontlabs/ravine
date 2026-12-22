@@ -506,6 +506,7 @@ pub const Runner = struct {
         r.bridge = try ring_matcher.Bridge.init(m, 1, .{ .devs = &root_devs, .bytes = r.disk_bytes });
         if (r.link) |l| {
             r.bridge.tap = l.kernelTap();
+            r.bridge.lines_at = l.kernelLines();
             l.mutex.lock();
             l.conn_hook = .{ .ctx = r, .on_conn = onBoundaryConnection };
             l.mutex.unlock();

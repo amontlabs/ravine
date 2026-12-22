@@ -165,6 +165,7 @@ const Held = union(enum) {
 
 const Kept = struct {
     n: Number,
+    line: u64,
     /// The report's place among all the reports given.
     index: u32,
     count: Count,
@@ -290,8 +291,8 @@ pub const KeptFact = struct {
     body: union(enum) {
         file: HeldFile,
         connection: types.Connection,
-        /// Facts there was no room for.
-        left_out: void,
+        /// Facts there was no room for: the disk source's, or the boundary's.
+        left_out: struct { disk: bool },
     },
 };
 
@@ -371,8 +372,9 @@ const Summary = struct {
 
 /// An opinion written and not taken yet.
 pub const Said = union(enum) {
-    fact: struct { index: u32, line: u64, opinion: FactOpinion },
-    report: struct { index: u32, count: Count, n: Number, opinion: ReportOpinion },
+    /// `disk`: the line is one of the disk source's, else one of the boundary's.
+    fact: struct { index: u32, line: u64, disk: bool, opinion: FactOpinion },
+    report: struct { index: u32, count: Count, n: Number, line: u64, opinion: ReportOpinion },
 };
 
 /// Where a taker of opinions stands: `took` marks everything before it.
@@ -704,7 +706,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (planted == .smear_onto_latest_run) {
                 if (self.latest == null or self.latest.?.count != r.count or r.n >= self.latest.?.n) self.latest = .{ .count = r.count, .n = r.n, .author = author };
             }
-            var k: Kept = .{ .n = r.n, .index = self.report_next, .count = r.count, .author = author, .body = .plain };
+            var k: Kept = .{ .n = r.n, .line = r.line, .index = self.report_next, .count = r.count, .author = author, .body = .plain };
             var class: Class = .plain;
             var tid: Tid = 0;
             var opinion: ?ReportOpinion = null;
@@ -981,7 +983,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     kept += 1;
                     continue;
                 }
-                self.facts[self.fact_len] = .{ .line = s.line, .lines = s.lines, .count = self.current, .body = .left_out };
+                self.facts[self.fact_len] = .{ .line = s.line, .lines = s.lines, .count = self.current, .body = .{ .left_out = .{ .disk = s.disk } } };
                 self.join(0);
             }
             self.skip_len = kept;
@@ -1883,7 +1885,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn next(self: *const Self, at: *Cursor) ?Said {
             if (at.fact < self.decided) {
                 const f = &self.facts[at.fact];
-                const said: Said = .{ .fact = .{ .index = f.index + at.line, .line = f.line + at.line, .opinion = f.opinion.? } };
+                const said: Said = .{ .fact = .{ .index = f.index + at.line, .line = f.line + at.line, .disk = switch (f.body) {
+                    .file => true,
+                    .connection => false,
+                    .left_out => |l| l.disk,
+                }, .opinion = f.opinion.? } };
                 at.line += 1;
                 if (at.line == f.lines) {
                     at.fact += 1;
@@ -1896,7 +1902,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 at.report += 1;
                 const flags = self.flags[j];
                 if (!flags.settled or flags.taken or flags.gone) continue;
-                return .{ .report = .{ .index = self.kept[j].index, .count = self.kept[j].count, .n = self.kept[j].n, .opinion = self.said[j] } };
+                return .{ .report = .{ .index = self.kept[j].index, .count = self.kept[j].count, .n = self.kept[j].n, .line = self.kept[j].line, .opinion = self.said[j] } };
             }
             return null;
         }
