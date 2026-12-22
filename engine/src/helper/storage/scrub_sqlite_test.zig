@@ -1473,3 +1473,34 @@ test "a database whose file and log leave other bytes of a page free ends the sc
         try expectLogFork(a, was, wal.out.items, 1, &secrets);
     }
 }
+
+test "a database whose size on the disk is a lie ends the scrub" {
+    for ([_]u64{ std.math.maxInt(u64), std.math.maxInt(u64) - block_size + 1, std.math.maxInt(i64), 1 << 44, 1, 0 }) |size| {
+        for ([_][]const u8{ "state.db", "state.db-wal", "state.db-journal" }) |lying| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var prng = std.Random.DefaultPrng.init(5);
+            const r = prng.random();
+            var secrets: Secrets = .{ .a = a, .r = r };
+            const states = try growing(a, r, &secrets, .{}, 20, 10);
+            var wal = try Log.start(a, 4096, true, 5);
+            try wal.commit(states[0], states[1], true);
+            const beside = if (std.mem.endsWith(u8, lying, "-journal")) try journalOf(a, 4096, states[1], states[0], 3) else wal.out.items;
+            var disk = try Disk.make(a, states[0].len + beside.len);
+            const names = [2][]const u8{ "state.db", if (std.mem.endsWith(u8, lying, "-journal")) lying else "state.db-wal" };
+            for (names, [2][]const u8{ states[0], beside }) |name, file| {
+                const ino = disk.ino;
+                _ = try disk.add(name, file);
+                if (!std.mem.eql(u8, name, lying)) continue;
+                const inode = disk.bytes[image.itable_block * block_size + (ino - 1) * image.inode_size ..];
+                std.mem.writeInt(u32, inode[4..8], @truncate(size), .little);
+                std.mem.writeInt(u32, inode[108..112], @truncate(size >> 32), .little);
+            }
+            if (disk.fork()) |_| {} else |err| switch (err) {
+                error.Extent, error.Unreadable, error.NotExt4 => {},
+                else => return err,
+            }
+        }
+    }
+}

@@ -153,7 +153,7 @@ const Map = struct {
         return .{
             .blocks = .{ .ctx = m, .read = read, .write = write },
             .size = size,
-            .count = @max(m.end, (size + block_size - 1) / block_size),
+            .count = @max(m.end, size / block_size + @intFromBool(size % block_size != 0)),
         };
     }
 

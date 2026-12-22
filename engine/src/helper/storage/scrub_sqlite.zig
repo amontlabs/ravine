@@ -781,7 +781,7 @@ const Row = struct {
         var number: [number_size]u8 = undefined;
         try r.s.room.cache.read(im.file, im.at, &number);
         // The number of another page: one of a tree starts with a greater byte.
-        if (number[0] > pages_max >> 24) return false;
+        if (u32At(&number, 0) >= pages_max) return false;
         v.seen.set(p);
         r.write = v.owns(p);
         if (r.write) r.s.use(im);
