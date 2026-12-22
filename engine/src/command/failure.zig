@@ -324,55 +324,96 @@ pub const InTheWay = union(enum) {
     }
 };
 
-/// What a refusal of the engine means for the call it refused, in a sentence, and what to do
-/// next where there is something to do. Several calls share a code: each case here is what the
-/// core refuses that call for. A call whose refusal says no more than the code has `aboutCode`.
+/// The words of a call for the codes it shares with others: null where `aboutCode` says it all.
+const Words = std.EnumArray(api.ErrorCode, ?[]const u8);
+
+fn words(comptime own: std.enums.EnumFieldStruct(api.ErrorCode, ?[]const u8, @as(?[]const u8, null))) Words {
+    return .initDefault(@as(?[]const u8, null), own);
+}
+
+const no_such_checkpoint = "The computer has no checkpoint of this id. ravine checkpoints list prints those it has.";
+const name_taken = "A computer already has this name: give another.";
+const might_show_a_secret = "The engine does not print this: it might show a secret's value.";
+
+/// What a code several calls share means for some of them, and what to do next: each is what the
+/// core refuses that call for. A secret's value is never repeated, nor which rule it breaks.
+const own_words: std.EnumArray(table.Action, Words) = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk .initDefault(words(.{}), .{
+        .network_answer_ask = words(.{
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks, and answer it with the line and the revision printed there.",
+            .invalid_input = "This answer adds a rule that would change nothing, since one of the computer's rules decides the request already: allow it once, or deny it.",
+            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks shows which.",
+        }),
+        .network_dismiss_ask = words(.{
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks.",
+            .operation_under_way = "The request still waits for your answer: answer it with ravine network answer-ask. Only one that ended is dismissed.",
+        }),
+        .links_approve = words(.{
+            .expired = "The link waited too long and has expired: it was not opened. Have the program in the computer ask for it again.",
+        }),
+        .checkpoints_restore = words(.{ .unknown_checkpoint = no_such_checkpoint }),
+        .checkpoints_fork = words(.{
+            .unknown_checkpoint = no_such_checkpoint,
+            .invalid_input = name_taken,
+        }),
+        .checkpoints_diff = words(.{
+            .unknown_checkpoint = no_such_checkpoint,
+            .not_allowed = might_show_a_secret,
+        }),
+        .computers_setup = words(.{ .invalid_input = name_taken }),
+        .secrets_attach = words(.{
+            .invalid_input = "The secret is attached to this computer already, or another secret is under this variable there: detach that one first.",
+        }),
+        .secrets_detach = words(.{
+            .invalid_input = "The secret is not attached to this computer.",
+        }),
+        .secrets_add = words(.{
+            .invalid_input = "A secret's value is one line of at least 8 bytes, and neither a name, a host nor a record of Ravine's holds it already: this one was not kept.",
+        }),
+        .network_add_rule = words(.{
+            .invalid_input = "The computer already has another rule of this id: give another id, or remove that rule first.",
+        }),
+        .engine_stop = words(.{
+            .operation_under_way = "An operation is under way: wait until it ends, or stop the engine anyway with --force.",
+            .computer_running = "A computer is not stopped: stop it first, or stop the engine alone with --force, which leaves computers running.",
+        }),
+        .secrets_delete = words(.{
+            .operation_under_way = "The secret is being attached to a computer, detached from one or deleted: wait until that ends.",
+        }),
+        .ports_close = words(.{
+            .operation_under_way = "The port is being opened or closed, or an operation is under way on its computer: wait until that ends.",
+        }),
+        .extensions_enable = words(.{
+            .extension_enabled = "The extension is already enabled on this computer.",
+        }),
+        .receipts_export = words(.{
+            .not_allowed = "The engine does not write this: the path is inside its own data, goes through a link or holds more than an earlier bundle, or the text might show a secret's value.",
+        }),
+        .network_list_hosts = words(.{ .not_allowed = might_show_a_secret }),
+        .network_list_rules = words(.{ .not_allowed = might_show_a_secret }),
+        .network_list_asks = words(.{ .not_allowed = might_show_a_secret }),
+        .links_list_pending = words(.{ .not_allowed = might_show_a_secret }),
+        .record_query = words(.{ .not_allowed = might_show_a_secret }),
+        .record_opinions = words(.{ .not_allowed = might_show_a_secret }),
+        .receipts_list = words(.{ .not_allowed = might_show_a_secret }),
+        .receipts_get = words(.{ .not_allowed = might_show_a_secret }),
+        .panels_show = words(.{ .not_allowed = might_show_a_secret }),
+    });
+};
+
+/// What a refusal of the engine means for the call it refused, in a sentence: the call's own
+/// words, or `aboutCode` for a call whose refusal says no more than the code.
 pub fn aboutRefusal(code: api.ErrorCode, action: table.Action) []const u8 {
-    const own: ?[]const u8 = switch (code) {
-        .expired => switch (action) {
-            .network_answer_ask => "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks, and answer it with the line and the revision printed there.",
-            .network_dismiss_ask => "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks.",
-            .links_approve => "The link waited too long and has expired: it was not opened. Have the program in the computer ask for it again.",
-            else => null,
-        },
-        .unknown_checkpoint => switch (action) {
-            .checkpoints_restore, .checkpoints_fork, .checkpoints_diff => "The computer has no checkpoint of this id. ravine checkpoints list prints those it has.",
-            else => null,
-        },
-        .invalid_input => switch (action) {
-            .computers_setup, .checkpoints_fork => "A computer already has this name: give another.",
-            .secrets_attach => "The secret is attached to this computer already, or another secret is under this variable there: detach that one first.",
-            .secrets_detach => "The secret is not attached to this computer.",
-            // The value itself is never repeated, nor which of these it breaks.
-            .secrets_add => "A secret's value is one line of at least 8 bytes, and neither a name, a host nor a record of Ravine's holds it already: this one was not kept.",
-            .network_add_rule => "The computer already has another rule of this id: give another id, or remove that rule first.",
-            .network_answer_ask => "This answer adds a rule that would change nothing, since one of the computer's rules decides the request already: allow it once, or deny it.",
-            else => null,
-        },
-        .operation_under_way => switch (action) {
-            .engine_stop => "An operation is under way: wait until it ends, or stop the engine anyway with --force.",
-            .secrets_delete => "The secret is being attached to a computer, detached from one or deleted: wait until that ends.",
-            .network_answer_ask => "The request is answered already, or an operation is under way on the computer: ravine network list-asks shows which.",
-            .network_dismiss_ask => "The request still waits for your answer: answer it with ravine network answer-ask. Only one that ended is dismissed.",
-            .ports_close => "The port is being opened or closed, or an operation is under way on its computer: wait until that ends.",
-            else => null,
-        },
-        .computer_running => switch (action) {
-            .engine_stop => "A computer is not stopped: stop it first, or stop the engine alone with --force, which leaves computers running.",
-            else => null,
-        },
-        .extension_enabled => switch (action) {
-            .extensions_enable => "The extension is already enabled on this computer.",
-            else => null,
-        },
-        .not_allowed => switch (action) {
-            .receipts_export => "The engine does not write this: the path is inside its own data, goes through a link or holds more than an earlier bundle, or the text might show a secret's value.",
-            .network_list_hosts, .network_list_rules, .network_list_asks, .checkpoints_diff, .links_list_pending, .record_query, .record_opinions, .receipts_list, .receipts_get, .panels_show => "The engine does not print this: it might show a secret's value.",
-            else => null,
-        },
-        else => null,
+    return own_words.getPtrConst(action).get(code) orelse aboutCode(code);
+}
+
+/// Whether the engine refused the call's input beside what it holds: `InTheWay` may say what.
+pub fn isInvalidInput(code: api.ErrorCode) bool {
+    return switch (code) {
+        .invalid_input => true,
+        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import, .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => false,
     };
-    return own orelse aboutCode(code);
 }
 
 /// What a refusal of the engine means whatever the call, in a sentence.

@@ -906,10 +906,7 @@ fn ask(s: *Session, c: *const api.MutationCall) RunError!Asked {
 /// code is said as it is.
 fn refusal(s: *Session, c: *const api.MutationCall, code: api.ErrorCode) Failure {
     const plain: Failure = .{ .refused = code };
-    switch (code) {
-        .invalid_input => {},
-        else => return plain,
-    }
+    if (!failure.isInvalidInput(code)) return plain;
     const name: ?*const api.ComputerName = switch (c.*) {
         .computers => |*cc| switch (cc.*) {
             .setup => |*x| &x.name,
@@ -1815,7 +1812,7 @@ fn destPath(buf: *sys.PathBuf, cwd: ?[]const u8, given: []const u8) Dest {
 /// What `computers import` and `computers setup --import` copy: `given` made absolute from the
 /// current directory and resolved through its links as `realpath` finds it, and the place in
 /// the computer's home, the last name of the path when `--to` is not given.
-fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []const u8) union(enum) { spec: api.ImportSpec, failure: Failure } {
+fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given_as: *const Param, given: []const u8) union(enum) { spec: api.ImportSpec, failure: Failure } {
     var joined_buf: sys.PathBuf = undefined;
     const joined = (if (given[0] == '/')
         sys.pathZ(&joined_buf, "{s}", .{given})
@@ -1823,15 +1820,15 @@ fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []c
         sys.pathZ(&joined_buf, "{s}/{s}", .{ cwd, given })
     else
         return .{ .failure = notTaken(action, .source_unreadable) }) catch |err| switch (err) {
-        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = comptime paramOf(action, if (action == .computers_setup) "import" else "path") }) },
+        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = given_as }) },
     };
     var real_buf: [sys.path_max]u8 = undefined;
     const real = sys.realpath(joined, &real_buf) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return .{ .failure = notTaken(action, .source_unreadable) },
-        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = comptime paramOf(action, if (action == .computers_setup) "import" else "path") }) },
+        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = given_as }) },
     };
     const source = api.Path.init(real) catch |err| switch (err) {
-        error.TooLong => return .{ .failure = badUsage(action, .{ .path_too_long = comptime paramOf(action, if (action == .computers_setup) "import" else "path") }) },
+        error.TooLong => return .{ .failure = badUsage(action, .{ .path_too_long = given_as }) },
     };
     // The root itself is a destination nobody can name: the last name of `/` is none.
     const dest_text = p.optText(action, "to") orelse std.fs.path.basename(real);
@@ -1890,7 +1887,7 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     // The path is one of the machine the engine runs on.
     if (s.host != null) return .path_on_another_host;
-    const spec = switch (importSpec(s, .computers_setup, p, given)) {
+    const spec = switch (importSpec(s, .computers_setup, p, paramOf(.computers_setup, "import"), given)) {
         .spec => |x| x,
         .failure => |f| return f,
     };
@@ -2135,7 +2132,7 @@ fn computersImport(s: *Session, p: *const Parsed) RunError!?Failure {
     const computer: api.ComputerId = @fromBackingInt(p.number(.computers_import, "computer"));
     // The path is one of the machine the engine runs on.
     if (s.host != null) return .path_on_another_host;
-    const spec = switch (importSpec(s, .computers_import, p, p.text(.computers_import, "path"))) {
+    const spec = switch (importSpec(s, .computers_import, p, paramOf(.computers_import, "path"), p.text(.computers_import, "path"))) {
         .spec => |x| x,
         .failure => |f| return f,
     };
