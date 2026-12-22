@@ -6,12 +6,17 @@
 //!
 //! An input is the bytes, and eight bytes: which block of the disk they start at, and how they
 //! are laid.
+//!
+//! The second target lays them over a database, its log or its journal, in memory: the scrub ends, a
+//! second one changes nothing, and each byte it changed is a zero or part of a checksum.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const image = @import("image.zig");
 const scrub = @import("scrub.zig");
+const sqlite = @import("scrub_sqlite.zig");
+const make = @import("scrub_sqlite_test.zig");
 const Smith = std.testing.Smith;
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -166,4 +171,136 @@ test "a journal shorter than its inode is replayed and punched whole" {
     try scrub.scrub(gpa, s, h, &.{"NOT-THE-TOKEN"});
     const out = sim.contents("fork.tmp") orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.allEqual(u8, out[(image.journal_block + 12) * bs ..][0 .. 4 * bs], 0));
+}
+
+/// A database of small pages, the log of its commits and the journal of the last of them.
+const Files = struct {
+    database: []const u8,
+    log: []const u8,
+    journal: []const u8,
+
+    fn build(a: std.mem.Allocator) !Files {
+        var prng = std.Random.DefaultPrng.init(3);
+        const r = prng.random();
+        var secrets: make.Secrets = .{ .a = a, .r = r };
+        const states = try make.growing(a, r, &secrets, .{ .page = 512, .maps = true, .spare = 4, .deleted = 3 }, 24, 6);
+        var wal = try make.Log.start(a, 512, true, 5);
+        for (states[2..], states[1 .. states.len - 1]) |is, was| try wal.commit(was, is, true);
+        return .{ .database = states[1], .log = wal.out.items, .journal = try make.journalOf(a, 512, states[0], states[1], 5) };
+    }
+};
+
+/// How the bytes are laid: in one piece, or eight by eight at places the knob picks.
+fn lay(file: []u8, data: []const u8, knob: u64) void {
+    if (knob & 4 == 0) {
+        const at = (knob >> 8) % file.len;
+        const n = @min(data.len, file.len - at);
+        @memcpy(file[@intCast(at)..][0..n], data[0..n]);
+        return;
+    }
+    var prng = std.Random.DefaultPrng.init(knob);
+    var rest = data;
+    while (rest.len > 0) {
+        const at = prng.random().uintLessThan(usize, file.len);
+        const n = @min(rest.len, 8, file.len - at);
+        @memcpy(file[at..][0..n], rest[0..n]);
+        rest = rest[n..];
+    }
+}
+
+fn fuzzDatabase(_: void, smith: *Smith) anyerror!void {
+    var buf: [2048]u8 = undefined;
+    const in = take(smith, &buf);
+    try scrubLaid(in.data, in.knob);
+}
+
+/// The two lowest bits of the knob pick the file the bytes land in, and whether the log or the journal
+/// is there.
+fn scrubLaid(data: []const u8, knob: u64) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const from: Files = try .build(a);
+    const beside = if (knob & 1 == 0) from.log else from.journal;
+    const laid = [2][]u8{ try a.dupe(u8, from.database), try a.dupe(u8, beside) };
+    lay(laid[@intCast(knob >> 1 & 1)], data, knob);
+    var held = [2]make.Memory{ try .of(a, laid[0]), try .of(a, laid[1]) };
+    try scrubPair(&held, knob & 1 == 0);
+    // The checksums are in the log's frames and at the end of each of the journal's pages.
+    var sums: std.DynamicBitSetUnmanaged = try .initEmpty(a, held[1].blocks.len);
+    if (knob & 1 == 0) {
+        const page = make.get32(laid[1], 8);
+        var at: usize = 32;
+        while (page > 0 and at + 24 <= laid[1].len) : (at += 24 + @as(usize, page)) sums.setRangeValue(.{ .start = at + 16, .end = at + 24 }, true);
+    } else {
+        const sector = @max(make.get32(laid[1], 20), 1);
+        const page = make.get32(laid[1], 24);
+        var at: usize = sector;
+        while (std.math.isPowerOfTwo(sector) and at + 4 + page + 4 <= laid[1].len) {
+            sums.setRangeValue(.{ .start = at + 4 + page, .end = at + 8 + page }, true);
+            at += 8 + @as(usize, page);
+            const head = std.mem.alignForward(usize, at, sector);
+            if (head + 28 <= laid[1].len and sqlite.Journal.isStart(laid[1][head..])) at = head + sector;
+        }
+    }
+    for (laid, held, 0..) |was, is, i| {
+        for (was, is.blocks[0..was.len], 0..) |x, y, k| {
+            if (x != y and y != 0 and !(i == 1 and sums.isSet(k))) return error.TestUnexpectedResult;
+        }
+        try testing.expect(std.mem.allEqual(u8, is.blocks[was.len..], 0));
+    }
+    const once = [2][]const u8{ try a.dupe(u8, held[0].blocks), try a.dupe(u8, held[1].blocks) };
+    try scrubPair(&held, knob & 1 == 0);
+    for (once, held) |x, y| try testing.expect(std.mem.eql(u8, x, y.blocks));
+}
+
+fn scrubPair(held: *[2]make.Memory, is_log: bool) !void {
+    const room = try sqlite.Room.create(gpa);
+    defer gpa.destroy(room);
+    var files = [2]sqlite.File{ held[0].file(), held[1].file() };
+    var group: sqlite.Group = .{};
+    const start = held[1].blocks[0..sqlite.magic.len];
+    if (std.mem.startsWith(u8, held[0].blocks, sqlite.magic)) group.database = &files[0];
+    if (is_log and sqlite.Log.isStart(start)) group.log = &files[1];
+    if (!is_log and (sqlite.Journal.isStart(held[1].blocks) or sqlite.Journal.isBlank(held[1].blocks))) group.journal = &files[1];
+    if (group.database == null and group.log == null and group.journal == null) return;
+    switch (try sqlite.scrub(gpa, room, &scrub.login_token_prefixes, group, true)) {
+        .read => {},
+        .plain => |h| try sqlite.seal(room, &h),
+    }
+}
+
+test "fuzz the scrub of a database, its log and its journal" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const from: Files = try .build(arena.allocator());
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (corpus.items) |e| gpa.free(e);
+        corpus.deinit(gpa);
+    }
+    // The files as they are, a page of each laid over another, and a header of ones.
+    try entry(&corpus, "", 0);
+    try entry(&corpus, "", 1);
+    try entry(&corpus, from.database[512..1536], 512 * 5 << 8);
+    try entry(&corpus, from.log[32..600], (32 + 536 * 3) << 8 | 2);
+    try entry(&corpus, from.journal[512..1024], (512 + 520 * 2) << 8 | 3);
+    try entry(&corpus, &@as([24]u8, @splat(0xFF)), 28 << 8 | 1);
+    try entry(&corpus, &@as([64]u8, @splat(1)), 7 << 8 | 4);
+    try testing.fuzz({}, fuzzDatabase, .{ .corpus = corpus.items });
+}
+
+test "random bytes over a database, its log and its journal" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    for (0..200) |_| {
+        var data: [600]u8 = undefined;
+        const n = r.uintLessThan(usize, data.len);
+        r.bytes(data[0..n]);
+        // Small numbers name pages and places that are there.
+        if (r.boolean()) for (data[0..n], 0..) |*c, i| {
+            c.* = if (i % 4 == 3) c.* % 64 else if (i % 4 == 2) c.* % 2 else 0;
+        };
+        try scrubLaid(data[0..n], r.int(u64));
+    }
 }

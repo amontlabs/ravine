@@ -16,7 +16,7 @@ const block_size = @import("ext4.zig").block_size;
 
 const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-fn put32(b: []u8, at: usize, v: u32) void {
+pub fn put32(b: []u8, at: usize, v: u32) void {
     std.mem.writeInt(u32, b[at..][0..4], v, .big);
 }
 
@@ -24,7 +24,7 @@ fn put16(b: []u8, at: usize, v: usize) void {
     std.mem.writeInt(u16, b[at..][0..2], @truncate(v), .big);
 }
 
-fn get32(b: []const u8, at: usize) u32 {
+pub fn get32(b: []const u8, at: usize) u32 {
     return std.mem.readInt(u32, b[at..][0..4], .big);
 }
 
@@ -66,7 +66,7 @@ const Column = struct { text: bool, bytes: []const u8 };
 const Value = union(enum) { text: []const u8, number: u32, nothing };
 
 /// The bytes of a row of `values`.
-fn record(a: std.mem.Allocator, values: []const Value) ![]u8 {
+pub fn record(a: std.mem.Allocator, values: []const Value) ![]u8 {
     var types: std.ArrayList(u8) = .empty;
     for (values) |v| try addVarint(&types, a, switch (v) {
         .text => |t| 13 + 2 * t.len,
@@ -89,7 +89,7 @@ fn record(a: std.mem.Allocator, values: []const Value) ![]u8 {
     return out.items;
 }
 
-const Shape = struct {
+pub const Shape = struct {
     page: u32 = 4096,
     keep: u8 = 0,
     maps: bool = false,
@@ -104,7 +104,7 @@ const Shape = struct {
 
 /// A database as it is written: its rows in a tree of one page or two levels, whose long rows go on
 /// in pages anywhere in the file.
-const Db = struct {
+pub const Db = struct {
     a: std.mem.Allocator,
     shape: Shape,
     usable: usize,
@@ -232,7 +232,7 @@ const Db = struct {
     }
 
     /// Writes `rows` in the tree of page `root`, and what `stale` holds wherever nothing is.
-    fn make(a: std.mem.Allocator, shape: Shape, rows: []const []const u8, stale: []const u8) !Db {
+    pub fn make(a: std.mem.Allocator, shape: Shape, rows: []const []const u8, stale: []const u8) !Db {
         var db: Db = .{ .a = a, .shape = shape, .usable = shape.page - shape.keep };
         for (0..root) |_| try db.grow();
         db.setKind(root, 1, 0);
@@ -362,7 +362,7 @@ const Db = struct {
         return db.*;
     }
 
-    fn bytes(db: *const Db) ![]u8 {
+    pub fn bytes(db: *const Db) ![]u8 {
         return std.mem.concat(db.a, u8, db.pages.items);
     }
 };
@@ -475,7 +475,7 @@ fn expectLaw(a: std.mem.Allocator, was: []const []const u8, is: []const []const 
 }
 
 /// The parts of the secrets that a database was made of: any eight characters in a row.
-const Secrets = struct {
+pub const Secrets = struct {
     a: std.mem.Allocator,
     r: std.Random,
     parts: std.AutoHashMapUnmanaged([8]u8, void) = .empty,
@@ -601,7 +601,7 @@ const Disk = struct {
 };
 
 /// A write-ahead log as it is written: the pages that each commit changed, one behind the other.
-const Log = struct {
+pub const Log = struct {
     a: std.mem.Allocator,
     page: usize,
     big: bool,
@@ -609,7 +609,7 @@ const Log = struct {
     sum: [2]u32,
     out: std.ArrayList(u8) = .empty,
 
-    fn start(a: std.mem.Allocator, page: usize, big: bool, salt: u32) !Log {
+    pub fn start(a: std.mem.Allocator, page: usize, big: bool, salt: u32) !Log {
         var l: Log = .{ .a = a, .page = page, .big = big, .salt = salt, .sum = .{ 0, 0 } };
         var head: [32]u8 = undefined;
         for ([_]u32{ 0x377f0682 + @as(u32, @intFromBool(big)), 3007000, @intCast(page), 0, salt, salt +% 77 }, 0..) |v, i| put32(&head, 4 * i, v);
@@ -642,7 +642,7 @@ const Log = struct {
     }
 
     /// Adds what changes `was` into `is`, as one commit, or as one that was not finished.
-    fn commit(l: *Log, was: []const u8, is: []const u8, whole: bool) !void {
+    pub fn commit(l: *Log, was: []const u8, is: []const u8, whole: bool) !void {
         const pages = is.len / l.page;
         var changed: std.ArrayList(u32) = .empty;
         for (0..pages) |i| {
@@ -690,7 +690,7 @@ fn through(a: std.mem.Allocator, db: []const u8, wal: []const u8) !struct { byte
 
 /// A rollback journal of the change of `was` into `is`, in pages of `page`: the images before it, of
 /// which `each` stand behind one header, or all of them when that is 0 and the file was not flushed.
-fn journalOf(a: std.mem.Allocator, page: usize, was: []const u8, is: []const u8, each: u32) ![]u8 {
+pub fn journalOf(a: std.mem.Allocator, page: usize, was: []const u8, is: []const u8, each: u32) ![]u8 {
     const sector = 512;
     var out: std.ArrayList(u8) = .empty;
     var nonce: u32 = 0xF7000000;
@@ -753,6 +753,36 @@ fn putBack(a: std.mem.Allocator, db: []const u8, journal: []const u8) !struct { 
     }
     return .{ .bytes = out.items, .pages = pages };
 }
+
+/// A file in memory. The scrub writes in its blocks and nowhere else.
+pub const Memory = struct {
+    blocks: []u8,
+    size: usize,
+
+    pub fn of(a: std.mem.Allocator, bytes: []const u8) !Memory {
+        const blocks = try a.alloc(u8, std.mem.alignForward(usize, bytes.len, block_size));
+        @memset(blocks, 0);
+        @memcpy(blocks[0..bytes.len], bytes);
+        return .{ .blocks = blocks, .size = bytes.len };
+    }
+
+    pub fn file(m: *Memory) sqlite.File {
+        return .{ .blocks = .{ .ctx = m, .read = readAt, .write = writeAt }, .size = m.size, .count = m.blocks.len / block_size };
+    }
+
+    fn readAt(ctx: *anyopaque, first: u64, out: []u8) sqlite.Error!void {
+        const m: *Memory = @ptrCast(@alignCast(ctx));
+        @memset(out, 0);
+        const from = @min(first * block_size, m.blocks.len);
+        const n = @min(out.len, m.blocks.len - from);
+        @memcpy(out[0..n], m.blocks[@intCast(from)..][0..n]);
+    }
+
+    fn writeAt(ctx: *anyopaque, first: u64, bytes: []const u8) sqlite.Error!void {
+        const m: *Memory = @ptrCast(@alignCast(ctx));
+        @memcpy(m.blocks[@intCast(first * block_size)..][0..bytes.len], bytes);
+    }
+};
 
 /// Forks a computer that holds `journal` beside the database `db`, or alone, and reads the fork's back
 /// in their place.
@@ -999,7 +1029,7 @@ test "a row whose header is wrong hides nothing on its further pages" {
 }
 
 /// The states of a database that grows by some rows at a time, each with a secret, up to `count` rows.
-fn growing(a: std.mem.Allocator, r: std.Random, secrets: *Secrets, shape: Shape, count: usize, step: usize) ![]const []const u8 {
+pub fn growing(a: std.mem.Allocator, r: std.Random, secrets: *Secrets, shape: Shape, count: usize, step: usize) ![]const []const u8 {
     var rows: std.ArrayList([]const u8) = .empty;
     var out: std.ArrayList([]const u8) = .empty;
     for (0..count) |i| {
@@ -1261,4 +1291,90 @@ test "a journal whose database is not on the disk keeps every page and every row
         for (rows, new) |x, y| try testing.expect(std.mem.eql(u8, x[x.len - 4 ..], y[y.len - 4 ..]));
         try secrets.expectGone(journal);
     }
+}
+
+test "a forged database ends the scrub and writes in its own blocks only" {
+    const Lie = enum { child_loop, chain_loop, one_cell, long_header, free_loop, free_count, map_loop, short_file, long_size, page_size };
+    for (std.enums.values(Lie)) |lie| for ([_]u32{ 512, 4096 }) |page| for ([_]bool{ false, true }) |index| {
+        errdefer std.debug.print("{t}, pages of {}, index {}\n", .{ lie, page, index });
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(@backingInt(lie));
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        var rows: std.ArrayList([]const u8) = .empty;
+        var some: [60][]const u8 = undefined;
+        const known = some[0..if (index) 12 else 60];
+        for (known, 0..) |*token, i| {
+            token.* = try secrets.token("ghp_");
+            try rows.append(a, try record(a, &.{ .nothing, .{ .text = try join(a, &.{ try words(a, r, r.uintLessThan(usize, 3 * page)), " ", token.*, " " }) }, .{ .number = @intCast(i) } }));
+        }
+        var db = try (try Db.make(a, .{ .page = page, .maps = true, .index = index, .spare = 20 }, rows.items, "")).bytes();
+        const pages = db.len / page;
+        for (1..pages) |p| {
+            const b = db[p * page ..][0..page];
+            switch (lie) {
+                // Every interior page has itself as each of its children, or the root of all.
+                .child_loop => if (b[0] == 2 or b[0] == 5) {
+                    for (0..get16(b, 3)) |i| put32(b, @min(get16(b, 12 + 2 * i), page - 4), if (i % 2 == 0) @intCast(p + 1) else 2);
+                    put32(b, 8, @intCast(p + 1));
+                },
+                // Every page is a further page of a text, and leads to itself or the one before.
+                .chain_loop => if (b[0] == 0) put32(b, 0, @intCast(p + p % 2)),
+                .one_cell => if (b[0] == 13 or b[0] == 10) {
+                    const n = (page - 8) / 4;
+                    put16(b, 3, n);
+                    const at = get16(b, 8);
+                    for (0..n) |i| put16(b, 8 + 2 * i, at);
+                },
+                .long_header => if (b[0] == 13) {
+                    for (0..get16(b, 3)) |i| {
+                        const at = get16(b, 8 + 2 * i);
+                        @memset(b[at..@min(at + 40, page)], 0xFF);
+                    }
+                },
+                .short_file => if (p == 1) {
+                    db = db[0 .. db.len / 3 + 7];
+                    break;
+                },
+                .free_loop, .free_count, .map_loop, .long_size, .page_size => {},
+            }
+        }
+        switch (lie) {
+            .free_loop => {
+                const trunk = get32(db, 32);
+                put32(db, (trunk - 1) * page, trunk);
+                for (0..page / 4 - 2) |i| put32(db, (trunk - 1) * page + 8 + 4 * i, trunk);
+                put32(db, (trunk - 1) * page + 4, @intCast(page / 4 - 2));
+            },
+            .free_count => {
+                put32(db, 36, 0xFFFFFFFF);
+                put32(db, (get32(db, 32) - 1) * page + 4, 0xFFFFFFFF);
+            },
+            .map_loop => for (db[page..][0..page], 0..) |*b, i| {
+                b.* = if (i % 5 == 0) 5 else if (i % 5 == 4) 2 else 0;
+            },
+            .long_size => {
+                put32(db, 28, 0xFFFFFFFF);
+                put32(db, 32, 0xFFFFFFFE);
+            },
+            .page_size => put16(db, 16, 1),
+            else => {},
+        }
+        var disk = try Disk.make(a, db.len + 40 * block_size);
+        const at = try disk.add("state.db", db);
+        const beside = try a.alloc(u8, 30 * block_size);
+        for (beside, 0..) |*c, i| c.* = letters[(i * 7 + i / 61) % letters.len];
+        const other = try a.dupe(u8, beside);
+        const other_at = try disk.add("notes.txt", beside);
+        _ = try disk.fork();
+        const is = try a.dupe(u8, db);
+        disk.get(at, is);
+        for (db, is) |x, y| try testing.expect(x == y or y == 0);
+        disk.get(other_at, other);
+        try testing.expect(std.mem.eql(u8, beside, other));
+        // A text whose pages lead elsewhere is in pieces, and so is a token that lay over two of them.
+        for (known) |token| try testing.expect(std.mem.find(u8, is, token) == null);
+    };
 }
