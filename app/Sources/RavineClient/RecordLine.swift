@@ -293,6 +293,12 @@ public struct RecordLine: Hashable, Sendable {
     public var taken: Bool? { fields["taken"]?.boolValue }
     /// For `computer_checkpoint`: the text the checkpoint was asked for with, if any.
     public var label: String? { fields["label"]?.stringValue }
+    /// Whether the line is the disk tap's mark of a checkpoint's moment: a word of Ravine's to
+    /// itself, by which it puts each file under the checkpoint that holds it. Nothing happened: only
+    /// the raw log shows it (`engine/src/receipts/disk_tap.zig`, `isMark`).
+    public var isMomentMark: Bool {
+        kind == .control && source == .outside("disk_tap") && fields["control"]?.stringValue == "checkpoint_moment"
+    }
 
     /// The engine event a fact of source `engine_event` records, read back from its fields.
     /// nil for any other line. Fails for a line that does not carry every field of its event,
