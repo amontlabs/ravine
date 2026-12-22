@@ -340,47 +340,6 @@ describe('persistent shell router (nav.ts)', () => {
     expect(scrollTo).toHaveBeenCalled();
   });
 
-  it('brings each page back where it was left, though the browser moves the scroll before the page changes', async () => {
-    const { homeLink, workshopLink } = mountShell('home');
-    let y = 0;
-    vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => y);
-    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(((to: ScrollToOptions) => { y = to.top ?? 0; }) as typeof window.scrollTo);
-    const scrollBy = (to: number) => {
-      y = to;
-      window.dispatchEvent(new Event('scroll'));
-    };
-    // A back or forward step: the address changes, the browser puts the target's scroll on the page still shown,
-    // and only then does anything hear of it.
-    const traverse = async (href: string, restored: number) => {
-      window.history.replaceState(null, '', href);
-      y = restored;
-      window.dispatchEvent(new PopStateEvent('popstate'));
-      window.dispatchEvent(new Event('scroll'));
-      await new Promise((done) => setTimeout(done, 0));
-    };
-    const home = makeController('home', document.querySelector('main')!).controller;
-    const workshop = makeController('workshop').controller;
-    activeNav = installNavigation({ initial: home, loaders: { home: async () => home, workshop: async () => workshop }, prewarmOnIdle: false });
-
-    scrollBy(700);
-    workshopLink.click();
-    await new Promise((done) => setTimeout(done, 0));
-    // The Workshop moves between its own addresses without asking the router.
-    window.history.pushState(null, '', '/workshop#area/rules');
-    scrollBy(500);
-    homeLink.click();
-    await new Promise((done) => setTimeout(done, 0));
-    scrollBy(120);
-
-    await traverse('/workshop#area/rules', 500);
-    expect(scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 500 }));
-    scrollBy(300);
-    await traverse('/', 120);
-    expect(scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 120 }));
-    await traverse('/workshop#area/rules', 120);
-    expect(scrollTo).toHaveBeenLastCalledWith(expect.objectContaining({ top: 300 }));
-  });
-
   /**
    * A home and a Workshop on a page whose scroll is followed, with real back and forward steps. As on the real page,
    * a home that kept the Technical walkthrough names it in an address that names none.
@@ -407,6 +366,7 @@ describe('persistent shell router (nav.ts)', () => {
     const settle = () => new Promise((done) => setTimeout(done, 0));
     return {
       ...dom,
+      settle,
       name,
       y: () => y,
       scrollBy: (to: number) => {
@@ -432,6 +392,44 @@ describe('persistent shell router (nav.ts)', () => {
       },
     };
   };
+
+  it('brings each page back where it was left, though the browser moves the scroll before the page changes', async () => {
+    const page = visits();
+    page.scrollBy(700);
+    page.workshopLink.click();
+    await page.settle();
+    // The Workshop moves between its own addresses without asking the router.
+    window.history.pushState(null, '', '/workshop#area/rules');
+    page.scrollBy(500);
+    page.homeLink.click();
+    await page.settle();
+    page.scrollBy(120);
+
+    await page.step(-1, 500);
+    expect(page.y()).toBe(500);
+    page.scrollBy(300);
+    await page.step(1, 120);
+    expect(page.y()).toBe(120);
+    await page.step(-1, 120);
+    expect(page.y()).toBe(300);
+  });
+
+  it('keeps the places of two visits apart, though both have the same address', async () => {
+    const page = visits();
+    page.name('architecture');
+    page.scrollBy(700);
+    await page.go('/workshop');
+    // The brand link: a new visit, which the stage names like the first one.
+    await page.go('/');
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(page.y()).toBe(0);
+    await page.step(-1);
+    await page.step(1);
+    expect(page.y()).toBe(0);
+    await page.step(-1);
+    await page.step(-1);
+    expect(page.y()).toBe(700);
+  });
 
   it('finds the place left under the address it was left at, though Home renames it on arriving', async () => {
     const page = visits();

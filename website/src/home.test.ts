@@ -647,6 +647,21 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('keeps what the history entry carries when it names the walkthrough in the address', () => {
+    const { controller } = setup();
+    const carried = { ravineVisit: 'this-visit' };
+    window.history.replaceState(carried, '', '/');
+    document.querySelector<HTMLButtonElement>('#tab-architecture')!.click();
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(window.history.state).toEqual(carried);
+    controller.suspend();
+    window.history.pushState(carried, '', '/');
+    controller.resume();
+    expect(window.location.search).toBe('?watch=architecture');
+    expect(window.history.state).toEqual(carried);
+    controller.destroy();
+  });
+
   it('keeps the keyboard on the chapter button after a chapter is chosen', () => {
     const { controller } = setup();
     controller.play();

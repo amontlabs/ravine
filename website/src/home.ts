@@ -626,7 +626,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       const url = new URL(window.location.href);
       if (id === 'overview') url.searchParams.delete('watch');
       else url.searchParams.set('watch', id);
-      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+      // The entry keeps its state: the router names the visit in it.
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
     } catch {
       /* History updates are optional in restricted environments. */
     }
