@@ -197,6 +197,9 @@ pub const Config = struct {
 /// What `status.json` says while the image downloads.
 const downloading_message = "Downloading Ubuntu 26.04 " ++ host_image.arch ++ " cloud image.";
 
+/// What it says while the image is converted.
+const converting_message = "Converting Ubuntu image to whole-disk ext4.";
+
 /// In-process mutual exclusion guarding concurrent worker threads on the same process.
 var in_process_mutex: sys.Mutex = .{};
 
@@ -213,18 +216,15 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     // Fast path without locking if disk is already published (non-empty regular file).
     if (nonEmptyRegularFile(disk_path)) return;
 
-    const base_dir_slice = std.fs.path.dirname(cfg.base_disk_path) orelse ".";
     var base_dir_buf: sys.PathBuf = undefined;
-    const base_dir = sys.pathZ(&base_dir_buf, "{s}", .{base_dir_slice}) catch return error.IoFailed;
+    const base_dir = sys.pathZ(&base_dir_buf, "{s}", .{std.fs.path.dirname(cfg.base_disk_path) orelse "."}) catch return error.IoFailed;
     sys.mkdirPrivate(base_dir) catch return error.IoFailed;
 
     // Serialize in-process threads first, then acquire cross-process flock (`prep.lock`).
     in_process_mutex.lock();
     defer in_process_mutex.unlock();
-
     var lock_buf: sys.PathBuf = undefined;
-    const lock_path = sys.pathZ(&lock_buf, "{s}/{s}", .{ base_dir, ssh.clients.lock_name }) catch return error.IoFailed;
-    var prep_lock = sys.FileLock.acquire(lock_path, true) catch return error.IoFailed;
+    var prep_lock = sys.FileLock.acquire(try pathIn(&lock_buf, base_dir, ssh.clients.lock_name), true) catch return error.IoFailed;
     defer prep_lock.release();
 
     // TLA+ `AlreadyReady`: re-check under lock (another thread/process may have published it).
@@ -233,324 +233,307 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
         writeStatus(base_dir, .ready, 0, 0, cfg.spec.display_name, "Base Linux image is ready.");
         return;
     }
-
     if (isStopped(cfg.stopping)) return error.Cancelled;
-
-    const spec = resolveSpec(cfg);
 
     // TLA+ `BeginAcquire`: always wipe stale prep.tmp from an earlier crashed prep boot.
     var prep_tmp_buf: sys.PathBuf = undefined;
-    const prep_tmp = sys.pathZ(&prep_tmp_buf, "{s}/prep.tmp", .{base_dir}) catch return error.IoFailed;
+    const prep_tmp = try pathIn(&prep_tmp_buf, base_dir, "prep.tmp");
     sys.removeTreeQuiet(gpa, prep_tmp, 4);
 
+    const prep: Prep = .{ .gpa = gpa, .cfg = &cfg, .spec = resolveSpec(cfg), .base_dir = base_dir, .tmp = prep_tmp };
     var rootfs_buf: sys.PathBuf = undefined;
-    const rootfs_path = sys.pathZ(&rootfs_buf, "{s}/rootfs.raw", .{base_dir}) catch return error.IoFailed;
-
-    // Stage 1 + Stage 2: Acquire verified Ubuntu qcow2 & convert to whole-disk ext4 `rootfs.raw`.
+    const rootfs_path = try pathIn(&rootfs_buf, base_dir, "rootfs.raw");
     if (!nonEmptyRegularFile(rootfs_path)) {
         var img_buf: sys.PathBuf = undefined;
-        const img_path = sys.pathZ(&img_buf, "{s}/ubuntu.img", .{base_dir}) catch return error.IoFailed;
+        const img_path = try pathIn(&img_buf, base_dir, "ubuntu.img");
+        try prep.fetchImage();
+        if (isStopped(cfg.stopping)) return error.Cancelled;
+        try prep.convertImage(img_path, rootfs_path);
+        // Now that `rootfs.raw` is durable, reclaim space from the qcow2 archive.
+        unlinkQuiet(img_path);
+    }
+    if (isStopped(cfg.stopping)) return error.Cancelled;
 
-        // Stage 1: Resumable pinned-SHA256 download into `{base_dir}/ubuntu.img`.
-        var urls_buf: [2][]const u8 = undefined;
-        var urls_len: usize = 0;
-        urls_buf[urls_len] = spec.primary_url;
-        urls_len += 1;
-        if (spec.mirror_url) |m| {
-            if (m.len > 0) {
-                urls_buf[urls_len] = m;
-                urls_len += 1;
-            }
-        }
+    // The isolated offline prep boot in `{base_dir}/prep.tmp/`.
+    if (cfg.helper_bin.len == 0 or cfg.kernel_path.len == 0) return error.RuntimeMissing;
+    prep.status(.preparing, 0, 3, "Starting offline Linux setup.");
+    sys.mkdirPrivate(prep_tmp) catch return error.IoFailed;
+    errdefer sys.removeTreeQuiet(gpa, prep_tmp, 4);
 
-        var prog_ctx: ProgressCtx = .{
-            .base_dir = base_dir,
+    const instance = try prep.stageBoot(rootfs_path);
+    const host_key = try prep.boot(&instance);
+    try prep.verifyDisk();
+    try prep.publish(&host_key, disk_path);
+
+    // `FinishCleanup`: remove temporary prep artifacts & intermediate rootfs.raw.
+    cleanupTransientFiles(gpa, base_dir);
+    prep.status(.ready, prep.spec.expected_bytes, prep.spec.expected_bytes, "Base Linux image is ready.");
+}
+
+/// One preparation under way, under `prep.lock`. Its steps are those of `ensureReady`, in order.
+const Prep = struct {
+    gpa: std.mem.Allocator,
+    cfg: *const Config,
+    spec: ImageSpec,
+    base_dir: [:0]const u8,
+    /// `{base_dir}/prep.tmp`: what the prep boot reads and writes, and what is then published.
+    tmp: [:0]const u8,
+
+    const disk_name = "disk.raw";
+    const seed_name = "seed.iso";
+    const host_key_name = "ssh_host_ed25519_key.pub";
+
+    fn status(p: *const Prep, state: StatusState, done: u64, total: u64, message: []const u8) void {
+        writeStatus(p.base_dir, state, done, total, p.spec.display_name, message);
+    }
+
+    /// Says in `status.json` why the preparation failed, and gives `err` back.
+    fn failed(p: *const Prep, err: Error, message: []const u8) Error {
+        p.status(.failed, 0, p.spec.expected_bytes, message);
+        return err;
+    }
+
+    /// Stage 1: the resumable pinned-SHA256 download into `{base_dir}/ubuntu.img`.
+    fn fetchImage(p: *const Prep) Error!void {
+        const spec = &p.spec;
+        const mirror = spec.mirror_url orelse "";
+        const urls = [_][]const u8{ spec.primary_url, mirror };
+        var progress: ProgressCtx = .{
+            .base_dir = p.base_dir,
             .display_name = spec.display_name,
             .expected_bytes = spec.expected_bytes,
             .last_reported = 0,
         };
-        writeStatus(base_dir, .downloading, 0, spec.expected_bytes, spec.display_name, downloading_message);
-
-        download.fetchVerified(gpa, .{
-            .urls = urls_buf[0..urls_len],
+        p.status(.downloading, 0, spec.expected_bytes, downloading_message);
+        download.fetchVerified(p.gpa, .{
+            .urls = urls[0..if (mirror.len > 0) 2 else 1],
             .expected_sha256_hex = spec.sha256_hex,
             .expected_size = spec.expected_bytes,
-            .dir_path = base_dir,
+            .dir_path = p.base_dir,
             .dest_name = "ubuntu.img",
             .part_name = "ubuntu.img.part",
-            .stopping = cfg.stopping,
-            .progress_ctx = &prog_ctx,
+            .stopping = p.cfg.stopping,
+            .progress_ctx = &progress,
             .on_progress = onDownloadProgress,
             .allow_http_loopback = spec.allow_http_loopback,
         }) catch |err| switch (err) {
             error.Offline => {
                 var msg_buf: [320]u8 = undefined;
-                const msg = formatOfflineMessage(&msg_buf, spec);
-                writeStatus(base_dir, .offline, 0, spec.expected_bytes, spec.display_name, msg);
+                p.status(.offline, 0, spec.expected_bytes, formatOfflineMessage(&msg_buf, spec.*));
                 return error.Offline;
             },
-            error.ChecksumMismatch => {
-                writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Downloaded Ubuntu image did not match its pinned SHA-256 checksum and was deleted.");
-                return error.ChecksumMismatch;
-            },
-            error.NoSpace => {
-                writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Not enough free disk space to download the Ubuntu image.");
-                return error.NoSpace;
-            },
+            error.ChecksumMismatch => return p.failed(error.ChecksumMismatch, "Downloaded Ubuntu image did not match its pinned SHA-256 checksum and was deleted."),
+            error.NoSpace => return p.failed(error.NoSpace, "Not enough free disk space to download the Ubuntu image."),
             error.Cancelled => return error.Cancelled,
             error.OutOfMemory => return error.OutOfMemory,
-            error.HttpError, error.IoFailed, error.InvalidConfig => {
-                writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Failed to download the Ubuntu base image.");
-                return error.Offline;
-            },
+            error.HttpError, error.IoFailed, error.InvalidConfig => return p.failed(error.Offline, "Failed to download the Ubuntu base image."),
         };
+    }
 
-        if (isStopped(cfg.stopping)) return error.Cancelled;
-
-        // Stage 2: Pure-Zig qcow2 v3 -> whole-disk ext4 + /etc/fstab patch + verification.
-        var convert_ctx: ProgressCtx = .{
-            .base_dir = base_dir,
-            .display_name = spec.display_name,
+    /// Stage 2: Pure-Zig qcow2 v3 -> whole-disk ext4 + /etc/fstab patch + verification, durable
+    /// at `rootfs_path` once this returns.
+    fn convertImage(p: *const Prep, img_path: [:0]const u8, rootfs_path: [:0]const u8) Error!void {
+        var progress: ProgressCtx = .{
+            .base_dir = p.base_dir,
+            .display_name = p.spec.display_name,
             .expected_bytes = 0,
             .last_reported = 0,
         };
-        writeStatus(base_dir, .converting, 0, 0, spec.display_name, "Converting Ubuntu image to whole-disk ext4.");
-        var rootfs_part_buf: sys.PathBuf = undefined;
-        const rootfs_part = sys.pathZ(&rootfs_part_buf, "{s}/rootfs.raw.part", .{base_dir}) catch return error.IoFailed;
-        _ = storage.diskprep.convertUbuntuQcow2WithProgress(gpa, img_path, rootfs_part, .{
-            .ctx = &convert_ctx,
+        p.status(.converting, 0, 0, converting_message);
+        var part_buf: sys.PathBuf = undefined;
+        const part = try pathIn(&part_buf, p.base_dir, "rootfs.raw.part");
+        errdefer unlinkQuiet(part);
+        _ = storage.diskprep.convertUbuntuQcow2WithProgress(p.gpa, img_path, part, .{
+            .ctx = &progress,
             .on_progress = onConvertProgress,
-        }) catch |err| {
-            unlinkQuiet(rootfs_part);
-            return switch (err) {
-                error.NoSpace => error.NoSpace,
-                error.OutOfMemory => error.OutOfMemory,
-                error.Refused => blk: {
-                    writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Ubuntu image failed whole-disk ext4 conversion checks.");
-                    break :blk error.ImageRefused;
+        }) catch |err| return switch (err) {
+            error.NoSpace => error.NoSpace,
+            error.OutOfMemory => error.OutOfMemory,
+            error.Refused => p.failed(error.ImageRefused, "Ubuntu image failed whole-disk ext4 conversion checks."),
+            error.IoFailed => error.IoFailed,
+        };
+        sys.rename(part, rootfs_path) catch return error.IoFailed;
+        sys.flushDir(p.base_dir) catch return error.IoFailed;
+    }
+
+    /// The name of one prep boot: cloud-init's instance id, and its sockets' folder.
+    const Instance = [16]u8;
+
+    /// Puts in `prep.tmp/` what the prep boot takes: the machine's key pair, a copy of the rootfs
+    /// grown to its full size, and the seed that sets the computer up.
+    fn stageBoot(p: *const Prep, rootfs_path: [:0]const u8) Error!Instance {
+        const gpa = p.gpa;
+        // The machine's own Ed25519 SSH keypair: the one it has, which other machines may have
+        // let in, or a new one for a machine that has none.
+        var keypair = (ssh.clients.identity(gpa, p.base_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        }) orelse (ssh.keygen.generate(gpa, ssh.keygen.comment_default) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EntropyFailed, error.IdentityElement => return error.PrepFailed,
+        });
+        defer keypair.deinit(gpa);
+
+        // The keys of the other machines the user let in. A list that does not read lets no one in
+        // by guesswork: the image is not prepared.
+        const client_keys = ssh.clients.authorized(gpa, p.base_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged, error.Untrusted, error.ReadFailed, error.NameTooLong => return p.failed(error.PrepFailed, "authorized_clients.pub beside the base image is not a list of SSH keys that only you can write."),
+        };
+        defer gpa.free(client_keys);
+
+        // The server's OpenSSH user CA (`user_ca` + `user_ca.pub`), created once under `prep.lock`
+        // and never overwritten; its public key is trusted by every computer built from this image.
+        var user_ca = ssh.cert.ensureCaInBaseLocked(gpa, p.base_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Busy, error.Damaged, error.Untrusted, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => return p.failed(error.PrepFailed, "user_ca beside the base image is damaged or could not be created."),
+        };
+        defer user_ca.deinit(gpa);
+
+        var buf: sys.PathBuf = undefined;
+        try writePrivateFileFlushed(try pathIn(&buf, p.tmp, ssh.clients.identity_name), keypair.private_pem, 0o600);
+        try writePrivateFileFlushed(try pathIn(&buf, p.tmp, ssh.clients.public_name), keypair.public_line, 0o644);
+
+        // Clone/copy `rootfs.raw` -> `prep.tmp/disk.raw` and grow sparsely to `prepared_disk_bytes`.
+        const disk = try pathIn(&buf, p.tmp, disk_name);
+        try cloneOrCopyFile(rootfs_path, disk);
+        if (p.spec.prepared_disk_bytes > 0) try growSparseIfSmaller(disk, p.spec.prepared_disk_bytes);
+
+        // Build pure-Zig `cidata` cloud-init ISO embedding `guest-setup.sh` + layout check.
+        var raw: [@sizeOf(Instance) / 2]u8 = undefined;
+        sys.randomBytes(&raw) catch return error.PrepFailed;
+        const instance: Instance = std.fmt.bytesToHex(raw, .lower);
+        const iso = seedIso(gpa, &instance, keypair.public_line, client_keys, user_ca.public_line) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidName, error.InvalidInput => return error.PrepFailed,
+        };
+        defer gpa.free(iso);
+        try writePrivateFileFlushed(try pathIn(&buf, p.tmp, seed_name), iso, 0o600);
+        return instance;
+    }
+
+    /// Stage 3: boots what `stageBoot` staged, waits until its setup is done, and shuts it down
+    /// cleanly. Returns the host key the computer made for itself.
+    fn boot(p: *const Prep, instance: *const Instance) Error!ssh.hostkey.Key {
+        const cfg = p.cfg;
+        // Place transient Unix sockets in a short `/tmp/ravine-prep-<hex>/` dir so paths always fit
+        // macOS's 104-byte sockaddr_un.sun_path limit even when `$HOME` is long.
+        var sock_dir_buf: sys.PathBuf = undefined;
+        const sock_dir = sys.pathZ(&sock_dir_buf, "/tmp/ravine-prep-{s}", .{instance}) catch return error.IoFailed;
+        sys.mkdirExclusive(sock_dir) catch return error.IoFailed;
+        defer sys.removeTreeQuiet(p.gpa, sock_dir, 2);
+
+        var ssh_sock_buf: sys.PathBuf = undefined;
+        const ssh_sock = try pathIn(&ssh_sock_buf, sock_dir, "ssh.sock");
+        var ctl_sock_buf: sys.PathBuf = undefined;
+        const ctl_sock = try pathIn(&ctl_sock_buf, sock_dir, "ctl.sock");
+        var disk_buf: sys.PathBuf = undefined;
+        var seed_buf: sys.PathBuf = undefined;
+        var log_buf: sys.PathBuf = undefined;
+        var default_runner: PosixPrepRunner = .{};
+        const runner = cfg.prep_runner orelse default_runner.runner();
+        const child = try runner.spawn(.{
+            .helper_bin = cfg.helper_bin,
+            .kernel_path = cfg.kernel_path,
+            .libkrun_path = cfg.libkrun_path,
+            .disk_path = try pathIn(&disk_buf, p.tmp, disk_name),
+            .seed_path = try pathIn(&seed_buf, p.tmp, seed_name),
+            .ssh_sock = ssh_sock,
+            .ctl_sock = ctl_sock,
+            .log_path = try pathIn(&log_buf, p.base_dir, "prep.log"),
+        });
+        var child_reaped = false;
+        defer if (!child_reaped) child.killAndWait();
+
+        // Poll `ssh.sock` until guest `runcmd` finishes `guest-setup.sh` + layout check and starts sshd.
+        var host_key: ssh.hostkey.Key = undefined;
+        const boot_deadline = socket.Deadline.afterMs(cfg.prep_timeout_ms) catch null;
+        while (true) {
+            if (deadlinePassed(boot_deadline)) return p.failed(error.PrepFailed, "Timed out waiting for offline base-image preparation.");
+            if (isStopped(cfg.stopping)) return error.Cancelled;
+            switch (child.poll()) {
+                .running => {},
+                .exited_ok, .exited_failed => {
+                    child_reaped = true;
+                    return p.failed(error.PrepFailed, "Offline base-image prep helper exited before setup completed.");
                 },
-                error.IoFailed => error.IoFailed,
-            };
-        };
-        sys.rename(rootfs_part, rootfs_path) catch {
-            unlinkQuiet(rootfs_part);
-            return error.IoFailed;
-        };
-        sys.flushDir(base_dir) catch return error.IoFailed;
-        // Now that `rootfs.raw` is durable, reclaim space from the qcow2 archive.
-        unlinkQuiet(img_path);
-    }
-
-    if (isStopped(cfg.stopping)) return error.Cancelled;
-
-    // Stage 3: Isolated offline prep boot in `{base_dir}/prep.tmp/`.
-    if (cfg.helper_bin.len == 0 or cfg.kernel_path.len == 0) return error.RuntimeMissing;
-    writeStatus(base_dir, .preparing, 0, 3, spec.display_name, "Starting offline Linux setup.");
-
-    sys.mkdirPrivate(prep_tmp) catch return error.IoFailed;
-    errdefer sys.removeTreeQuiet(gpa, prep_tmp, 4);
-
-    // The machine's own Ed25519 SSH keypair, staged inside `prep.tmp/`: the one it has, which
-    // other machines may have let in, or a new one for a machine that has none.
-    var keypair = (ssh.clients.identity(gpa, base_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    }) orelse (ssh.keygen.generate(gpa, ssh.keygen.comment_default) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EntropyFailed, error.IdentityElement => return error.PrepFailed,
-    });
-    defer keypair.deinit(gpa);
-
-    // The keys of the other machines the user let in. A list that does not read lets no one in
-    // by guesswork: the image is not prepared.
-    const client_keys = ssh.clients.authorized(gpa, base_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Damaged, error.Untrusted, error.ReadFailed, error.NameTooLong => {
-            writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "authorized_clients.pub beside the base image is not a list of SSH keys that only you can write.");
-            return error.PrepFailed;
-        },
-    };
-    defer gpa.free(client_keys);
-
-    // The server's OpenSSH user CA (`user_ca` + `user_ca.pub`), created once under `prep.lock`
-    // and never overwritten; its public key is trusted by every computer built from this image.
-    var user_ca = ssh.cert.ensureCaInBaseLocked(gpa, base_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Busy, error.Damaged, error.Untrusted, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => {
-            writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "user_ca beside the base image is damaged or could not be created.");
-            return error.PrepFailed;
-        },
-    };
-    defer user_ca.deinit(gpa);
-
-    var prep_priv_buf: sys.PathBuf = undefined;
-    const prep_priv = sys.pathZ(&prep_priv_buf, "{s}/id_ed25519", .{prep_tmp}) catch return error.IoFailed;
-    var prep_pub_buf: sys.PathBuf = undefined;
-    const prep_pub = sys.pathZ(&prep_pub_buf, "{s}/id_ed25519.pub", .{prep_tmp}) catch return error.IoFailed;
-    try writePrivateFileFlushed(prep_priv, keypair.private_pem, 0o600);
-    try writePrivateFileFlushed(prep_pub, keypair.public_line, 0o644);
-
-    // Clone/copy `rootfs.raw` -> `prep.tmp/disk.raw` and grow sparsely to `prepared_disk_bytes`.
-    var prep_disk_buf: sys.PathBuf = undefined;
-    const prep_disk = sys.pathZ(&prep_disk_buf, "{s}/disk.raw", .{prep_tmp}) catch return error.IoFailed;
-    try cloneOrCopyFile(rootfs_path, prep_disk);
-    if (spec.prepared_disk_bytes > 0) {
-        try growSparseIfSmaller(prep_disk, spec.prepared_disk_bytes);
-    }
-
-    // Build pure-Zig `cidata` cloud-init ISO embedding `guest-setup.sh` + layout check.
-    var inst_rnd: [8]u8 = undefined;
-    sys.randomBytes(&inst_rnd) catch return error.PrepFailed;
-    var inst_hex_buf: [16]u8 = undefined;
-    const inst_hex = formatHex8(&inst_hex_buf, inst_rnd);
-
-    const user_data = seed_iso.buildPrepUserData(gpa, keypair.public_line, client_keys, user_ca.public_line) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidName, error.InvalidInput => return error.PrepFailed,
-    };
-    defer gpa.free(user_data);
-    const meta_data = seed_iso.buildPrepMetaData(gpa, inst_hex) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidName, error.InvalidInput => return error.PrepFailed,
-    };
-    defer gpa.free(meta_data);
-    const iso_bytes = seed_iso.buildCidIso(gpa, user_data, meta_data) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidName, error.InvalidInput => return error.PrepFailed,
-    };
-    defer gpa.free(iso_bytes);
-
-    var prep_seed_buf: sys.PathBuf = undefined;
-    const prep_seed = sys.pathZ(&prep_seed_buf, "{s}/seed.iso", .{prep_tmp}) catch return error.IoFailed;
-    try writePrivateFileFlushed(prep_seed, iso_bytes, 0o600);
-
-    // Place transient Unix sockets in a short `/tmp/ravine-prep-<hex>/` dir so paths always fit
-    // macOS's 104-byte sockaddr_un.sun_path limit even when `$HOME` is long.
-    var sock_dir_buf: sys.PathBuf = undefined;
-    const sock_dir = sys.pathZ(&sock_dir_buf, "/tmp/ravine-prep-{s}", .{inst_hex}) catch return error.IoFailed;
-    sys.mkdirExclusive(sock_dir) catch return error.IoFailed;
-    defer sys.removeTreeQuiet(gpa, sock_dir, 2);
-
-    var ssh_sock_buf: sys.PathBuf = undefined;
-    const ssh_sock = sys.pathZ(&ssh_sock_buf, "{s}/ssh.sock", .{sock_dir}) catch return error.IoFailed;
-    var ctl_sock_buf: sys.PathBuf = undefined;
-    const ctl_sock = sys.pathZ(&ctl_sock_buf, "{s}/ctl.sock", .{sock_dir}) catch return error.IoFailed;
-    var prep_log_buf: sys.PathBuf = undefined;
-    const prep_log = sys.pathZ(&prep_log_buf, "{s}/prep.log", .{base_dir}) catch return error.IoFailed;
-
-    var default_runner: PosixPrepRunner = .{};
-    const runner = cfg.prep_runner orelse default_runner.runner();
-    const child = try runner.spawn(.{
-        .helper_bin = cfg.helper_bin,
-        .kernel_path = cfg.kernel_path,
-        .libkrun_path = cfg.libkrun_path,
-        .disk_path = prep_disk,
-        .seed_path = prep_seed,
-        .ssh_sock = ssh_sock,
-        .ctl_sock = ctl_sock,
-        .log_path = prep_log,
-    });
-    var child_reaped = false;
-    defer if (!child_reaped) child.killAndWait();
-
-    // Poll `ssh.sock` until guest `runcmd` finishes `guest-setup.sh` + layout check and starts sshd.
-    var host_key: ssh.hostkey.Key = undefined;
-    const boot_deadline = socket.Deadline.afterMs(cfg.prep_timeout_ms) catch null;
-    var got_key = false;
-    while (!deadlinePassed(boot_deadline)) {
-        if (isStopped(cfg.stopping)) return error.Cancelled;
-        switch (child.poll()) {
-            .running => {},
-            .exited_ok, .exited_failed => {
-                child_reaped = true;
-                writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Offline base-image prep helper exited before setup completed.");
-                return error.PrepFailed;
-            },
+            }
+            if (ssh.hostkey.peekHostKey(ssh_sock, 1000, &host_key)) |_| break else |err| switch (err) {
+                error.Unreachable, error.TimedOut, error.Protocol, error.NoCommonAlgorithm, error.BadKey => {},
+            }
+            sys.sleepMs(cfg.poll_ms);
         }
-        if (ssh.hostkey.peekHostKey(ssh_sock, 1000, &host_key)) |_| {
-            got_key = true;
-            break;
-        } else |err| switch (err) {
-            error.Unreachable, error.TimedOut, error.Protocol, error.NoCommonAlgorithm, error.BadKey => {},
-        }
-        sys.sleepMs(cfg.poll_ms);
-    }
-    if (!got_key) {
-        writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Timed out waiting for offline base-image preparation.");
-        return error.PrepFailed;
-    }
 
-    // Request clean ACPI/GPIO guest shutdown over `ctl.sock` (`SendShutdown`).
-    writeStatus(base_dir, .preparing, 1, 3, spec.display_name, "Shutting down offline setup VM.");
-    try sendShutdownLine(ctl_sock);
+        // Request clean ACPI/GPIO guest shutdown over `ctl.sock` (`SendShutdown`).
+        p.status(.preparing, 1, 3, "Shutting down offline setup VM.");
+        try sendShutdownLine(ctl_sock);
 
-    // Wait for `ravine-helper` to exit 0 after guest cleanly unmounts ext4 (`HelperCleanExit`).
-    const stop_deadline = socket.Deadline.afterMs(cfg.shutdown_timeout_ms) catch null;
-    var stopped_ok = false;
-    while (!deadlinePassed(stop_deadline)) {
-        switch (child.poll()) {
+        // Wait for `ravine-helper` to exit 0 after guest cleanly unmounts ext4 (`HelperCleanExit`).
+        const stop_deadline = socket.Deadline.afterMs(cfg.shutdown_timeout_ms) catch null;
+        while (!deadlinePassed(stop_deadline)) switch (child.poll()) {
             .running => sys.sleepMs(cfg.poll_ms),
             .exited_ok => {
                 child_reaped = true;
-                stopped_ok = true;
-                break;
+                return host_key;
             },
             .exited_failed => {
                 child_reaped = true;
-                writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Offline prep helper failed during shutdown.");
-                return error.PrepFailed;
+                return p.failed(error.PrepFailed, "Offline prep helper failed during shutdown.");
             },
-        }
-    }
-    if (!stopped_ok) {
-        writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "Timed out waiting for offline prep helper to shut down.");
-        return error.PrepFailed;
+        };
+        return p.failed(error.PrepFailed, "Timed out waiting for offline prep helper to shut down.");
     }
 
-    // Verify clean whole-disk ext4 (no dirty journal, no MBR/GPT) and setup marker.
-    writeStatus(base_dir, .preparing, 2, 3, spec.display_name, "Checking whole-disk ext4 image.");
-    {
-        const check_fd = sys.open(prep_disk, .read) catch return error.IoFailed;
-        defer sys.close(check_fd);
-        _ = storage.diskprep.checkWholeDiskExt4(gpa, check_fd) catch |err| switch (err) {
+    /// Verifies the prepared disk: clean whole-disk ext4 (no dirty journal, no MBR/GPT) that holds
+    /// the setup's marker. It is durable once this returns.
+    fn verifyDisk(p: *const Prep) Error!void {
+        p.status(.preparing, 2, 3, "Checking whole-disk ext4 image.");
+        var buf: sys.PathBuf = undefined;
+        const fd = sys.open(try pathIn(&buf, p.tmp, disk_name), .read) catch return error.IoFailed;
+        defer sys.close(fd);
+        _ = storage.diskprep.checkWholeDiskExt4(p.gpa, fd) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoSpace => return error.NoSpace,
             error.Refused, error.IoFailed => return error.ImageRefused,
         };
-        if (cfg.require_cloud_disabled) {
-            const has_marker = storage.diskprep.hasRegularFile(gpa, check_fd, "/etc/cloud/cloud-init.disabled") catch return error.ImageRefused;
+        if (p.cfg.require_cloud_disabled) {
+            const has_marker = storage.diskprep.hasRegularFile(p.gpa, fd, "/etc/cloud/cloud-init.disabled") catch return error.ImageRefused;
             if (!has_marker) return error.ImageRefused;
         }
         // What the helper wrote of the disk is durable before the disk is given its name.
-        cfg.s.flush(check_fd) catch return error.IoFailed;
+        p.cfg.s.flush(fd) catch return error.IoFailed;
     }
 
-    // Write pinned `ssh_host_ed25519_key.pub` into `prep.tmp/` and flush.
-    var host_pub_line_buf: [ssh.hostkey.pubkey_line_max_len]u8 = undefined;
-    const host_pub_line = ssh.hostkey.publicKeyLine(&host_pub_line_buf, &host_key) orelse return error.PrepFailed;
-    var prep_host_pub_buf: sys.PathBuf = undefined;
-    const prep_host_pub = sys.pathZ(&prep_host_pub_buf, "{s}/ssh_host_ed25519_key.pub", .{prep_tmp}) catch return error.IoFailed;
-    try writePrivateFileFlushed(prep_host_pub, host_pub_line, 0o644);
+    /// Stage 4: Atomic ordered publish (EXACT TLA+ order: `PublishKeys` -> flushDir ->
+    /// `PublishDisk` -> flushDir). Once `disk.raw` lands, matching keys are already durable.
+    fn publish(p: *const Prep, host_key: *const ssh.hostkey.Key, disk_path: [:0]const u8) Error!void {
+        const s = p.cfg.s;
+        var from_buf: sys.PathBuf = undefined;
+        var to_buf: sys.PathBuf = undefined;
+        var line_buf: [ssh.hostkey.pubkey_line_max_len]u8 = undefined;
+        const line = ssh.hostkey.publicKeyLine(&line_buf, host_key) orelse return error.PrepFailed;
+        try writePrivateFileFlushed(try pathIn(&from_buf, p.tmp, host_key_name), line, 0o644);
 
-    // Stage 4: Atomic ordered publish (EXACT TLA+ order: `PublishKeys` -> flushDir -> `PublishDisk` -> flushDir).
-    var base_priv_buf: sys.PathBuf = undefined;
-    const base_priv = sys.pathZ(&base_priv_buf, "{s}/id_ed25519", .{base_dir}) catch return error.IoFailed;
-    var base_pub_buf: sys.PathBuf = undefined;
-    const base_pub = sys.pathZ(&base_pub_buf, "{s}/id_ed25519.pub", .{base_dir}) catch return error.IoFailed;
-    var base_host_pub_buf: sys.PathBuf = undefined;
-    const base_host_pub = sys.pathZ(&base_host_pub_buf, "{s}/ssh_host_ed25519_key.pub", .{base_dir}) catch return error.IoFailed;
+        for ([_][]const u8{ ssh.clients.identity_name, ssh.clients.public_name, host_key_name }) |name| {
+            s.rename(try pathIn(&from_buf, p.tmp, name), try pathIn(&to_buf, p.base_dir, name)) catch return error.IoFailed;
+        }
+        s.flushDir(p.base_dir) catch return error.IoFailed;
+        s.rename(try pathIn(&from_buf, p.tmp, disk_name), disk_path) catch return error.IoFailed;
+        s.flushDir(p.base_dir) catch return error.IoFailed;
+    }
+};
 
-    cfg.s.rename(prep_priv, base_priv) catch return error.IoFailed;
-    cfg.s.rename(prep_pub, base_pub) catch return error.IoFailed;
-    cfg.s.rename(prep_host_pub, base_host_pub) catch return error.IoFailed;
-    cfg.s.flushDir(base_dir) catch return error.IoFailed;
+/// The `cidata` volume of prep boot `instance`, which lets in the machine's key and
+/// `client_keys` and trusts the user CA `ca_line`.
+fn seedIso(gpa: std.mem.Allocator, instance: []const u8, public_line: []const u8, client_keys: []const u8, ca_line: []const u8) seed_iso.Error![]u8 {
+    const user_data = try seed_iso.buildPrepUserData(gpa, public_line, client_keys, ca_line);
+    defer gpa.free(user_data);
+    const meta_data = try seed_iso.buildPrepMetaData(gpa, instance);
+    defer gpa.free(meta_data);
+    return seed_iso.buildCidIso(gpa, user_data, meta_data);
+}
 
-    // Atomic commit point (`PublishDisk`): once `disk.raw` lands, matching keys are already durable.
-    cfg.s.rename(prep_disk, disk_path) catch return error.IoFailed;
-    cfg.s.flushDir(base_dir) catch return error.IoFailed;
-
-    // `FinishCleanup`: remove temporary prep artifacts & intermediate rootfs.raw.
-    cleanupTransientFiles(gpa, base_dir);
-    writeStatus(base_dir, .ready, spec.expected_bytes, spec.expected_bytes, spec.display_name, "Base Linux image is ready.");
+fn pathIn(buf: *sys.PathBuf, dir: []const u8, name: []const u8) error{IoFailed}![:0]const u8 {
+    return sys.pathZ(buf, "{s}/{s}", .{ dir, name }) catch error.IoFailed;
 }
 
 /// Formats a plain-English offline diagnostic naming what needs downloading and how large it is.
@@ -614,30 +597,21 @@ fn onConvertProgress(raw_ctx: ?*anyopaque, converted: u64, total: u64) void {
     // Throttle status writes to every ~16 MiB (or start/completion).
     if (converted != 0 and converted != total and converted < ctx.last_reported + 16 * 1024 * 1024) return;
     ctx.last_reported = converted;
-    writeStatus(ctx.base_dir, .converting, converted, total, ctx.display_name, "Converting Ubuntu image to whole-disk ext4.");
+    writeStatus(ctx.base_dir, .converting, converted, total, ctx.display_name, converting_message);
 }
 
 fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, total: u64, image_name: []const u8, message: []const u8) void {
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     var jw: io.json.Stringify = .{ .writer = &w };
-    const ok = blk: {
-        jw.beginObject() catch break :blk false;
-        jw.objectField("state") catch break :blk false;
-        jw.write(@tagName(state)) catch break :blk false;
-        jw.objectField("downloaded_bytes") catch break :blk false;
-        jw.write(downloaded) catch break :blk false;
-        jw.objectField("total_bytes") catch break :blk false;
-        jw.write(total) catch break :blk false;
-        jw.objectField("image") catch break :blk false;
-        jw.write(image_name) catch break :blk false;
-        jw.objectField("message") catch break :blk false;
-        jw.write(message) catch break :blk false;
-        jw.endObject() catch break :blk false;
-        w.writeAll("\n") catch break :blk false;
-        break :blk true;
-    };
-    if (!ok) return;
+    jw.write(.{
+        .state = @tagName(state),
+        .downloaded_bytes = downloaded,
+        .total_bytes = total,
+        .image = image_name,
+        .message = message,
+    }) catch return;
+    w.writeByte('\n') catch return;
     switch (state) {
         // Terminal states are written once and kept crash-safe via full atomic flush.
         .ready, .offline, .failed => {
@@ -725,15 +699,13 @@ fn sendShutdownLine(ctl_sock: [:0]const u8) Error!void {
 }
 
 fn cleanupTransientFiles(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
-    var prep_buf: sys.PathBuf = undefined;
-    if (sys.pathZ(&prep_buf, "{s}/prep.tmp", .{base_dir})) |p| sys.removeTreeQuiet(gpa, p, 4) else |err| switch (err) {
-        error.NameTooLong => {},
+    var buf: sys.PathBuf = undefined;
+    // A path too long to name is one nothing was made at.
+    if (pathIn(&buf, base_dir, "prep.tmp")) |p| sys.removeTreeQuiet(gpa, p, 4) else |err| switch (err) {
+        error.IoFailed => {},
     }
     for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log", "status.json.tmp" }) |name| {
-        var b: sys.PathBuf = undefined;
-        if (sys.pathZ(&b, "{s}/{s}", .{ base_dir, name })) |p| unlinkQuiet(p) else |err| switch (err) {
-            error.NameTooLong => {},
-        }
+        unlinkQuiet(pathIn(&buf, base_dir, name) catch continue);
     }
 }
 
@@ -741,15 +713,6 @@ fn unlinkQuiet(path: [:0]const u8) void {
     sys.unlink(path) catch |err| switch (err) {
         error.WriteFailed => {},
     };
-}
-
-fn formatHex8(out: *[16]u8, bytes: [8]u8) []const u8 {
-    const hex = "0123456789abcdef";
-    for (bytes, 0..) |b, i| {
-        out[i * 2] = hex[b >> 4];
-        out[i * 2 + 1] = hex[b & 0x0f];
-    }
-    return out;
 }
 
 fn isStopped(stopping: ?*const std.atomic.Value(bool)) bool {
@@ -1265,15 +1228,9 @@ const LocalHttpFixture = struct {
 };
 
 fn sha256Hex(bytes: []const u8) [download.sha256_hex_len]u8 {
-    var d: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &d, .{});
-    const hex = "0123456789abcdef";
-    var out: [64]u8 = undefined;
-    for (d, 0..) |b, i| {
-        out[i * 2] = hex[b >> 4];
-        out[i * 2 + 1] = hex[b & 0x0f];
-    }
-    return out;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 /// The real machine, with what puts a prepared disk in place written down in order: each file
