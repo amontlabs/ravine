@@ -559,8 +559,8 @@ struct OverviewTimeRange: Equatable, Sendable {
         }
     }
 
-    /// The marks of the axis, at least 70pt apart, on whole steps of `calendar`'s own clock and
-    /// days. A mark at the start of a day is written as its date (`7 Dec`), one on a month as the
+    /// The marks of the axis, at least 70pt apart but where the clock is put forward between two, on
+    /// whole steps of `calendar`'s own clock and days. A mark at the start of a day is written as its date (`7 Dec`), one on a month as the
     /// month, and the first of a year with its year; every other as `HH:MM`.
     func ticks(width: CGFloat, calendar: Calendar = .current) -> [Tick] {
         let usable = Double(max(1, width - Self.leftMargin - Self.rightMargin))
@@ -585,19 +585,24 @@ struct OverviewTimeRange: Equatable, Sendable {
         switch step {
         case .minutes(let n) where n <= 60:
             let stepSeconds = Double(n) * 60
-            let offset = Double(calendar.timeZone.secondsFromGMT(for: start))
-            var tick = Date(
-                timeIntervalSince1970: ((start.timeIntervalSince1970 + offset) / stepSeconds).rounded(.up) * stepSeconds - offset)
+            /// The first moment from `date` that is a whole step of the clock on the wall.
+            func onStep(_ date: Date) -> Date {
+                let offset = Double(calendar.timeZone.secondsFromGMT(for: date))
+                return Date(timeIntervalSince1970: ((date.timeIntervalSince1970 + offset) / stepSeconds).rounded(.up) * stepSeconds - offset)
+            }
+            var tick = onStep(start)
             while add(tick, calendar.startOfDay(for: tick) == tick ? dayText(tick) : Self.clockText(tick, calendar)) {
-                tick += stepSeconds
+                // A clock put forward or back by half an hour leaves the next moment between two steps.
+                tick = onStep(tick + stepSeconds)
             }
         case .minutes(let n):
             var day = calendar.startOfDay(for: start)
             days: while add(day, dayText(day)) {
                 for minute in stride(from: n, to: 1_440, by: n) {
-                    // An hour the clock skips that day has no mark.
+                    // An hour the clock skips that day has no mark: the calendar gives another day's.
                     guard let tick = calendar.date(
-                        bySettingHour: minute / 60, minute: minute % 60, second: 0, of: day, matchingPolicy: .strict)
+                        bySettingHour: minute / 60, minute: minute % 60, second: 0, of: day, matchingPolicy: .strict),
+                        calendar.isDate(tick, inSameDayAs: day)
                     else { continue }
                     guard add(tick, Self.clockText(tick, calendar)) else { break days }
                 }

@@ -77,6 +77,41 @@ import Testing
         #expect(ten.ticks(width: 500, calendar: calendar).map(\.text) == ["2018", "2020", "2022", "2024", "2026"])
     }
 
+    /// Whenever the clock is put forward or back, by an hour or by half of one, the marks go on to
+    /// the end of the axis, each at the time of the wall it says.
+    @Test(arguments: [
+        ("Europe/Paris", 3, 29), ("Europe/Paris", 10, 25), ("America/New_York", 3, 8), ("America/New_York", 11, 1),
+        ("Australia/Lord_Howe", 10, 4), ("Australia/Lord_Howe", 4, 5),
+    ])
+    func theAxisGoesOnPastAChangeOfTheClock(_ zone: String, _ month: Int, _ day: Int) {
+        let calendar = Self.calendar(zone)
+        let start = Self.ns(2026, month, day - 1, 19, in: calendar)
+        for hours: Int64 in [6, 10, 14, 18, 20, 26, 40, 60, 90] {
+            for width: CGFloat in [500, 1000] {
+                let range = OverviewTimeRange(t0Ns: start, t1Ns: start + hours * OverviewTimeRange.hourNs)
+                let ticks = range.ticks(width: width, calendar: calendar)
+                let what = "\(zone) \(day)/\(month), \(hours) h at \(width): \(ticks.map(\.text))"
+                let gaps = zip(ticks, ticks.dropFirst()).map { $1.ns - $0.ns }
+                let step = gaps.sorted()[gaps.count / 2]
+                // One mark is passed over at most.
+                #expect(gaps.allSatisfy { $0 <= 2 * step }, "\(what)")
+                #expect(range.t1Ns - (ticks.last?.ns ?? 0) <= 2 * step, "\(what)")
+                for tick in ticks {
+                    let at = Date(timeIntervalSince1970: Double(tick.ns) / 1e9)
+                    let clock = calendar.dateComponents([.hour, .minute], from: at)
+                    let midnight = calendar.startOfDay(for: at) == at
+                    #expect(tick.text == (midnight ? "\(calendar.component(.day, from: at)) \(WorkbenchFormat.month(calendar.component(.month, from: at)))"
+                        : String(format: "%02d:%02d", clock.hour!, clock.minute!)), "\(what)")
+                    if step >= OverviewTimeRange.hourNs { #expect(clock.minute == 0, "\(what)") }
+                }
+            }
+        }
+        // Two-hour marks: the hour skipped in spring has none, and the next one follows.
+        let night = OverviewTimeRange(t0Ns: start, t1Ns: start + 20 * OverviewTimeRange.hourNs).ticks(width: 1000, calendar: calendar)
+        #expect(night.prefix(3).map(\.text) == ["20:00", "22:00", "\(day) \(WorkbenchFormat.month(month))"])
+        #expect(night.contains { $0.text == "04:00" } && night.contains { $0.text == "14:00" })
+    }
+
     // MARK: Dates
 
     /// A moment of another day says its day, and one of another year its year.
