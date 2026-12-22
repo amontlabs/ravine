@@ -413,7 +413,7 @@ pub const Harness = struct {
         return h.closed;
     }
 
-    /// Runs the loop until a stop is asked for, running each command between two of its turns.
+    /// Runs the loop until a stop is asked for, here or by a client, running each command between two of its turns.
     ///
     /// Each `run` after the first hands the effects still under way to the driver again, as the
     /// engine does after a restart. The mock driver answers them again, and the core ignores an
@@ -424,7 +424,12 @@ pub const Harness = struct {
         while (true) {
             try h.engine.run();
             if (h.stopping.load(.acquire)) return;
-            if (h.takeJob()) |job| h.runJob(job);
+            // No command stopped the loop, so a client did (`stop_engine`), and was told so.
+            const job = h.takeJob() orelse {
+                h.stopping.store(true, .release);
+                return;
+            };
+            h.runJob(job);
             // A stop asked for while the loop was not running is seen here; one asked after this
             // makes the next run return at once.
             if (h.stopping.load(.acquire)) return;
@@ -532,6 +537,8 @@ pub const Harness = struct {
             h.gate.lock();
             defer h.gate.unlock();
             if (h.closed or h.stopping.load(.acquire)) return .stopping;
+            // The last command took its own stop back: one still asked for is a client's.
+            if (h.engine.stop_requested.load(.acquire)) return .stopping;
             h.job = job;
             // Under the gate: the engine is not freed before the gate is let go.
             h.engine.requestStop();
@@ -1090,9 +1097,11 @@ fn expectAnswer(cmds: *Pipe, answers: *Pipe, line: []const u8, want: []const u8)
 const Served = struct {
     h: *Harness,
     result: loop.RunError!void = {},
+    returned: std.atomic.Value(bool) = .init(false),
 
     fn run(s: *Served) void {
         s.result = s.h.serve();
+        s.returned.store(true, .release);
     }
 };
 
@@ -1263,6 +1272,23 @@ test "the harness: a secret's value never reaches the record through a command" 
 
     try rig.expect("stop\n", "ok");
     try rig.finish();
+}
+
+test "the harness: a client that stops the engine stops it, as it stops ravine-engine" {
+    var rig: Rig = undefined;
+    try rig.start("e2e-client-stop", false);
+    // A command first: the loop returns for it, and carries on.
+    try rig.expect("record 999 fact gap {}\n", "err unknown_computer");
+    try testing.expectEqual(api.EngineStopReply.stopping, try rig.cl.stopEngine(false, false));
+    rig.cl.close();
+    const deadline = try io.socket.Deadline.afterMs(10_000);
+    while (!rig.served.returned.load(.acquire) and !deadline.expired()) sys.sleepMs(2);
+    const stopped = rig.served.returned.load(.acquire);
+    if (!stopped) rig.h.requestStop();
+    // A command that comes after is refused, as after any stop.
+    if (stopped) try rig.expect("record 1 fact gap {}\n", "err stopping");
+    try rig.finish();
+    try testing.expect(stopped);
 }
 
 test "the harness: with --exit-on-eof the end of the commands stops the engine" {
