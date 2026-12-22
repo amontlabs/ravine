@@ -131,6 +131,22 @@ test('verifyChecks passes when all Zig, Swift, and JS test references and manife
   });
 });
 
+test('planted fault: a Swift function that no runner runs is not a test', () => {
+  const declared = (source, name = 'theCase') => hasTestDeclaration('a.swift', source, name, `a.swift::${name}`);
+  assert.equal(declared('@Suite struct S {\n    func theCase() {}\n}\n'), false, 'a function with no @Test');
+  assert.equal(declared('@Test func other() {}\nprivate func theCase(_ x: Int) {}\n'), false, 'a helper after a test');
+  for (const source of [
+    '@Test func theCase() {}\n',
+    '    @Test @MainActor\n    func theCase() async throws {}\n',
+    '@Test(arguments: [(1, "a)"), (f(g(2)), "{")])\nfunc theCase(x: Int, y: String) {}\n',
+    '@MainActor @Test("a name", .timeLimit(.minutes(1))) private static func theCase() {}\n',
+  ]) {
+    assert.equal(declared(source), true, source);
+  }
+  assert.equal(declared('@Test("the case") func f() {}\n', 'the case'), true, 'named by its display name');
+  assert.equal(declared('final class S: XCTestCase {\n    func testCase() {}\n}\n', 'testCase'), true);
+});
+
 test('planted fault: commented-out test declaration is rejected', () => {
   const commentedZig = '// test "secret stays out" {}\n';
   assert.equal(hasTestDeclaration('a.zig', commentedZig, 'secret stays out', 'a.zig::secret stays out'), false);

@@ -153,6 +153,24 @@ export function stripComments(source, ext = '') {
 
 const JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.mts']);
 
+// `@Test`, its arguments (parentheses to three deep), then only attributes and modifiers up to
+// `func`.
+const SWIFT_ARGS = String.raw`(?:\s*\((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\))?`;
+const SWIFT_TEST_UP_TO_FUNC = String.raw`@Test\b${SWIFT_ARGS}(?:\s+(?:@\w+${SWIFT_ARGS}|public|private|internal|fileprivate|static|final|nonisolated|mutating|override))*\s+func\s+`;
+
+/**
+ * Whether Swift source declares a test a runner runs: one named by `@Test("...")`, a function
+ * under `@Test`, or a `test...` method beside an `XCTestCase`.
+ * @param {string} clean @param {string} esc the test's name, escaped for a RegExp @param {string} testName
+ */
+function hasSwiftTest(clean, esc, testName) {
+  if (new RegExp(`@Test\\s*\\(\\s*"${esc}"`).test(clean)) return true;
+  // A string among the arguments may hold a parenthesis.
+  const noStrings = clean.replace(/"(?:\\.|[^"\\\n])*"/g, '""');
+  if (new RegExp(`${SWIFT_TEST_UP_TO_FUNC}${esc}\\s*[(<]`).test(noStrings)) return true;
+  return testName.startsWith('test') && /\bXCTestCase\b/.test(noStrings) && new RegExp(`\\bfunc\\s+${esc}\\s*\\(`).test(noStrings);
+}
+
 /** @param {string} ext @param {string} clean @param {string} testName @param {string} fullAt */
 function hasCleanTestDeclaration(ext, clean, testName, fullAt) {
   const esc = escapeRegExp(testName);
@@ -165,7 +183,7 @@ function hasCleanTestDeclaration(ext, clean, testName, fullAt) {
     );
   }
   if (ext === '.swift') {
-    return new RegExp(`@Test\\s*\\(\\s*"${esc}"`).test(clean) || new RegExp(`\\bfunc\\s+${esc}\\s*\\(`).test(clean);
+    return hasSwiftTest(clean, esc, testName);
   }
   if (JS_EXTS.has(ext)) {
     return new RegExp(`\\b(?:test|it)\\s*\\(\\s*['"\`]${esc}['"\`]`).test(clean);
