@@ -139,8 +139,11 @@ public enum AddServerStage: Equatable, Sendable {
     case unreachable(target: String)
     case sending(ServerInstallProgress)
     case failHash(file: String)
-    case failStart(journalCommand: String)
+    /// `detail` is what runs there instead, when the server said it.
+    case failStart(journalCommand: String, detail: String? = nil)
     case failInstall(title: String, detail: String)
+    /// The files are there, and whether their engine runs is not known yet.
+    case installUnknown(title: String, detail: String)
     case live(serverName: String)
 }
 
@@ -336,8 +339,8 @@ public final class FleetStore {
     @ObservationIgnored private var syncDirty: Set<String> = []
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
-    /// The installs of each remote host cut in a row while its files were sent, and how many end in
-    /// a failed update.
+    /// The installs of each remote host in a row that were cut while its files were sent, or whose end
+    /// is not known, and how many end in a failed update.
     @ObservationIgnored private var cutInstalls: [String: Int] = [:]
     private static let cutInstallsMax = 3
     /// How many times each remote host was reached.
@@ -955,6 +958,28 @@ public final class FleetStore {
         }
     }
 
+    /// The words for an install that did not do what it was asked. The library's sentences are of
+    /// "this server": here there can be several.
+    public nonisolated static func installFailureCopy(hostName: String, result: ServerInstallResult) -> (title: String, detail: String) {
+        guard let reason = result.reason, let said = result.detail, let first = said.first else {
+            return installFailureCopy(hostName: hostName, detail: result.detail)
+        }
+        let title = switch reason {
+        case .newerInstalled: "\(hostName) runs a newer Ravine"
+        case .engineUnknown: "Ravine on \(hostName) is left as it is"
+        case .changedMeanwhile: "Ravine on \(hostName) changed meanwhile"
+        case .busy: "Another install is finishing on \(hostName)"
+        case .noFlock: "flock is missing on \(hostName)"
+        case .noSystemd: "systemctl --user does not answer on \(hostName)"
+        case .wrongFiles: "The server files are not of this release"
+        case .wentBack, .noneRuns: "Ravine did not start on \(hostName)"
+        case .stillStarting: "Ravine on \(hostName) is still starting"
+        case .unfinished: "The install on \(hostName) may still be finishing"
+        }
+        let detail = (first.uppercased() + said.dropFirst()).replacingOccurrences(of: "this server", with: hostName)
+        return (title, detail.hasSuffix(".") ? detail : detail + ".")
+    }
+
     private func validateAddInputs(target: String, name: String?, remoteDataDir: String?) -> Result<HostEntry, HostRegistryError> {
         let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1190,11 +1215,22 @@ public final class FleetStore {
             }
         case .hashMismatch: addServerStage = .failHash(file: result.failedFile ?? "unknown")
         case .serviceStartFailed:
-            addServerStage = .failStart(journalCommand: result.journalCommand ?? "journalctl --user -u ravine-engine -n 50 --no-pager")
+            addServerStage = .failStart(
+                journalCommand: result.journalCommand ?? "journalctl --user -u ravine-engine -n 50 --no-pager",
+                detail: result.reason == nil ? nil : Self.installFailureCopy(hostName: resolvedName, result: result).detail)
         case .unreachable: addServerError = result.detail; addServerStage = .unreachable(target: trimmedTarget)
         case .failed:
-            let (title, detail) = Self.installFailureCopy(hostName: resolvedName, detail: result.detail)
-            addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
+            let (title, detail) = Self.installFailureCopy(hostName: resolvedName, result: result)
+            switch result.reason {
+            // Another Mac updated it, or an install that was cut had: this one changed nothing.
+            case .newerInstalled:
+                let newer = now.newer(result.foundVersion)
+                addServerLastCheck = newer; addServerStage = .serverNewer(newer)
+            case .engineUnknown: addServerStage = .leftAsIs(title: title, detail: detail)
+            case .unfinished, .stillStarting: addServerStage = .installUnknown(title: title, detail: detail)
+            case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .wentBack, .noneRuns, nil:
+                addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
+            }
         }
         return addServerStage
     }
@@ -1400,6 +1436,23 @@ public final class FleetStore {
                 updateUnanswered(hostName, fromVersion: check.installedVersion, before: before)
                 return
             }
+        }
+        switch result?.reason {
+        case .newerInstalled:
+            // Another Mac updated it meanwhile, past this one's release: nothing was changed.
+            cutInstalls[hostName] = nil
+            serverUpdateState[host] = .same
+            showUnupdated(hostName, check.newer(result?.foundVersion))
+            return
+        case .unfinished, .stillStarting, .busy, .changedMeanwhile:
+            // It may be done in a while, and the server is asked then. One that never is, is given up on.
+            cutInstalls[hostName, default: 0] += 1
+            if cutInstalls[hostName, default: 0] < Self.cutInstallsMax {
+                updateUnanswered(hostName, fromVersion: check.installedVersion, before: before)
+                checkVersionLater(hostName)
+                return
+            }
+        case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .wentBack, .noneRuns, nil: break
         }
         cutInstalls[hostName] = nil
         if result?.outcome == .ok {

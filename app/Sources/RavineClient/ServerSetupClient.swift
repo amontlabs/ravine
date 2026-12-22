@@ -122,6 +122,15 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     /// person's own and its engine a newer one: nothing is installed over it.
     public var hidesRunningEngine: Bool { serviceActive && !tellsRunningEngine }
 
+    /// This check, of a server that turned out to have the newer release `version`.
+    public func newer(_ version: String?) -> ServerCheckResult {
+        ServerCheckResult(
+            outcome: .newerInstalled, platform: platform, os: os, arch: arch, distro: distro, homeDir: homeDir, dataDir: dataDir,
+            kvmOk: kvmOk, kvmDetail: kvmDetail, cowOk: cowOk, cowDetail: cowDetail, lingerOk: lingerOk, lingerDetail: lingerDetail,
+            installedVersion: version, installedRavinePath: installedRavinePath, serviceActive: serviceActive,
+            libDirExists: libDirExists, installPaths: installPaths, relation: .newer)
+    }
+
     /// Whether the server is known to run an older release than this Mac's, also when it needs root
     /// before it can be updated.
     public var runsOlder: Bool {
@@ -144,16 +153,46 @@ public enum ServerInstallOutcome: String, Codable, Equatable, Sendable {
     case hashMismatch = "hash_mismatch", serviceStartFailed = "service_start_failed"
 }
 
+/// Why an install did not do what it was asked, as `ravine_client.h` names it. Its `detail` says it.
+public enum ServerInstallReason: String, Equatable, Sendable {
+    case busy, unfinished
+    case newerInstalled = "newer_installed", engineUnknown = "engine_unknown", changedMeanwhile = "changed_meanwhile"
+    case noFlock = "no_flock", noSystemd = "no_systemd", wrongFiles = "wrong_files"
+    case wentBack = "went_back", noneRuns = "none_runs", stillStarting = "still_starting"
+}
+
 public struct ServerInstallResult: Equatable, Sendable, Decodable {
     public let outcome: ServerInstallOutcome
     public let remoteRavinePath, remoteDataDir, failedFile, journalCommand, detail: String?
+    public let reason: ServerInstallReason?
+    /// The release the server has instead, when the reason is about one.
+    public let foundVersion: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case outcome, remoteRavinePath, remoteDataDir, failedFile, journalCommand, detail, reason, foundVersion
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            outcome: try c.decode(ServerInstallOutcome.self, forKey: .outcome),
+            remoteRavinePath: try c.decodeIfPresent(String.self, forKey: .remoteRavinePath),
+            remoteDataDir: try c.decodeIfPresent(String.self, forKey: .remoteDataDir),
+            failedFile: try c.decodeIfPresent(String.self, forKey: .failedFile),
+            journalCommand: try c.decodeIfPresent(String.self, forKey: .journalCommand),
+            detail: try c.decodeIfPresent(String.self, forKey: .detail).map(plain),
+            reason: try c.decodeIfPresent(String.self, forKey: .reason).flatMap(ServerInstallReason.init),
+            foundVersion: try c.decodeIfPresent(String.self, forKey: .foundVersion))
+    }
 
     public init(
         outcome: ServerInstallOutcome, remoteRavinePath: String? = nil, remoteDataDir: String? = nil,
-        failedFile: String? = nil, journalCommand: String? = nil, detail: String? = nil
+        failedFile: String? = nil, journalCommand: String? = nil, detail: String? = nil,
+        reason: ServerInstallReason? = nil, foundVersion: String? = nil
     ) {
         self.outcome = outcome; self.remoteRavinePath = remoteRavinePath; self.remoteDataDir = remoteDataDir
         self.failedFile = failedFile; self.journalCommand = journalCommand; self.detail = detail
+        self.reason = reason; self.foundVersion = foundVersion
     }
 }
 

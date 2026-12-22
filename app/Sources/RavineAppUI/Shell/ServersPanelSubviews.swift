@@ -65,10 +65,10 @@ enum OnboardingCopy {
         switch result.outcome {
         case .hashMismatch:
             CopyTemplate.fill(DesignCopy.Onboarding.failHashDetail, ["file": result.failedFile ?? "unknown", "host": hostName])
-        case .serviceStartFailed: "\(DesignCopy.Onboarding.failStartTitle)."
-        case .failed: result.detail.flatMap { detail in
+        case .serviceStartFailed where result.reason == nil: "\(DesignCopy.Onboarding.failStartTitle)."
+        case .failed, .serviceStartFailed: result.detail.flatMap { _ in
             // Some reasons are the script's own words, written to follow others.
-            let said = FleetStore.installFailureCopy(hostName: hostName, detail: detail).detail
+            let said = FleetStore.installFailureCopy(hostName: hostName, result: result).detail
             guard let first = said.first, let last = said.last else { return nil }
             return first.uppercased() + said.dropFirst() + (last == "." ? "" : ".")
         }
@@ -930,7 +930,7 @@ struct AddServerView: View {
         case .target: 0
         case .checking, .planReady, .planRoot, .planInstalled, .versionMismatch, .serverNewer,
              .unsupportedPlatform, .leftAsIs, .unreachable: 1
-        case .sending, .failHash, .failStart, .failInstall: 2
+        case .sending, .failHash, .failStart, .failInstall, .installUnknown: 2
         case .live: 3
         }
     }
@@ -1184,11 +1184,12 @@ struct AddServerView: View {
                         ["file": file, "host": resolvedName])
                 ])
 
-        case .failStart(let journalCmd):
+        case .failStart(let journalCmd, let said):
             planHead(
                 tone: .bad,
                 title: CopyTemplate.fill(DesignCopy.Onboarding.failStartTitle, ["host": resolvedName]),
                 lines: [
+                    said,
                     CopyTemplate.fill(DesignCopy.Onboarding.failStartDetail, ["host": resolvedName]),
                     journalCmd.isEmpty ? fleet.addServerError : nil,
                 ].compactMap { $0 })
@@ -1196,7 +1197,7 @@ struct AddServerView: View {
                 OnboardingCmdBox(command: journalCmd, wrap: true)
             }
 
-        case .leftAsIs(let title, let detail):
+        case .leftAsIs(let title, let detail), .installUnknown(let title, let detail):
             planHead(tone: .amber, title: title, lines: detail.isEmpty ? [] : [detail])
 
         case .failInstall(let title, let detail):
@@ -1262,7 +1263,7 @@ struct AddServerView: View {
                 id: RavineAccessibilityID.panelHostsInstallAndAdd
             ) { startInstall(check: check) }
 
-        case .planRoot, .unreachable, .failStart, .failInstall:
+        case .planRoot, .unreachable, .failStart, .failInstall, .installUnknown:
             planFooter(
                 title: DesignCopy.Onboarding.checkAgain,
                 id: RavineAccessibilityID.panelHostsCheckAgain

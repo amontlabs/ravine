@@ -1655,7 +1655,7 @@ final class FleetHarness {
     /// runs on after one that succeeded.
     private func updating(
         _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false, stays: Bool = false,
-        detail: String? = nil,
+        detail: String? = nil, reason: ServerInstallReason? = nil, foundVersion: String? = nil,
         recheckAfter: Duration = .milliseconds(10), onTry: @escaping @Sendable () -> Void = {},
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
@@ -1696,7 +1696,8 @@ final class FleetHarness {
                     return end
                 }
                 return ServerInstallResult(
-                    outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil, detail: end == .ok ? nil : detail)
+                    outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil, detail: end == .ok ? nil : detail,
+                    reason: end == .ok ? nil : reason, foundVersion: end == .ok ? nil : foundVersion)
             },
             localVersion: "0.2.0", recheckAfter: recheckAfter)
         fleet.start()
@@ -1740,6 +1741,23 @@ final class FleetHarness {
                 try await waitUntil("devbox was asked") { checks() >= 1 }
                 await fleet.updateServer("devbox")
                 #expect(installs() == 0)
+            }
+        }
+
+        // Another Mac was faster than the files: the install says so, having looked once more.
+        for unsupported in [false, true] {
+            try await updating(
+                [older], unsupported: unsupported, ends: [.failed], detail: "the server runs a newer Ravine", reason: .newerInstalled,
+                foundVersion: "0.3.0", recheckAfter: .seconds(60)
+            ) { fleet, _, _, installs in
+                try await waitUntil("devbox is known newer") {
+                    fleet.remoteVersions[devbox] == "0.3.0" && fleet.reachability(of: devbox)
+                        == (unsupported ? .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0") : .live)
+                }
+                #expect(installs() == 1)
+                let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
+                guard case .serverNewer(let shown) = stage else { Issue.record("\(stage)"); return }
+                #expect(shown.installedVersion == "0.3.0" && fleet.remoteHosts.map(\.name) == ["devbox"])
             }
         }
 
@@ -1973,6 +1991,47 @@ final class FleetHarness {
             try await waitUntil("it is asked again") { checks() >= asked + 3 }
             #expect(installs() == 3)
         }
+    }
+
+    /// An install that may still be finishing, or whose engine is still starting, is no failed update
+    /// either: the server is asked again, a few times, and then the reason is said.
+    @Test func anInstallWhoseEndIsNotKnownIsAskedAboutAgain() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        for reason in [ServerInstallReason.unfinished, .stillStarting, .busy, .changedMeanwhile] {
+            try await updating([older], unsupported: true, ends: [.failed, .failed, .ok], detail: "x", reason: reason) { fleet, _, _, installs in
+                try await waitUntil("devbox updated and live, after \(reason)") {
+                    #expect(fleet.reachability(of: devbox).badge() != "Update failed")
+                    return fleet.reachability(of: devbox) == .live
+                }
+                #expect(installs() == 3)
+            }
+        }
+        let said = "Ravine 0.2.0 is on this server and its engine started, but it does not answer yet. Check again in a few minutes."
+        try await updating([older], unsupported: true, ends: [.failed], detail: said, reason: .stillStarting) { fleet, _, checks, installs in
+            let why = ServerInstallResult(outcome: .failed, detail: said, reason: .stillStarting)
+            try await waitUntil("the reason is said") {
+                fleet.reachability(of: devbox) == .updateFailed(from: "0.1.0", to: "0.2.0", why: why)
+            }
+            let asked = checks()
+            try await waitUntil("it is asked again") { checks() >= asked + 3 }
+            #expect(installs() == 3)
+            #expect(OnboardingCopy.updateFailedNote(hostName: "devbox", from: "0.1.0", to: "0.2.0", why: why)
+                == "Ravine on devbox could not be updated (0.1.0 → 0.2.0). Ravine 0.2.0 is on devbox and its engine started, "
+                + "but it does not answer yet. Check again in a few minutes. It is tried again when you open Ravine again. ssh still works.")
+            // Add server says so too, and offers to look again.
+            let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
+            #expect(stage == .installUnknown(
+                title: "Ravine on gpu-box is still starting",
+                detail: said.replacingOccurrences(of: "this server", with: "gpu-box")))
+            #expect(AddServerView.step(of: stage) == 2)
+        }
+        // The other reasons have words of their own, and the one of an unknown end does not say "failed".
+        let unfinished = FleetStore.installFailureCopy(hostName: "devbox", result: ServerInstallResult(
+            outcome: .failed, detail: "the server stopped answering", reason: .unfinished))
+        #expect(unfinished.title == "The install on devbox may still be finishing" && unfinished.detail == "The server stopped answering.")
+        #expect(OnboardingCopy.installFailure(ServerInstallResult(
+            outcome: .serviceStartFailed, detail: "Ravine 0.2.0 did not start on this server, so 0.1.4 runs there again.", reason: .wentBack), hostName: "devbox")
+            == "Ravine 0.2.0 did not start on devbox, so 0.1.4 runs there again.")
     }
 
     /// An older server that could not be updated says that, at every later try too: updating this
