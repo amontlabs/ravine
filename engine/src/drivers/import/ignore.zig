@@ -333,7 +333,7 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                         p += 1;
                         if (p >= p_all.len) return .abort_all;
                         p_ch = p_all[p];
-                        if (sameChar(t_ch, p_ch, fold)) matched = true;
+                        if (t_ch == p_ch) matched = true;
                     } else if (p_ch == '-' and prev_ch != 0 and p + 1 < p_all.len and p_all[p + 1] != ']') {
                         p += 1;
                         p_ch = p_all[p];
@@ -368,7 +368,7 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                             }
                             p_ch = 0;
                         }
-                    } else if (sameChar(t_ch, p_ch, fold)) {
+                    } else if (t_ch == p_ch) {
                         matched = true;
                     }
                     prev_ch = p_ch;
@@ -382,7 +382,8 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
             },
             '\\' => {
                 p += 1;
-                if (p >= p_all.len or !sameChar(t_ch, p_all[p], fold)) return .no_match;
+                // The byte after `\` is compared as it is written, never folded, as Git does.
+                if (p >= p_all.len or t_ch != p_all[p]) return .no_match;
                 continue;
             },
             else => {
@@ -392,11 +393,6 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
         }
     }
     return if (t < t_all.len) .no_match else .match;
-}
-
-fn sameChar(t_lowered: u8, p_raw: u8, fold: bool) bool {
-    const p_ch = if (fold and std.ascii.isUpper(p_raw)) lower(p_raw) else p_raw;
-    return t_lowered == p_ch;
 }
 
 fn isMatch(w: Wild) bool {
@@ -473,16 +469,16 @@ test "wildmatch: stars, sets, escapes and double stars as Git reads them" {
     }
     try testing.expect(wildmatch("FOO*", "foobar", true, true));
     try testing.expect(!wildmatch("FOO*", "foobar", true, false));
-    // Case-folding in bracket sets `[AB]`, escaped bracket chars `[\A]`, and `\A` escapes.
-    try testing.expect(wildmatch("[AB]", "a", true, true));
-    try testing.expect(wildmatch("[AB]", "B", true, true));
-    try testing.expect(!wildmatch("[!AB]", "a", true, true));
-    try testing.expect(wildmatch("[\\A]", "a", true, true));
-    try testing.expect(wildmatch("\\A", "A", true, true));
-    try testing.expect(wildmatch("\\A", "a", true, true));
-    try testing.expect(!wildmatch("[AB]", "a", true, false));
-    try testing.expect(!wildmatch("\\A", "a", true, false));
-    try testing.expect(wildmatch("\\A", "A", true, false));
+    // Folding lowers the text and the pattern's plain bytes, never a byte of a set or one after
+    // `\`: an upper-case one there matches no letter at all.
+    for ([_][]const u8{ "[AB]", "[\\A]", "\\A" }) |upper| {
+        for ([_][]const u8{ "a", "A" }) |text| try testing.expect(!wildmatch(upper, text, true, true));
+        try testing.expect(wildmatch(upper, "A", true, false));
+        try testing.expect(!wildmatch(upper, "a", true, false));
+    }
+    try testing.expect(wildmatch("[!AB]", "a", true, true));
+    // A range takes either case.
+    try testing.expect(wildmatch("[A-B]", "a", true, true));
 }
 
 test "parsing: comments, negation, folders only, anchors and trailing spaces" {
@@ -505,7 +501,7 @@ test "parsing: comments, negation, folders only, anchors and trailing spaces" {
 
 /// A random pattern over the names the model test makes.
 fn randomPattern(r: std.Random, buf: []u8) []const u8 {
-    const atoms = [_][]const u8{ "a", "b", "ab", "x.txt", "y.log", "d", "*", "?", "**", "*.txt", "*.log", "[ab]", "[!a]", "a*", "[a-c]", "\\a", "A", "B*", "X.TXT", "[[:alpha:]]" };
+    const atoms = [_][]const u8{ "a", "b", "ab", "x.txt", "y.log", "d", "*", "?", "**", "*.txt", "*.log", "[ab]", "[!a]", "a*", "[a-c]", "\\a", "A", "B*", "X.TXT", "[[:alpha:]]", "[AB]", "\\A", "[\\B]", "[!A]", "[A-C]" };
     var w: std.Io.Writer = .fixed(buf);
     const roll = r.uintLessThan(u8, 20);
     if (roll == 0) return "# a comment";
