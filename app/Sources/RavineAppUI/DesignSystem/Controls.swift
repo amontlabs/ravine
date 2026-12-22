@@ -23,7 +23,8 @@ struct Hairline: View {
 
 /// A fill and its one-pixel border, drawn with the same continuous shape.
 struct Surface<Content: View>: View {
-    /// How far a surface sits from the window: `canvas` is the window itself, `plane` a region of it and `elevated` a card or a control on either.
+    /// How far a surface sits from the window: `canvas` is the window itself, `plane` a region
+    /// of it and `elevated` a card or a control on either.
     enum Level: Sendable { case canvas, plane, elevated }
 
     var level: Level = .elevated
@@ -66,7 +67,9 @@ enum RavineGlass {
 
 // MARK: - Focus ring
 
-/// Whether the person is moving through the app with the keyboard.
+/// Whether the person is moving through the app with the keyboard. A click on a control gives it
+/// focus as Tab does, but only Tab and the arrow keys should show where that focus is: a mouse
+/// press turns the rings off and one of those keys turns them back on.
 @MainActor @Observable
 final class KeyboardFocusTracker {
     static let shared = KeyboardFocusTracker()
@@ -85,7 +88,8 @@ final class KeyboardFocusTracker {
 
     private init() {}
 
-    /// Starts watching events.
+    /// Starts watching events. The root view calls it as the window opens, so the first Tab of
+    /// a fresh window already counts; calling it again does nothing.
     func install() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(
@@ -109,6 +113,7 @@ final class KeyboardFocusTracker {
     }
 
     /// Takes one event: a mouse press turns the rings off, Tab or an arrow key turns them on.
+    /// `keyCode` is the key of a key event and nil for any other event.
     func note(type: NSEvent.EventType, keyCode: UInt16?) {
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
@@ -126,7 +131,9 @@ final class KeyboardFocusTracker {
     static let navigationKeys: Set<UInt16> = [48, 123, 124, 125, 126]
 }
 
-/// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings.
+/// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings. By default
+/// it shows only while the person moves with the keyboard, never after a click; a text field
+/// sets `keyboardOnly` to false so its ring shows while typing in it, however it got focus.
 struct FocusRing: View {
     let visible: Bool
     let radius: CGFloat
@@ -149,7 +156,9 @@ struct FocusRing: View {
 
 // MARK: - Busy spinner
 
-/// A thin arc that turns once a second.
+/// A thin arc that turns once a second. Under Reduce Motion it stands still: the arc is still
+/// there to say that work is under way, it just does not move. The turn is one repeating
+/// animation that the render server plays, so the view's body is not evaluated on every frame.
 struct BusySpinner: View {
     var size: CGFloat = 12
     /// Without a color the arc takes the foreground style it sits in.
@@ -174,7 +183,9 @@ struct BusySpinner: View {
     }
 }
 
-/// Something under way that waits on the engine: the spinner while the app is connected.
+/// Something under way that waits on the engine: the spinner while the app is connected. While
+/// it is not, nothing is being read, so the same place holds a still ellipsis instead of a
+/// spinner that would turn until the app connects again.
 struct EngineBusyMark: View {
     let connected: Bool
     var size: CGFloat = 12
@@ -196,6 +207,17 @@ struct EngineBusyMark: View {
 // MARK: - Buttons
 
 /// The one button of the app.
+///
+/// - `amber`: only for a decision that waits for the owner, like Allow.
+/// - `primary`: an ordinary confirm, like Save, Fork or Export.
+/// - `secondary`: the default, a bordered button on a surface.
+/// - `destructive`: only for an action that cannot be undone: it ends or erases something.
+/// - `ghost`: no fill until hovered. Toolbars and rows.
+///
+/// While `isBusy` the button shows a spinner over its own title, which keeps its width, and is
+/// disabled for VoiceOver and the keyboard, so an action in flight is seen at once. The spinner
+/// means "sent", never "done": the caller turns `isBusy` off when the
+/// engine's answer arrives, and only then shows the result.
 struct ActionButton: View {
     enum Role: Sendable { case primary, secondary, destructive, ghost, amber }
     enum Size: Sendable { case regular, compact }
@@ -341,7 +363,8 @@ private struct ActionButtonBody: View {
         }
     }
 
-    /// The machined surface of each role: a raised `e3` button, the inverted primary, the danger fill, and a ghost that only takes a surface when hovered or held.
+    /// The machined surface of each role: a raised `e3` button, the inverted primary, the danger
+    /// fill, and a ghost that only takes a surface when hovered or held.
     private var baseFill: Color {
         switch role {
         case .amber: palette.amber
@@ -361,7 +384,8 @@ private struct ActionButtonBody: View {
         }
     }
 
-    /// Laid over the base fill while hovered or pressed.
+    /// Laid over the base fill while hovered or pressed. On the two solid fills the hover moves
+    /// away from the text color, so the text never loses contrast.
     private var stateFill: Color {
         guard hovered || pressed else { return .clear }
         switch role {
@@ -383,14 +407,16 @@ private struct ActionButtonBody: View {
 
 // MARK: - Text field
 
-/// The shell every field shares: height, fill, border and focus ring.
+/// The shell every field shares: height, fill, border and focus ring. The text itself is drawn
+/// by whoever fills it, so a plain field and a secret field look the same.
 struct FieldShell<Content: View>: View {
     var compact: Bool = false
     var height: CGFloat? = nil
     /// An SF Symbol shown before the text, like `magnifyingglass`.
     var symbol: String?
     var isFocused: Bool
-    /// True for a shell that is a button, which rings only while the person moves with the keyboard; a text field's rings while it is typed in, however it got focus.
+    /// True for a shell that is a button, which rings only while the person moves with the
+    /// keyboard; a text field's rings while it is typed in, however it got focus.
     var keyboardOnly: Bool = false
     @ViewBuilder var content: Content
 
@@ -423,7 +449,9 @@ struct FieldShell<Content: View>: View {
     }
 }
 
-/// The one single-line text field of the app.
+/// The one single-line text field of the app. 28pt tall, or 22pt when compact. The placeholder
+/// is drawn here, not by the system, so its color is the same in every state. For a value that
+/// must not be shown, use `SecureSecretField`, never this one.
 struct RavineTextField: View {
     let placeholder: String
     @Binding var text: String
@@ -559,7 +587,8 @@ struct RavineTextField: View {
 
 // MARK: - Small texts
 
-/// A workbench `.sh` uppercase tracked section title (`10.5pt medium, 0.95 tracking`) shared across inspectors, docks, and panels, with optional mono count/detail and trailing controls.
+/// A workbench `.sh` uppercase tracked section title (`10.5pt medium, 0.95 tracking`) shared
+/// across inspectors, docks, and panels, with optional mono count/detail and trailing controls.
 struct WorkbenchSectionTitle<Trailing: View>: View {
     let title: String
     var count: Int? = nil
@@ -608,7 +637,8 @@ extension WorkbenchSectionTitle where Trailing == EmptyView {
     }
 }
 
-/// A section title in capitals.
+/// A section title in capitals. Write the text in sentence case; it is set in capitals and
+/// VoiceOver reads the original. It is a heading for VoiceOver.
 struct SectionHeader<Trailing: View>: View {
     let title: String
     var color: Color?

@@ -55,7 +55,8 @@ extension RavineStore {
 
 // MARK: - Root
 
-/// The window: a 40pt titlebar over three collapsible strips (confirmation, health, waiting asks) and the stage.
+/// The window: a 40pt titlebar over three collapsible strips (confirmation, health, waiting asks)
+/// and the stage. The computer switcher, floating panels and notices float above everything.
 struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     let store: RavineStore
     let shell: ShellState
@@ -250,7 +251,8 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     }
 }
 
-/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from `RootShellView.body` so decay ticks never rebuild the shell.
+/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from
+/// `RootShellView.body` so decay ticks never rebuild the shell.
 private struct FleetApertureClockObserver: View {
     let store: RavineStore
 
@@ -295,7 +297,9 @@ private enum FleetFollow {
     }
 }
 
-/// Window-level Escape & `⌘↩` monitor so Escape always closes overlays or cancels confirmation strips even while a text field holds focus, `⌘↩` confirms an open confirmation strip, and Escape unwinds open docks or Receipt scope when the window holds first responder.
+/// Window-level Escape & `⌘↩` monitor so Escape always closes overlays or cancels confirmation
+/// strips even while a text field holds focus, `⌘↩` confirms an open confirmation strip, and
+/// Escape unwinds open docks or Receipt scope when the window holds first responder.
 struct ShellEscapeMonitor: View {
     let store: RavineStore
     let shell: ShellState
@@ -356,7 +360,8 @@ private struct ShellEscapeKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Escape that nothing inside the stage claimed: closes the top overlay or current dock, then returns a receipt to Live.
+    /// Escape that nothing inside the stage claimed: closes the top overlay or current dock,
+    /// then returns a receipt to Live.
     var shellEscape: @MainActor @Sendable () -> Void {
         get { self[ShellEscapeKey.self] }
         set { self[ShellEscapeKey.self] = newValue }
@@ -684,7 +689,8 @@ private struct FleetWaitingPill: View {
 
 // MARK: - Confirmation strip
 
-/// 40pt inline confirmation strip directly under the titlebar for Stop, Drop or Restore, smoothly collapsing via `CollapsibleStrip` with zero mid-fold blanking.
+/// 40pt inline confirmation strip directly under the titlebar for Stop, Drop or Restore,
+/// smoothly collapsing via `CollapsibleStrip` with zero mid-fold blanking.
 private struct ShellConfirmationStrip: View {
     let store: RavineStore
     let shell: ShellState
@@ -861,7 +867,8 @@ private struct ConfirmationActionButton: View {
 
 // MARK: - Health strip
 
-/// 28pt status rows under the confirmation strip: disconnected, recorder stopped, outcome unknown, and failed record verification on the active computer.
+/// 28pt status rows under the confirmation strip: disconnected, recorder stopped, outcome
+/// unknown, and failed record verification on the active computer.
 private struct ShellHealthStrip: View {
     let store: RavineStore
     let shell: ShellState
@@ -1041,7 +1048,9 @@ private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: Vie
 
 // MARK: - Waiting asks strip
 
-/// What waits for the owner: requests a limited computer held for an answer, then browser sign-in links.
+/// What waits for the owner: requests a limited computer held for an answer, then browser
+/// sign-in links. Global on Overview and scoped to the active computer in Workspace. Capped at
+/// 3 visible rows with an expand row for the rest.
 private struct ShellWaitingAsksStrip: View {
     let store: RavineStore
     let narrow: Bool
@@ -1118,7 +1127,9 @@ private struct ShellWaitingAsksStrip: View {
     }
 }
 
-/// A request a limited computer held for your answer: its host, what was held, how many copies a burst grouped on its line, where it stands, and the four answers.
+/// A request a limited computer held for your answer: its host, what was held, how many copies
+/// a burst grouped on its line, where it stands, and the four answers. An answer is given on the
+/// ask as it is shown: one the computer's ask moved past since is refused, and the row says so.
 private struct HeldRequestRow: View {
     let store: RavineStore
     let row: AskLineRow
@@ -1285,7 +1296,8 @@ private struct HeldRequestRow: View {
         .help(row.isServiceCall ? DesignCopy.Asks.serviceOnceOnly : "")
     }
 
-    /// Why the last answer on this line was not taken.
+    /// Why the last answer on this line was not taken. The engine refuses with `expired` an
+    /// answer given on an ask that changed since it was shown, and says so in the ask's words.
     @MainActor
     static func problem(_ store: RavineStore, _ key: ActionKey) -> String? {
         guard store.actions[key] == nil, let end = store.actions.lastEnd(key)?.end else { return nil }
@@ -1295,7 +1307,11 @@ private struct HeldRequestRow: View {
 
 }
 
-/// The answers a held line offers, in the order the row shows them, the narrowest first.
+/// The answers a held line offers, in the order the row shows them, the narrowest first. A line a
+/// rule holds offers no Allow & add: the engine refuses it there, since a hold beats an allow. On
+/// a line a tool rule holds, Always deny refuses that tool on the host, not every request to it;
+/// when the tool's kind is masked or one no rule can name, it refuses every tool on the host, and
+/// says so (`AskDenyScope`).
 enum AskAnswers {
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
         // A held call to a service is answered once: Allow once or Deny, never a rule.
@@ -1492,7 +1508,10 @@ private struct WaitingAskRow: View {
     @MainActor
     private static var askedClockCache: [AskedClockKey: (logVersion: UInt64, text: String?)] = [:]
 
-    /// Formats `asked HH:MM:SS` from the record line or (for `.local` only) monotonic awake delta, cached per `(ObjectIdentifier(store), history, link.id, feed.logVersion)` so remote servers never collide on link ID or compare a remote server's monotonic clock against this Mac's.
+    /// Formats `asked HH:MM:SS` from the record line or (for `.local` only) monotonic awake
+    /// delta, cached per `(ObjectIdentifier(store), history, link.id, feed.logVersion)` so
+    /// remote servers never collide on link ID or compare a remote server's monotonic clock
+    /// against this Mac's.
     @MainActor
     static func askedClockText(for link: LinkRow, in store: RavineStore, isLocalHost: Bool = true) -> String? {
         if link.requestedAwakeNs >= 1_500_000_000_000_000_000 {
