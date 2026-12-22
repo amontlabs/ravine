@@ -325,32 +325,10 @@ pub const Engine = struct {
         self.opts.driver.attach(null);
         for (&self.conns) |*c| self.closeConn(c);
         var sock_buf: sys.PathBuf = undefined;
-        const sock = self.rt.dir.socketPath(&sock_buf) catch |err| switch (err) {
-            error.NameTooLong => @as(?[:0]const u8, null),
-        };
-        // A socket file left behind is removed by the next start; failing here loses nothing. It
-        // is removed by path, so only while the data directory is still in place: once that was
-        // moved or removed, the path may hold another engine's socket.
-        if (sock) |p| if (self.rt.dir.checkInPlace()) |_| {
-            socket.removeSocketFile(p) catch |err| switch (err) {
-                error.WriteFailed => {},
-            };
-        } else |err| switch (err) {
-            error.DataDirectoryGone, error.ReadFailed => {},
-        };
+        self.removeSocketFile(self.rt.dir.socketPath(&sock_buf));
         socket.close(self.listen_fd);
         self.records.close();
-        var record_buf: sys.PathBuf = undefined;
-        const record_sock = self.rt.dir.recordSocketPath(&record_buf) catch |err| switch (err) {
-            error.NameTooLong => @as(?[:0]const u8, null),
-        };
-        if (record_sock) |p| if (self.rt.dir.checkInPlace()) |_| {
-            socket.removeSocketFile(p) catch |err| switch (err) {
-                error.WriteFailed => {},
-            };
-        } else |err| switch (err) {
-            error.DataDirectoryGone, error.ReadFailed => {},
-        };
+        self.removeSocketFile(self.rt.dir.recordSocketPath(&sock_buf));
         std.crypto.secureZero(u8, self.out_buf);
         std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
@@ -369,6 +347,22 @@ pub const Engine = struct {
         }
         const gpa = self.gpa;
         gpa.destroy(self);
+    }
+
+    /// Removes the socket file at `path`, one of the engine's own, as it stops. A socket file left
+    /// behind is removed by the next start; failing here loses nothing. It is removed by path, so
+    /// only while the data directory is still in place: once that was moved or removed, the path
+    /// may hold another engine's socket.
+    fn removeSocketFile(self: *const Engine, path: error{NameTooLong}![:0]const u8) void {
+        const p = path catch |err| switch (err) {
+            error.NameTooLong => return,
+        };
+        self.rt.dir.checkInPlace() catch |err| switch (err) {
+            error.DataDirectoryGone, error.ReadFailed => return,
+        };
+        socket.removeSocketFile(p) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
     }
 
     /// What the record's server is given of the engine: each computer's counts, and the check
@@ -602,15 +596,7 @@ pub const Engine = struct {
             .host => {},
             // In MVP nothing inside a computer may call: not a hello, a read, a follow, a
             // register or a request. The connection is told so and closed, unread.
-            .computer => {
-                const body: api.ErrorMsg = .{ .code = .not_allowed };
-                const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
-                _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
-                    error.SendFailed => 0,
-                };
-                socket.close(fd);
-                return;
-            },
+            .computer => return self.turnAway(fd, .not_allowed),
         }
         // A clock that cannot be read stops the loop: the connection it was taking goes with it.
         errdefer socket.close(fd);
@@ -630,16 +616,20 @@ pub const Engine = struct {
             // client tries again, rather than a busy peer losing what it is owed.
             self.gpa.destroy(in);
             self.stats.add(.refused_full, 1);
-            const body: api.ErrorMsg = .{ .code = .engine_unreachable };
-            const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
-            _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
-                error.SendFailed => 0,
-            };
-            socket.close(fd);
-            return;
+            return self.turnAway(fd, .engine_unreachable);
         };
         slot.* = .{ .fd = fd, .in = in, .last_active_ns = now };
         self.stats.add(.accepted, 1);
+    }
+
+    /// Tells a newcomer why it is not taken, when its socket has room for that, and closes it.
+    fn turnAway(self: *Engine, fd: sys.Fd, code: api.ErrorCode) void {
+        const body: api.ErrorMsg = .{ .code = code };
+        const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
+        _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
+            error.SendFailed => 0,
+        };
+        socket.close(fd);
     }
 
     /// A free connection, or one closed to make room: idle connections never keep a caller out.
@@ -1039,82 +1029,64 @@ pub const Engine = struct {
             .extensions => |e| e,
             .computers, .network, .secrets, .checkpoints, .links, .ports => return false,
         };
-        const sink: CallSink = .{ .engine = self, .c = c, .msg = msg };
-        const st = self.rt.store.state;
-        const fresh = freshNumber(st, msg.header.session, msg.header.number) and req.history == st.history;
         switch (call_value) {
-            .install, .enable => |*a| {
-                if (!fresh) {
-                    try self.rt.callStaged(self.opts.origin, msg.header, msg.body, 0, sink);
-                    return true;
-                }
-                const entry = self.registry.find(a.id.slice()) orelse {
-                    self.callRefused(c, msg, .unknown_extension);
-                    return true;
-                };
-                if (!std.mem.eql(u8, &entry.manifest.digest, &a.shown_digest)) {
-                    self.callRefused(c, msg, .changed_since_shown);
-                    return true;
-                }
-                // A computer the state does not hold: the core refuses it by name.
-                const at = indexOf(&st.computers, a.computer) orelse {
-                    try self.rt.callStaged(self.opts.origin, msg.header, msg.body, 0, sink);
-                    return true;
-                };
-                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-                defer arena_state.deinit();
-                var items: [core.limits.extension_items]core.input.ExtensionItem = undefined;
-                const made = self.partsOf(arena_state.allocator(), &st.computers.items[at], a.id.slice(), a.shown_digest, &items) catch |err| switch (err) {
-                    error.OutOfMemory => {
-                        self.stats.add(.closed_out_of_memory, 1);
-                        self.closeConn(c);
-                        return true;
-                    },
-                };
-                const n = switch (made) {
-                    .parts => |n| n,
-                    .refused => |code| {
-                        self.callRefused(c, msg, code);
-                        return true;
-                    },
-                };
-                for (items[0..n], 0..) |item, i| {
-                    const part: core.input.ExtensionPart = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .index = @intCast(i), .total = @intCast(n), .item = item };
-                    try self.rt.stage(&part, DriverSink{ .engine = self });
-                }
-                try self.rt.callStaged(self.opts.origin, msg.header, msg.body, @intCast(n), sink);
-                return true;
-            },
-            .remove => |*r| {
-                if (fresh) {
-                    // An extension the engine holds no manifest of, whose rows the state still
-                    // holds, left the store by hand: the core takes its rows out, or refuses
-                    // while one is enabled, and there is no manifest to let go.
-                    const entry = self.registry.find(r.id.slice()) orelse {
-                        if (!installedAnywhere(st, &r.id)) {
-                            self.callRefused(c, msg, .unknown_extension);
-                            return true;
-                        }
-                        try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = sink, .id = r.id });
-                        return true;
-                    };
-                    switch (entry.origin) {
-                        .shipped => {
-                            self.callRefused(c, msg, .shipped_with_ravine);
-                            return true;
-                        },
-                        .imported => {},
-                    }
-                    if (self.store_refused != null) {
-                        self.callRefused(c, msg, .write_failed);
-                        return true;
-                    }
-                }
-                try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = sink, .id = r.id });
-                return true;
-            },
+            .install, .enable => |*a| try self.extensionInstall(c, msg, req.history, a),
+            .remove => |*r| try self.extensionRemove(c, msg, req.history, &r.id),
             .disable => return false,
         }
+        return true;
+    }
+
+    /// Whether the core has not answered `msg` yet, a request of history `history`.
+    fn isFresh(self: *const Engine, msg: *const socket.Message, history: api.HistoryId) bool {
+        const st = self.rt.store.state;
+        return history == st.history and freshNumber(st, msg.header.session, msg.header.number);
+    }
+
+    /// Stages what the manifest the caller was shown installs on its computer, then hands the
+    /// call to the core with how many parts it staged. A repeat, or a call about a computer the
+    /// state does not hold, stages nothing: the core answers it, or refuses it by name.
+    fn extensionInstall(self: *Engine, c: *Conn, msg: *const socket.Message, history: api.HistoryId, a: anytype) RunError!void {
+        const st = self.rt.store.state;
+        const n: u16 = if (!self.isFresh(msg, history)) 0 else n: {
+            const entry = self.registry.find(a.id.slice()) orelse return self.callRefused(c, msg, .unknown_extension);
+            if (!std.mem.eql(u8, &entry.manifest.digest, &a.shown_digest)) return self.callRefused(c, msg, .changed_since_shown);
+            const at = indexOf(&st.computers, a.computer) orelse break :n 0;
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            var items: [core.limits.extension_items]core.input.ExtensionItem = undefined;
+            const made = self.partsOf(arena_state.allocator(), &st.computers.items[at], a.id.slice(), a.shown_digest, &items) catch |err| switch (err) {
+                error.OutOfMemory => return self.closeOutOfMemory(c),
+            };
+            const total: u16 = switch (made) {
+                .parts => |total| @intCast(total),
+                .refused => |code| return self.callRefused(c, msg, code),
+            };
+            for (items[0..total], 0..) |item, i| {
+                const part: core.input.ExtensionPart = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .index = @intCast(i), .total = total, .item = item };
+                try self.rt.stage(&part, DriverSink{ .engine = self });
+            }
+            break :n total;
+        };
+        try self.rt.callStaged(self.opts.origin, msg.header, msg.body, n, CallSink{ .engine = self, .c = c, .msg = msg });
+    }
+
+    fn extensionRemove(self: *Engine, c: *Conn, msg: *const socket.Message, history: api.HistoryId, id: *const api.ExtensionId) RunError!void {
+        if (self.isFresh(msg, history)) {
+            if (self.registry.find(id.slice())) |entry| {
+                switch (entry.origin) {
+                    .shipped => return self.callRefused(c, msg, .shipped_with_ravine),
+                    .imported => {},
+                }
+                if (self.store_refused != null) return self.callRefused(c, msg, .write_failed);
+            } else if (!installedAnywhere(self.rt.store.state, id)) {
+                // An extension the engine holds no manifest of, whose rows the state still
+                // holds, left the store by hand: the core takes its rows out, or refuses
+                // while one is enabled, and there is no manifest to let go.
+                return self.callRefused(c, msg, .unknown_extension);
+            }
+        }
+        try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = .{ .engine = self, .c = c, .msg = msg }, .id = id.* });
     }
 
     /// A remove's answer: once the core accepted it, the manifest leaves the store, and so the
@@ -1304,10 +1276,7 @@ pub const Engine = struct {
                 error.WriteFailed => return error.WriteFailed,
                 // No memory to write who calls: the call is not taken, and its client tries
                 // again.
-                error.OutOfMemory => {
-                    self.stats.add(.closed_out_of_memory, 1);
-                    return self.closeConn(c);
-                },
+                error.OutOfMemory => return self.closeOutOfMemory(c),
             };
             c.caller_recorded = true;
         }
@@ -1504,19 +1473,21 @@ pub const Engine = struct {
         };
     }
 
+    /// Ends `c`'s following: its peer reads the whole state, then follows again.
+    fn resync(self: *Engine, c: *Conn) void {
+        const st = self.rt.store.state;
+        const body: api.Resync = .{ .history = st.history, .last_event = st.lastEvent() };
+        c.follow = null;
+        self.send(c, .resync, 0, 0, &body);
+    }
+
     /// Sends a follower every flushed event after its number, or `resync`.
     fn pushEvents(self: *Engine, c: *Conn) void {
         const st = self.rt.store.state;
         self.preview_ports.sync(st);
         while (c.follow) |*f| {
             switch (core.events.read(.none, &st.ring, st.history, f.history, @fromBackingInt(f.after), self.batch)) {
-                .resync => {
-                    const body: api.Resync = .{ .history = st.history, .last_event = st.lastEvent() };
-                    // The follower stops here: it reads the whole state, then follows again.
-                    c.follow = null;
-                    self.send(c, .resync, 0, 0, &body);
-                    return;
-                },
+                .resync => return self.resync(c),
                 .events => {
                     const records = self.batch.constSlice();
                     if (records.len == 0) return;
@@ -1528,10 +1499,7 @@ pub const Engine = struct {
                                 // v8 follower without a seq gap or UnknownRow; resync so the
                                 // follower fetches a fresh v8 snapshot at the current seq and
                                 // continues live.
-                                const body: api.Resync = .{ .history = st.history, .last_event = st.lastEvent() };
-                                c.follow = null;
-                                self.send(c, .resync, 0, 0, &body);
-                                return;
+                                return self.resync(c);
                             }
                         }
                     }
@@ -1632,9 +1600,9 @@ pub const Engine = struct {
         }
     }
 
-    /// A read the engine has no memory to answer: its connection is closed, and its client sends
-    /// it again, as after any drop. The engine goes on: a read changes nothing, and failing one
-    /// loses nothing.
+    /// A read the engine has no memory to answer, or a call it has none to take: the connection
+    /// is closed, and its client sends it again, as after any drop. The engine goes on: nothing
+    /// was changed, so nothing is lost.
     fn closeOutOfMemory(self: *Engine, c: *Conn) void {
         self.stats.add(.closed_out_of_memory, 1);
         self.closeConn(c);
