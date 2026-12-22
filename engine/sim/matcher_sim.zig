@@ -1470,7 +1470,7 @@ pub fn main(init: std.process.Init) !void {
     const first = number(args, 1, 1);
     const seeds = number(args, 2, 64);
     const steps = number(args, 3, 400);
-    if (seeds == 0 or steps == 0) usage();
+    if (seeds == 0 or steps == 0 or !sim_args.seedsFit(first, seeds)) usage();
     const gpa = init.gpa;
 
     var cov: Coverage = .{};

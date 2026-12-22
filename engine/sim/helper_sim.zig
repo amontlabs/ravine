@@ -2528,7 +2528,7 @@ pub fn main(init: std.process.Init) !void {
     const first = std.fmt.parseInt(u64, args[1], 10) catch usage();
     const count = std.fmt.parseInt(u64, args[2], 10) catch usage();
     const steps = std.fmt.parseInt(usize, args[3], 10) catch usage();
-    if (count == 0 or steps == 0) usage();
+    if (count == 0 or steps == 0 or !sim_args.seedsFit(first, count)) usage();
 
     var tally: Tally = .{};
     const fired = &tally.fired;
