@@ -3264,40 +3264,6 @@ test "an ask line shows the rule that holds its request, and the tool a tool rul
     try testing.expectError(error.InvalidInput, input.validate(&bad));
 }
 
-test "a request held again by another rule shows that rule on its line, and is answered as held by it" {
-    var h = try Harness.init();
-    defer h.deinit();
-    h.state.ask_gather_ns = 0;
-    const m = try withRunning(&h);
-    const gen = genOf(&h, m.base);
-    // Asking on unlisted hosts holds the request; its hold ends before you answer.
-    var told = try heldOf(m.base, gen, 1, "api.example.com", 0, 1);
-    try h.run(told);
-    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
-    const seen = askRevisionOf(&h, m.base);
-    const line = lineAt(&h, m.base, 1).?.line;
-    // A rule of yours holds the same request when its program sends it again.
-    told.observation.held.rule = try api.RuleId.init("hold-example");
-    try h.run(told);
-    try testing.expectEqual(line, lineAt(&h, m.base, 1).?.line);
-    try testing.expectEqualStrings("hold-example", lineAt(&h, m.base, 1).?.rule.slice());
-    // What you saw is not what waits now: an answer to it is refused, and an Allow & add, which
-    // the rule would beat, is not taken.
-    try testing.expect(askRevisionOf(&h, m.base) > seen);
-    try testing.expectEqual(refused(.invalid_input), try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
-    try h.follow();
-    // The rule taken out, asking holds it again: it can be added.
-    told.observation.held.rule = .{};
-    try h.run(told);
-    try testing.expectEqual(@as(usize, 0), lineAt(&h, m.base, 1).?.rule.len);
-    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 1, m.base, 1, .allow_and_add));
-    // An answered line keeps what it was answered on.
-    told.observation.held.rule = try api.RuleId.init("hold-example");
-    try h.run(told);
-    try testing.expectEqual(@as(usize, 0), lineAt(&h, m.base, 1).?.rule.len);
-    try h.follow();
-}
-
 test "an Always deny on a line a tool rule holds denies that tool on its host, and an Allow & add on a line a rule holds is refused" {
     const host = try api.Host.init("api.anthropic.com");
     // Always deny: a deny of the tool alone, so the host's other model calls still go on.

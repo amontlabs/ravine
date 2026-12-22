@@ -1463,27 +1463,14 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
             t.last_ns = state.awake_ns;
             const more = h.copies > line.copies;
             if (more) line.copies = h.copies;
-            // What holds a request can change between two of its copies: until it is answered, the
-            // line shows what holds it now, and is answered on that.
-            const other = switch (line.status) {
-                .held, .not_answered => !line.rule.eql(&h.rule) or !line.tool.eql(&h.tool),
-                .answered => false,
-            };
-            if (other) {
-                line.rule = h.rule;
-                line.tool = h.tool;
-                line.rule_version = @max(line.rule_version, h.rule_version);
-            }
             switch (line.status) {
                 .not_answered => {
                     line.status = .held;
-                    return if (other) emitLine(ctx, at) else emitCopies(ctx, at);
+                    return emitCopies(ctx, at);
                 },
                 .held, .answered => {},
             }
-            if (other) {
-                try emitLine(ctx, at);
-            } else if (more) {
+            if (more) {
                 try emitCopies(ctx, at);
             } else if (time_changed) {
                 ctx.out.changed = true;

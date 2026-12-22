@@ -170,17 +170,17 @@ const Pressure = struct {
                 .host, .read, .service, .disable => .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
                 .answer, .mode, .rule => nothing,
             },
-            // A rule holds it first, then asking alone: only then can it be added.
-            3 => {
-                out.* = heldBy(first, "registry.npmjs.org");
+            3 => out.* = heldBy(first, "registry.npmjs.org"),
+            // A copy a rule holds joins the line, which keeps what held it first: it can be added.
+            4 => {
+                out.* = heldBy(switch (by) {
+                    .answer => first + 1,
+                    .host, .read, .service, .disable, .mode, .rule => first,
+                }, "registry.npmjs.org");
                 switch (by) {
                     .answer => {},
                     .host, .read, .service, .disable, .mode, .rule => out.observe.observation.held.rule = text(api.RuleId, "r-carry"),
                 }
-            },
-            4 => out.* = switch (by) {
-                .answer => heldBy(first + 1, "registry.npmjs.org"),
-                .host, .read, .service, .disable, .mode, .rule => heldBy(first, "registry.npmjs.org"),
             },
             5 => out.* = .{ .clock = .{ .advance_ns = limits.ask_gather_ns, .backwards = false, .around = actions.calm } },
             6, 7 => out.* = answerOf(first, .allow_and_add),

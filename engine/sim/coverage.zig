@@ -131,8 +131,9 @@ pub const Stress = enum {
     add_carried_by_a_disable,
     /// An extension was disabled that holds a tool and allows another on one host.
     disabled_with_a_weaker_rule,
-    /// A line not answered yet took another rule, or none: what holds its request changed.
-    line_held_by_another_rule,
+    /// A copy of a request joined a line not answered yet that another rule holds, or none: the
+    /// line keeps what held it first.
+    joined_under_another_rule,
 };
 
 /// What `t`'s call narrowed when it took in the rule of an Allow & add on its way.
@@ -178,11 +179,26 @@ fn disabledWithAWeakerRule(t: *const laws.Transition) bool {
     return false;
 }
 
-/// Whether `t` left a line of an ask with another rule than it had.
-fn lineHeldByAnotherRule(t: *const laws.Transition) bool {
+/// Whether `t` told of a request that joined an open line which shows another rule, or none.
+fn joinedUnderAnotherRule(t: *const laws.Transition) bool {
+    const h = switch (t.input.*) {
+        .observation => |*o| switch (o.*) {
+            .held => |*h| h,
+            else => return false,
+        },
+        else => return false,
+    };
+    const c = laws.rowOf(&t.before.computers, h.computer) orelse return false;
+    if (c.helper_gen != h.helper_gen or !core.moves.listens(c.state)) return false;
     for (t.before.ask_lines.constSlice()) |*was| {
+        if (was.computer != h.computer or !std.mem.eql(u8, &was.fingerprint, &h.fingerprint) or was.rule.eql(&h.rule)) continue;
+        switch (was.status) {
+            .held, .not_answered => {},
+            .answered => continue,
+        }
+        // The same line is still open: the copy joined it.
         for (t.after.ask_lines.constSlice()) |*now| {
-            if (now.line == was.line and !now.rule.eql(&was.rule)) return true;
+            if (now.computer == was.computer and now.line == was.line) return true;
         }
     }
     return false;
@@ -262,7 +278,7 @@ pub const Coverage = struct {
         switch (t.input.*) {
             .observation => {
                 if (swapHelperExited(t)) cov.met(.swap_helper_exited);
-                if (lineHeldByAnotherRule(t)) cov.met(.line_held_by_another_rule);
+                if (joinedUnderAnotherRule(t)) cov.met(.joined_under_another_rule);
             },
             .register, .request, .driver, .clock, .extension_part => {},
         }
