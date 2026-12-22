@@ -86,13 +86,12 @@ enum HistoryQueryFilter {
 /// opens its Receipt or jumps to its Record line.
 struct OverviewHistoryView: View {
     let store: RavineStore
-    let categories: Set<HistoryCategory>
-    let computers: Set<UInt64>
-    var displayKinds: Set<HistoryDisplayKind> = []
-    var searchQuery: String = ""
-    var entries: [HistoryEntry]? = nil
-    var selectedEntryId: Binding<HistoryEntry.ID?> = .constant(nil)
-    var confirmingEntryId: Binding<HistoryEntry.ID?> = .constant(nil)
+    /// The entries the filters let through, newest first.
+    let entries: [HistoryEntry]
+    /// Whether a filter or a search narrows `entries`.
+    let isFiltered: Bool
+    let selectedEntryId: Binding<HistoryEntry.ID?>
+    let confirmingEntryId: Binding<HistoryEntry.ID?>
 
     @State private var listHasMore = false
     @Environment(\.palette) private var palette
@@ -103,17 +102,6 @@ struct OverviewHistoryView: View {
     private var extraNarrow: Bool { windowWidth < Metrics.extraNarrowBreakpoint }
 
     var body: some View {
-        let entries = self.entries ?? HistoryQueryFilter.filter(
-            entries: store.visibleHistory,
-            displayKinds: displayKinds,
-            categories: categories,
-            computers: computers,
-            query: searchQuery,
-            computerName: store.historyName(_:)
-        )
-        let isFiltered = !displayKinds.isEmpty || !categories.isEmpty || !computers.isEmpty
-            || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.historyFilter != nil
-
         Group {
             if entries.isEmpty {
                 empty(filtered: isFiltered)

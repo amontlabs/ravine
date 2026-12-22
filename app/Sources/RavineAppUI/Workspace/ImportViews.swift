@@ -10,7 +10,7 @@ import SwiftUI
 /// The words of an import's result, from `DesignCopy.Imports`. What was sent and left behind is
 /// what the Mac counted; "in place" is what the computer reported.
 enum ImportWording {
-    /// A count with its thousands separated: `1,204`.
+    /// A count with its thousands set apart by a narrow space: `1 204`.
     static func count(_ n: some BinaryInteger) -> String {
         WorkbenchFormat.number(Int(n))
     }

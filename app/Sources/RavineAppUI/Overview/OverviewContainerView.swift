@@ -87,6 +87,8 @@ struct OverviewContainerView: View {
             query: searchQuery,
             computerName: store.historyName(_:)
         )
+        let isFiltered = !displayKinds.isEmpty || !categories.wrappedValue.isEmpty || !computers.wrappedValue.isEmpty
+            || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.historyFilter != nil
         let selected = selectedEntryId.flatMap { id in allEntries.first { $0.id == id } }
         let crossNs: Int64? = selected?.time.map(TimelineTime.ns) ?? crosshairOverride?.ns
         let crossComp: UInt64? = selected?.computer ?? crosshairOverride?.computer
@@ -140,11 +142,8 @@ struct OverviewContainerView: View {
             if !historyCollapsed {
                 OverviewHistoryView(
                     store: store,
-                    categories: categories.wrappedValue,
-                    computers: computers.wrappedValue,
-                    displayKinds: displayKinds,
-                    searchQuery: searchQuery,
                     entries: shownEntries,
+                    isFiltered: isFiltered,
                     selectedEntryId: Binding(
                         get: { selectedEntryId },
                         set: { next in
@@ -619,9 +618,6 @@ private struct HistoryTagSuggestionsOverlay: View {
     }
 }
 
-// MARK: - Overview Keyboard Monitor
-
-/// Window-local keyboard navigation for Overview when no text field or overlay holds focus:
 // MARK: - Split & Divider
 
 /// Isolates 120fps divider drag state from `OverviewContainerView` so dragging never re-runs
