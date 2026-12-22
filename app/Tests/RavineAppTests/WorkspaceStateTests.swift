@@ -11,13 +11,27 @@ import Testing
     // MARK: Importing
 
     /// The engine of a server would read a path of this Mac on its own disk.
-    @Test func filesOfThisMacAreNotOfferedToAServersComputer() {
-        func open(_ host: HostID, _ state: ComputerState = .running, live: Bool = true, held: Bool = false) -> Bool {
-            SpineImportOffer.isOpen(on: host, state: state, isLive: live, held: held)
-        }
-        #expect(open(.local))
-        #expect(!open(.remote("devbox")))
-        #expect(!open(.local, .stopped) && !open(.local, live: false) && !open(.local, held: true))
+    @Test func filesOfThisMacAreImportedOnlyWhereTheyCanBe() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        func open() throws -> Bool { SpineImportOffer.isOpen(for: try #require(h.store.projection?.computer(c)), in: h.store) }
+        #expect(try !open(), "stopped")
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.start(computer: c))
+        try await h.converge("running")
+        #expect(try open())
+        h.store.host = .remote("devbox")
+        #expect(try !open(), "a server's")
+        h.store.host = .local
+        // A stop on its way holds the computer before the engine says so.
+        h.engine.holdActions = true
+        h.store.submit(.stop(computer: c))
+        #expect(try #require(h.store.projection?.computer(c)).op == nil && !open(), "a stop was sent")
+        h.engine.releaseActions()
+        try await h.eventually("stopped") { h.store.projection?.computer(c)?.state == .stopped }
+        await h.stop()
+        #expect(try !open(), "no engine")
     }
 
     /// A folder can be named like a place in Ravine's own sentences.

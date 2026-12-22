@@ -1225,12 +1225,12 @@ private struct SpineMorePopover: View {
             }
             MachinedMenuRow(
                 title: DesignCopy.Imports.open, symbol: "square.and.arrow.down",
-                isDisabled: !SpineImportOffer.isOpen(on: fleetHost.host, state: computer.state, isLive: !offline, held: held)
+                isDisabled: !SpineImportOffer.isOpen(for: computer, in: store)
             ) {
                 page = .importFiles(history: pinnedHistory)
             }
             .help(
-                fleetHost.host.isRemote ? "Only for computers on this Mac"
+                !NewComputerPanel.takesCopyIn(on: store.host) ? "Only for computers on this Mac"
                     : computer.state == .running ? DesignCopy.Imports.openWhy : DesignCopy.Imports.openNotRunning)
             .accessibilityIdentifier(RavineAccessibilityID.panelImportOpen)
             verifyRow
@@ -1343,11 +1343,13 @@ struct SpineLiveOffer {
     }
 }
 
-/// When the More menu offers to import files of this Mac into a computer: never into one of a server,
-/// whose engine would read the path on its own disk.
+/// When files of this Mac can be imported into a computer, for the More menu and the import panel:
+/// never into one of a server, whose engine would read the path on its own disk.
 enum SpineImportOffer {
-    static func isOpen(on host: HostID, state: ComputerState, isLive: Bool, held: Bool) -> Bool {
-        NewComputerPanel.takesCopyIn(on: host) && isLive && state == .running && !held
+    @MainActor
+    static func isOpen(for computer: ComputerRow, in store: RavineStore) -> Bool {
+        NewComputerPanel.takesCopyIn(on: store.host) && store.connectionState.isLive && computer.state == .running
+            && !store.computerIsHeld(computer.id)
     }
 }
 

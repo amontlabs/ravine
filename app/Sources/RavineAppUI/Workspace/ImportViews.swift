@@ -310,7 +310,7 @@ struct ImportPanel: View {
     @Environment(\.palette) private var palette
 
     private var canImport: Bool {
-        choice.spec != nil && computer.state == .running && computer.op == nil && store.connectionState.isLive
+        choice.spec != nil && SpineImportOffer.isOpen(for: computer, in: store)
             && store.projection?.history == history && store.sent(mine)?.isBusy != true
     }
 
