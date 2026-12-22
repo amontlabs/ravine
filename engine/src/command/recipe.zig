@@ -1,4 +1,6 @@
-//! Recipe definitions, isolated resolution, preflight, updates, and cached disks. A remote build
+//! Recipe definitions, isolated resolution, preflight, updates, and cached disks. A lock that comes
+//! from elsewhere is used once each nixpkgs commit it names is known to be on the branch recipes
+//! are built from (`holdToBranch`). A remote build
 //! sends the recipe and its lock through the registered host's SSH session. On either host, the
 //! helper builds in an isolated computer and the builder checks the resulting disk before it
 //! enters the cache.
@@ -24,6 +26,7 @@ const c = std.c;
 const World = calls.World;
 const Registry = recipes.Registry;
 const store = recipes.store;
+const checked = recipes.checked;
 const toml = recipes.toml;
 const nix = recipes.nix;
 const preflight = recipes.preflight;
@@ -54,14 +57,14 @@ fn act(world: *const World, req: *const parse.Request, args: parse.RecipeArgs) E
     const data = req.data orelse (io.default_data.defaultData(&data_buf, world.env, world.darwin) catch return .data_dir_too_long) orelse return .no_data_dir;
     const registry: Registry = .{ .s = &sys.real, .data_dir = data };
     return switch (args) {
-        .add => |a| add(world, &registry, a.name, a.file, a.lock, a.yes, a.paths),
+        .add => |a| add(world, &registry, a.name, a.file, a.lock, a.yes, a.paths, askInComputer),
         .update => |u| update(world, &registry, u.name, u.package, u.yes, u.paths),
         .list => list(world, &registry),
         .show => |name| show(world, &registry, name),
         .plan => |p| planNamed(world, &registry, p.source, p.arch orelse native_arch, req.json),
         .remove => |name| remove(world, &registry, name),
         .build => |b| build(world, &registry, b.name, req.host, b.paths),
-        .import_and_build => |name| importAndBuild(world, &registry, name),
+        .import_and_build => |name| importAndBuild(world, &registry, name, askInComputer),
         .stamp => |s| stamp(world, &registry, s.name, s.dir, s.disk_mib),
     };
 }
@@ -227,7 +230,81 @@ fn isNixBaseHost(host: []const u8) bool {
     return false;
 }
 
-fn add(world: *const World, registry: *const Registry, name: []const u8, file: []const u8, lock_file: ?[]const u8, yes: bool, paths: parse.RecipePaths) Error!?Failure {
+/// Where a lock comes from, as to the nixpkgs commits it names.
+const Source = union(enum) {
+    /// A resolve of this Ravine, which went on from the lock given when there was one: it found on
+    /// the branch itself each commit it did not take from there.
+    resolved_from: ?*const nix.Resolved,
+    /// Anywhere else: a file, another machine, or a data directory written before commits were
+    /// noted (`recipes.checked`).
+    elsewhere,
+};
+
+/// Asks GitHub whether nixpkgs commits are on the branch recipes are built from, and gives null
+/// when all are: `askInComputer`, or a test's stand-in.
+const Ask = *const fn (world: *const World, data: []const u8, revs: []const checked.Rev, paths: parse.RecipePaths) Error!?Failure;
+
+/// Holds a lock to the branch recipes are built from (`nix-under-recipes-v2`): each nixpkgs commit
+/// of `resolved` is known to be on it, or asked about now, and the lock is refused when one is not
+/// or when GitHub cannot be asked. A commit once found there is not asked about again.
+fn holdToBranch(world: *const World, data: []const u8, resolved: *const nix.Resolved, source: Source, paths: parse.RecipePaths, ask: Ask) Error!?Failure {
+    const s = &sys.real;
+    switch (source) {
+        .elsewhere => {},
+        .resolved_from => |previous| checked.note(s, data, checked.found(resolved, previous).slice()) catch return .{ .recipe = .recipe_io_failed },
+    }
+    const left = checked.unknown(s, data, resolved);
+    if (left.len == 0) return null;
+    if (!makeDataDir(data)) return .{ .recipe = .recipe_io_failed };
+    try world.err.print("Asking GitHub, from a computer with no secret, whether {s} on {s}.\n", .{ if (left.len == 1) "the lock's nixpkgs commit is" else "the lock's nixpkgs commits are", nix.nixpkgs_branch });
+    try world.err.flush();
+    if (try ask(world, data, left.slice(), paths)) |failed| return failed;
+    checked.note(s, data, left.slice()) catch return .{ .recipe = .recipe_io_failed };
+    return null;
+}
+
+fn askInComputer(world: *const World, data: []const u8, revs: []const checked.Rev, paths: parse.RecipePaths) Error!?Failure {
+    var arena_state: std.heap.ArenaAllocator = .init(world.gpa);
+    defer arena_state.deinit();
+    const vm = switch (try locateLocalVmPaths(arena_state.allocator(), world, data, paths)) {
+        .ok => |v| v,
+        .failed => |f| return f,
+    };
+    var local_vm: LocalVm = undefined;
+    local_vm.init(world, &vm);
+    const cfg = local_vm.config(data, world, &vm);
+    if (world.building_recipe) |building| building.store(true, .release);
+    defer if (world.building_recipe) |building| building.store(false, .release);
+    var report: resolve.Report = .{};
+    resolve.checkCommits(world.gpa, &cfg, revs, &report) catch |err| {
+        if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .recipe = .recipe_cancelled };
+        return try askFailure(world, err, &report);
+    };
+    return null;
+}
+
+/// Says why the commits of a lock were not found on the branch. Whatever kept GitHub from being
+/// asked leaves them unasked, and the lock unused.
+fn askFailure(world: *const World, err: resolve.Error, report: *const resolve.Report) Error!Failure {
+    const failure = try resolveFailure(world, err, report);
+    return switch (err) {
+        error.BranchUnverified => .{ .recipe = .recipe_branch_unverified },
+        error.DownloadFailed, error.ResolveFailed, error.ResolveTimedOut => .{ .recipe = .recipe_branch_unasked },
+        error.PackageNotFound,
+        error.PinUnsatisfied,
+        error.AmbiguousAsset,
+        error.UnstatedDownloads,
+        error.BaseMissing,
+        error.Cancelled,
+        error.TooManyCommits,
+        error.TooManyBuildHosts,
+        error.IoFailed,
+        error.OutOfMemory,
+        => failure,
+    };
+}
+
+fn add(world: *const World, registry: *const Registry, name: []const u8, file: []const u8, lock_file: ?[]const u8, yes: bool, paths: parse.RecipePaths, ask: Ask) Error!?Failure {
     if (!store.validName(name)) return .{ .recipe = .invalid_recipe_name };
     const source = readSource(world.gpa, file) catch |err| return try sourceFailure(err);
     defer world.gpa.free(source);
@@ -260,6 +337,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
             error.TooLarge, error.BadLock, error.LockMismatch => .{ .recipe = .recipe_lock_invalid },
         };
         defer verified.deinit();
+        if (try holdToBranch(world, registry.data_dir, &verified.resolved.value, .elsewhere, paths, ask)) |failed| return failed;
 
         const locked_plan = try planForEither(world, locked_report, canonical, &verified.resolved.value) orelse return .{ .recipe = .recipe_preflight_refused };
         locked_report.outcome.plan.markFirstSeen(previous);
@@ -285,6 +363,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
         .failed => |f| return f,
     };
     defer resolved.deinit();
+    if (try holdToBranch(world, registry.data_dir, &resolved.value, .{ .resolved_from = previous }, paths, ask)) |failed| return failed;
 
     const locked_plan = try planForEither(world, locked_report, canonical, &resolved.value) orelse return .{ .recipe = .recipe_preflight_refused };
     locked_report.outcome.plan.markFirstSeen(previous);
@@ -348,6 +427,7 @@ fn update(world: *const World, registry: *const Registry, name: []const u8, pack
         try world.out.print("Recipe {s} is already up to date.\n", .{name});
         return null;
     }
+    if (try holdToBranch(world, registry.data_dir, &next.value, .{ .resolved_from = &loaded.resolved.value }, paths, askInComputer)) |failed| return failed;
 
     try writeUpdateDiff(world.out, loaded.recipe, &loaded.resolved.value, &next.value);
     try world.out.writeByte('\n');
@@ -657,7 +737,7 @@ pub fn setupOnHost(world: *const World, data: []const u8, host_name: []const u8,
     return runRemoteSsh(world, world.out, if (json) .json else .text, host.ssh_target, words, null, .recipe_host_setup_failed, .recipe_host_setup_refused, .recipe_host_setup_failed);
 }
 
-fn importAndBuild(world: *const World, registry: *const Registry, name: []const u8) Error!?Failure {
+fn importAndBuild(world: *const World, registry: *const Registry, name: []const u8, ask: Ask) Error!?Failure {
     if (!store.validName(name)) return .{ .recipe = .invalid_recipe_name };
     const parsed = Transfer.read(world.gpa, world.stdin) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -688,6 +768,7 @@ fn importAndBuild(world: *const World, registry: *const Registry, name: []const 
         try sayPreflight(world, report, false);
         return .{ .recipe = .recipe_preflight_refused };
     };
+    if (try holdToBranch(world, registry.data_dir, &verified.resolved.value, .elsewhere, transfer.paths, ask)) |failed| return failed;
     if (!makeDataDir(registry.data_dir)) return .{ .recipe = .recipe_io_failed };
     const registered = registry.import(world.gpa, name, transfer.source, transfer.lock, &diag) catch |err| return try registryFailure(err);
     return buildHere(world, registry.data_dir, planned, &verified.resolved.value, registered.content_hash, transfer.paths);
@@ -855,12 +936,21 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
     var local_vm: LocalVm = undefined;
     local_vm.init(world, &vm);
     const cfg = local_vm.config(data, world, &vm);
+    // A disk that is kept was built already, and takes no network. A lock an earlier Ravine
+    // registered may be from anywhere: its commits are asked about before it is built.
+    const key: store.CacheKey = .{ .arch = planned.arch, .content_hash = content_hash };
+    const kept_already = store.published(&sys.real, world.gpa, data, &key, vm.base_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.IoFailed => return .{ .recipe = .recipe_io_failed },
+    };
+    if (!kept_already) {
+        if (try holdToBranch(world, data, resolved, .elsewhere, paths, askInComputer)) |failed| return failed;
+    }
     var report: builder.Report = .{};
     if (world.building_recipe) |building| building.store(true, .release);
     defer if (world.building_recipe) |building| building.store(false, .release);
     const entry = builder.ensureBuilt(world.gpa, &cfg, planned, resolved, &report) catch |err| {
         if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .recipe = .recipe_cancelled };
-        const key: store.CacheKey = .{ .arch = planned.arch, .content_hash = content_hash };
         var log_buf: sys.PathBuf = undefined;
         if (store.cachePath(&log_buf, data, &key, builder.log_file)) |log| {
             if (store.nonEmptyFile(&sys.real, log)) {
@@ -1192,4 +1282,144 @@ test "a server that stops answering while a recipe is sent to it or built there 
         try std.testing.expect(!deadline.expired());
         try std.testing.expect(failed.? == .server_stopped);
     }
+}
+
+/// Stands in for GitHub: what it was asked, and what it says.
+const FakeAsk = struct {
+    var asked: usize = 0;
+    var says: ?RecipeFailure = null;
+
+    fn ask(_: *const World, _: []const u8, revs: []const checked.Rev, _: parse.RecipePaths) Error!?Failure {
+        asked += revs.len;
+        return if (says) |failure| .{ .recipe = failure } else null;
+    }
+};
+
+/// A recipe, its lock at two commits, and a data directory of their own.
+const LockFromElsewhere = struct {
+    dir_buf: sys.PathBuf = undefined,
+    dir: [:0]const u8 = undefined,
+    source_buf: sys.PathBuf = undefined,
+    source: [:0]const u8 = undefined,
+    lock_buf: sys.PathBuf = undefined,
+    lock: [:0]const u8 = undefined,
+    lock_text: []u8 = undefined,
+    out: Writer.Allocating = .init(std.testing.allocator),
+    err: Writer.Allocating = .init(std.testing.allocator),
+
+    const recipe_text = "system = \"ubuntu-26.04\"\n\n[packages]\njq = \"latest\"\nripgrep = \"latest\"\n";
+    const rev_a = "0123456789abcdef0123456789abcdef01234567";
+    const rev_b = "fedcba9876543210fedcba9876543210fedcba98";
+    const nar = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const resolved: nix.Resolved = .{
+        .nixpkgs = &.{ nix.NixpkgsCommit.init(rev_a, nar).?, nix.NixpkgsCommit.init(rev_b, nar).? },
+        .packages = &.{
+            .{ .name = "jq", .version = "1.7.1", .kind = .{ .nixpkgs = .{ .nixpkgs_index = 0, .arm64 = .{}, .x86_64 = .{} } } },
+            .{ .name = "ripgrep", .version = "15.1.0", .kind = .{ .nixpkgs = .{ .nixpkgs_index = 1, .arm64 = .{}, .x86_64 = .{} } } },
+        },
+    };
+
+    fn make(l: *LockFromElsewhere) !void {
+        const gpa = std.testing.allocator;
+        l.* = .{};
+        var rnd: [8]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        l.dir = try sys.pathZ(&l.dir_buf, "/tmp/ravine-lock-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+        try sys.mkdirExclusive(l.dir);
+        var diag: toml.Diagnostic = .{};
+        const recipe = try gpa.create(toml.Recipe);
+        defer gpa.destroy(recipe);
+        try toml.parseInto(recipe, recipe_text, &diag);
+        const lock = try nix.lockAlloc(gpa, recipe, &resolved);
+        l.lock_text = lock.text;
+        try sys.writeFileAtomic(l.dir, "demo.toml", recipe_text);
+        try sys.writeFileAtomic(l.dir, "demo.json", l.lock_text);
+        l.source = try sys.pathZ(&l.source_buf, "{s}/demo.toml", .{l.dir});
+        l.lock = try sys.pathZ(&l.lock_buf, "{s}/demo.json", .{l.dir});
+        FakeAsk.asked = 0;
+        FakeAsk.says = null;
+    }
+
+    fn world(l: *LockFromElsewhere) World {
+        return .{ .gpa = std.testing.allocator, .out = &l.out.writer, .err = &l.err.writer, .env = io.default_data.Env.process };
+    }
+
+    fn registry(l: *const LockFromElsewhere) Registry {
+        return .{ .s = &sys.real, .data_dir = l.dir };
+    }
+
+    fn isRegistered(l: *const LockFromElsewhere) !bool {
+        var loaded = l.registry().load(std.testing.allocator, "demo") catch |err| return switch (err) {
+            error.NotFound => false,
+            error.BadName, error.Corrupt, error.IoFailed, error.OutOfMemory => |e| e,
+        };
+        loaded.deinit(std.testing.allocator);
+        return true;
+    }
+
+    fn deinit(l: *LockFromElsewhere) void {
+        std.testing.allocator.free(l.lock_text);
+        l.out.deinit();
+        l.err.deinit();
+        sys.removeTreeQuiet(std.testing.allocator, l.dir, 5);
+    }
+};
+
+test "a lock from a file is shown and registered only once each of its commits is on the branch, and asked about once" {
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const world = l.world();
+    const registry = l.registry();
+    for ([_]RecipeFailure{ .recipe_branch_unverified, .recipe_branch_unasked }) |no| {
+        FakeAsk.says = no;
+        const refused = try add(&world, &registry, "demo", l.source, l.lock, true, .{}, FakeAsk.ask);
+        try std.testing.expectEqual(no, refused.?.recipe);
+        try std.testing.expect(!try l.isRegistered());
+        try std.testing.expectEqualStrings("", l.out.written());
+    }
+    // Both were asked about each time: a refusal vouches for none.
+    try std.testing.expectEqual(@as(usize, 4), FakeAsk.asked);
+    FakeAsk.says = null;
+    try std.testing.expect(try add(&world, &registry, "demo", l.source, l.lock, true, .{}, FakeAsk.ask) == null);
+    try std.testing.expect(try l.isRegistered());
+    try std.testing.expectEqual(@as(usize, 6), FakeAsk.asked);
+    try std.testing.expect(try add(&world, &registry, "again", l.source, l.lock, true, .{}, FakeAsk.ask) == null);
+    try std.testing.expectEqual(@as(usize, 6), FakeAsk.asked);
+}
+
+test "a lock sent to a host is registered there only once its commits are on the branch" {
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const registry = l.registry();
+    for ([_]?RecipeFailure{ .recipe_branch_unverified, null }) |says| {
+        FakeAsk.says = says;
+        var ends: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
+        defer sys.close(ends[1]);
+        {
+            defer sys.close(ends[0]);
+            const transfer: Transfer = .{ .source = LockFromElsewhere.recipe_text, .lock = l.lock_text };
+            try transfer.send(std.testing.allocator, ends[0]);
+        }
+        var world = l.world();
+        world.stdin = ends[1];
+        // What a host without a base system says once the lock is taken.
+        const failed = try importAndBuild(&world, &registry, "demo", FakeAsk.ask);
+        try std.testing.expectEqual(says orelse .recipe_base_missing, failed.?.recipe);
+        try std.testing.expectEqual(says == null, try l.isRegistered());
+    }
+}
+
+test "a resolve vouches for the commits it found, and what it kept of an earlier lock is asked about" {
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const world = l.world();
+    const earlier: nix.Resolved = .{ .nixpkgs = LockFromElsewhere.resolved.nixpkgs[1..] };
+    try std.testing.expect(try holdToBranch(&world, l.dir, &LockFromElsewhere.resolved, .{ .resolved_from = &earlier }, .{}, FakeAsk.ask) == null);
+    try std.testing.expectEqual(@as(usize, 1), FakeAsk.asked);
+    try std.testing.expect(try holdToBranch(&world, l.dir, &LockFromElsewhere.resolved, .elsewhere, .{}, FakeAsk.ask) == null);
+    try std.testing.expectEqual(@as(usize, 1), FakeAsk.asked);
 }
