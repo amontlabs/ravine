@@ -71,12 +71,7 @@ pub const text_max = 512;
 /// The sentence a refusal says, without the HTTP around it.
 pub fn text(why: Why, buf: *[text_max]u8) []const u8 {
     return switch (why) {
-        .rule => |r| if (r.overridden.len > 0) ruleOverridden(r, buf) else if (r.reason.len > 0)
-            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}", .{ cut(r.id, 64), cut(r.reason, 200) }) catch "denied"
-        else if (r.tool) |kind| (if (kind.len > 0)
-            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): the tool {s} that the provider at {s} runs", .{ cut(r.id, 64), cut(kind, 64), cut(r.host, 253) })
-        else
-            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): a tool the provider at {s} runs, whose kind could not be read", .{ cut(r.id, 64), cut(r.host, 253) })) catch "denied" else std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): requests to {s}", .{ cut(r.id, 64), cut(r.host, 253) }) catch "denied",
+        .rule => |r| ruleText(r, buf) catch "denied",
         .unlisted => |host| std.fmt.bufPrint(buf, "denied: {s} is not on this computer's list of hosts", .{cut(host, 253)}) catch "denied",
         .overridden => |o| std.fmt.bufPrint(buf, "denied: the request asks {s} to take another {s} than it sends, and no rule of this computer allows that", .{ cut(o.host, 253), cut(o.what, 16) }) catch "denied",
         .you_denied => |host| std.fmt.bufPrint(buf, "denied: the request to {s} was refused in Ravine", .{cut(host, 253)}) catch "denied",
@@ -88,12 +83,21 @@ pub fn text(why: Why, buf: *[text_max]u8) []const u8 {
     };
 }
 
-/// A rule's refusal of a request it matched because the request asks for another method or path:
-/// the rule's words, or the host, then what the request asks for.
-fn ruleOverridden(r: Why.Rule, buf: *[text_max]u8) []const u8 {
-    const what = if (r.reason.len > 0) cut(r.reason, 200) else r.host;
-    const lead: []const u8 = if (r.reason.len > 0) "" else "requests to ";
-    return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}{s}; the request asks {s} to take another {s} than it sends", .{ cut(r.id, 64), lead, cut(what, 253), cut(r.host, 253), cut(r.overridden, 16) }) catch "denied";
+/// What a rule refused: its own words, else the tool or the host it names.
+fn ruleText(r: Why.Rule, buf: *[text_max]u8) error{NoSpaceLeft}![]const u8 {
+    const id = cut(r.id, 64);
+    const host = cut(r.host, 253);
+    const reason = cut(r.reason, 200);
+    if (r.overridden.len > 0) {
+        // It matched because the request asks for another method or path: that is said too.
+        const lead: []const u8 = if (reason.len > 0) "" else "requests to ";
+        const what = if (reason.len > 0) reason else host;
+        return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}{s}; the request asks {s} to take another {s} than it sends", .{ id, lead, what, host, cut(r.overridden, 16) });
+    }
+    if (reason.len > 0) return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}", .{ id, reason });
+    const kind = r.tool orelse return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): requests to {s}", .{ id, host });
+    if (kind.len == 0) return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): a tool the provider at {s} runs, whose kind could not be read", .{ id, host });
+    return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): the tool {s} that the provider at {s} runs", .{ id, cut(kind, 64), host });
 }
 
 fn cut(s: []const u8, n: usize) []const u8 {
