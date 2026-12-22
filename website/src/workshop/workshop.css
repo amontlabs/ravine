@@ -917,7 +917,7 @@
   .ws-video-label { display: none; }
   .ws-video-links { gap: 4px 8px; }
   .ws-bottom a { padding: 2px 0; }
-  .workshop-shell > .site-footer { padding: 12px 0 20px; }
+  .page-shell.workshop-shell > .site-footer { padding: 12px 0 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ws-view-enter,

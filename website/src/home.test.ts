@@ -244,6 +244,32 @@ describe('the home page', () => {
     expect([...sitemap.querySelectorAll('loc')].map((loc) => loc.textContent)).toEqual(['https://ravine.sh/', 'https://ravine.sh/workshop']);
   });
 
+  // The build links the Workshop's stylesheet before site.css, and the dev server and a visit from Home after it:
+  // a rule that only wins by coming later holds in some of those and not in others.
+  it('gives the Workshop no override of a shared rule that depends on which stylesheet comes first', () => {
+    const declarations = (source: string) => {
+      const style = document.head.appendChild(document.createElement('style'));
+      style.textContent = source;
+      const out = new Set<string>();
+      const walk = (rules: CSSRuleList) => {
+        for (const rule of rules) {
+          if (rule instanceof CSSStyleRule) {
+            // A selector list splits at the commas outside brackets.
+            for (const selector of rule.selectorText.split(/,(?![^(]*\))/)) {
+              for (const property of rule.style) out.add(`${selector.trim()} { ${property} }`);
+            }
+          } else if ('cssRules' in rule) walk((rule as CSSGroupingRule).cssRules);
+        }
+      };
+      walk(style.sheet!.cssRules);
+      style.remove();
+      return out;
+    };
+    const shared = declarations(read('src/site.css'));
+    expect(shared.size).toBeGreaterThan(100);
+    expect([...declarations(read('src/workshop/workshop.css'))].filter((d) => shared.has(d))).toEqual([]);
+  });
+
   it('keeps the theme picker consistent with the Workshop page', () => {
     expect(theme).not.toMatch(/iframe|postMessage|data-dark-source/);
     expect(html).toContain('data-theme-picker');
