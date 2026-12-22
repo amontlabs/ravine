@@ -8,8 +8,10 @@
 //! - `<operation>.why`, written when the walk stopped over one file, which one and why, and when it
 //!   went on without a folder above the source that it could not open: in words for the person.
 //!   The record holds only how the import ended; `ravine`, on this Mac too, reads the words here.
-//!   No retry reads it, and one that goes on from the stage keeps it. A computer keeps those of its
-//!   newest `notes_max` imports.
+//! - `<operation>.ignored`, written when Git ignores the folder that was chosen, which is sent.
+//!
+//! No retry reads these two, and one that goes on from the stage keeps them. A computer keeps those
+//! of its newest `notes_max` imports.
 //!
 //! A file whose digest is not the import's (another key, another spec) is not this import's: it
 //! is read as absent. Each file is written whole by `sys.writeFileAtomic`, which flushes the file
@@ -163,12 +165,11 @@ fn writeStagedText(w: *std.Io.Writer, d: Digest, s: Staged) std.Io.Writer.Error!
     inline for (summary_fields) |f| try w.print("{s} {d}\n", .{ f, @field(s.summary, f) });
 }
 
-/// Leaves what the walk of operation `op` has to say for whoever waits for the import, which reads
-/// it with `import_notes.read`.
-pub fn writeNotes(dir: [:0]const u8, op: u64, notes: io.import_notes.Notes) Error!void {
+/// Leaves `text`, what the walk of operation `op` has to say, for whoever waits for the import, which
+/// reads it with `import_notes.read`.
+pub fn writeNote(dir: [:0]const u8, op: u64, kind: io.import_notes.Kind, text: []const u8) Error!void {
     var nb: [64]u8 = undefined;
-    var buf: [io.import_notes.max]u8 = undefined;
-    try sys.writeFileAtomic(dir, try name(&nb, op, "why"), notes.write(&buf));
+    try sys.writeFileAtomic(dir, try name(&nb, op, @tagName(kind)), text[0..@min(text.len, io.import_notes.max)]);
 }
 
 /// How many imports into a computer keep their notes, the newest: whoever waited for one reads its
@@ -188,32 +189,42 @@ pub fn removeOthers(gpa: std.mem.Allocator, dir: [:0]const u8, effect: u64, op: 
     defer sys.freeNames(gpa, names);
     var own: [16]u8 = undefined;
     const own_hex = std.fmt.bufPrint(&own, "{x:0>16}", .{effect}) catch return error.NameTooLong;
-    var notes: std.ArrayList(Note) = .empty;
-    defer notes.deinit(gpa);
-    var own_note: [64]u8 = undefined;
-    const own_why = try name(&own_note, op, "why");
     var removed = false;
     for (names) |n| {
-        var pb: sys.PathBuf = undefined;
-        const path = try sys.pathZ(&pb, "{s}/{s}", .{ dir, n });
-        if (std.mem.endsWith(u8, n, ".why")) {
-            if (!std.mem.eql(u8, n, own_why)) {
-                const info = sys.stat(path) catch return error.ReadFailed;
-                try notes.append(gpa, .{ .name = n, .written_ns = info.mtime_ns });
+        if (!(std.mem.endsWith(u8, n, ".sending") or std.mem.endsWith(u8, n, ".staged")) or std.mem.startsWith(u8, n, own_hex)) continue;
+        try remove(dir, n);
+        removed = true;
+    }
+    var notes: std.ArrayList(Note) = .empty;
+    defer notes.deinit(gpa);
+    for (std.enums.values(io.import_notes.Kind)) |kind| {
+        notes.clearRetainingCapacity();
+        var own_buf: [64]u8 = undefined;
+        const own_note = try name(&own_buf, op, @tagName(kind));
+        for (names) |n| {
+            if (!std.mem.eql(u8, std.fs.path.extension(n), std.fs.path.extension(own_note))) continue;
+            if (std.mem.eql(u8, n, own_note)) {
+                if (staged) continue;
+                try remove(dir, n);
+                removed = true;
                 continue;
             }
-            if (staged) continue;
-        } else if (!(std.mem.endsWith(u8, n, ".sending") or std.mem.endsWith(u8, n, ".staged")) or std.mem.startsWith(u8, n, own_hex)) continue;
-        try sys.unlink(path);
-        removed = true;
-    }
-    std.mem.sort(Note, notes.items, {}, Note.isNewer);
-    for (notes.items[@min(notes.items.len, notes_max - 1)..]) |note| {
-        var pb: sys.PathBuf = undefined;
-        try sys.unlink(try sys.pathZ(&pb, "{s}/{s}", .{ dir, note.name }));
-        removed = true;
+            var pb: sys.PathBuf = undefined;
+            const info = sys.stat(try sys.pathZ(&pb, "{s}/{s}", .{ dir, n })) catch return error.ReadFailed;
+            try notes.append(gpa, .{ .name = n, .written_ns = info.mtime_ns });
+        }
+        std.mem.sort(Note, notes.items, {}, Note.isNewer);
+        for (notes.items[@min(notes.items.len, notes_max - 1)..]) |note| {
+            try remove(dir, note.name);
+            removed = true;
+        }
     }
     if (removed) try sys.flushDir(dir);
+}
+
+fn remove(dir: [:0]const u8, file: []const u8) Error!void {
+    var pb: sys.PathBuf = undefined;
+    try sys.unlink(try sys.pathZ(&pb, "{s}/{s}", .{ dir, file }));
 }
 
 const Note = struct {
@@ -257,19 +268,21 @@ test "a journal reads back what was written, and only for its own key and spec" 
     // Other effects' files go; this one's stay.
     try writeSending(dir, 0xcd, d, .{ .nonce = 1, .attempts = 1 });
     // The notes of the newest imports stay, this one's only when it goes on from its stage.
-    const why = struct {
-        fn there(t: *fixture.Tmp, op: u64) !bool {
-            return fixture.lexists(try t.path(try std.fmt.allocPrint(t.arena.allocator(), "imports/{x:0>16}.why", .{op})));
-        }
-    };
     const older = 40;
-    for (0..older) |i| try writeNotes(dir, 0x100 - i, .{ .words = "said" });
-    try writeNotes(dir, key.op, .{ .words = "said" });
-    try removeOthers(testing.allocator, dir, key.effect, key.op, true);
-    try testing.expect(try why.there(&tmp, key.op));
-    for (0..older) |i| try testing.expectEqual(i > older - notes_max, try why.there(&tmp, 0x100 - i));
-    try removeOthers(testing.allocator, dir, key.effect, key.op, false);
-    try testing.expect(!try why.there(&tmp, key.op) and try why.there(&tmp, 0x100 - older + 1));
+    for (std.enums.values(io.import_notes.Kind)) |kind| {
+        const note = struct {
+            fn there(t: *fixture.Tmp, op: u64, of: io.import_notes.Kind) !bool {
+                return fixture.lexists(try t.path(try std.fmt.allocPrint(t.arena.allocator(), "imports/{x:0>16}.{s}", .{ op, @tagName(of) })));
+            }
+        };
+        for (0..older) |i| try writeNote(dir, 0x100 - i, kind, "said");
+        try writeNote(dir, key.op, kind, "said");
+        try removeOthers(testing.allocator, dir, key.effect, key.op, true);
+        try testing.expect(try note.there(&tmp, key.op, kind));
+        for (0..older) |i| try testing.expectEqual(i > older - notes_max, try note.there(&tmp, 0x100 - i, kind));
+        try removeOthers(testing.allocator, dir, key.effect, key.op, false);
+        try testing.expect(!try note.there(&tmp, key.op, kind) and try note.there(&tmp, 0x100 - older + 1, kind));
+    }
     try testing.expect(try readSending(testing.allocator, dir, 0xcd, d) == null);
     try testing.expect(try readSending(testing.allocator, dir, key.effect, d) != null);
 }

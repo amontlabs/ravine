@@ -2259,10 +2259,10 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
 /// nothing, as an older one, has nothing said for it. With `--json` each is a notice on standard
 /// error, the last of the name `notice`.
 fn sayNotes(s: *Session, line: *const api.FilesImported, out: *std.Io.Writer, notice: []const u8) RunError!void {
-    const kept = (try io.import_notes.read(s.world.gpa, s.data, line)) orelse return;
-    defer kept.deinit(s.world.gpa);
-    if (kept.notes.ignored) try sayNote(s, out, "ignored_folder_copied", io.import_notes.folder_ignored);
-    if (kept.notes.words.len > 0) try sayNote(s, out, notice, kept.notes.words);
+    const notes = try io.import_notes.read(s.world.gpa, s.data, line);
+    defer notes.deinit(s.world.gpa);
+    if (notes.ignored) try sayNote(s, out, "ignored_folder_copied", io.import_notes.folder_ignored);
+    if (notes.words.len > 0) try sayNote(s, out, notice, notes.words);
 }
 
 fn sayNote(s: *Session, out: *std.Io.Writer, notice: []const u8, words: []const u8) RunError!void {

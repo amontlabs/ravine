@@ -1469,9 +1469,8 @@ test "computers import and setup --import wait for the copy, and print what your
         // Git ignores the folder that was chosen: said after what was sent, before the rest.
         for (0..64) |op| {
             var name_buf: [32]u8 = undefined;
-            var notes_buf: [io.import_notes.max]u8 = undefined;
-            const notes: io.import_notes.Notes = .{ .ignored = true, .words = "Ravine could not open /src." };
-            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), notes.write(&notes_buf));
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), "Ravine could not open /src.");
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.ignored", .{op}), "");
         }
         const ignored = try runIn(d, &.{ "computers", "import", m, d, "--to", "build" }, .{});
         defer ignored.deinit();
@@ -1497,7 +1496,9 @@ test "computers import and setup --import wait for the copy, and print what your
         for (0..64) |op| {
             var name_buf: [32]u8 = undefined;
             var why_buf: sys.PathBuf = undefined;
-            try sys.unlink(try sys.pathZ(&why_buf, "{s}/{s}", .{ imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}) }));
+            for ([_][]const u8{ "why", "ignored" }) |kind| {
+                try sys.unlink(try sys.pathZ(&why_buf, "{s}/{s}", .{ imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, kind }) }));
+            }
         }
     }
     // Not known to be in place: said so, and how to look.

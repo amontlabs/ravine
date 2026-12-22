@@ -1520,20 +1520,19 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
         var buf: sys.PathBuf = undefined;
         try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}{s}", .{ tmp.path(), sub }));
     }
-    const Case = struct { notes: io.import_notes.Notes, failed: bool = false, says: bool };
+    const Case = struct { kind: []const u8, failed: bool = false, says: bool };
     const cases = [_]Case{
-        .{ .notes = .{ .ignored = true }, .says = true },
-        .{ .notes = .{ .words = "Ravine could not open /src." }, .says = false },
+        .{ .kind = "why", .says = false },
+        .{ .kind = "ignored", .says = true },
         // Nothing was copied.
-        .{ .notes = .{ .ignored = true }, .failed = true, .says = false },
+        .{ .kind = "ignored", .failed = true, .says = false },
     };
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         for (0..16) |op| {
-            var buf: [io.import_notes.max]u8 = undefined;
             var dir_buf: sys.PathBuf = undefined;
             var name_buf: [32]u8 = undefined;
-            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), case.notes.write(&buf));
+            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), "Git ignores this folder. It was copied because you chose it.\n");
         }
         mock.import_answer = if (case.failed) .{ .failed = .destination_exists } else null;
         gpa.free(try snapshotOf(a));

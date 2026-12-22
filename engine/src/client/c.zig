@@ -1228,9 +1228,9 @@ fn eventsJson(where: Where, records: []const api.EventRecord) error{OutOfMemory}
         .ssh => {},
         .local => |data| for (records) |*r| {
             const line = client_mod.eventCase("files_imported", &r.event) orelse continue;
-            const kept = (try io.import_notes.read(g.gpa, data, line)) orelse continue;
-            defer kept.deinit(g.gpa);
-            if (kept.notes.ignored) try ignored.append(g.gpa, @backingInt(line.op));
+            const notes = try io.import_notes.read(g.gpa, data, line);
+            defer notes.deinit(g.gpa);
+            if (notes.ignored) try ignored.append(g.gpa, @backingInt(line.op));
         },
     }
     return jsonBufWith(Told{ .records = records, .ignored = ignored.items }, writeRecords);
