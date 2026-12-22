@@ -1400,7 +1400,8 @@ pub const Observer = struct {
 const testing = std.testing;
 const image = @import("image.zig");
 
-const Recorder = struct {
+/// Keeps every event the observer says.
+pub const Recorder = struct {
     events: std.ArrayList(Event) = .empty,
     gpa: std.mem.Allocator,
 
@@ -1437,17 +1438,7 @@ const Recorder = struct {
     }
 };
 
-const MemReader = struct {
-    img: []const u8,
-    fn read(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
-        const self: *MemReader = @ptrCast(@alignCast(ctx));
-        if (b >= self.img.len / block_size) return error.Unreadable;
-        out.* = self.img[@intCast(b * block_size)..][0..block_size].*;
-    }
-    pub fn reader(self: *MemReader) ext4.Reader {
-        return .{ .ctx = self, .read = read };
-    }
-};
+const MemReader = image.MemReader;
 
 test "a file made, written and renamed is said as facts of its transaction" {
     const gpa = testing.allocator;

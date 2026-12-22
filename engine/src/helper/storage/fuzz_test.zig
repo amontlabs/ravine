@@ -25,31 +25,8 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const bs = ext4.block_size;
 
-/// Reads blocks of an image in memory.
-const MemReader = struct {
-    img: []const u8,
-    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
-        const self: *MemReader = @ptrCast(@alignCast(ctx));
-        if (b >= self.img.len / bs) return error.Unreadable;
-        out.* = self.img[@intCast(b * bs)..][0..bs].*;
-    }
-    fn reader(self: *MemReader) ext4.Reader {
-        return .{ .ctx = self, .read = read };
-    }
-};
-
-/// Keeps every event the observer says.
-const Recorder = struct {
-    events: std.ArrayList(observer.Event) = .empty,
-    gpa: std.mem.Allocator,
-    fn emit(ctx: *anyopaque, e: observer.Event) void {
-        const self: *Recorder = @ptrCast(@alignCast(ctx));
-        self.events.append(self.gpa, e) catch return;
-    }
-    fn sink(self: *Recorder) observer.Sink {
-        return .{ .ctx = self, .emit = emit };
-    }
-};
+const MemReader = image.MemReader;
+const Recorder = observer.Recorder;
 
 const Input = struct { data: []const u8, knob: u64 };
 

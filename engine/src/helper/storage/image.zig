@@ -448,19 +448,20 @@ pub const Journal = struct {
     }
 };
 
-const testing = std.testing;
-
-const MemReader = struct {
+/// Reads the blocks of a disk held in memory.
+pub const MemReader = struct {
     img: []const u8,
     fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
         const self: *MemReader = @ptrCast(@alignCast(ctx));
-        if ((b + 1) * block_size > self.img.len) return error.Unreadable;
+        if (b >= self.img.len / block_size) return error.Unreadable;
         out.* = self.img[@intCast(b * block_size)..][0..block_size].*;
     }
     pub fn reader(self: *MemReader) ext4.Reader {
         return .{ .ctx = self, .read = read };
     }
 };
+
+const testing = std.testing;
 
 test "the image parses as ext4 with its journal" {
     const img = try testing.allocator.alloc(u8, 64 * block_size);

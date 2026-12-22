@@ -81,7 +81,7 @@ pub fn idOf(name: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
 pub const Chain = struct {
     deltas: [deltas_max]u64 = undefined,
     delta_count: usize = 0,
-    bases: [deltas_max]u64 = undefined,
+    bases: [bases_max]u64 = undefined,
     base_count: usize = 0,
 
     pub fn deltaIds(self: *const Chain) []const u64 {

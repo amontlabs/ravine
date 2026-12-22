@@ -12,58 +12,31 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const bs = ext4.block_size;
 
-const MemReader = struct {
-    img: []const u8,
-    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
-        const self: *MemReader = @ptrCast(@alignCast(ctx));
-        if (b >= self.img.len / bs) return error.Unreadable;
-        out.* = self.img[@intCast(b * bs)..][0..bs].*;
-    }
-    fn reader(self: *MemReader) ext4.Reader {
-        return .{ .ctx = self, .read = read };
-    }
-};
+const MemReader = image.MemReader;
+const Recorder = observer.Recorder;
 
-const Recorder = struct {
-    events: std.ArrayList(observer.Event) = .empty,
-    fn emit(ctx: *anyopaque, e: observer.Event) void {
-        const self: *Recorder = @ptrCast(@alignCast(ctx));
-        self.events.append(gpa, e) catch return;
-    }
-    fn sink(self: *Recorder) observer.Sink {
-        return .{ .ctx = self, .emit = emit };
-    }
-    fn gaps(self: *const Recorder) usize {
-        var n: usize = 0;
-        for (self.events.items) |e| switch (e) {
-            .gap => n += 1,
-            .commit => {},
-            .fact => {},
-        };
-        return n;
-    }
-    /// Whether a fact created inode `ino`.
-    fn created(self: *const Recorder, ino: u64) bool {
-        for (self.events.items) |e| switch (e) {
-            .fact => |f| switch (f.fact.op) {
-                .create => if (f.fact.file) |k| {
-                    if (k.ino == ino) return true;
-                },
-                .write, .change, .unowned, .link, .unlink, .rename => {},
+/// Whether a fact created inode `ino`.
+fn created(rec: *const Recorder, ino: u64) bool {
+    for (rec.events.items) |e| switch (e) {
+        .fact => |f| switch (f.fact.op) {
+            .create => if (f.fact.file) |k| {
+                if (k.ino == ino) return true;
             },
-            .gap => {},
-            .commit => {},
-        };
-        return false;
-    }
-    fn check(self: *const Recorder) !void {
-        for (self.events.items) |e| switch (e) {
-            .fact => |f| try testing.expect(f.fact.range_count <= f.fact.ranges.len),
-            .gap => {},
-            .commit => {},
-        };
-    }
-};
+            .write, .change, .unowned, .link, .unlink, .rename => {},
+        },
+        .gap => {},
+        .commit => {},
+    };
+    return false;
+}
+
+fn check(rec: *const Recorder) !void {
+    for (rec.events.items) |e| switch (e) {
+        .fact => |f| try testing.expect(f.fact.range_count <= f.fact.ranges.len),
+        .gap => {},
+        .commit => {},
+    };
+}
 
 const Input = struct { data: []const u8, knob: u64 };
 
@@ -114,7 +87,7 @@ fn fuzzShort(_: void, smith: *Smith) anyerror!void {
     const maxlen: u32 = @intCast(2 + (in.knob >> 1) % (image.journal_blocks - 1));
     std.mem.writeInt(u32, disk[image.journal_block * bs + 0x10 ..][0..4], maxlen, .big);
     var mr: MemReader = .{ .img = disk };
-    var rec: Recorder = .{};
+    var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try observer.Observer.init(gpa, mr.reader(), rec.sink(), 1, .{ .journal_blocks = 8, .shadows = 4, .dir_blocks = 4, .owners = 4 });
     defer obs.deinit();
@@ -125,7 +98,7 @@ fn fuzzShort(_: void, smith: *Smith) anyerror!void {
         obs.written(image.journal_block + (k >> 8) % image.journal_blocks, in.data[at..][0..bs]);
         k = k *% 0x9E37_79B9_7F4A_7C15 +% 1;
     }
-    try rec.check();
+    try check(&rec);
     try testing.expect(obs.jfree.items.len <= 8);
 }
 
@@ -152,7 +125,7 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
     const logical = try gpa.dupe(u8, disk);
     defer gpa.free(logical);
     var mr: MemReader = .{ .img = disk };
-    var rec: Recorder = .{};
+    var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     var obs = try observer.Observer.init(gpa, mr.reader(), rec.sink(), 1, .{ .journal_blocks = 16, .shadows = 16, .dir_blocks = 8, .owners = 8 });
     defer obs.deinit();
@@ -178,9 +151,9 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
         k = k *% 0x9E37_79B9_7F4A_7C15 +% 1;
         try j.checkpoint(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
         feed(&obs, disk, &touched);
-        try testing.expect(rec.created(ino) or rec.gaps() > gaps_before);
+        try testing.expect(created(&rec, ino) or rec.gaps() > gaps_before);
     }
-    try rec.check();
+    try check(&rec);
     // The next transactions, written whole, are followed whatever came before: each said, or a
     // gap while it is written.
     for (0..2) |i| {
@@ -191,7 +164,7 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
         feed(&obs, disk, &touched);
         try j.checkpoint(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
         feed(&obs, disk, &touched);
-        try testing.expect(rec.created(ino) or rec.gaps() > gaps_before);
+        try testing.expect(created(&rec, ino) or rec.gaps() > gaps_before);
     }
 }
 
@@ -226,7 +199,7 @@ fn fuzzLarge(_: void, smith: *Smith) anyerror!void {
     const logical = try gpa.dupe(u8, disk);
     defer gpa.free(logical);
     var mr: MemReader = .{ .img = disk };
-    var rec: Recorder = .{};
+    var rec: Recorder = .{ .gpa = gpa };
     defer rec.events.deinit(gpa);
     const cache: u32 = @intCast(8 + (in.knob >> 1) % 64);
     var obs = try observer.Observer.init(gpa, mr.reader(), rec.sink(), 1, .{ .journal_blocks = cache, .shadows = 512 });
@@ -259,10 +232,10 @@ fn fuzzLarge(_: void, smith: *Smith) anyerror!void {
         feed(&obs, disk, &touched);
         // A transaction past the cache is a gap, and the file made after it is said.
         if (n + 2 > cache) try testing.expect(rec.gaps() > 0);
-        try testing.expect(rec.created(ino));
+        try testing.expect(created(&rec, ino));
         ino += 1;
     }
-    try rec.check();
+    try check(&rec);
     // Nothing is left held once every transaction is read or given up.
     try testing.expectEqual(@as(usize, cache), obs.jfree.items.len);
 }
