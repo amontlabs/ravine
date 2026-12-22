@@ -129,6 +129,14 @@ test "the longest address fits the redirect, and nothing else is in it" {
     try expectTag(.received, "HTTP/1.1 307 x\r\nLocation: " ++ to ++ "p\r\n\r\n");
 }
 
+test "nothing of a reply is left in the reader once it is wiped, also behind an interim head" {
+    var reader: answer.ReplyReader = .{};
+    const reply = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1455/success?id_token=not-a-real-token\r\n\r\n";
+    try testing.expectEqual(answer.Answer.received, readIn(&reader, reply, reply.len));
+    reader.wipe();
+    try testing.expectEqual(null, std.mem.indexOf(u8, &reader.buf, "not-a-real-token"));
+}
+
 test "random replies read the same whole and in pieces, and lead only where a link may" {
     var prng = std.Random.DefaultPrng.init(0x0512);
     const random = prng.random();

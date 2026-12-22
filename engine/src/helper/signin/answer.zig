@@ -60,8 +60,9 @@ pub const ReplyReader = struct {
         return ofStatus(status);
     }
 
+    /// Clears every byte read: dropping an interim head leaves some behind what is held.
     pub fn wipe(self: *ReplyReader) void {
-        std.crypto.secureZero(u8, self.buf[0..self.len]);
+        std.crypto.secureZero(u8, &self.buf);
         self.len = 0;
     }
 
