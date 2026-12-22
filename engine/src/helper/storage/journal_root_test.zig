@@ -132,7 +132,7 @@ const World = struct {
     landed: ?Landed = null,
     was: [blocks]u64 = undefined,
     is: [blocks]u64 = undefined,
-    /// What was said last of each block, or 0 when a gap was.
+    /// What was said last of each block, or 0 when a gap that does not name it was.
     told: [blocks]u64 = undefined,
     obs: observer.Observer = undefined,
     reader: observer.NameReader = undefined,
@@ -272,7 +272,7 @@ const World = struct {
             const now = if (w.said[b]) (if (placed) meaning(b, w.disk.of(b)) else w.given(b)) else if (placed) meaning(b, w.disk.of(b)) else w.is[b];
             const needs = w.was[b] != w.is[b] or (placed and now != w.is[b]);
             if (w.gap) {
-                w.told[b] = if (needs) 0 else if (w.said[b]) now else w.told[b];
+                w.told[b] = if (w.said[b]) now else if (needs) 0 else w.told[b];
                 continue;
             }
             if (needs and !w.said[b] and w.told[b] != w.is[b] and w.told[b] != now) w.failed = error.Silent;
