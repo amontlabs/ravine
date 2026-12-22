@@ -425,19 +425,21 @@ pub fn writeGrant(w: *Writer, r: api.PortRange) Error!void {
 // The record and receipts: facts, reports and gaps never look alike
 // ---------------------------------------------------------------------------------------------
 
-/// How a line of the record is marked: what Ravine saw, what a program inside told it, or what
-/// the record is missing.
+/// How a line is marked: what Ravine saw, what a program inside told it, what the record is
+/// missing, or what the matcher makes of a line, which is never in the record itself.
 pub const Mark = enum {
     fact,
     report,
     gap,
+    opinion,
 
-    /// The words that start the line, all as wide.
+    /// The words that start each row of the line, all as wide.
     pub fn words(m: Mark) []const u8 {
         return switch (m) {
-            .fact => "fact              ",
-            .report => "report, unverified",
-            .gap => "gap               ",
+            .fact => "fact                ",
+            .report => "report, unverified  ",
+            .gap => "gap                 ",
+            .opinion => "opinion             ",
         };
     }
 };
@@ -470,73 +472,48 @@ pub fn writeRecordLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, widt
     try writeRecordLineWith(&arena, w, raw, width);
 }
 
-/// Same as `writeRecordLine`, reusing `arena` across calls (stack-first for normal lines,
-/// freeing overflow nodes without calling `rawAlloc` on reset).
+/// `writeRecordLine` with memory the caller keeps from one line to the next.
 pub fn writeRecordLineWith(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
-    defer _ = arena.reset(.free_all);
-    var stack_buf: [4096]u8 = undefined;
-    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, arena.allocator());
-    const a = bfa.allocator();
-    var content: Writer.Allocating = .init(a);
-    const mark = writeLineContent(a, &content.writer, raw) catch |err| switch (err) {
-        // The writer writes into memory: it fails only when there is none.
-        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-    };
-    var prefix_buf: [32]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&prefix_buf, "{s}  ", .{mark.words()}) catch |err| switch (err) {
-        error.NoSpaceLeft => return error.OutOfMemory,
-    };
-    try writeRows(w, prefix, prefix, content.written(), width);
+    try writeMarkedLine(arena, w, raw, width, writeLineContent);
 }
 
 /// Writes one line of matcher opinions (`opinions.jsonl`), always marked as an opinion (never as
 /// a fact), distinguishing fact attributions from report match/mismatch verdicts.
-pub fn writeOpinionLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    try writeOpinionLineWith(&arena, w, raw, width);
+pub fn writeOpinionLineWith(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
+    try writeMarkedLine(arena, w, raw, width, writeOpinionContent);
 }
 
-/// Same as `writeOpinionLine`, reusing `arena` across calls (stack-first for normal lines,
-/// freeing overflow nodes without calling `rawAlloc` on reset).
-pub fn writeOpinionLineWith(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
+/// Writes what `writeContent` makes of `raw` in rows that each start with the mark it returns.
+/// A line of the usual length is read in memory of the stack; `arena` holds what is over, and
+/// is let go after each line.
+fn writeMarkedLine(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize, comptime writeContent: fn (std.mem.Allocator, *Writer, []const u8) (Error || error{OutOfMemory})!Mark) (Error || error{OutOfMemory})!void {
     defer _ = arena.reset(.free_all);
     var stack_buf: [4096]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, arena.allocator());
     const a = bfa.allocator();
     var content: Writer.Allocating = .init(a);
-    writeOpinionContent(a, &content.writer, raw) catch |err| switch (err) {
+    const mark = writeContent(a, &content.writer, raw) catch |err| switch (err) {
+        // The writer writes into memory: it fails only when there is none.
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
-    try writeRows(w, "opinion             ", "opinion             ", content.written(), width);
+    try writeRows(w, mark.words(), mark.words(), content.written(), width);
 }
 
-fn writeOpinionContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Error || error{OutOfMemory})!void {
+/// The object a line of JSON holds, or null when it does not read as one.
+fn objectOfLine(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?std.json.ObjectMap {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => {
-            try w.writeAll("a line that does not read: ");
-            try writeEscaped(w, raw);
-            return;
-        },
-        error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => {
-            try w.writeAll("a line that does not read: ");
-            try writeEscaped(w, raw);
-            return;
-        },
-        error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => {
-            try w.writeAll("a line that does not read: ");
-            try writeEscaped(w, raw);
-            return;
-        },
+        error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return null,
+        error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return null,
+        error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return null,
     };
-    const obj = switch (value) {
-        .object => |o| o,
-        .null, .bool, .integer, .float, .number_string, .string, .array => {
-            try w.writeAll("a line that does not read: ");
-            try writeEscaped(w, raw);
-            return;
-        },
+    return objectOf(value);
+}
+
+fn writeOpinionContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Error || error{OutOfMemory})!Mark {
+    const obj = try objectOfLine(arena, raw) orelse {
+        try writeUnread(w, raw);
+        return .opinion;
     };
     if (obj.get("report_index")) |ri| {
         try w.writeAll("report #");
@@ -570,30 +547,23 @@ fn writeOpinionContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (E
             },
             .null, .bool, .integer, .float, .number_string, .array, .object => try writeJsonValue(arena, w, op),
         }
-    } else {
-        try w.writeAll("?");
-    }
+    } else try w.writeAll("?");
+    return .opinion;
 }
 
 /// Writes what follows a record line's mark: `#12  <time>  <kind>  <fields>`, its text values
 /// quoted, everything escaped. Returns the line's mark.
 fn writeLineContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Error || error{OutOfMemory})!Mark {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return unreadLine(w, raw),
-        error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return unreadLine(w, raw),
-        error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return unreadLine(w, raw),
+    const obj = try objectOfLine(arena, raw) orelse {
+        try writeUnread(w, raw);
+        return .report;
     };
-    const obj = switch (value) {
-        .object => |o| o,
-        .null, .bool, .integer, .float, .number_string, .string, .array => return unreadLine(w, raw),
-    };
-    const is = stringField(obj, "is");
-    const kind = stringField(obj, "kind");
+    const is = stringOf(obj.get("is"));
+    const kind = stringOf(obj.get("kind"));
     try w.writeAll("#");
     if (obj.get("seq")) |seq| try writeJsonValue(arena, w, seq) else try w.writeAll("?");
     try w.writeAll("  ");
-    try writeEscaped(w, stringField(obj, "time") orelse "?");
+    try writeEscaped(w, stringOf(obj.get("time")) orelse "?");
     try w.writeAll("  ");
     try writeEscaped(w, kind orelse "?");
     var first = true;
@@ -613,18 +583,9 @@ fn writeLineContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Erro
     return markOf(is, kind, json.isEngineSource(obj));
 }
 
-fn unreadLine(w: *Writer, raw: []const u8) Error!Mark {
+fn writeUnread(w: *Writer, raw: []const u8) Error!void {
     try w.writeAll("a line that does not read: ");
     try writeEscaped(w, raw);
-    return .report;
-}
-
-fn stringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
-    const v = obj.get(name) orelse return null;
-    return switch (v) {
-        .string => |s| s,
-        .null, .bool, .integer, .float, .number_string, .array, .object => null,
-    };
 }
 
 /// A JSON value of a record line: a string quoted and escaped; anything else as compact JSON,
@@ -885,12 +846,53 @@ pub fn writeImportFailed(w: *Writer, line: *const api.FilesImported) Error!void 
             try writeDest(w, &line.spec);
             try w.writeAll(" failed: nothing was placed.");
         },
-        .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .content_differs, .source_full => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
-        .table_full, .record_behind, .not_allowed, .disk_too_small, .unknown_computer, .operation_under_way, .computer_running, .invalid_host => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
-        .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
-        .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .changed_since_shown, .unknown_extension, .shipped_with_ravine => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
-        .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
-        .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+        .engine_unreachable,
+        .version_unsupported,
+        .unauthenticated,
+        .invalid_input,
+        .session_evicted,
+        .number_too_low,
+        .content_differs,
+        .source_full,
+        .table_full,
+        .record_behind,
+        .not_allowed,
+        .disk_too_small,
+        .unknown_computer,
+        .operation_under_way,
+        .computer_running,
+        .invalid_host,
+        .duplicate_secret_name,
+        .empty_hosts,
+        .unknown_secret,
+        .unknown_checkpoint,
+        .unknown_link,
+        .port_busy,
+        .expired,
+        .unknown_port,
+        .not_supported_in_mvp,
+        .unknown_receipt,
+        .write_failed,
+        .state_damaged,
+        .log_damaged,
+        .changed_since_shown,
+        .unknown_extension,
+        .shipped_with_ravine,
+        .extension_enabled,
+        .manifest_refused,
+        .already_imported,
+        .extension_installed,
+        .extension_not_installed,
+        .rule_id_taken,
+        .unknown_panel,
+        .panel_refused,
+        .invalid_port,
+        .service_granted,
+        .unknown_service,
+        .once_only,
+        .port_grant_overlaps,
+        .unknown_port_grant,
+        => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
     }
 }
 
@@ -953,24 +955,7 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const v = std.json.parseFromSliceLeaky(std.json.Value, a, panel_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.SyntaxError,
-        error.UnexpectedEndOfInput,
-        error.BufferUnderrun,
-        error.ValueTooLong,
-        error.Overflow,
-        error.InvalidCharacter,
-        error.InvalidNumber,
-        error.InvalidEnumTag,
-        error.DuplicateField,
-        error.UnknownField,
-        error.MissingField,
-        error.LengthMismatch,
-        error.UnexpectedToken,
-        => return error.NotAPanel,
-    };
-    const top = objectOf(v) orelse return error.NotAPanel;
+    const top = try objectOfLine(a, panel_json) orelse return error.NotAPanel;
     try writeEscaped(w, stringOf(top.get("title")) orelse return error.NotAPanel);
     try w.writeAll(" (");
     try writeEscaped(w, stringOf(top.get("id")) orelse return error.NotAPanel);

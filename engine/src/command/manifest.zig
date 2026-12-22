@@ -503,6 +503,7 @@ fn writeImportLineSchema(jw: *Stringify) Error!void {
     try jw.endObject();
 }
 
+/// The schema of a line of `panels show`: the engine's JSON of the panel, after `v`.
 fn writePanelLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
     try kv(jw, "type", "object");

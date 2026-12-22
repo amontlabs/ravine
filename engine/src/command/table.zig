@@ -1108,18 +1108,6 @@ pub fn halfOf(comptime action: Action) Half {
     @compileError("not a call of the protocol: " ++ @tagName(action));
 }
 
-/// The actions of `group`, in the order of `Action`.
-pub fn actionsOf(comptime group: api.Group) []const Action {
-    comptime {
-        @setEvalBranchQuota(100_000);
-        var out: []const Action = &.{};
-        for (std.enums.values(Action)) |a| {
-            if (groupOf(a) == group) out = out ++ &[_]Action{a};
-        }
-        return out;
-    }
-}
-
 comptime {
     @setEvalBranchQuota(400_000);
     // The table holds every action once, in the order of `Action`.
