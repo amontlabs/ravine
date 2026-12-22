@@ -1060,6 +1060,37 @@ test "a report the disk shows nothing about, of a file it never spoke of, is not
     try testing.expectEqual(types.ReportOpinion{ .none = .nothing_to_compare }, w.m.ofReport(gone).?);
 }
 
+test "a repeated change the kernel reports once is no lie: a mode set back, a file cut and written again" {
+    var w = try W.init();
+    defer w.deinit();
+    // One program sets 600, then 644, then 600 again, in one transaction: the third is not
+    // reported, since the first says the same.
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 20, .mode = 0o600 } });
+    const mode = w.m.nextReport() - 1;
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 20, .mode = 0o644 } });
+    // It appends to a file, then cuts it and writes again: the second write is not reported.
+    const log: FileKey = .{ .dev = root_dev, .ino = 1002, .gen = 1 };
+    try w.rep(100, write(log, 20));
+    try w.rep(100, .{ .setattr = .{ .file = log, .tid = 20, .size = 0 } });
+    const cut = w.m.nextReport() - 1;
+    _ = try w.commit(20, &.{
+        .{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o600, .size = 10 },
+        .{ .op = .change, .file = log, .what = .{ .size = true, .mtime = true }, .mode = 0o644, .size = 5 },
+    });
+    try testing.expectEqual(types.ReportOpinion.matched, w.m.ofReport(mode).?);
+    try testing.expectEqual(types.ReportOpinion.matched, w.m.ofReport(mode + 1).?);
+    try testing.expectEqual(types.ReportOpinion.matched, w.m.ofReport(cut).?);
+    // A mode none of them said is a lie still, and a size with no write.
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 21, .mode = 0o600 } });
+    try w.rep(100, .{ .setattr = .{ .file = log, .tid = 21, .size = 9 } });
+    _ = try w.commit(21, &.{
+        .{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o4777, .size = 10 },
+        .{ .op = .change, .file = log, .what = .{ .size = true }, .mode = 0o644, .size = 5 },
+    });
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(cut + 1).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(cut + 2).?);
+}
+
 test "a file with more names than four keeps its opinions, and so does everything after it" {
     var w = try W.init();
     defer w.deinit();

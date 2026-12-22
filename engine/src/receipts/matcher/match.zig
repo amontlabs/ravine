@@ -1690,7 +1690,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             var made = false;
             var names = false;
             var only_removed = true;
-            var last_attr: ?u32 = null;
+            // The kernel reports a change a program repeats once: the attributes the transaction left
+            // can be those of any of its reports, and a write can come after one that is not said.
+            const st = self.stateAfter(c, key, tid);
+            var wrote = false;
+            var attributes = false;
+            var mode: enum { unsaid, shown, not_shown } = .unsaid;
+            var length: enum { unsaid, shown, not_shown } = .unsaid;
             var first_n: ?Number = null;
             var it = self.reportsOf(c, key);
             while (it.next()) |j| {
@@ -1707,11 +1713,24 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             .create, .tmpfile, .link, .rename => only_removed = false,
                         }
                     },
-                    .setattr => {
+                    .setattr => |sa| {
                         if (first_n == null) first_n = r.n;
-                        last_attr = j;
+                        attributes = true;
+                        if (st) |x| {
+                            if (sa.mode) |m| if ((x.mode & 0o7777) == (m & 0o7777)) {
+                                mode = .shown;
+                            } else if (mode == .unsaid) {
+                                mode = .not_shown;
+                            };
+                            if (sa.size) |n| if (x.size == n) {
+                                length = .shown;
+                            } else if (length == .unsaid) {
+                                length = .not_shown;
+                            };
+                        }
                     },
-                    .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+                    .write => wrote = true,
+                    .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
             }
             var shown: Change = .{};
@@ -1734,31 +1753,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (only_removed and !seen and self.namesAt(c, key, tid) == null) return .nothing;
                 return .mismatch;
             }
-            if (last_attr) |a| {
-                const sa = self.kept[a].body.setattr;
-                if (self.stateAfter(c, key, tid)) |st| {
-                    if (sa.mode) |m| {
-                        if ((st.mode & 0o7777) != (m & 0o7777)) return .mismatch;
-                    }
-                    if (sa.size) |s| {
-                        if (st.size != s and !self.writeAfter(a, tid, below)) return .mismatch;
-                    }
-                } else if (!names) return .nothing;
-            }
+            if (attributes and st == null and !names) return .nothing;
+            if (mode == .not_shown or (length == .not_shown and !wrote)) return .mismatch;
             return .matched;
-        }
-
-        /// Whether a write of the file in transaction `tid` was reported after report `a`, below
-        /// `below`.
-        fn writeAfter(self: *Self, a: u32, tid: Tid, below: Number) bool {
-            const s = &self.kept[a];
-            const key = s.body.setattr.file;
-            var it = self.reportsOf(s.count, key);
-            while (it.next()) |j| {
-                const r = &self.kept[j];
-                if (self.classes[j] == .write and r.n > s.n and r.n < below and self.tids[j] == tid and self.isOf(j, s.count, key)) return true;
-            }
-            return false;
         }
 
         /// The file's mode and size once commit `tid` was applied, from its facts of the latest
