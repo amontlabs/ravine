@@ -340,17 +340,20 @@ test "a removed file's inode keeps a checksum that holds, in a block where no in
     try image.expectSealed(out);
 }
 
-test "a private key that runs into a block of names is erased up to it" {
+test "a private key that runs into a block of names is erased up to its last line" {
     const d = try testImage();
     defer gpa.free(d);
-    // In a block in use that no file names, before the folder's.
-    const cut = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
+    // In a block in use that no file names, before the folder's. One byte alone shows the end of the
+    // last line, which stays.
+    const last = "\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5QUJDREVGR0hJSktM\n";
+    const cut = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0" ++ last;
     @memcpy(blockOf(d, 39)[block_size - cut.len ..], cut);
     image.setBlockUsed(d, 39, true);
     image.sealAll(d);
     const out = try scrubbed(d);
     defer gpa.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "TUlJ") == null);
+    try testing.expect(std.mem.endsWith(u8, blockOf(out, 39), "\x00" ++ last));
     try testing.expectEqualSlices(u8, blockOf(d, 40), blockOf(out, 40));
 }
 

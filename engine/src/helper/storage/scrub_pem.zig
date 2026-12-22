@@ -78,6 +78,8 @@ pub fn erase(window: []u8, first: usize, starts: usize, dirty: []bool) Found {
     // A key without a header does not reach before the last marker, which may be the header of a key
     // for tests.
     var floor = first -| span_max;
+    // Where the lines erased from a header stop, of a key longer than what is looked at from there.
+    var gone: ?usize = null;
     var at = first;
     // Each turn goes past a marker.
     while (nextMarker(window, at, starts)) |m| {
@@ -88,9 +90,14 @@ pub fn erase(window: []u8, first: usize, starts: usize, dirty: []bool) Found {
             floor = at;
             const text: Text = .{ .from = header, .to = end.text, .head = true, .tail = end.tail };
             found = found.with(eraseLines(window, text, .{ .from = m, .to = header }, end.line, dirty));
+            // It held no zero before.
+            if (std.mem.lastIndexOfScalar(u8, window[header..end.text], 0)) |zero| gone = header + zero + 1;
         } else if (markerEnd(window, m, end_marker)) |to| {
-            const text = textBefore(window, @max(floor, (m + 1) -| span_max), m);
+            var text = textBefore(window, @max(floor, (m + 1) -| span_max), m);
             floor = to;
+            if (text) |*t| if (t.from == gone) {
+                t.goes_on = true;
+            };
             if (text) |t| found = found.with(eraseLines(window, t, null, .{ .from = m, .to = to }, dirty));
         } else floor = m;
     }
@@ -124,6 +131,8 @@ const Text = struct {
     tail: bool,
     /// It starts where a page of a database goes on with a long text, with nothing of another field.
     page: bool = false,
+    /// It starts with what a key's own text goes on with, so the first mark is one of the key's.
+    goes_on: bool = false,
 };
 
 /// Erases the lines of the key in `text` whose ends are shown, and with them the header or the end
@@ -256,7 +265,8 @@ const Key = struct {
         const is_whole = key.text.head and key.text.tail;
         if ((no_start or no_end or !(is_last or is_whole)) and !key.isWide(i, at_cut)) return false;
         const more = like(before, after, if (no_end) .start else .end) orelse return false;
-        if (no_start or no_end) return true;
+        if (no_end) return isShown(after, more.b, .start);
+        if (no_start) return key.text.goes_on or isShown(before, more.a, .end);
         if (like(before, after, .start) == null) return false;
         // A sentence between a line of base64 and the only marker says that it is no key's.
         return is_whole or !hasWord(if (key.text.head) more.a else more.b);
@@ -338,9 +348,11 @@ fn textBefore(window: []const u8, from: usize, end: usize) ?Text {
         if (n == 0) {
             text.from = i + 1;
             text.other = false;
+            text.goes_on = false;
         } else if (window[i] == '-' and isMarker(window[i..])) {
             text.from = i;
             text.other = std.mem.startsWith(u8, window[i..], begin_marker);
+            text.goes_on = text.other;
         }
         i += @max(n, 1);
     }
@@ -349,6 +361,7 @@ fn textBefore(window: []const u8, from: usize, end: usize) ?Text {
     if (text.from > page and text.from <= page + page_number and window[page] == 0) {
         text.from = @min(end, page + page_number);
         text.page = true;
+        text.goes_on = true;
     }
     return text;
 }
@@ -510,6 +523,35 @@ fn like(a: []const u8, b: []const u8, side: Side) ?struct { a: []const u8 = "", 
         if (cb == null and same) return .{ .a = more_a };
         if (ca != cb) return null;
     }
+}
+
+/// Whether the mark `cut`, all there is on one side of a line, shows from its `side` on where the
+/// line ends; `rest` is what it holds more than the mark on the other side. One character does not:
+/// a count of 10 in a row of a database is a line end, and the field before it may read as base64.
+/// With a part of the key's next line behind it, it does.
+fn isShown(cut: []const u8, rest: []const u8, side: Side) bool {
+    var mark = switch (side) {
+        .start => cut[0 .. cut.len - rest.len],
+        .end => cut[rest.len..],
+    };
+    const one = nextOf(&mark, side);
+    const two = nextOf(&mark, side);
+    if (one != null and two != null) return true;
+    const text = std.mem.trim(u8, rest, " +");
+    var part: ?Run = null;
+    var at: usize = 0;
+    while (nextRun(text, at, text.len)) |run| : (at = run.to) {
+        const beside = switch (side) {
+            .start => run.from == 0,
+            .end => run.to == text.len,
+        };
+        if (beside) part = run;
+    }
+    const run = part orelse return false;
+    if (run.chars < part_min) return false;
+    // Few words hold both, and few parts of a line lack one of them.
+    const letters = text[run.from..run.to];
+    return std.mem.indexOfAny(u8, letters, std.ascii.lowercase) != null and std.mem.indexOfAny(u8, letters, std.ascii.uppercase) != null;
 }
 
 /// Whether `mark` holds a word, other than those of the two lines of a key with a password.

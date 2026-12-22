@@ -1251,8 +1251,9 @@ test "a private key goes whole with CR LF, a blank line, a header line, or a NUL
         "-----BEGIN RSA PRIVATE KEY-----\r\n" ++ rsa_line ++ "\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
         "-----BEGIN PRIVATE KEY-----\n\n" ++ rsa_line ++ "\n-----END PRIVATE KEY-----\n",
         "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n" ++ rsa_line ++ "\n-----END RSA PRIVATE KEY-----\n",
-        // Nothing shows where the lines beside the NUL start and end: they stay.
-        "-----BEGIN OPENSSH PRIVATE KEY-----\n" ++ rsa_line ++ "\nAAAA\x00" ++ "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5" ++ "\n" ++ rsa_line ++ "\nZm9vYmFy\n-----END OPENSSH PRIVATE KEY-----\n",
+        // Nothing shows where the lines beside the NUL start and end: they stay. The first eight
+        // characters of the one before it show the end of the line above.
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n" ++ rsa_line ++ "\nAAAAabcd\x00" ++ "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5" ++ "\n" ++ rsa_line ++ "\nZm9vYmFy\n-----END OPENSSH PRIVATE KEY-----\n",
     };
     for (keys) |key| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);

@@ -578,6 +578,67 @@ test "a key for tests goes whole when a private key's end line ends it" {
     };
 }
 
+test "a field that one byte alone would make the end of a cut key's line stays" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(6, 44, &bytes);
+    const blob = try std.mem.concat(gpa, u8, body);
+    defer gpa.free(blob);
+    const header = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    // A key's first characters, an id of 32 that makes a line of 76 with them, and a count of 10,
+    // before a number or before a text.
+    for ([_][]const u8{ "\x0a\x01", "\x0aclaude-opus-5-6\x01", "\x0aClaude Opus\x01" }) |after| {
+        const row = try std.mem.concat(gpa, u8, &.{ "\x07", header, "\n", blob[0..44], "0b0c6b1eaaaa4bbb8ccc1234567890ab", after });
+        defer gpa.free(row);
+        const out = try scrubbed(row);
+        defer gpa.free(out);
+        errdefer std.debug.print("text of a title, {any}\n", .{after});
+        try testing.expectEqualStrings(row, out);
+    }
+    // A part of the next line does show where the one before it ends, whatever it starts with.
+    for ([_][]const u8{ "", "+" }) |sign| {
+        var title: Text = .{};
+        defer title.deinit();
+        try title.put("\x07", .{});
+        try title.putKey(header);
+        try title.put("\n", .{});
+        try title.putKey(body[1]);
+        try title.put("\n{s}{s}\x01", .{ sign, body[0][0..12] });
+        const out = try scrubbed(title.has.written());
+        defer gpa.free(out);
+        errdefer std.debug.print("text of a title of two lines, '{s}'\n", .{sign});
+        try testing.expectEqualStrings(title.want.written(), out);
+    }
+    // A note that names a header, a signature, and a count of 10 or 32.
+    for ([_]usize{ 64, 70, 76 }) |wide| for ([_][2][]const u8{ .{ "", "\x20" }, .{ "\n", "\x0a" }, .{ " ", "\x20" } }) |sides| {
+        const row = try std.mem.concat(gpa, u8, &.{ "\x07see ", header, sides[0], blob[0..wide], sides[1], "\x01" });
+        defer gpa.free(row);
+        const out = try scrubbed(row);
+        defer gpa.free(out);
+        errdefer std.debug.print("text of a signature of {d}, {any}\n", .{ wide, sides });
+        try testing.expectEqualStrings(row, out);
+    };
+    // A text that ends with a key and a word, and its last characters in the next field: the word
+    // and what is left of a line make one of 64.
+    var t: Text = .{};
+    defer t.deinit();
+    try t.put("\x07", .{});
+    try t.putKey(body[3]);
+    try t.put("\n", .{});
+    for (0..2) |field| {
+        if (field == 0) try t.putKey(body[4]) else try t.put("{s}", .{body[4][6..]});
+        try t.put("\n", .{});
+        try t.putKey(body[5]);
+        try t.put("\n", .{});
+        try t.putKey("-----END PRIVATE KEY-----");
+        try t.put("\nthanks", .{});
+    }
+    // The first line of the text starts with no mark at all.
+    @memcpy(t.want.written()[1..65], body[3]);
+    const out = try scrubbed(t.has.written());
+    defer gpa.free(out);
+    try testing.expectEqualStrings(t.want.written(), out);
+}
+
 test "base64 near a text that only names a key's lines stays" {
     var bytes: [64][64]u8 = undefined;
     const body = makeBody(40, 40, &bytes);

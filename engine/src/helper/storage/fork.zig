@@ -339,7 +339,8 @@ test "a fork that is not made says at which login and inode and why, and nothing
     image.writeInode(big, 13, 0x8180, 100 * image.block_size, 1, 30, 100, 1);
     image.setInodeUsed(big, 13, true);
     @memset(big[30 * image.block_size ..][0 .. 100 * image.block_size], 'Q');
-    const head = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
+    const key_line = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
+    const head = "-----BEGIN RSA PRIVATE KEY-----\n" ++ key_line ++ key_line;
     @memcpy(big[30 * image.block_size ..][0..head.len], head);
     try testing.expectEqualStrings("fork 9: a private key with one end missing was in inode 13: what was found of it is erased, and a part of it may be left\n", try forkLine(big, true, &out));
 }
