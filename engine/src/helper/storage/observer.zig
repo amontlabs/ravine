@@ -529,6 +529,8 @@ pub const Observer = struct {
     version: u64 = 0,
     /// The first transaction the names lack, while they lack any.
     missed: ?Place = null,
+    /// The first transaction followed since the last ones missed.
+    seen_from: u32 = 0,
     /// The transaction the log goes on at once those dropped are over.
     goes_on: ?u32 = null,
     /// The first transaction the disk's names lacked when the guest started.
@@ -605,6 +607,7 @@ pub const Observer = struct {
             self.names.expect(root_ino);
             self.tail = .{ .pos = sup.start, .seq = sup.sequence };
             self.read_to = sup.sequence;
+            self.seen_from = sup.sequence;
             if (sup.start == 0) {
                 self.reading = .names;
                 self.own_log = true;
@@ -1090,11 +1093,14 @@ pub const Observer = struct {
         if (self.shadow_at.get(b)) |s| {
             if (!std.mem.eql(u8, &self.shadows[s].data, data)) {
                 if (self.logHeld(b, data)) return self.dropShadow(b);
-                // Bytes no commit holds: the committed copy stays, for every later read of the block.
                 if (!self.superWrite(b, data)) {
                     self.say(pending);
                     self.gap(.{ .reason = .metadata_outside_journal, .block = b });
                     self.stray(b);
+                    // Bytes no commit holds: the committed copy stays, for every later read of the
+                    // block. One older than a transaction missed does not: that one may have given
+                    // the bytes, and the copy would never leave.
+                    if (seqBefore(self.shadows[s].seq, self.seen_from)) self.dropShadow(b);
                 }
                 return;
             }
@@ -1772,6 +1778,7 @@ pub const Observer = struct {
     fn goOn(self: *Observer, seq: u32) void {
         if (self.goes_on == null or self.goes_on != seq) self.lose();
         self.goes_on = null;
+        self.seen_from = seq;
     }
 
     fn read(self: *Observer, reading: Reading) void {
@@ -3005,6 +3012,33 @@ test "a directory removed with all it holds in one commit tells each name in it"
     for (r.unlinked.items) |p| try paths.print(testing.allocator, "{s}\n", .{p});
     try testing.expectEqualStrings("/d/sub\n/d/kept\n/d/sub/f\n/d\n", paths.items);
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "copies older than a transaction missed leave once their blocks are written in place" {
+    const r = try Rig.init(64 + 400, true);
+    defer r.deinit();
+    try image.placeJournal(r.disk, true, 64, 200, 200);
+    r.sync();
+    var obs = try r.observer(.{ .journal_blocks = 40, .shadows = 8 });
+    defer obs.deinit();
+    var j: image.Journal = .{ .base = 64 };
+    for (0..3) |round| {
+        // Six blocks are committed, then again in a transaction larger than is kept.
+        var blocks: [60]u64 = undefined;
+        for (&blocks, 0..) |*b, i| {
+            b.* = 270 + round * 60 + i;
+            r.logical[@intCast(b.* * block_size)] = 1;
+        }
+        try j.commit(r.logical, r.disk, blocks[0..6], &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        for (blocks) |b| r.logical[@intCast(b * block_size)] = 2;
+        try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+        try j.commit(r.logical, r.disk, &.{image.bbitmap_block}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, &blocks ++ [_]u64{image.bbitmap_block}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+    }
+    try testing.expectEqual(@as(usize, 8), obs.shadow_free.items.len);
 }
 
 test "what the kernel writes in place from the log it found is no gap, and no write of anything" {
