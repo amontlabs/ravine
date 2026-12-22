@@ -8,6 +8,7 @@ const fixture = @import("fixture_test.zig");
 
 const c = std.c;
 const testing = std.testing;
+const makeGitDir = fixture.makeGitDir;
 const Writer = std.Io.Writer;
 
 const Walked = struct {
@@ -34,15 +35,6 @@ fn walkTo(source: []const u8, opts: *const walk.Options) !Walked {
     const summary = try walk.stream(gpa, &root, opts, &out.writer);
     try testing.expectEqual(p.summary.repositories, summary.repositories);
     return .{ .summary = summary, .archive = try out.toOwnedSlice() };
-}
-
-/// A folder laid out as Git lays out a Git directory: `HEAD`, `objects` and `refs`.
-fn makeGitDir(tmp: *fixture.Tmp, rel: []const u8) !void {
-    const a = tmp.arena.allocator();
-    _ = try tmp.mkdir(rel);
-    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/HEAD", .{rel}), "ref: refs/heads/main\n");
-    _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/objects", .{rel}));
-    _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/refs", .{rel}));
 }
 
 /// A folder with one file of each suffix, in a repository of its own.
@@ -372,4 +364,79 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
         Cases.envLinkRoot,
         Cases.gitFileNotCounted,
     });
+}
+
+/// Whether Git ignores `rel` of the repository whose top is `top`.
+fn gitIgnores(top: []const u8, rel: []const u8) !bool {
+    const ran = try fixture.run(testing.allocator, &.{ "git", "-C", top, "-c", "core.excludesFile=/dev/null", "check-ignore", "-q", rel }, "", null);
+    defer testing.allocator.free(ran.out);
+    return switch (ran.code) {
+        0 => true,
+        1 => false,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+/// The walk of `root` leaves `LEFT` behind and sends `KEPT`.
+fn expectFiltered(root: []const u8) !void {
+    var walked = try walkTo(root, &.{});
+    defer walked.deinit();
+    if (walked.holds("LEFT-SECRET")) {
+        std.debug.print("{s}: an ignored file was sent\n", .{root});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(walked.holds("KEPT-FILE"));
+}
+
+test "files imported: a .git that is no repository leaves the folder in the repository above" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("repo/.gitignore", "secret.txt\n");
+    const subs = [_][]const u8{ "empty", "junk", "gone" };
+    for (subs) |sub| {
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "repo/{s}", .{sub}));
+        const dot_git = try std.fmt.allocPrint(a, "repo/{s}/.git", .{sub});
+        if (std.mem.eql(u8, sub, "empty")) {
+            _ = try tmp.mkdir(dot_git);
+        } else {
+            _ = try tmp.writeFile(dot_git, if (std.mem.eql(u8, sub, "junk")) "junk\n" else "gitdir: /nowhere/at/all\n");
+        }
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/{s}/secret.txt", .{sub}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/{s}/keep.txt", .{sub}), "KEPT-FILE");
+        try testing.expect(try gitIgnores(repo, try std.fmt.allocPrint(a, "{s}/secret.txt", .{sub})));
+        try expectFiltered(try tmp.path(try std.fmt.allocPrint(a, "repo/{s}", .{sub})));
+    }
+    try expectFiltered(repo);
+}
+
+test "files imported: a .git file is followed to a Git directory only, and to plain files there" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    // A folder of the Mac that is no Git directory, and happens to hold `info/exclude`.
+    _ = try tmp.mkdir("elsewhere");
+    _ = try tmp.mkdir("elsewhere/info");
+    _ = try tmp.writeFile("elsewhere/info/exclude", "keep.txt\n");
+    _ = try tmp.mkdir("root");
+    _ = try tmp.writeFile("root/keep.txt", "KEPT-FILE");
+    _ = try tmp.writeFile("root/.git", try std.fmt.allocPrint(a, "gitdir: {s}\n", .{try tmp.path("elsewhere")}));
+    try expectFiltered(try tmp.path("root"));
+    // Made a Git directory, its patterns are read: a worktree's is one.
+    _ = try tmp.writeFile("elsewhere/HEAD", "ref: refs/heads/main\n");
+    _ = try tmp.mkdir("elsewhere/objects");
+    _ = try tmp.mkdir("elsewhere/refs");
+    {
+        var walked = try walkTo(try tmp.path("root"), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("KEPT-FILE"));
+    }
+    // What is no plain file there is never opened: opening this one for reading would wait for a
+    // writer.
+    try fixture.expectRun(&.{ "/bin/rm", try tmp.path("elsewhere/info/exclude") });
+    try fixture.expectRun(&.{ "/usr/bin/mkfifo", try tmp.path("elsewhere/pipe") });
+    try fixture.symlink("../pipe", try tmp.path("elsewhere/info/exclude"));
+    try expectFiltered(try tmp.path("root"));
 }

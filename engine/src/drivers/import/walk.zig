@@ -22,7 +22,9 @@
 //! - Git's patterns are read where Git reads them: `.gitignore` files, `info/exclude` of the
 //!   repository's Git directory (found through a `.git` file and a `commondir` for a linked
 //!   worktree or a submodule), and the user's global excludes (`readGlobalExcludes`). Those
-//!   outside the root are read only as patterns, bounded, and never sent.
+//!   outside the root are read only as patterns, bounded, and never sent. A `.git` file or link
+//!   may name any folder of the Mac: it is followed only to a Git directory (`Repository`), and
+//!   only plain files of a bounded size are opened there.
 //! - A file that changes while it is read (size, time, inode) ends the walk: what was sent is not
 //!   a copy of any state the file was in.
 //! - Git configs are sent without their credentials, and with their SSH remotes rewritten to
@@ -176,18 +178,30 @@ fn kindOf(mode: u32) Kind {
 
 fn statError(e: c.E) StatError {
     return switch (e) {
-        .NOENT, .NOTDIR => error.NotFound,
+        // A loop of links leads to nothing.
+        .NOENT, .NOTDIR, .LOOP => error.NotFound,
         .ACCES, .PERM => error.AccessDenied,
         else => error.Failed,
     };
 }
 
+/// Whether a link is taken for what it is, or for what it leads to.
+const Links = enum { not_followed, followed };
+
 /// What `name` under `dir` is, without following a link; `dir` itself when `name` is null.
 fn statAt(dir: Fd, name: ?[*:0]const u8) StatError!Meta {
+    return statWith(dir, name, .not_followed);
+}
+
+fn statWith(dir: Fd, name: ?[*:0]const u8, links: Links) StatError!Meta {
+    const nofollow: u32 = switch (links) {
+        .not_followed => c.AT.SYMLINK_NOFOLLOW,
+        .followed => 0,
+    };
     if (is_linux) {
         const linux = std.os.linux;
         const want: linux.STATX = .{ .TYPE = true, .MODE = true, .INO = true, .SIZE = true, .MTIME = true, .CTIME = true };
-        const flags: u32 = if (name == null) linux.AT.SYMLINK_NOFOLLOW | linux.AT.EMPTY_PATH else linux.AT.SYMLINK_NOFOLLOW;
+        const flags: u32 = if (name == null) nofollow | linux.AT.EMPTY_PATH else nofollow;
         var stx: linux.Statx = undefined;
         if (c.statx(dir, name orelse "", flags, want, &stx) != 0) return statError(c.errno(@as(c_int, -1)));
         const got = stx.mask;
@@ -204,7 +218,7 @@ fn statAt(dir: Fd, name: ?[*:0]const u8) StatError!Meta {
         };
     }
     var st: c.Stat = undefined;
-    const rc = if (name) |n| c.fstatat(dir, n, &st, c.AT.SYMLINK_NOFOLLOW) else c.fstat(dir, &st);
+    const rc = if (name) |n| c.fstatat(dir, n, &st, nofollow) else c.fstat(dir, &st);
     if (rc != 0) return statError(c.errno(rc));
     const m = st.mtime();
     const ct = st.ctime();
@@ -226,10 +240,18 @@ const Opening = enum { directory, file };
 
 /// Opens `name` under `dir`, never following a link, never waiting on a FIFO.
 fn openAt(dir: Fd, name: [*:0]const u8, what: Opening) OpenError!Fd {
-    var flags: c.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true };
+    return openWith(dir, name, what, .not_followed);
+}
+
+fn openWith(dir: Fd, name: [*:0]const u8, what: Opening, links: Links) OpenError!Fd {
+    var flags: c.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true };
     flags.DIRECTORY = switch (what) {
         .directory => true,
         .file => false,
+    };
+    flags.NOFOLLOW = switch (links) {
+        .not_followed => true,
+        .followed => false,
     };
     while (true) {
         const fd = c.openat(dir, name, flags);
@@ -406,7 +428,7 @@ pub const Root = struct {
                 error.OutOfMemory => return error.OutOfMemory,
             };
             // Inside a `.git` folder no pattern applies: none is read from above.
-            if (!root.place.dot_git and !hasEntry(fd, ".git")) try root.findRepository(opts);
+            if (!root.place.dot_git and !try isRepositoryTop(gpa, fd, opts.limits.ignore_file)) try root.findRepository(opts);
         } else {
             root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
         }
@@ -479,7 +501,7 @@ pub const Root = struct {
                 gpa.free(name);
                 return err;
             };
-            if (hasEntry(parent, ".git")) {
+            if (try isRepositoryTop(gpa, parent, opts.limits.ignore_file)) {
                 found = true;
                 break;
             }
@@ -506,9 +528,12 @@ pub const Root = struct {
             files.deinit(gpa);
         }
         const top = levels.items[n - 1].fd;
-        if (try readInfoExclude(gpa, top, opts.limits.ignore_file)) |bytes| {
-            errdefer gpa.free(bytes);
-            try files.append(gpa, .{ .base = try gpa.dupe(u8, ""), .bytes = bytes });
+        if (try Repository.open(gpa, top, opts.limits.ignore_file)) |repository| {
+            defer repository.close();
+            if (try repository.infoExclude(gpa, opts.limits.ignore_file)) |bytes| {
+                errdefer gpa.free(bytes);
+                try files.append(gpa, .{ .base = try gpa.dupe(u8, ""), .bytes = bytes });
+            }
         }
         // From the top (the last level) down to the root's folder (the first).
         var base_len: usize = 0;
@@ -516,7 +541,7 @@ pub const Root = struct {
         while (i > 0) {
             i -= 1;
             const dir_fd = levels.items[i].fd;
-            if (try readPatternFile(gpa, dir_fd, ".gitignore", opts.limits.ignore_file)) |bytes| {
+            if (try readPatternFile(gpa, dir_fd, ".gitignore", opts.limits.ignore_file, .not_followed)) |bytes| {
                 errdefer gpa.free(bytes);
                 try files.append(gpa, .{ .base = try gpa.dupe(u8, prefix.items[0..base_len]), .bytes = bytes });
             }
@@ -545,17 +570,12 @@ fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutO
     return error.NotThere;
 }
 
-/// Whether `dir` holds an entry `name`, of any kind.
-fn hasEntry(dir: Fd, name: [*:0]const u8) bool {
-    _ = statAt(dir, name) catch return false;
-    return true;
-}
-
-/// The bytes of the regular file `name` under `dir`, read whole; null when there is none, or
-/// when it is a link, which Git does not follow for a file of patterns. One that cannot be read
+/// The bytes of the regular file `name` under `dir`, read whole; null when there is none, when it
+/// is no plain file, or when it is a link and `links` are not followed: Git follows none for a
+/// `.gitignore`, and follows them for what it keeps in its own directory. One that cannot be read
 /// whole fails: the walk never goes on without its patterns.
-fn readPatternFile(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, max: u32) Error!?[]u8 {
-    const m = statAt(dir, name) catch |err| switch (err) {
+fn readPatternFile(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, max: u32, links: Links) Error!?[]u8 {
+    const m = statWith(dir, name, links) catch |err| switch (err) {
         error.NotFound => return null,
         error.AccessDenied, error.Failed => return error.SourceUnreadable,
     };
@@ -564,7 +584,7 @@ fn readPatternFile(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, max: u3
         .symlink, .directory, .other => return null,
     }
     if (m.dataless or m.size > max) return error.SourceUnreadable;
-    const fd = openAt(dir, name, .file) catch return error.SourceUnreadable;
+    const fd = openWith(dir, name, .file, links) catch return error.SourceUnreadable;
     defer sys.close(fd);
     const now = statAt(fd, null) catch return error.SourceUnreadable;
     if (!now.sameFile(m)) return error.SourceChanged;
@@ -575,52 +595,78 @@ fn readPatternFile(gpa: std.mem.Allocator, dir: Fd, name: [*:0]const u8, max: u3
     };
 }
 
-/// The patterns of `info/exclude` of the repository whose top is `top`, where Git reads them:
-/// under `.git` when it is a folder; when it is a file (a linked worktree's or a submodule's),
-/// under the Git directory it names, or under that one's common directory when it has one. The
-/// folders a `.git` file and a `commondir` name may lie outside the root: they are opened only
-/// to read this one file of patterns, bounded, and nothing of them is sent.
-fn readInfoExclude(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?[]u8 {
-    const gitdir = (try openGitDir(gpa, top, max)) orelse return null;
-    defer sys.close(gitdir);
-    const common = try openCommonDir(gpa, gitdir, max);
-    defer if (common) |fd| sys.close(fd);
-    const info = openAt(common orelse gitdir, "info", .directory) catch |err| switch (err) {
-        error.Changed => return null,
-        error.AccessDenied, error.Failed => return error.SourceUnreadable,
-    };
-    defer sys.close(info);
-    return readPatternFile(gpa, info, "exclude", max);
+/// The repository a folder is the top of, as Git tells one (`is_git_directory`): its Git
+/// directory has a `HEAD`, and `objects` and `refs` where its `commondir` says or in itself. A
+/// `.git` that leads to none makes no repository: the one above goes on through it.
+const Repository = struct {
+    /// The Git directory: the `.git` folder, or the folder a `.git` file names.
+    gitdir: Fd,
+    /// Where `info` and the objects are when it is not there: a linked worktree's `commondir`.
+    common: ?Fd,
+
+    fn open(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Repository {
+        var found: Repository = .{ .gitdir = (try openGitDir(gpa, top, max)) orelse return null, .common = null };
+        var kept = false;
+        defer if (!kept) found.close();
+        if (hasKind(found.gitdir, "commondir", .file, .not_followed)) {
+            found.common = (try openCommonDir(gpa, found.gitdir, max)) orelse return null;
+        }
+        if (!hasHead(found.gitdir) or !hasObjects(found.shared())) return null;
+        kept = true;
+        return found;
+    }
+
+    fn close(r: Repository) void {
+        if (r.common) |fd| sys.close(fd);
+        sys.close(r.gitdir);
+    }
+
+    fn shared(r: Repository) Fd {
+        return r.common orelse r.gitdir;
+    }
+
+    /// The patterns of its `info/exclude`.
+    fn infoExclude(r: Repository, gpa: std.mem.Allocator, max: u32) Error!?[]u8 {
+        const info = openAt(r.shared(), "info", .directory) catch |err| switch (err) {
+            error.Changed => return null,
+            error.AccessDenied, error.Failed => return error.SourceUnreadable,
+        };
+        defer sys.close(info);
+        return readPatternFile(gpa, info, "exclude", max, .not_followed);
+    }
+};
+
+/// Whether the folder open on `fd` is the top of a repository.
+fn isRepositoryTop(gpa: std.mem.Allocator, fd: Fd, max: u32) Error!bool {
+    const repository = (try Repository.open(gpa, fd, max)) orelse return false;
+    repository.close();
+    return true;
 }
 
-/// The Git directory of the repository whose top is `top`: its `.git` folder, or the folder its
-/// `.git` file names (`gitdir: <path>`, read from `top` when relative); null when there is none.
+/// What the `.git` of the folder `top` leads to: the folder itself, or the one its file names
+/// (`gitdir: <path>`, read from `top` when relative); null when that is no folder.
 fn openGitDir(gpa: std.mem.Allocator, top: Fd, max: u32) Error!?Fd {
-    const m = statAt(top, ".git") catch |err| switch (err) {
+    const m = statWith(top, ".git", .not_followed) catch |err| switch (err) {
         error.NotFound => return null,
         error.AccessDenied, error.Failed => return error.SourceUnreadable,
     };
     switch (m.kind) {
-        .directory => return openAt(top, ".git", .directory) catch |err| switch (err) {
-            error.Changed => null,
-            error.AccessDenied, error.Failed => error.SourceUnreadable,
-        },
+        .directory => return openDirFollowing(top, ".git"),
         .file => {},
         .symlink, .other => return null,
     }
-    const bytes = (try readPatternFile(gpa, top, ".git", max)) orelse return null;
+    const bytes = (try readPatternFile(gpa, top, ".git", max, .not_followed)) orelse return null;
     defer gpa.free(bytes);
-    // Git reads `gitdir: ` and the rest of the file, its trailing white space dropped.
     const prefix = "gitdir: ";
     if (!std.mem.startsWith(u8, bytes, prefix)) return null;
-    return openDirFollowing(top, std.mem.trimEnd(u8, bytes[prefix.len..], &std.ascii.whitespace));
+    return openDirFollowing(top, std.mem.trimEnd(u8, bytes[prefix.len..], "\r\n"));
 }
 
 /// The common directory that the `commondir` of the Git directory `gitdir` names (a linked
 /// worktree's: where `info` and the objects are), read from `gitdir` when relative; null when it
 /// has none.
 fn openCommonDir(gpa: std.mem.Allocator, gitdir: Fd, max: u32) Error!?Fd {
-    const bytes = (try readPatternFile(gpa, gitdir, "commondir", max)) orelse return null;
+    const bytes = (try readPatternFile(gpa, gitdir, "commondir", max, .not_followed)) orelse return null;
     defer gpa.free(bytes);
     return openDirFollowing(gitdir, std.mem.trimEnd(u8, bytes, "\r\n"));
 }
@@ -825,10 +871,20 @@ fn isConfigName(name: []const u8, fold: bool) bool {
     return sameName(name, "config", fold) or sameName(name, "config.worktree", fold);
 }
 
-/// Whether `dir` holds `name` of kind `kind`, its link not followed.
-fn hasKind(dir: Fd, name: [*:0]const u8, kind: Kind) bool {
-    const m = statAt(dir, name) catch return false;
+/// Whether `dir` holds `name` of kind `kind`.
+fn hasKind(dir: Fd, name: [*:0]const u8, kind: Kind, links: Links) bool {
+    const m = statWith(dir, name, links) catch return false;
     return kindIndex(m.kind) == kindIndex(kind);
+}
+
+/// Whether a Git directory's `HEAD` is in `fd`: a file, or the link older versions of Git made.
+fn hasHead(fd: Fd) bool {
+    return hasKind(fd, "HEAD", .file, .not_followed) or hasKind(fd, "HEAD", .symlink, .not_followed);
+}
+
+/// Whether `objects` and `refs` are in `fd`.
+fn hasObjects(fd: Fd) bool {
+    return hasKind(fd, "objects", .directory, .not_followed) and hasKind(fd, "refs", .directory, .not_followed);
 }
 
 /// Whether the folder open on `fd` is laid out as a Git directory, as Git's `is_git_directory`
@@ -836,9 +892,8 @@ fn hasKind(dir: Fd, name: [*:0]const u8, kind: Kind) bool {
 /// are. A bare repository, a submodule's under `modules/` and a worktree's under `worktrees/`
 /// are such folders, whatever their names.
 fn isGitDir(fd: Fd) bool {
-    if (!hasKind(fd, "HEAD", .file) and !hasKind(fd, "HEAD", .symlink)) return false;
-    if (hasKind(fd, "commondir", .file)) return true;
-    return hasKind(fd, "objects", .directory) and hasKind(fd, "refs", .directory);
+    if (!hasHead(fd)) return false;
+    return hasKind(fd, "commondir", .file, .not_followed) or hasObjects(fd);
 }
 
 /// Where the folder open on `fd`, which `meta` describes, sits: in a Git directory when it or a
@@ -1239,16 +1294,17 @@ const Walker = struct {
         }
         if (!dir_place.dot_git) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
-            if (listed.has.dot_git) {
+            if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts.limits.ignore_file)) |repository| {
+                defer repository.close();
                 w.scope_offset = if (w.full.items.len == 0) 0 else w.full.items.len + 1;
                 w.scope_first = w.set.patterns.items.len;
-                if (try readInfoExclude(w.gpa, fd, w.opts.limits.ignore_file)) |bytes| {
+                if (try repository.infoExclude(w.gpa, w.opts.limits.ignore_file)) |bytes| {
                     defer w.gpa.free(bytes);
                     try w.push("", bytes);
                 }
-            }
+            };
             if (listed.has.gitignore) {
-                if (try readPatternFile(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file)) |bytes| {
+                if (try readPatternFile(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file, .not_followed)) |bytes| {
                     defer w.gpa.free(bytes);
                     const base = if (w.full.items.len > w.scope_offset) w.full.items[w.scope_offset..] else "";
                     try w.push(base, bytes);
@@ -1976,7 +2032,7 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
             var tmp = try fixture.Tmp.make();
             defer tmp.remove();
             _ = try tmp.mkdir("repo");
-            _ = try tmp.mkdir("repo/.git");
+            try fixture.makeGitDir(&tmp, "repo/.git");
             _ = try tmp.mkdir("repo/.git/info");
             _ = try tmp.writeFile("repo/.git/info/exclude", "*.tmp\n");
             _ = try tmp.writeFile("repo/.gitignore", "app/build/\n");
@@ -1992,7 +2048,7 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
             _ = try tmp.writeFile("home/my-ignore", "*.bak\n");
             // A nested repository starts its own scope: the outer patterns do not reach into it.
             _ = try tmp.mkdir("repo/app/vendor");
-            _ = try tmp.mkdir("repo/app/vendor/.git");
+            try fixture.makeGitDir(&tmp, "repo/app/vendor/.git");
             _ = try tmp.writeFile("repo/app/vendor/y.tmp", "kept");
             var left = try walkTo(try tmp.path("repo/app"), &.{ .home = home });
             defer left.deinit();
