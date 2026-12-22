@@ -158,6 +158,26 @@ import Testing
         #expect(OverviewCheckpointStep.next(from: stop(3), delta: 1, in: []) == nil)
     }
 
+    /// The ring under the pointer follows its checkpoint when a computer above goes away, and goes
+    /// with it.
+    @Test func aCheckpointIsPlacedInTheLaneItHasNow() {
+        func lane(_ id: UInt64, _ checkpoints: [UInt64]) -> OverviewWorkbenchModel.Lane {
+            .init(
+                id: "c-\(id)", computerId: id, name: "c\(id)", state: .running, isGhost: false, ghostSubtitle: nil,
+                startNs: 0, endNs: 10_000, parentComputerId: nil, parentCheckpointId: nil, waitingLinkCount: 0,
+                checkpoints: checkpoints.map { id in
+                    Wire.decode(CheckpointRow.self, [
+                        "id": id, "created_at_ns": Int64(id), "trigger": "asked", "label": NSNull(), "parent": NSNull(),
+                    ])
+                }, restoreArcs: [], grainVersion: 0)
+        }
+        let range = OverviewTimeRange(t0Ns: 0, t1Ns: 10_000)
+        let key = TimelineNodeKey(lane: 2, checkpoint: 7)
+        #expect(OverviewWorkbenchModel(lanes: [lane(1, [3]), lane(2, [7])], range: range).place(key)?.lane == 1)
+        #expect(OverviewWorkbenchModel(lanes: [lane(2, [7])], range: range).place(key)?.lane == 0)
+        #expect(OverviewWorkbenchModel(lanes: [lane(2, [])], range: range).place(key) == nil)
+    }
+
     // MARK: Restoring
 
     /// A restore asked about on a row the search has since hidden is not made: nothing on screen

@@ -871,6 +871,14 @@ struct OverviewWorkbenchModel: Equatable {
         lanes.first { $0.computerId == computerId }
     }
 
+    /// Where a checkpoint is drawn now: lanes move as computers come and go.
+    func place(_ key: TimelineNodeKey) -> (lane: Int, row: CheckpointRow)? {
+        guard let lane = lanes.firstIndex(where: { $0.computerId == key.lane }),
+              let row = lanes[lane].checkpoints.first(where: { $0.id == key.checkpoint })
+        else { return nil }
+        return (lane, row)
+    }
+
     func checkpoint(_ key: TimelineNodeKey) -> CheckpointRow? {
         lane(for: key.lane)?.checkpoints.first { $0.id == key.checkpoint }
     }
@@ -1358,7 +1366,7 @@ final class OverviewTimelineCanvasNSView: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    private var hoveredCheckpoint: (laneIndex: Int, computerId: UInt64, checkpoint: CheckpointRow)?
+    private var hoveredCheckpoint: TimelineNodeKey?
     private var shiftAnchor: TimelineNodeKey?
     private var crosshairNs: Int64?
     private var crosshairComputer: UInt64?
@@ -2054,9 +2062,9 @@ final class OverviewTimelineCanvasNSView: NSView {
         let markYOffset = railOffset + 5.5
 
         // 3. Hovered checkpoint ring (`r = 5`, `ink`, 1pt)
-        if let hov = hoveredCheckpoint {
-            let mx = range.x(for: hov.checkpoint.createdAtNs, width: W)
-            let my = CGFloat(hov.laneIndex) * laneH + markYOffset
+        if let (laneIndex, mk) = hoveredCheckpoint.flatMap(model.place) {
+            let mx = range.x(for: mk.createdAtNs, width: W)
+            let my = CGFloat(laneIndex) * laneH + markYOffset
             hoverRingLayer.isHidden = false
             hoverRingLayer.frame = bounds
             hoverRingLayer.contentsScale = sc
@@ -2067,9 +2075,7 @@ final class OverviewTimelineCanvasNSView: NSView {
         }
 
         // 4. Shift-click anchor ring (`r = 5.5`, `clay`, 1.5pt)
-        if let anchor = shiftAnchor,
-           let laneIdx = model.lanes.firstIndex(where: { $0.computerId == anchor.lane }),
-           let mk = model.lanes[laneIdx].checkpoints.first(where: { $0.id == anchor.checkpoint }) {
+        if let (laneIdx, mk) = shiftAnchor.flatMap(model.place) {
             let mx = range.x(for: mk.createdAtNs, width: W)
             let my = CGFloat(laneIdx) * laneH + markYOffset
             shiftAnchorLayer.isHidden = false
@@ -2150,7 +2156,7 @@ final class OverviewTimelineCanvasNSView: NSView {
         let hit = hitTest(at: p)
         pointerHoverLane = hit?.laneIndex
         if let hit, let cp = hit.checkpoint, let cid = hit.lane.computerId {
-            hoveredCheckpoint = (hit.laneIndex, cid, cp)
+            hoveredCheckpoint = TimelineNodeKey(lane: cid, checkpoint: cp.id)
         } else {
             hoveredCheckpoint = nil
         }
