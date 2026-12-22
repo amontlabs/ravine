@@ -816,6 +816,8 @@ pub const Fs = struct {
         const stream = try self.gpa.create(Stream);
         defer self.gpa.destroy(stream);
         const per = block_size / self.geo.inode_size;
+        // Where the disk holds bytes again, as far as was asked.
+        var data_from: u64 = 0;
         try self.keepOwn(tokens);
         for (self.geo.groups, 0..) |g, gi| {
             if (g.flags & ext4.bg_inode_uninit != 0) continue;
@@ -826,13 +828,16 @@ pub const Fs = struct {
                     const bit = k * per + i;
                     if (bitmap[bit / 8] & (@as(u8, 1) << @intCast(bit % 8)) != 0) live.set(i);
                 }
-                if (live.count() == 0) continue;
+                // Of inodes never written, the disk holds nothing.
+                const at = (g.itable + k) * block_size;
+                if (live.count() == 0) {
+                    if (data_from <= at) data_from = try self.s.nextData(self.h, at) orelse std.math.maxInt(u64);
+                    if (data_from >= at + block_size) continue;
+                }
                 try self.reader.get(g.itable + k, &raw);
                 for (0..per) |i| {
                     if (live.isSet(i) and !(try ext4.Inode.parse(raw[i * self.geo.inode_size ..][0..self.geo.inode_size])).inUse()) live.unset(i);
                 }
-                // Blocks with no inode in use hold no name.
-                if (live.count() == 0) continue;
                 const first: u32 = @intCast(gi * self.geo.ipg + k * per + 1);
                 try self.scrubInodes(g.itable + k, &raw, first, &live, tokens);
                 for (0..per) |i| {

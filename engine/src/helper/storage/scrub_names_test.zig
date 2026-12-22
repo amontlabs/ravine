@@ -313,6 +313,21 @@ test "four bytes of a prefix among the filesystem's own numbers are left as they
     try expectKept(d);
 }
 
+test "a removed file's inode keeps a checksum that holds, in a block where no inode is in use" {
+    const d = try testImage();
+    defer gpa.free(d);
+    // The last inode of the table, with the time 2020-09-27 10:24:39 UTC, which spells a prefix, and
+    // no other of its block in use.
+    const ino = image.inodes;
+    image.writeInode(d, ino, 0x81A4, 0, 0, 0, 0, 7);
+    @memcpy(image.inodeBytes(d, ino)[12..16], "ghp_");
+    image.sealAll(d);
+    const out = try scrubbed(d);
+    defer gpa.free(out);
+    try testing.expect(!std.mem.eql(u8, image.inodeBytes(out, ino)[12..16], "ghp_"));
+    try image.expectSealed(out);
+}
+
 test "a private key that runs into a block of names is erased up to it" {
     const d = try testImage();
     defer gpa.free(d);
