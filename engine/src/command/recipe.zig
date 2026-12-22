@@ -149,6 +149,16 @@ fn sayPreflight(world: *const World, report: *const preflight.Report, json: bool
     return report.writeText(world.out);
 }
 
+/// The recipe's plan for this machine, or for the other architecture when it only fits there.
+/// Null when it gives neither: `report` then holds why not here, and it is said.
+fn planForEither(world: *const World, report: *preflight.Report, source: []const u8, resolved: ?*const nix.Resolved) Writer.Error!?*const preflight.Plan {
+    if (readPreflight(report, source, resolved, native_arch)) |plan| return plan;
+    if (readPreflight(report, source, resolved, otherArch(native_arch))) |plan| return plan;
+    _ = readPreflight(report, source, resolved, native_arch);
+    try sayPreflight(world, report, false);
+    return null;
+}
+
 fn otherArch(arch: Arch) Arch {
     return switch (arch) {
         .arm64 => .x86_64,
@@ -243,14 +253,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
     const static_report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(static_report);
 
-    const other = otherArch(native_arch);
-    const planned = readPreflight(static_report, source, null, native_arch) orelse
-        readPreflight(static_report, source, null, other) orelse
-        {
-            _ = readPreflight(static_report, source, null, native_arch);
-            try sayPreflight(world, static_report, false);
-            return .{ .recipe = .recipe_preflight_refused };
-        };
+    const planned = try planForEither(world, static_report, source, null) orelse return .{ .recipe = .recipe_preflight_refused };
     const canonical = try toml.canonicalAlloc(world.gpa, planned.recipe);
     defer world.gpa.free(canonical);
 
@@ -269,33 +272,14 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
         };
         defer verified.deinit();
 
-        const locked_plan = readPreflight(locked_report, canonical, &verified.resolved.value, native_arch) orelse
-            readPreflight(locked_report, canonical, &verified.resolved.value, other) orelse
-            {
-                _ = readPreflight(locked_report, canonical, &verified.resolved.value, native_arch);
-                try sayPreflight(world, locked_report, false);
-                return .{ .recipe = .recipe_preflight_refused };
-            };
+        const locked_plan = try planForEither(world, locked_report, canonical, &verified.resolved.value) orelse return .{ .recipe = .recipe_preflight_refused };
         try sayPreflight(world, locked_report, false);
         if (!try askApproval(world, yes, "\nApprove and register this recipe? [y/N] ")) {
             return .{ .recipe = .recipe_not_approved };
         }
         if (!makeDataDir(registry.data_dir)) return .{ .recipe = .recipe_io_failed };
         var diag: toml.Diagnostic = .{};
-        const registered = registry.import(world.gpa, name, canonical, lock_bytes, &diag) catch |err| {
-            switch (err) {
-                error.Unreadable => {
-                    try diag.write(world.out);
-                    try world.out.writeByte('\n');
-                },
-                error.BadName, error.BadLock, error.LockMismatch, error.Busy, error.IoFailed, error.OutOfMemory => {},
-            }
-            return try registryFailure(err);
-        };
-        try world.out.print("\nRegistered {s} ({s})\nContent hash {s}\nNix {s} at nixpkgs {s}\n", .{
-            name, locked_plan.arch.name(), &registered.content_hash, registered.pin.nixVersion(), &registered.pin.nixpkgs_rev,
-        });
-        return null;
+        return sayRegistered(world, name, locked_plan.arch, registry.import(world.gpa, name, canonical, lock_bytes, &diag), &diag);
     }
 
     // Live resolve in an isolated computer; reuse unchanged entries from an existing recipe of
@@ -319,13 +303,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
     };
     defer resolved.deinit();
 
-    const locked_plan = readPreflight(locked_report, canonical, &resolved.value, native_arch) orelse
-        readPreflight(locked_report, canonical, &resolved.value, other) orelse
-        {
-            _ = readPreflight(locked_report, canonical, &resolved.value, native_arch);
-            try sayPreflight(world, locked_report, false);
-            return .{ .recipe = .recipe_preflight_refused };
-        };
+    const locked_plan = try planForEither(world, locked_report, canonical, &resolved.value) orelse return .{ .recipe = .recipe_preflight_refused };
     if (hasNewDirectChecksum(&resolved.value, previous)) {
         locked_report.outcome.plan.first_seen_checksums = true;
     }
@@ -334,7 +312,12 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
         return .{ .recipe = .recipe_not_approved };
     }
     var diag: toml.Diagnostic = .{};
-    const registered = registry.register(world.gpa, name, canonical, &resolved.value, &diag) catch |err| {
+    return sayRegistered(world, name, locked_plan.arch, registry.register(world.gpa, name, canonical, &resolved.value, &diag), &diag);
+}
+
+/// Says that the recipe `name` is registered, or why it is not.
+fn sayRegistered(world: *const World, name: []const u8, arch: Arch, result: store.RegisterError!store.Registered, diag: *const toml.Diagnostic) Error!?Failure {
+    const registered = result catch |err| {
         switch (err) {
             error.Unreadable => {
                 try diag.write(world.out);
@@ -345,7 +328,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
         return try registryFailure(err);
     };
     try world.out.print("\nRegistered {s} ({s})\nContent hash {s}\nNix {s} at nixpkgs {s}\n", .{
-        name, locked_plan.arch.name(), &registered.content_hash, registered.pin.nixVersion(), &registered.pin.nixpkgs_rev,
+        name, arch.name(), &registered.content_hash, registered.pin.nixVersion(), &registered.pin.nixpkgs_rev,
     });
     return null;
 }
@@ -388,16 +371,9 @@ fn update(world: *const World, registry: *const Registry, name: []const u8, pack
     try writeUpdateDiff(world.out, loaded.recipe, &loaded.resolved.value, &next.value);
     try world.out.writeByte('\n');
 
-    const other = otherArch(native_arch);
     const locked_report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(locked_report);
-    _ = readPreflight(locked_report, loaded.source, &next.value, native_arch) orelse
-        readPreflight(locked_report, loaded.source, &next.value, other) orelse
-        {
-            _ = readPreflight(locked_report, loaded.source, &next.value, native_arch);
-            try sayPreflight(world, locked_report, false);
-            return .{ .recipe = .recipe_preflight_refused };
-        };
+    _ = try planForEither(world, locked_report, loaded.source, &next.value) orelse return .{ .recipe = .recipe_preflight_refused };
     if (hasNewDirectChecksum(&next.value, &loaded.resolved.value)) {
         locked_report.outcome.plan.first_seen_checksums = true;
     }
