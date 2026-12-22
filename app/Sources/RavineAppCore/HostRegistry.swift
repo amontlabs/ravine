@@ -291,17 +291,19 @@ public struct HostRegistry: Sendable {
         }
     }
 
-    /// Records that `name` was reached at `nowNs`, and optionally its OS/architecture.
-    /// An unknown host is left alone.
+    /// Records that `name`, at `sshTarget`, was reached at `nowNs`, and optionally its
+    /// OS/architecture. An unknown host is left alone, and so is another host that has taken the
+    /// name since: this is called after the host answered, when it may have been replaced.
     public func noteSeen(
         name: String,
+        sshTarget: String,
         nowNs: Int64,
         os: String? = nil,
         arch: String? = nil
     ) throws(HostRegistryError) {
         try withFileLock { () throws(HostRegistryError) -> Void in
             var hosts = try load()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+            guard let index = hosts.firstIndex(where: { $0.name == name && $0.sshTarget == sshTarget }) else { return }
             hosts[index].lastSeenNs = nowNs
             if let os, hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
             if let arch { hosts[index].arch = arch }
@@ -309,13 +311,13 @@ public struct HostRegistry: Sendable {
         }
     }
 
-    /// Updates `remoteRavinePath` for `name` in `hosts.json` under the registry lock.
-    /// An unknown host is left alone.
-    public func updateRemoteRavinePath(name: String, path: String) throws(HostRegistryError) {
+    /// Updates `remoteRavinePath` for `name`, at `sshTarget`, in `hosts.json` under the registry
+    /// lock. An unknown host, or another that has taken the name since, is left alone.
+    public func updateRemoteRavinePath(name: String, sshTarget: String, path: String) throws(HostRegistryError) {
         guard SSHEndpoint.validRemoteDataDir(path) else { throw .invalidRemoteDataDir(path) }
         try withFileLock { () throws(HostRegistryError) -> Void in
             var hosts = try load()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+            guard let index = hosts.firstIndex(where: { $0.name == name && $0.sshTarget == sshTarget }) else { return }
             hosts[index].remoteRavinePath = path
             try save(hosts)
         }

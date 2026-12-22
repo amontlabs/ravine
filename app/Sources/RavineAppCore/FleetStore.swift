@@ -3,7 +3,6 @@ import Dispatch
 import Foundation
 import Observation
 import RavineClient
-import Synchronization
 
 /// Dedicated concurrent queue for blocking `FleetStore` I/O (SSH probes, server installs/uninstalls,
 /// and per-host SSH config sync/drop). Blocking C FFI / subprocess calls must never run on Swift's
@@ -256,7 +255,10 @@ public final class FleetStore {
     @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var addServerGeneration: UInt64 = 0
     @ObservationIgnored private var ravineConfExistsCache: (path: String, exists: Bool) = ("", false)
-    @ObservationIgnored private let seenWriter = SeenWriter()
+    /// Makes the changes to `hosts.json` that do not hold up the main actor, one at a time in the
+    /// order they were asked for, on `fleetIO`'s threads.
+    @ObservationIgnored private let registryQueue = DispatchQueue(
+        label: "dev.ravine.hosts-json", qos: .utility, target: fleetIO)
 
     /// Resolves the current user's home directory, falling back to `NSHomeDirectory()` when
     /// `HOME` is absent or empty (e.g. Finder-launched app bundles).
@@ -625,13 +627,15 @@ public final class FleetStore {
         return result
     }
 
-    /// Runs synchronously blocking `FleetStore` I/O on `fleetIO` off Swift's cooperative thread
-    /// pool and off `CallQueue`'s `clientIO` queue, resuming directly on the main actor.
+    /// Runs synchronously blocking `FleetStore` I/O on `fleetIO`, or a queue that targets it, off
+    /// Swift's cooperative thread pool and off `CallQueue`'s `clientIO` queue, resuming directly on
+    /// the main actor.
     private static func runBlockingIO<T: Sendable, E: Error>(
+        on queue: DispatchQueue = fleetIO,
         _ work: @escaping @Sendable () throws(E) -> T
     ) async throws(E) -> T {
         let outcome: Result<T, E> = await withCheckedContinuation { continuation in
-            fleetIO.async {
+            queue.async {
                 continuation.resume(returning: Result { () throws(E) -> T in try work() })
             }
         }
@@ -1055,7 +1059,9 @@ public final class FleetStore {
                 transports[hostName]?.updateRemoteRavinePath(newPath)
                 if let registry {
                     do {
-                        try await Self.runBlockingIO { () throws(HostRegistryError) -> Void in try registry.updateRemoteRavinePath(name: hostName, path: newPath) }
+                        try await Self.runBlockingIO(on: registryQueue) { () throws(HostRegistryError) -> Void in
+                            try registry.updateRemoteRavinePath(name: hostName, sshTarget: hostEntry.sshTarget, path: newPath)
+                        }
                     } catch { registryError = error }
                 }
                 guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
@@ -1094,36 +1100,25 @@ public final class FleetStore {
     @discardableResult public func installCliLink() -> LocalCliLinkState { applyLocalSetupOp(cliLinkInstallerOp, into: \.cliLinkState) }
     @discardableResult public func removeCliLink() -> LocalCliLinkState { applyLocalSetupOp(cliLinkRemoverOp, into: \.cliLinkState) }
 
-    /// Coalesces and serializes `HostRegistry.noteSeen` writes on `fleetIO` off `@MainActor`.
-    private final class SeenWriter: Sendable {
-        struct Item: Sendable { let registry: HostRegistry; let nowNs: Int64; let os: String?; let arch: String? }
-        private let state = Mutex<(pending: [String: Item], busy: Bool)>(([:], false))
-
-        func enqueue(name: String, item: Item, onError: @escaping @MainActor @Sendable (HostRegistryError) -> Void) {
-            let start = state.withLock { s -> Bool in
-                s.pending[name] = item; guard !s.busy else { return false }; s.busy = true; return true
-            }
-            if start { fleetIO.async { self.drain(onError: onError) } }
-        }
-
-        private func drain(onError: @escaping @MainActor @Sendable (HostRegistryError) -> Void) {
-            while let (name, item) = state.withLock({ s -> (String, Item)? in
-                guard let first = s.pending.first else { s.busy = false; return nil }
-                s.pending.removeValue(forKey: first.key); return (first.key, first.value)
-            }) {
-                do throws(HostRegistryError) { try item.registry.noteSeen(name: name, nowNs: item.nowNs, os: item.os, arch: item.arch) }
-                catch { Task { @MainActor in onError(error) } }
+    /// Shows when `host` was last reached, and queues it for `hosts.json`.
+    private func noteSeen(_ host: HostID) {
+        let now = nowNs()
+        lastSeenNs[host] = now
+        guard let registry, let entry = entry(for: host) else { return }
+        let osWord: String? = switch observedPlatforms[host] { case .linux: "linux"; case .mac: "darwin"; case .other, nil: nil }
+        let archWord = (transports[entry.name] as? SSHRelayTransport)?.remoteArch
+        registryQueue.async { [weak self] in
+            do throws(HostRegistryError) {
+                try registry.noteSeen(name: entry.name, sshTarget: entry.sshTarget, nowNs: now, os: osWord, arch: archWord)
+            } catch {
+                Task { @MainActor [weak self] in self?.registryError = error }
             }
         }
     }
 
-    private func noteSeen(_ host: HostID) {
-        let now = nowNs()
-        lastSeenNs[host] = now
-        guard case .remote(let name) = host, let registry else { return }
-        let osWord: String? = switch observedPlatforms[host] { case .linux: "linux"; case .mac: "darwin"; case .other, nil: nil }
-        let archWord = (transports[name] as? SSHRelayTransport)?.remoteArch
-        seenWriter.enqueue(name: name, item: .init(registry: registry, nowNs: now, os: osWord, arch: archWord)) { [weak self] in self?.registryError = $0 }
+    /// Returns once every change to `hosts.json` queued before the call is written or has failed.
+    func flushRegistry() async {
+        await Self.runBlockingIO(on: registryQueue) {}
     }
 
     private nonisolated static func fileExistsNonDirectory(_ path: String) -> Bool {
@@ -1161,8 +1156,9 @@ public final class FleetStore {
         refreshRavineConfCacheAsync()
     }
 
-    /// Stops following the remote hosts and ends their relays. This Mac's store is left to its
-    /// owner, which stops it with its own engine.
+    /// Stops following the remote hosts and ends their relays, then waits for the changes queued
+    /// for `hosts.json`, since the app may exit right after. This Mac's store is left to its owner,
+    /// which stops it with its own engine.
     public func stopRemoteHosts() async {
         started = false
         for (_, task) in syncTasks { task.cancel() }
@@ -1178,6 +1174,8 @@ public final class FleetStore {
             await remoteStores[host.name]?.stop()
             transports[host.name]?.shutDown()
         }
+        // Stopping a live host's store notes when it was last reached, so this comes last.
+        await flushRegistry()
     }
 
     // -----------------------------------------------------------------------------------------

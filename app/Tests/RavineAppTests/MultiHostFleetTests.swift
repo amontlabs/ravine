@@ -1,5 +1,7 @@
+import Darwin
 import Foundation
 import RavineClient
+import Synchronization
 import Testing
 
 @testable import RavineAppCore
@@ -101,7 +103,10 @@ final class FleetHarness {
 
     static let backoff = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20))
 
-    init(remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil) throws {
+    init(
+        remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
+        serverInstaller: FleetStore.ServerInstaller? = nil
+    ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         registry = HostRegistry(dataDirectory: folder.path)
@@ -141,6 +146,7 @@ final class FleetHarness {
                     targetPath: nil,
                     dirOnPath: false)
             },
+            serverInstaller: serverInstaller,
             nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
     }
 
@@ -181,6 +187,26 @@ final class FleetHarness {
     }
 }
 
+/// The lock on `hosts.json`, held as `ravine` holds it while it changes the file: until it is
+/// released, every change the app makes to the file waits.
+private final class HeldHostsLock {
+    private var fd: Int32
+
+    init(in folder: URL) throws {
+        let path = folder.appendingPathComponent(".hosts.json.lock").path
+        fd = Darwin.open(path, O_RDWR | O_CREAT | O_EXLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    func release() {
+        guard fd >= 0 else { return }
+        Darwin.close(fd)
+        fd = -1
+    }
+
+    deinit { release() }
+}
+
 // Serialized so tests that synchronously block a Swift cooperative thread inside `FleetStore`'s
 // detached installer/syncer closures (`DispatchSemaphore.wait()`, `Thread.sleep`) cannot
 // simultaneously occupy all cooperative threads on a 3-vCPU CI runner.
@@ -199,7 +225,7 @@ final class FleetHarness {
 
         try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 10)
         try registry.add(HostEntry(name: "mini", sshTarget: "mini.tail", remoteDataDir: "/srv/ravine"), nowNs: 20)
-        try registry.noteSeen(name: "devbox", nowNs: 30)
+        try registry.noteSeen(name: "devbox", sshTarget: "me@devbox", nowNs: 30)
 
         let again = HostRegistry(dataDirectory: folder.path)
         #expect(try again.load() == [
@@ -468,6 +494,7 @@ final class FleetHarness {
         let back = try #require(h.fleet.groups.first { $0.host == devbox })
         #expect(back.computers.map(\.qualifiedName) == ["api.devbox"])
         #expect(back.computers.map(\.actionsEnabled) == [true])
+        await h.fleet.flushRegistry()
         let seen = try #require(h.fleet.lastSeenNs[devbox])
         #expect(try h.registry.load().first?.lastSeenNs == seen, "kept in hosts.json for ravine")
 
@@ -822,6 +849,85 @@ final class FleetHarness {
         }
         let entries = try registry.load()
         #expect(entries.count == 12)
+    }
+
+    /// Hosts are noted as reached, added, removed and read at once: no change overwrites another,
+    /// and no read sees half a file or misses a host that was there throughout.
+    @Test func hostsJsonKeepsEveryChangeMadeAtOnce() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-hosts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        let kept = ["kept-a", "kept-b"], rounds = 6
+        try registry.save(
+            kept.map { HostEntry(name: $0, sshTarget: "me@\($0)") }
+                + (0..<rounds).map { HostEntry(name: "old-\($0)", sshTarget: "me@old") })
+
+        let failures = Mutex<[String]>([])
+        DispatchQueue.concurrentPerform(iterations: 5) { worker in
+            for i in 0..<rounds {
+                do {
+                    switch worker {
+                    case 0, 1: try registry.noteSeen(name: kept[worker], sshTarget: "me@\(kept[worker])", nowNs: Int64(i + 1), os: "linux")
+                    case 2: try registry.add(HostEntry(name: "new-\(i)", sshTarget: "me@new"), nowNs: 1)
+                    case 3: try registry.remove(name: "old-\(i)")
+                    default:
+                        let names = Set(try registry.load().map(\.name))
+                        if !names.isSuperset(of: kept) { failures.withLock { $0.append("read \(i) missed a host") } }
+                    }
+                } catch {
+                    failures.withLock { $0.append("worker \(worker), round \(i): \(error)") }
+                }
+            }
+        }
+
+        #expect(failures.withLock { $0 } == [])
+        let hosts = try registry.load()
+        #expect(Set(hosts.map(\.name)) == Set(kept + (0..<rounds).map { "new-\($0)" }))
+        for host in hosts where kept.contains(host.name) {
+            #expect(host.lastSeenNs == Int64(rounds) && host.os == "linux", "\(host.name)")
+        }
+    }
+
+    /// What was seen of a host that was removed is not written on another host added under its name.
+    @Test func whatWasSeenOfARemovedHostIsNotKeptForAnotherOfItsName() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-hosts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@old"), nowNs: 10)
+        try registry.remove(name: "devbox")
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@new"), nowNs: 20)
+
+        try registry.noteSeen(name: "devbox", sshTarget: "me@old", nowNs: 15, os: "linux", arch: "x86_64")
+        try registry.updateRemoteRavinePath(name: "devbox", sshTarget: "me@old", path: "/home/old/ravine")
+        #expect(try registry.load() == [HostEntry(name: "devbox", sshTarget: "me@new", addedAtNs: 20)])
+    }
+
+    /// Stopping, as quitting the app does, returns once `hosts.json` holds every change queued for
+    /// it: when each host was last reached, and where an update put `ravine` on it.
+    @Test func stoppingWaitsForTheChangesQueuedForHostsJson() async throws {
+        let ravinePath = "/home/me/.local/bin/ravine"
+        let h = try FleetHarness(serverInstaller: { _, _, _, _, _ throws(RavineError) in
+            ServerInstallResult(outcome: .ok, remoteRavinePath: ravinePath)
+        })
+        h.fleet.start()
+        try await h.settle(devbox, h.remote(), "devbox live")
+
+        let held = try HeldHostsLock(in: h.folder)
+        let update = Task { await h.fleet.updateServer("devbox") }
+        try await h.eventually("devbox updated") { h.fleet.entry(for: devbox)?.remoteRavinePath == ravinePath }
+        let stop = Task { () throws -> HostEntry? in
+            await h.fleet.stopRemoteHosts()
+            return try h.registry.load().first
+        }
+        try await h.eventually("devbox's relay ended") { h.transport("devbox")?.shutDownCount == 1 }
+        held.release()
+
+        let kept = try #require(try await stop.value)
+        let seen = try #require(h.fleet.lastSeenNs[devbox])
+        #expect(kept.lastSeenNs == seen)
+        #expect(kept.remoteRavinePath == ravinePath)
+        await update.value
+        await h.cleanUp()
     }
 
     // -----------------------------------------------------------------------------------------
