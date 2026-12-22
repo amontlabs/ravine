@@ -311,7 +311,7 @@ const HeldFile = struct {
     mode: u16,
     op: types.FileOp,
     parts: Parts,
-    is: packed struct(u8) {
+    is: packed struct(u16) {
         name: bool,
         content: bool,
         truncate: bool,
@@ -324,6 +324,9 @@ const HeldFile = struct {
         freed: bool,
         /// Only its time of access changed.
         accessed: bool,
+        /// Its inode was freed, and was not this file's before the transaction either.
+        unused: bool,
+        _pad: u7 = 0,
     },
     range_count: u8,
     ranges: [limits.ranges_per_fact]types.Blocks,
@@ -362,6 +365,7 @@ const HeldFile = struct {
                 .own = f.metadata,
                 .freed = f.op == .change and f.beside.freed,
                 .accessed = f.op == .change and f.beside.accessed,
+                .unused = f.op == .change and f.beside.unused,
             },
             .range_count = f.range_count,
             .ranges = f.ranges,
@@ -370,6 +374,12 @@ const HeldFile = struct {
 
     fn blocks(self: *const HeldFile) []const types.Blocks {
         return self.ranges[0..self.range_count];
+    }
+
+    /// Whether it shows a file made with no name: `O_TMPFILE`, or one whose name was removed within its
+    /// transaction while a program held it open.
+    fn isUnnamed(self: *const HeldFile) bool {
+        return self.op == .create and self.change.isNone();
     }
 
     /// Counts what the fact of commit `commit` did to the file's names.
@@ -624,7 +634,7 @@ const Answered = struct {
     sum: Summary,
 
     /// All that an answer hangs on beside the file and the commit.
-    const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u8, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
+    const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u16, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
 };
 
 /// What writes of one file that lie together, in the order of their transactions, have in common: a
@@ -1785,7 +1795,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .mismatch => if (self.isNameHidden(j) and (!of_name or sum.told)) {
                     sum.gap = true;
                 },
-                .cancelled_out => {},
+                // The disk shows a file that never had a name at a commit: it is its maker's, and one
+                // made and removed within the transaction is of all that did it.
+                .cancelled_out => if (f.body.file.is.unused or (f.body.file.isUnnamed() and creates(r.body.name.op))) self.account(sum, j, says, covers),
             }
         }
 
@@ -1996,7 +2008,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .state_at = if (known) |x| x.state_at else 0,
             };
             const names = self.lists.idsOf(l.names);
-            var told: usize = 0;
+            // What those up to the facts let go made is noted, and some of them are gone.
+            var told: usize = if (known) |x| self.tidPlace(names, x.state_at +| 1) else 0;
             var from: u32 = 0;
             while (from < n) {
                 const commit_n = self.facts[all[from]].commit;
@@ -2013,7 +2026,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
                     if (h.is.lands) last.lands = true;
-                    if (h.op == .unlink) last.removal = all[to];
+                    if (h.op == .unlink or h.isUnnamed()) last.removal = all[to];
                     switch (h.op) {
                         .create, .change => if (last.state == null or commit_n >= last.state_at) {
                             last.state = .{ .mode = h.mode, .size = h.size };
@@ -2023,8 +2036,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     }
                 }
                 const here = l.shown.len;
-                if (self.forgotten[l.count].blocks) while (told < names.len and self.tids[names[told]] <= commit_n) : (told += 1) {
-                    if (self.madeUnseen(names[told])) last.known.unseen = true;
+                if (self.forgotten[l.count].blocks) while (told < names.len and self.tids[names[told]] <= commit_n) {
+                    if (self.madeUnseen(names, &told)) last.known.unseen = true;
                 };
                 const left = self.leftOf(l.count, &last.known);
                 for (all[from..to]) |i| {
@@ -2246,9 +2259,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         /// The freeing of an inode is its last remover's: what is said of the last removal of one of
-        /// its names is said of it.
+        /// its names is said of it, and of a file that never had one, what is said of its making. An
+        /// inode that was not in use before is held against the reports of that transaction.
         fn accountsFreeing(self: *Self, i: u32, l: *List, sum: *Summary) Error!void {
             const f = &self.facts[i];
+            if (f.body.file.is.unused) {
+                for (self.within(l.names, f.commit, f.commit)) |j| {
+                    if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .all);
+                }
+                return;
+            }
             switch (self.leftUpTo(l, f.commit)) {
                 // A name of it is still there by what the disk showed: who removed that one was not said.
                 .known => |n| if (n > 0) return,
@@ -2422,14 +2442,25 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return .{ .known = names.count };
         }
 
-        /// Whether report `j` made a name where the disk source did not see it.
-        fn madeUnseen(self: *const Self, j: u32) bool {
-            const r = &self.kept[j];
-            const nm = &r.body.name;
-            return switch (nm.op) {
-                .create, .link, .rename => self.isBlind(r.count, nm.parent, self.tids[j]),
-                .tmpfile, .unlink, .rename_over => false,
-            };
+        /// Whether the reports of the transaction of `names[at]`, a file's, made a name where the disk
+        /// source did not see it, and left it there. Moves `at` past them.
+        fn madeUnseen(self: *const Self, names: []const u32, at: *usize) bool {
+            const tid = self.tids[names[at.*]];
+            var unseen: Change = .{};
+            var made = false;
+            while (at.* < names.len and self.tids[names[at.*]] == tid) : (at.* += 1) {
+                const r = &self.kept[names[at.*]];
+                const nm = &r.body.name;
+                if (self.isBlind(r.count, nm.parent, tid)) {
+                    unseen.sum +%= nm.change.sum;
+                    switch (nm.op) {
+                        .create, .link, .rename => made = true,
+                        .tmpfile, .unlink, .rename_over => {},
+                    }
+                }
+                if (self.isBlind(r.count, nm.old_parent, tid)) unseen.sum +%= nm.old.sum;
+            }
+            return made and !unseen.isNone();
         }
 
         /// The last commit before `c` that removed a name of the file while one more could stand
@@ -2993,6 +3024,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const at = &self.files.get(l.count, l.key).doubt_at;
                 at.* = @max(at.*, x.commit);
             };
+            // The report that says it goes too.
+            if (all.len > 0 and all[all.len - 1].known.unseen) self.files.get(l.count, l.key).names.unseen = true;
             for ([_]lists_mod.Span{ l.writes_by_tid, l.names }) |s| {
                 var end: usize = 0;
                 var after: usize = 0;
@@ -3026,7 +3059,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const content = h.is.content and !f.raw_only;
             const x = self.files.get(f.count, key);
             h.count(&x.names, c);
-            if (h.op == .unlink and (x.removed == null or c >= x.removed_at)) {
+            if ((h.op == .unlink or h.isUnnamed()) and (x.removed == null or c >= x.removed_at)) {
                 x.removed_at = c;
                 x.removed = f.opinion;
             }
@@ -3082,11 +3115,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         .name => {
                             if (tid > s) continue;
                             if (creates(r.body.name.op) and s -| tid < create_window and r.closed_at > s) continue;
-                            if (self.madeUnseen(j)) {
-                                // A fact kept can still ask it.
-                                if (self.listOf(r.count, r.body.name.file).shown.len > 0) continue;
-                                if (self.files.find(r.count, r.body.name.file) != null) self.files.get(r.count, r.body.name.file).names.unseen = true;
-                            }
                         },
                         .write => {
                             if (tid > s) continue;

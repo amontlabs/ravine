@@ -168,8 +168,8 @@ pub const File = struct {
     short: bool = false,
     /// Past the last sync of it let go for room: how far a write before it reaches is not known.
     unsynced_below: Number = 0,
-    /// The last commit that removed one of its names, and what was said of that: the freeing of its
-    /// inode is its last remover's.
+    /// The last commit that removed one of its names, or that made it with none, and what was said of
+    /// that: the freeing of its inode is its last remover's, or its maker's.
     removed_at: Tid = 0,
     removed: ?types.FactOpinion = null,
 };

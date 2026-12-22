@@ -663,6 +663,88 @@ test "a socket's report let go before its connection's line is a gap up to the n
     try w.expect(hidden, .{ .unattributed = .no_report });
 }
 
+/// The inode's slot of a file made and removed within one transaction: free before it and after it.
+fn slotOf(file: FileKey) FileFact {
+    return inodeBeside(file, .{ .mode = true, .mtime = true }, 0, .{ .freed = true, .unused = true, .time = true });
+}
+
+test "a temporary file made and removed within one transaction is its maker's, and a hidden one is seen" {
+    const dir: FileKey = .{ .dev = root_dev, .ino = 500, .gen = 3 };
+    const dir_change = inodeChange(dir, .{ .mtime = true }, 4096);
+    // A here-document's file or a compiler's: made, written, opened again, removed and closed.
+    for ([_]bool{ false, true }) |forgotten| {
+        var w = try W.init();
+        defer w.deinit();
+        if (forgotten) w.m.forgetBlocks(500, 19);
+        const key: FileKey = .{ .dev = root_dev, .ino = 2800, .gen = 1 };
+        const name = try entry(500, "sh-thd.1");
+        try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = name } });
+        const made = w.m.nextReport() - 1;
+        try w.rep(100, write(key, 20));
+        try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 20, .entry = name } });
+        const f = try w.commit(20, &.{ slotOf(key), dir_change });
+        try w.expect(f, .{ .matched = run_a });
+        if (!forgotten) try w.expect(f + 1, .{ .matched = run_a });
+        try testing.expectEqual(ReportOpinion{ .none = .cancelled_out }, w.m.ofReport(made).?);
+    }
+    // The same with no report, alone and beside B's own file in the same directory.
+    var w = try W.init();
+    defer w.deinit();
+    const alone = try w.commit(20, &.{ slotOf(.{ .dev = root_dev, .ino = 2700, .gen = 9 }), dir_change });
+    for (0..2) |k| try w.expect(alone + k, .{ .unattributed = .no_report });
+    const key: FileKey = .{ .dev = root_dev, .ino = 2701, .gen = 1 };
+    const name = try entry(500, "a");
+    try w.rep(200, .{ .name = .{ .op = .create, .file = key, .tid = 22, .entry = name } });
+    const beside = try w.commit(22, &.{ .{ .op = .create, .file = key, .mode = 0o644, .entry = name }, dir_change, slotOf(.{ .dev = root_dev, .ino = 2703, .gen = 5 }) });
+    try w.expect(beside + 1, .{ .matched = run_b });
+    try w.expect(beside + 2, .{ .unattributed = .no_report });
+    // Made by A in the open, and removed with no report: what is said of it is not that A removed it.
+    const third: FileKey = .{ .dev = root_dev, .ino = 2704, .gen = 1 };
+    try w.rep(100, .{ .name = .{ .op = .create, .file = third, .tid = 23, .entry = try entry(500, "b") } });
+    try w.expect(try w.commit(23, &.{slotOf(third)}), .{ .unattributed = .no_report });
+    // Made by A and removed by B: of neither alone.
+    const shared: FileKey = .{ .dev = root_dev, .ino = 2705, .gen = 1 };
+    try w.rep(100, .{ .name = .{ .op = .create, .file = shared, .tid = 24, .entry = try entry(500, "c") } });
+    try w.rep(200, .{ .name = .{ .op = .unlink, .file = shared, .tid = 24, .entry = try entry(500, "c") } });
+    try w.expect(try w.commit(24, &.{slotOf(shared)}), .{ .unattributed = .several_runs });
+    // A lost report could be the one that is missing.
+    try w.lostOne(.act);
+    try w.expect(try w.commit(25, &.{slotOf(.{ .dev = root_dev, .ino = 2706, .gen = 1 })}), .{ .unattributed = .gap });
+}
+
+test "a file that never had a name at a commit is its maker's from its making to its freeing" {
+    // `mkstemp` then `unlink`, and `O_TMPFILE`; written, or not; held open over the commit. And the same
+    // with no report.
+    const How = enum { removed, unnamed, hidden };
+    for (std.enums.values(How)) |how| for ([_]bool{ false, true }) |written| for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |forgotten| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        if (forgotten) w.m.forgetBlocks(500, 19);
+        const key: FileKey = .{ .dev = root_dev, .ino = 2801, .gen = 1 };
+        const name = try entry(500, "tmpf2");
+        switch (how) {
+            .removed => {
+                try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 21, .entry = name } });
+                try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 21, .entry = name } });
+            },
+            .unnamed => try w.rep(100, .{ .name = .{ .op = .tmpfile, .file = key, .tid = 21, .entry = try entry(500, "") } }),
+            .hidden => {},
+        }
+        if (written and how != .hidden) try w.rep(100, write(key, 21));
+        const want: FactOpinion = if (how == .hidden) .{ .unattributed = .no_report } else .{ .matched = run_a };
+        errdefer std.debug.print("{t}, written {any}, taken {any}, forgotten {any}\n", .{ how, written, taken, forgotten });
+        try w.expect(try w.commit(21, &.{.{ .op = .create, .file = key, .mode = 0o600, .metadata = true }}), want);
+        if (taken) try w.take(&tally);
+        if (written) try w.expect(try w.commit(23, &.{ inodeChange(key, .{ .size = true }, 9000), blocksFact(key, 9000, 6000, 3) }), want);
+        if (taken) try w.take(&tally);
+        // Closed: freed over two transactions.
+        try w.expect(try w.commit(24, &.{inodeBeside(key, .{ .size = true }, 0, .{ .freed = true })}), want);
+        if (taken) try w.take(&tally);
+        try w.expect(try w.commit(25, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })}), want);
+    };
+}
+
 /// A file of A's with a name in directory 500 and one of B's in 700, A's removed by A in commit 23.
 fn twoNames(w: *W, tally: *Tally, forgotten: ?types.Tid) !FileKey {
     const key: FileKey = .{ .dev = root_dev, .ino = 2400, .gen = 1 };
