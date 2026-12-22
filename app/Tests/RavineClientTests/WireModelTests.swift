@@ -363,7 +363,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     /// neither the refusal nor the key as it prints holds any of it.
     @Test func aPreviewsKeyIsReadAndNeverPrinted() throws {
         let text = String(repeating: "0123456789abcdef", count: 4)
-        func answer(_ body: String) throws -> PreviewKey { try RavineJSON.decode(PreviewKey.self, from: json("{\"v\":9,\(body)}")) }
+        func answer(_ body: String) throws -> PreviewKey { try RavineJSON.decode(PreviewKey.self, from: json("{\"v\":10,\(body)}")) }
         let key = try answer(#""kind":"key","data":"\#(text)""#)
         #expect(key == .key(try #require(PreviewKeyText(text))))
         #expect(try answer(#""kind":"none""#) == .none)
