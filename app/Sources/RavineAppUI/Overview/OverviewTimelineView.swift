@@ -2169,11 +2169,6 @@ struct TimelineNodeKey: Hashable, Sendable {
     let checkpoint: UInt64
 }
 
-enum TimelineSelection: Equatable, Sendable {
-    case checkpoint(TimelineNodeKey)
-    case lane(UInt64)
-}
-
 struct TimelineSpan: Equatable, Sendable {
     let computer: UInt64
     let span: ReceiptSpan
@@ -2203,22 +2198,5 @@ extension CheckpointTrigger {
         case .beforeRestore: "Before restore"
         case .beforeDrop: "Before drop"
         }
-    }
-}
-
-/// Kept for `KeyboardFocusTests`.
-enum TimelineCanvas {
-    static func focusCue(
-        focused: Bool, selection: TimelineSelection?, isKeyboardNavigating: Bool, selectionInView: Bool = true
-    ) -> (pane: Bool, checkpoint: Bool) {
-        guard focused, isKeyboardNavigating else { return (false, false) }
-        if case .checkpoint? = selection, selectionInView { return (false, true) }
-        return (true, false)
-    }
-
-    static func isInView(_ point: CGPoint, visible: CGRect) -> Bool {
-        let inWidth = visible.width <= 0 || (point.x >= visible.minX && point.x <= visible.maxX)
-        let inHeight = visible.height <= 0 || (point.y >= visible.minY && point.y <= visible.maxY)
-        return inWidth && inHeight
     }
 }

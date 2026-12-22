@@ -220,15 +220,6 @@ import Testing
 
     // MARK: Spine
 
-    static func spineLine(_ ids: [UInt64], width: CGFloat = 600) -> SpineLine {
-        var parent: UInt64?
-        let checkpoints = ids.map { id in
-            defer { parent = id }
-            return WorkspaceReviewTests.checkpoint(id, parent: parent)
-        }
-        return SpineLine(layout: SpineLayout(width: width, count: checkpoints.count, origin: nil), checkpoints: checkpoints, base: nil)
-    }
-
     @Test func aCaliperIsTakenWithinSixAndAHalfPoints() {
         let caliper = GrainCaliper(a: 100, b: 200)
         #expect(GrainCaliperHit.tolerance == 6.5)
@@ -248,39 +239,6 @@ import Testing
         let close = GrainCaliper(a: 100, b: 108)
         #expect(GrainCaliperHit.hit(x: 101, caliper: close) == .a)
         #expect(GrainCaliperHit.hit(x: 107, caliper: close) == .b)
-    }
-
-    @Test func theSpineTakesItsReceiptByItsCalipers() throws {
-        let line = Self.spineLine([1, 2, 3, 4, 5])
-        let region = SpineRegion(start: 0, end: 3)
-        let a = line.x(0), b = line.x(3)
-        #expect(line.grip(at: a, in: region) == .start)
-        #expect(line.grip(at: a + 6.5, in: region) == .start)
-        #expect(line.grip(at: a - 6.5, in: region) == .start)
-        #expect(line.grip(at: b - 6.5, in: region) == .end)
-        #expect(line.grip(at: b + 6.5, in: region) == .end)
-        #expect(line.grip(at: (a + b) / 2, in: region) == .body)
-        #expect(line.grip(at: b + 7, in: region) == nil)
-
-        // A drag on a caliper trims, between them slides, outside sweeps.
-        let open = region
-        let scope = ComputerScope.receipt(ReceiptSpan(from: 1, to: 4))
-        let trimEnd = try #require(SpineDrag.begin(at: b + 6, on: line, open: open, scope: scope))
-        #expect(trimEnd.grip == .end)
-        let trimStart = try #require(SpineDrag.begin(at: a - 6, on: line, open: open, scope: scope))
-        #expect(trimStart.grip == .start)
-        let slide = try #require(SpineDrag.begin(at: (a + b) / 2, on: line, open: open, scope: scope))
-        #expect(slide.grip == .body)
-        let sweep = try #require(SpineDrag.begin(at: line.x(4), on: line, open: open, scope: scope))
-        if case .sweep = sweep.kind {} else { Issue.record("a drag outside the calipers did not sweep") }
-
-        // Dragged past the other caliper, the two swap.
-        var drag = trimEnd
-        drag.move(to: 0, on: line, scope: scope)
-        #expect(drag.region == SpineRegion(start: 0, end: 1))
-        // Escape lets go: nothing opens.
-        drag.cancel()
-        #expect(drag.opening(on: line, offBy: 0, scope: scope) == nil)
     }
 
     @Test func aReceiptApertureIsFrozenWithClayBrackets() throws {
@@ -307,15 +265,6 @@ import Testing
         #expect(Self.pixels(in: try Self.render(live, size: size, palette: palette), near: clay) == 0)
     }
 
-    @Test func theLeftCapShowsTheMostPressingAlert() {
-        #expect(SpineAlert(verifyFailed: true, refused: 2, gap: true) == SpineAlert(verifyFailed: true, refused: 0, gap: false))
-        #expect(SpineAlert(verifyFailed: true, refused: 0, gap: false)?.text == "verify")
-        #expect(SpineAlert(verifyFailed: false, refused: 2, gap: true)?.text == "2 refused")
-        #expect(SpineAlert(verifyFailed: false, refused: 2, gap: true)?.tone == .carmine)
-        #expect(SpineAlert(verifyFailed: false, refused: 0, gap: true)?.tone == .amber)
-        #expect(SpineAlert(verifyFailed: false, refused: 0, gap: false) == nil)
-    }
-
     @Test func aLineTakesTheStratumTheBenchDrawsItIn() {
         #expect(SpineBench.stratum(of: Self.line(1, at: 1, kind: "model_call")) == 0)
         #expect(SpineBench.stratum(of: Self.line(1, at: 1, kind: "tool_call")) == 1)
@@ -325,48 +274,7 @@ import Testing
         #expect(SpineBench.stratum(of: Self.line(1, at: 1, kind: "gap")) == nil)
     }
 
-    @Test func firstCheckpointNonForkReceiptHasNonZeroCaliperWidth() throws {
-        let line = Self.spineLine([1], width: 600)
-        let region = try #require(line.region(of: .receipt(ReceiptSpan(endingAt: 1))))
-        #expect(region == SpineRegion(start: -1, end: 0))
-        let a = line.x(region.start)
-        let b = line.x(region.end)
-        #expect(a == SpineLayout.padding)
-        #expect(b > a, "expected non-zero caliper width for first checkpoint on non-fork timeline, got \(a)..<\(b)")
-        #expect(b - a == SpineLayout.leadingRoom)
-        #expect(line.grip(at: a, in: region) == .start)
-        #expect(line.grip(at: (a + b) / 2, in: region) == .body)
-        #expect(line.grip(at: b, in: region) == .end)
-    }
-
-    @Test func spineLiveEndAxisResolvesTimestampsInLiveZoneAndWithZeroCheckpoints() throws {
-        let t0 = 10 * Self.second
-        let tNow = 40 * Self.second
-        // One checkpoint at x = 30, live zone extending to x = 330.
-        let oneCkpt = SpineBench.AxisMeta(
-            axis: GrainAxis(knots: [GrainKnot(timeNs: 0, x: 8), GrainKnot(timeNs: t0, x: 30)]),
-            isLive: true, liveEndX: 330)
-        let resolvedOne = oneCkpt.resolvedAxis(nowNs: tNow)
-        let midTime = try #require(resolvedOne.time(at: 180))
-        #expect(midTime == 25 * Self.second)
-        #expect(resolvedOne.x(for: 25 * Self.second) == 180)
-
-        // Zero checkpoints: only the record's start knot at x = 8, plus live end at x = 308.
-        let zeroCkpt = SpineBench.AxisMeta(
-            axis: GrainAxis(knots: [GrainKnot(timeNs: t0, x: 8)]),
-            isLive: true, liveEndX: 308)
-        let resolvedZero = zeroCkpt.resolvedAxis(nowNs: tNow)
-        #expect(resolvedZero.time(at: 158) == 25 * Self.second)
-        #expect(resolvedZero.x(for: 25 * Self.second) == 158)
-
-        // Non-live axis is never extended.
-        let stopped = SpineBench.AxisMeta(axis: oneCkpt.axis, isLive: false, liveEndX: 330)
-        #expect(stopped.resolvedAxis(nowNs: tNow) == oneCkpt.axis)
-    }
-
-    @Test func spineRailStaysClearOfModelStratumAndVerifyFailXLocatesSeq() {
-        #expect(SpineBench.railHeight == DesignGeometry.GrainBench.railBottom)
-        #expect(SpineBench.railHeight < DesignGeometry.GrainBench.strataTop)
+    @Test func theSpineFindsTheMomentOfALineThatFailedTheCheck() {
         var log = RecordLog()
         log.merge([
             Self.line(1, at: 10, kind: "model_call"),
@@ -415,14 +323,6 @@ import Testing
         // The number of a checkpoint starts past its 2pt stem, never on it.
         let label = OverviewTimelineCanvasNSView.numberOffset(of: WorkspaceReviewTests.checkpoint(1, parent: nil))
         #expect(label > 1)
-    }
-
-    @Test func spineScaleClampsEdgeTimestampsInsideTheBench() {
-        #expect(SpineScale.clampedLabelX(30, width: 400) == SpineScale.edgePad)
-        #expect(SpineScale.clampedLabelX(0, width: 400) == SpineScale.edgePad)
-        #expect(SpineScale.clampedLabelX(200, width: 400) == 200)
-        #expect(SpineScale.clampedLabelX(390, width: 400) == 400 - SpineScale.edgePad)
-        #expect(SpineScale.clampedLabelX(10, width: 60) == 30)
     }
 
     @Test func overviewTimeRangeMapsLinearTimeAndPicksAdaptiveTicks() {

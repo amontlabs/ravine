@@ -139,12 +139,6 @@ enum WorkbenchFormat {
         formatBytes(value, trimZero: false)
     }
 
-    static func signedBytes(_ delta: Int64) -> String {
-        let sign = delta > 0 ? "+" : delta < 0 ? "−" : "±"
-        let mag = delta == Int64.min ? UInt64(Int64.max) + 1 : UInt64(abs(delta))
-        return sign + bytes(mag)
-    }
-
     static func tokens(_ value: UInt64) -> String {
         value < 1_000 ? String(value) : String(format: "%.1fk", Double(value) / 1_000)
     }

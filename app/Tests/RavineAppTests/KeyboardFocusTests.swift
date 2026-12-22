@@ -104,34 +104,4 @@ import Testing
         #expect(!RecorderTableView.showsFocusRing(isFocused: true, hasSelection: false, isKeyboardNavigating: false))
         #expect(!RecorderTableView.showsFocusRing(isFocused: false, hasSelection: false, isKeyboardNavigating: true))
     }
-
-    /// The timeline rings its selected checkpoint when Tab comes back to it with one picked.
-    @Test func theTimelineRingsTheSelectedCheckpointForTheKeyboard() {
-        let picked = TimelineSelection.checkpoint(TimelineNodeKey(lane: 1, checkpoint: 4))
-        let none = TimelineCanvas.focusCue(focused: true, selection: nil, isKeyboardNavigating: true)
-        #expect(none.pane && !none.checkpoint)
-        let selected = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: true)
-        #expect(!selected.pane && selected.checkpoint)
-        let clicked = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: false)
-        #expect(!clicked.pane && !clicked.checkpoint)
-        let away = TimelineCanvas.focusCue(focused: false, selection: picked, isKeyboardNavigating: true)
-        #expect(!away.pane && !away.checkpoint)
-    }
-
-    /// A checkpoint picked and scrolled out of view leaves the ring round the whole pane, so the
-    /// keyboard's focus always shows.
-    @Test func theTimelineRingsThePaneWhenThePickedCheckpointIsScrolledAway() {
-        let picked = TimelineSelection.checkpoint(TimelineNodeKey(lane: 1, checkpoint: 4))
-        let away = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: true, selectionInView: false)
-        #expect(away.pane && !away.checkpoint)
-        let clicked = TimelineCanvas.focusCue(focused: true, selection: picked, isKeyboardNavigating: false, selectionInView: false)
-        #expect(!clicked.pane && !clicked.checkpoint)
-
-        let visible = CGRect(x: 100, y: 50, width: 400, height: 300)
-        #expect(TimelineCanvas.isInView(CGPoint(x: 300, y: 200), visible: visible))
-        #expect(TimelineCanvas.isInView(CGPoint(x: 100, y: 350), visible: visible), "on the edge still shows")
-        #expect(!TimelineCanvas.isInView(CGPoint(x: 60, y: 200), visible: visible), "scrolled off to the left")
-        #expect(!TimelineCanvas.isInView(CGPoint(x: 300, y: 400), visible: visible), "scrolled off below")
-        #expect(TimelineCanvas.isInView(CGPoint(x: 900, y: 900), visible: .zero), "nothing measured yet")
-    }
 }

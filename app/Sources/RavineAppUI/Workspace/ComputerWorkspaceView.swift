@@ -659,21 +659,6 @@ final class WorkspaceLensCountCache {
     }
 }
 
-/// Tags a keyboard `F` filter-focus request with the lens that was active when it fired, so a mounted background lens (`FlightRecorderView`) never steals focus later on a lens switch.
-struct FocusFilterTarget: Equatable, Sendable {
-    let id: UUID
-    let lens: ComputerLens
-
-    init(id: UUID = UUID(), lens: ComputerLens) {
-        self.id = id
-        self.lens = lens
-    }
-
-    func trigger(for targetLens: ComputerLens) -> UUID? {
-        lens == targetLens ? id : nil
-    }
-}
-
 extension EnvironmentValues {
     @Entry var workspaceSuppressesInspector: Bool = false
 }
