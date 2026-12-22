@@ -2765,11 +2765,7 @@ const Exchange = struct {
         // Between keep-alive requests (after the first, with nothing buffered yet), wait up to
         // `idle_ms` for the next request to begin. Once bytes of a request head start arriving
         // (or on the first request), finish reading the head within one monotonic `request_head_ms`.
-        if (self.requests > 0 and self.clen == 0) {
-            const n = try client.read(self.cbuf[0..], timeouts.idle_ms);
-            if (n == 0) return false;
-            self.clen += n;
-        }
+        if (self.requests > 0 and !try self.nextRequest()) return false;
         const head_deadline = net.deadlineIn(timeouts.request_head_ms);
         const head_len = (http1.readHead(client, self.cbuf, &self.clen, head_deadline) catch |err| switch (err) {
             error.Closed => return error.Closed,
@@ -2995,6 +2991,57 @@ const Exchange = struct {
         const keep = try self.relayReplies(is_head, early_reply, route, &upgrade);
         if (self.upload) |*u| if (!u.was_held) self.noteBody(u);
         return keep and !request.fields.connection_close;
+    }
+
+    /// Waits for the next request to begin on a connection kept open. False when none comes, or
+    /// none can go on: the program then finds the connection closed before it sends one, as it
+    /// would without Ravine, and opens another.
+    fn nextRequest(self: *Exchange) OneError!bool {
+        const client = &self.conn.client;
+        const upstream = &self.conn.upstream;
+        const deadline = net.deadlineIn(self.idleMs());
+        while (true) {
+            // No request waits for a reply: the host has nothing to say but that it leaves.
+            if (self.ulen == 0) switch (try upstream.tryRead(self.ubuf)) {
+                .moved => |n| self.ulen = n,
+                .ended => return false,
+                .want_read, .want_write => {},
+            };
+            if (self.ulen > 0) {
+                // Taken for the reply to the next request, it would answer something else.
+                self.note("\"reply-refused\",\"why\":\"answers-no-request\"", .{});
+                return false;
+            }
+            if (self.clen > 0) return true;
+            switch (try client.tryRead(self.cbuf)) {
+                .moved => |n| {
+                    self.clen = n;
+                    return true;
+                },
+                .ended => return false,
+                .want_read, .want_write => {},
+            }
+            var fds = [3]c.pollfd{
+                .{ .fd = client.fd, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = upstream.fd, .events = c.POLL.IN, .revents = 0 },
+                .{ .fd = self.conn.cancel, .events = c.POLL.IN, .revents = 0 },
+            };
+            try pollUntil(&fds, deadline);
+        }
+    }
+
+    /// Waits until one of `fds` is ready. `error.Closed` when it is the last, the connection's
+    /// cancel.
+    fn pollUntil(fds: *[3]c.pollfd, deadline: i64) net.Error!void {
+        while (true) {
+            const rc = c.poll(fds, 3, try net.leftMs(deadline));
+            if (rc > 0) return if (fds[2].revents != 0) error.Closed else {};
+            if (rc == 0) return error.TimedOut;
+            switch (c.errno(rc)) {
+                .INTR => {},
+                else => return error.Closed,
+            }
+        }
     }
 
     /// What the rules let through: `held` waits for your answer first.
@@ -3466,16 +3513,7 @@ const Exchange = struct {
         for (fds[0..2]) |*p| {
             if (p.events == 0) p.fd = -1;
         }
-        while (true) {
-            const rc = c.poll(&fds, 3, try net.leftMs(limit.at));
-            if (rc > 0) break;
-            if (rc == 0) return error.TimedOut;
-            switch (c.errno(rc)) {
-                .INTR => {},
-                else => return error.Closed,
-            }
-        }
-        if (fds[2].revents != 0) return error.Closed;
+        try pollUntil(&fds, limit.at);
     }
 
     /// Reads what the host sends into `buf`. 0 at its end.
@@ -4352,6 +4390,13 @@ const TestConn = struct {
     thread: std.Thread = undefined,
 
     fn open(h: *Harness, host: []const u8) !*TestConn {
+        const t = try make(h, host);
+        t.thread = try std.Thread.spawn(.{}, run, .{t});
+        return t;
+    }
+
+    /// The connection decided, and not run yet.
+    fn make(h: *Harness, host: []const u8) !*TestConn {
         const gpa = testing.allocator;
         var a: [2]c.fd_t = undefined;
         var b: [2]c.fd_t = undefined;
@@ -4374,7 +4419,6 @@ const TestConn = struct {
         try testing.expect(decision.same(.read));
         try testing.expect(t.conn.registry().attach(&t.conn.entry, client_slot, a[0]));
         try testing.expect(t.conn.registry().attach(&t.conn.entry, upstream_slot, b[0]));
-        t.thread = try std.Thread.spawn(.{}, run, .{t});
         return t;
     }
 
@@ -7651,4 +7695,140 @@ test "a model provider's refusal of a call too large for it reaches the program 
     const no = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno";
     try t.host.write(no);
     try expectNext(t.program, no);
+}
+
+test "a program is told at once when its host closes a connection kept for another request" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const got = try t.once("GET /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &hb, &pb);
+    try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(t.host.fd, c.SHUT.RDWR));
+    try testing.expect(try t.program.ended());
+}
+
+extern fn SSL_CTX_set_num_tickets(ctx: *anyopaque, count: usize) c_int;
+
+/// A connection of the boundary with TLS on both sides, as `endTls` leaves it: one authority
+/// signs what the boundary shows the program and what the host shows the boundary.
+const TlsConn = struct {
+    server_ctx: *tls.Ctx,
+    client_ctx: *tls.Ctx,
+    t: *TestConn,
+    program: net.Stream,
+    host: net.Stream,
+
+    fn open(h: *Harness, name: [:0]const u8) !*TlsConn {
+        const gpa = testing.allocator;
+        const now = @divTrunc(net.nowMs(), 1000);
+        var seed: [32]u8 = undefined;
+        net.entropy(&seed);
+        var authority = try mint.Authority.create(gpa, seed, "test authority", now, 1);
+        defer authority.deinit(gpa);
+        net.entropy(&seed);
+        const key = try mint.KeyPair.generateDeterministic(seed);
+        var key_der: [160]u8 = undefined;
+        const key_slice = try mint.privateKeyDer(key, &key_der);
+        const leaf = try mint.leafCertificate(gpa, &authority, key.public_key, name, seed[0..16].*, now, 1);
+        defer gpa.free(leaf);
+        const roots = try mint.pem(gpa, "CERTIFICATE", authority.cert);
+        defer gpa.free(roots);
+        // The library reads the authority from a file.
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(path_buf[0..127], "roots");
+        path_buf[path.len] = 0;
+        const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+        const file = c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        try testing.expect(file >= 0);
+        defer _ = c.unlink(path_z);
+        try testing.expectEqual(@as(isize, @intCast(roots.len)), c.write(file, roots.ptr, roots.len));
+        net.close(file);
+        var err: [200]u8 = undefined;
+        const server_ctx = tls.stls_ctx_new(1, null, 0, &err, err.len) orelse return error.NoTls;
+        errdefer tls.stls_ctx_free(server_ctx);
+        // As most hosts do. The boundary's own side sends none.
+        const inner: *const *anyopaque = @ptrCast(@alignCast(server_ctx));
+        try testing.expectEqual(@as(c_int, 1), SSL_CTX_set_num_tickets(inner.*, 1));
+        const client_ctx = tls.stls_ctx_new(0, path_z, 0, &err, err.len) orelse return error.NoTls;
+        errdefer tls.stls_ctx_free(client_ctx);
+        try testing.expect(tls.stls_ctx_set_server_creds(server_ctx, authority.cert.ptr, authority.cert.len, key_slice.ptr, key_slice.len) != 0);
+
+        const t = try TestConn.make(h, name);
+        const self = try gpa.create(TlsConn);
+        self.* = .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .t = t, .program = .{ .fd = t.program.fd }, .host = .{ .fd = t.host.fd } };
+        try net.setNonBlocking(t.program.fd);
+        try net.setNonBlocking(t.host.fd);
+        for ([_]*net.Stream{ &t.conn.upstream, &self.program }, [_]*net.Stream{ &self.host, &t.conn.client }) |client, server| {
+            client.conn = tls.stls_client_new(client_ctx, client.fd, name.ptr, "\x08http/1.1", 9) orelse return error.NoTls;
+            server.conn = tls.stls_server_new(server_ctx, server.fd, leaf.ptr, leaf.len, "http/1.1") orelse return error.NoTls;
+            // Both ends in turn, as far as each goes without waiting.
+            for (0..20) |_| {
+                const a = tls.stls_handshake(client.conn.?);
+                const b = tls.stls_handshake(server.conn.?);
+                if (a == tls.done and b == tls.done) break;
+                try testing.expect(a != tls.failed and b != tls.failed);
+            } else return error.NoHandshake;
+        }
+        t.thread = try std.Thread.spawn(.{}, TestConn.run, .{t});
+        return self;
+    }
+
+    /// What `s` receives until `want` bytes came, or its end.
+    fn read(s: *net.Stream, buf: []u8, want: usize) ![]u8 {
+        var n: usize = 0;
+        while (n < want) {
+            const k = try s.read(buf[n..], 5000);
+            if (k == 0) break;
+            n += k;
+        }
+        return buf[0..n];
+    }
+
+    fn close(self: *TlsConn) void {
+        for ([_]*net.Stream{ &self.program, &self.host }) |s| if (s.conn) |conn| {
+            tls.stls_free(conn);
+            s.conn = null;
+        };
+        self.t.close();
+        tls.stls_ctx_free(self.server_ctx);
+        tls.stls_ctx_free(self.client_ctx);
+        testing.allocator.destroy(self);
+    }
+};
+
+test "a host that sends a session ticket before the request's body came still gets the body" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    var buf: [4096]u8 = undefined;
+    const head = uploadHead(5);
+    try b.program.writeAll(head, 5000);
+    try testing.expectEqualStrings(head, try TlsConn.read(&b.host, &buf, head.len));
+    // The ticket, which holds no byte of a reply, was all there was to read from the host.
+    var ts: c.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try b.program.writeAll("body!", 5000);
+    try testing.expectEqualStrings("body!", try TlsConn.read(&b.host, &buf, 5));
+}
+
+test "what a host sends that answers no request is never given to the next one" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    const request = "HEAD /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    try t.program.write(request);
+    _ = try t.host.message(&buf);
+    // A body after a reply to HEAD, which has none.
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 46\r\n\r\n";
+    try t.host.write(head ++ "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged");
+    try expectNext(t.program, head);
+    try t.program.write("GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+    try testing.expect(try t.program.ended());
 }

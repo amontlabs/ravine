@@ -861,6 +861,8 @@ pub const Stream = struct {
     /// Bytes read from, and written to, the other side, as the application's bytes.
     read_total: u64 = 0,
     written_total: u64 = 0,
+    /// The other side ended the stream without saying so in TLS: what came may be cut short.
+    cut_short: bool = false,
 
     /// Whether bytes are ready without waiting on the socket.
     pub fn buffered(s: *const Stream) bool {
@@ -910,7 +912,9 @@ pub const Stream = struct {
                     // A host that closes without saying so in TLS ends the stream all the same.
                     var f: tls.Fail = undefined;
                     tls.stls_failure(conn, &f);
-                    return if (f.eof != 0) .ended else error.Closed;
+                    if (f.eof == 0) return error.Closed;
+                    s.cut_short = true;
+                    return .ended;
                 },
             }
         } else plain: while (true) {
@@ -989,6 +993,15 @@ pub const Stream = struct {
                 else => return error.Closed,
             }
         }
+    }
+
+    /// Says that nothing more is written, `clean` in TLS first. What the other side still sends
+    /// can be read.
+    pub fn endWriting(s: *Stream, clean: bool) void {
+        if (s.conn) |conn| {
+            if (clean) tls.stls_shutdown(conn);
+        }
+        _ = c.shutdown(s.fd, c.SHUT.WR);
     }
 
     /// Ends the stream. `clean` says so in TLS first; without it the other side sees a cut.
