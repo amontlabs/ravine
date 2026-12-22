@@ -240,7 +240,7 @@ enum WorkbenchFormat {
             }
             return ""
         case .fileChange:
-            if f["op"]?.stringValue == "delete" { return "" }
+            if line.removesFile { return "" }
             if let size = f["size"]?.uint64Value { return bytes(size) }
             return ""
         case .hostReached:
@@ -295,6 +295,11 @@ private extension JSONValue {
 extension RecordLine {
     /// The line among those of every computer: a number counts within one record.
     var lineID: RecordLineID { RecordLineID(scope: computer, seq: seq) }
+
+    /// Whether a `file_change` line says a name was removed: the size it holds is then nobody's.
+    var removesFile: Bool {
+        fields["op"]?.stringValue == "unlink" || fields["op"]?.stringValue == "delete"
+    }
 
     /// The host a `host_reached` line is about, or its address when the connection was refused before
     /// it named one.

@@ -119,6 +119,22 @@ import Testing
         #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what the search reads")
     }
 
+    // MARK: Files
+
+    /// The disk tap writes a removed name as `unlink` with a size of 0: no size is said of it.
+    @Test func aRemovedFileHasNoSize() {
+        let removed = Self.line("file_change", ["op": "unlink", "path": "/work/a", "size": 0, "commit": 4], outside: "disk_tap")
+        #expect(WorkbenchFormat.recordMetric(for: removed) == "")
+        let fields = WorkbenchRecordFormatter.inspectorFields(PresentedRecordLine(removed))
+        #expect(fields.first { $0.key == "size" }?.value == "—")
+    }
+
+    @MainActor
+    @Test func aChangeOfNoKnownFileSaysSo() {
+        let line = Self.line("file_change", ["op": "unowned", "size": 0, "commit": 4], outside: "disk_tap")
+        #expect(Self.shown(line) == "Blocks changed that no file is known to hold")
+    }
+
     // MARK: Links
 
     @Test func aLinkNobodyAnsweredIsNotDenied() {

@@ -12,7 +12,10 @@ enum RecordLineWords {
         case .event(let kind): return event(line, kind)
         case .gap, .diskGap, .silence, .mark, .caller, .keychainStore: return recorder(line)
         case .modelCall, .toolCall: return line.fields["fact"]?.stringValue.map(ModelFactWords.text)
-        case .fileChange, .hostReached, .control, .report, .other, .network: return nil
+        case .fileChange:
+            // Blocks no file is known to own have no path.
+            return line.fields["path"] == nil ? "Blocks changed that no file is known to hold" : nil
+        case .hostReached, .control, .report, .other, .network: return nil
         case .service, .serviceCall, .headerSet, .headerRemoved: return ServiceRecordText.text(of: line)
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,

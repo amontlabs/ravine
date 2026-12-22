@@ -617,7 +617,7 @@ private struct DiffGapRowView: View {
 
     private var gapSummary: String {
         if let count = gap.count {
-            return "\(WorkbenchFormat.number(count)) disk lines missing"
+            return "\(WorkbenchFormat.number(count)) lines missing from the record"
         }
         return gap.text
     }
@@ -796,7 +796,7 @@ private struct DiffInspector: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(matching) { presented in
                         let op = presented.line.fields["op"]?.stringValue ?? "change"
-                        let sizeText: String = op == "delete"
+                        let sizeText: String = presented.line.removesFile
                             ? "—"
                             : (presented.line.fields["size"]?.uint64Value.map(WorkbenchFormat.bytes) ?? "—")
                         WorkbenchInspectorLinkRow(

@@ -383,6 +383,8 @@ enum WorkbenchRecordFormatter {
             break
         }
         switch line.kind {
+        case .fileChange where f["path"] == nil:
+            return WorkspaceRecordText.summary(line)
         case .modelCall where f["fact"] != nil, .toolCall where f["fact"] != nil:
             return WorkspaceRecordText.summary(line) + (f["request"].map { " request \(WorkspaceRecordText.scalar($0))" } ?? "")
         case .modelCall:
@@ -473,6 +475,8 @@ enum WorkbenchRecordFormatter {
         }
 
         switch line.kind {
+        case .fileChange where f["path"] == nil:
+            append(WorkspaceRecordText.summary(line), font: sans, color: ink)
         case .modelCall where f["fact"] != nil:
             append(WorkspaceRecordText.summary(line), font: sans, color: ink)
             if let req = f["request"].map(WorkspaceRecordText.scalar) { append(" · request \(req)", font: sans, color: ink3) }
@@ -595,8 +599,7 @@ enum WorkbenchRecordFormatter {
             if let op = f["op"]?.stringValue { items.append(InspectorField(key: "op", value: op)) }
             if let path = f["path"]?.stringValue { items.append(InspectorField(key: "path", value: path)) }
             if let old = f["old_path"]?.stringValue { items.append(InspectorField(key: "old_path", value: old)) }
-            let isDelete = f["op"]?.stringValue == "delete"
-            if isDelete {
+            if line.removesFile {
                 items.append(InspectorField(key: "size", value: "—"))
             } else if let size = f["size"]?.uint64Value {
                 items.append(InspectorField(key: "size", value: "\(WorkbenchFormat.number(size)) B"))
