@@ -793,6 +793,8 @@ pub fn exchangeBy(up: Upstream, q: *const Query, tcp: bool, out: []u8, deadline:
         if (readU16(answer, 2) & flag_tc == 0) return rewrite(q, id, answer, out) catch error.Malformed;
     }
     const answer = try askTcp(up, query, &answer_buf, deadline);
+    // The resolver names the length itself: it may be less than a header.
+    if (answer.len < 12) return error.Malformed;
     // Cut over TCP as well: what it holds is not the whole answer, and none of it is given.
     if (readU16(answer, 2) & flag_tc != 0) return error.Malformed;
     return rewrite(q, id, answer, out) catch error.Malformed;
@@ -1444,6 +1446,8 @@ const MockUpstream = struct {
     cut_udp: bool = false,
     /// Over TCP too, it says its answer is cut, and gives it all the same.
     cut_tcp: bool = false,
+    /// Over TCP, its answer ends after this many bytes, and its length says so.
+    tcp_answer_max: usize = message_max,
     stopping: std.atomic.Value(bool) = .init(false),
     mutex: c.pthread_mutex_t = .{},
     names: [512][254]u8 = undefined,
@@ -1647,7 +1651,8 @@ const MockUpstream = struct {
             readFull(&s, &len_buf, net.monotonicMs() + 1000) catch continue;
             const len = std.mem.readInt(u16, &len_buf, .big);
             readFull(&s, in[0..len], net.monotonicMs() + 1000) catch continue;
-            const answer = m.reply(in[0..len], &out) orelse continue;
+            const whole = m.reply(in[0..len], &out) orelse continue;
+            const answer = whole[0..@min(whole.len, m.tcp_answer_max)];
             if (m.cut_tcp) writeU16(&out, 2, readU16(&out, 2) | flag_tc);
             std.mem.writeInt(u16, &len_buf, @intCast(answer.len), .big);
             s.writeAll(&len_buf, 1000) catch continue;
@@ -2390,6 +2395,21 @@ test "an answer over TCP that says it is cut is refused, and none of its address
     try testing.expectEqual(rcode_servfail, a.rcode);
     try testing.expectEqual(@as(u16, 0), a.an);
     try testing.expect(!t.cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "example.com"));
+}
+
+test "an answer over TCP shorter than a header is refused" {
+    for ([_]usize{ 0, 1, 3, 4, 11, 12 }) |len| {
+        var mock: MockUpstream = .{ .tcp_answer_max = len };
+        try mock.start();
+        defer mock.stop();
+        const t = try TestResolver.create(open_policy, mock.upstream());
+        defer t.destroy();
+        var qbuf: [512]u8 = undefined;
+        var out: [message_max]u8 = undefined;
+        const a = try Read.of(t.r.answer(testQuery(52, "example.com", type_a, false, &qbuf), true, &out) orelse return error.TestUnexpectedResult);
+        try testing.expectEqual(rcode_servfail, a.rcode);
+        try testing.expectEqual(@as(u16, 0), a.an);
+    }
 }
 
 test "the resolver stops at once, even while its upstream says nothing" {
