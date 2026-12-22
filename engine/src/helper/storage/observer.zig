@@ -1197,7 +1197,7 @@ pub const Observer = struct {
         // An inode taken into use that no name in the transaction named.
         for (self.created[0..self.created_count]) |ino| {
             const n = self.inode(ino) catch continue;
-            self.fact(t.seq, .{ .op = .create, .file = .{ .dev = self.dev, .ino = ino, .gen = n.generation }, .mode = n.mode, .size = n.size, .metadata = true });
+            self.fact(t.seq, .{ .op = .create, .file = .{ .dev = self.dev, .ino = ino, .gen = n.generation }, .mode = n.mode, .size = n.size, .links = namesOf(&n), .metadata = true });
         }
     }
 
@@ -1283,6 +1283,11 @@ pub const Observer = struct {
         };
     }
 
+    /// How many names a file has by its inode. A directory has one, and its inode counts those in it.
+    fn namesOf(n: *const ext4.Inode) u16 {
+        return if (n.kind() == .dir) @min(n.links, 1) else n.links;
+    }
+
     fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode, beside: types.Beside) void {
         const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
         const exts = self.learn(seq, ino, n);
@@ -1291,14 +1296,14 @@ pub const Observer = struct {
             if (self.created_count < self.created.len) {
                 self.created[self.created_count] = ino;
                 self.created_count += 1;
-            } else self.fact(seq, .{ .op = .create, .file = key, .mode = n.mode, .size = n.size, .metadata = true });
+            } else self.fact(seq, .{ .op = .create, .file = key, .mode = n.mode, .size = n.size, .links = namesOf(n), .metadata = true });
         } else {
             const what: types.What = .{
                 .size = o.size != n.size,
                 .mode = o.mode != n.mode,
                 .mtime = o.mtime != n.mtime,
             };
-            self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .beside = beside, .mode = n.mode, .size = n.size, .metadata = true }));
+            self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .beside = beside, .mode = n.mode, .size = n.size, .links = namesOf(n), .metadata = true }));
         }
         if (blocks_moved) {
             if (exts) |e| self.blocksChanged(seq, key, n, e, .{ .freed = beside.freed });
@@ -1434,7 +1439,7 @@ pub const Observer = struct {
                 continue;
             };
             const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
-            var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
+            var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .links = namesOf(&n), .entry = entry, .metadata = true });
             if (moved) |m| {
                 f.op = .rename;
                 f.old = self.entryOf(seq, b, dir, m.name) orelse continue;
@@ -2294,6 +2299,36 @@ test "an inode taken into use and freed within one transaction is said not to ha
     r.feed(&obs, &.{});
     const f = r.rec.find(.change) orelse return error.NoFact;
     try testing.expect(f.beside.freed and f.beside.unused and f.file.?.gen == 4);
+}
+
+test "an inode's change and its making say how many names it has, and a directory's one" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    try r.makeFile(11, "a", 30);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(?u16, 1), (r.rec.find(.create) orelse return error.NoFact).links);
+    try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // A second name of it, and three directories made in the root.
+    r.rec.events.clearRetainingCapacity();
+    const at = image.itable_block * block_size;
+    r.logical[at + 10 * image.inode_size + 26] = 2;
+    r.logical[at + 1 * image.inode_size + 26] = 5;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var seen: u32 = 0;
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| if (f.fact.op == .change) {
+            seen += 1;
+            try testing.expectEqual(@as(?u16, if (f.fact.file.?.ino == 2) 1 else 2), f.fact.links);
+        },
+        .gap, .commit => {},
+    };
+    try testing.expectEqual(@as(u32, 2), seen);
 }
 
 test "a journal superblock written while a transaction is in flight keeps its blocks" {

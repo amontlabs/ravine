@@ -850,12 +850,15 @@ test "a file that never had a name at a commit is its maker's from its making to
         if (written and how != .hidden) try w.rep(100, write(key, 21));
         const want: FactOpinion = if (how == .hidden) .{ .unattributed = .no_report } else .{ .matched = run_a };
         errdefer std.debug.print("{t}, written {any}, taken {any}, forgotten {any}\n", .{ how, written, taken, forgotten });
-        try w.expect(try w.commit(21, &.{.{ .op = .create, .file = key, .mode = 0o600, .metadata = true }}), want);
+        // Made with no report where some names are not seen, it has one there.
+        const links: u16 = @intFromBool(how == .hidden and forgotten);
+        try w.expect(try w.commit(21, &.{.{ .op = .create, .file = key, .mode = 0o600, .links = links, .metadata = true }}), want);
         if (taken) try w.take(&tally);
-        if (written) try w.expect(try w.commit(23, &.{ inodeChange(key, .{ .size = true }, 9000), blocksFact(key, 9000, 6000, 3) }), want);
+        var grown = inodeChange(key, .{ .size = true }, 9000);
+        grown.links = links;
+        if (written) try w.expect(try w.commit(23, &.{ grown, blocksFact(key, 9000, 6000, 3) }), want);
         if (taken) try w.take(&tally);
-        // Closed: freed over two transactions. Made with no report where some names are not seen, it can
-        // have had one there.
+        // Closed: freed over two transactions.
         const freed: FactOpinion = if (how == .hidden and forgotten) .{ .unattributed = .gap } else want;
         try w.expect(try w.commit(24, &.{inodeBeside(key, .{ .size = true }, 0, .{ .freed = true })}), freed);
         if (taken) try w.take(&tally);
@@ -895,23 +898,41 @@ test "an inode freed with a name left is not its last remover's, and is a gap wh
 }
 
 test "a name made with no report where the disk source does not see leaves the count not known" {
-    for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |forgotten| {
+    // A link into directory 700, which only the inode shows; or a change that is no link. Alone; in the
+    // commit where data A wrote before lands, and then the inode's change is the data's; or in the
+    // transaction where A sets the mode, and its report is of that change. `said`: the disk source says
+    // how many names the inode has.
+    const Beside = enum { nothing, landing, mode };
+    for (std.enums.values(Beside)) |beside| for ([_]bool{ false, true }) |linked| for ([_]bool{ false, true }) |said| for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |forgotten| {
+        // With no number said, a change A's report is of is taken for that alone.
+        if (beside == .mode and linked and !said) continue;
+        errdefer std.debug.print("beside {t}, linked {any}, said {any}, taken {any}, forgotten {any}\n", .{ beside, linked, said, taken, forgotten });
         var w = try W.init();
         defer w.deinit();
         var tally: Tally = .{};
         const key: FileKey = .{ .dev = root_dev, .ino = 2400, .gen = 1 };
         const a = try entry(500, "a");
         try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = a } });
-        _ = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = a }});
+        if (beside == .landing) try w.rep(100, write(key, 20));
+        _ = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = a, .links = if (said) 1 else null }});
         if (forgotten) w.m.forgetBlocks(700, 20);
-        // A link into directory 700, which only the inode shows; or a change that is no link.
-        try w.expect(try w.commit(21, &.{inodeChange(key, .{}, 10)}), .{ .unattributed = .no_report });
+        if (beside == .mode) try w.rep(100, .{ .setattr = .{ .file = key, .tid = 21, .mode = 0o600 } });
+        var changed = inodeChange(key, .{ .size = beside == .landing, .mode = beside == .mode }, 9000);
+        changed.mode = 0o600;
+        if (said) changed.links = if (linked) 2 else 1;
+        const change = try w.commit(21, if (beside == .landing) &.{ changed, blocksFact(key, 9000, 6200, 3) } else &.{changed});
+        try w.expect(change, if (beside == .nothing) .{ .unattributed = .no_report } else .{ .matched = run_a });
         if (taken) try w.take(&tally);
         try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 22, .entry = a } });
-        try w.expect(try w.commit(22, &.{ .{ .op = .unlink, .file = key, .entry = a }, inodeChange(key, .{}, 10) }), .{ .matched = run_a });
+        var left = inodeChange(key, .{}, 10);
+        if (said) left.links = if (linked) 1 else 0;
+        try w.expect(try w.commit(22, &.{ .{ .op = .unlink, .file = key, .entry = a }, left }), .{ .matched = run_a });
         if (taken) try w.take(&tally);
         // The link removed with no report, the inode is freed: A did not free it.
-        try w.expect(try w.commit(24, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })}), if (forgotten) .{ .unattributed = .gap } else .{ .matched = run_a });
+        var freed = inodeBeside(key, truncated, 0, .{ .freed = true, .time = true });
+        if (said) freed.links = 0;
+        const unknown = forgotten and (linked or !said) and !(beside == .mode and !said);
+        try w.expect(try w.commit(24, &.{freed}), if (unknown) .{ .unattributed = .gap } else .{ .matched = run_a });
     };
 }
 

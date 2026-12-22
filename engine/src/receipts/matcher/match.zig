@@ -306,6 +306,8 @@ const HeldFile = struct {
     change: Change,
     size: u64,
     mode: u16,
+    /// How many names the inode has, when the fact says it.
+    links: ?u16,
     op: types.FileOp,
     parts: Parts,
     is: packed struct(u16) {
@@ -348,6 +350,7 @@ const HeldFile = struct {
             .change = change,
             .size = f.size,
             .mode = f.mode,
+            .links = f.links,
             .op = f.op,
             .parts = .of(f),
             .is = .{
@@ -2069,9 +2072,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 last.lands = false;
                 last.did = .{};
                 last.taken = .{};
-                // The inode changed in what no fact names, as a link made changes it, or was made with no
-                // name shown.
-                var rest = false;
+                // How many names the inode has now, when it is said; and whether it changed, as a link made
+                // changes it, or was made.
+                var links: ?u16 = null;
+                var changed = false;
                 var to = from;
                 while (to < n and self.facts[all[to]].commit == commit_n) : (to += 1) {
                     const h = &self.facts[all[to]].body.file;
@@ -2079,7 +2083,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
                     if (h.is.lands) last.lands = true;
-                    if ((h.op == .change and h.parts.rest and !h.is.freed and !h.is.accessed) or h.isUnnamed()) rest = true;
+                    links = h.links orelse links;
+                    if ((h.op == .change and !h.is.freed and !h.is.accessed) or h.op == .create) changed = true;
                     if (h.op == .unlink or h.isUnnamed()) last.removal = all[to];
                     switch (h.op) {
                         .create, .change => if (last.state == null or commit_n >= last.state_at) {
@@ -2093,7 +2098,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (self.forgotten[l.count].blocks) while (told < names.len and self.tids[names[told]] <= commit_n) {
                     if (self.madeUnseen(names, &told)) last.known.unseen = true;
                 };
-                if (rest and !last.known.unseen and self.anyBlind(l.count, commit_n) and !self.isReported(l, commit_n)) last.known.unseen = true;
+                // Where the names of some directory are not seen, one more than was seen, or one less, went
+                // there. With no number said, any change no report is of can have been that, beside whatever
+                // else it shows.
+                if (!last.known.unseen and self.anyBlind(l.count, commit_n)) {
+                    last.known.unseen = if (links) |has| last.known.whole and has != last.known.count else changed and !self.isReported(l, commit_n);
+                }
                 const left = self.leftOf(l.count, &last.known);
                 for (all[from..to]) |i| {
                     const g = &self.facts[i];

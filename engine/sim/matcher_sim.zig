@@ -243,6 +243,8 @@ pub const Options = struct {
     max_syncs: u32 = 3,
     max_forgets: u32 = 0,
     max_spawns: u32 = max_spawns,
+    /// The disk source says how many names an inode has.
+    links_said: bool = true,
     /// What the guest does more often than the rest: write past the end of one file, all of it decided
     /// late, or write the disk raw.
     often: enum { nothing, grow, raw } = .nothing,
@@ -1092,6 +1094,25 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             self.rec_len += 1;
         }
 
+        /// How many names the file of act `a` has once its transaction is applied, for one whose names are
+        /// followed.
+        fn linksAt(self: *const Self, a: u8) ?u16 {
+            const act = &self.acts[a];
+            if (!self.opts.links_said) return null;
+            var n: ?u16 = null;
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.key != act.key or o.kind.boundary() or !self.hist.isSet(oi) or o.tid > act.tid) continue;
+                switch (o.kind) {
+                    .create => n = 1,
+                    .unnamed, .slot => n = 0,
+                    .link => n = (n orelse return null) + 1,
+                    .unlink => n = (n orelse return null) - 1,
+                    .write, .tcp, .udp, .chmod, .share, .dirty, .raw, .meta, .free, .parts => {},
+                }
+            }
+            return n;
+        }
+
         /// A fact lands in the record, with the count the helper has open and its mark.
         fn deliverFact(self: *Self, a: u8) !void {
             const act = &self.acts[a];
@@ -1101,6 +1122,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (!act.kind.boundary()) self.disk_line += 1;
             const left_out = self.m.skip_len;
             const key = fileKey(act.key);
+            const links = self.linksAt(a);
             switch (act.kind) {
                 .tcp => {
                     try self.both("connection", .{ self.m.count(), self.kq, line, T.Connection{
@@ -1121,27 +1143,28 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     f.range_count = 1;
                     try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
                 },
-                .create, .unnamed => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .mode = 0o644, .entry = if (act.unseen or act.kind == .unnamed) null else try self.nameOf(a) }} }),
-                .slot => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true, .mtime = true }, .beside = .{ .freed = true, .unused = true, .time = true } }} }),
+                .create, .unnamed => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .links = links, .mode = 0o644, .entry = if (act.unseen or act.kind == .unnamed) null else try self.nameOf(a) }} }),
+                .slot => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .links = links, .what = .{ .mode = true, .mtime = true }, .beside = .{ .freed = true, .unused = true, .time = true } }} }),
                 .free => {
                     const said = planted != .going_unsaid or act.step != .middle;
                     try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{
                         .op = .change,
                         .file = key,
+                        .links = links,
                         .what = .{ .size = act.step == .going, .mtime = act.step == .last },
                         .beside = .{ .freed = said, .time = act.step == .last },
                     }} });
                 },
-                .parts => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true, .mtime = true }, .beside = .{ .time = true, .owner = true }, .mode = modeOf(act.tid) }} }),
-                .dirty => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mtime = true, .size = act.grows }, .mode = 0o644, .size = act.tid }} }),
-                .chmod => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }} }),
+                .parts => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .links = links, .what = .{ .mode = true, .mtime = true }, .beside = .{ .time = true, .owner = true }, .mode = modeOf(act.tid) }} }),
+                .dirty => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .links = links, .what = .{ .mtime = true, .size = act.grows }, .mode = 0o644, .size = act.tid }} }),
+                .chmod => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .links = links, .what = .{ .mode = true }, .mode = modeOf(act.tid) }} }),
                 // Where its directory is not seen, the inode's count of names is all that shows.
                 .link, .unlink => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{if (act.unseen)
-                    .{ .op = .change, .file = key, .mode = 0o644 }
+                    .{ .op = .change, .file = key, .links = links, .mode = 0o644 }
                 else
-                    .{ .op = if (act.kind == .link) .link else .unlink, .file = key, .entry = try self.nameOf(act.of orelse a) }} }),
+                    .{ .op = if (act.kind == .link) .link else .unlink, .file = key, .links = links, .entry = try self.nameOf(act.of orelse a) }} }),
                 .meta => {
-                    var f: T.FileFact = .{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = 0o4777, .metadata = true };
+                    var f: T.FileFact = .{ .op = .change, .file = key, .links = links, .what = .{ .mode = true }, .mode = 0o4777, .metadata = true };
                     f.ranges[0] = .{ .start = inodeBlock(act.key), .len = 1 };
                     f.range_count = 1;
                     try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
@@ -1974,6 +1997,7 @@ pub fn optionsOf(seed: u64) Options {
         o.commit_ns = 25 * std.time.ns_per_s;
         o.max_syncs = 8;
     }
+    o.links_said = seed % 3 != 0;
     if (seed % 7 == 3) o.often = .grow;
     if (seed % 7 == 5 and !o.no_fault) o.often = .raw;
     // What is decided after a directory was forgotten knows less than what was decided before it, so the
