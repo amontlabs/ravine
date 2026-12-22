@@ -2259,9 +2259,8 @@ pub const NameReader = struct {
     kept: Block = undefined,
     /// The first of the blocks the disk was last told it reads soon.
     ahead: u64 = std.math.maxInt(u64),
-    /// The journal block being read, and the last of jbd2's own.
+    /// The journal block being read.
     data: Block = undefined,
-    own: Block = undefined,
 
     /// Blocks read ahead: the inodes of directories, and their blocks, come in runs.
     const ahead_blocks = 64;
@@ -2491,11 +2490,7 @@ pub const NameReader = struct {
             self.failed = true;
             return null;
         };
-        // A block of jbd2's own is read on while the copies it names are: those never start with
-        // its magic.
-        if (ext4.be32(&self.data, 0) != jbd2.magic) return &self.data;
-        self.own = self.data;
-        return &self.own;
+        return &self.data;
     }
 };
 
@@ -3953,6 +3948,26 @@ test "a block written as the names' reader reads it is read again" {
     try testing.expect(x.done);
     var buf: [path_max]u8 = undefined;
     try testing.expectEqualStrings("/d/late", obs.path(14, &buf));
+}
+
+test "a copy in the log that starts as a block of the journal's own is read as the kernel reads it" {
+    const r = try Rig.init(64, false);
+    defer r.deinit();
+    try r.makeFile(11, "a", 30);
+    const blocks = [_]u64{ image.bbitmap_block, image.inodeBlock(11), image.root_block };
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &blocks, &r.touched, testing.allocator);
+    r.touched.clearRetainingCapacity();
+    // Root in the guest writes over the first copy, at position 2, a block with jbd2's magic. A log
+    // without checksums is written back whole all the same.
+    const copy = r.disk[(image.journal_block + 2) * block_size ..][0..block_size];
+    std.mem.writeInt(u32, copy[0..4], jbd2.magic, .big);
+    std.mem.writeInt(u32, copy[4..8], jbd2.block_commit, .big);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/a", obs.path(11, &buf));
 }
 
 test "a block of the log written as the names' reader reads it is not what the log holds" {
