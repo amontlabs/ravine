@@ -217,6 +217,9 @@ pub const Vault = struct {
     entries: std.ArrayList(*Entry),
     /// Fixed-size zero-alloc Wu-Manber prefilter over active forms; wiped with `secureZero`.
     pf: Prefilter = .{},
+    /// How many values were ever kept. Text searched when it was the same as now was searched
+    /// for every value kept now.
+    values_kept: u64 = 0,
 
     /// Allocates and zeroes a reusable base slab of `limits.secrets` entries.
     pub fn allocBase(gpa: std.mem.Allocator) error{OutOfMemory}![]Entry {
@@ -349,6 +352,7 @@ pub const Vault = struct {
         @memcpy(e.bytes[0..bytes.len], bytes);
         e.len = @intCast(bytes.len);
         e.forms.fill(e.bytes[0..bytes.len]);
+        self.values_kept += 1;
         self.rebuildIndex();
     }
 

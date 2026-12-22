@@ -232,6 +232,8 @@ pub const Engine = struct {
     indexes: std.AutoHashMapUnmanaged(u64, *receipt_index.Index) = .empty,
     /// 1-block verified cache reused across sequential `record.query` pages.
     block_cache: recorder.BlockCache = .{},
+    /// The rows of the diff asked for last, while pages of it are left to ask for.
+    kept_diff: ?KeptDiff = null,
     /// The extensions the engine holds: those Ravine ships, and those imported into its store,
     /// `<data>/extensions/`.
     registry: extensions.registry.Registry,
@@ -271,6 +273,7 @@ pub const Engine = struct {
         self.accept_paused_until = null;
         self.indexes = .empty;
         self.block_cache = .{};
+        self.kept_diff = null;
         self.preview_ports = .{};
         self.preview_ports.sync(self.rt.store.state);
         try self.loadExtensions();
@@ -437,6 +440,7 @@ pub const Engine = struct {
         }
         self.indexes.deinit(self.gpa);
         self.indexes = .empty;
+        self.dropKeptDiff();
         self.block_cache.deinit(self.gpa);
     }
 
@@ -2857,11 +2861,75 @@ pub const Engine = struct {
         return .{ true, fold.size orelse base_size };
     }
 
+    /// The rows of a diff a page of which was handed out and whose last was not, so that its next
+    /// pages read no line again. The lines between two checkpoints never change, so neither do
+    /// the rows; what the vault searches for may, and a value it did not search for when the
+    /// lines were read may be in any of them.
+    const KeptDiff = struct {
+        computer: api.ComputerId,
+        from: api.CheckpointId,
+        to: api.CheckpointId,
+        /// `Vault.values_kept` when the lines of the span were read.
+        values_kept: u64,
+        /// Holds `rows` and their paths.
+        arena: std.heap.ArenaAllocator,
+        rows: []const DiffFold,
+
+        fn answers(k: *const KeptDiff, d: *const api.Diff, vault: *const secret_vault.Vault) bool {
+            return k.computer == d.computer and k.from == d.from and k.to == d.to and k.values_kept == vault.values_kept;
+        }
+    };
+
+    fn dropKeptDiff(self: *Engine) void {
+        if (self.kept_diff) |*k| k.arena.deinit();
+        self.kept_diff = null;
+    }
+
     /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
     /// `file_change` facts between them say, a page from row `d.after` on. Compares any two
     /// checkpoints in `d.computer`'s lineage (ancestor-descendant, sibling branches after a
-    /// restore, reverse order, or across forks; `mvp-api-v3`).
+    /// restore, reverse order, or across forks; `mvp-api-v3`). The first page reads the record;
+    /// those after it are read from the rows it made (`KeptDiff`).
     fn checkpointDiff(self: *Engine, d: *const api.Diff) RecordError!Answered {
+        const known = if (self.kept_diff) |*k| k.answers(d, &self.rt.vault) else false;
+        if (!known) {
+            self.dropKeptDiff();
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            errdefer arena.deinit();
+            const rows = try self.diffRows(arena.allocator(), d) orelse {
+                arena.deinit();
+                return self.refuse(.not_allowed);
+            };
+            self.kept_diff = .{ .computer = d.computer, .from = d.from, .to = d.to, .values_kept = self.rt.vault.values_kept, .arena = arena, .rows = rows };
+        }
+        const rows = self.kept_diff.?.rows;
+
+        self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
+        const out = &self.reply.read.checkpoints_diff;
+        var at: usize = if (d.after) |a| @as(usize, a) else 0;
+        while (at < rows.len) : (at += 1) {
+            if (out.rows.isFull()) {
+                out.next = std.math.cast(u32, at) orelse return self.refuse(.invalid_input);
+                break;
+            }
+            const row = rows[at];
+            out.rows.append(.{
+                .path = api.Path.init(row.path) catch continue,
+                .kind = row.kind,
+                .size_before = row.size_before,
+                .size_after = row.size_after,
+            }) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        // The last page was handed out: nothing asks for the rows again.
+        if (out.next == null) self.dropKeptDiff();
+        return .reply;
+    }
+
+    /// Every row of the diff `d` asks for, sorted by path, made in `out` with their paths. Null
+    /// when a line between the two checkpoints holds a secret's value.
+    fn diffRows(self: *Engine, out: std.mem.Allocator, d: *const api.Diff) RecordError!?[]const DiffFold {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -2889,37 +2957,22 @@ pub const Engine = struct {
         _ = try self.foldChanges(base_pieces, &base_fold, .before);
 
         const rows: []const DiffFold = if (from_pieces.len == 0) blk: {
-            if (!try self.foldChanges(to_pieces, &base_fold, .in_span)) return self.refuse(.not_allowed);
+            if (!try self.foldChanges(to_pieces, &base_fold, .in_span)) return null;
             break :blk try base_fold.rows();
         } else blk: {
             var from_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
             defer from_side.deinit();
             var to_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
             defer to_side.deinit();
-            if (!try self.foldChanges(from_pieces, &from_side, .in_span)) return self.refuse(.not_allowed);
-            if (!try self.foldChanges(to_pieces, &to_side, .in_span)) return self.refuse(.not_allowed);
+            if (!try self.foldChanges(from_pieces, &from_side, .in_span)) return null;
+            if (!try self.foldChanges(to_pieces, &to_side, .in_span)) return null;
             break :blk try branchDiffRows(arena, &base_fold, &from_side, &to_side);
         };
 
-        self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
-        const out = &self.reply.read.checkpoints_diff;
-        var at: usize = if (d.after) |a| @as(usize, a) else 0;
-        while (at < rows.len) : (at += 1) {
-            if (out.rows.isFull()) {
-                out.next = std.math.cast(u32, at) orelse return self.refuse(.invalid_input);
-                break;
-            }
-            const row = rows[at];
-            out.rows.append(.{
-                .path = api.Path.init(row.path) catch continue,
-                .kind = row.kind,
-                .size_before = row.size_before,
-                .size_after = row.size_after,
-            }) catch |err| switch (err) {
-                error.Full => break,
-            };
-        }
-        return .reply;
+        // Copied out of the arena the lines were folded in, which holds far more than the rows.
+        const kept = try out.dupe(DiffFold, rows);
+        for (kept) |*row| row.path = try out.dupe(u8, row.path);
+        return kept;
     }
 
     /// Folds the `file_change` facts of `pieces`, before the span a diff is of or in it. False
@@ -4468,6 +4521,7 @@ fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Alloc
     e.accept_paused_until = null;
     e.indexes = .empty;
     e.block_cache = .{};
+    e.kept_diff = null;
     e.preview_ports = .{};
     e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
@@ -6271,6 +6325,83 @@ test "with a secret whose value the vault does not hold, the hosts seen and the 
             else => return error.TestUnexpectedResult,
         }
     }
+}
+
+test "the pages of a diff after its first read none of the record's lines again, and a value added between two pages is refused" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const Changes = struct {
+        fn write(eng: *Engine, first: usize, count: usize, op: []const u8, size: u64) !void {
+            const scope = try eng.rt.recording.scopeFor(1);
+            for (first..first + count) |i| {
+                var buf: [128]u8 = undefined;
+                const fields = try std.fmt.bufPrint(&buf, "op=\"{s}\";path=\"/work/f{d:0>4}\";size={d}", .{ op, i, size });
+                try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = fields });
+            }
+            try scope.commit();
+        }
+    };
+    // Files made before the first checkpoint, all changed between it and the second, with as
+    // many made there: four pages and more.
+    try Changes.write(e, 0, 100, "create", 5);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try Changes.write(e, 0, 200, "create", 9);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+    var after: ?u32 = null;
+    var rows: usize = 0;
+    var first_reads: u64 = 0;
+    while (true) {
+        const before = sim.op_calls.get(.pread);
+        try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } }, api.version));
+        const reads = sim.op_calls.get(.pread) - before;
+        const page = &e.reply.read.checkpoints_diff;
+        for (page.rows.constSlice()) |*row| {
+            var buf: [32]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "/work/f{d:0>4}", .{rows}), row.path.slice());
+            try std.testing.expectEqual(if (rows < 100) api.DiffKind.changed else .added, row.kind);
+            try std.testing.expectEqual(if (rows < 100) @as(?u64, 5) else null, row.size_before);
+            try std.testing.expectEqual(@as(?u64, 9), row.size_after);
+            rows += 1;
+        }
+        if (after == null) {
+            first_reads = reads;
+            try std.testing.expect(first_reads > 0);
+        } else try std.testing.expectEqual(@as(u64, 0), reads);
+        after = page.next orelse break;
+    }
+    try std.testing.expectEqual(@as(usize, 200), rows);
+
+    // A page of other checkpoints between two pages changes neither's rows.
+    const ask: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = 150 } } };
+    const back: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(2), .to = @fromBackingInt(1), .after = 150 } } };
+    for (0..2) |_| {
+        try expectReply(try e.answerFor(&ask, api.version));
+        try std.testing.expectEqual(api.DiffKind.added, e.reply.read.checkpoints_diff.rows.items[0].kind);
+        try expectReply(try e.answerFor(&back, api.version));
+        try std.testing.expectEqual(api.DiffKind.removed, e.reply.read.checkpoints_diff.rows.items[0].kind);
+    }
+
+    // The span holds the value of a secret added since its first page: no page of it is handed
+    // out, wherever the value is.
+    try expectReply(try e.answerFor(&ask, api.version));
+    try std.testing.expectEqual(@as(usize, 48), e.reply.read.checkpoints_diff.rows.len);
+    try e.rt.vault.putSearched(@fromBackingInt(91), "work/f0003");
+    try expectReply(try e.answerFor(&ask, api.version));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
 }
 
 test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {
