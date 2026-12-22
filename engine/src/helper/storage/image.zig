@@ -338,6 +338,42 @@ pub const Journal = struct {
         return block(disk, self.base + pos);
     }
 
+    /// Holds `need` blocks of the log to fit, and says in the superblock where an empty one starts.
+    fn reserve(self: *Journal, j: *const jbd2.Super, disk: []u8, need: u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) (Error || error{OutOfMemory})!void {
+        const span = j.maxlen - j.first;
+        // The log goes round: what is not yet written in place must not be overwritten.
+        const used = if (self.start == 0) 0 else (self.head + span - self.start) % span;
+        if (used + need >= span) return error.JournalFull;
+        if (self.start != 0) return;
+        self.start = self.head;
+        const js = self.at(disk, 0);
+        putBe32(js, 0x18, self.seq);
+        putBe32(js, 0x1C, self.start);
+        try touched.append(gpa, self.base);
+    }
+
+    /// Logs the revokes of `fs_blocks`, the first blocks of the transaction the next `commit` ends.
+    pub fn revoke(self: *Journal, disk: []u8, fs_blocks: []const u32, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) (Error || error{OutOfMemory})!void {
+        const j = self.super(disk) orelse return error.JournalFull;
+        const per_block = (block_size - 16 - 4) / 4;
+        try self.reserve(&j, disk, (fs_blocks.len + per_block - 1) / per_block, touched, gpa);
+        var done: usize = 0;
+        while (done < fs_blocks.len) {
+            const chunk = fs_blocks[done..@min(fs_blocks.len, done + per_block)];
+            var b: [block_size]u8 = @splat(0);
+            putBe32(&b, 0, jbd2.magic);
+            putBe32(&b, 4, jbd2.block_revoke);
+            putBe32(&b, 8, self.seq);
+            putBe32(&b, 12, @intCast(16 + 4 * chunk.len));
+            for (chunk, 0..) |fb, i| putBe32(&b, 16 + 4 * i, fb);
+            j.seal(jbd2.block_revoke, &b);
+            self.at(disk, self.head).* = b;
+            try touched.append(gpa, self.base + self.head);
+            self.head = j.next(self.head);
+            done += chunk.len;
+        }
+    }
+
     /// Logs `fs_blocks` as `logical` holds them; the disk blocks written go in `touched`, in the
     /// order the kernel writes them: descriptors and copies, then the commit.
     pub fn commit(self: *Journal, logical: []const u8, disk: []u8, fs_blocks: []const u64, touched: *std.ArrayList(u64), gpa: std.mem.Allocator) (Error || error{OutOfMemory})!void {
@@ -347,17 +383,7 @@ pub const Journal = struct {
         if (fs_blocks.len == 0) return error.JournalFull;
         const descs = (fs_blocks.len + per_desc - 1) / per_desc;
         const need: u64 = fs_blocks.len + descs + 1;
-        const span = j.maxlen - j.first;
-        // The log goes round: what is not yet written in place must not be overwritten.
-        const used = if (self.start == 0) 0 else (self.head + span - self.start) % span;
-        if (used + need >= span) return error.JournalFull;
-        if (self.start == 0) {
-            self.start = self.head;
-            const js = self.at(disk, 0);
-            putBe32(js, 0x18, self.seq);
-            putBe32(js, 0x1C, self.start);
-            try touched.append(gpa, self.base);
-        }
+        try self.reserve(&j, disk, need, touched, gpa);
         var pos = self.head;
         var done: usize = 0;
         while (done < fs_blocks.len) {

@@ -111,15 +111,16 @@ fn fuzzJournal(_: void, smith: *Smith) anyerror!void {
     const sup = jbd2.Super.parse(in.data[0..bs]) orelse return;
     var src: JournalSrc = .{ .blocks = in.data };
     var tags: [24]jbd2.Tag = undefined;
-    const rev_cap = @min(@as(usize, sup.maxlen) * (bs / 4), 24 * (bs / 4));
-    const revoked = try gpa.alloc(u64, rev_cap);
-    defer gpa.free(revoked);
+    var revoke_pos: [24]u32 = undefined;
     var t: jbd2.Txn = .{};
     const start: u32 = @intCast(in.knob % sup.maxlen);
-    const r = jbd2.parseTxn(&sup, .{ .ctx = &src, .get = JournalSrc.get }, start, sup.sequence, &tags, revoked, &t);
+    const r = jbd2.parseTxn(&sup, .{ .ctx = &src, .get = JournalSrc.get }, start, sup.sequence, &tags, &revoke_pos, &t);
     switch (r) {
         .done => {
-            try testing.expect(t.tag_count <= tags.len and t.revoke_count <= revoked.len);
+            try testing.expect(t.tag_count <= tags.len and t.revoke_blocks <= revoke_pos.len);
+            var revokes = t.revokes(&sup, .{ .ctx = &src, .get = JournalSrc.get });
+            for (0..t.revoke_count) |_| try testing.expect(revokes.next() != null);
+            try testing.expect(revokes.next() == null);
             try testing.expect(t.blocks_read <= sup.maxlen);
             for (t.tagSlice()) |tag| try testing.expect(tag.pos < sup.maxlen);
         },

@@ -468,7 +468,7 @@ pub const Observer = struct {
     itables: []ITable,
     txn: jbd2.Txn = .{},
     txn_tags: []jbd2.Tag = &.{},
-    txn_revoked: []u64 = &.{},
+    txn_revokes: []u32 = &.{},
     /// The tag of each block of the transaction being applied.
     txn_at: Table(u64, u32),
     exts: []ext4.Extent,
@@ -541,7 +541,7 @@ pub const Observer = struct {
         for (0..limits.names) |i| self.name_free.appendAssumeCapacity(@intCast(limits.names - 1 - i));
         self.name_at = try Table(u32, u32).init(gpa, limits.names);
         self.txn_tags = try gpa.alloc(jbd2.Tag, limits.journal_blocks);
-        self.txn_revoked = try gpa.alloc(u64, limits.journal_blocks);
+        self.txn_revokes = try gpa.alloc(u32, limits.journal_blocks);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
         self.exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.tree = try gpa.alloc(u64, tree_max);
@@ -586,7 +586,7 @@ pub const Observer = struct {
         gpa.free(self.meta);
         gpa.free(self.itables);
         gpa.free(self.txn_tags);
-        gpa.free(self.txn_revoked);
+        gpa.free(self.txn_revokes);
         self.txn_at.deinit(gpa);
         gpa.free(self.exts);
         gpa.free(self.tree);
@@ -888,9 +888,9 @@ pub const Observer = struct {
                 if (resyncs == resyncs_max or !self.resync()) return;
                 resyncs += 1;
             }
-            switch (jbd2.parseTxn(&sup, self.source(), self.next_start, self.next_seq, self.txn_tags, self.txn_revoked, &self.txn)) {
+            switch (jbd2.parseTxn(&sup, self.source(), self.next_start, self.next_seq, self.txn_tags, self.txn_revokes, &self.txn)) {
                 .done => {
-                    self.apply(&self.txn);
+                    self.apply(&sup, &self.txn);
                     self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
                     self.forgetTxn(&sup, self.txn.start, self.txn.blocks_read);
                     self.next_start = self.txn.end;
@@ -911,7 +911,7 @@ pub const Observer = struct {
     fn tryClean(self: *Observer, sup: *const jbd2.Super) bool {
         const tries = [_][2]u32{ .{ self.next_start, self.next_seq +% 1 }, .{ sup.first, self.next_seq }, .{ sup.first, self.next_seq +% 1 } };
         for (tries) |t| {
-            switch (jbd2.parseTxn(sup, self.source(), t[0], t[1], self.txn_tags, self.txn_revoked, &self.txn)) {
+            switch (jbd2.parseTxn(sup, self.source(), t[0], t[1], self.txn_tags, self.txn_revokes, &self.txn)) {
                 .done => {
                     self.next_start = t[0];
                     self.next_seq = t[1];
@@ -1119,10 +1119,11 @@ pub const Observer = struct {
 
     // --- Transactions.
 
-    fn apply(self: *Observer, t: *const jbd2.Txn) void {
+    fn apply(self: *Observer, sup: *const jbd2.Super, t: *const jbd2.Txn) void {
         self.created_count = 0;
         // A block revoked was freed: its committed copy is no longer the filesystem's.
-        for (t.revokeSlice()) |r| self.dropShadow(r);
+        var revokes = t.revokes(sup, self.source());
+        while (revokes.next()) |r| self.dropShadow(r);
         self.txn_at.clear();
         defer self.txn_at.clear();
         for (t.tagSlice(), 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
@@ -1732,6 +1733,25 @@ test "a transaction of more than a thousand blocks is read whole when the cache 
 
 test "a transaction larger than the cache is a gap, and the next ones are followed" {
     try largeThenSmall(.{});
+}
+
+test "a transaction that revokes more blocks than the cache holds is followed" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    const limits: Limits = .{ .journal_blocks = 16 };
+    var obs = try r.observer(limits);
+    defer obs.deinit();
+    var jl: image.Journal = .{};
+    // A large tree removed: each block of names and extents it had is revoked.
+    var freed: [3000]u32 = undefined;
+    for (&freed, 0..) |*b, i| b.* = @intCast(1000 + i);
+    try jl.revoke(r.disk, &freed, &r.touched, testing.allocator);
+    try r.makeFile(11, "a", 30);
+    try jl.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block, image.bbitmap_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.facts(.create));
+    for (r.rec.events.items) |e| try testing.expect(e != .gap);
+    try testing.expectEqual(@as(usize, limits.journal_blocks), obs.jfree.items.len);
 }
 
 test "an extent tree is read from the transaction that writes it, and every extent is said" {

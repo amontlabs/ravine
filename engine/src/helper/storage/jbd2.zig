@@ -40,6 +40,8 @@ pub fn seqBefore(a: u32, b: u32) bool {
 pub const journal_max = 1 << 18;
 /// The most blocks one transaction revokes that the reader takes; more are a `too_long`.
 pub const revokes_max = journal_max;
+/// Where the numbers start in a revoke block, after its header and its count of bytes.
+const revokes_at = 16;
 
 pub const Reason = enum {
     superblock,
@@ -103,6 +105,11 @@ pub const Super = struct {
         return 8 + @as(usize, if (self.csum_v2) 2 else 0) + @as(usize, if (self.is64) 4 else 0);
     }
 
+    /// The bytes of one filesystem block's number in a revoke block.
+    fn revokeBytes(self: *const Super) usize {
+        return if (self.is64) 8 else 4;
+    }
+
     /// The checksum at the end of a descriptor or a revoke block, taken with its field zero.
     fn tailCsum(self: *const Super, b: *const Block) u32 {
         return crc.raw(crc.raw(self.seed, b[0 .. block_size - 4]), &[_]u8{ 0, 0, 0, 0 });
@@ -150,7 +157,7 @@ pub const Super = struct {
 pub const Tag = struct { fs_block: u64, pos: u32, escaped: bool };
 
 /// One transaction as `parseTxn` reads it, its lists in the caller's memory: a transaction with
-/// more tags or revokes than they hold is a `too_long`.
+/// more tags or revoke blocks than they hold is a `too_long`.
 pub const Txn = struct {
     seq: u32 = 0,
     start: u32 = 0,
@@ -158,7 +165,10 @@ pub const Txn = struct {
     end: u32 = 0,
     tags: []Tag = &.{},
     tag_count: usize = 0,
-    revoked: []u64 = &.{},
+    /// The positions of its revoke blocks; `revokes` reads the filesystem blocks they name.
+    revoke_pos: []u32 = &.{},
+    revoke_blocks: usize = 0,
+    /// The filesystem blocks they name, all together.
     revoke_count: usize = 0,
     commit_sec: u64 = 0,
     commit_nsec: u32 = 0,
@@ -169,14 +179,40 @@ pub const Txn = struct {
         return self.tags[0..self.tag_count];
     }
 
-    pub fn revokeSlice(self: *const Txn) []const u64 {
-        return self.revoked[0..self.revoke_count];
+    /// The filesystem blocks it revokes, read again from its revoke blocks in `src`.
+    pub fn revokes(self: *const Txn, j: *const Super, src: Source) Revokes {
+        return .{ .src = src, .width = j.revokeBytes(), .left = self.revoke_pos[0..self.revoke_blocks] };
     }
 
     /// The bytes the filesystem block gets: the journal's copy, its magic put back if escaped.
     pub fn dataOf(tag: Tag, copy: *const Block, out: *Block) void {
         out.* = copy.*;
         if (tag.escaped) std.mem.writeInt(u32, out[0..4], magic, .big);
+    }
+};
+
+/// The filesystem blocks a transaction's revoke blocks name, in order. `parseTxn` checked each
+/// block's checksum and count.
+pub const Revokes = struct {
+    src: Source,
+    width: usize,
+    left: []const u32,
+    block: ?*const Block = null,
+    at: usize = 0,
+    end: usize = 0,
+
+    pub fn next(self: *Revokes) ?u64 {
+        while (self.at + self.width > self.end) {
+            if (self.left.len == 0) return null;
+            const b = self.src.get(self.src.ctx, self.left[0]) orelse return null;
+            self.left = self.left[1..];
+            self.block = b;
+            self.at = revokes_at;
+            self.end = @min(be32(b, 12), block_size);
+        }
+        const b = self.block orelse return null;
+        defer self.at += self.width;
+        return if (self.width == 8) std.mem.readInt(u64, b[self.at..][0..8], .big) else be32(b, self.at);
     }
 };
 
@@ -196,10 +232,10 @@ pub const Source = struct {
     get: *const fn (*anyopaque, u32) ?*const Block,
 };
 
-/// Reads transaction `seq` from position `start` into `t`, its tags in `tags` and its
-/// revokes in `revoked`.
-pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag, revoked: []u64, t: *Txn) Parse {
-    t.* = .{ .seq = seq, .start = start, .end = start, .tags = tags, .revoked = revoked };
+/// Reads transaction `seq` from position `start` into `t`, its tags in `tags` and
+/// the positions of its revoke blocks in `revoke_pos`.
+pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag, revoke_pos: []u32, t: *Txn) Parse {
+    t.* = .{ .seq = seq, .start = start, .end = start, .tags = tags, .revoke_pos = revoke_pos };
     if (start < j.first or start >= j.maxlen) return .{ .bad = .superblock };
     const tag_bytes = j.tagBytes();
     const tail: usize = if (j.checksummed()) 4 else 0;
@@ -256,15 +292,12 @@ pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag,
             block_revoke => {
                 if (!j.tailOk(b)) return .{ .bad = .revoke_checksum };
                 const count = be32(b, 12);
-                if (count < 16 or count > block_size - tail) return .{ .bad = .revoke_count };
-                const w: usize = if (j.is64) 8 else 4;
-                var o: usize = 16;
-                while (o + w <= count) : (o += w) {
-                    const v: u64 = if (j.is64) std.mem.readInt(u64, b[o..][0..8], .big) else be32(b, o);
-                    if (t.revoke_count == t.revoked.len) return .{ .bad = .too_long };
-                    t.revoked[t.revoke_count] = v;
-                    t.revoke_count += 1;
-                }
+                if (count < revokes_at or count > block_size - tail) return .{ .bad = .revoke_count };
+                if (t.revoke_blocks == t.revoke_pos.len) return .{ .bad = .too_long };
+                t.revoke_pos[t.revoke_blocks] = pos;
+                t.revoke_blocks += 1;
+                t.revoke_count += (count - revokes_at) / j.revokeBytes();
+                if (t.revoke_count > revokes_max) return .{ .bad = .too_long };
             },
             else => return .{ .bad = .block_type },
         }

@@ -230,10 +230,9 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
     var revoked: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     defer revoked.deinit(gpa);
     const tag_cap: usize = @min(@as(usize, sup.maxlen), replay_blocks_max);
-    const rev_cap: usize = @min(@as(usize, sup.maxlen) * (block_size / 4), jbd2.revokes_max);
     const tags_buf = try gpa.alloc(jbd2.Tag, tag_cap);
     defer gpa.free(tags_buf);
-    const rev_buf = try gpa.alloc(u64, rev_cap);
+    const rev_buf = try gpa.alloc(u32, tag_cap);
     defer gpa.free(rev_buf);
     var t: jbd2.Txn = .{};
     // Pass one: the revokes, and where the log ends.
@@ -245,7 +244,8 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
             .done => {},
             .missing, .not_here, .bad => break,
         }
-        for (t.revokeSlice()) |r| {
+        var revokes = t.revokes(&sup, j.source());
+        while (revokes.next()) |r| {
             if (revoked.count() >= revokes_max) return error.Journal;
             const slot = try revoked.getOrPut(gpa, r);
             if (!slot.found_existing or seqBefore(slot.value_ptr.*, seq)) slot.value_ptr.* = seq;
