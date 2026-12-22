@@ -283,8 +283,13 @@ fn report(sim: *Sim(.none), violation: world.Violation, seed: u64, steps: u64) !
     // A history is its seed and its length: run again, it fails the same way.
     const again = try sim.run(seed, steps);
     const same_way = if (again) |v| v.step == violation.step and v.law == violation.law and std.mem.eql(u8, v.detail, violation.detail) else false;
-    std.debug.print("{s}: zig build sim -Dseed={d} -Dseeds=1 -Dsteps={d}\n", .{
-        if (same_way) "reproduce with" else "did not fail again the same way (report it as flaky):",
+    std.debug.print("{s}: zig build {s} -Dseed={d} -Dseeds=1 -Dsteps={d}\n", .{
+        if (same_way) "reproduce with" else "did not fail again the same way (report it as flaky)",
+        // The limits the history ran with are part of it.
+        switch (api.limits_profile) {
+            .prod => "sim",
+            .tiny => "sim-tiny",
+        },
         seed,
         steps,
     });
