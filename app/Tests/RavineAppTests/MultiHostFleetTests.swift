@@ -270,6 +270,15 @@ final class FleetHarness {
         }
     }
 
+    /// `ravine` reads at most 64 servers of `hosts.json`: the app adds no 65th.
+    @Test func noServerIsAddedPastTheMostRavineReads() throws {
+        try withRegistry { registry in
+            for i in 0..<64 { try registry.add(HostEntry(name: "h\(i)", sshTarget: "h"), nowNs: 1) }
+            #expect(throws: HostRegistryError.self) { try registry.add(HostEntry(name: "one-more", sshTarget: "h"), nowNs: 1) }
+            #expect(try registry.load().count == 64)
+        }
+    }
+
     @Test func aHostNameIsAnAliasThatNeverNamesThisMac() {
         for ok in ["devbox", "a", "box-2", "x-", String(repeating: "a", count: 32)] {
             #expect(HostRegistry.validName(ok), "\(ok)")

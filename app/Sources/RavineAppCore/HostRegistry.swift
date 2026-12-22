@@ -169,6 +169,9 @@ public struct HostRegistry: Sendable {
         return bytes.allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == UInt8(ascii: "-") }
     }
 
+    /// The most servers `ravine` reads: it refuses a file that names more.
+    public static let hostsMax = 64
+
     public static let reservedNames: Set<String> = ["local", "localhost"]
 
     /// Infers a server name from an SSH destination (`me@devbox.tail.ts.net` -> `devbox`).
@@ -302,6 +305,7 @@ public struct HostRegistry: Sendable {
         return try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
             var hosts = try loadToChange()
             if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+            guard hosts.count < Self.hostsMax else { throw .writeFailed("Ravine keeps at most \(Self.hostsMax) servers.") }
             var stamped = entry
             if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
             hosts.append(stamped)
