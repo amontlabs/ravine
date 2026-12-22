@@ -93,7 +93,8 @@ pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, token
             geo = after;
         }
     }
-    var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048], where);
+    var counter: files.Counter = .{ .from = dr.reader() };
+    var fs = try files.Fs.init(gpa, s, h, &geo, &counter, b0[1024..2048], where);
     defer fs.deinit();
     // The orphan list first: the removals put more files on it.
     where.enter(.open_deleted_files);

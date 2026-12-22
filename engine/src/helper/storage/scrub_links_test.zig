@@ -549,3 +549,50 @@ test "a folder's block with a wrong checksum on the way to a login refuses the f
         };
     }
 }
+
+test "every block read past a link counts against what links may make the scrub read" {
+    const d = try testImage(1024);
+    defer gpa.free(d);
+    const root = image.root_block;
+    // `/w` holds 300 blocks, each in a leaf of its own under one block of the tree; its name is in
+    // the first, so a lookup in it reads 302 blocks and one of them is the folder's.
+    const leaves = 300;
+    try image.makeDir(d, 13, 400, image.root_ino, root, "w");
+    try image.makeDir(d, 14, 40, 13, 400, "a");
+    const put16 = struct {
+        fn f(b: []u8, o: usize, v: usize) void {
+            std.mem.writeInt(u16, b[o..][0..2], @intCast(v), .little);
+        }
+    }.f;
+    const put32 = struct {
+        fn f(b: []u8, o: usize, v: usize) void {
+            std.mem.writeInt(u32, b[o..][0..4], @intCast(v), .little);
+        }
+    }.f;
+    const top = d[50 * block_size ..][0..block_size];
+    put16(inodeBytes(d, 13), 46, 2);
+    put32(inodeBytes(d, 13), 56, 50);
+    put16(inodeBytes(d, 13), 60, 0);
+    put16(top, 0, 0xF30A);
+    put16(top, 2, leaves);
+    put16(top, 4, 340);
+    put16(top, 6, 1);
+    for (0..leaves) |i| {
+        const leaf = d[(60 + i) * block_size ..][0..block_size];
+        put32(top, 12 + 12 * i, i);
+        put32(top, 16 + 12 * i, 60 + i);
+        put16(leaf, 0, 0xF30A);
+        put16(leaf, 2, 1);
+        put16(leaf, 4, 340);
+        put32(leaf, 12, i);
+        put16(leaf, 16, 1);
+        put32(leaf, 20, 400 + i);
+        if (i > 0) put16(d[(400 + i) * block_size ..][0..block_size], 4, block_size);
+        for ([_]usize{ 60 + i, 400 + i }) |b| image.setBlockUsed(d, b, true);
+    }
+    image.setBlockUsed(d, 50, true);
+    try image.makeDir(d, 17, 44, image.root_ino, root, "root");
+    try image.makeLink(d, 18, 44, ".codex", "/w" ++ times("/a/..", 800) ++ "/a/../../root/more", 45);
+    try image.makeLink(d, 19, 44, "more", "/w" ++ times("/a/..", 800), 46);
+    try refused(error.Links, d);
+}

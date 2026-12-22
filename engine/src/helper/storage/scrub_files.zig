@@ -44,8 +44,8 @@ const target_in_block_max = block_size - 1;
 /// The most turns of one path's lookup: each reads a name or follows a link, and a name takes a
 /// byte of the path or of a target at least.
 const lookup_steps_max = (links_max + 2) * block_size;
-/// The most directory blocks read past the first link of a path, over all the paths of a disk:
-/// links can send each lookup through the longest directories again and again.
+/// The most blocks read past the first link of a path, over all the paths of a disk, of whatever
+/// kind: links can send each lookup through the longest directories again and again.
 const linked_blocks_max = 1 << 18;
 /// How many times the blocks of the disk its files may say they hold, all together.
 const held_per_block = 4;
@@ -147,6 +147,22 @@ const Look = union(enum) {
     of_home: Login,
 };
 
+/// Counts the blocks read through it.
+pub const Counter = struct {
+    from: ext4.Reader,
+    blocks: u64 = 0,
+
+    fn read(ctx: *anyopaque, b: u64, out: *Block) ext4.Error!void {
+        const self: *Counter = @ptrCast(@alignCast(ctx));
+        self.blocks += 1;
+        return self.from.get(b, out);
+    }
+
+    fn reader(self: *Counter) ext4.Reader {
+        return .{ .ctx = self, .read = read };
+    }
+};
+
 pub const Fs = struct {
     gpa: std.mem.Allocator,
     s: StorageIo,
@@ -170,11 +186,15 @@ pub const Fs = struct {
     kept: std.DynamicBitSetUnmanaged,
     /// What the scrub is at.
     where: *Where,
-    /// The directory blocks read, and those of them read past a link.
-    dir_blocks: u64 = 0,
+    /// Every block the scrub reads by itself is read through it.
+    counter: *Counter,
+    /// The path looked up went past a link: what is read until the next path counts.
+    past_link: bool = false,
+    /// The blocks read past links, and the counter when they were last added.
     linked_blocks: u64 = 0,
+    counted: u64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8, where: *Where) Error!Fs {
+    pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, counter: *Counter, sb: []const u8, where: *Where) Error!Fs {
         const exts = try gpa.alloc(ext4.Extent, file_extents_max);
         errdefer gpa.free(exts);
         const tree = try gpa.alloc(u64, file_tree_max);
@@ -184,7 +204,8 @@ pub const Fs = struct {
             .s = s,
             .h = h,
             .geo = geo,
-            .reader = reader,
+            .reader = counter.reader(),
+            .counter = counter,
             .sums = meta_csum.metadataCsum(sb),
             .seed = meta_csum.seed(sb),
             .exts = exts,
@@ -235,6 +256,16 @@ pub const Fs = struct {
         return .{ .inode = try ext4.Inode.parse(raw[loc.off..][0..self.geo.inode_size]), .block = loc.block, .off = loc.off };
     }
 
+    /// Adds what was read since the last call to what links made the scrub read, once the path went
+    /// past one.
+    fn spend(self: *Fs) Error!void {
+        const read = self.counter.blocks - self.counted;
+        self.counted = self.counter.blocks;
+        if (!self.past_link) return;
+        self.linked_blocks += read;
+        if (self.linked_blocks > linked_blocks_max) return error.Links;
+    }
+
     /// Counts `n` blocks that a file says it holds, before they are read. A block belongs to one
     /// file, and the scrub reads a file at most twice, so past `held_per_block` times the disk's
     /// blocks the files are forged, and reading each would never end.
@@ -274,8 +305,8 @@ pub const Fs = struct {
             for (0..e.len) |k| {
                 seen += 1;
                 if (seen > dir_blocks_max) return error.TooMany;
-                self.dir_blocks += 1;
                 try self.reader.get(e.pblk + k, &block);
+                try self.spend();
                 if (self.sums) {
                     // An index's blocks are the first, and those with one unused entry as long as
                     // the block.
@@ -337,6 +368,8 @@ pub const Fs = struct {
     /// followed yet, that is neither a directory, a file nor a link where a directory should be.
     fn resolve(self: *Fs, path: []const u8, look: Look) Error!?Place {
         self.where.at(look);
+        try self.spend();
+        self.past_link = false;
         // What is left of the path to look up, and the directories it went through, the root first.
         var rest = try self.gpa.dupe(u8, path);
         defer self.gpa.free(rest);
@@ -346,6 +379,7 @@ pub const Fs = struct {
         var at: usize = 0;
         var links: u32 = 0;
         for (0..lookup_steps_max) |_| {
+            try self.spend();
             while (at < rest.len and rest[at] == '/') at += 1;
             const dir = dirs.items[dirs.items.len - 1];
             if (at == rest.len) return .{ .ino = dir, .dir = dir };
@@ -357,13 +391,7 @@ pub const Fs = struct {
                 continue;
             }
             if (part.len > name_max) return null;
-            const before = self.dir_blocks;
-            const found = try self.find(dir, part, null);
-            if (links > 0) {
-                self.linked_blocks += 1 + self.dir_blocks - before;
-                if (self.linked_blocks > linked_blocks_max) return error.Links;
-            }
-            const ino = (found orelse return null).ino;
+            const ino = (try self.find(dir, part, null) orelse return null).ino;
             self.where.ino = ino;
             if (self.reserved(ino)) return error.Inode;
             var raw: Block = undefined;
@@ -376,6 +404,8 @@ pub const Fs = struct {
                 .link => {
                     links += 1;
                     if (links > links_max) return null;
+                    try self.spend();
+                    self.past_link = true;
                     var held: Block = undefined;
                     const target = try self.linkTarget(&f.inode, raw[f.off..][0..self.geo.inode_size], &held);
                     if (target[0] == '/') dirs.shrinkRetainingCapacity(1);
@@ -544,6 +574,7 @@ pub const Fs = struct {
         for (homes.names.items) |*home| {
             for (std.enums.values(Login)) |login| try self.removeAt(&.{ "/home/", home.slice(), "/", login.path() }, .{ .of_home = login });
         }
+        self.past_link = false;
     }
 
     fn isHostKey(name: []const u8) bool {
@@ -597,6 +628,7 @@ pub const Fs = struct {
         defer self.gpa.free(path);
         const place = try self.resolve(path, look) orelse return;
         if (place.name_len > 0) try self.remove(place.dir, place.ino, place.name());
+        try self.spend();
     }
 
     /// Punches every block of an orphan with no name left, and of one being truncated those past
