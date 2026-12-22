@@ -180,24 +180,44 @@ fn spawnDarwin(opts: SpawnOpts) SpawnError!Pid {
     var pid: Pid = -1;
     const envp = opts.env orelse c.environ;
     const rc = c.posix_spawn(&pid, opts.path.ptr, &actions, &attr, opts.argv, envp);
-    if (rc != 0) {
-        return switch (@as(c.E, @fromBackingInt(@intCast(rc)))) {
-            .NOENT, .ACCES, .PERM, .NOTDIR, .NOEXEC, .ISDIR, .LOOP, .NAMETOOLONG => error.ExecFailed,
-            else => error.SpawnFailed,
-        };
-    }
+    if (rc != 0) return spawnErrorOf(@fromBackingInt(@intCast(rc)));
     return pid;
+}
+
+/// Why a program was not started, from the error its start gave.
+fn spawnErrorOf(e: c.E) SpawnError {
+    return switch (e) {
+        .NOENT, .ACCES, .PERM, .NOTDIR, .NOEXEC, .ISDIR, .LOOP, .NAMETOOLONG => error.ExecFailed,
+        else => error.SpawnFailed,
+    };
 }
 
 fn spawnFork(opts: SpawnOpts) SpawnError!Pid {
+    // The child says on this pipe why its program was not started. A program that starts closes it.
+    var ends: [2]Fd = undefined;
+    if (c.pipe2(&ends, .{ .CLOEXEC = true }) != 0) return error.SpawnFailed;
+    defer sys.close(ends[0]);
     const pid = forkChild();
+    if (pid == 0) childExec(opts, ends[1]);
+    sys.close(ends[1]);
     if (pid < 0) return error.SpawnFailed;
-    if (pid == 0) childExec(opts);
-    return pid;
+    var said: [@sizeOf(c_int)]u8 = undefined;
+    const n = sys.readFull(ends[0], &said) catch {
+        // Whether it runs is not known: it is ended, so that no program runs that no one follows.
+        _ = c.kill(pid, c.SIG.KILL);
+        _ = wait(pid);
+        return error.SpawnFailed;
+    };
+    if (n < said.len) return pid;
+    _ = wait(pid);
+    return spawnErrorOf(@fromBackingInt(@intCast(std.mem.readInt(c_int, &said, .native))));
 }
 
-/// Async-signal-safe child setup after `fork()`.
-fn childExec(opts: SpawnOpts) noreturn {
+/// Async-signal-safe child setup after `fork()`. An `execve` that fails gives its error on `report`.
+fn childExec(opts: SpawnOpts, report_end: Fd) noreturn {
+    // Out of the way of 0, 1 and 2, which are wired below.
+    const report = if (report_end >= 3) report_end else c.fcntl(report_end, c.F.DUPFD_CLOEXEC, @as(c_int, 3));
+    if (report < 0) c._exit(126);
     if (opts.new_pgroup) {
         if (setpgid(0, 0) != 0) c._exit(126);
     }
@@ -251,11 +271,14 @@ fn childExec(opts: SpawnOpts) noreturn {
         }
     }
 
-    closeFromThree();
+    // Everything past the three and the report is closed, and the report when the program starts.
+    if (report != 3 and c.dup3(report, 3, @bitCast(c.O{ .CLOEXEC = true })) < 0) c._exit(126);
+    closeFrom(4);
     resetSignalsChild();
 
     const envp = opts.env orelse c.environ;
-    _ = c.execve(opts.path.ptr, opts.argv, envp);
+    const failed: c_int = @intCast(@backingInt(c.errno(c.execve(opts.path.ptr, opts.argv, envp))));
+    _ = c.write(3, std.mem.asBytes(&failed), @sizeOf(c_int));
     c._exit(127);
 }
 
@@ -269,9 +292,9 @@ fn openDevNullHigh(accmode: std.posix.ACCMODE) Fd {
     return high;
 }
 
-fn closeFromThree() void {
+fn closeFrom(first: Fd) void {
     if (comptime is_linux) {
-        const rc = std.os.linux.syscall3(.close_range, 3, ~@as(usize, 0), 0);
+        const rc = std.os.linux.syscall3(.close_range, @intCast(first), ~@as(usize, 0), 0);
         if (std.os.linux.errno(rc) == .SUCCESS) return;
     }
     var limit: c.rlimit = .{ .cur = 1024, .max = 1024 };
@@ -279,7 +302,7 @@ fn closeFromThree() void {
         @intCast(@min(limit.cur, 65536))
     else
         1024;
-    var fd: Fd = 3;
+    var fd: Fd = first;
     while (fd < max_fd) : (fd += 1) _ = c.close(fd);
 }
 
@@ -415,20 +438,17 @@ test "spawn runs a program with dev_null stdio, captures stdout, and closes extr
     try testing.expectEqualStrings("hello", got);
 }
 
-test "spawn reports ExecFailed for nonexistent executable on Darwin or exit 127 on fork" {
-    var argv: Argv(4, 128) = .{};
-    try argv.push("/nonexistent/ravine-no-such-binary");
-    if (spawn(.{
-        .path = "/nonexistent/ravine-no-such-binary",
-        .argv = argv.ptr(),
-        .stdin = .dev_null,
-        .stdout = .dev_null,
-        .stderr = .dev_null,
-    })) |pid| {
-        const ended = wait(pid);
-        try testing.expectEqual(Ended{ .exited = 127 }, ended);
-    } else |err| {
-        try testing.expectEqual(error.ExecFailed, err);
+test "spawn reports ExecFailed for a program that is not there or cannot be run" {
+    for ([_][:0]const u8{ "/nonexistent/ravine-no-such-binary", "/dev/null", "/" }) |path| {
+        var argv: Argv(4, 128) = .{};
+        try argv.push(path);
+        try testing.expectError(error.ExecFailed, spawn(.{
+            .path = path,
+            .argv = argv.ptr(),
+            .stdin = .dev_null,
+            .stdout = .dev_null,
+            .stderr = .dev_null,
+        }));
     }
 }
 
