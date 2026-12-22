@@ -2461,6 +2461,8 @@ const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/io/macos.zig", .reason = "opens Security and CoreFoundation, which only a Mac has" },
     .{ .path = "test/auth_hostile.zig", .reason = "starts a second real process whose token only a Mac's kernel and Linux's give: skipped on any other system only" },
     .{ .path = "src/io/peer_auth.zig", .reason = "reads a peer's audit token and code signature, which only a Mac gives, and a peer's process from /proc, which only Linux has: each skipped off its own system only, and a failure on it" },
+    .{ .path = "src/io/socket.zig", .reason = "fills a listener's queue for a connect that a signal cuts short, which only Linux waits on: skipped off Linux only" },
+    .{ .path = "src/io/server_setup.zig", .reason = "makes a data directory whose real path is longer than a Mac makes: skipped on a Mac only" },
     .{ .path = "src/io/sys.zig", .reason = "locks a file as the Finder does, which only a Mac has, and resolves a real path longer than a Mac makes, on Linux: each skipped off its own system only" },
     .{ .path = "src/drivers/helper_test.zig", .reason = "launches a helper, which the driver starts itself only on a Mac and on Linux, and launchctl, which only a Mac has: each skipped where it cannot run only" },
 };
