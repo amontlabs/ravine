@@ -2517,6 +2517,7 @@ fn failServerError(gpa: std.mem.Allocator, err: ServerSetupError) RavineStatus {
         error.NameTooLong => looseArg(gpa, "name_too_long"),
         error.BundleReadFailed => looseFail(gpa, @backingInt(api.ErrorCode.source_unreadable), "bundle_read_failed"),
         error.WriteFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "write_failed"),
+        error.DataUnknown => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "data_unknown"),
         error.OutOfMemory => looseOom(gpa),
     };
 }

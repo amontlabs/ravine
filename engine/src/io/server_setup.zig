@@ -386,6 +386,8 @@ pub const UninstallOutcome = enum {
 };
 
 pub const UninstallError = error{
+    /// What is at a place on the way to the data directory could not be told: nothing was removed.
+    DataUnknown,
     InvalidTarget,
     InvalidDataDir,
     InvalidHomeDir,
@@ -577,18 +579,85 @@ pub const check_script: []const u8 =
     \\
 ;
 
-pub const install_script: []const u8 =
+/// What the scripts that change a server begin with. One rule holds for all they remove: what is not
+/// known for sure to be an install's own is left there, and what cannot be told ends the script
+/// before it removes anything.
+const script_head: []const u8 =
     \\{
     \\  umask 077
+    \\  # What a tool says is read below.
+    \\  LC_ALL=C
+    \\  export LC_ALL
+    \\  NL='
+    \\'
+    \\  cleanup_stage() { :; }
+    \\  stop() {
+    \\    cleanup_stage
+    \\    printf 'RAVINE_ERR %s\n' "$1"
+    \\    exit 1
+    \\  }
+    \\  case "$HOME" in ''|*"$NL"*) stop missing_args ;; esac
+    \\  HOME_CLEAN=${HOME%/}
+    \\  LIB="$HOME_CLEAN/.local/lib/ravine"
+    \\  # Goes along the path $1 as the system does, each link on the way followed: adds each place it
+    \\  # passes to ROUTE, one a line, and leaves in AT the one it ends at. Where nothing is, the path
+    \\  # goes on as it is given. Stops when what is at a place cannot be told.
+    \\  follow() {
+    \\    REST="$1"
+    \\    AT=""
+    \\    LINKS=0
+    \\    while [ -n "$REST" ]; do
+    \\      NAME=${REST%%/*}
+    \\      case "$REST" in */*) REST=${REST#*/} ;; *) REST="" ;; esac
+    \\      case "$NAME" in
+    \\        ''|.) continue ;;
+    \\        ..) AT=${AT%/*}; continue ;;
+    \\      esac
+    \\      AT="$AT/$NAME"
+    \\      ROUTE="$ROUTE$AT$NL"
+    \\      if [ -L "$AT" ]; then
+    \\        LINKS=$((LINKS + 1))
+    \\        TO=$(readlink "$AT" 2>/dev/null && printf x)
+    \\        TO=${TO%"${NL}x"}
+    \\        if [ "$LINKS" -gt 40 ]; then TO=""; fi
+    \\        case "$TO" in
+    \\          ''|*"$NL"*) stop "the link $AT could not be followed, so nothing was removed" ;;
+    \\          /*) AT="" ;;
+    \\          *) AT=${AT%/*} ;;
+    \\        esac
+    \\        REST="$TO/$REST"
+    \\      elif [ ! -e "$AT" ]; then
+    \\        if WHY=$(ls -d "$AT" 2>&1); then WHY=""; fi
+    \\        case "$WHY" in
+    \\          *": No such file or directory") ;;
+    \\          *) stop "what is at $AT could not be told, so nothing was removed" ;;
+    \\        esac
+    \\        if [ -n "$REST" ]; then AT="$AT/$REST"; fi
+    \\        return
+    \\      fi
+    \\    done
+    \\  }
+    \\  # Finds where the programs' directory is, in LIB_REAL, and every place on the way to the data
+    \\  # directory $1, in ROUTE.
+    \\  look() {
+    \\    ROUTE=""
+    \\    follow "$LIB"
+    \\    LIB_REAL="$AT"
+    \\    ROUTE=""
+    \\    follow "$1"
+    \\  }
+    \\  # Whether the way to the data directory goes through $1 of the programs' directory, or ends there.
+    \\  on_route() {
+    \\    case "$NL$ROUTE" in *"$NL$LIB_REAL$1$NL"*|*"$NL$LIB_REAL$1/"*) return 0 ;; esac
+    \\    return 1
+    \\  }
+    \\
+;
+
+pub const install_script: []const u8 = script_head ++
     \\  VER="$1"
     \\  DATA_ARG="${2:-}"
-    \\  if [ -z "$VER" ] || [ -z "$HOME" ]; then
-    \\    printf 'RAVINE_ERR missing_args\n'
-    \\    exit 1
-    \\  fi
-    \\  HOME_CLEAN=${HOME%/}
-    \\  if [ -z "$HOME_CLEAN" ]; then HOME_CLEAN="$HOME"; fi
-    \\  LIB="$HOME_CLEAN/.local/lib/ravine"
+    \\  if [ -z "$VER" ]; then stop missing_args; fi
     \\  LIB_EXISTED=0
     \\  if [ -d "$LIB" ]; then LIB_EXISTED=1; fi
     \\  mkdir -p "$LIB" || exit 1
@@ -627,15 +696,14 @@ pub const install_script: []const u8 =
     \\    fi
     \\  }
     \\  check_bin_target
-    \\  real() { (cd -P "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; }
-    \\  # The directory of this version is replaced whole: no data may be in it.
-    \\  case "$(real "${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}")/" in
-    \\    "$LIB/$VER/"*|"$(real "$LIB")/$VER/"*)
-    \\      cleanup_stage
-    \\      printf 'RAVINE_ERR the data directory is inside the directory of the programs, which an install replaces\n'
-    \\      exit 1
-    \\      ;;
-    \\  esac
+    \\  # The directory of this version is replaced whole: no data may be in it, nor a link to it.
+    \\  check_data() {
+    \\    look "${DATA_ARG:-$HOME_CLEAN/.local/share/ravine}"
+    \\    if on_route "/$VER"; then
+    \\      stop "the data directory is inside the directory of the programs, or reached through it, and an install replaces that"
+    \\    fi
+    \\  }
+    \\  check_data
     \\  printf 'RAVINE_READY\n'
     \\  MANIFEST="$STAGE/.manifest"
     \\  : > "$MANIFEST"
@@ -693,6 +761,7 @@ pub const install_script: []const u8 =
     \\  chmod 0644 "$STAGE/libkrun.so" "$STAGE/vmlinux" || { cleanup_stage; exit 1; }
     \\  chmod 0755 "$STAGE" || { cleanup_stage; exit 1; }
     \\  check_bin_target
+    \\  check_data
     \\  DEST="$LIB/$VER"
     \\  OLD=""
     \\  if [ -e "$DEST" ]; then
@@ -741,19 +810,14 @@ pub const install_script: []const u8 =
     \\
 ;
 
-pub const uninstall_script: []const u8 =
-    \\{
+pub const uninstall_script: []const u8 = script_head ++
     \\  DATA_ARG="${1:-}"
-    \\  if [ -z "$HOME" ]; then
-    \\    exit 1
-    \\  fi
-    \\  HOME_CLEAN=${HOME%/}
-    \\  if [ -z "$HOME_CLEAN" ]; then HOME_CLEAN="$HOME"; fi
     \\  if [ -n "$DATA_ARG" ]; then
     \\    DATA_DIR="$DATA_ARG"
     \\  else
     \\    DATA_DIR="$HOME_CLEAN/.local/share/ravine"
     \\  fi
+    \\  look "$DATA_DIR"
     \\  REMOVED_SERVICE=0
     \\  REMOVED_BIN=0
     \\  REMOVED_LIB=0
@@ -782,17 +846,13 @@ pub const uninstall_script: []const u8 =
     \\        ;;
     \\    esac
     \\  fi
-    \\  LIB="$HOME_CLEAN/.local/lib/ravine"
-    \\  real() { (cd -P "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; }
     \\  if [ -d "$LIB" ] && [ ! -L "$LIB" ]; then
-    \\    LIB_REAL=$(real "$LIB")
-    \\    DATA_REAL=$(real "$DATA_DIR")
-    \\    case "$DATA_REAL/" in
-    \\      "$LIB_REAL/"*)
-    \\        # The data is in the programs' directory: only the directories an install made go.
+    \\    if on_route ""; then
+    \\        # The data is in the programs' directory, or reached through it: only the directories an
+    \\        # install made go, and none on the way.
     \\        for entry in "$LIB"/* "$LIB"/.staging-* "$LIB"/.old-*; do
     \\          if [ ! -d "$entry" ] || [ -L "$entry" ]; then continue; fi
-    \\          case "$DATA_REAL/" in "$LIB_REAL/${entry##*/}/"*) continue ;; esac
+    \\          if on_route "/${entry##*/}"; then continue; fi
     \\          case "${entry##*/}" in
     \\            .staging-*|.old-*) ;;
     \\            *) if [ ! -f "$entry/ravine-engine" ]; then continue; fi ;;
@@ -800,12 +860,10 @@ pub const uninstall_script: []const u8 =
     \\          rm -rf "$entry" || exit 1
     \\          REMOVED_LIB=1
     \\        done
-    \\        ;;
-    \\      *)
+    \\    else
     \\        rm -rf "$LIB" || exit 1
     \\        REMOVED_LIB=1
-    \\        ;;
-    \\    esac
+    \\    fi
     \\  fi
     \\  printf 'RAVINE_UNINSTALLED\nDATA=%s\nREMOVED_SERVICE=%s\nREMOVED_BIN=%s\nREMOVED_LIB=%s\n' "$DATA_DIR" "$REMOVED_SERVICE" "$REMOVED_BIN" "$REMOVED_LIB"
     \\  exit 0
@@ -1433,6 +1491,13 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         try std.fmt.allocPrint(gpa, "{s}/.local/share/ravine", .{home_clean});
     errdefer gpa.free(kept_data);
 
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var lib_buf: sys.PathBuf = undefined;
+    const lib_z = try sys.pathZ(&lib_buf, "{s}/.local/lib/ravine", .{home_clean});
+    const lib_real = (try Route.of(arena.allocator(), lib_z)).end;
+    const route = try Route.of(arena.allocator(), kept_data);
+
     if (systemctl) |run| {
         // As the script does: only an engine that still runs keeps its files.
         if (!run(&.{ "systemctl", "--user", "disable", "--now", "ravine-engine.service" }) and
@@ -1449,8 +1514,6 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
 
     if (systemctl) |run| _ = run(&.{ "systemctl", "--user", "daemon-reload" });
 
-    var lib_buf: sys.PathBuf = undefined;
-    const lib_z = try sys.pathZ(&lib_buf, "{s}/.local/lib/ravine", .{home_clean});
     var bin_buf: sys.PathBuf = undefined;
     const bin_z = try sys.pathZ(&bin_buf, "{s}/.local/bin/ravine", .{home_clean});
     if (try kindAt(bin_z) == .symlink) {
@@ -1461,26 +1524,72 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
             res.removed_bin = true;
         }
     }
-    if (try kindAt(lib_z) == .directory) {
-        var data_buf: sys.PathBuf = undefined;
-        const data_z = try sys.pathZ(&data_buf, "{s}", .{kept_data});
-        res.removed_lib = try removePrograms(gpa, lib_z, data_z);
-    }
+    if (try kindAt(lib_z) == .directory) res.removed_lib = try removePrograms(gpa, lib_z, lib_real, &route);
     res.kept_data_dir = kept_data;
     return res;
 }
 
-/// Removes the programs' directory `lib`, or, when the data directory `data` is in it, only the
-/// directories an install made there. Whether anything was removed.
-fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, data: [:0]const u8) UninstallError!bool {
-    var lib_buf: [sys.path_max]u8 = undefined;
-    const lib_real = sys.realpath(lib, &lib_buf) catch return error.WriteFailed;
-    var data_buf: [sys.path_max]u8 = undefined;
-    const data_real = sys.realpath(data, &data_buf) catch |err| switch (err) {
-        // No data to keep, or none that can be reached: the path as it was given still tells.
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => data,
-    };
-    if (!isIn(data_real, lib_real)) {
+/// The way to a path as the system goes it, each link on it followed.
+const Route = struct {
+    /// Every place it passes, links as themselves.
+    places: []const []const u8,
+    /// Where it ends; where nothing is, the path goes on as it is given.
+    end: []const u8,
+
+    /// The way to the absolute path `path`, or an error when what is at a place cannot be told.
+    fn of(arena: std.mem.Allocator, path: []const u8) error{ DataUnknown, OutOfMemory }!Route {
+        var places: std.ArrayList([]const u8) = .empty;
+        var at: []const u8 = "";
+        var rest = path;
+        var links: usize = 0;
+        while (rest.len > 0) {
+            const cut = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+            const name = rest[0..cut];
+            rest = rest[@min(cut + 1, rest.len)..];
+            if (name.len == 0 or std.mem.eql(u8, name, ".")) continue;
+            if (std.mem.eql(u8, name, "..")) {
+                at = parentOf(at);
+                continue;
+            }
+            at = try std.fmt.allocPrint(arena, "{s}/{s}", .{ at, name });
+            try places.append(arena, at);
+            var path_buf: sys.PathBuf = undefined;
+            const at_z = sys.pathZ(&path_buf, "{s}", .{at}) catch |err| switch (err) {
+                error.NameTooLong => return error.DataUnknown,
+            };
+            const kind = kindAt(at_z) catch |err| switch (err) {
+                error.NameTooLong, error.WriteFailed => return error.DataUnknown,
+            } orelse {
+                if (rest.len > 0) at = try std.fmt.allocPrint(arena, "{s}/{s}", .{ at, rest });
+                break;
+            };
+            if (kind != .symlink) continue;
+            links += 1;
+            var target_buf: [sys.path_max]u8 = undefined;
+            const n = std.math.cast(usize, c.readlink(at_z.ptr, &target_buf, target_buf.len)) orelse return error.DataUnknown;
+            if (n == 0 or n == target_buf.len or links > 40) return error.DataUnknown;
+            at = if (target_buf[0] == '/') "" else parentOf(at);
+            rest = try std.fmt.allocPrint(arena, "{s}/{s}", .{ target_buf[0..n], rest });
+        }
+        return .{ .places = places.items, .end = at };
+    }
+
+    fn parentOf(at: []const u8) []const u8 {
+        return at[0 .. std.mem.lastIndexOfScalar(u8, at, '/') orelse 0];
+    }
+
+    /// Whether it goes through the place `dir`, or ends there.
+    fn passes(self: *const Route, dir: []const u8) bool {
+        for (self.places) |place| if (isIn(place, dir)) return true;
+        return false;
+    }
+};
+
+/// Removes the programs' directory `lib`, whose real path is `lib_real`, or, when the way to the
+/// data directory goes through it, only the directories an install made there, and none on the way.
+/// Whether anything was removed.
+fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, lib_real: []const u8, route: *const Route) UninstallError!bool {
+    if (!route.passes(lib_real)) {
         try sys.removeTree(gpa, lib, 32);
         return true;
     }
@@ -1496,7 +1605,7 @@ fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, data: [:0]const u8)
         const entry = try sys.pathZ(&entry_buf, "{s}/{s}", .{ lib, name });
         if (try kindAt(entry) != .directory) continue;
         var real_buf: sys.PathBuf = undefined;
-        if (isIn(data_real, try sys.pathZ(&real_buf, "{s}/{s}", .{ lib_real, name }))) continue;
+        if (route.passes(try sys.pathZ(&real_buf, "{s}/{s}", .{ lib_real, name }))) continue;
         if (!std.mem.startsWith(u8, name, ".staging-") and !std.mem.startsWith(u8, name, ".old-")) {
             var program_buf: sys.PathBuf = undefined;
             if (try kindAt(try sys.pathZ(&program_buf, "{s}/ravine-engine", .{entry})) != .file) continue;
@@ -2263,6 +2372,108 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
         try rig.expectNone(lib_path ++ "/0.1.0");
         try rig.expectNone(lib_path ++ "/.staging-0.2.0-1");
     };
+}
+
+/// Uninstalls over ssh, or on this machine, the data directory being `data`: what was removed, or
+/// null when it was refused.
+fn uninstallOf(rig: *const Rig, over_ssh: bool, data: []const u8) !?UninstallResult {
+    if (!over_ssh) return uninstallLocal(testing.allocator, rig.home, data) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    var res = try uninstallServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .ssh_path = rig.ssh, .remote_data_dir = data });
+    if (res.outcome == .ok) return res;
+    res.deinit(testing.allocator);
+    return null;
+}
+
+test "a data directory reached through the programs' directory keeps the link and what it leads to" {
+    for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        // Given as a link to a link in the directory of a version, which leads out of it.
+        try rig.write("disk", "record", "kept");
+        for ([_][]const u8{ "0.1.0", "0.2.0" }) |version| {
+            var dir_buf: [64]u8 = undefined;
+            try rig.write(try std.fmt.bufPrint(&dir_buf, lib_path ++ "/{s}", .{version}), "ravine-engine", version);
+        }
+        try rig.link("../../../../disk", lib_path ++ "/0.2.0/data");
+        try rig.link(".local/lib/ravine/0.2.0/../0.2.0/data", "short");
+        var buf: sys.PathBuf = undefined;
+        const data = try sys.pathZ(&buf, "{s}/short", .{rig.home});
+
+        var ran = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .remote_data_dir = data });
+        defer ran.deinit(testing.allocator);
+        try testing.expectEqual(InstallOutcome.failed, ran.outcome);
+        try rig.expectFile("short/record", "kept");
+
+        var res = (try uninstallOf(&rig, over_ssh, data)).?;
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.removed_lib);
+        try rig.expectFile("short/record", "kept");
+        try rig.expectNone(lib_path ++ "/0.1.0");
+    }
+}
+
+test "an uninstall that cannot tell where the data is removes nothing" {
+    for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.write(lib_path ++ "/data", "record", "kept");
+        try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "running");
+        try rig.write(".config/systemd/user", "ravine-engine.service", "unit");
+        // The way to it goes through a directory this user cannot look in.
+        try rig.mkdirs("locked");
+        try rig.link("../.local/lib/ravine/data", "locked/data");
+        var locked_buf: sys.PathBuf = undefined;
+        const locked = try sys.pathZ(&locked_buf, "{s}/locked", .{rig.home});
+        try sys.chmod(locked, 0);
+        defer sys.chmod(locked, 0o700) catch {};
+        var buf: sys.PathBuf = undefined;
+        var res = try uninstallOf(&rig, over_ssh, try sys.pathZ(&buf, "{s}/data", .{locked}));
+        defer if (res) |*r| r.deinit(testing.allocator);
+        try rig.expectFile(lib_path ++ "/data/record", "kept");
+        // Root looks everywhere.
+        if (sys.geteuid() == 0) continue;
+        try testing.expect(res == null);
+        try rig.expectFile(unit_path, "unit");
+        try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
+    }
+}
+
+test "a data directory whose real path is longer than a path here is kept" {
+    // A Mac makes no directory whose real path is that long.
+    if (comptime sys.is_darwin) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        // `~/.local/lib` leads so deep that the programs' directory is within the longest path, and
+        // the data in it is not.
+        const part: [120]u8 = @splat('d');
+        var at_buf: sys.PathBuf = undefined;
+        @memcpy(at_buf[0..rig.home.len], rig.home);
+        var len = rig.home.len;
+        while (len + 1 + part.len < sys.path_max - 40) {
+            at_buf[len] = '/';
+            @memcpy(at_buf[len + 1 ..][0..part.len], &part);
+            len += 1 + part.len;
+            at_buf[len] = 0;
+            try sys.mkdirPrivate(at_buf[0..len :0]);
+        }
+        try rig.mkdirs(".local");
+        try rig.link(at_buf[0..len :0], ".local/lib");
+        const name: [250]u8 = @splat('n');
+        try rig.write(lib_path ++ "/" ++ name, "record", "kept");
+        try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "old");
+        try rig.link(".local/lib/ravine/" ++ name, "data");
+        var buf: sys.PathBuf = undefined;
+        var res = try uninstallOf(&rig, over_ssh, try sys.pathZ(&buf, "{s}/data", .{rig.home}));
+        defer if (res) |*r| r.deinit(testing.allocator);
+        try rig.expectFile("data/record", "kept");
+    }
 }
 
 test "an uninstall whose service cannot be stopped removes nothing and says it failed" {

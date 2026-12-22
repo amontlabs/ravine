@@ -725,7 +725,7 @@ fn uninstallRemoteServer(
         error.InvalidDataDir => return fail(world, "the server's remote data directory is invalid.", .refused),
         error.InvalidHomeDir => return fail(world, "the server's home directory is invalid.", .failed),
         error.NameTooLong => return fail(world, "the ssh path is too long.", .failed),
-        error.WriteFailed => return fail(world, "uninstall could not remove files on the server.", .failed),
+        error.WriteFailed, error.DataUnknown => return fail(world, "uninstall could not remove files on the server.", .failed),
     };
     defer res.deinit(world.gpa);
 
@@ -758,6 +758,7 @@ fn uninstallLocalCmd(world: *const World, remote_data: ?[]const u8) (Writer.Erro
         error.InvalidTarget => return fail(world, "invalid target.", .failed),
         error.NameTooLong => return fail(world, "a path is too long.", .failed),
         error.WriteFailed => return fail(world, "could not remove one of the installed paths.", .failed),
+        error.DataUnknown => return fail(world, "the way to the data directory could not be followed to its end: a place on it cannot be looked at by this user, or its path is too long. Nothing was removed.", .failed),
     };
     defer res.deinit(world.gpa);
     try writeUninstallReport(world.out, &res, remote_data);
