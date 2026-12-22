@@ -415,6 +415,8 @@ pub const KeptFact = struct {
     commit: Tid = 0,
     next: u32 = nil,
     opinion: ?FactOpinion = null,
+    /// It has its opinion before its turn: a fact given before it asked for it.
+    early: bool = false,
     /// Its blocks are wholly raw writes, and it ended the open account of its file's writes: both
     /// known once it is decided.
     raw_only: bool = false,
@@ -1663,8 +1665,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (ready == null or ready.?.count != f.count) ready = .{ .count = f.count, .upto = try self.readyUpTo(f.count) };
                     if (f.commit > ready.?.upto) break;
                 }
-                if (f.opinion != null) return error.AlreadyDecided;
-                f.opinion = try self.decideFact(i);
+                if (f.opinion != null and !f.early) return error.AlreadyDecided;
+                if (!f.early) f.opinion = try self.decideFact(i);
                 self.decided += 1;
                 n +|= f.lines;
             }
@@ -2374,7 +2376,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (removed < f.commit) {
                 if (said) |o| return sum.as(o);
                 // Given back after a crash, it comes after this one: what will be said of it.
-                if (open) |g| return sum.as(try self.decideFact(g));
+                // It says that at its turn, whatever is let go until then.
+                if (open) |g| {
+                    self.facts[g].opinion = try self.decideFact(g);
+                    self.facts[g].early = true;
+                    return sum.as(self.facts[g].opinion.?);
+                }
             }
             for (self.within(l.names, removed, removed)) |j| {
                 if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, .all);

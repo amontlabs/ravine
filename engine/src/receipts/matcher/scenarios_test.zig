@@ -755,6 +755,27 @@ test "an inode freed past a checkpoint is what its making or its last removal is
     };
 }
 
+test "a making decided after its freeing says the same, whatever there was no room for between the two" {
+    var w = try WorldSized(.none, .{ .facts = 8, .skips = 2 }).init();
+    defer w.deinit();
+    const c = w.m.count();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2801, .gen = 1 };
+    try w.rep(100, .{ .name = .{ .op = .tmpfile, .file = key, .tid = 21, .entry = try entry(500, "") } });
+    // The freeing is given first, then a fact of a commit that waits for others, then the making.
+    try w.m.commit(c, 24, w.n, 50, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })});
+    try w.m.commit(c, 26, w.n, 51, &.{wfact(notes, 5000)});
+    try w.m.commit(c, 21, w.n, 52, &.{.{ .op = .create, .file = key, .mode = 0o600, .metadata = true }});
+    try w.m.delivered(c, 24);
+    _ = try w.m.decide();
+    try w.expect(0, .{ .matched = run_a });
+    // More facts than there is room for.
+    try w.m.commit(c, 27, w.n, 53, &@as([5]FileFact, @splat(wfact(notes, 5001))));
+    try testing.expect(!w.m.hadRoom(c));
+    try w.m.delivered(c, 27);
+    _ = try w.m.decide();
+    try w.expect(2, .{ .matched = run_a });
+}
+
 /// The inode's slot of a file made and removed within one transaction: free before it and after it.
 fn slotOf(file: FileKey) FileFact {
     return inodeBeside(file, .{ .mode = true, .mtime = true }, 0, .{ .freed = true, .unused = true, .time = true });
