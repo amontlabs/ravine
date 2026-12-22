@@ -182,14 +182,20 @@ fn writeJsonString(w: *BufWriter, s: []const u8) ManifestError!void {
 /// killed goes on, and so do its computers: nothing else would stop them. The guard is a process
 /// that reads a pipe only the runner writes to. The pipe closes with the runner, and the guard then
 /// kills the processes started with `--data <data_dir>`, the engine and its helpers, until there is
-/// none, and removes the run's folders. It ignores the signals of a terminal, which reach the runner's whole group.
+/// none, and removes the run's folders. When it cannot ask what is left, it removes nothing: the
+/// folder then points to what still runs. It has a process group of its own, so that what ends the
+/// runner's whole group does not end it too, and ignores the signals of a terminal.
 pub const Guard = struct {
     child: std.process.Child,
 
     const script =
-        \\trap '' HUP INT TERM
+        \\trap '' HUP INT QUIT TERM
         \\read -r _
-        \\while pkill -KILL -f -- "--data $1( |\$)"; do sleep 0.1; done
+        \\dir=$(printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+        \\while :; do
+        \\  pkill -KILL -f -- "--data $dir( |\$)"
+        \\  case $? in 0) sleep 0.1 ;; 1) break ;; *) exit 1 ;; esac
+        \\done
         \\rm -rf "$@"
     ;
 
@@ -201,6 +207,7 @@ pub const Guard = struct {
             .stdin = .pipe,
             .stdout = .ignore,
             .stderr = .ignore,
+            .pgid = 0,
         }) };
     }
 
@@ -322,7 +329,8 @@ test "a guard whose runner is gone ends the processes of its data folder, remove
     const n = std.mem.readInt(u64, &rnd, .little);
     var ours_buf: sys.PathBuf = undefined;
     var theirs_buf: sys.PathBuf = undefined;
-    const ours = try sys.pathZ(&ours_buf, "/tmp/rvg-{x:0>16}", .{n});
+    // Its name holds what a regular expression reads as more than letters.
+    const ours = try sys.pathZ(&ours_buf, "/tmp/rvg-{x:0>16} (c++)", .{n});
     // The other run's folder starts with this one's whole name.
     const theirs = try sys.pathZ(&theirs_buf, "{s}-other", .{ours});
     try sys.mkdirPrivate(ours);
