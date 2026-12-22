@@ -1436,3 +1436,81 @@ test "a raw write whose range runs past 64 bits never traps the matcher" {
     const c = try w.commit(50, &.{wfact(notes, 5000)});
     try w.expect(c, .{ .matched = run_b });
 }
+
+test "no value a guest can give stops the matcher, with its tables full or not" {
+    const small = match.MatcherSized(.none, .{ .reports = 24, .facts = 14, .commits = 6, .raws = 2, .skips = 3 });
+    const m = try testing.allocator.create(small);
+    defer testing.allocator.destroy(m);
+    for (0..300) |seed| {
+        try m.init(root_dev, if (seed % 2 == 0) 0 else std.math.maxInt(u64) - 4096);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var line: u64 = std.math.maxInt(u64) / 2;
+        for (0..200) |_| {
+            const c = r.uintLessThan(types.Count, m.counts.len + 1);
+            const n = edge(r, u64);
+            const key: FileKey = .{ .dev = if (r.uintLessThan(u8, 8) == 0) edge(r, u32) else root_dev, .ino = edge(r, u64), .gen = edge(r, u32) };
+            const name: types.Entry = .{ .parent = edge(r, u64), .name = if (r.boolean()) .{} else try .of("n") };
+            const flow: types.Flow = .{ .src = edge(r, u128), .sport = edge(r, u16), .dst = edge(r, u128), .dport = edge(r, u16) };
+            const op = r.enumValue(types.NameOp);
+            switch (r.uintLessThan(u8, 24)) {
+                0...9 => m.report(.{ .count = c, .n = n, .pser = edge(r, u64), .body = switch (r.uintLessThan(u8, 13)) {
+                    0 => .{ .fork = .{ .child = edge(r, u64), .thread = r.boolean() } },
+                    1 => .exit,
+                    2 => .{ .touch = .{ .target = edge(r, u64) } },
+                    3, 4 => .{ .name = .{ .op = op, .file = key, .tid = edge(r, u32), .entry = name, .old = if (r.boolean()) name else null } },
+                    5 => .{ .setattr = .{ .file = key, .tid = edge(r, u32), .mode = edge(r, u16), .size = edge(r, u64) } },
+                    6, 7 => .{ .write = .{ .file = key, .tid = edge(r, u32), .may = r.boolean() } },
+                    8 => .{ .sync = .{ .file = key, .next_tid = edge(r, u32), .head = edge(r, u64) } },
+                    9 => .{ .blkwrite = .{ .offset = edge(r, u64), .len = edge(r, u64) } },
+                    10 => .{ .tcp_syn = .{ .flow = flow, .isn = edge(r, u32) } },
+                    11 => .{ .udp_send = .{ .flow = flow } },
+                    else => .{ .egress = .{ .proto = r.enumValue(types.Proto), .flow = flow, .isn = edge(r, u32), .original_sport = edge(r, u16) } },
+                } }) catch {},
+                10, 11, 12 => {
+                    var f: FileFact = .{ .op = r.enumValue(types.FileOp), .file = if (r.uintLessThan(u8, 5) == 0) null else key, .what = @bitCast(r.int(u8) & 15), .mode = edge(r, u16), .size = edge(r, u64), .entry = name, .old = name, .metadata = r.boolean() };
+                    for (&f.ranges) |*b| b.* = .{ .start = edge(r, u64), .len = edge(r, u64) };
+                    f.range_count = r.uintLessThan(u8, types.limits.ranges_per_fact + 1);
+                    m.fact(c, edge(r, u32), line, &f) catch {};
+                    line += 1;
+                },
+                13, 14 => m.applied(c, edge(r, u32)) catch {},
+                15, 16 => m.flush(c, n, if (r.boolean()) edge(r, u64) else null, edge(r, u32)) catch {},
+                17 => m.delivered(c, edge(r, u32)) catch {},
+                18 => m.drained(c, n) catch {},
+                19 => m.lost(c, if (r.boolean()) .act else .lifecycle, n, edge(r, u64)) catch {},
+                20 => {
+                    m.connection(c, n, edge(r, u64), .{ .proto = r.enumValue(types.Proto), .flow = flow, .isn = edge(r, u32), .boundary_n = edge(r, u64) }) catch {};
+                    m.mark(.{ .count = c, .drained = n, .boundary = edge(r, u64) }) catch {};
+                },
+                21 => {
+                    const moment: types.Moment = .{ .count = c, .kernel = n, .kernel_at_line = n, .commit = edge(r, u32), .boundary = edge(r, u64) };
+                    m.checkpoint(moment) catch {};
+                    if (r.uintLessThan(u8, 6) == 0) _ = m.restore(moment, 0, 0) catch {};
+                },
+                22 => m.forgetBlocks(edge(r, u64)),
+                else => {
+                    if (r.uintLessThan(u8, 10) == 0) m.diskGap(c, edge(r, u32)) catch {};
+                    _ = m.decide() catch {};
+                    var at = m.untaken();
+                    while (m.next(&at)) |_| {}
+                    m.took(at);
+                    m.letGo() catch {};
+                },
+            }
+        }
+        m.finish() catch {};
+        _ = m.decide() catch {};
+    }
+}
+
+/// A value at a limit of its type more often than not.
+fn edge(r: std.Random, comptime I: type) I {
+    return switch (r.uintLessThan(u8, 8)) {
+        0 => 0,
+        1 => 1,
+        2 => std.math.maxInt(I),
+        3 => std.math.maxInt(I) - 1,
+        else => r.uintLessThan(I, 12),
+    };
+}

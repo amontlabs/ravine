@@ -949,9 +949,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 i -= 1;
                 const s = &self.skips[i];
                 if (s.disk != disk) continue;
-                const follows = line >= s.line + s.lines and line - s.line < std.math.maxInt(u32);
+                const follows = line >= s.line +| s.lines and line - s.line < std.math.maxInt(u32);
                 if (!follows or (self.last_line[@intFromBool(disk)] > s.line and self.skip_len < size.skips)) break;
-                s.lines = @intCast(line + 1 - s.line);
+                s.lines = @intCast(line - s.line + 1);
                 s.closed = !disk;
                 return;
             }
@@ -1253,7 +1253,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             for (self.facts[self.decided..self.fact_len]) |*f| {
                 if (f.count == self.current and f.commit > 0) low = @min(low, f.commit);
             }
-            self.settled[self.current] = @max(self.settled[self.current], low - 1);
+            self.settled[self.current] = @max(self.settled[self.current], low -| 1);
             try self.settleReports();
             return n;
         }
@@ -1267,7 +1267,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (planted == .opinion_before_drain) return info.delivered;
             for (self.commits[self.commitPlace(c, self.settled[c])..self.commit_len]) |s| {
                 if (s.count != c or s.commit > info.delivered) break;
-                if (s.mark > info.drained) return s.commit - 1;
+                if (s.mark > info.drained) return s.commit -| 1;
             }
             return info.delivered;
         }
@@ -2055,7 +2055,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         synced = @max(synced, y.head);
                     },
                     .write => if (x.n < head and self.flags[k].accounted) {
-                        written = @max(written, x.n + 1);
+                        written = @max(written, x.n +| 1);
                     },
                     .name, .setattr, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
@@ -2097,7 +2097,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn next(self: *const Self, at: *Cursor) ?Said {
             if (at.fact < self.decided) {
                 const f = &self.facts[at.fact];
-                const said: Said = .{ .fact = .{ .index = f.index + at.line, .line = f.line + at.line, .disk = switch (f.body) {
+                const said: Said = .{ .fact = .{ .index = f.index + at.line, .line = f.line +| at.line, .disk = switch (f.body) {
                     .file => true,
                     .connection => false,
                     .left_out => |l| l.disk,
@@ -2260,7 +2260,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             if (self.hasOpenSync(j)) continue;
                             if (flags.accounted) {
                                 const x = self.files.get(r.count, r.body.write.file);
-                                x.accounted_below = @max(x.accounted_below, r.n + 1);
+                                x.accounted_below = @max(x.accounted_below, r.n +| 1);
                             }
                         },
                         .sync => {
