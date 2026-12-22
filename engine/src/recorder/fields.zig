@@ -66,9 +66,9 @@ pub fn handedOut(arena: std.mem.Allocator, raw: []const u8, guard: *const Guard)
 }
 
 /// Whether `raw`, stored lines, may hold a name whose value shows only in another form than text:
-/// a list of bytes, or a text with an escape in it.
+/// a list of bytes, a text with an escape in it, or one that was cut.
 pub fn mayChange(raw: []const u8) bool {
-    return std.mem.indexOfScalar(u8, raw, '\\') != null or named.hasNumberList(raw);
+    return std.mem.indexOfScalar(u8, raw, '\\') != null or named.hasNumberList(raw) or std.mem.indexOf(u8, raw, "_cut\":true") != null;
 }
 
 /// The fields every line carries, which the recorder writes itself.
@@ -91,7 +91,7 @@ fn fields(jw: *json.Stringify, of: *const Fields, w: *Writing, depth: usize) Err
 
 fn field(jw: *json.Stringify, of: *const Fields, key: []const u8, v: Value, w: *Writing, depth: usize) Error!void {
     try writeKey(jw, key);
-    const how: search.How = .{ .escaped = says(of, key, "_escaped") };
+    const how: search.How = .{ .escaped = says(of, key, "_escaped"), .cut = says(of, key, "_cut") };
     if (!try value(jw, v, how, w, depth + 1)) return;
     if (how.escaped) return;
     const gpa = w.guard.filter.gpa;
@@ -137,10 +137,14 @@ fn value(jw: *json.Stringify, v: Value, how: search.How, w: *Writing, depth: usi
         },
         .string => |s| try text(jw, s, how, w),
         .array => |a| {
-            if (named.isByteList(a.items) and try listAsText(jw, a.items, w)) return true;
+            if (named.isByteList(a.items) and try listAsText(jw, a.items, how, w)) return true;
             var escaped = false;
             try jw.beginArray();
-            for (a.items) |item| escaped = try value(jw, item, how, w, depth + 1) or escaped;
+            for (a.items, 1..) |item, n| {
+                // Of a list that was cut, the end is its last item's.
+                const one: search.How = .{ .escaped = how.escaped, .cut = how.cut and n == a.items.len };
+                escaped = try value(jw, item, one, w, depth + 1) or escaped;
+            }
             try jw.endArray();
             return escaped;
         },
@@ -162,12 +166,12 @@ fn text(jw: *json.Stringify, s: []const u8, how: search.How, w: *Writing) Error!
 
 /// Writes the bytes `items` as an escaped text when a value is taken out of it; false, and
 /// nothing written, when there is none.
-fn listAsText(jw: *json.Stringify, items: []const Value, w: *Writing) Error!bool {
+fn listAsText(jw: *json.Stringify, items: []const Value, how: search.How, w: *Writing) Error!bool {
     const g = w.guard;
     const left = blk: {
         const escaped = named.escapedList(g.filter.gpa, items) catch return error.WriteFailed;
         defer search.wipeFree(g.filter.gpa, escaped);
-        break :blk g.clean(escaped, .{ .escaped = true }) catch return error.WriteFailed;
+        break :blk g.clean(escaped, .{ .escaped = true, .cut = how.cut }) catch return error.WriteFailed;
     } orelse return false;
     defer search.wipeFree(g.filter.gpa, left);
     w.changed = true;

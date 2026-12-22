@@ -300,6 +300,11 @@ pub const Recording = struct {
         return vault.isEmpty();
     }
 
+    fn begunIn(ctx: *const anyopaque, text: []const u8) ?recorder.search.Begun {
+        const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
+        return vault.begunIn(text);
+    }
+
     fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
         const self: *const Recording = @ptrCast(@alignCast(ctx));
         return self.guardIn(gpa).clean(text, .{});
@@ -311,6 +316,7 @@ pub const Recording = struct {
         return .{
             .filter = .{ .ctx = self.vault, .filter_fn = withoutValues, .gpa = gpa },
             .empty_fn = holdsNone,
+            .begun_fn = begunIn,
         };
     }
 

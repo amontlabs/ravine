@@ -2782,7 +2782,7 @@ pub const Engine = struct {
                 // page of the record that holds it is. One that no line holds as plain text is
                 // shown with the value taken out, as that page shows it.
                 if (host.as_text and !name.escaped) if (guarded) |g| if (try g.finds(name.text)) return self.refuse(.not_allowed);
-                name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
+                name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped, .cut = name.cut });
                 const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
                 if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
                 const text = try std.mem.concat(arena.allocator(), u8, &.{ name.text, if (name.escaped) escaped_note else "" });
@@ -7171,6 +7171,69 @@ test "a secret's value in a name held as its bytes is taken out of every answer,
     }) |*call| {
         try expectReply(try e.answerFor(call, api.version));
         try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+    }
+}
+
+test "a name cut inside a secret's value keeps none of its beginning, in the record or in an answer, and one that ends in three letters of it stays" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    // `s3cr\xe9t-value`, cut at each of its bytes, and its base64: in lines of before the value is
+    // known, and in lines written with it known.
+    const value = "s3cr\xe9t-value";
+    const base = "czNjcul0LXZhbHVl";
+    const Ending = struct { bytes: []const u8, stays: bool };
+    var endings: std.ArrayList(Ending) = .empty;
+    for (1..value.len) |n| try endings.append(arena, .{ .bytes = value[0..n], .stays = n < 4 });
+    for ([_]usize{ 3, 4, base.len - 1 }) |n| try endings.append(arena, .{ .bytes = base[0..n], .stays = n < 4 });
+    const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+    const secret: api.SecretId = @fromBackingInt(91);
+    for ([_]bool{ false, true }) |known| {
+        if (known) try e.rt.vault.putSearched(secret, value);
+        const cs = Engine.recordCounts(e, 1).?;
+        if (!known) try cs.hello(tap, 9, 1, null, 0);
+        for (endings.items, 0..) |ending, i| {
+            const field = try namedField(arena, "path", try std.mem.concat(arena, u8, &.{ if (known) "/k/" else "/b/", ending.bytes }), false);
+            try cs.line(tap, 1, (if (known) endings.items.len else 0) + i + 1, "file_change", try std.fmt.allocPrint(arena, "{{\"op\":\"create\",{s},\"path_cut\":true,\"path_bytes\":{d},\"size\":1}}", .{ field, 5000 + i }), 0);
+            // A name that was not cut ends as it ends.
+            if (i == 0) try std.testing.expectEqual(@as(u64, 0), cs.violations);
+        }
+        e.records.flushCounts(1, 0);
+    }
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const placeholder = api.placeholder(secret);
+    try expectReply(try e.answerFor(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } }, api.version));
+    var at: usize = 0;
+    for (try receipts.parseLines(arena, e.reply.read.record_query.lines.slice())) |*l| {
+        if (!isFileChange(l)) continue;
+        const ending = endings.items[at % endings.items.len];
+        const text = receipts.strField(l.object, "path").?;
+        const kept = try std.mem.concat(arena, u8, &.{ if (at < endings.items.len) "/b/" else "/k/", if (ending.stays) ending.bytes else placeholder.slice() });
+        try std.testing.expectEqualStrings(kept, text);
+        at += 1;
+    }
+    try std.testing.expectEqual(2 * endings.items.len, at);
+    try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, api.version));
+    for (e.reply.read.checkpoints_diff.rows.constSlice()) |*row| {
+        for ([_][]const u8{ "s3cr", "czNj" }) |begun| try std.testing.expect(std.mem.indexOf(u8, row.path.slice(), begun) == null);
     }
 }
 
