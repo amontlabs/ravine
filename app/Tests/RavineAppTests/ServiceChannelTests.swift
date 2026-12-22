@@ -406,6 +406,13 @@ import Testing
             "path_bytes":9,"verdict":"allow","why":"","rule":"show","rule_version":1,"by":"you"
             """)
         #expect(WorkbenchRecordFormatter.controlText(byYou) == "Call to port 11434 (ollama) allowed by you: POST /api/show")
+        for by in ["", #","by":"you""#] {
+            let wentNowhere = try stored("""
+                "kind":"service_call","id":3,"call":6,"port":11434,"label":"ollama","grant":5,"method":"GET","path":"/api/tags",\
+                "path_bytes":9,"verdict":"refused","why":"not-recorded","rule":"all","rule_version":1\(by)
+                """)
+            #expect(WorkbenchRecordFormatter.controlText(wentNowhere) == "Call to port 11434 (ollama) refused, not recorded: GET /api/tags")
+        }
     }
 
     /// A program chooses the path: it comes last, set as a name, and never reads as the verdict. What

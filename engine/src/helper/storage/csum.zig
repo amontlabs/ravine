@@ -98,6 +98,62 @@ pub fn dirBlockOk(dir_seed: u32, block: []const u8) bool {
     return le32(block, n + 8) == crc.raw(dir_seed, block[0..n]);
 }
 
+/// What of a block of a folder's index is in use: its entries end at `used`, the room for more at
+/// `end`, where the block's checksum lies.
+pub const Index = struct { first: usize, used: usize, end: usize };
+
+/// The index in directory block `block`, as the kernel's `get_dx_countlimit` finds it: after "."
+/// and ".." in the folder's first block, after an unused entry as long as the block in another.
+/// Null when the block holds none.
+pub fn indexOf(block: []const u8) ?Index {
+    const rec = std.mem.readInt(u16, block[4..6], .little);
+    const first: usize = if (rec == block.len) 8 else root: {
+        const second = std.mem.readInt(u16, block[16..18], .little);
+        if (rec != 12 or second != block.len - 12 or le32(block, 24) != 0 or block[29] != 8) return null;
+        break :root 32;
+    };
+    const limit = std.mem.readInt(u16, block[first..][0..2], .little);
+    const count = std.mem.readInt(u16, block[first + 2 ..][0..2], .little);
+    const end = first + 8 * @as(usize, limit);
+    if (count == 0 or count > limit or end > block.len) return null;
+    return .{ .first = first, .used = first + 8 * @as(usize, count), .end = end };
+}
+
+/// The checksum of a block of a folder's index, seeded by its directory's inode: over what is
+/// before the room for more entries, then the block's last 8 bytes, the checksum in them as zeros.
+fn indexSum(dir_seed: u32, block: []const u8, x: Index) u32 {
+    const c = crc.raw(crc.raw(dir_seed, block[0..x.used]), block[x.end..][0..4]);
+    return crc.raw(c, &[_]u8{ 0, 0, 0, 0 });
+}
+
+pub fn sealIndexBlock(dir_seed: u32, block: []u8) void {
+    const x = indexOf(block) orelse return;
+    if (x.end + 8 <= block.len) std.mem.writeInt(u32, block[x.end + 4 ..][0..4], indexSum(dir_seed, block, x), .little);
+}
+
+/// Whether directory block `block` is one of an index and its checksum holds.
+pub fn indexBlockOk(dir_seed: u32, block: []const u8) bool {
+    const x = indexOf(block) orelse return false;
+    return x.end + 8 <= block.len and le32(block, x.end + 4) == indexSum(dir_seed, block, x);
+}
+
+/// The checksum of block `pblk` of extended attributes: over its number and its bytes, the field at
+/// byte 16 read as zeros, as the kernel's `ext4_xattr_block_csum` computes it.
+fn attributesSum(fs_seed: u32, pblk: u64, block: []const u8) u32 {
+    var nr: [8]u8 = undefined;
+    std.mem.writeInt(u64, &nr, pblk, .little);
+    const c = crc.raw(crc.raw(fs_seed, &nr), block[0..16]);
+    return crc.raw(crc.raw(c, &[_]u8{ 0, 0, 0, 0 }), block[20..]);
+}
+
+pub fn sealAttributes(fs_seed: u32, pblk: u64, block: []u8) void {
+    std.mem.writeInt(u32, block[16..20], attributesSum(fs_seed, pblk, block), .little);
+}
+
+pub fn attributesOk(fs_seed: u32, pblk: u64, block: []const u8) bool {
+    return le32(block, 16) == attributesSum(fs_seed, pblk, block);
+}
+
 /// The checksum of one block of the orphan file, at `pblk` on the disk: over the block's number
 /// and its inode numbers, seeded by the orphan file's inode, as the kernel's
 /// `ext4_orphan_file_block_csum` computes it. It sits in the block's last 4 bytes, after the

@@ -278,6 +278,16 @@ import Testing
         #expect(ImportWording.failure(report.outcome, spec: report.spec) == nil)
     }
 
+    /// A folder that Git ignores was sent because it was chosen: the line says so, first of its notes.
+    @Test func aChosenFolderThatGitIgnoresIsNamed() {
+        let spec = ImportSpec(source: "/Users/ana/code/shop-api/build", dest: "build")
+        let e = FilesImported(computer: 1, op: 9, spec: spec, outcome: .done, summary: Self.summary, ignoredFolder: true)
+        let notes = ImportWording.notes(ImportReport(e))
+        #expect(notes.first?.text == "Git ignores this folder")
+        #expect(notes.first?.help == "Copied because you chose it")
+        #expect(notes.count == ImportWording.notes(ImportReport(Self.ended(.done))).count + 1)
+    }
+
     /// Never a claim that secrets were filtered: the words name env files and Git-ignored files,
     /// and Git history is said to be copied whole only when a repository was sent.
     @Test func theWordsNameWhatWasLeftNotWhatWasSafe() {
@@ -305,7 +315,8 @@ import Testing
             + [DesignCopy.Imports.chooseWhy, DesignCopy.Imports.ignoredWhy, DesignCopy.Imports.envWhy, DesignCopy.Imports.httpsWhy,
                DesignCopy.Imports.openWhy, DesignCopy.Imports.inPlaceWhy, DesignCopy.Imports.sentWhy, DesignCopy.Imports.gitWhy,
                DesignCopy.Imports.credentialsWhy, DesignCopy.Imports.sshKeptWhy, DesignCopy.Imports.rewrittenWhy,
-               DesignCopy.Imports.attemptsWhy, DesignCopy.Imports.removeWhy, DesignCopy.Imports.dismissWhy]
+               DesignCopy.Imports.attemptsWhy, DesignCopy.Imports.removeWhy, DesignCopy.Imports.dismissWhy,
+               DesignCopy.Imports.ignoredFolderWhy]
         for help in helps { #expect(help.split(separator: " ").count <= 6, "\(help)") }
     }
 

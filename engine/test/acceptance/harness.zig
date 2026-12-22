@@ -227,6 +227,20 @@ pub fn fileHolds(gpa: std.mem.Allocator, path: [:0]const u8, needle: []const u8)
     return std.mem.indexOf(u8, data, needle) != null;
 }
 
+/// The whole of the boundary's log at `path`, a computer's `boundary.log`: what was moved aside
+/// when the file was full, if anything was, then the file in use.
+pub fn readBoundaryLog(gpa: std.mem.Allocator, path: [:0]const u8) ![]u8 {
+    var older_buf: sys.PathBuf = undefined;
+    const now = sys.readFileAlloc(gpa, path, 256 * 1024 * 1024);
+    defer if (now) |text| gpa.free(text) else |_| {};
+    const older = sys.readFileAlloc(gpa, try sys.pathZ(&older_buf, "{s}.1", .{path}), 256 * 1024 * 1024) catch |err| switch (err) {
+        error.NotFound => return gpa.dupe(u8, try now),
+        else => |e| return e,
+    };
+    defer gpa.free(older);
+    return std.mem.concat(gpa, u8, &.{ older, try now });
+}
+
 /// Real VM runtime asset paths required to execute real-stack macOS acceptance scenarios.
 pub const RealVmAssets = struct {
     base_disk: ?[:0]const u8 = null,
@@ -360,6 +374,29 @@ test "a guard whose runner is gone ends the processes of its data folder, remove
     // Still running, so this signal is the one that ends it, and not the guard's.
     _ = std.c.kill(other.id.?, .TERM);
     try std.testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try other.wait(tio));
+}
+
+test "the boundary's log is read with what was moved aside when the file was full" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "/tmp/rvb-{x:0>16}", .{std.mem.readInt(u64, &rnd, .little)});
+    var older_buf: sys.PathBuf = undefined;
+    const older = try sys.pathZ(&older_buf, "{s}.1", .{path});
+    try std.testing.expectError(error.NotFound, readBoundaryLog(gpa, path));
+    for ([_][:0]const u8{ path, older }, [_][]const u8{ "second\n", "first\n" }, [_][]const u8{ "second\n", "first\nsecond\n" }) |file, text, want| {
+        {
+            const fd = try sys.open(file, .append_create);
+            defer sys.close(fd);
+            try sys.writeAll(fd, text);
+        }
+        const got = try readBoundaryLog(gpa, path);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+    try sys.unlink(path);
+    try sys.unlink(older);
 }
 
 test "a file is said to hold no secret only once it was read whole" {

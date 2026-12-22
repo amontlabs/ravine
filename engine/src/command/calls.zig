@@ -20,6 +20,7 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const client_mod = @import("client");
+const eventCase = client_mod.eventCase;
 const extensions = @import("extensions");
 const table = @import("table.zig");
 const parse = @import("parse.zig");
@@ -2140,12 +2141,6 @@ fn pollNext(s: *const Session, f: *Follower, wait_ms: u64, tries: *u32) RunError
     return .{ .update = update };
 }
 
-/// Extracts the payload pointer of `event` when its active tag is `name`, or null otherwise.
-fn eventCase(comptime name: []const u8, event: *const api.Event) ?*const @FieldType(api.Event, name) {
-    if (!std.mem.eql(u8, @tagName(api.tagOf(api.Event, event)), name)) return null;
-    return api.constCaseOf(api.Event, name, event);
-}
-
 /// Waits on `f`, opened before the operation `op` was asked, until `op` ends.
 fn operationEnded(s: *Session, f: *Follower, op: api.OperationId) RunError!Ended {
     var tries: u32 = 0;
@@ -2239,9 +2234,13 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
                 switch (line.outcome) {
                     .done => {
                         if (!s.json) try text.writeImported(world.out, line);
+                        try sayNotes(s, line, world.out, "folder_not_opened");
                         return null;
                     },
-                    .failed => return .{ .import_failed = line.* },
+                    .failed => |code| {
+                        if (std.mem.eql(u8, @tagName(code), @tagName(api.ErrorCode.source_unreadable))) try sayNotes(s, line, world.err, "import_stopped");
+                        return .{ .import_failed = line.* };
+                    },
                 }
             },
             // What happened meanwhile was not told: a copy no longer under way ended unseen.
@@ -2252,6 +2251,24 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
             },
         }
     }
+}
+
+/// Says on `out` what the driver left of the import `line` tells of (`io.import_notes`): that Git
+/// ignores the folder that was copied, then which folder it went on without, or which file of this
+/// machine stopped it, and why. The record holds only how the import ended. An engine that leaves
+/// nothing, as an older one, has nothing said for it. With `--json` each is a notice on standard
+/// error, the last of the name `notice`.
+fn sayNotes(s: *Session, line: *const api.FilesImported, out: *std.Io.Writer, notice: []const u8) RunError!void {
+    const notes = try io.import_notes.read(s.world.gpa, s.data, line);
+    defer notes.deinit(s.world.gpa);
+    if (notes.ignored) try sayNote(s, out, "ignored_folder_copied", io.import_notes.folder_ignored);
+    if (notes.words.len > 0) try sayNote(s, out, notice, notes.words);
+}
+
+fn sayNote(s: *Session, out: *std.Io.Writer, notice: []const u8, words: []const u8) RunError!void {
+    if (s.json) return jsonl.noticeLine(s.world.err, notice, words);
+    try io.printable.writeEscaped(out, words);
+    try out.writeByte('\n');
 }
 
 /// Whether `line` tells the end of the copy waited for: of `computer`, and of operation `op`

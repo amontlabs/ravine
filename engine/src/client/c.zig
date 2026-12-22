@@ -1200,7 +1200,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
             e.owes_resync = true;
         },
         .events => |n| {
-            o.events_json = jsonBufWith(@as([]const api.EventRecord, f.applied.items), writeRecords) catch |err| switch (err) {
+            o.events_json = eventsJson(e.where, f.applied.items) catch |err| switch (err) {
                 // The events were applied and cannot be handed out: the caller is told to read
                 // the whole state again, never left without them.
                 error.OutOfMemory => {
@@ -1216,15 +1216,39 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":9,"events":[...]}`.
-fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
+const Told = struct { records: []const api.EventRecord, ignored: []const u64 };
+
+/// What a follow hands out of `records`, with the imports among them that copied a folder Git
+/// ignores: the engine's driver leaves that beside the computer (`io.import_notes`), where only a
+/// program of the same machine reads it.
+fn eventsJson(where: Where, records: []const api.EventRecord) error{OutOfMemory}!RavineBuf {
+    var ignored: std.ArrayList(u64) = .empty;
+    defer ignored.deinit(g.gpa);
+    switch (where) {
+        .ssh => {},
+        .local => |data| for (records) |*r| {
+            const line = client_mod.eventCase("files_imported", &r.event) orelse continue;
+            const notes = try io.import_notes.read(g.gpa, data, line);
+            defer notes.deinit(g.gpa);
+            if (notes.ignored) try ignored.append(g.gpa, @backingInt(line.op));
+        },
+    }
+    return jsonBufWith(Told{ .records = records, .ignored = ignored.items }, writeRecords);
+}
+
+/// `{"v":9,"events":[...]}`, and `"ignored_folders_copied":[...]` when there is one.
+fn writeRecords(jw: *json.Stringify, told: Told) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(json.form_version);
     try jw.objectField("events");
     try jw.beginArray();
-    for (records) |*r| try json.write(jw, api.EventRecord, r);
+    for (told.records) |*r| try json.write(jw, api.EventRecord, r);
     try jw.endArray();
+    if (told.ignored.len > 0) {
+        try jw.objectField("ignored_folders_copied");
+        try jw.write(told.ignored);
+    }
     try jw.endObject();
 }
 
@@ -1635,6 +1659,10 @@ pub export fn ravine_links_deny(h: RavineClient, link: u64, out: ?*RavineAccepte
 
 pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     return readActionJson(h, out, .ports, .list, &.{ .computer = recordOf(computer) });
+}
+
+pub export fn ravine_ports_preview_key(h: RavineClient, port: u64, out: ?*RavineBuf) RavineStatus {
+    return readActionJson(h, out, .ports, .preview_key, &.{ .port = idOf(api.PortId, port) });
 }
 
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import RavineClient
 import Testing
@@ -17,16 +18,35 @@ struct PreviewProxyRules {
     let computer: UInt64
     /// The computer's open forwards: the Mac port of each guest port.
     let open: [UInt16: UInt16]
+    /// What it asks for before it serves anyone; nil for a preview without a key.
+    var key: PreviewKeyText?
 
     enum Answer: Equatable {
         /// `200`, and what follows on the connection is held to the forward of this guest port.
         case tunnel(UInt16)
         case page
         case refused(String)
+        /// `407`. The connection takes one more head when `stays`.
+        case asksKey(stays: Bool)
     }
 
-    /// What a request that comes to the proxy itself gets.
-    func proxied(_ head: [String]) -> Answer {
+    /// The `Proxy-Authorization` line of who holds `key`.
+    static func authorization(_ key: PreviewKeyText) -> String {
+        "Proxy-Authorization: Basic \(Data("\(PreviewKeyText.user):\(key.text)".utf8).base64EncodedString())"
+    }
+
+    /// Whether `head` gives the key: in one line, with the scheme in any case.
+    private func givesKey(_ head: [String], _ key: PreviewKeyText) -> Bool {
+        let given = values("proxy-authorization", of: head)
+        guard given.count == 1, let space = given[0].firstIndex(of: " ") else { return false }
+        return given[0][..<space].lowercased() == "basic"
+            && given[0][given[0].index(after: space)...] == Self.authorization(key).split(separator: " ")[2]
+    }
+
+    /// What a request that comes to the proxy itself gets. `asked`: its connection was answered
+    /// `407` before.
+    func proxied(_ head: [String], asked: Bool = false) -> Answer {
+        if let key, !givesKey(head, key) { return .asksKey(stays: head[0].hasPrefix("CONNECT ") && !asked) }
         let parts = head[0].split(separator: " ", omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 3, parts[2].hasPrefix("HTTP/1.") else { return .refused("400 Bad Request") }
         let connect = parts[0] == "CONNECT"
@@ -79,6 +99,8 @@ final class LoopbackStub: @unchecked Sendable {
     private let lock = NSLock()
     private var _heads: [String] = []
     private var _connections = 0
+    private var _served: [[String]] = []
+    private var _keysAsked = 0
     private var stopped = false
     private let proxy: PreviewProxyRules?
     private let page: String
@@ -87,6 +109,11 @@ final class LoopbackStub: @unchecked Sendable {
     var heads: [String] { lock.withLock { _heads } }
     /// Every connection accepted, on either address.
     var connections: Int { lock.withLock { _connections } }
+
+    /// The whole head of every request a page was the answer to, WebSockets included.
+    var served: [[String]] { lock.withLock { _served } }
+    /// How many heads were answered `407`.
+    var keysAsked: Int { lock.withLock { _keysAsked } }
 
     struct Failed: Error, CustomStringConvertible { let description: String }
 
@@ -167,11 +194,35 @@ final class LoopbackStub: @unchecked Sendable {
     private func serve(_ c: Int32) {
         var buffer = Data()
         var tunnel: UInt16?
+        var asked = false
         while true {
             guard let head = readHead(c, &buffer) else { return }
             lock.withLock { _heads.append(head[0]) }
-            let answer = tunnel.flatMap { proxy?.forwarded(head, to: $0) } ?? proxy?.proxied(head) ?? .page
+            let answer = tunnel.flatMap { proxy?.forwarded(head, to: $0) } ?? proxy?.proxied(head, asked: asked) ?? .page
+            let upgrade = head.contains { $0.lowercased() == "upgrade: websocket" }
+            lock.withLock {
+                switch answer {
+                case .tunnel, .refused: break
+                case .page: _served.append(head)
+                case .asksKey: _keysAsked += 1
+                }
+            }
             switch answer {
+            case .asksKey(stays: true):
+                guard write(c, Data("HTTP/1.1 \(Self.asksKey)\r\nContent-Length: 0\r\n\r\n".utf8)) else { return }
+                asked = true
+            case .asksKey(stays: false):
+                return end(c, status: Self.asksKey, body: Data())
+            case .page where upgrade:
+                // Taken and left open: whether it opens is all a page here looks at.
+                guard let nonce = head.first(where: { $0.lowercased().hasPrefix("sec-websocket-key:") }) else { return }
+                let text = nonce.dropFirst("sec-websocket-key:".count).trimmingCharacters(in: .whitespaces)
+                let digest = Insecure.SHA1.hash(data: Data((text + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))
+                let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(Data(digest).base64EncodedString())\r\n\r\n"
+                guard write(c, Data(reply.utf8)) else { return }
+                var byte: UInt8 = 0
+                _ = recv(c, &byte, 1, 0)
+                return
             case .tunnel(let guest):
                 guard write(c, Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8)) else { return }
                 tunnel = guest
@@ -182,6 +233,9 @@ final class LoopbackStub: @unchecked Sendable {
             }
         }
     }
+
+    /// The helper's own words for it (`asks_key` in `managed_ports.zig`).
+    private static let asksKey = "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Ravine preview\""
 
     private func end(_ c: Int32, status: String, body: Data) {
         let reply = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
@@ -233,6 +287,8 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
     static let computer: UInt64 = 7
 
     struct Struck: Error, CustomStringConvertible { let description: String }
+    /// The load ended with an error, which is not the same as no end at all.
+    struct LoadFailed: Error, Equatable { let code: Int }
 
     func until(_ what: String, timeout: Duration = .seconds(15), _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + timeout
@@ -246,8 +302,10 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
 
     /// A web view set up as the preview's, with the content rules of `addresses`, on web data of
     /// its own that the caller removes.
-    func previewView(proxyPort: UInt16, addresses: Set<PortPreview.Address>, history: String) async throws -> (WKWebView, String) {
-        let config = PreviewWebConfiguration.make(history: history, computer: Self.computer, proxyPort: proxyPort)
+    func previewView(
+        proxyPort: UInt16, addresses: Set<PortPreview.Address>, history: String, key: PreviewKeyText? = nil
+    ) async throws -> (WKWebView, String) {
+        let config = PreviewWebConfiguration.make(history: history, computer: Self.computer, proxyPort: proxyPort, key: key)
         let store = try #require(WKContentRuleListStore.default())
         let id = "ravine.preview.test.\(UUID().uuidString)"
         let list = try #require(try await store.compileContentRuleList(
@@ -261,7 +319,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         view.navigationDelegate = waiter
         view.load(URLRequest(url: url))
         try await until("load of \(url)") { waiter.finished || waiter.failure != nil }
-        if let failure = waiter.failure { throw Struck(description: "load of \(url) failed: \(failure)") }
+        if let failure = waiter.failure { throw LoadFailed(code: (failure as NSError).code) }
         view.navigationDelegate = nil
     }
 
@@ -273,8 +331,13 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         try? await WKWebsiteDataStore.remove(forIdentifier: id)
     }
 
-    static func rules(_ open: [UInt16: UInt16]) -> PreviewProxyRules {
-        PreviewProxyRules(computer: computer, open: open)
+    static func rules(_ open: [UInt16: UInt16], key: PreviewKeyText? = nil) -> PreviewProxyRules {
+        PreviewProxyRules(computer: computer, open: open, key: key)
+    }
+
+    /// A key as a helper makes one, another each time.
+    static func key() throws -> PreviewKeyText {
+        try #require(PreviewKeyText((0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()))
     }
 
     static func history() -> String {
@@ -284,7 +347,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
     /// WebKit's own switches for WebRTC's peer connections and for DNS prefetching are there on
     /// this Mac, and the preview turns both off.
     @Test func theWebViewSwitchesOffPeerConnectionsAndDNSPrefetching() {
-        let config = PreviewWebConfiguration.make(history: Self.history(), computer: Self.computer, proxyPort: 1)
+        let config = PreviewWebConfiguration.make(history: Self.history(), computer: Self.computer, proxyPort: 1, key: nil)
         let state = PreviewWebConfiguration.aroundProxy(config.preferences)
         #expect(state.peerConnections == false)
         #expect(state.dnsPrefetching == false)
@@ -296,21 +359,26 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
     @Test func theStubAnswersAsTheHelpersProxyDoes() throws {
         struct Corpus: Decodable {
             struct Case: Decodable { let name: String, sent: [String], want: [Int] }
-            let cases: [Case]
+            let cases: [Case], keyed: [Case]
         }
         let url = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("engine/src/helper/runner/preview_corpus.json")
         let corpus = try JSONDecoder().decode(Corpus.self, from: Data(contentsOf: url))
-        #expect(corpus.cases.count >= 13)
-        let rules = Self.rules([3000: 20_000])
-        for c in corpus.cases {
+        #expect(corpus.cases.count >= 13 && corpus.keyed.count >= 10)
+        let key = try Self.key()
+        let given = PreviewProxyRules.authorization(key) + "\r\n"
+        let wrong = PreviewProxyRules.authorization(try Self.key()) + "\r\n"
+        for (c, rules) in corpus.cases.map({ ($0, Self.rules([3000: 20_000])) })
+            + corpus.keyed.map({ ($0, Self.rules([3000: 20_000], key: key)) }) {
             var tunnel: UInt16?
             var got: [Int] = []
             for text in c.sent {
                 let filled = text.replacingOccurrences(of: "{guest}", with: "3000").replacingOccurrences(of: "{host}", with: "20000")
+                    .replacingOccurrences(of: "{key}", with: given).replacingOccurrences(of: "{wrong}", with: wrong)
                 let head = filled.components(separatedBy: "\r\n\r\n")[0].components(separatedBy: "\r\n")
-                switch tunnel.map({ rules.forwarded(head, to: $0) }) ?? rules.proxied(head) {
+                switch tunnel.map({ rules.forwarded(head, to: $0) }) ?? rules.proxied(head, asked: got.last == 407) {
+                case .asksKey: got.append(407)
                 case .tunnel(let guest):
                     tunnel = guest
                     got.append(200)
@@ -322,6 +390,55 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         }
     }
 
+    /// The page and its WebSocket load through a proxy that asks for the key, which goes to the proxy
+    /// and to nothing the page asks for.
+    @Test func thePageAndItsWebSocketLoadWithTheKey() async throws {
+        let port = UInt16(49_152)
+        let key = try Self.key()
+        let page = """
+        <!doctype html><body>keyed<script>
+        window.socket = new Promise((done) => {
+          const s = new WebSocket("ws://3000.c7.localhost:\(port)/hot");
+          s.onopen = () => done("open");
+          s.onerror = () => done("failed");
+        });
+        </script></body>
+        """
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: port], key: key), page: page)
+        defer { proxy.stop() }
+        let history = Self.history()
+        let (view, rules) = try await previewView(
+            proxyPort: proxy.port, addresses: [.init(guestPort: 3000, hostPort: port)], history: history, key: key)
+        try await load(view, try #require(URL(string: "http://3000.c7.localhost:\(port)/")))
+        let text = try await view.evaluateJavaScript("document.body.firstChild.textContent") as? String
+        let socket = try await view.callAsyncJavaScript("return await window.socket", arguments: [:], in: nil, contentWorld: .page) as? String
+        await cleanUp(view, rules: rules, history: history)
+        #expect(text == "keyed" && socket == "open")
+        #expect(proxy.keysAsked > 0, "the proxy never asked for the key")
+        #expect(proxy.served.contains { $0[0].hasPrefix("GET /hot ") })
+        let encoded = PreviewProxyRules.authorization(key).split(separator: " ")[2]
+        for head in proxy.served {
+            #expect(!head.contains { $0.lowercased().hasPrefix("proxy-authorization") || $0.contains(key.text) || $0.contains(encoded) }, "\(head)")
+        }
+    }
+
+    /// With another preview's key, or none, the proxy serves nothing and the load fails at once:
+    /// macOS asks the person for no password.
+    @Test(arguments: [true, false]) func aProxyServesNothingWithoutItsKey(wrong: Bool) async throws {
+        let port = UInt16(49_152)
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: port], key: try Self.key()))
+        defer { proxy.stop() }
+        let history = Self.history()
+        let (view, rules) = try await previewView(
+            proxyPort: proxy.port, addresses: [.init(guestPort: 3000, hostPort: port)], history: history,
+            key: wrong ? try Self.key() : nil)
+        await #expect(throws: LoadFailed(code: URLError.userAuthenticationRequired.rawValue)) {
+            try await load(view, try #require(URL(string: "http://3000.c7.localhost:\(port)/")))
+        }
+        await cleanUp(view, rules: rules, history: history)
+        #expect(proxy.served.isEmpty && proxy.keysAsked > 0)
+    }
+
     /// A page the proxy refuses is a failed load, not an empty page: the tests here see a proxy that
     /// serves nothing.
     @Test func aPortTheProxyDoesNotServeFailsToLoad() async throws {
@@ -331,7 +448,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         let port = UInt16(49_152)
         let (view, rules) = try await previewView(
             proxyPort: proxy.port, addresses: [.init(guestPort: 3000, hostPort: port)], history: history)
-        await #expect(throws: Struck.self) { try await load(view, try #require(URL(string: "http://3000.c7.localhost:\(port)/"))) }
+        await #expect(throws: LoadFailed.self) { try await load(view, try #require(URL(string: "http://3000.c7.localhost:\(port)/"))) }
         await cleanUp(view, rules: rules, history: history)
         #expect(proxy.heads.contains("CONNECT 3000.c7.localhost:\(port) HTTP/1.1"), "\(proxy.heads)")
     }

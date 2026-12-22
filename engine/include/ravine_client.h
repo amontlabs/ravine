@@ -334,7 +334,10 @@ RavineStatus ravine_engine_status(RavineClient client, RavineBuf *out_json);
  * then hands out every event after it, in order, or RAVINE_FOLLOW_RESYNC. */
 RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
 /* Waits up to timeout_ms (-1: no limit; below -1: RAVINE_INVALID_ARGUMENT) for the engine's next
- * events, and applies them. events_json is {"v":9,"events":[...]}. RAVINE_FOLLOW_RESYNC means the
+ * events, and applies them. events_json is {"v":9,"events":[...]}, with
+ * "ignored_folders_copied":[op,...] when imports among them, named by their operation, copied a
+ * folder that Git ignores, since it was what the person chose; an engine on another machine never
+ * says it. RAVINE_FOLLOW_RESYNC means the
  * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
  * engine, events that could not be handed out): read it again with ravine_engine_snapshot. */
 RavineStatus ravine_engine_follow(RavineClient client, int32_t timeout_ms, RavineFollow *out);
@@ -454,6 +457,18 @@ RavineStatus ravine_links_deny(RavineClient client, uint64_t link, RavineAccepte
 RavineStatus ravine_ports_list(RavineClient client, uint64_t computer, RavineBuf *out_json);
 RavineStatus ravine_ports_open(RavineClient client, uint64_t computer, uint16_t guest_port, int32_t kind, RavineAccepted *out);
 RavineStatus ravine_ports_close(RavineClient client, uint64_t port, RavineAccepted *out);
+/* What the open preview port asks for before it serves anyone, for the window that shows it.
+ * On RAVINE_OK, out_json holds one of
+ *   {"v":9,"kind":"key","data":TEXT}   the proxy asks for HTTP Basic, user "ravine", password TEXT.
+ *                                      TEXT is a credential: keep it in memory alone;
+ *   {"v":9,"kind":"none"}              it asks for nothing, and serves any program of the Mac: its
+ *                                      computer's helper is of before keys;
+ *   {"v":9,"kind":"forgotten"}         the engine started again since the preview opened: close the
+ *                                      port and open the preview again.
+ * Refused with RAVINE_UNKNOWN_PORT for a port that is no preview, RAVINE_OPERATION_UNDER_WAY for one
+ * that is opening or closing, and RAVINE_INVALID_INPUT by an engine of before keys, whose previews
+ * have none. */
+RavineStatus ravine_ports_preview_key(RavineClient client, uint64_t port, RavineBuf *out_json);
 RavineStatus ravine_ports_grant(RavineClient client, uint64_t computer, uint16_t first, uint16_t last);
 RavineStatus ravine_ports_revoke(RavineClient client, uint64_t computer, uint16_t first, uint16_t last);
 

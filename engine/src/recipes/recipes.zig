@@ -11,6 +11,7 @@
 //!   resolved facts;
 //! - `resolve`: the resolver seam, untrusted `resolved.json` validation & lock merging, ext4
 //!   file reading, and the isolated-VM resolver;
+//! - `checked`: the nixpkgs commits known to be on the branch recipes are built from;
 //! - `store`: the registry of recipes with their v2 locks, and what names a kept disk;
 //! - `builder`: the disk of a recipe built once in a computer of its own, checked, kept, and
 //!   copied with a new identity for every computer made from it;
@@ -22,6 +23,7 @@ pub const toml = @import("toml.zig");
 pub const preflight = @import("preflight.zig");
 pub const nix = @import("nix.zig");
 pub const resolve = @import("resolve.zig");
+pub const checked = @import("checked.zig");
 pub const store = @import("store.zig");
 pub const builder = @import("builder.zig");
 pub const helper_build = @import("helper_build.zig");
@@ -40,6 +42,7 @@ test {
     _ = preflight;
     _ = nix;
     _ = resolve;
+    _ = checked;
     _ = store;
     _ = builder;
     _ = helper_build;
@@ -48,6 +51,7 @@ test {
     _ = @import("preflight_test.zig");
     _ = @import("nix_test.zig");
     _ = @import("resolve_test.zig");
+    _ = @import("checked_test.zig");
     _ = @import("store_test.zig");
     _ = @import("builder_test.zig");
     _ = @import("helper_build_test.zig");

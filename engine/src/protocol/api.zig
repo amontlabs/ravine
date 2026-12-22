@@ -366,6 +366,7 @@ pub const TextKind = enum {
     service_name,
     field_key,
     field_value,
+    preview_key,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -886,6 +887,12 @@ pub const ComputerFilter = struct { computer: ?ComputerId };
 pub const SecretRef = struct { secret: SecretId };
 pub const LinkRef = struct { link: LinkId };
 pub const PortRef = struct { port: PortId };
+/// The key a preview's proxy asks for, as its helper made it.
+pub const PreviewKeyText = Text(64, .preview_key);
+/// What the engine says of an open preview's key. `none`: its helper is of before keys, and the
+/// proxy serves any program of the Mac. `forgotten`: the engine started again since the preview
+/// opened, and no longer knows; closed and opened again, it has a key the engine knows.
+pub const PreviewKey = union(enum(u8)) { key: PreviewKeyText = 1, none: void = 2, forgotten: void = 3 };
 pub const SessionRef = struct { session: SessionId };
 
 pub const Follow = struct { history: HistoryId, after: EventSeq };
@@ -1025,8 +1032,12 @@ pub const StoredKind = enum {
     hold_ended,
     /// A yes the boundary spent on the request it let through.
     yes_spent,
+    /// A yes of yours the boundary had no room to keep: not spent, the same request takes it again.
+    yes_not_kept,
     /// A host the boundary connected to again for a request it let through.
     host_reconnected,
+    /// A host the boundary could not reach for a request it let through, and why.
+    host_not_reached,
     /// A host the boundary reached, as records of the first version name it.
     network,
     /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
@@ -1052,7 +1063,7 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
-            .held, .hold_ended, .yes_spent, .host_reconnected => return k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => return k,
             .service, .service_call, .header_set, .header_removed => return k,
             // These two name no stored kind: a line that writes them is read as any other name.
             .event, .other => return .other,
@@ -1075,7 +1086,7 @@ pub const StoredKind = enum {
             .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .control,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
-            .held, .hold_ended, .yes_spent, .host_reconnected => .control,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .control,
             .service, .service_call, .header_set, .header_removed => .control,
         };
     }
@@ -1091,7 +1102,7 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .fact,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
-            .held, .hold_ended, .yes_spent, .host_reconnected => .fact,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .fact,
             .service, .service_call, .header_set, .header_removed => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
@@ -1175,7 +1186,9 @@ pub const CheckpointsRead = union(enum(u8)) { list: CheckpointsQuery = 2, diff: 
 pub const LinksMutation = union(enum(u8)) { approve: LinkRef = 2, deny: LinkRef = 3 };
 pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
 pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3, grant: PortRange = 4, revoke: PortRange = 5 };
-pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
+/// `preview_key`: what an open preview asks for before it serves anyone, for who shows it. It is in
+/// no row, event or snapshot: this read is the one way out of the engine for a key.
+pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1, preview_key: PortRef = 6 };
 /// A null computer reads the engine's own record, which holds every event.
 pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4 };
 pub const ReceiptsRead = union(enum(u8)) {
@@ -1757,6 +1770,7 @@ pub const ReadReply = union(enum(u8)) {
     panels_list: Chunk = 23,
     /// What a panel shows of a computer's record, as the evaluator writes it, in parts.
     panels_show: Chunk = 24,
+    ports_preview_key: PreviewKey = 26,
 };
 
 /// An extension imported: its id, and the digest of its manifest, which installing it shows.
@@ -2168,7 +2182,7 @@ fn eventV8Kind(tag: std.meta.Tag(Event)) EventV8Kind {
 fn readReplyIsPortsList(tag: std.meta.Tag(ReadReply)) bool {
     return switch (tag) {
         .ports_list => true,
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show, .ports_preview_key => false,
     };
 }
 
@@ -2298,6 +2312,8 @@ pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeErro
                 try decodeUnionPayload(ReadReply, rtag, &r, rr);
                 switch (rtag) {
                     .refused => if (!errorCodeIsV8(constCaseOf(ReadReply, "refused", rr).*)) return error.InvalidTag,
+                    // v8 knows no preview.
+                    .ports_preview_key => return error.InvalidTag,
                     .extensions_import => switch (constCaseOf(ReadReply, "extensions_import", rr).*) {
                         .imported => {},
                         .refused => |*ref| if (!errorCodeIsV8(ref.code)) return error.InvalidTag,

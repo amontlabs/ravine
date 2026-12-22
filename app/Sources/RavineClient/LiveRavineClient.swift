@@ -310,6 +310,7 @@ public final class LiveRavineClient: RavineClientProtocol {
     public func portsList(computer: UInt64?) throws(RavineError) -> PortList { try readDecoded(PortList.self) { ravine_ports_list($0, computer ?? 0, $1) } }
     public func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_ports_open($0, computer, guestPort, kind.rawCode, $1) } }
     public func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_ports_close($0, port, $1) } }
+    public func portsPreviewKey(port: UInt64) throws(RavineError) -> PreviewKey { try readDecoded(PreviewKey.self) { ravine_ports_preview_key($0, port, $1) } }
     public func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { try status { ravine_ports_grant($0, computer, first, last) } }
     public func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { try status { ravine_ports_revoke($0, computer, first, last) } }
 

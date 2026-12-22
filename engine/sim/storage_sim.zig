@@ -196,6 +196,13 @@ const World = struct {
         try image.addEntry(w.logical, image.root_block, transcript_ino, "transcript.jsonl", 1);
         w.putToken(w.logical, w.login_block, 100);
         w.putToken(w.logical, w.transcript_block, 300);
+        // The transcript's other name starts like a token and is none. What a longer name left after
+        // it reads on as one, and a name removed further on was one.
+        try image.addEntry(w.logical, image.root_block, transcript_ino, token ++ "a", 1);
+        const folder = blk(w.logical, image.root_block);
+        const after = (std.mem.indexOf(u8, folder, token) orelse return error.NoName) + token.len + 1;
+        @memcpy(folder[after..][0..8], "bcde.old");
+        w.putToken(w.logical, image.root_block, after + 100);
         @memcpy(w.want, w.logical);
         try w.sim.writeDurable(chain.disk_name, w.want);
         w.store = try Store.init(a, w.sim.storage(), plantedOf(fault), .{});
@@ -597,7 +604,7 @@ const World = struct {
             if (f.expected) |want| {
                 if (disk.len == want.len and std.mem.eql(u8, disk, want)) continue;
             }
-            if (storage.scrub.holdsToken(disk, &tokens)) {
+            if (holdsLogin(disk)) {
                 w.fail(clean, "fork {d} holds a token of main", .{f.id});
                 return;
             }
@@ -792,6 +799,43 @@ const World = struct {
     }
 };
 
+/// The parts of a disk that hold no name of the root folder, one after another: a name is never
+/// rewritten, and no token runs into one or out of it.
+const Unnamed = struct {
+    disk: []const u8,
+    /// Where the next part starts, and the next entry of the folder; past the folder's block, there
+    /// is one part more.
+    from: usize = 0,
+    entry: usize = image.root_block * bs,
+
+    const end = (image.root_block + 1) * bs;
+
+    fn of(disk: []const u8) Unnamed {
+        return .{ .disk = disk };
+    }
+
+    fn next(u: *Unnamed) ?struct { from: usize, to: usize } {
+        if (u.from >= u.disk.len) return null;
+        const from = u.from;
+        if (u.entry >= end) {
+            u.from = u.disk.len;
+            return .{ .from = from, .to = u.disk.len };
+        }
+        const e = u.entry;
+        const rec = std.mem.readInt(u16, u.disk[e + 4 ..][0..2], .little);
+        u.from = e + 8 + u.disk[e + 6];
+        u.entry = if (rec < 8) end else e + rec;
+        return .{ .from = from, .to = e };
+    }
+};
+
+/// Whether a token of main is anywhere in `disk` but in a name.
+fn holdsLogin(disk: []const u8) bool {
+    var parts = Unnamed.of(disk);
+    while (parts.next()) |part| if (storage.scrub.holdsToken(disk[part.from..part.to], &tokens)) return true;
+    return false;
+}
+
 /// A fork's disk as the scrub's rules make it from `source`, written apart from the scrub: its
 /// journal's committed transactions replayed in place and the journal emptied, every block of the
 /// journal past its superblock zeroed, every token overwritten, every free block zeroed.
@@ -834,13 +878,18 @@ fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
         std.mem.writeInt(u32, sb[0x60..0x64], std.mem.readInt(u32, sb[0x60..0x64], .little) & ~@as(u32, storage.ext4.incompat_recover), .little);
     }
     @memset(out[(image.journal_block + 1) * bs .. (image.journal_block + image.journal_blocks) * bs], 0);
-    for (tokens) |tok| {
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, out, from, tok)) |i| {
-            var end = i + tok.len;
-            while (end < out.len and end - i < tok.len + storage.scrub.token_span_max and storage.scrub_files.tokenChar(out[end])) end += 1;
-            @memset(out[i..end], 0);
-            from = end;
+    var parts = Unnamed.of(out);
+    while (parts.next()) |part| {
+        for (tokens) |tok| {
+            var from: usize = 0;
+            while (std.mem.indexOfPos(u8, out[part.from..part.to], from, tok)) |i| {
+                const end = storage.scrub_tokens.tokenEnd(out[part.from..part.to], i, tok) orelse {
+                    from = i + 1;
+                    continue;
+                };
+                @memset(out[part.from..part.to][i..end], 0);
+                from = end;
+            }
         }
     }
     for (0..disk_blocks) |b| {

@@ -148,7 +148,8 @@ fn writeRecipeHelp(w: *Writer) Error!void {
         \\
         \\Use --data <dir> to choose the data directory. add resolves packages in an isolated
         \\computer, shows the plan (including any unfree packages, build hosts and first-seen
-        \\checksums) and asks once before saving, or imports a verified --lock file. update
+        \\checksums) and asks once before saving. With --lock it takes that file's lock instead,
+        \\once GitHub says that each nixpkgs commit in it is on nixpkgs-unstable. update
         \\moves latest packages (or one named package) forward without touching existing
         \\computers. plan defaults to this machine's architecture. build uses the architecture
         \\and runtime paths of the host doing the build. The default prepared base disk is
