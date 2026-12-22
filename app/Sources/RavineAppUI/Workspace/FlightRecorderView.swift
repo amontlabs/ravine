@@ -351,8 +351,13 @@ enum WorkbenchRecordFormatter {
             case .computerDropped:
                 return "Dropped"
             case .linkResolved:
-                let outcome = f["outcome"]?.stringValue ?? ""
-                return outcome == "approved" ? "Opened link in browser" : "Denied link"
+                switch f["outcome"]?.stringValue {
+                case "approved": return "Opened link in browser"
+                case "denied": return "Denied link"
+                case "expired": return "Link expired, not answered"
+                case "cancelled": return "Link withdrawn, not answered"
+                default: return WorkspaceRecordText.summary(line)
+                }
             default:
                 break
             }

@@ -119,6 +119,15 @@ import Testing
         #expect(WorkbenchRecordFormatter.plainText(gap).contains("12 lines missing"), "what the search reads")
     }
 
+    // MARK: Links
+
+    @Test func aLinkNobodyAnsweredIsNotDenied() {
+        #expect(Self.words("link_resolved", ["link": 4, "outcome": "approved", "computer_id": 1]) == "Opened link in browser")
+        #expect(Self.words("link_resolved", ["link": 4, "outcome": "denied", "computer_id": 1]) == "Denied link")
+        #expect(Self.words("link_resolved", ["link": 4, "outcome": "expired", "computer_id": 1]) == "Link expired, not answered")
+        #expect(Self.words("link_resolved", ["link": 4, "outcome": "cancelled", "computer_id": 1]) == "Link withdrawn, not answered")
+    }
+
     // MARK: Model calls
 
     @MainActor
