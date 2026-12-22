@@ -309,6 +309,10 @@ pub const Driver = struct {
     /// The alias alone, as `ssh_info_fn` gives it, read from nothing but the name: what every
     /// computer's summary holds.
     ssh_alias_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias = null,
+    /// What the open preview `port` of `computer` asks for before it serves anyone. It answers from
+    /// what the driver holds and never waits for a helper: the engine asks on its own thread. A
+    /// driver without one opens its previews without a key.
+    preview_key_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, port: core.ids.PortId) api.PreviewKey = null,
     /// Whether the record of a computer this driver runs holds the file changes its checkpoints
     /// are compared by: the disk tap's `file_change` facts.
     supports_diff: bool = false,
@@ -456,6 +460,13 @@ pub const MockDriver = struct {
             },
         };
     }
+    /// The key it says every preview asks for.
+    pub const preview_key: [64]u8 = @splat('a');
+
+    fn previewKey(_: *anyopaque, _: core.ids.ComputerId, _: core.ids.PortId) api.PreviewKey {
+        return .{ .key = .{ .len = preview_key.len, .bytes = preview_key } };
+    }
+
     pub const made_max = 4096;
     pub const Made = struct { checkpoint: core.ids.CheckpointId, computer: core.ids.ComputerId };
     pub const Fork = struct { fork: core.ids.ComputerId, source: core.ids.ComputerId, checkpoint: core.ids.CheckpointId };
@@ -471,7 +482,7 @@ pub const MockDriver = struct {
     };
 
     pub fn driver(self: *MockDriver) Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "mock", .attach_fn = attach };
+        return .{ .ctx = self, .issue_fn = issue, .name = "mock", .attach_fn = attach, .preview_key_fn = previewKey };
     }
 
     fn attach(ctx: *anyopaque, sink: ?*Sink) void {

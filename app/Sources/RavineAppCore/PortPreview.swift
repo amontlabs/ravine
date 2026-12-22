@@ -35,7 +35,7 @@ public enum PortPreview {
               let url = URL(string: row.address)
         else { return nil }
         return Target(
-            computer: computer, history: p.history, url: url, proxyPort: proxy.hostPort,
+            computer: computer, history: p.history, url: url, proxy: proxy.id, proxyPort: proxy.hostPort,
             addresses: addresses(computer: computer, in: p))
     }
 
@@ -44,6 +44,9 @@ public enum PortPreview {
         public let computer: UInt64
         public let history: String
         public let url: URL
+        /// The port row of the computer's preview proxy: what tells one opening of it from the
+        /// next, which may have the same loopback port and has another key.
+        public let proxy: UInt64
         /// The loopback port of the computer's preview proxy.
         public let proxyPort: UInt16
         /// Every address of the computer the preview may load now.

@@ -276,7 +276,7 @@ pub const Geo = struct {
         return .{ .block = self.groups[g].itable + off / block_size, .off = @intCast(off % block_size) };
     }
 
-    fn hasSuper(self: *const Geo, g: u32) bool {
+    pub fn hasSuper(self: *const Geo, g: u32) bool {
         if (!self.sparse_super or g <= 1) return true;
         for ([_]u32{ 3, 5, 7 }) |base| {
             var p: u64 = base;

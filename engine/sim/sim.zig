@@ -404,9 +404,9 @@ fn catchesWith(gpa: std.mem.Allocator, comptime core_fault: core.Planted, fault:
     defer if (clean) |*c| c.deinit();
     // Long enough for the ring to wrap under the client that follows rarely. With `tiny` limits
     // a forward's open told done in a settle comes rarely among every other call: an open that
-    // never reached the helper is first met past seed 130.
+    // never reached the helper is first met past seed 250.
     const steps = gen.sleepy_period + 2000;
-    for (1..241) |seed| {
+    for (1..481) |seed| {
         const v = try sim.run(seed, steps) orelse continue;
         if (v.law == laws.caughtBy(fault)) return;
         if (clean == null) clean = try Sim(.none).init(gpa, .{});

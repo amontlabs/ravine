@@ -1422,6 +1422,85 @@ test "computers import and setup --import wait for the copy, and print what your
         try expectHolds(ran.err, "\"error\":\"destination_exists\"");
     }
     try support.waitIdle(d);
+    // Stopped over one file of this machine: the driver left which one and why beside the import's
+    // journal, for whichever operation this turns out to be, and it is said with what failed.
+    mock.import_answer = .{ .failed = .source_unreadable };
+    {
+        var imports_buf: sys.PathBuf = undefined;
+        const imports = try sys.pathZ(&imports_buf, "{s}/computers/c-{x:0>16}/imports", .{ d, try std.fmt.parseInt(u64, m, 10) });
+        for ([_][]const u8{ "/computers", std.fs.path.dirname(imports).?[d.len..], imports[d.len..] }) |sub| {
+            var sub_buf: sys.PathBuf = undefined;
+            try sys.mkdirPrivate(try sys.pathZ(&sub_buf, "{s}{s}", .{ d, sub }));
+        }
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), "Line 3 of /src/.git/config names /etc/\x1b[2J, which cannot be read.");
+        }
+        const ran = try runIn(d, &.{ "computers", "import", m, d, "--to", "why" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try expectHolds(ran.err, "Line 3 of /src/.git/config names /etc/\\x1b[2J, which cannot be read.\n");
+        try expectHolds(ran.err, "cannot be read on your Mac: nothing was copied.");
+        try support.waitIdle(d);
+        const json = try runIn(d, &.{ "computers", "import", m, d, "--to", "why", "--json" }, .{});
+        defer json.deinit();
+        try json.expectCode(1);
+        try expectHolds(json.err, "\"warning\":\"import_stopped\",\"message\":\"Line 3 of ");
+        try expectHolds(json.err, "\"error\":\"source_unreadable\"");
+        try support.waitIdle(d);
+        // Done without a folder it could not open: the summary says so last.
+        mock.import_answer = null;
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), "Ravine could not open /src/\x1b[2J, a folder above what was copied.");
+        }
+        const done = try runIn(d, &.{ "computers", "import", m, d, "--to", "done" }, .{});
+        defer done.deinit();
+        try done.expectCode(0);
+        try expectHolds(done.out, "Your Mac sent ");
+        try testing.expect(std.mem.endsWith(u8, done.out, "Ravine could not open /src/\\x1b[2J, a folder above what was copied.\n"));
+        try support.waitIdle(d);
+        const done_json = try runIn(d, &.{ "computers", "import", m, d, "--to", "done", "--json" }, .{});
+        defer done_json.deinit();
+        try done_json.expectCode(0);
+        try expectHolds(done_json.err, "\"warning\":\"folder_not_opened\",\"message\":\"Ravine could not open ");
+        try manifest.expectLinesHold("computers", "import", done_json.out);
+        try support.waitIdle(d);
+        // Git ignores the folder that was chosen: said after what was sent, before the rest.
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), "Ravine could not open /src.");
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.ignored", .{op}), "");
+        }
+        const ignored = try runIn(d, &.{ "computers", "import", m, d, "--to", "build" }, .{});
+        defer ignored.deinit();
+        try ignored.expectCode(0);
+        try testing.expect(std.mem.endsWith(u8, ignored.out, "\nGit ignores this folder. It was copied because you chose it.\nRavine could not open /src.\n"));
+        try support.waitIdle(d);
+        const ignored_json = try runIn(d, &.{ "computers", "import", m, d, "--to", "build", "--json" }, .{});
+        defer ignored_json.deinit();
+        try ignored_json.expectCode(0);
+        try expectHolds(ignored_json.err, "\"warning\":\"ignored_folder_copied\",\"message\":\"Git ignores this folder. It was copied because you chose it.\"}\n");
+        try expectHolds(ignored_json.err, "\"warning\":\"folder_not_opened\",\"message\":\"Ravine could not open /src.\"}\n");
+        try manifest.expectLinesHold("computers", "import", ignored_json.out);
+        try support.waitIdle(d);
+        // Nothing was copied: only why is said.
+        mock.import_answer = .{ .failed = .source_unreadable };
+        const nothing = try runIn(d, &.{ "computers", "import", m, d, "--to", "build" }, .{});
+        defer nothing.deinit();
+        try nothing.expectCode(1);
+        try expectHolds(nothing.err, "Ravine could not open /src.\n");
+        try testing.expect(std.mem.indexOf(u8, nothing.err, "Git ignores this folder") == null);
+        mock.import_answer = null;
+        try support.waitIdle(d);
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            var why_buf: sys.PathBuf = undefined;
+            for ([_][]const u8{ "why", "ignored" }) |kind| {
+                try sys.unlink(try sys.pathZ(&why_buf, "{s}/{s}", .{ imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, kind }) }));
+            }
+        }
+    }
     // Not known to be in place: said so, and how to look.
     mock.import_answer = .gave_up;
     {
@@ -3425,6 +3504,7 @@ test "no text a server says over ssh reaches the terminal raw, whatever command 
     const bundle = try tmp.sub(&bundle_buf, "bundle");
     try sys.mkdirPrivate(bundle);
     for ([_][]const u8{ "ravine", "ravine-engine", "ravine-helper", "libkrun.so", "gvproxy", "vmlinux" }) |name| try sys.writeFileAtomic(bundle, name, "x");
+    try knowTestCommits(data);
     try sys.writeFileAtomic(data, "tools.toml", recipe_source);
     const lock = try makeTestLockText(recipe_source);
     defer gpa.free(lock);
@@ -5311,6 +5391,8 @@ test "ravine recipe add, list, show, plan, update check and remove work without 
     var lock_buf: sys.PathBuf = undefined;
     const lock_file = try tmp.sub(&lock_buf, "tools.lock.json");
 
+    try knowTestCommits(tmp.path());
+
     // Without a terminal and without --yes, add refuses fail-closed and writes nothing.
     const unapproved = try runProgram(&.{ "recipe", "add", "tools", file, "--lock", lock_file, "--data", tmp.path() }, null);
     defer unapproved.deinit();
@@ -5381,6 +5463,92 @@ test "ravine recipe add, list, show, plan, update check and remove work without 
     try expectHolds(missing.err, "No recipe is registered");
 }
 
+/// Notes in the data directory `data` that the commits of the tests' locks are on the branch, as a
+/// resolve that found them there does: a test asks GitHub nothing.
+fn knowTestCommits(data: []const u8) !void {
+    try recipes.checked.note(&sys.real, data, &.{recipes.nix.NixpkgsCommit.init(test_nixpkgs_rev, test_nixpkgs_nar).?});
+}
+
+test "a lock from elsewhere whose nixpkgs commits could not be checked registers and builds nothing" {
+    var tmp = try support.TmpDir.make("cmd-recipe-unchecked");
+    defer tmp.remove();
+    try sys.writeFileAtomic(tmp.path(), "tools.toml", recipe_source);
+    const lock_src = try makeTestLockText(recipe_source);
+    defer gpa.free(lock_src);
+    try sys.writeFileAtomic(tmp.path(), "tools.lock.json", lock_src);
+    var file_buf: sys.PathBuf = undefined;
+    const file = try tmp.sub(&file_buf, "tools.toml");
+    var lock_buf: sys.PathBuf = undefined;
+    const lock_file = try tmp.sub(&lock_buf, "tools.lock.json");
+    // No base system is there for the computer that asks GitHub.
+    const add = try runProgram(&.{ "recipe", "add", "tools", file, "--lock", lock_file, "--yes", "--data", tmp.path() }, null);
+    defer add.deinit();
+    try add.expectCode(1);
+    try expectHolds(add.err, "Ravine's Linux image is not on this machine yet");
+    try expectHolds(add.err, "ravine computers setup <name> limited, then this command again");
+    try expectLacks(add.out, "Registered");
+    const none = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
+    defer none.deinit();
+    try testing.expectEqualStrings("No recipes are registered.\n", none.out);
+
+    // Once they are known to be on the branch, the same lock is taken without asking.
+    try knowTestCommits(tmp.path());
+    const again = try runProgram(&.{ "recipe", "add", "tools", file, "--lock", lock_file, "--yes", "--data", tmp.path() }, null);
+    defer again.deinit();
+    try again.expectCode(0);
+    try expectHolds(again.out, "Registered tools");
+    try expectHolds(again.out, "checksum first seen now");
+}
+
+test "a registered lock that nothing vouched for is held to the branch before its disk is built" {
+    var tmp = try support.TmpDir.make("cmd-recipe-unvouched");
+    defer tmp.remove();
+    const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = tmp.path() };
+    var resolved = try makeTestResolved(recipe_system);
+    defer resolved.deinit();
+    var diag: recipes.toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "tools", recipe_system, &resolved.value, &diag);
+    try sys.writeFileAtomic(tmp.path(), "base.raw", "prepared base");
+    var base_buf: sys.PathBuf = undefined;
+    const base = try tmp.sub(&base_buf, "base.raw");
+    // No computer starts with this helper: neither the one that asks GitHub nor the build's.
+    const build = [_][]const u8{ "recipe", "build", "tools", "--base-disk", base, "--helper", "/nonexistent/ravine-helper" };
+    const unasked = try runIn(tmp.path(), &build, .{});
+    defer unasked.deinit();
+    try unasked.expectCode(2);
+    try expectHolds(unasked.err, "This needs the internet, and GitHub did not answer");
+    try expectHolds(unasked.err, "run the same command again");
+    try knowTestCommits(tmp.path());
+    const asked = try runIn(tmp.path(), &build, .{});
+    defer asked.deinit();
+    try asked.expectCode(1);
+    try expectHolds(asked.err, "The recipe build computer could not start");
+}
+
+test "a registered lock that builds with a Nix that trusts its checksum is not built, and says how to make it anew" {
+    var tmp = try support.TmpDir.make("cmd-recipe-old-nix");
+    defer tmp.remove();
+    try knowTestCommits(tmp.path());
+    const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = tmp.path() };
+    var resolved = try makeTestResolved(recipe_system);
+    defer resolved.deinit();
+    resolved.value.nix_version = "2.24.9";
+    var diag: recipes.toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "tools", recipe_system, &resolved.value, &diag);
+    try sys.writeFileAtomic(tmp.path(), "base.raw", "prepared base");
+    var base_buf: sys.PathBuf = undefined;
+    const build = try runIn(tmp.path(), &.{ "recipe", "build", "tools", "--base-disk", try tmp.sub(&base_buf, "base.raw"), "--helper", "/nonexistent/ravine-helper" }, .{});
+    defer build.deinit();
+    try build.expectCode(1);
+    try expectHolds(build.err, "Nix 2.24.9");
+    try expectHolds(build.err, "ravine recipe update");
+    // It can still be looked at.
+    const show = try runIn(tmp.path(), &.{ "recipe", "plan", "tools" }, .{});
+    defer show.deinit();
+    try show.expectCode(0);
+    try expectHolds(show.out, "2.24.9");
+}
+
 test "ravine recipe preflight refuses unknown keys, modules, [agents], [tools], bad URLs and private hosts" {
     var tmp = try support.TmpDir.make("cmd-recipe-refusals");
     defer tmp.remove();
@@ -5431,6 +5599,8 @@ test "ravine recipe build sends TOML and its lock inline over SSH to a registere
     const file = try local.sub(&file_buf, "tools.toml");
     var lock_buf: sys.PathBuf = undefined;
     const lock_file = try local.sub(&lock_buf, "tools.lock.json");
+    try knowTestCommits(local.path());
+    try knowTestCommits(remote_data.path());
     const added = try runIn(local.path(), &.{ "recipe", "add", "tools", file, "--lock", lock_file, "--yes" }, .{});
     defer added.deinit();
     try added.expectCode(0);
@@ -5461,7 +5631,7 @@ test "ravine recipe build sends TOML and its lock inline over SSH to a registere
     try expectHolds(sent.err, "The host refused the recipe build.");
     const remote_error = try readFile(remote_data.path(), "build.stderr");
     defer gpa.free(remote_error);
-    try expectHolds(remote_error, "The prepared base disk is missing.");
+    try expectHolds(remote_error, "Ravine's Linux image is not on this machine yet");
     var cache_buf: sys.PathBuf = undefined;
     try testing.expectError(error.NotFound, sys.stat(try remote_data.sub(&cache_buf, "recipes/cache")));
     for ([_][]const u8{ "recipe.toml", "lock.json" }) |leaf| {
@@ -5473,6 +5643,73 @@ test "ravine recipe build sends TOML and its lock inline over SSH to a registere
         defer gpa.free(to);
         try testing.expectEqualStrings(from, to);
     }
+}
+
+test "a lock nothing vouched for is not sent to a server that would build it unasked" {
+    var local = try support.TmpDir.make("cmd-recipe-send");
+    defer local.remove();
+    var remote_data = try support.TmpDir.make("cmd-recipe-sent");
+    defer remote_data.remove();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A recipe an earlier Ravine registered: no commit of its lock is noted.
+    const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = local.path() };
+    var resolved = try makeTestResolved(recipe_system);
+    defer resolved.deinit();
+    var diag: recipes.toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "tools", recipe_system, &resolved.value, &diag);
+    const host = try runArgs(&.{ "host", "add", "devbox", "me@devbox", "--data", local.path(), "--remote-data", remote_data.path() }, .{});
+    defer host.deinit();
+    try host.expectCode(0);
+    const sessions_path = try std.fmt.allocPrint(arena, "{s}/sessions", .{local.path()});
+    const old = try std.fmt.allocPrint(arena,
+        \\printf '%s\n' "$3" >> '{s}'
+        \\cat >/dev/null
+        \\[ "$3" = import-and-build ] && exit 0
+        \\echo 'ravine: Wrong arguments for ravine recipe.' >&2
+        \\exit 2
+    , .{sessions_path});
+    const new = try std.fmt.allocPrint(arena,
+        \\printf '%s\n' "$3" >> '{s}'
+        \\shift
+        \\exec '{s}' "$@"
+    , .{ sessions_path, ravine_bin.path });
+    var old_buf: sys.PathBuf = undefined;
+    const old_ssh = try io.remote.writeFakeSsh(local.path(), "ssh-old", old, &old_buf);
+    var new_buf: sys.PathBuf = undefined;
+    const new_ssh = try io.remote.writeFakeSsh(local.path(), "ssh-new", new, &new_buf);
+    const send = [_][]const u8{ "recipe", "build", "tools", "--host", "devbox" };
+
+    // This machine has no base system to ask GitHub from, and the server would not ask either.
+    const outdated = try runIn(local.path(), &send, .{ .ssh = old_ssh });
+    defer outdated.deinit();
+    try outdated.expectCode(1);
+    try expectHolds(outdated.err, "ravine server update devbox --bundle");
+    try expectLacks(outdated.err, "Wrong arguments");
+    // One that asks is sent it, and says what it finds.
+    const newer = try runIn(local.path(), &send, .{ .ssh = new_ssh });
+    defer newer.deinit();
+    try newer.expectCode(1);
+    try expectHolds(newer.err, "The host refused the recipe build.");
+    // With a base system here, this machine asks before anything is sent.
+    var base_buf: sys.PathBuf = undefined;
+    const base = try local.sub(&base_buf, "base");
+    try sys.mkdirPrivate(base);
+    try sys.writeFileAtomic(base, "disk.raw", "prepared disk");
+    const unasked = try runIn(local.path(), &send, .{ .ssh = old_ssh });
+    defer unasked.deinit();
+    try unasked.expectCode(2);
+    try expectHolds(unasked.err, "GitHub");
+    // Once its commits are known, no server is asked what it does.
+    try knowTestCommits(local.path());
+    const known = try runIn(local.path(), &send, .{ .ssh = old_ssh });
+    defer known.deinit();
+    try known.expectCode(0);
+
+    const sessions = try readFile(local.path(), "sessions");
+    defer gpa.free(sessions);
+    try testing.expectEqualStrings("holds-locks\nholds-locks\nimport-and-build\nimport-and-build\n", sessions);
 }
 
 test "ravine recipe build finds the published disk and stamp gives each copy its own token" {
@@ -5865,6 +6102,8 @@ test "computers setup --recipe on a registered host sends the recipe and its loc
     try sys.writeFileAtomic(local.path(), "tools.lock.json", lock_src);
     var file_buf: sys.PathBuf = undefined;
     var lock_buf: sys.PathBuf = undefined;
+    try knowTestCommits(local.path());
+    try knowTestCommits(remote.path());
     const added = try runIn(local.path(), &.{ "recipe", "add", "tools", try local.sub(&file_buf, "tools.toml"), "--lock", try local.sub(&lock_buf, "tools.lock.json"), "--yes" }, .{});
     defer added.deinit();
     try added.expectCode(0);

@@ -87,8 +87,9 @@ pub const Fingerprint = struct {
     /// The target the ask shows: path and query, with secrets taken out.
     path_buf: [path_shown_max]u8 = undefined,
     path_len: u16 = 0,
-    /// The target was longer than the ask shows.
-    path_cut: bool = false,
+    /// The target, with secrets taken out, was longer than the ask shows: how long it was, and
+    /// the first 8 bytes of its SHA-256, which tell it from another that begins the same.
+    path_cut: ?struct { bytes: u64, digest: [8]u8 } = null,
     /// The path the rules match, without its query, as the request sent it. Kept in memory
     /// only: it may hold a value of a secret.
     rule_buf: [rule_path_max]u8 = undefined,
@@ -231,7 +232,11 @@ pub const Fingerprint = struct {
     pub fn show(f: *Fingerprint, shown: []const u8) void {
         f.path_len = @intCast(@min(shown.len, path_shown_max));
         @memcpy(f.path_buf[0..f.path_len], shown[0..f.path_len]);
-        f.path_cut = shown.len > path_shown_max;
+        f.path_cut = null;
+        if (shown.len <= path_shown_max) return;
+        var sum: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(shown, &sum, .{});
+        f.path_cut = .{ .bytes = shown.len, .digest = sum[0..8].* };
     }
 
     /// The method the ask shows, given already cleared of secrets.

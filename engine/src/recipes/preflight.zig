@@ -107,8 +107,9 @@ pub const Plan = struct {
     cpus: u8,
     memory_mib: u64,
     disk_mib: u64,
-    /// True when showing a fresh lock before registration (trust-on-first-use notice).
-    first_seen_checksums: bool = false,
+    /// The direct packages, by their place, whose checksum nothing vouched for before this plan
+    /// (`markFirstSeen`).
+    first_seen: std.StaticBitSet(toml.limits.packages_max) = .empty,
 
     pub fn packages(p: *const Plan) []const toml.Package {
         return p.recipe.packages();
@@ -133,6 +134,29 @@ pub const Plan = struct {
 
     pub fn directCount(p: *const Plan) usize {
         return p.recipe.direct_count;
+    }
+
+    /// Marks each direct package with a checksum that `previous`, the lock this one takes the
+    /// place of, does not hold: it is taken on first use.
+    pub fn markFirstSeen(p: *Plan, previous: ?*const nix.Resolved) void {
+        const res = p.resolved orelse return;
+        for (res.packages, 0..) |*lp, i| {
+            const old: ?*const nix.ResolvedPackage = if (previous) |prev| prev.findPackage(lp.name) else null;
+            switch (lp.kind) {
+                .nixpkgs => {},
+                .direct => for (std.enums.values(Arch)) |arch| {
+                    const now = lp.directArch(arch) orelse continue;
+                    const had = if (old) |o| o.directArch(arch) else null;
+                    if (had == null or !std.mem.eql(u8, &had.?.sha256, &now.sha256)) p.first_seen.set(i);
+                },
+            }
+        }
+    }
+
+    /// The version of Nix the lock builds with, when it is not the one this Ravine installs.
+    pub fn otherNix(p: *const Plan) ?[]const u8 {
+        const res = p.resolved orelse return null;
+        return if (std.mem.eql(u8, res.nix_version, nix.default_nix_version)) null else res.nix_version;
     }
 };
 
@@ -350,7 +374,7 @@ pub fn writePlanText(p: *const Plan, w: *Writer) Writer.Error!void {
                         .url => try w.writeAll("  direct url"),
                         .nixpkgs => {},
                     }
-                    if (p.first_seen_checksums) try w.writeAll(", checksum first seen now");
+                    if (p.first_seen.isSet(i)) try w.writeAll(", checksum first seen now");
                     try w.writeAll("\n");
                     if (resolved_pkg.directArch(p.arch)) |da| {
                         try w.print("    {s}\n    sha256 {s}\n", .{ da.url, &da.sha256 });
@@ -391,8 +415,8 @@ pub fn writePlanText(p: *const Plan, w: *Writer) Writer.Error!void {
     }
 
     const unfree_n = p.unfreeCount();
-    const direct_n = p.directCount();
-    if (unfree_n != 0 or (direct_n != 0 and p.first_seen_checksums)) {
+    const first_n = p.first_seen.count();
+    if (unfree_n != 0 or first_n != 0 or p.otherNix() != null) {
         try w.writeAll("\nRead before you say yes\n");
         if (unfree_n != 0) {
             try w.print("  {d} unfree package{s} under vendor licence:", .{ unfree_n, if (unfree_n == 1) "" else "s" });
@@ -406,8 +430,11 @@ pub fn writePlanText(p: *const Plan, w: *Writer) Writer.Error!void {
             }
             try w.writeAll("\n");
         }
-        if (direct_n != 0 and p.first_seen_checksums) {
-            try w.print("  {d} direct package checksum{s} seen for the first time at resolve.\n", .{ direct_n, if (direct_n == 1) "" else "s" });
+        if (first_n != 0) {
+            try w.print("  {d} direct package checksum{s} seen for the first time now.\n", .{ first_n, if (first_n == 1) "" else "s" });
+        }
+        if (p.otherNix()) |version| {
+            try w.print("  The lock builds with Nix {s}, not {s}, the version this Ravine installs.\n", .{ version, nix.default_nix_version });
         }
     }
 

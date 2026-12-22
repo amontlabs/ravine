@@ -1,5 +1,5 @@
 {
-  "about": "What the preview's proxy of computer 7 answers, by status. {guest} and {host} stand for the guest and Mac ports of its one open forward. Each head is sent once the one before is answered, all on one connection.",
+  "about": "What the preview's proxy of computer 7 answers, by status. {guest} and {host} stand for the guest and Mac ports of its one open forward. Each head is sent once the one before is answered, all on one connection. The cases of `keyed` go to a preview behind a key: {key} is the line that gives it, and {wrong} one that gives another.",
   "cases": [
     {
       "name": "a page, as WebKit asks for it",
@@ -76,6 +76,81 @@
     {
       "name": "no proxy request",
       "sent": ["GET /refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"],
+      "want": [400]
+    }
+  ],
+  "keyed": [
+    {
+      "name": "a page, with the key given once asked for, as WebKit does",
+      "sent": [
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n",
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\nConnection: keep-alive\r\n{key}Proxy-Connection: keep-alive\r\n\r\n",
+        "GET /page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"
+      ],
+      "want": [407, 200, 200]
+    },
+    {
+      "name": "a page, with the key given at once",
+      "sent": [
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n{key}\r\n",
+        "GET /page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"
+      ],
+      "want": [200, 200]
+    },
+    {
+      "name": "no key, twice",
+      "sent": [
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n",
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"
+      ],
+      "want": [407, 407]
+    },
+    {
+      "name": "another key",
+      "sent": [
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n",
+        "CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n{wrong}\r\n"
+      ],
+      "want": [407, 407]
+    },
+    {
+      "name": "the key twice over",
+      "sent": ["CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n{key}{key}\r\n"],
+      "want": [407]
+    },
+    {
+      "name": "the key beside another",
+      "sent": ["CONNECT {guest}.c7.localhost:{host} HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n{wrong}{key}\r\n"],
+      "want": [407]
+    },
+    {
+      "name": "a site outside, without the key",
+      "sent": ["CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"],
+      "want": [407]
+    },
+    {
+      "name": "a site outside, with the key and no boundary to ask",
+      "sent": ["CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n{key}\r\n"],
+      "want": [403]
+    },
+    {
+      "name": "a page asked for by its whole URL, without the key",
+      "sent": ["GET http://{guest}.c7.localhost:{host}/refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"],
+      "want": [407]
+    },
+    {
+      "name": "a page asked for by its whole URL, with the key",
+      "sent": ["GET http://{guest}.c7.localhost:{host}/page HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n{key}\r\n"],
+      "want": [200]
+    },
+    {
+      "name": "no proxy request, without the key",
+      "sent": ["GET /refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n\r\n"],
+      "want": [407]
+    },
+    {
+      "name": "no proxy request, with the key",
+      "sent": ["GET /refused HTTP/1.1\r\nHost: {guest}.c7.localhost:{host}\r\n{key}\r\n"],
       "want": [400]
     }
   ]

@@ -264,6 +264,8 @@ fn fromOutside(comptime kind: api.TextKind) bool {
         .manifest, .manifest_reason, .manifest_field => false,
         // The panel a read names is never in the state either.
         .panel_id => false,
+        // The key of a preview is the driver's, and in no input.
+        .preview_key => false,
     };
 }
 

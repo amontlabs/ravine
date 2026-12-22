@@ -711,7 +711,7 @@ fn expectRegistered(data: [:0]const u8, computer: u64) !void {
 fn client(r: *managed.Runner) !*control.Client {
     const cl = try gpa.create(control.Client);
     errdefer gpa.destroy(cl);
-    try cl.open(r.socketPath(), sys.geteuid(), 5000);
+    try cl.open(r.socketPath(), sys.geteuid(), contract_probe.answer_ms);
     return cl;
 }
 
@@ -1050,6 +1050,14 @@ fn caseCheckpointAndFork(slot: usize) !void {
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 7, .dest_dir = dest2 } }));
     // The folder it made for the fork is gone with it.
     try testing.expectError(error.NotFound, sys.stat(dest2));
+    // A disk the scrub refuses makes no fork, and the computer's log says why.
+    try fake.guestWrite(0, &after);
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+    try expectErr(.failed, try ask(run.r, .{ .fork = .{ .target_id = 2, .dest_dir = dest2, .fork_id = 5 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const said = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&log_buf, "{s}/helper.log", .{w.dir()}), 1 << 20);
+    defer testing.allocator.free(said);
+    try testing.expectEqualStrings("fork 5 was not made: removing the logins: reading the filesystem's layout: NotExt4\n", said);
     try run.stop();
 }
 
@@ -2861,7 +2869,13 @@ fn caseBoundaryLogLastCount(slot: usize) !void {
     out.budget = .{ .bytes = 0, .lines = 0, .bytes_ns = 1, .lines_ns = 1 };
     _ = c.pthread_mutex_unlock(&out.mutex);
     for (0..3) |_| out.write("\"kind\":\"lookup\"", .{});
+    // Then calls that are written whatever the budget holds, past what one file does.
+    out.file_max = 2048;
+    for (0..40) |n| try testing.expect(out.put("\"kind\":\"service-call\",\"call\":{d}", .{n}));
+    var older_buf: sys.PathBuf = undefined;
+    _ = try sys.stat(try sys.pathZ(&older_buf, "{s}/boundary.log.1", .{w.dir()}));
     try run.stop();
+    try expectRegistered(w.data(), computer_id);
     var pb: sys.PathBuf = undefined;
     const text = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/boundary.log", .{w.dir()}), 1 << 20);
     defer gpa.free(text);

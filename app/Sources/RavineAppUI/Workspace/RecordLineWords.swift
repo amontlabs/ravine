@@ -106,7 +106,7 @@ enum RecordLineWords {
         case .service, .serviceCall, .headerSet, .headerRemoved: return service(line)
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
-             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .hostReconnected:
+             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached:
             return boundary(line, on: host)
         }
     }
@@ -348,7 +348,9 @@ enum RecordLineWords {
             case nil: return nil
             }
         case .yesSpent: return "Your yes was used by the request it allows"
+        case .yesNotKept: return "Your yes was not used: it stays for the same request"
         case .hostReconnected: return host.map { "Connected to \($0) again" }
+        case .hostNotReached: return host.map { "Did not reach \($0)\(reason)" }
         default: return nil
         }
     }

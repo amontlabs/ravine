@@ -1,13 +1,15 @@
 //! The fork's scrub as a fuzz target (`fuzz-untrusted-parsers`): its journal replay, its walk of
 //! directories, inodes and the orphan list, its punch of free blocks and its token overwrite all
 //! read bytes the guest wrote. Any bytes laid over a formatted disk take the scrub to an answer,
-//! with no crash or hang; when it says the disk is scrubbed, no token is left on it.
+//! with no crash or hang; when it says the disk is scrubbed, no token is left on it but in a block
+//! of names, where one can start in a name and read on past it, and a second scrub changes nothing.
 //!
 //! An input is the bytes, and eight bytes: which block of the disk they start at, and how they
 //! are laid.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
+const ext4 = @import("ext4.zig");
 const image = @import("image.zig");
 const scrub = @import("scrub.zig");
 const Smith = std.testing.Smith;
@@ -33,12 +35,16 @@ fn entry(list: *std.ArrayList([]const u8), data: []const u8, knob: u64) error{Ou
     try list.append(gpa, out);
 }
 
-/// A formatted disk holding a token in a file, and committed transactions that go round the end
+/// A formatted disk holding a token in a file, which links lead to, and committed transactions that go round the end
 /// of the journal and wait for their replay.
 fn seed() ![]u8 {
     const disk = try gpa.alloc(u8, blocks * bs);
     try image.format(disk, true);
     try image.makeFile(disk, 11, 30, image.root_block, "login.json", token ++ "v1abc");
+    // The scrub looks for logins under `/root`, through a link held in its inode and one in a block.
+    try image.makeDir(disk, 12, 37, image.root_ino, image.root_block, "root");
+    try image.makeLink(disk, 13, 37, ".codex", ".", 0);
+    try image.makeLink(disk, 14, 37, "auth.json", "/root/.codex/.codex/.codex/.codex/.codex/.codex/.codex/../login.json", 38);
     const logical = try gpa.dupe(u8, disk);
     defer gpa.free(logical);
     var touched: std.ArrayList(u64) = .empty;
@@ -70,7 +76,53 @@ fn fuzzScrub(_: void, smith: *Smith) anyerror!void {
     defer s.close(h);
     try s.pwrite(h, disk, 0);
     scrub.scrub(gpa, s, h, &.{token}) catch return;
-    try testing.expect(!scrub.holdsToken(sim.contents("fork.tmp") orelse "", &.{token}));
+    try expectScrubbed(&sim, s, h);
+}
+
+/// That the disk just scrubbed holds no token, but in the blocks of names, and that a second scrub
+/// finds nothing to change.
+fn expectScrubbed(sim: *io_mod.SimStorageIo, s: io_mod.StorageIo, h: io_mod.Handle) !void {
+    const out = try gpa.dupe(u8, sim.contents("fork.tmp") orelse return error.TestUnexpectedResult);
+    defer gpa.free(out);
+    const named = blocksOfNames(s, h, out) catch |err| switch (err) {
+        // The bytes put a token over the superblock's magic, which went with it: no fork mounts it.
+        error.NotExt4 => return,
+        else => |e| return e,
+    };
+    for (0..blocks) |b| {
+        if (!named.isSet(b)) try testing.expect(!scrub.holdsToken(out[b * bs ..][0..bs], &.{token}));
+    }
+    scrub.scrub(gpa, s, h, &.{token}) catch return;
+    try testing.expectEqualSlices(u8, out, sim.contents("fork.tmp") orelse "");
+}
+
+/// The blocks of the inode table, and those of folders, targets and attributes.
+fn blocksOfNames(s: io_mod.StorageIo, h: io_mod.Handle, disk: []const u8) !std.StaticBitSet(blocks) {
+    var named: std.StaticBitSet(blocks) = .empty;
+    var from: ext4.IoBlockReader = .{ .s = s, .h = h, .blocks = blocks };
+    var geo = try ext4.Geo.parse(gpa, disk[1024..2048], from.reader());
+    defer geo.deinit(gpa);
+    for (1..geo.inodes_count + 1) |i| {
+        const loc = try geo.inodeLoc(@intCast(i));
+        const bytes = disk[@intCast(loc.block * bs + loc.off)..][0..geo.inode_size];
+        named.set(@intCast(loc.block));
+        const inode = try ext4.Inode.parse(bytes);
+        const attributes = ext4.le32(bytes, 104);
+        if (attributes < blocks) named.set(attributes);
+        switch (inode.kind()) {
+            .dir, .link => {},
+            .file, .other => continue,
+        }
+        if (inode.flags & ext4.extents_flag == 0) {
+            for (0..15) |k| if (ext4.le32(&inode.iblock, 4 * k) < blocks) named.set(ext4.le32(&inode.iblock, 4 * k));
+            continue;
+        }
+        var exts: [16]ext4.Extent = undefined;
+        var tree: [16]u64 = undefined;
+        const got = ext4.extents(&geo, &inode, from.reader(), &exts, &tree) catch continue;
+        for (exts[0..got.extents]) |e| named.setRangeValue(.{ .start = @intCast(e.pblk), .end = @intCast(e.pblk + e.len) }, true);
+    }
+    return named;
 }
 
 test "fuzz the fork's scrub" {
@@ -93,6 +145,9 @@ test "fuzz the fork's scrub" {
     defer gpa.free(sb);
     std.mem.writeInt(u32, sb[1024 + 0xE8 ..][0..4], 11, .little);
     try entry(&corpus, sb, 0);
+    // The folder that holds the links, and the target held in a block, which leads to itself.
+    try entry(&corpus, disk[37 * bs ..][0..bs], 37);
+    try entry(&corpus, "/root/auth.json/../auth.json", 38);
     try testing.fuzz({}, fuzzScrub, .{ .corpus = corpus.items });
 }
 

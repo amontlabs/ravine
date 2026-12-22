@@ -65,7 +65,7 @@ fn classifyMutation(comptime group: []const u8, comptime action: []const u8) Mut
 const ReadCapability = enum {
     /// Answered purely from engine state / recorder without driver hooks.
     engine_only,
-    /// Depends on driver capability hooks (`ssh_info_fn` / `supports_diff`).
+    /// Depends on driver capability hooks (`ssh_info_fn` / `supports_diff` / `preview_key_fn`).
     driver_capability,
 };
 
@@ -74,6 +74,9 @@ fn classifyRead(comptime group: []const u8, comptime action: []const u8) ReadCap
         return .driver_capability;
     }
     if (std.mem.eql(u8, group, "checkpoints") and std.mem.eql(u8, action, "diff")) {
+        return .driver_capability;
+    }
+    if (std.mem.eql(u8, group, "ports") and std.mem.eql(u8, action, "preview_key")) {
         return .driver_capability;
     }
     // Every other read, the panels' among them, which fold the record the engine holds.
@@ -104,7 +107,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 read_count += 1;
             }
         }
-        if (read_count != 25) @compileError("expected 25 ReadCall variants; update contract matrix");
+        if (read_count != 26) @compileError("expected 26 ReadCall variants; update contract matrix");
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
@@ -779,6 +782,8 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
     var fake: ContractFakeHelper = .{ .data = tmp.path(), .id = 1 };
     try fake.start();
     defer fake.stop();
+    // The engine finds the helper running, as after it started again, and has the monitor watch it.
+    helper_drv.setView(world.view());
 
     // 2. Shared effects that MUST agree between MockDriver and HelperDriver.
     const Case = struct {
@@ -807,6 +812,14 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         const m_out = try runDriverOutcome(mock_drv, mock_sink, &mock_id, tc.effect);
         const h_out = try runDriverOutcome(helper_drv, helper_sink, &helper_id, tc.effect);
         try assertDriverParity(m_out, h_out, tc.quarantined_divergence);
+    }
+    // The preview just opened is behind a key both drivers have, as its helper made it.
+    for ([_]Driver{ mock_drv, helper_drv }) |drv| {
+        const key_fn = drv.preview_key_fn orelse return error.DriverContractDivergence;
+        switch (key_fn(drv.ctx, @fromBackingInt(1), @fromBackingInt(3))) {
+            .key => |*key| try testing.expect(control.keyOf(key.slice()) != null),
+            .none, .forgotten => return error.DriverContractDivergence,
+        }
     }
 
     // 3. Reading a host: both drivers apply it, and the helper's lease carries the read hosts

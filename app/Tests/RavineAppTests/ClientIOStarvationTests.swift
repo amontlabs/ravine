@@ -393,6 +393,7 @@ private final class RecordingClient: RavineClientProtocol, @unchecked Sendable {
     func portsList(computer: UInt64?) throws(RavineError) -> PortList { try inner.portsList(computer: computer) }
     func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult { try inner.portsOpen(computer: computer, guestPort: guestPort, kind: kind) }
     func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.portsClose(port: port) }
+    func portsPreviewKey(port: UInt64) throws(RavineError) -> PreviewKey { try inner.portsPreviewKey(port: port) }
     func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { try inner.portsGrant(computer: computer, first: first, last: last) }
     func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { try inner.portsRevoke(computer: computer, first: first, last: last) }
     func recordEntries(_ query: RecordQuery) throws(RavineError) -> [RecordEntry] { try inner.recordEntries(query) }

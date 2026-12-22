@@ -304,6 +304,30 @@ with open(os.path.join(DIR, "request.json")) as f:
     req = json.load(f)
 
 branch = req["branch"]
+
+def write_out(out):
+    tmp = os.path.join(DIR, "resolved.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(out, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, os.path.join(DIR, "resolved.json"))
+    print("ravine-resolve: done")
+
+if "check" in req:
+    # A lock from elsewhere: only whether its commits are on the branch is asked. The first
+    # GitHub does not answer ends it, as each of the others would be waited for in turn.
+    answers = []
+    for rev in req["check"]:
+        try:
+            on_branch, unknown = check_on_branch(rev, branch)
+        except (ValueError, AttributeError):
+            on_branch, unknown = False, "GitHub's answer could not be read"
+        answers.append({"rev": rev, "on_branch": on_branch, "detail": unknown})
+        if not on_branch:
+            break
+    write_out({"checked_commits": answers})
+    sys.exit(0)
+
 head_rev, head_hash = flake_meta(f"github:NixOS/nixpkgs/{branch}")
 explicit_map = {}
 explicit_out = []
@@ -411,9 +435,4 @@ for pkg in ([] if branch_rejected else req["packages"]):
         pkg_out.append(err_entry or entry)
 
 out = {"nixpkgs_head": {"rev": head_rev, "nar_hash": head_hash}, "explicit_commits": explicit_out, "packages": pkg_out}
-tmp = os.path.join(DIR, "resolved.json.tmp")
-with open(tmp, "w") as f:
-    json.dump(out, f, indent=2)
-    f.write("\n")
-os.replace(tmp, os.path.join(DIR, "resolved.json"))
-print("ravine-resolve: done")
+write_out(out)

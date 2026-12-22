@@ -9,6 +9,8 @@
 //!   and resumes from where it stopped (`206 Partial Content`, verified `Content-Range`).
 //! - On SHA-256 mismatch (`VerifyMismatch`), `{dest}.part` is deleted immediately and never
 //!   promoted to `{dest}`.
+//! - No more is written than the file's known size, or than `Options.size_max` when it is not
+//!   known, whatever the server sends.
 //! - Only a complete, flushed (`F_FULLFSYNC`), SHA-256-verified file is atomically renamed to
 //!   `{dest}`.
 //! - A server that goes silent never holds the call: its connection is shut once the call is
@@ -53,6 +55,9 @@ pub const Options = struct {
     expected_sha256_hex: []const u8,
     /// Optional known size in bytes (used for progress and 416 checks).
     expected_size: ?u64 = null,
+    /// The most bytes taken of a file whose size is not known: those of the disk a base image is
+    /// made into (`base_image.ImageSpec.prepared_disk_bytes`), which none of them is larger than.
+    size_max: u64 = 8 << 30,
     /// Parent directory of `dest_name` (must exist; flushed after atomic rename).
     dir_path: [:0]const u8,
     /// Final file name inside `dir_path` (e.g. `"ubuntu.img"`).
@@ -321,10 +326,11 @@ const Fetch = struct {
             };
             f.line.heard();
             if (n == 0) break;
-            if (opts.expected_size) |exp| if (f.part.len + n > exp) {
+            // A server that sends on past the file would fill the disk before its checksum is read.
+            if (n > (opts.expected_size orelse opts.size_max) -| f.part.len) {
                 f.dropPart();
                 return error.HttpError;
-            };
+            }
             try f.part.append(fd, read_buf[0..n]);
             if (opts.on_progress) |cb| cb(opts.progress_ctx, f.part.len, total_size);
         }
@@ -661,6 +667,9 @@ const TestServerMode = enum {
     drop_after_first_half_then_resume,
     drop_without_content_length,
     corrupt_bytes,
+    /// Bytes for as long as they are taken, their count never given; 64 MiB at most, so that a
+    /// download that takes them all ends too.
+    past_any_size,
     redirect_to_good,
     downgrade_to_http,
     /// Takes the request and says nothing, for `quiet_ms`.
@@ -857,6 +866,14 @@ const TestServer = struct {
                     for (0..200) |_| sys.writeAll(cfd, self.payload) catch break;
                 },
                 .no_ranges => self.sendWhole(cfd),
+                .past_any_size => {
+                    // The client leaves in the middle: the signal of a write after that would
+                    // interrupt its next connection.
+                    io.socket.noSigpipe(cfd);
+                    writeQuiet(cfd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    const more: [chunk_size]u8 = @splat('X');
+                    for (0..1024) |_| sys.writeAll(cfd, &more) catch break;
+                },
                 .past_end => if (range_start != null) {
                     writeQuiet(cfd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 } else self.sendWhole(cfd),
@@ -1334,4 +1351,50 @@ test "an address that never answers a connection holds no cancelled download" {
     const got = try fetchFrom(&srv, "an image", dir, 60_000, 100);
     try testing.expectEqual(@as(?Error, error.Cancelled), got.err);
     try testing.expect(got.ms < quiet_ms / 2);
+}
+
+/// The largest length a download said it had.
+fn noteMost(ctx: ?*anyopaque, downloaded: u64, _: ?u64) void {
+    const most: *u64 = @ptrCast(@alignCast(ctx.?));
+    most.* = @max(most.*, downloaded);
+}
+
+test "a server that sends without end is left once it sent more than the file may hold" {
+    const gpa = testing.allocator;
+    const payload: [1000]u8 = @splat('p');
+    const hex = sha256HexOf(&payload);
+    const bound = 3 * chunk_size;
+    for ([_]?u64{ payload.len, null }) |known| {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try makeTestDir(&dir_buf);
+        defer cleanTestDir(dir);
+        const srv = try TestServer.start(&payload, .past_any_size, "");
+        defer srv.deinit();
+        const good = try TestServer.start(&payload, .full, "");
+        defer good.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port});
+        var good_buf: [64]u8 = undefined;
+        const good_url = try std.fmt.bufPrint(&good_buf, "http://127.0.0.1:{d}/ubuntu.img", .{good.port});
+        var most: u64 = 0;
+        var opts: Options = .{
+            .urls = &.{url},
+            .expected_sha256_hex = &hex,
+            .expected_size = known,
+            .size_max = bound,
+            .dir_path = dir,
+            .dest_name = "ubuntu.img",
+            .part_name = "ubuntu.img.part",
+            .progress_ctx = &most,
+            .on_progress = noteMost,
+            .allow_http_loopback = true,
+        };
+        try testing.expectError(error.HttpError, fetchVerified(gpa, opts));
+        try testing.expect(most <= known orelse bound);
+        // Nothing of it stays on the disk, and the next address is asked.
+        var part_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(@as(u64, 0), fileLenIfExists(try sys.pathZ(&part_buf, "{s}/ubuntu.img.part", .{dir})));
+        opts.urls = &.{ url, good_url };
+        try fetchVerified(gpa, opts);
+    }
 }

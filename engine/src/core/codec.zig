@@ -553,7 +553,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         switch (body) {
             .clock => |c| {
                 var asked: AskedAgain = .{};
-                askedAgain(out, c.awake_ns, slots[i + 1 ..], &asked);
+                askedAgain(out, saved.save, c.awake_ns, slots[i + 1 ..], &asked);
                 for (asked.constSlice()) |op| setPortFinished(out, op, false);
                 try core.apply(out, &in, &outputs);
                 for (asked.constSlice()) |op| setPortFinished(out, op, true);
@@ -619,7 +619,7 @@ const AskedAgain = api.List(ids.OperationId, limits.operations);
 ///
 /// An older engine that stopped before one of the answers reads as this one: the clock then ends
 /// what that engine had asked again.
-fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *AskedAgain) void {
+fn askedAgain(state: *const State, save: u64, now: u64, later: []const []const u8, asked: *AskedAgain) void {
     for (state.operations.constSlice()) |*op| {
         if (op.waitingUntil()) |wait| {
             if (wait > now) continue;
@@ -634,7 +634,7 @@ fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => false,
         };
         if (!finished) continue;
-        if (!answeredIn(later, op.id, op.effect)) {
+        if (!answeredIn(later, state.history, save, op.id, op.effect)) {
             asked.len = 0;
             return;
         }
@@ -643,13 +643,15 @@ fn askedAgain(state: *const State, now: u64, later: []const []const u8, asked: *
 }
 
 /// Whether a slot of `slots` holds a driver's answer to `effect` of `op`. A slot that does not
-/// read ends the log.
-fn answeredIn(slots: []const []const u8, op: ids.OperationId, effect: ids.EffectId) bool {
+/// read ends the log, and so does one of another save or history: what follows the log is what the
+/// saves before left there, which may hold an answer to the same effect.
+fn answeredIn(slots: []const []const u8, history: ids.HistoryId, save: u64, op: ids.OperationId, effect: ids.EffectId) bool {
     var body: input.Body = undefined;
     for (slots) |bytes| {
-        _ = decodeSlot(bytes, &body) catch |err| switch (err) {
+        const slot = decodeSlot(bytes, &body) catch |err| switch (err) {
             error.Torn, error.LogDamaged, error.VersionUnsupported => return false,
         };
+        if (slot.history != history or slot.save != save) return false;
         switch (body) {
             .driver => |*r| if (r.op == op and r.effect == effect) return true,
             .register, .request, .observation, .clock, .extension_part => {},

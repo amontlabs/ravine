@@ -228,3 +228,13 @@ test "as many packages as a recipe holds may download from the same few hosts" {
     try testing.expectEqual(nix.nix_hosts.len + downloads.len, hosts.slice().len);
     try testing.expectEqual(nix.nix_hosts.len + downloads.len * pkgs.len, hosts.entries().len);
 }
+
+test "no build is made with a Nix that is not known to hold a commit to its checksum" {
+    const hash = fixtures.sha_a.*;
+    const own = try nix.buildScriptAlloc(gpa, "{ }", nix.default_nix_version, &hash);
+    gpa.free(own);
+    for ([_][]const u8{ "2.24.9", "2.18.1", "2.31.2", "2.32.0", "" }) |version| {
+        try testing.expect(!nix.holdsCommits(version));
+        try testing.expectError(error.UntrustedNix, nix.buildScriptAlloc(gpa, "{ }", version, &hash));
+    }
+}
