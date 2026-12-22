@@ -43,6 +43,10 @@ pub const fixed_options = [_][]const u8{
     // A command the user's settings run on the host would be a second one: ssh takes one.
     "-o",
     "RemoteCommand=none",
+    // It is ended when Ravine is done with it: were it the user's shared connection, theirs would
+    // end with it. One the user has already is still gone through.
+    "-o",
+    "ControlMaster=no",
 };
 
 /// The most words of a command, and the most bytes of the whole command line.
@@ -412,6 +416,8 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
         "-o",
         "RemoteCommand=none",
         "-o",
+        "ControlMaster=no",
+        "-o",
         "ConnectTimeout=10",
         "me@devbox",
         "ravine",
@@ -462,7 +468,7 @@ test "the user's own settings for a host change nothing of what a session needs"
     const said = (try runBounded(testing.allocator, ssh, "me@devbox", &.{"ravine"}, .{})).?;
     defer said.deinit(testing.allocator);
     try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
-    for ([_][]const u8{"\nforwardagent no\n"}) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
+    for ([_][]const u8{ "\ncontrolmaster false\n", "\nforwardagent no\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
     for ([_][]const u8{ "\nremotecommand ", "\nlocalforward " }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) == null);
 }
 
