@@ -183,24 +183,49 @@ fn runsProxyOf(value: []const u8, computer: u64, host: ?[]const u8) bool {
     return false;
 }
 
+/// A setting a connection is held to: refused, for `reason`, when it is set to anything but one
+/// of `values`, and refused as missing when ssh did not print it.
+const Setting = struct {
+    key: []const u8,
+    reason: Reason = .missing_setting,
+    /// Null for a setting of any value, which only has to be there.
+    values: ?[]const []const u8,
+    /// False for one that only an ssh with the feature on prints.
+    always_printed: bool = true,
+};
+
+const no = [_][]const u8{ "no", "false" };
+const yes = [_][]const u8{ "yes", "true" };
+
+/// In the order a missing one is said.
+const settings = [_]Setting{
+    .{ .key = "hostname", .values = null },
+    .{ .key = "forwardagent", .reason = .forward_agent, .values = &.{"no"} },
+    .{ .key = "forwardx11", .reason = .forward_x11, .values = &.{"no"} },
+    .{ .key = "forwardx11trusted", .reason = .forward_x11_trusted, .values = &.{"no"} },
+    .{ .key = "tunnel", .reason = .tunnel, .values = &no },
+    .{ .key = "controlmaster", .reason = .control_master, .values = &no },
+    .{ .key = "controlpath", .reason = .control_path, .values = &.{"none"}, .always_printed = false },
+    .{ .key = "proxyusefdpass", .values = &(yes ++ no) },
+    .{ .key = "passwordauthentication", .reason = .password_login, .values = &no },
+    .{ .key = "kbdinteractiveauthentication", .reason = .keyboard_login, .values = &no },
+    .{ .key = "preferredauthentications", .reason = .login_methods, .values = &.{"publickey"} },
+    .{ .key = "stricthostkeychecking", .reason = .host_key_checking, .values = &yes },
+    .{ .key = "gssapidelegatecredentials", .reason = .delegated_credentials, .values = &no },
+    .{ .key = "identityagent", .reason = .identity_agent, .values = &.{"none"} },
+};
+
+fn among(value: []const u8, values: []const []const u8) bool {
+    for (values) |v| {
+        if (same(value, v)) return true;
+    }
+    return false;
+}
+
 /// Reads what `ssh -G` printed and says whether the connection may go on.
 pub fn judge(output: []const u8, policy: Policy) Verdict {
-    var seen_host = false;
-    var seen_agent = false;
-    var seen_x11 = false;
-    var seen_trusted = false;
-    var seen_tunnel = false;
-    var seen_master = false;
-    var seen_proxy = false;
-    var seen_password = false;
-    var seen_keyboard = false;
-    var seen_methods = false;
-    var seen_strict = false;
-    var seen_gssapi = false;
-    var seen_identity_agent = false;
-    var fdpass = false;
-    var local: u16 = 0;
-    var dynamic: u16 = 0;
+    var seen: [settings.len]bool = @splat(false);
+    var facts: Facts = .{ .fdpass = false, .local_forwards = 0, .dynamic_forwards = 0 };
     var escape_cmd: ?Refusal = null;
     var escape_cmd_off = false;
     var escape_char_seen = false;
@@ -214,62 +239,26 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
         const split = std.mem.indexOfAny(u8, line, " \t");
         const key = if (split) |sp| line[0..sp] else line;
         const value = if (split) |sp| std.mem.trim(u8, line[sp..], " \t") else "";
-        if (same(key, "hostname")) {
-            seen_host = true;
-        } else if (same(key, "forwardagent")) {
-            seen_agent = true;
-            if (!same(value, "no")) return refuse(.forward_agent, key, value);
-        } else if (same(key, "forwardx11")) {
-            seen_x11 = true;
-            if (!same(value, "no")) return refuse(.forward_x11, key, value);
-        } else if (same(key, "forwardx11trusted")) {
-            seen_trusted = true;
-            if (!same(value, "no")) return refuse(.forward_x11_trusted, key, value);
-        } else if (same(key, "tunnel")) {
-            seen_tunnel = true;
-            if (!(same(value, "no") or same(value, "false"))) return refuse(.tunnel, key, value);
-        } else if (same(key, "controlmaster")) {
-            seen_master = true;
-            if (!(same(value, "no") or same(value, "false"))) return refuse(.control_master, key, value);
-        } else if (same(key, "controlpath")) {
-            if (!same(value, "none")) return refuse(.control_path, key, value);
-        } else if (same(key, "remoteforward")) {
+        for (settings, &seen) |setting, *was_seen| {
+            if (!same(key, setting.key)) continue;
+            was_seen.* = true;
+            const values = setting.values orelse continue;
+            if (!among(value, values)) return refuse(setting.reason, key, value);
+        }
+        if (same(key, "remoteforward")) {
             return refuse(.remote_forward, key, value);
         } else if (same(key, "localforward")) {
-            local +|= 1;
+            facts.local_forwards +|= 1;
         } else if (same(key, "dynamicforward")) {
-            dynamic +|= 1;
+            facts.dynamic_forwards +|= 1;
         } else if (same(key, "proxyusefdpass")) {
-            seen_proxy = true;
-            if (same(value, "yes") or same(value, "true")) {
-                fdpass = true;
-            } else if (!(same(value, "no") or same(value, "false"))) {
-                return refuse(.missing_setting, key, value);
-            }
+            if (among(value, &yes)) facts.fdpass = true;
         } else if (same(key, "enableescapecommandline")) {
-            if (same(value, "no") or same(value, "false")) escape_cmd_off = true else escape_cmd = .{ .reason = .escape_commandline, .key = key, .value = value };
+            if (among(value, &no)) escape_cmd_off = true else escape_cmd = .{ .reason = .escape_commandline, .key = key, .value = value };
         } else if (same(key, "escapechar")) {
             escape_char_seen = true;
             escape_char_line = value;
             if (same(value, "none")) escape_char_none = true;
-        } else if (same(key, "passwordauthentication")) {
-            seen_password = true;
-            if (!(same(value, "no") or same(value, "false"))) return refuse(.password_login, key, value);
-        } else if (same(key, "kbdinteractiveauthentication")) {
-            seen_keyboard = true;
-            if (!(same(value, "no") or same(value, "false"))) return refuse(.keyboard_login, key, value);
-        } else if (same(key, "preferredauthentications")) {
-            seen_methods = true;
-            if (!same(value, "publickey")) return refuse(.login_methods, key, value);
-        } else if (same(key, "stricthostkeychecking")) {
-            seen_strict = true;
-            if (!(same(value, "yes") or same(value, "true"))) return refuse(.host_key_checking, key, value);
-        } else if (same(key, "gssapidelegatecredentials")) {
-            seen_gssapi = true;
-            if (!(same(value, "no") or same(value, "false"))) return refuse(.delegated_credentials, key, value);
-        } else if (same(key, "identityagent")) {
-            seen_identity_agent = true;
-            if (!same(value, "none")) return refuse(.identity_agent, key, value);
         } else if (same(key, "proxycommand")) {
             proxy_command = value;
         } else if (same(key, "sendenv")) {
@@ -287,19 +276,9 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
             }
         }
     }
-    if (!seen_host) return refuse(.missing_setting, "hostname", "");
-    if (!seen_agent) return refuse(.missing_setting, "forwardagent", "");
-    if (!seen_x11) return refuse(.missing_setting, "forwardx11", "");
-    if (!seen_trusted) return refuse(.missing_setting, "forwardx11trusted", "");
-    if (!seen_tunnel) return refuse(.missing_setting, "tunnel", "");
-    if (!seen_master) return refuse(.missing_setting, "controlmaster", "");
-    if (!seen_proxy) return refuse(.missing_setting, "proxyusefdpass", "");
-    if (!seen_password) return refuse(.missing_setting, "passwordauthentication", "");
-    if (!seen_keyboard) return refuse(.missing_setting, "kbdinteractiveauthentication", "");
-    if (!seen_methods) return refuse(.missing_setting, "preferredauthentications", "");
-    if (!seen_strict) return refuse(.missing_setting, "stricthostkeychecking", "");
-    if (!seen_gssapi) return refuse(.missing_setting, "gssapidelegatecredentials", "");
-    if (!seen_identity_agent) return refuse(.missing_setting, "identityagent", "");
+    for (settings, seen) |setting, was_seen| {
+        if (setting.always_printed and !was_seen) return refuse(.missing_setting, setting.key, "");
+    }
     // The escape command line is off, or no escape character opens it. An ssh that prints no
     // such setting has none to turn off: it has the command line, unless the character is none.
     if (!escape_char_none and !escape_cmd_off) {
@@ -311,7 +290,7 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
         const command = proxy_command orelse return refuse(.other_computer, "proxycommand", "");
         if (!runsProxyOf(command, computer, policy.host)) return refuse(.other_computer, "proxycommand", command);
     }
-    return .{ .allowed = .{ .fdpass = fdpass, .local_forwards = local, .dynamic_forwards = dynamic } };
+    return .{ .allowed = facts };
 }
 
 fn refuse(reason: Reason, key: []const u8, value: []const u8) Verdict {
