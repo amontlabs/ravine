@@ -2,39 +2,67 @@
 //! a file's name is kept as it was given: one character from most programs, a letter and its
 //! accent from the Finder and others. The system takes the two for one name, and so does Git
 //! there (`core.precomposeUnicode`), which composes each name before it holds it against a
-//! pattern. Here the patterns are composed too, so that both sides are spelled one way. Off a Mac
-//! the two are two names, and nothing is changed.
+//! pattern. The composing is done by the Mac's own iconv, from its `UTF-8-MAC`, as Git's
+//! `precompose_utf8.c` does it: any other way to compose differs from Git's in a few characters,
+//! and a file could go to a computer that Git ignores. Here the patterns are composed too, so that
+//! both sides are spelled one way. Off a Mac the two are two names, and nothing is changed.
 
 const std = @import("std");
 const io = @import("io");
 
 const sys = io.sys;
-const macos = io.macos;
 
 pub const Error = error{ Unavailable, OutOfMemory };
 
-const form_c: macos.CFIndex = 2;
+/// The Mac's iconv, the library Git calls there, opened at run time: a build off a Mac needs none.
+const Iconv = struct {
+    lib: std.DynLib,
+    iconv_open: *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) usize,
+    iconv: *const fn (usize, *[*]const u8, *usize, *[*]u8, *usize) callconv(.c) usize,
+    iconv_close: *const fn (usize) callconv(.c) c_int,
 
-/// Adds `text` to `out`, composed. Text that is no UTF-8 is added as it is.
+    fn open() error{Unavailable}!Iconv {
+        var i: Iconv = undefined;
+        i.lib = std.DynLib.open("/usr/lib/libiconv.2.dylib") catch |err| switch (err) {
+            else => return error.Unavailable,
+        };
+        errdefer i.lib.close();
+        inline for (.{ "iconv_open", "iconv", "iconv_close" }) |name| {
+            @field(i, name) = i.lib.lookup(@FieldType(Iconv, name), name) orelse return error.Unavailable;
+        }
+        return i;
+    }
+};
+
+/// Opened once, under a lock, and kept.
+var opened: ?Iconv = null;
+var opened_lock: sys.Mutex = .{};
+
+fn library() error{Unavailable}!*const Iconv {
+    opened_lock.lock();
+    defer opened_lock.unlock();
+    if (opened == null) opened = try Iconv.open();
+    return &opened.?;
+}
+
+/// Adds `text` to `out`, composed. Text that does not convert whole, as one that is no UTF-8, is
+/// added as it is.
 pub fn append(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) Error!void {
-    if (!sys.is_darwin or isAscii(text) or !std.unicode.utf8ValidateSlice(text)) return out.appendSlice(gpa, text);
-    const f = try macos.frameworks();
-    // The two calls that only this file makes, found in the library `frameworks` opened.
-    var cf = f.cf;
-    const copyMutable = cf.lookup(*const fn (macos.CFTypeRef, macos.CFIndex, macos.CFTypeRef) callconv(.c) macos.CFTypeRef, "CFStringCreateMutableCopy") orelse return error.Unavailable;
-    const normalize = cf.lookup(*const fn (macos.CFTypeRef, macos.CFIndex) callconv(.c) void, "CFStringNormalize") orelse return error.Unavailable;
-    const given = try f.string(text);
-    defer f.CFRelease(given);
-    const composed = copyMutable(null, 0, given) orelse return error.OutOfMemory;
-    defer f.CFRelease(composed);
-    normalize(composed, form_c);
-    // Composing makes text shorter but for a few characters, which it makes three times as long
-    // at most.
-    const room = std.math.mul(usize, text.len, 3) catch return error.OutOfMemory;
-    try out.ensureUnusedCapacity(gpa, room + 1);
+    if (!sys.is_darwin or isAscii(text)) return out.appendSlice(gpa, text);
+    const i = try library();
+    const failed = std.math.maxInt(usize);
+    const conversion = i.iconv_open("UTF-8", "UTF-8-MAC");
+    if (conversion == failed) return error.Unavailable;
+    defer _ = i.iconv_close(conversion);
+    // A letter composed takes no more room than the letter and its accents.
+    try out.ensureUnusedCapacity(gpa, text.len);
     const into = out.unusedCapacitySlice();
-    if (f.CFStringGetCString(composed, into.ptr, @intCast(room + 1), macos.kCFStringEncodingUTF8) == 0) return error.Unavailable;
-    out.items.len += std.mem.indexOfScalar(u8, into, 0) orelse return error.Unavailable;
+    var from = text.ptr;
+    var from_left = text.len;
+    var to = into.ptr;
+    var to_left = into.len;
+    if (i.iconv(conversion, &from, &from_left, &to, &to_left) == failed or from_left != 0) return out.appendSliceAssumeCapacity(text);
+    out.items.len += into.len - to_left;
 }
 
 /// The lines of `bytes`, each composed: one that is no UTF-8 changes none of the others. `bytes`
@@ -66,10 +94,14 @@ test "the two spellings of an accent become one, and what is no text stays as it
         .{ .given = "donne\u{301}es/\ndonn\u{e9}es", .want = "donn\u{e9}es/\ndonn\u{e9}es" },
         .{ .given = "plain\n\nlines\n", .want = "plain\n\nlines\n" },
         .{ .given = "\xffe\u{301}\ne\u{301}\n", .want = "\xffe\u{301}\n\u{e9}\n" },
-        // Hangul, a letter whose composed form is spelled in two, and an accent on nothing.
+        // Hangul, and an accent on nothing.
         .{ .given = "\u{1112}\u{1161}\u{11ab}", .want = "\u{d55c}" },
-        .{ .given = "\u{958}\u{958}", .want = "\u{915}\u{93c}\u{915}\u{93c}" },
         .{ .given = "\u{301}", .want = "\u{301}" },
+        // What other composers rewrite and Git leaves: a letter Unicode excludes from composing,
+        // the angstrom sign, and a byte-order mark.
+        .{ .given = "\u{958}\u{958}", .want = "\u{958}\u{958}" },
+        .{ .given = "\u{212b}e\u{301}", .want = "\u{212b}\u{e9}" },
+        .{ .given = "\u{feff}!x\u{e9}\n\u{feff}\u{feff}e\u{301}", .want = "\u{feff}!x\u{e9}\n\u{feff}\u{feff}\u{e9}" },
     };
     for (cases) |case| {
         const got = try lines(gpa, try gpa.dupe(u8, case.given));

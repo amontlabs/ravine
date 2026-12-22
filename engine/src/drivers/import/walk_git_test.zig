@@ -641,3 +641,50 @@ test "files imported: the patterns above the chosen folder are found whatever th
         try testing.expect(walked.holds("KEPT-FILE"));
     }
 }
+
+/// Holds the walk of `rel`, a repository whose top it is, against the real Git with its own
+/// config: no file Git ignores is sent. Each file's bytes are `ID-` and its number, and a `.`.
+fn expectNoneIgnoredSent(tmp: *fixture.Tmp, rel: []const u8, home: []const u8) !void {
+    const top = try tmp.path(rel);
+    const said = try fixture.run(testing.allocator, &.{ "git", "-C", top, "ls-files", "-o", "-i", "--exclude-standard", "-z" }, "", home);
+    defer testing.allocator.free(said.out);
+    try testing.expectEqual(@as(u8, 0), said.code);
+    var walked = try walkTo(top, &.{ .home = home });
+    defer walked.deinit();
+    var ignored = std.mem.splitScalar(u8, said.out, 0);
+    while (ignored.next()) |name| {
+        if (name.len == 0) continue;
+        const bytes = try tmp.readFile(testing.allocator, rel, name);
+        defer testing.allocator.free(bytes);
+        if (walked.holds(bytes)) {
+            std.debug.print("{s}: Git ignores {f}, and it was sent\n", .{ rel, std.zig.fmtString(name) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "files imported: a byte-order mark is a part of the line or the name it is in, as Git has it" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const mark = "\u{feff}";
+    const cases = [_]struct { patterns: []const u8, name: []const u8, ignored: bool }{
+        .{ .patterns = "secret.txt\n" ++ mark ++ "!secret.txt\n", .name = "secret.txt", .ignored = true },
+        // The first mark of a file is skipped, and no other.
+        .{ .patterns = mark ++ "secret.txt\n", .name = "secret.txt", .ignored = true },
+        .{ .patterns = mark ++ mark ++ "!x\n*\n", .name = "x", .ignored = true },
+        .{ .patterns = "*" ++ mark ++ "key\n", .name = mark ++ "key", .ignored = true },
+        .{ .patterns = "*\n!key\n", .name = mark ++ "key", .ignored = true },
+        .{ .patterns = "secret.txt\n!secret.txt\n", .name = "secret.txt", .ignored = false },
+    };
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), case.patterns);
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, case.name }), "ID-1.");
+        try testing.expectEqual(case.ignored, try gitIgnores(repo, case.name));
+        try expectNoneIgnoredSent(&tmp, rel, home);
+    }
+}
