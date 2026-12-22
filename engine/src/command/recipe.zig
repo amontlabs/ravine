@@ -591,17 +591,22 @@ fn runRemoteSsh(
         sys.close(child.fd);
         remote.reap(child.pid);
     };
+    // A server that takes no more of what it is sent holds no send past this.
+    socket.setTimeouts(child.fd, world.server_limits.stall_ms);
     const sent = if (send_transfer) |tr| (if (tr.send(world.gpa, child.fd)) |_| true else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SendFailed => false,
     }) else true;
     _ = c.shutdown(child.fd, c.SHUT.WR);
-    const output_failed = !(calls.passOn(out, child.fd, form) catch |err| switch (err) {
+    // One that did not take it all has nothing to do: only what it says of it is waited for.
+    const deadline = calls.within(if (sent) world.server_limits.build_ms else world.server_limits.ready(opts.ssh_connect_timeout_s));
+    const output_failed = !(calls.passOn(out, child.fd, form, deadline) catch |err| switch (err) {
         error.ReadFailed => return .{ .recipe = read_fail },
+        error.TimedOut => return .server_stopped,
     });
-    sys.close(child.fd);
-    const ended = remote.wait(child.pid);
+    const ended = io.proc.waitUntil(child.pid, deadline) orelse return .server_stopped;
     reaped = true;
+    sys.close(child.fd);
     if (output_failed) return .output_failed;
     switch (ended) {
         .exited => |code| {
@@ -1178,5 +1183,39 @@ test "what a host prints of a recipe reaches the terminal as text, and its JSON 
         const failed = try runRemoteSsh(&world, &out.writer, if (case[0]) .json else .text, "me@devbox", &.{ "ravine", "computers", "setup" }, null, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
         try std.testing.expect(failed == null);
         try std.testing.expectEqualStrings(case[1], out.written());
+    }
+}
+
+test "a server that stops answering while a recipe is sent to it or built there is left once its time passed" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "/tmp/ravine-recipe-silent-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(root);
+    defer sys.removeTreeQuiet(gpa, root, 2);
+    // More than a session's socket holds, so that a server that reads nothing holds the send.
+    const lock = try gpa.alloc(u8, 400 * 1024);
+    defer gpa.free(lock);
+    @memset(lock, 'x');
+    const transfer: Transfer = .{ .source = "s", .lock = lock };
+    for ([_]struct { body: []const u8, sent: ?*const Transfer }{
+        .{ .body = "exec sleep 6", .sent = &transfer },
+        .{ .body = "cat >/dev/null\nexec sleep 6", .sent = &transfer },
+        .{ .body = "i=0; while [ $i -lt 120 ]; do echo noise; sleep 0.05; i=$((i+1)); done", .sent = null },
+        .{ .body = "exec </dev/null >/dev/null\nexec sleep 6", .sent = null },
+    }, 0..) |case, i| {
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake = try remote.writeFakeSsh(root, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), case.body, &ssh_buf);
+        var out: Writer.Discarding = .init(&.{});
+        var err: Writer.Discarding = .init(&.{});
+        var world: World = .{ .gpa = gpa, .out = &out.writer, .err = &err.writer, .env = io.default_data.Env.process };
+        world.client.ssh_path = fake;
+        world.server_limits = .{ .ready_ms = 200, .stall_ms = 200, .finish_ms = 200, .build_ms = 200 };
+        const deadline = try socket.Deadline.afterMs(4_000);
+        const failed = try runRemoteSsh(&world, &out.writer, .text, "me@devbox", &.{ "ravine", "recipe", "import-and-build", "x" }, case.sent, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
+        try std.testing.expect(!deadline.expired());
+        try std.testing.expect(failed.? == .server_stopped);
     }
 }

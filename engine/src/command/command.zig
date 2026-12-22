@@ -191,7 +191,7 @@ fn writeMessage(w: *Writer, action: ?table.Action, f: *const Failure) Writer.Err
         },
         .manifest_unreadable, .digest_not_given => try w.writeAll(failure.about(f.*)),
         .import_failed => |*line| try text.writeImportFailed(w, line),
-        .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => try w.writeAll(failure.about(f.*)),
+        .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => try w.writeAll(failure.about(f.*)),
         .recipe => try w.writeAll(failure.about(f.*)),
     }
 }
@@ -226,7 +226,7 @@ fn report(world: *const World, json: bool, action: ?table.Action, f: Failure) Wr
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => {},
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => {},
         .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed => {},
-        .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => {},
+        .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => {},
         .recipe => {},
     }
     try w.flush();

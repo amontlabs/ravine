@@ -43,6 +43,31 @@ const Follower = client_mod.Follower;
 const Projection = engine.core.projection.Projection;
 const Writer = std.Io.Writer;
 
+/// How long a command waits for a server that `ravine` runs a command on over ssh, step by step.
+/// What the server prints renews none of these: a server that stays connected and never ends is
+/// left, whether it is silent or talks on. The limits of an install (`io.server_setup`) are the
+/// same.
+pub const ServerLimits = struct {
+    /// For an answer it only has to look up; null for the connection's own time and 20 s.
+    ready_ms: ?u32 = null,
+    /// For it to take more of what it is sent.
+    stall_ms: u32 = 60 * 1000,
+    /// For work whose steps are each short, such as growing a store.
+    finish_ms: u32 = 300 * 1000,
+    /// For a recipe's disk: it may wait for another build of it, then build it, and says nothing
+    /// until it is done, so the wait is as long as an honest server's can be.
+    build_ms: u32 = build_defaults.lock_wait_ms + build_defaults.build_timeout_ms + 300 * 1000,
+
+    const build_defaults = struct {
+        const lock_wait_ms = std.meta.fieldInfo(recipes.builder.Config, .lock_wait_ms).attrs.defaultValue(u32).?;
+        const build_timeout_ms = std.meta.fieldInfo(recipes.builder.Config, .build_timeout_ms).attrs.defaultValue(u32).?;
+    };
+
+    pub fn ready(self: *const ServerLimits, connect_timeout_s: u16) u32 {
+        return self.ready_ms orelse (@as(u32, connect_timeout_s) + 20) * 1000;
+    }
+};
+
 /// What a run of the command is given by the process it runs in, or by a test.
 pub const World = struct {
     gpa: std.mem.Allocator,
@@ -66,6 +91,8 @@ pub const World = struct {
     following: ?*std.atomic.Value(bool) = null,
     /// How the client connects, and how long it tries again.
     client: client_mod.Options = .{ .role = .command },
+    /// How long a command waits for a server it runs a command on over ssh.
+    server_limits: ServerLimits = .{},
     /// How many times `engine follow` tries again, 100 ms apart, when the engine went away.
     follow_retries: u32 = 50,
     /// The columns a row of a record line, or of a receipt, takes at most.
@@ -211,12 +238,16 @@ pub fn fanOut(count: usize, ctx: anytype, comptime work: fn (@TypeOf(ctx), usize
 /// Prints on `out` what a program run on another machine prints on `fd`, as it comes and to its
 /// end, with nothing a terminal would read as more than text (`text.writeLines`). False when
 /// `out` could not be written: `fd` is read to its end all the same, so that the program there is
-/// not stopped half way.
-pub fn passOn(out: *Writer, fd: sys.Fd, form: text.Lines) error{ReadFailed}!bool {
+/// not stopped half way. Past `deadline` nothing more is read, whatever it still prints.
+pub fn passOn(out: *Writer, fd: sys.Fd, form: text.Lines, deadline: io.socket.Deadline) error{ ReadFailed, TimedOut }!bool {
     var buf: [4096]u8 = undefined;
     var held: usize = 0;
     var wrote = true;
     while (true) {
+        const left_ms = deadline.remainingMs() catch return error.TimedOut;
+        if (left_ms == 0) return error.TimedOut;
+        const comes = io.socket.pollReadable(fd, left_ms) catch return error.ReadFailed;
+        if (!comes) return error.TimedOut;
         const got = try sys.readSome(fd, buf[held..]);
         const bytes = buf[0 .. held + got];
         // A character whose bytes have not all come waits for the rest, but at the end.
@@ -234,6 +265,12 @@ pub fn passOn(out: *Writer, fd: sys.Fd, form: text.Lines) error{ReadFailed}!bool
         if (got == 0) return wrote;
         std.mem.copyForwards(u8, buf[0..held], bytes[whole.len..]);
     }
+}
+
+/// The end of a wait of `ms` from now: at once when the clock cannot be read, so that no wait is
+/// without an end.
+pub fn within(ms: u32) io.socket.Deadline {
+    return io.socket.Deadline.afterMs(ms) catch .{ .end_ns = 0 };
 }
 
 /// Prints `prefix: message\n` to standard error, flushes, and returns `exit` as a process code.

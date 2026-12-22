@@ -3261,6 +3261,63 @@ test "no text of a hostile engine's answer reaches the terminal raw, whatever th
     try testing.expectEqual(@as(usize, 0), raw);
 }
 
+test "no text a server says over ssh reaches the terminal raw, whatever command asked" {
+    var tmp = try support.TmpDir.make("cmd-hostile-server");
+    defer tmp.remove();
+    const data = tmp.path();
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+    for ([_][]const u8{ "ravine", "ravine-engine", "ravine-helper", "libkrun.so", "gvproxy", "vmlinux" }) |name| try sys.writeFileAtomic(bundle, name, "x");
+    try sys.writeFileAtomic(data, "tools.toml", recipe_source);
+    const lock = try makeTestLockText(recipe_source);
+    defer gpa.free(lock);
+    try sys.writeFileAtomic(data, "tools.lock.json", lock);
+    var file_buf: sys.PathBuf = undefined;
+    var lock_buf: sys.PathBuf = undefined;
+    for ([_][]const []const u8{
+        &.{ "recipe", "add", "tools", try tmp.sub(&file_buf, "tools.toml"), "--lock", try tmp.sub(&lock_buf, "tools.lock.json"), "--yes" },
+        &.{ "server", "add", "devbox", "me@devbox" },
+    }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+    }
+    // It answers everything it is asked with every line some command reads, each with the hostile
+    // text where the command may show it, and ends well, or not.
+    const w = "\\033[2J\\302\\233\\342\\200\\256";
+    const says = "printf 'Linux " ++ w ++ "\\nravine-ssh-entries 1\\n3 " ++ w ++ " ravine -\\nRAVINE_CHECK_BEGIN\\nos=Linux\\narch=x86_64\\ndistro=" ++ w ++ "\\nhome=/home/" ++ w ++
+        "\\ndata_dir=/d/" ++ w ++ "\\nkvm_state=ok\\nkvm_detail=" ++ w ++ "\\ncow_state=ok\\ncow_detail=" ++ w ++ "\\nlinger_state=on\\nravine_path=/" ++ w ++ "\\nravine_version=ravine 9.9.9" ++ w ++
+        ", protocol 9\\nservice_active=yes\\nlib_exists=yes\\nRAVINE_CHECK_END\\nRAVINE_READY\\nRAVINE_STREAM\\nRAVINE_HASH_MISMATCH " ++ w ++ "\\nRAVINE_ERR " ++ w ++ "\\nDATA=/d/" ++ w ++ "\\n" ++ w ++ "\\n'\nexit ";
+    for ([_][]const u8{ "0", "1", "2" }, 0..) |code, i| {
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const body = try std.mem.concat(gpa, u8, &.{ says, code });
+        defer gpa.free(body);
+        const ssh = try io.remote.writeFakeSsh(data, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), body, &ssh_buf);
+        for ([_]struct { args: []const []const u8, shows: bool }{
+            .{ .args = &.{ "store", "status", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "store", "grow", "80", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "recipe", "build", "tools", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "computers", "setup", "new", "open", "--recipe", "tools", "--server", "devbox" }, .shows = true },
+            .{ .args = &.{ "server", "check", "me@devbox" }, .shows = false },
+            .{ .args = &.{ "server", "status" }, .shows = false },
+            .{ .args = &.{ "server", "sync-ssh" }, .shows = false },
+            .{ .args = &.{ "server", "setup", "other", "me@other", "--bundle", bundle }, .shows = false },
+            .{ .args = &.{ "server", "update", "devbox", "--bundle", bundle }, .shows = false },
+            .{ .args = &.{ "computers", "list" }, .shows = false },
+            .{ .args = &.{ "computers", "list", "--server", "devbox" }, .shows = false },
+        }) |case| {
+            const ran = try runIn(data, case.args, .{ .ssh = ssh });
+            defer ran.deinit();
+            errdefer std.debug.print("{s} {s}, the server exiting {s}\n", .{ case.args[0], case.args[1], code });
+            try expectTerminalSafe(ran.out);
+            try expectTerminalSafe(ran.err);
+            if (case.shows) try expectHolds(ran.out, "\\x1b[2J");
+        }
+    }
+}
+
 test "no text of a state, an event or an import's line is printed raw, whatever it holds" {
     // The client takes no state whose texts break the engine's rules: this holds the printers to
     // it all the same, on values nothing checked.

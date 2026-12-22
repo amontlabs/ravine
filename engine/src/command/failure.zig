@@ -83,6 +83,9 @@ pub const Failure = union(enum) {
     unknown_host,
     /// The registered host the action goes to does not answer over ssh, or runs no engine.
     host_unreachable,
+    /// A registered server stayed connected and did not end what it was asked in its time: it may
+    /// go on with it.
+    server_stopped,
     /// The list of hosts, `hosts.json` of the data directory, is no list this command reads.
     hosts_unreadable,
     /// The action reads or writes a path of the machine its engine runs on, and was asked of
@@ -237,7 +240,7 @@ pub fn nameOf(f: Failure) []const u8 {
         .manifest_refused => |*r| @tagName(r.refusal.code),
         .manifest_unreadable, .digest_not_given => @tagName(f),
         .import_failed => |*line| @tagName(importCode(line)),
-        .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => @tagName(f),
+        .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => @tagName(f),
         .recipe => |r| @tagName(r),
     };
 }
@@ -276,7 +279,7 @@ pub fn exitOf(f: Failure) Exit {
         .digest_not_given => .refused,
         .import_failed => |*line| exitOfCode(importCode(line)),
         .unknown_host, .path_on_another_host => .refused,
-        .host_unreachable => .engine_unreachable,
+        .host_unreachable, .server_stopped => .engine_unreachable,
         .hosts_unreadable => .failed,
         .recipe => |r| r.exit(),
     };
@@ -423,6 +426,7 @@ pub fn about(f: Failure) []const u8 {
         .digest_not_given => "Nothing changed: run it again with --digest and the digest printed above, to confirm the grants it shows.",
         .import_failed => |*line| aboutCode(importCode(line)),
         .unknown_host => "No host is registered under this name. ravine host list shows the hosts, and ravine host add registers one.",
+        .server_stopped => "The server stopped answering, and is waited for no longer: it may go on with what it was asked. See what is there before you run this again.",
         .host_unreachable => "The host does not answer over ssh, or no engine runs there. ravine host status says which hosts answer.",
         .hosts_unreadable => "The list of hosts, hosts.json in the data directory, could not be read as a list of hosts: nothing was done, and the file is left as it is.",
         .path_on_another_host => "This action reads or writes a path on the machine its engine runs on, and another machine's engine would read it as a path of its own: run it on that host.",
