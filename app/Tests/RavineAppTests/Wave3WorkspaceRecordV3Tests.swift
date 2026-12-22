@@ -385,4 +385,39 @@ import Testing
             fields: ["op": 2, "outcome": ["kind": "done"]])
         #expect(WorkbenchRecordFormatter.controlText(opDone) == "Operation #2 finished")
     }
+
+    /// The counts of the lenses not on screen follow the record: a read that finds no new line
+    /// keeps them, a line that lands is counted, and a receipt counts its own lines only.
+    @MainActor
+    @Test func lensCountsFollowTheRecord() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await StoreStateMachineTests().computer(h)
+        func line(_ seq: UInt64, kind: String, _ fields: [String: Any]) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c, timeNs: Int64(seq) * 1_000_000_000,
+                kind: kind, fields: fields, outside: "test")
+        }
+        let cache = WorkspaceLensCountCache()
+        func counts() -> LensCounts {
+            cache.counts(
+                store: h.store, computerId: c, scope: .live,
+                span: WorkspaceScoping.span(store: h.store, computer: c, scope: .live))
+        }
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = [
+                line(10_000, kind: "host_reached", ["host": "a.example:443"]),
+                line(10_001, kind: "model_call", ["side": "request"]),
+            ]
+        }
+        #expect(await h.store.loadRecords(computer: c))
+        let first = counts()
+        #expect(first.network == 1 && first.traffic == 1)
+        #expect(await h.store.loadRecords(computer: c))
+        #expect(counts() == first)
+        h.engine.locked { h.engine.extraRecordLines[c]?.append(line(10_002, kind: "host_reached", ["host": "b.example:443"])) }
+        #expect(await h.store.loadRecords(computer: c))
+        #expect(counts().network == 2 && counts().record == first.record + 1)
+        await h.stop()
+    }
 }

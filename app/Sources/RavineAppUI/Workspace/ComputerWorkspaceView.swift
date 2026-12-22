@@ -370,7 +370,7 @@ struct ComputerWorkspaceView: View {
     }
 
     private func resolvedLensCounts(scope: ComputerScope, lens: ComputerLens, span: WorkspaceSpan) -> LensCounts {
-        let fallback = fallbackCountCache.counts(store: store, computerId: computerId, scope: scope, sharedSpan: span)
+        let fallback = fallbackCountCache.counts(store: store, computerId: computerId, scope: scope, span: span)
         var counts = lensCounts
         if lens != .record || !hasRecordCount { counts.record = fallback.record }
         if !(lens == .diff && hasDiffCount) { counts.diff = fallback.diff }
@@ -547,7 +547,7 @@ final class WorkspaceSpanCache {
         let recordStamps: [StateStamp]
         let checkpointStamps: [StateStamp]
         let receiptStamp: StateStamp?
-        let receiptFactCount: Int?
+        let receipt: ReceiptDetail?
     }
 
     private var cachedKey: Key?
@@ -583,7 +583,7 @@ final class WorkspaceSpanCache {
             recordStamps: chain.map { stamp(store.recordsByComputer[$0]) },
             checkpointStamps: chain.map { stamp(store.checkpointsByComputer[$0]) },
             receiptStamp: rKey.map { stamp(store.receiptDetailCache[$0]) },
-            receiptFactCount: rKey.flatMap { store.receiptPresentation($0)?.verifiedFacts.count })
+            receipt: rKey.flatMap { store.receiptDetailCache[$0]?.value })
     }
 
     func resolve(store: RavineStore, computerId: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
@@ -596,23 +596,20 @@ final class WorkspaceSpanCache {
     }
 }
 
-/// Memoizes single-pass fallback lens counts by `(computerId, scope, logVersions, diffCount)` BEFORE computing or scanning `WorkspaceSpan` so filter keystrokes and clicks are O(1).
+/// The counts of the lenses not on screen, read from the lines of the span in one pass and kept until those lines, or the diff counted, may have changed. Reading a record again without finding a new line, as the live poll does every two seconds, keeps them.
 @MainActor
-private final class WorkspaceLensCountCache {
+final class WorkspaceLensCountCache {
     private struct Key: Equatable {
-        let spanKey: WorkspaceSpanCache.Key
+        let window: WorkspaceWindow
+        let recordVersions: [UInt64]
+        let unreadableCount: Int
         let diffRowCount: Int?
     }
 
     private var cachedKey: Key?
     private var cachedCounts = LensCounts()
 
-    func counts(
-        store: RavineStore,
-        computerId: UInt64,
-        scope: ComputerScope,
-        sharedSpan: WorkspaceSpan? = nil
-    ) -> LensCounts {
+    func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope, span: WorkspaceSpan) -> LensCounts {
         let pair: (from: UInt64, to: UInt64)? = {
             switch scope {
             case .receipt(let s):
@@ -627,11 +624,12 @@ private final class WorkspaceLensCountCache {
         }()
         let diffRowCount = pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
         let key = Key(
-            spanKey: WorkspaceSpanCache.makeKey(store: store, computerId: computerId, scope: scope),
+            window: span.window,
+            recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
+            unreadableCount: span.unreadable.count,
             diffRowCount: diffRowCount)
         if cachedKey == key { return cachedCounts }
 
-        let span = sharedSpan ?? WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: false)
         let lines = span.receiptLines
         var paths = Set<String>()
         var hosts = Set<String>()
