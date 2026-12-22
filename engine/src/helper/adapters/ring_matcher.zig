@@ -581,7 +581,7 @@ pub const Bridge = struct {
                 // block, a structure or a table, in a transaction still to come.
                 const abandoned = g.commit != 0 and switch (g.reason) {
                     .transaction, .replayed_transaction, .resync => true,
-                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread => false,
+                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread, .left_out => false,
                 };
                 self.lostCommit(if (g.commit != 0) g.commit else self.nextCommit(), abandoned);
             },

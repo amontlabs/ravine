@@ -599,12 +599,16 @@ pub const Link = struct {
                     };
                     s.put("file_change", fields);
                 },
-                .gap => |g| {
-                    const fields = diskGap(l.fields_buf, g) orelse {
-                        s.skip(1);
-                        return;
-                    };
-                    s.putAs("disk_gap", fields, .kept);
+                .gap => |g| switch (g.reason) {
+                    // Numbers taken with no line: the recorder writes a gap of as many.
+                    .left_out => s.skip(g.events),
+                    else => {
+                        const fields = diskGap(l.fields_buf, g) orelse {
+                            s.skip(1);
+                            return;
+                        };
+                        s.putAs("disk_gap", fields, .kept);
+                    },
                 },
                 // A commit applied changes no line of its own.
                 .commit => return,
@@ -1879,4 +1883,17 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
     const after = try sys.readFileAlloc(testing.allocator, op_path, 16384);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(text, after);
+}
+
+test "events of the disk left out of a transaction take as many numbers, with no line" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    defer link.destroy();
+    const s = &link.streams[indexOf(.disk_tap)];
+    link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 3 } }, null);
+    link.diskEvent(.{ .gap = .{ .reason = .left_out, .commit = 3, .events = 4_000_000 } }, null);
+    link.diskEvent(.{ .commit = 3 }, null);
+    link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 4 } }, null);
+    try testing.expectEqual(@as(usize, 2), s.len);
+    try testing.expectEqual(@as(u64, 1), s.at(0).n);
+    try testing.expectEqual(@as(u64, 4_000_002), s.at(1).n);
 }
