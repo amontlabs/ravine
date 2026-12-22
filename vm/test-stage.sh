@@ -9,6 +9,7 @@
 # - second invocation is a cache/up-to-date no-op
 # - --check fails when any staged file is tampered with
 # - corrupted download checksum is refused without clobbering an existing valid staged directory
+# - a download over https is held to the sum vm/release-sums.sha256 pins, and refused without one
 # - a directory staged for one target does not pass --check for the other
 # - without --target, the target is this machine's
 set -euo pipefail
@@ -103,6 +104,56 @@ check_target() {
 
 check_target darwin-arm64 libkrun.dylib Image "ravine-vm-runtime-$h1.tar.xz"
 check_target linux-x86_64 libkrun.so vmlinux "ravine-vm-runtime-linux-x86_64-$h1.tar.xz"
+
+# A download over https is held to the sum the repository pins for its archive: the sums that come
+# with an archive are its own. Tried on a copy of vm/ with a pinned-sums file of the test's, and a
+# curl that serves a folder.
+check_pinned() {
+  local t="$tmp/pinned" archive="ravine-vm-runtime-$h1.tar.xz"
+  mkdir -p "$t/tree/vm" "$t/tree/app/Resources" "$t/bin"
+  cp "$stage" "$t/tree/vm/"
+  cp -R "$here/kernel" "$here/libkrun" "$here/gvproxy" "$t/tree/vm/"
+  cp "$here/../app/Resources/THIRD_PARTY_NOTICES.txt" "$t/tree/app/Resources/"
+  cat >"$t/bin/curl" <<SH
+#!/usr/bin/env bash
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -o) out=\$2; shift 2 ;;
+    *) url=\$1; shift ;;
+  esac
+done
+cp "$tmp/darwin-arm64/release/\${url##*/}" "\$out"
+SH
+  chmod +x "$t/bin/curl"
+  local sum pinned="$t/tree/vm/release-sums.sha256" wrong
+  sum="$(cut -d' ' -f1 "$tmp/darwin-arm64/release/$archive.sha256")"
+  wrong="$(printf '%064d' 0)"
+  download() {
+    rm -rf "$t/out" "$t/cache"
+    PATH="$t/bin:$PATH" RAVINE_VM_RUNTIME_BASE_URL="https://release.invalid/$h1" \
+      RAVINE_VM_RUNTIME_CACHE="$t/cache" "$t/tree/vm/stage.sh" --target darwin-arm64 --out "$t/out" \
+      >"$t/log" 2>&1
+  }
+
+  printf '%s  %s\n' "$wrong" "$archive" >"$pinned"
+  if download || [[ -e "$t/out" ]]; then
+    echo "stage.sh staged a download that is not the archive the repository pins" >&2
+    exit 1
+  fi
+  grep -q "$wrong" "$t/log" && grep -q "$sum" "$t/log" ||
+    { echo "a mismatch did not name both sums" >&2; cat "$t/log" >&2; exit 1; }
+
+  printf '# no sum for this archive\n' >"$pinned"
+  if download || [[ -e "$t/out" ]] || ! grep -q 'no SHA-256 pinned' "$t/log"; then
+    echo "stage.sh staged a download whose sum the repository does not pin" >&2
+    cat "$t/log" >&2
+    exit 1
+  fi
+
+  printf '%s  %s\n' "$sum" "$archive" >"$pinned"
+  download || { echo "stage.sh refused the pinned archive" >&2; cat "$t/log" >&2; exit 1; }
+}
+check_pinned
 
 # 7. A directory staged for one target is not the other's.
 if "$stage" --target linux-x86_64 --check --out "$tmp/darwin-arm64/out" >/dev/null 2>&1; then

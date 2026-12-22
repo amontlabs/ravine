@@ -14,6 +14,12 @@ hash of `vm/` and `app/Resources/THIRD_PARTY_NOTICES.txt`):
 vm/stage.sh
 ```
 
+A download is held to the SHA-256 that [`release-sums.sha256`](release-sums.sha256) pins for its
+archive; a `vm/` tree hash with no pinned sum is not downloaded. The VM Runtime workflow that
+publishes a release prints the lines to commit there. A `file://`
+`RAVINE_VM_RUNTIME_BASE_URL`, for an archive made with `vm/stage.sh --package`, is held to the
+`.sha256` beside it.
+
 Or build all three components from their pinned upstream sources and patch stacks locally:
 
 ```sh

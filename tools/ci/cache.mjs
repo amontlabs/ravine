@@ -74,6 +74,8 @@ export const SCOPES = Object.freeze({
       'app', 'design', 'tools/design', 'engine/entitlements', 'engine/include/ravine_client.h',
       'engine/src', 'engine/build.zig', 'engine/build.zig.zon', 'engine/test/e2e_engine.zig',
       'engine/test/support.zig', 'extensions', 'vm/image/guest-setup.sh', ...CI_INPUTS, APP_SWIFT_TESTS_LIB,
+      // The bundle scripts' tests run vm/stage.sh on a copy of the VM runtime's sources.
+      'vm/stage.sh', 'vm/kernel', 'vm/libkrun', 'vm/gvproxy',
     ],
     toolchain: (platform) =>
       platform.startsWith('Darwin ')
@@ -87,7 +89,7 @@ export const SCOPES = Object.freeze({
   'vm-stage-tests': {
     paths: [
       'vm/stage.sh', 'vm/test-stage.sh', 'vm/kernel', 'vm/libkrun', 'vm/gvproxy',
-      'app/Resources/THIRD_PARTY_NOTICES.txt', ...CI_INPUTS,
+      'app/Resources/THIRD_PARTY_NOTICES.txt', 'vm/release-sums.sha256', ...CI_INPUTS,
     ],
     toolchain: () => ['platform'],
   },

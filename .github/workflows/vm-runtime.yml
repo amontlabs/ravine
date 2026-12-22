@@ -322,6 +322,14 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
           FORCE: ${{ inputs.force_rebuild == true && 'true' || 'false' }}
         run: |
+          # vm/stage.sh downloads only an archive whose SHA-256 the repository pins.
+          print_pins() {
+            {
+              echo 'Commit these lines to vm/release-sums.sha256, replacing any line of the same name:'
+              cat "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz.sha256" \
+                "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz.sha256"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          }
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [[ "$FORCE" == "true" ]]; then
               gh release upload "$TAG" --clobber \
@@ -334,6 +342,7 @@ jobs:
                 "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256" \
                 "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz" \
                 "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz.sha256"
+              print_pins
             else
               echo "Release $TAG already published."
             fi
@@ -350,4 +359,5 @@ jobs:
               "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256" \
               "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz" \
               "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz.sha256"
+            print_pins
           fi
