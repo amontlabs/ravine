@@ -379,10 +379,12 @@ pub const Engine = struct {
         const self: *Engine = @ptrCast(@alignCast(ctx));
         const id: api.ComputerId = @fromBackingInt(computer);
         _ = indexOf(&self.rt.store.state.computers, id) orelse return null;
+        const taken_up = !self.rt.recording.counts.contains(computer);
         const sc = self.rt.recording.countsFor(computer) catch |err| switch (err) {
             // Its record cannot be opened or read now: the source is closed, and comes again.
             else => return null,
         };
+        if (taken_up) sc.counts.quietSince(self.now_ns);
         return &sc.counts;
     }
 
@@ -6434,6 +6436,64 @@ test "the engine's record verifies whole while the line of who calls waits for a
     try e.rt.recording.recordCaller(try ops.wallNs(), 1, &caller);
     try expectReply(try e.answerFor(&.{ .record = .{ .verify = .{ .computer = null } } }, api.version));
     try std.testing.expect(e.reply.read.record_verify.ok);
+}
+
+test "a source is called silent once its interval passed since the engine began to listen to it, never before" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+    const interval = @import("recording.zig").ScopeCounts.silence_after_ns;
+
+    e.now_ns = 10 * interval;
+    {
+        const cs = Engine.recordCounts(e, 1).?;
+        try cs.hello(boundary, 9, 1, null, e.now_ns);
+        try cs.hello(tap, 9, 1, null, e.now_ns);
+        try cs.line(boundary, 1, 1, "host_reached", "{\"host\":\"pypi.org\"}", e.now_ns);
+        try cs.line(tap, 2, 1, "file_change", "{\"op\":\"create\",\"path\":\"/work/a\"}", e.now_ns);
+        e.records.flushCounts(1, e.now_ns);
+    }
+    // The engine starts again, on a Mac awake for long. One source is back at once, the other a
+    // moment later: neither was silent.
+    e.dropIndexes();
+    e.rt.close(.crash);
+    try e.rt.open(std.testing.allocator, &ops, .{ .data = "/data", .segment_size_max = 700 });
+    const again = 20 * interval;
+    e.now_ns = again;
+    {
+        const cs = Engine.recordCounts(e, 1).?;
+        try cs.hello(boundary, 9, 1, 1, e.now_ns);
+        e.now_ns += interval / 2;
+        e.tickCounts(e.now_ns);
+        try std.testing.expectEqual(@as(usize, 0), try silences(e));
+        // One that does not come back is.
+        try cs.heartbeat(boundary, 1, 1, e.now_ns);
+        e.now_ns = again + interval;
+        e.tickCounts(e.now_ns);
+        try std.testing.expectEqual(@as(usize, 1), try silences(e));
+    }
+}
+
+/// How many silences the record of computer 1 holds.
+fn silences(e: *Engine) !usize {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    _ = try e.rt.recording.existingScope(1).?.query(std.testing.allocator, .{}, &out);
+    return std.mem.count(u8, out.items, "\"kind\":\"silence\"");
 }
 
 test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {
