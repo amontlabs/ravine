@@ -322,10 +322,13 @@ struct SecretsDockContent: View {
                 }
                 if secretHandle.refusesLines {
                     formRow("") {
-                        Text("A value is one line: what you pasted has more, so it was left out.")
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.carmine)
-                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(Self.linesRefused)
+                                .font(.ravine(.small))
+                                .foregroundStyle(palette.carmine)
+                                .fixedSize(horizontal: false, vertical: true)
+                            OnboardingCmdBox(command: Self.linesCommand(on: store.host), wrap: true)
+                        }
                     }
                 }
             }
@@ -385,6 +388,16 @@ struct SecretsDockContent: View {
     }
 
     /// `Read as ANTHROPIC_API_KEY · Sent in header:x-api-key, authorization:Bearer · Begins with sk-ant-`
+    /// What the field says of a pasted value of several lines, which it left out.
+    static let linesRefused = DesignCopy.Hosts.secretLines
+
+    /// The command that takes such a value, for the secrets of `host`.
+    static func linesCommand(on host: HostID) -> String {
+        host.isRemote
+            ? CopyTemplate.fill(DesignCopy.Hosts.secretLinesCommandOn, ["server": host.displayName])
+            : DesignCopy.Hosts.secretLinesCommand
+    }
+
     static func templateHint(_ draft: PresetSecretDraft) -> String {
         var text = "\(DesignCopy.Presets.envVar) \(draft.envVar) · \(DesignCopy.Presets.places) \(draft.places.joined(separator: ", "))"
         if let prefix = draft.knownPrefix { text += " · \(DesignCopy.Presets.prefix) \(prefix)" }
