@@ -154,10 +154,7 @@ pub const Recording = struct {
     }
 
     fn closeScopes(self: *Recording) void {
-        for (self.counts.values()) |c| {
-            const is_shared = if (self.counts_fields) |buf| c.fields.ptr == buf.ptr else false;
-            c.destroy(self.gpa, !is_shared);
-        }
+        for (self.counts.values()) |c| self.gpa.destroy(c);
         self.counts.deinit(self.gpa);
         if (self.counts_fields) |buf| {
             self.gpa.free(buf);
@@ -218,9 +215,7 @@ pub const Recording = struct {
         }
         for (names) |name| {
             var pbuf: sys.PathBuf = undefined;
-            const path = sys.pathZ(&pbuf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
-                error.NameTooLong => return error.NameTooLong,
-            };
+            const path = try sys.pathZ(&pbuf, "{s}/{s}", .{ dir, name });
             const fd = ops.open(path, .read) catch |err| switch (err) {
                 // Not a file: a directory or a link has no record bytes.
                 error.AccessDenied => continue,
@@ -231,9 +226,7 @@ pub const Recording = struct {
             var kept: usize = 0;
             var offset: u64 = 0;
             while (true) {
-                const got = ops.preadFull(fd, buf[kept..][0..chunk], offset) catch |err| switch (err) {
-                    error.ReadFailed => return error.ReadFailed,
-                };
+                const got = try ops.preadFull(fd, buf[kept..][0..chunk], offset);
                 if (got == 0) break;
                 if (forms.foundIn(buf[0 .. kept + got])) return true;
                 offset += got;
@@ -309,8 +302,8 @@ pub const Recording = struct {
             self.counts_fields = buf;
             break :blk buf;
         };
-        const c = try ScopeCounts.createShared(self.gpa, scope, self.filter(), &self.gated, shared);
-        errdefer c.destroy(self.gpa, false);
+        const c = try ScopeCounts.create(self.gpa, scope, self.filter(), &self.gated, shared);
+        errdefer self.gpa.destroy(c);
         try c.log.recover(self.gpa, &c.counts);
         self.counts.putAssumeCapacity(computer, c);
         return c;
@@ -424,16 +417,11 @@ pub const Recording = struct {
                 try addTouched(&touched, &self.engine_scope);
             }
             switch (event.*) {
-                .computer_dropped => |e| dropped.appendBounded(@backingInt(e.computer)) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                },
+                .computer_dropped => |e| try dropped.appendBounded(@backingInt(e.computer)),
                 .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
             }
         }
-        for (touched.items) |s| s.commit() catch |err| switch (err) {
-            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        for (touched.items) |s| try written(s.commit());
         // A dropped computer's record is only read from now on: its file is closed.
         for (dropped.items) |c| {
             if (self.computers.get(c)) |s| s.closeFd();
@@ -501,9 +489,7 @@ pub const Recording = struct {
 
     fn addTouched(list: *std.ArrayList(*recorder.Scope), s: *recorder.Scope) error{OutOfMemory}!void {
         for (list.items) |t| if (t == s) return;
-        list.appendBounded(s) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        try list.appendBounded(s);
     }
 
     /// Writes, in the engine's record, who the peer of a connection is, as the kernel and its
@@ -541,10 +527,7 @@ pub const Recording = struct {
         };
         const scope = &self.engine_scope;
         const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
-        scope.append(time_ns, "caller", .{ .outside_fact = .recorder }, Fields{ .id = id, .session = session, .text_filter = self.filter() }) catch |err| switch (err) {
-            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        try written(scope.append(time_ns, "caller", .{ .outside_fact = .recorder }, Fields{ .id = id, .session = session, .text_filter = self.filter() }));
     }
 
     /// Writes, in the engine's record, where the values of secrets are kept when it is not the
@@ -569,14 +552,8 @@ pub const Recording = struct {
         };
         const scope = &self.engine_scope;
         const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
-        scope.append(time_ns, "keychain_store", .{ .outside_fact = .recorder }, Fields{ .store = store }) catch |err| switch (err) {
-            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        scope.commit() catch |err| switch (err) {
-            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        try written(scope.append(time_ns, "keychain_store", .{ .outside_fact = .recorder }, Fields{ .store = store }));
+        try written(scope.commit());
     }
 
     fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {
@@ -605,16 +582,22 @@ pub const Recording = struct {
                 try jw.endArray();
             }
         };
-        scope.append(wall_ns, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
+        try written(scope.append(wall_ns, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
             .event = event,
             .filter = self.filter(),
             .cutoffs = cutoffs,
-        }) catch |err| switch (err) {
-            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        }));
     }
 };
+
+/// What came of writing a line or making lines durable: the engine makes every line it writes
+/// itself, so one longer than a line may be is a write that failed.
+fn written(result: recorder.AppendError!void) Recording.WriteError!void {
+    return result catch |err| switch (err) {
+        error.WriteFailed, error.LineTooLong => error.WriteFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
 
 const PendingCut = struct {
     computer: u64 = 0,
@@ -624,27 +607,21 @@ const PendingCut = struct {
     len: usize = 0,
 };
 
-/// The counts of the sources of one computer's scope, with the log they write through and the
-/// buffer a line's fields are read into.
+/// The counts of the sources of one computer's scope, with the log they write through.
 pub const ScopeCounts = struct {
     log: recorder.counts.ScopeLog,
     counts: recorder.counts.Counts(recorder.counts.ScopeLog),
-    fields: []u8,
 
     /// A source with nothing to say heartbeats more often than this: past it, a silence.
     pub const silence_after_ns: u64 = 60 * std.time.ns_per_s;
 
-    fn createShared(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool, shared_fields: []u8) error{OutOfMemory}!*ScopeCounts {
+    /// `fields` is the one buffer all the counts of a recording read a line's fields into, one
+    /// line at a time.
+    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool, fields: []u8) error{OutOfMemory}!*ScopeCounts {
         const c = try gpa.create(ScopeCounts);
-        c.fields = shared_fields;
         c.log = .{ .scope = scope, .filter = filter, .gate = gate };
-        c.counts = .init(&c.log, c.fields, silence_after_ns);
+        c.counts = .init(&c.log, fields, silence_after_ns);
         return c;
-    }
-
-    fn destroy(c: *ScopeCounts, gpa: std.mem.Allocator, free_fields: bool) void {
-        if (free_fields) gpa.free(c.fields);
-        gpa.destroy(c);
     }
 };
 

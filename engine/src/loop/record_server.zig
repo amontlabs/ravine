@@ -178,16 +178,12 @@ pub const Server = struct {
 
     pub const OpenError = error{ ListenFailed, SocketPathTooLong, OutOfMemory };
 
-    /// Listens on `path`, which only its owner may use.
     /// Listens on `path`, which only its owner may use. The server is made on the heap, and
     /// `close` frees it.
     pub fn open(gpa: std.mem.Allocator, path: [:0]const u8, target: Target, io_timeout_ms: u32, idle_timeout_ms: u32) OpenError!*Server {
         const self = try gpa.create(Server);
         errdefer gpa.destroy(self);
-        const fd = socket.listen(path) catch |err| switch (err) {
-            error.SocketPathTooLong => return error.SocketPathTooLong,
-            error.ListenFailed => return error.ListenFailed,
-        };
+        const fd = try socket.listen(path);
         // A server that does not open leaves no socket a helper would find and be refused on.
         errdefer socket.removeSocketFile(path) catch |err| switch (err) {
             error.WriteFailed => {},
@@ -274,8 +270,7 @@ pub const Server = struct {
         for (&self.conns) |*c| {
             if (!c.live() or now_ns < self.deadlineOf(c)) continue;
             if (c.frame_started_ns != null) {
-                self.stats.closed_bad += 1;
-                self.closeConn(c, .died, now_ns);
+                self.closeBad(c, now_ns);
             } else {
                 self.stats.closed_idle += 1;
                 self.closeConn(c, .refused, now_ns);
@@ -373,6 +368,13 @@ pub const Server = struct {
         c.* = .{};
     }
 
+    /// Closes `c` for what it sent, or for not reading what it was sent: its source broke the
+    /// protocol, and died.
+    fn closeBad(self: *Server, c: *Conn, now_ns: u64) void {
+        self.stats.closed_bad += 1;
+        self.closeConn(c, .died, now_ns);
+    }
+
     fn queue(self: *Server, c: *Conn, bytes: []const u8, now_ns: u64) void {
         if (c.out_pos > 0) {
             std.mem.copyForwards(u8, c.out[0 .. c.out_len - c.out_pos], c.out[c.out_pos..c.out_len]);
@@ -381,8 +383,7 @@ pub const Server = struct {
         }
         if (out_max - c.out_len < bytes.len) {
             // A peer that does not read its answers.
-            self.stats.closed_bad += 1;
-            return self.closeConn(c, .died, now_ns);
+            return self.closeBad(c, now_ns);
         }
         @memcpy(c.out[c.out_len..][0..bytes.len], bytes);
         c.out_len += bytes.len;
@@ -419,8 +420,7 @@ pub const Server = struct {
             if (c.in_len == 4) {
                 const len = std.mem.readInt(u32, c.in[0..4], .little);
                 if (len < 8 + 2 + 1 or len > body_max) {
-                    self.stats.closed_bad += 1;
-                    return self.closeConn(c, .died, now_ns);
+                    return self.closeBad(c, now_ns);
                 }
                 continue;
             }
@@ -444,18 +444,15 @@ pub const Server = struct {
         const body = c.in[4..c.in_len];
         const computer = std.mem.readInt(u64, body[0..8], .little);
         const origin = originOf(body[8], body[9]) orelse {
-            self.stats.closed_bad += 1;
-            self.closeConn(c, .died, now_ns);
+            self.closeBad(c, now_ns);
             return null;
         };
         const cs = self.target.counts_fn(self.target.ctx, computer) orelse {
-            self.stats.closed_bad += 1;
-            self.closeConn(c, .died, now_ns);
+            self.closeBad(c, now_ns);
             return null;
         };
         if (!self.own(c, computer, origin)) {
-            self.stats.closed_bad += 1;
-            self.closeConn(c, .died, now_ns);
+            self.closeBad(c, now_ns);
             return null;
         }
         self.stats.frames += 1;

@@ -3503,17 +3503,18 @@ const RuntimeSnap = struct {
         // `rt` is now at its final heap address, so `errdefer` can safely tear down `counts` without
         // leaving dangling `counts` entries.
         errdefer {
-            for (rt.recording.counts.values()) |sc| {
-                gpa.free(sc.fields);
-                gpa.destroy(sc);
-            }
+            for (rt.recording.counts.values()) |sc| gpa.destroy(sc);
             rt.recording.counts.deinit(gpa);
+            if (rt.recording.counts_fields) |fields| gpa.free(fields);
         }
         try rt.recording.counts.ensureTotalCapacity(gpa, self.rec_counts.len);
+        const fields: []u8 = if (self.rec_counts.len == 0) &.{} else blk: {
+            rt.recording.counts_fields = try gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
+            break :blk rt.recording.counts_fields.?;
+        };
         for (self.rec_counts) |*cs| {
             const sc = try gpa.create(loop.recording.ScopeCounts);
             errdefer gpa.destroy(sc);
-            sc.fields = try gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
             const scope_ptr = rt.recording.computers.get(cs.computer).?;
             sc.log = .{
                 .scope = scope_ptr,
@@ -3522,7 +3523,7 @@ const RuntimeSnap = struct {
             };
             sc.counts = cs.counts;
             sc.counts.log = &sc.log;
-            sc.counts.fields_fba = .init(sc.fields);
+            sc.counts.fields_fba = .init(fields);
             rt.recording.counts.putAssumeCapacity(cs.computer, sc);
         }
 
