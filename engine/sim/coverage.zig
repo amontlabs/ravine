@@ -118,7 +118,83 @@ pub const Stress = enum {
     copy_in_failed,
     /// A call on a computer an import holds was refused as under way.
     refused_while_importing,
+    /// The helper a restore's swap launches was seen gone before the swap was answered.
+    swap_helper_exited,
+    /// A narrowing took in the rule an Allow & add was adding, by what narrowed: each asks it of
+    /// a path of its own.
+    add_carried_by_a_mode,
+    add_carried_by_a_host,
+    add_carried_by_a_read,
+    add_carried_by_a_service,
+    add_carried_by_a_rule,
+    add_carried_by_an_answer,
+    add_carried_by_a_disable,
+    /// An extension was disabled that holds a tool and allows another on one host.
+    disabled_with_a_weaker_rule,
+    /// A line not answered yet took another rule, or none: what holds its request changed.
+    line_held_by_another_rule,
 };
+
+/// What `t`'s call narrowed when it took in the rule of an Allow & add on its way.
+fn carriedAnAdd(t: *const laws.Transition) ?Stress {
+    const r = laws.carriedOut(t) orelse return null;
+    const computer: ids.ComputerId, const by: Stress = switch (r.call) {
+        .network_set_mode => |a| .{ a.computer, .add_carried_by_a_mode },
+        .network_revoke_host => |*a| .{ a.computer, .add_carried_by_a_host },
+        .network_unread_host => |*a| .{ a.computer, .add_carried_by_a_read },
+        .network_revoke_service => |*a| .{ a.computer, .add_carried_by_a_service },
+        .network_add_rule => |*a| .{ a.computer, .add_carried_by_a_rule },
+        .network_remove_rule => |*a| .{ a.computer, .add_carried_by_a_rule },
+        .network_ask_unlisted => |a| .{ a.computer, .add_carried_by_a_rule },
+        .network_answer_ask => |*a| .{ a.computer, .add_carried_by_an_answer },
+        .extensions_disable => |*a| .{ a.computer, .add_carried_by_a_disable },
+        else => return null,
+    };
+    for (t.before.operations.constSlice()) |*was| {
+        if (laws.carriedRule(t.before, computer, was) == null) continue;
+        const now = laws.rowOf(&t.after.operations, was.id) orelse continue;
+        switch (now.work) {
+            .change_rules => |*w| if (w.narrowing) return by,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Whether `t`'s call disables an extension that holds a tool on a host where it allows another.
+fn disabledWithAWeakerRule(t: *const laws.Transition) bool {
+    const r = laws.carriedOut(t) orelse return false;
+    const a = switch (r.call) {
+        .extensions_disable => |*a| a,
+        else => return false,
+    };
+    if (t.after.operations.len == t.before.operations.len) return false;
+    for (t.before.rules.constSlice()) |*held| {
+        if (held.computer != a.computer or !held.rule.extension.eql(&a.id) or held.rule.action != .hold) continue;
+        for (t.before.rules.constSlice()) |*left| {
+            if (left.computer == a.computer and left.rule.extension.eql(&a.id) and left.rule.action == .allow and left.rule.host.eql(&held.rule.host)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `t` left a line of an ask with another rule than it had.
+fn lineHeldByAnotherRule(t: *const laws.Transition) bool {
+    for (t.before.ask_lines.constSlice()) |*was| {
+        for (t.after.ask_lines.constSlice()) |*now| {
+            if (now.line == was.line and !now.rule.eql(&was.rule)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `t` is the exit of a helper a restore's swap launches, kept until the swap is answered.
+fn swapHelperExited(t: *const laws.Transition) bool {
+    for (t.before.computer_marks.constSlice(), t.after.computer_marks.constSlice()) |*was, *now| {
+        if (was.id == now.id and !was.swap_exited and now.swap_exited) return true;
+    }
+    return false;
+}
 
 /// How a call ended.
 pub const Answered = enum { accepted, refused };
@@ -181,6 +257,15 @@ pub const Coverage = struct {
     /// Counts what one transition of the core met.
     pub fn record(cov: *Coverage, t: *const laws.Transition) void {
         cov.inputs += 1;
+        if (carriedAnAdd(t)) |by| cov.met(by);
+        if (disabledWithAWeakerRule(t)) cov.met(.disabled_with_a_weaker_rule);
+        switch (t.input.*) {
+            .observation => {
+                if (swapHelperExited(t)) cov.met(.swap_helper_exited);
+                if (lineHeldByAnotherRule(t)) cov.met(.line_held_by_another_rule);
+            },
+            .register, .request, .driver, .clock, .extension_part => {},
+        }
         if (t.out.answer) |*answer| {
             switch (answer.*) {
                 .registered => {},

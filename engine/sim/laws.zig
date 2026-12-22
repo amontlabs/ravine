@@ -3181,7 +3181,7 @@ fn lineShown(before: *const Before, line: *const api.AskLineRow) bool {
 
 /// The rule of an Allow & add answer on its way to `computer`, not in force yet: a narrowing
 /// asked now takes it in first, and the change goes on as a narrowing (`carryAskWidenings`).
-fn carriedRule(before: *const Before, computer: ids.ComputerId, op: *const Operation) ?api.Rule {
+pub fn carriedRule(before: *const Before, computer: ids.ComputerId, op: *const Operation) ?api.Rule {
     switch (op.work) {
         .change_rules => |*w| {
             if (w.narrowing or w.change.computer != computer) return null;

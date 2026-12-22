@@ -30,6 +30,9 @@ const Action = actions.Action;
 const Pick = actions.Pick;
 
 const host_pool = [_][]const u8{ "api.github.com", "pypi.org", "registry.npmjs.org", "dns.google", "api.anthropic.com", "crates.io" };
+/// The first byte of the fingerprints of requests the pressure's scripts hold: chance makes
+/// lower ones alone.
+pub const scripted_fingerprint: u8 = 9;
 const env_pool = [_][]const u8{ "GITHUB_TOKEN", "NPM_TOKEN", "API_KEY" };
 pub const port_pool = [_]u16{ 3000, 8080, 8085, 5173 };
 pub const url = "https://accounts.example.com/o/oauth2/auth?redirect_uri=http://127.0.0.1:8085/";
@@ -121,7 +124,13 @@ const Pressure = struct {
         ask_shown,
         ask_answer,
         ask_lost,
+        /// An Allow & add on its way to main's helper, then a narrowing of main asked before the
+        /// helper answers (`carry`).
+        carry,
     };
+
+    /// What narrows main under an Allow & add on its way, each in its turn.
+    const Narrowing = enum { host, read, service, answer, disable, mode, rule };
 
     /// Rounds of requests and approvals until no operation has room.
     const rounds: u32 = (limits.operations + limits.links - 1) / limits.links;
@@ -137,7 +146,89 @@ const Pressure = struct {
     /// second sets main up.
     const opening: Pressure = .{ .stage = .open, .left = 2 };
 
-    fn next(p: *Pressure, out: *Action) bool {
+    /// The script of `carry`: what the narrowing takes back is given and applied; two requests
+    /// are held and shown; the first is answered Allow & add, and main is narrowed. A call is
+    /// sent twice, for the first may be the repeat of one whose reply was lost.
+    const carry_steps = 12;
+
+    fn carry(step: u32, by: Narrowing, out: *Action) void {
+        const main_id = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId);
+        const host = text(api.Host, "crates.io");
+        const service: u16 = service_port_pool[1];
+        const extension = text(api.ExtensionId, "ext-0");
+        const first: u8 = scripted_fingerprint + 1 + 2 * @as(u8, @backingInt(by));
+        const nothing: Action = .{ .clock = .{ .advance_ns = 0, .backwards = false, .around = actions.calm } };
+        switch (step) {
+            0, 1 => out.* = switch (by) {
+                .host => call(.{ .network = .{ .allow_host = .{ .computer = main_id, .host = host } } }),
+                .read => call(.{ .network = .{ .read_host = .{ .computer = main_id, .host = host } } }),
+                .service => call(.{ .network = .{ .grant_service = .{ .computer = main_id, .port = service, .name = text(api.ServiceName, "web") } } }),
+                .disable => call(.{ .extensions = .{ .install = .{ .computer = main_id, .id = extension, .shown_digest = @splat(1) } } }),
+                .answer, .mode, .rule => nothing,
+            },
+            2 => out.* = switch (by) {
+                .host, .read, .service, .disable => .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
+                .answer, .mode, .rule => nothing,
+            },
+            // A rule holds it first, then asking alone: only then can it be added.
+            3 => {
+                out.* = heldBy(first, "registry.npmjs.org");
+                switch (by) {
+                    .answer => {},
+                    .host, .read, .service, .disable, .mode, .rule => out.observe.observation.held.rule = text(api.RuleId, "r-carry"),
+                }
+            },
+            4 => out.* = switch (by) {
+                .answer => heldBy(first + 1, "registry.npmjs.org"),
+                .host, .read, .service, .disable, .mode, .rule => heldBy(first, "registry.npmjs.org"),
+            },
+            5 => out.* = .{ .clock = .{ .advance_ns = limits.ask_gather_ns, .backwards = false, .around = actions.calm } },
+            6, 7 => out.* = answerOf(first, .allow_and_add),
+            else => out.* = switch (by) {
+                .host => call(.{ .network = .{ .revoke_host = .{ .computer = main_id, .host = host } } }),
+                .read => call(.{ .network = .{ .unread_host = .{ .computer = main_id, .host = host } } }),
+                .service => call(.{ .network = .{ .revoke_service = .{ .computer = main_id, .port = service } } }),
+                .answer => answerOf(first + 1, .always_deny),
+                .disable => call(.{ .extensions = .{ .disable = .{ .computer = main_id, .id = extension } } }),
+                .mode => call(.{ .network = .{ .set_mode = .{ .computer = main_id, .mode = .closed } } }),
+                .rule => call(.{ .network = .{ .add_rule = .{ .computer = main_id, .rule = .{ .id = text(api.RuleId, "r-carry"), .action = .deny, .host = host, .method = .{}, .path = .{}, .reason = .{} } } } }),
+            },
+        }
+    }
+
+    /// A request of fingerprint `fp` repeated that main's helper holds, to `host`.
+    fn heldBy(fp: u8, host: []const u8) Action {
+        return .{ .observe = .{
+            .observation = .{ .held = .{
+                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
+                .helper_gen = 0,
+                .fingerprint = @splat(fp),
+                .host = text(api.Host, host),
+                .port = 443,
+                .method = text(api.RuleMethod, "GET"),
+                .path = text(api.RulePath, "/simple/"),
+                .body_sha256 = null,
+                .rule_version = 0,
+            } },
+            .around = actions.calm,
+        } };
+    }
+
+    /// An answer to the line of main's ask that holds the request of fingerprint `fp` repeated.
+    /// The world answers it on the ask as it is now.
+    fn answerOf(fp: u8, action: api.AskAction) Action {
+        return call(.{ .network = .{ .answer_ask = .{
+            .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
+            .fingerprint = @splat(fp),
+            .line = 1,
+            .action = action,
+            .revision = 0,
+        } } });
+    }
+
+    /// The next action of the script, or false when none is under way. `turn` counts the rounds
+    /// of pressure, from a number of the seed's.
+    fn next(p: *Pressure, out: *Action, turn: u64) bool {
         switch (p.stage) {
             .idle => return false,
             .drop_being_set_up => out.* = call(.{ .computers = .{ .drop = .{ .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId) } } }),
@@ -176,29 +267,10 @@ const Pressure = struct {
             .request, .overflow_request => out.* = linkRequestOf(p.left, if (p.left % 2 == 0) url else plain_url),
             .late_jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .late_failures => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = if (p.left % 2 == 0) .{ .failed = .failed } else .gave_up, .around = actions.calm } },
-            .ask_held => out.* = .{ .observe = .{
-                .observation = .{ .held = .{
-                    .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
-                    .helper_gen = 0,
-                    .fingerprint = @splat(9),
-                    .host = text(api.Host, "pypi.org"),
-                    .port = 443,
-                    .method = text(api.RuleMethod, "GET"),
-                    .path = text(api.RulePath, "/simple/"),
-                    .body_sha256 = null,
-                    .rule_version = 0,
-                } },
-                .around = actions.calm,
-            } },
+            .ask_held => out.* = heldBy(scripted_fingerprint, "pypi.org"),
             .ask_shown => out.* = .{ .clock = .{ .advance_ns = limits.ask_gather_ns, .backwards = false, .around = actions.calm } },
-            // The world answers the line it picks on the ask as it is now.
-            .ask_answer => out.* = call(.{ .network = .{ .answer_ask = .{
-                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
-                .fingerprint = @splat(9),
-                .line = 1,
-                .action = .allow_once,
-                .revision = 0,
-            } } }),
+            .ask_answer => out.* = answerOf(scripted_fingerprint, .allow_once),
+            .carry => carry(carry_steps - p.left, @fromBackingInt(@intCast(turn % @typeInfo(Narrowing).@"enum".field_names.len)), out),
             .ask_lost => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .gave_up, .around = actions.calm } },
             .jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .clear => out.* = .{ .clock = .{ .advance_ns = 0, .backwards = false, .around = actions.calm } },
@@ -237,10 +309,11 @@ const Pressure = struct {
             .overflow_request => p.* = .{ .stage = .overflow_approve, .left = slack },
             .overflow_approve => p.* = .{ .stage = .late_jump, .left = 1 },
             .late_jump => p.* = .{ .stage = .late_failures, .left = limits.operations },
-            .late_failures => p.* = .{ .stage = .ask_held, .left = 1 },
+            .late_failures => p.* = .{ .stage = .carry, .left = carry_steps },
             .ask_held => p.* = .{ .stage = .ask_shown, .left = 1 },
             .ask_shown => p.* = .{ .stage = .ask_answer, .left = 1 },
             .ask_answer => p.* = .{ .stage = .ask_lost, .left = 1 },
+            .carry => p.* = .{ .stage = .ask_held, .left = 1 },
             .ask_lost => p.* = .{},
         }
     }
@@ -277,12 +350,14 @@ pub const Gen = struct {
     clients: u8,
     step: u64 = 0,
     pressure: Pressure = .{},
+    /// The rounds of pressure started, from the seed.
+    turn: u64 = 0,
     /// The computer the last control or restore named, when a drop of it comes next: the drop
     /// then meets its computer while that call's operation is under way.
     chase: ?ids.ComputerId = null,
 
     pub fn init(seed: u64, clients: usize) Gen {
-        return .{ .prng = .init(seed), .clients = @intCast(@min(clients, std.math.maxInt(u8))), .pressure = Pressure.opening };
+        return .{ .prng = .init(seed), .clients = @intCast(@min(clients, std.math.maxInt(u8))), .pressure = Pressure.opening, .turn = seed % 1024 };
     }
 
     /// The next action of the history.
@@ -301,8 +376,11 @@ pub const Gen = struct {
             out.* = .{ .follow = .{ .client = 0, .wake = true, .cut_after = 0 } };
             return;
         }
-        if (step % pressure_period == pressure_first) g.pressure.start();
-        if (g.pressure.next(out)) return;
+        if (step % pressure_period == pressure_first) {
+            g.pressure.start();
+            g.turn += 1;
+        }
+        if (g.pressure.next(out, g.turn)) return;
 
         var roll = r.uintLessThan(u32, weights_sum);
         inline for (@typeInfo(actions.Kind).@"enum".field_names) |name| {
@@ -876,7 +954,7 @@ test "pressure fills the links, leaves some past their time and asks for one ope
     var ticks: usize = 0;
     var settles: usize = 0;
     var steps: usize = 0;
-    while (p.next(action)) : (steps += 1) {
+    while (p.next(action, 0)) : (steps += 1) {
         try testing.expect(steps < 100_000);
         switch (action.*) {
             .observe => requests += 1,
