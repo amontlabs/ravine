@@ -158,7 +158,7 @@ struct JumpToPalette: View {
     }
 
     private func confirmation(_ asking: DestructiveConfirmation) -> some View {
-        let name = store.projection?.computer(asking.computer)?.name ?? "computer #\(asking.computer)"
+        let name = store.computerName(asking.computer) ?? "computer #\(asking.computer)"
         return VStack(alignment: .leading, spacing: 10) {
             Text(verbatim: "\(asking.kind.title) \(name)?")
                 .font(.ravine(.body, weight: .semibold))

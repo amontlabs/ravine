@@ -342,9 +342,7 @@ private struct HistoryRow: View {
     }
 
     private func inlineRestoreConfirm(computerId: UInt64, checkpointId: UInt64, revert: HistoryRevertAction) -> some View {
-        let name = store.projection?.computer(computerId)?.name
-            ?? store.observedComputerNames[computerId]
-            ?? "computer #\(computerId)"
+        let name = store.computerName(computerId) ?? "computer #\(computerId)"
         let busy = store.actions[revert.action.key] != nil
         let held = store.computerIsHeld(computerId)
         let sent = store.sent(restoreMine)
@@ -415,7 +413,7 @@ private struct HistoryRow: View {
     @ViewBuilder private var computerColumn: some View {
         if let id = entry.computer {
             let present = store.projection?.computer(id)
-            let name = present?.name ?? store.observedComputerNames[id] ?? store.historyComputerNames[id] ?? "Computer #\(id)"
+            let name = store.historyName(id)
             if present != nil {
                 Text(verbatim: name)
                     .font(RavineFonts.font(size: 12.5, weight: .medium))

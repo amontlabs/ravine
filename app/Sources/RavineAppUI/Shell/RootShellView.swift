@@ -47,9 +47,10 @@ extension RavineStore {
         }
     }
 
-    /// The name of a computer the engine's state holds or held in this history.
+    /// The name of a computer the engine's state holds or held in this history, also of one dropped
+    /// before the app started, which only the record names.
     func computerName(_ id: UInt64) -> String? {
-        projection?.computer(id)?.name ?? observedComputerNames[id]
+        projection?.computer(id)?.name ?? observedComputerNames[id] ?? historyComputerNames[id]
     }
 }
 

@@ -338,7 +338,7 @@ extension RavineStore {
     func recordName(_ scope: RecordScope) -> String {
         switch scope {
         case .engine: "engine"
-        case .computer(let id): observedComputerNames[id] ?? projection?.computer(id)?.name ?? "computer-\(id)"
+        case .computer(let id): computerName(id) ?? "computer #\(id)"
         }
     }
 }

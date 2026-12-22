@@ -51,6 +51,9 @@ import Testing
         #expect(choices.map(\.id).contains(kept))
         #expect(choices.first { $0.id == gone } == HistoryFilterComputer(id: gone, name: "old-box", state: nil))
         #expect(Set(choices.map(\.id)).count == choices.count, "each computer once")
+        // The record, the spine and the notices call it as History does.
+        #expect(h.store.computerName(gone) == "old-box" && h.store.recordName(.computer(gone)) == "old-box")
+        #expect(h.store.recordName(.computer(99)) == "computer #99")
         await h.stop()
     }
 }

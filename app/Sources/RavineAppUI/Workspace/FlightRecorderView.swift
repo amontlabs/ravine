@@ -1708,7 +1708,7 @@ struct RecorderModel: Sendable {
     private nonisolated static func scopeName(_ scope: RecordScope) -> String {
         switch scope {
         case .engine: "engine"
-        case .computer(let id): "computer-\(id)"
+        case .computer(let id): "computer #\(id)"
         }
     }
 

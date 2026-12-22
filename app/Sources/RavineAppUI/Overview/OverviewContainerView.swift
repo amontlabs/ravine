@@ -871,7 +871,7 @@ struct HistoryFilterComputer: Identifiable, Hashable {
 extension RavineStore {
     /// The name History gives a computer, one dropped too.
     func historyName(_ id: UInt64) -> String {
-        projection?.computer(id)?.name ?? observedComputerNames[id] ?? historyComputerNames[id] ?? "Computer #\(id)"
+        computerName(id) ?? "Computer #\(id)"
     }
 
     /// The computers History can be narrowed to: those there are, in the order of their tabs,
@@ -885,8 +885,7 @@ extension RavineStore {
         var gone = Set(observedComputerNames.keys)
         gone.formUnion(historyEntries.compactMap(\.computer))
         list += gone.filter { byId[$0] == nil && !listed.contains($0) }.sorted().map { id in
-            HistoryFilterComputer(
-                id: id, name: observedComputerNames[id] ?? historyComputerNames[id] ?? "Computer #\(id)", state: nil)
+            HistoryFilterComputer(id: id, name: historyName(id), state: nil)
         }
         return list
     }

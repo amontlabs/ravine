@@ -780,7 +780,7 @@ private enum SpineModelBuilder {
                 startNs = max(segments.last?.startNs ?? candidate, candidate)
             }
 
-            let segName = store.computerName(cid) ?? "computer \(cid)"
+            let segName = store.computerName(cid) ?? "computer #\(cid)"
             segments.append(OpticalSpineSegment(
                 computerId: cid, name: segName, startNs: startNs, endNs: endNs, isOwn: isOwn))
 
