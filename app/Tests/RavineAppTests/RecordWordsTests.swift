@@ -464,6 +464,31 @@ import Testing
         #expect(Set(requests.map(\.id)).count == 2)
     }
 
+    /// The recorder can open a new count while the helper goes on, and the helper's calls go on with
+    /// it: a request under one count and its reply under the next are one call.
+    @MainActor
+    @Test func aNewCountDoesNotSplitACall() throws {
+        func mark(_ count: Int, process: UInt64, seq: UInt64) -> RecordLine {
+            Self.line("mark", [
+                "mark": "count_open", "count": ["id": count, "source": ["outside": "boundary"]], "process": process, "source_version": 1,
+            ], seq: seq, outside: "recorder")
+        }
+        func fact(_ text: String, seq: UInt64, count: Int, side: String = "reply") -> RecordLine {
+            Self.line("model_call", ["id": 7, "request": 1, "side": side, "fact": text, "count": ["id": count, "n": 1]], seq: seq, outside: "boundary")
+        }
+        func models(_ lines: [RecordLine]) -> [[String?]] {
+            Self.conversations(lines).flatMap(\.requests).map { [$0.model, $0.tokensOut.map(String.init), $0.requestText] }
+        }
+        let asked = fact("model_asked=gpt-6", seq: 2, count: 3, side: "request"), answered = fact("tokens.output=12", seq: 5, count: 4)
+        let starting = Self.line("computer_state", ["computer_id": 1, "state": "starting"], seq: 3)
+        #expect(models([mark(3, process: 77, seq: 1), asked, mark(4, process: 77, seq: 4), answered]) == [["gpt-6", "12", "7·1"]])
+        #expect(models([mark(3, process: 77, seq: 1), asked, mark(4, process: 79, seq: 4), answered]).count == 2, "another run of the helper")
+        // The mark of the oldest count can be past what the app holds: its run is that of the next
+        // count, unless the computer started between them.
+        #expect(models([asked, mark(4, process: 77, seq: 4), answered]) == [["gpt-6", "12", "7·1"]])
+        #expect(models([asked, starting, mark(4, process: 77, seq: 4), answered]).count == 2)
+    }
+
     // MARK: Reports
 
     /// A program inside can report a model call of any model: it is not among what Ravine saw.

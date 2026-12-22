@@ -578,6 +578,7 @@ final class WorkspaceLensCountCache {
         if cachedKey == key { return cachedCounts }
 
         let lines = span.receiptLines
+        let runs = HelperRuns(lines)
         var paths = Set<String>()
         var hosts = Set<String>()
         var calls = Set<TrafficCallKey>()
@@ -593,7 +594,7 @@ final class WorkspaceLensCountCache {
                     hosts.insert(host)
                 }
             case .modelCall, .toolCall:
-                if let call = TrafficCallKey(line) { calls.insert(call) } else { callsWithoutKey += 1 }
+                if let call = TrafficCallKey(line, in: runs) { calls.insert(call) } else { callsWithoutKey += 1 }
             default:
                 break
             }

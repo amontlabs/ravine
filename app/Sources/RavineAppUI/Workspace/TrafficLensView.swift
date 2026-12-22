@@ -332,21 +332,71 @@ enum TrafficFactParser {
     }
 }
 
+/// Which run of the helper of a computer wrote each line. A run numbers its connections from one, and
+/// says a number of its own in the mark that opens each count of its lines: the recorder can open
+/// several for one run.
+struct HelperRuns: Sendable {
+    private struct Scope: Sendable {
+        /// The run of each count whose mark is held.
+        var ofCount: [String: String] = [:]
+        /// The run that was going when the lines held begin: that of the first mark, unless the
+        /// computer started before it.
+        var first: String?
+        var started = false
+    }
+
+    private var scopes: [RecordScope: Scope] = [:]
+
+    /// `lines` come oldest first.
+    init(_ lines: [RecordLine]) {
+        for line in lines where line.is == .fact {
+            switch line.kind {
+            case .mark:
+                guard line.fields["mark"]?.stringValue == "count_open", let count = Self.count(of: line),
+                      let run = line.fields["process"].map(WorkspaceRecordText.scalar)
+                else { continue }
+                var scope = scopes[line.computer, default: Scope()]
+                scope.ofCount[count] = run
+                if !scope.started, scope.first == nil { scope.first = run }
+                scopes[line.computer] = scope
+            case .event(.computerState):
+                switch line.fields["state"]?.stringValue {
+                case "setting_up", "starting", "restoring", "stopped": scopes[line.computer, default: Scope()].started = true
+                default: break
+                }
+            default: break
+            }
+        }
+    }
+
+    private static func count(of line: RecordLine) -> String? {
+        guard case .object(let count)? = line.fields["count"] else { return nil }
+        return count["id"].map(WorkspaceRecordText.scalar)
+    }
+
+    /// The run that wrote `line`; nil for one of an older record, which holds no count.
+    func run(of line: RecordLine) -> String? {
+        guard let count = Self.count(of: line) else { return nil }
+        let scope = scopes[line.computer]
+        return scope?.ofCount[count] ?? scope?.first ?? "count \(count)"
+    }
+}
+
 /// The call a line is about, on its computer: the request a connection numbers, since each
 /// connection counts its own from one. Lines that name no connection name their conversation.
 struct TrafficCallKey: Hashable {
-    /// A connection of a computer. Its number begins again at one each time the computer starts,
-    /// and so does the count of lines it is written in, which has a number of its own.
+    /// A connection of a computer. Its number begins again at one each time the computer starts, and
+    /// with it a new run of the helper.
     struct Connection: Hashable {
         let scope: RecordScope
-        let count: String?
+        let run: String?
         let number: String
 
-        init?(_ line: RecordLine) {
+        init?(_ line: RecordLine, in runs: HelperRuns) {
             guard let id = line.fields["id"] else { return nil }
             scope = line.computer
             number = WorkspaceRecordText.scalar(id)
-            count = if case .object(let count)? = line.fields["count"] { count["id"].map(WorkspaceRecordText.scalar) } else { nil }
+            run = runs.run(of: line)
         }
     }
 
@@ -355,11 +405,11 @@ struct TrafficCallKey: Hashable {
     let conversation: String?
     let request: String
 
-    init?(_ line: RecordLine) {
+    init?(_ line: RecordLine, in runs: HelperRuns) {
         guard let request = TrafficFactParser.requestIndex(in: line.fields) else { return nil }
         scope = line.computer
         self.request = request
-        connection = Connection(line)
+        connection = Connection(line, in: runs)
         conversation = connection == nil ? TrafficFactParser.conversation(in: line.fields) : nil
     }
 
@@ -406,6 +456,7 @@ struct TrafficConversation: Identifiable {
             var requests: [TrafficRequestEntry] = []
         }
 
+        let runs = HelperRuns(lines)
         // What a program inside reports of its own calls is not something Ravine saw: it is in the
         // Record lens, marked as a report.
         let lines = lines.filter { $0.is == .fact }
@@ -415,16 +466,16 @@ struct TrafficConversation: Identifiable {
         for line in lines {
             switch line.kind {
             case .modelCall, .toolCall:
-                if let key = TrafficCallKey(line), let name = TrafficFactParser.conversation(in: line.fields) {
+                if let key = TrafficCallKey(line, in: runs), let name = TrafficFactParser.conversation(in: line.fields) {
                     conversations[key] = name
                 }
             case .reply:
-                if let key = TrafficCallKey(line), let status = line.fields["status"] {
+                if let key = TrafficCallKey(line, in: runs), let status = line.fields["status"] {
                     statuses[key] = WorkspaceRecordText.scalar(status)
                 }
                 fallthrough
             case .hostReached, .request:
-                if let connection = TrafficCallKey.Connection(line), let host = line.fields["host"]?.stringValue, !host.isEmpty {
+                if let connection = TrafficCallKey.Connection(line, in: runs), let host = line.fields["host"]?.stringValue, !host.isEmpty {
                     hosts[connection] = host
                 }
             default: break
@@ -435,7 +486,7 @@ struct TrafficConversation: Identifiable {
         var indexByCall: [TrafficCallKey: Int] = [:]
         for (order, line) in lines.enumerated() where line.kind == .modelCall || line.kind == .toolCall {
             let f = line.fields
-            let key = TrafficCallKey(line)
+            let key = TrafficCallKey(line, in: runs)
             let at: Int
             if let known = key.flatMap({ indexByCall[$0] }) {
                 at = known

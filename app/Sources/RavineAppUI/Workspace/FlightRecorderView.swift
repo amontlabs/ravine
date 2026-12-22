@@ -1397,12 +1397,14 @@ struct RecorderModel: Sendable {
     let key: RecorderKey?
     /// Every row worked out for the lines of the last build, by its line, whether or not the pill and search show it: the next build takes a line whose text has not changed from here instead of working it out again.
     let built: [RecordLineID: DisplayRow]
+    /// Which run of the helper wrote each line of the window, whether or not it shows.
+    let helperRuns: HelperRuns
 
     static let empty = RecorderModel(
         rows: [], entries: [], entryIndexByID: [:], index: LatestFirstRecordIndex(lines: []),
         revision: LatestFirstRevision(generation: 0, end: 0),
         entriesRevision: LatestFirstRevision(generation: 0, end: 0),
-        counts: [:], totalInWindow: 0, version: 0, key: nil, built: [:])
+        counts: [:], totalInWindow: 0, version: 0, key: nil, built: [:], helperRuns: HelperRuns([]))
 
     func row(_ id: RecordLineID) -> DisplayRow? {
         displayRow(id).map { row(atDisplay: $0) }
@@ -1697,7 +1699,7 @@ struct RecorderModel: Sendable {
             rows: rows, entries: entries, entryIndexByID: entryIndexByID, index: index,
             revision: LatestFirstRevision(generation: version, end: rows.count),
             entriesRevision: LatestFirstRevision(generation: version, end: entries.count),
-            counts: counts, totalInWindow: lines.count, version: version, key: key, built: built)
+            counts: counts, totalInWindow: lines.count, version: version, key: key, built: built, helperRuns: HelperRuns(lines))
         model.revision = model.revision(after: previous, index: index, version: version)
         let rowsReused = model.revision.generation == previous.revision.generation
         model.entriesRevision = model.entriesRevision(after: previous, version: version, rowsReusedGeneration: rowsReused)
@@ -1918,7 +1920,7 @@ private struct RecordInspector: View {
         }
 
         let siblings = sameRequestSiblings(for: item)
-        if !siblings.isEmpty, let call = TrafficCallKey(line) {
+        if !siblings.isEmpty, let call = TrafficCallKey(line, in: model.helperRuns) {
             VStack(alignment: .leading, spacing: 8) {
                 WorkbenchSectionTitle(title: "Same request", detail: call.conversation.map { "\($0) · \(call.request)" } ?? call.text)
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -2073,7 +2075,7 @@ private struct RecordInspector: View {
     private func sameRequestSiblings(for item: RecorderModel.DisplayRow) -> [RecorderModel.DisplayRow] {
         let line = item.line
         guard line.kind == .modelCall || line.kind == .toolCall,
-              let call = TrafficCallKey(line)
+              let call = TrafficCallKey(line, in: model.helperRuns)
         else { return [] }
         guard let displayIdx = model.displayRow(item.id) else { return [] }
         let storageIdx = LatestFirstIndex.storageIndex(forDisplayRow: displayIdx, count: model.rows.count, base: 0)
@@ -2084,7 +2086,7 @@ private struct RecordInspector: View {
             let candidate = model.rows[idx]
             guard candidate.id.scope == item.id.scope,
                   candidate.line.kind == .modelCall || candidate.line.kind == .toolCall,
-                  TrafficCallKey(candidate.line) == call
+                  TrafficCallKey(candidate.line, in: model.helperRuns) == call
             else { continue }
             found.append(candidate)
         }
