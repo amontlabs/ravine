@@ -132,7 +132,6 @@ final class ApertureNSView: NSView {
     nonisolated(unsafe) private var openTask: Task<Void, Never>?
     nonisolated(unsafe) private var closeTask: Task<Void, Never>?
     private var previewPanel: NSPanel?
-    private var popoverController: NSHostingController<AnyView>?
     private var popoverBox: AperturePopoverBox?
     nonisolated(unsafe) private var dismissMonitor: Any?
     private var isPinned = false
@@ -222,7 +221,7 @@ final class ApertureNSView: NSView {
         stopLink()
         openTask?.cancel()
         closeTask?.cancel()
-        closePreview(destroy: true)
+        closePreview()
         popoverBox = nil
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
@@ -483,7 +482,9 @@ final class ApertureNSView: NSView {
 
     private static let previewShadowBleed: CGFloat = 18
 
-    private func closePreview(destroy: Bool = false) {
+    /// Takes the preview off the screen and lets its views go: what the pointer was on in it is
+    /// their state, and the next preview starts with nothing pointed at.
+    private func closePreview() {
         isPinned = false
         closeTask?.cancel()
         closeTask = nil
@@ -494,17 +495,14 @@ final class ApertureNSView: NSView {
         if let panel = previewPanel {
             panel.parent?.removeChildWindow(panel)
             panel.orderOut(nil)
-            if destroy {
-                panel.close()
-                previewPanel = nil
-                popoverController = nil
-            }
+            panel.close()
+            previewPanel = nil
         }
     }
 
     /// Presents the 96pt chamber preview as a borderless child `NSPanel` clamped strictly inside
-    /// the parent window's bounds (`placeMenu` in `design/workbench/index.html:3019-3027`),
-    /// reusing one `NSHostingController` across hovers so opening a preview allocates no view tree.
+    /// the parent window's bounds (`placeMenu` in `design/workbench/index.html:3019-3027`), so it
+    /// never spills past the window's left edge or above its top edge.
     private func showPopover(pinned: Bool) {
         guard let model, let window else { return }
         isPinned = pinned
@@ -517,53 +515,40 @@ final class ApertureNSView: NSView {
             positionPreviewPanel(existing, in: window)
             return
         }
+        closePreview()
+        isPinned = pinned
 
         let bleed = Self.previewShadowBleed
-        let controller: NSHostingController<AnyView>
-        if let existing = popoverController {
-            controller = existing
-        } else {
-            let content = AperturePopoverContent(
-                box: box,
-                onJumpToLine: { [weak self] seq in
-                    self?.closePreview()
-                    self?.onJumpToLine?(seq)
-                },
-                onFilterKind: { [weak self] kind in
-                    self?.closePreview()
-                    self?.onFilterKind?(kind)
-                },
-                onPointerInside: { [weak self] inside in
-                    if inside { self?.cancelClose() } else { self?.scheduleClose() }
-                })
-                .padding(bleed)
-            let created = NSHostingController(rootView: AnyView(content))
-            popoverController = created
-            controller = created
-        }
+        let host = NSHostingView(rootView: AperturePopoverContent(
+            box: box,
+            onJumpToLine: { [weak self] seq in
+                self?.closePreview()
+                self?.onJumpToLine?(seq)
+            },
+            onFilterKind: { [weak self] kind in
+                self?.closePreview()
+                self?.onFilterKind?(kind)
+            },
+            onPointerInside: { [weak self] inside in
+                if inside { self?.cancelClose() } else { self?.scheduleClose() }
+            })
+            .padding(bleed))
+        let fit = host.fittingSize
+        host.frame = NSRect(origin: .zero, size: fit)
 
-        let fit = controller.view.fittingSize
-        controller.view.frame = NSRect(origin: .zero, size: fit)
-
-        let panel: NSPanel
-        if let existing = previewPanel {
-            panel = existing
-        } else {
-            let created = NSPanel(
-                contentRect: NSRect(origin: .zero, size: fit),
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false)
-            created.isOpaque = false
-            created.backgroundColor = .clear
-            created.hasShadow = false
-            created.isReleasedWhenClosed = false
-            created.hidesOnDeactivate = true
-            created.contentViewController = controller
-            created.setAccessibilityIdentifier("ravine.aperture.preview")
-            previewPanel = created
-            panel = created
-        }
+        let panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: fit),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = true
+        panel.contentView = host
+        panel.setAccessibilityIdentifier("ravine.aperture.preview")
+        previewPanel = panel
         panel.level = window.level
         positionPreviewPanel(panel, in: window)
         window.addChildWindow(panel, ordered: .above)
