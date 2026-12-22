@@ -86,6 +86,14 @@ import Testing
         #expect(dropped(45, "n") && dropped(12, "q", [.command, .option]) && dropped(13, "w"), "the app's")
         #expect(!dropped(8, "c"), "a command of the menus that is done to the page")
         #expect(!dropped(45, "n", held: false) && !dropped(45, "n", []))
+        // A letter with Shift is another key, unless a menu asks for it so.
+        item("P", .command, #selector(NSObject.isProxy), to: target)
+        item("r", [.command, .shift], #selector(NSObject.isProxy), to: target)
+        item("+", .command, #selector(NSObject.isProxy), to: target)
+        #expect(!dropped(45, "n", [.command, .shift]) && !dropped(35, "p") && !dropped(15, "r"), "the page's")
+        #expect(dropped(35, "p", [.command, .shift]) && dropped(15, "r", [.command, .shift]), "the app's")
+        #expect(dropped(24, "+", [.command, .shift]) && dropped(24, "+"), "a sign some keyboards type with Shift")
+        #expect(dropped(45, "n", [.command, .capsLock]))
     }
 
     /// The monitor of a window gives its shortcuts no repeat that acts, and lets none on to a button.

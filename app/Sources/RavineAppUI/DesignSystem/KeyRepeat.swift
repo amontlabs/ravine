@@ -84,9 +84,14 @@ enum KeyRepeat {
     @MainActor
     private static func isKey(_ press: Press, of item: NSMenuItem) -> Bool {
         let key = item.keyEquivalent.lowercased()
-        let held: NSEvent.ModifierFlags = [.command, .option, .control]
-        return !key.isEmpty && (key == press.characters || key == press.unmodified)
-            && press.modifiers.intersection(held) == item.keyEquivalentModifierMask.intersection(held)
+        guard !key.isEmpty, key == press.characters || key == press.unmodified else { return false }
+        // A letter with Shift is another key than the letter, and a menu can say it with a capital.
+        // Any other sign may need Shift to be typed at all, on one keyboard and not on another.
+        let isLetter = key != key.uppercased()
+        var asked = item.keyEquivalentModifierMask
+        if isLetter, item.keyEquivalent != key { asked.insert(.shift) }
+        let compared: NSEvent.ModifierFlags = isLetter ? [.command, .option, .control, .shift] : [.command, .option, .control]
+        return press.modifiers.intersection(compared) == asked.intersection(compared)
     }
 
     @MainActor
