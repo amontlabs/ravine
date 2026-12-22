@@ -249,7 +249,7 @@ enum RecordLineWords {
             case "not_found": return "Looked up \(name: name): no such name"
             case "empty": return "Looked up \(name: name): no address"
             case "failed": return "Lookup of \(name: name) failed"
-            case "placeholder": return "Looked up \(name: name), which waits for your answer"
+            case "placeholder": return "Looked up \(name: name): on no list, a connection to it will ask you"
             default: return nil
             }
         case .handshakeFailed:

@@ -367,6 +367,7 @@ import Testing
             Self.words("lookup", ["name": name, "type": 0, "answer": answer], outside: "boundary")
         }
         #expect(lookup("", "malformed") == "A lookup that does not read")
+        #expect(lookup("a.example", "placeholder") == "Looked up a.example: on no list, a connection to it will ask you")
     }
 
     /// The inspector shows the fact a line holds, not only the side it was read on.
