@@ -1382,3 +1382,26 @@ test "a file mapped to be written and synced with no change is no lie: a mapping
     _ = try r.m.decide();
     try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
 }
+
+test "a file made in a directory the disk source forgot is a gap, not a hidden act" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 5, .ino = 60 } });
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 92, .gen = 1, .dev = 7, .tid = 5, .aux = 60, .text = "here" });
+    // Its inode is said, with no name, and the directory's own change.
+    var made = fileFact(.create, 92, 4);
+    made.metadata = true;
+    r.b.onDiskEvent(ev(5, made));
+    var dir = fileFact(.change, 60, 4);
+    dir.what.mtime = true;
+    dir.metadata = true;
+    r.b.onDiskEvent(ev(5, dir));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(0).?);
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(1).?);
+}

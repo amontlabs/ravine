@@ -1359,14 +1359,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const result: Fold = if (settled) switch (self.said[j]) {
                 .matched => .matched,
                 .mismatch => .mismatch,
-                // It came too late to be held against anything: who made it is a gap already.
-                .none => |why| if (why == .kernel_gap) .kernel_gap else if (why == .nothing_to_compare) .matched else .cancelled_out,
+                .none => |why| switch (why) {
+                    .kernel_gap, .disk_gap => .kernel_gap,
+                    // Of a file nothing is known of, or come too late to be held against anything:
+                    // who made that one is a gap already.
+                    .nothing_to_compare => .nothing,
+                    .cancelled_out, .not_read_from_outside, .not_committed, .count_closed => .cancelled_out,
+                },
             } else try self.fold(r.count, r.body.file().?, tid, below);
             switch (result) {
                 .matched, .nothing => self.account(sum, j),
                 // The report lost could be another run's, of the same act.
                 .kernel_gap => sum.gap = true,
-                .mismatch, .cancelled_out => {},
+                .mismatch => if (self.isNameHidden(r)) {
+                    sum.gap = true;
+                },
+                .cancelled_out => {},
             }
         }
 
@@ -1501,7 +1509,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 switch (try self.fold(f.count, nm.file, c, f.mark)) {
                     .matched, .cancelled_out, .nothing => self.account(sum, j),
                     .kernel_gap => sum.gap = true,
-                    .mismatch => {},
+                    .mismatch => if (self.isNameHidden(r)) {
+                        sum.gap = true;
+                    },
                 }
             }
             if (sum.any or sum.gap) return;
@@ -2105,7 +2115,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (self.taken_facts == 0) return;
             // Connections stay a while: the device may report a packet of one again.
             var connections: u32 = 0;
-            for (self.facts[0..self.taken_facts]) |*f| connections += @intFromBool(f.body == .connection and f.count == self.current);
+            for (self.facts[0..self.taken_facts]) |*f| switch (f.body) {
+                .connection => |*k| connections += @intFromBool(f.count == self.current and k.hasKey()),
+                .file, .left_out => {},
+            };
             const spare = connections -| size.facts / 16;
             var dropped: u32 = 0;
             var to: u32 = 0;
@@ -2114,7 +2127,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const f = &self.facts[i];
                 const stays = i >= self.taken_facts or (f.count == self.current and switch (f.body) {
                     .file => f.commit > self.settled[f.count],
-                    .connection => blk: {
+                    .connection => |*k| blk: {
+                        if (!k.hasKey()) break :blk false;
                         if (dropped == spare) break :blk true;
                         dropped += 1;
                         break :blk false;
