@@ -245,7 +245,7 @@ test "Git worktrees, configs, global excludes, symlink climbs and env roots run 
                 try testing.expectEqual([7]bool{ false, false, false, false, false, true, false }, left);
             }
             // `include.path`: relative to the including file's folder, or from `~/`; an include's own
-            // includes from its folder. `includeIf` is not read.
+            // includes from its folder. No condition of a repository holds outside one.
             {
                 const home = try tmp.mkdir("h3");
                 _ = try tmp.mkdir("h3/cfg");
@@ -834,5 +834,105 @@ test "files imported: a .git counts only when its HEAD is one Git takes" {
             try testing.expectEqual(own, walked.holds("SECRET-FILE"));
             try testing.expect(walked.holds("KEPT-FILE"));
         }
+    }
+}
+
+test "files imported: the excludes files a config names in every way Git reads are in force" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    _ = try tmp.mkdir("home/.config");
+    _ = try tmp.mkdir("home/.config/git");
+    _ = try tmp.writeFile("home/.config/git/ignore", "default.txt\n");
+    // The user's own config, read for each repository: `secret.txt` is ignored where a condition
+    // holds, `personal.txt` everywhere else.
+    const mine = "[core]\n\texcludesFile = ~/personal\n";
+    _ = try tmp.writeFile("home/personal", "personal.txt\n");
+    _ = try tmp.writeFile("home/work", "secret.txt\n");
+    _ = try tmp.writeFile("home/work.cfg", "[core]\n\texcludesFile = ~/work\n");
+    // `own` is the repository's config beside what `git init` wrote, `in` its folder below the
+    // test's.
+    const Case = struct { user: []const u8 = mine, own: []const u8 = "", worktree: ?[]const u8 = null, in: []const u8 = "", secret: bool };
+    const cases = [_]Case{
+        .{ .own = "[core]\n\texcludesFile = :(optional)rules\n", .secret = true },
+        .{ .own = "[core]\n\texcludesFile = :(optional)~/personal\n", .secret = false },
+        // One that is optional and not there leaves Git its default file.
+        .{ .own = "[core]\n\texcludesFile = rules\n\texcludesFile = :(optional)~/none\n", .secret = false },
+        .{ .own = "[extensions]\n\tworktreeConfig = true\n", .worktree = "[core]\n\texcludesFile = rules\n", .secret = true },
+        // Its own config of a worktree counts for nothing until the repository says so.
+        .{ .own = "[core]\n\texcludesFile = rules\n", .worktree = "[core]\n\texcludesFile = /dev/null\n", .secret = true },
+        .{ .own = "[extensions]\n\tworktreeConfig = no\n[core]\n\texcludesFile = rules\n", .worktree = "[core]\n\texcludesFile = /dev/null\n", .secret = true },
+        .{ .own = "[includeIf \"gitdir:/\"]\n\tpath = more\n", .secret = true },
+        .{ .own = "[includeIf \"gitdir:./\"]\n\tpath = more\n", .secret = false },
+        .{ .own = "[includeIf \"gitdir:/elsewhere/\"]\n\tpath = more\n", .secret = false },
+        .{ .own = "[includeIf \"onbranch:tr*\"]\n\tpath = more\n", .secret = true },
+        .{ .own = "[includeIf \"onbranch:main\"]\n\tpath = more\n", .secret = false },
+        .{ .own = "[includeIf \"nothing:known\"]\n\tpath = more\n", .secret = false },
+        .{ .own = "[remote \"o\"]\n\turl = https://h/x\n[includeIf \"hasconfig:remote.*.url:https://h/**\"]\n\tpath = more\n", .secret = true },
+        .{ .user = mine ++ "[includeIf \"gitdir:**/clients/**\"]\n\tpath = work.cfg\n", .in = "clients/", .secret = true },
+        .{ .user = mine ++ "[includeIf \"gitdir:clients/\"]\n\tpath = work.cfg\n", .in = "clients/", .secret = true },
+        .{ .user = mine ++ "[includeIf \"gitdir/i:CLIENTS/\"]\n\tpath = work.cfg\n", .in = "clients/", .secret = true },
+        .{ .user = mine ++ "[includeIf \"gitdir:clients/\"]\n\tpath = work.cfg\n", .secret = false },
+        .{ .user = mine ++ "[includeIf \"gitdir:~/\"]\n\tpath = work.cfg\n", .in = "home/", .secret = true },
+        .{ .user = mine ++ "[includeIf \"gitdir:./\"]\n\tpath = work.cfg\n", .in = "home/", .secret = true },
+        .{ .user = mine ++ "[includeIf \"gitdir:./other/\"]\n\tpath = work.cfg\n", .in = "home/", .secret = false },
+        .{ .user = mine ++ "[includeIf \"onbranch:trunk\"]\n\tpath = work.cfg\n", .secret = true },
+        // A path without a folder is read from the top of the repository, in the user's too.
+        .{ .user = "[core]\n\texcludesFile = rules\n", .secret = true },
+    };
+    _ = try tmp.mkdir("clients");
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "{s}r{d}", .{ case.in, i });
+        const repo = try tmp.mkdir(rel);
+        _ = try tmp.writeFile("home/.gitconfig", case.user);
+        try fixture.expectRun(&.{ "git", "init", "-q", "-b", "trunk", repo });
+        const had = try tmp.readFile(a, rel, ".git/config");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.git/config", .{rel}), try std.mem.concat(a, u8, &.{ had, case.own }));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.git/more", .{rel}), "[core]\n\texcludesFile = rules\n");
+        if (case.worktree) |text| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.git/config.worktree", .{rel}), text);
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/rules", .{rel}), "secret.txt\n");
+        for ([_][]const u8{ "secret.txt", "personal.txt", "default.txt", "keep.txt" }, 0..) |file, n| {
+            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file }), try std.fmt.allocPrint(a, "ID-{d}.", .{n}));
+        }
+        errdefer std.debug.print("case {d}\n", .{i});
+        const said = try fixture.run(a, &.{ "git", "-C", repo, "check-ignore", "-q", "secret.txt" }, "", home);
+        try testing.expectEqual(@as(u8, if (case.secret) 0 else 1), said.code);
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        try testing.expect(walked.holds("ID-3."));
+    }
+}
+
+test "files imported: a pattern's case counts as the repository's config says, whatever the disk" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const cases = [_]struct { patterns: []const u8, setting: ?[]const u8, ignored: bool }{
+        // A repository made on Linux says nothing of case, and Git then tells it apart.
+        .{ .patterns = "*.txt\n!KEY.txt\n", .setting = null, .ignored = true },
+        .{ .patterns = "*.txt\n!KEY.txt\n", .setting = "false", .ignored = true },
+        .{ .patterns = "*.txt\n!KEY.txt\n", .setting = "true", .ignored = false },
+        .{ .patterns = "KEY.txt\n", .setting = "true", .ignored = true },
+        .{ .patterns = "KEY.txt\n", .setting = "yes", .ignored = true },
+        .{ .patterns = "KEY.txt\n", .setting = "false", .ignored = false },
+    };
+    for (cases, 0..) |case, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        _ = try fixture.run(a, &.{ "git", "-C", repo, "config", "--unset", "core.ignorecase" }, "", home);
+        if (case.setting) |value| try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.ignorecase", value });
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{rel}), case.patterns);
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/key.txt", .{rel}), "ID-1.");
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqual(case.ignored, try gitIgnores(repo, "key.txt"));
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        // What the config says outright is all that counts.
+        if (case.setting != null) try testing.expectEqual(!case.ignored, walked.holds("ID-1."));
     }
 }
