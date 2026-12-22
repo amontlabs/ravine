@@ -93,10 +93,11 @@ struct SpineAxis: Equatable, Sendable {
 
     func time(at x: CGFloat) -> Int64 {
         let delta = Double((x - Self.padLeft) / usable) * span
-        if delta >= 0 {
-            return t0 &+ Int64(min(delta, Double(Int64.max - t0)).rounded())
-        }
-        return t0 &- Int64(min(-delta, Double(UInt64(bitPattern: t0 &- Int64.min))).rounded())
+        // From any moment, the first and last ones an `Int64` holds are up to 2^64 away.
+        let room = UInt64(bitPattern: delta >= 0 ? Int64.max &- t0 : t0 &- Int64.min)
+        let way = abs(delta)
+        let steps = Int64(bitPattern: way >= Double(room) ? room : UInt64(way.rounded()))
+        return delta >= 0 ? t0 &+ steps : t0 &- steps
     }
 
     /// The moment under `x`, held between the start and the end.

@@ -787,7 +787,7 @@ import Testing
     }
 
     /// How many opaque pixels of `image` are within a few steps of `swatch`.
-    static func pixels(in image: CGImage, near swatch: Swatch) -> Int {
+    static func pixels(in image: CGImage, near swatch: Swatch, alphaOver leastAlpha: Int = 200) -> Int {
         let width = image.width, height = image.height
         var data = [UInt8](repeating: 0, count: width * height * 4)
         guard let ctx = CGContext(
@@ -799,7 +799,7 @@ import Testing
         var count = 0
         for i in stride(from: 0, to: data.count, by: 4) {
             let alpha = Int(data[i + 3])
-            guard alpha > 200 else { continue }
+            guard alpha > leastAlpha else { continue }
             let rgb = (0..<3).map { Int(data[i + $0]) * 255 / alpha }
             if zip(rgb, target).allSatisfy({ abs($0 - $1) <= 24 }) { count += 1 }
         }

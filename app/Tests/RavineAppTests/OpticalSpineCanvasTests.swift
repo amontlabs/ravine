@@ -170,9 +170,10 @@ import Testing
         let bench = Bench()
         bench.apply()
         let carmine = Palette(scheme: .dark).swatch(.carmine)
+        // On a screen of one pixel to a point the mark falls between two rows, at half strength each.
         func marks() throws -> Int {
             let contents = try #require(bench.layers[6].contents)
-            return Wave2OverviewSpineV3Tests.pixels(in: contents as! CGImage, near: carmine)
+            return Wave2OverviewSpineV3Tests.pixels(in: contents as! CGImage, near: carmine, alphaOver: 60)
         }
         #expect(try marks() == 0)
         bench.record("host_reached", at: bench.now, fields: ["host": "evil.example", "denied": true])
@@ -258,6 +259,24 @@ import Testing
         let axis = SpineAxis(t0: Self.start, t1: bench.now, width: 1000)
         #expect(try bench.click(x: 400) == axis.time(at: 400))
         bench.view.tearDown()
+    }
+
+    /// A record may hold a time before 1970: a clock set wrong, or a server that sends one.
+    @Test func thePointerReadsAnyAxisThereCanBe() async {
+        await #expect(processExitsWith: .success) {
+            let ends: [(Int64, Int64)] = [
+                (-5_000_000_000, 60_000_000_000), (.min, .max), (.min, .min + 1), (.max - 1, .max), (0, .max), (.min, 0),
+            ]
+            for (t0, t1) in ends {
+                let axis = SpineAxis(t0: t0, t1: t1, width: 1000)
+                for x in stride(from: -50 as CGFloat, through: 1050, by: 50) {
+                    let shown = axis.shownTime(at: x)
+                    precondition(shown >= t0 && shown <= t1)
+                }
+            }
+        }
+        let axis = SpineAxis(t0: -5 * Self.second, t1: 95 * Self.second, width: 1000)
+        #expect(abs(axis.time(at: axis.x(for: 0))) < Self.second / 1000)
     }
 
     /// The images' end cuts the grain's last bin when lines before and after it share one.
