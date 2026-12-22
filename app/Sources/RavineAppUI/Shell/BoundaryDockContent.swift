@@ -355,9 +355,7 @@ private struct BoundaryModeSection: View {
             .disabled(!store.connectionState.isLive || held)
             .help(computer.networkMode.summary(services: computer.services.count))
             .accessibilityLabel("Network mode")
-            if let problem = store.lastProblem(key) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-            }
+            ActionProblem(store.lastProblem(key))
         }
     }
 }
@@ -400,9 +398,7 @@ private struct BoundaryAskUnlistedSection: View {
                     .accessibilityIdentifier("boundary.askUnlisted")
                 }
             }
-            if let problem = store.lastProblem(key) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-            }
+            ActionProblem(store.lastProblem(key))
         }
     }
 }
@@ -534,10 +530,7 @@ private struct BoundaryHostsSection: View {
                             .disabled(!live)
                             .padding(.top, 4)
                     }
-                    if let problem = store.lastProblem(key) {
-                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                            .padding(.top, 4)
-                    }
+                    ActionProblem(store.lastProblem(key), top: 4)
                 }
                 ForEach(ghosts.pendingHostRows(listed: Set(listed), allowed: allowed), id: \.self) { row in
                     GhostPendingRow(progress: row.progress, subject: row.host)
@@ -578,9 +571,7 @@ private struct BoundaryHostsSection: View {
                     onConfirm: { add(history: history, read: true, confirmed: true) })
                     .disabled(!live || busy)
             }
-            if let text = sent?.text {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
-            }
+            ActionProblem(sent?.text)
             if let draft {
                 HostPresetDraftView(
                     draft: Binding(get: { draft }, set: { self.draft = $0 }), computer: computer, live: live,
@@ -592,9 +583,7 @@ private struct BoundaryHostsSection: View {
                         self.draft = nil
                     })
             }
-            if let problem = draftProblem {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-            }
+            ActionProblem(draftProblem)
         }
         // The preset's form, and a warning waiting, belong to the computer they were for.
         .onChange(of: computer.id) { draft = nil; draftSent = nil; confirmingRead = nil }
@@ -746,10 +735,7 @@ private struct BoundarySeenSection: View {
                         }
                     }
                     .id("host:\(entry.host)")
-                    if let problem = store.lastProblem(key) {
-                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                            .padding(.top, 4)
-                    }
+                    ActionProblem(store.lastProblem(key), top: 4)
                 }
             }
         }
@@ -851,10 +837,7 @@ private struct BoundarySecretsSection: View {
                         }
                         .disabled(!store.connectionState.isLive)
                     }
-                    if let problem = store.lastProblem(key) {
-                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                            .padding(.top, 4)
-                    }
+                    ActionProblem(store.lastProblem(key), top: 4)
                 }
                 ForEach(ghosts.attaching.filter { !attachedIds.contains($0.secretId) }, id: \.secretId) { attach in
                     GhostPendingRow(progress: DesignCopy.Progress.attach, subject: "\(name(attach.secretId)) → \(attach.envVar)")
@@ -892,9 +875,7 @@ private struct BoundarySecretsSection: View {
                     AttachNeedsBlock(needs: needs, allow: $allowTicked, read: $readTicked)
                 }
             }
-            if let text = store.text(of: sent) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
-            }
+            ActionProblem(store.text(of: sent))
         }
         // The form is cleared once the secret is attached; on a refusal it keeps what it holds.
         .onChange(of: sent?.isDone == true) { _, done in

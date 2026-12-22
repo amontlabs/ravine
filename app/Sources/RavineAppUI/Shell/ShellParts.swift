@@ -75,6 +75,25 @@ private struct ShellRowBody: View {
     }
 }
 
+/// Why something asked for was not done, said beside the control that asked. Nothing while there is
+/// nothing to say.
+struct ActionProblem: View {
+    let text: String?
+    let top: CGFloat
+
+    init(_ text: String?, top: CGFloat = 0) {
+        self.text = text
+        self.top = top
+    }
+
+    var body: some View {
+        if let text {
+            WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+                .padding(.top, top)
+        }
+    }
+}
+
 /// Holds the keyboard for a layer that has no field to put it in, so that the key handlers of
 /// the views around it run. It sits beside the layer's controls and never around them.
 struct KeyFocusSink: View {

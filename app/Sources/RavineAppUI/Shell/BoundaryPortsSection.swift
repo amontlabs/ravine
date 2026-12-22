@@ -52,10 +52,7 @@ struct BoundaryPortsSection: View {
                         ForEach(shownPorts, id: \.id) { port in
                             portRow(port, listening: listeners.contains { $0.port == port.guestPort }, paused: paused,
                                     live: live, history: history)
-                            if let problem = store.lastProblem(.port(port.id)) {
-                                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                                    .padding(.top, 4)
-                            }
+                            ActionProblem(store.lastProblem(.port(port.id)), top: 4)
                         }
                         ForEach(pendingOpens, id: \.guestPort) { open in
                             GhostPendingRow(
@@ -83,10 +80,7 @@ struct BoundaryPortsSection: View {
                         if unopened.isEmpty { note(DesignCopy.Ports.noneListening) }
                         ForEach(shownListeners, id: \.port) { listener in
                             listenerRow(listener, live: live, history: history)
-                            if let problem = store.lastProblem(.newPort(computer: computer.id, guestPort: listener.port)) {
-                                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                                    .padding(.top, 4)
-                            }
+                            ActionProblem(store.lastProblem(.newPort(computer: computer.id, guestPort: listener.port)), top: 4)
                         }
                     }
                     if unopened.count > Self.listenersShown {
@@ -120,10 +114,7 @@ struct BoundaryPortsSection: View {
                                 .disabled(!live)
                             }
                         }
-                        if let problem = store.lastProblem(key) {
-                            WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                                .padding(.top, 4)
-                        }
+                        ActionProblem(store.lastProblem(key), top: 4)
                     }
                     ForEach(ghosts.preGranting, id: \.self) { r in
                         if !grants.contains(where: { $0.first == r.lowerBound && $0.last == r.upperBound }) {

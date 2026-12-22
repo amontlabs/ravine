@@ -120,9 +120,7 @@ struct BoundaryServicesSection: View {
             .onDisappear { ShellState.releaseOrphanedResponder() }
             .onChange(of: portText) { formProblem = nil }
             .onChange(of: nameText) { formProblem = nil }
-            if let formProblem {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: formProblem, tone: .alert)
-            }
+            ActionProblem(formProblem)
         }
         if let draft = confirming, let problem = store.lastProblem(.service(computer: computer.id, port: draft.port)) {
             WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
@@ -302,10 +300,7 @@ private struct ServiceRows: View {
                     }
                 }
             }
-            if let problem = store.lastProblem(key) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                    .padding(.top, 4)
-            }
+            ActionProblem(store.lastProblem(key), top: 4)
             if isOpen {
                 ServiceDetail(store: store, computer: computer, view: view, live: live, history: history)
                     .padding(.top, 2)
@@ -436,9 +431,7 @@ private struct ServiceDetail: View {
                     .disabled(!live)
                 }
             }
-            if let text = store.lastProblem(key) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
-            }
+            ActionProblem(store.lastProblem(key))
         }
         .accessibilityElement(children: .combine)
     }
@@ -480,9 +473,7 @@ private struct ServiceDetail: View {
                 .disabled(!live)
                 .accessibilityIdentifier("service.\(port).addRule")
             }
-            if let problem {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-            }
+            ActionProblem(problem)
         }
         .onChange(of: valuesText) { problem = nil }
         .onChange(of: draft) { problem = nil }
@@ -582,9 +573,7 @@ struct ServicePresetLines: View {
                             .accessibilityIdentifier("service.preset.\(preset.port)")
                         }
                     }
-                    if let problem = store.lastProblem(key) {
-                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                    }
+                    ActionProblem(store.lastProblem(key))
                 }
             }
         }
