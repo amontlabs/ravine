@@ -1259,6 +1259,68 @@ test "the prep boot answers shutdown as prep-base.sh sends it, and ends with not
     try testing.expectError(error.NotFound, sys.stat(ctl));
 }
 
+/// A socket that is always readable and never gives a connection, in a listener's place: what a
+/// listener is on Linux once no descriptor is left.
+const StuckListener = struct {
+    peer: sys.Fd,
+
+    fn put(l: *control.Listener) !StuckListener {
+        var pair: [2]sys.Fd = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return error.TestUnexpectedResult;
+        try sys.writeAll(pair[1], "x");
+        try io.socket.setNonBlocking(pair[0]);
+        sys.close(l.fd);
+        l.fd = pair[0];
+        return .{ .peer = pair[1] };
+    }
+
+    /// Waits for four tries: three whole pauses lie between them.
+    fn expectPauses(failures: *const std.atomic.Value(u32), began: u64) !void {
+        while (failures.load(.acquire) < 4) {
+            if (try sys.tryAwakeNs() - began > 10 * std.time.ns_per_s) return error.TestUnexpectedResult;
+            sys.sleepMs(1);
+        }
+        try testing.expect(try sys.tryAwakeNs() - began >= 3 * serve.accept_pause_ms * std.time.ns_per_ms);
+    }
+};
+
+test "a loop that cannot take the connection waiting for it pauses before it tries again, and stops at once" {
+    const dir = try daemon.lock.TestDir.make();
+    defer removeTree(dir.path());
+    const T = struct {
+        fn command(_: *anyopaque, _: *serve.Conn, _: *const control.Command) control.Reply {
+            return .ok;
+        }
+        fn connect(_: *anyopaque, _: u16) ?sys.Fd {
+            return null;
+        }
+        fn serveNone(_: *anyopaque, _: sys.Fd, _: *sys.Wake, _: *const std.atomic.Value(bool)) void {}
+    };
+    var ctx: u8 = 0;
+    var b: sys.PathBuf = undefined;
+    {
+        var s: serve.Server = .{
+            .gpa = gpa,
+            .listener = try control.Listener.open(try sys.pathZ(&b, "{s}/h.sock", .{dir.path()})),
+            .target = .{ .ctx = &ctx, .command_fn = T.command, .connect_fn = T.connect },
+            .uid = sys.geteuid(),
+        };
+        const stuck = try StuckListener.put(&s.listener);
+        defer sys.close(stuck.peer);
+        const began = try sys.tryAwakeNs();
+        try s.start();
+        defer s.stop();
+        try StuckListener.expectPauses(&s.accept_failures, began);
+    }
+    var w: serve.UnixSocketWorker = .{ .listener = try control.Listener.open(try sys.pathZ(&b, "{s}/w.sock", .{dir.path()})) };
+    const stuck = try StuckListener.put(&w.listener);
+    defer sys.close(stuck.peer);
+    const began = try sys.tryAwakeNs();
+    try w.start(&ctx, T.serveNone);
+    defer w.stop();
+    try StuckListener.expectPauses(&w.accept_failures, began);
+}
+
 test "a server serves every connection at once, sends events to monitors alone, and ends every one on stop" {
     const dir = try daemon.lock.TestDir.make();
     defer removeTree(dir.path());

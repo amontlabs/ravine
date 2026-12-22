@@ -122,6 +122,9 @@ pub const OpenError = error{
     ListenFailed,
 };
 
+/// How long the listener waits after a connection it could not take, before it looks again.
+pub const accept_pause_ms = 50;
+
 pub const PumpError = error{ NotOpen, PollFailed, ClockFailed };
 
 /// Counters of what the listener did, and not one byte of what it was sent.
@@ -159,6 +162,8 @@ pub const Listener = struct {
     state_len: u16 = 0,
     hooks: Hooks = undefined,
     arrivals: u64 = 0,
+    /// Until when no new connection is looked for; 0: they are.
+    accept_after_ns: u64 = 0,
     stats: Stats = .{},
     conns: [conn_max]Conn = @splat(.{}),
 
@@ -260,8 +265,17 @@ pub const Listener = struct {
         }
         // What is held is served before anything new is taken in: a request whose last bytes are
         // here must not lose its place to a connection that has not said a word.
+        if (self.accept_after_ns != 0) {
+            const t = now orelse try nowNs();
+            if (t >= self.accept_after_ns) {
+                self.accept_after_ns = 0;
+            } else {
+                const left_ms: i32 = @intCast((self.accept_after_ns - t) / std.time.ns_per_ms + 1);
+                wait_ms = if (wait_ms < 0) left_ms else @min(wait_ms, left_ms);
+            }
+        }
         for (self.listen_fds) |fd| {
-            if (fd < 0) continue;
+            if (fd < 0 or self.accept_after_ns != 0) continue;
             fds[n] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
             conn_of[n] = conn_max;
             n += 1;
@@ -306,7 +320,13 @@ pub const Listener = struct {
             if (fd < 0) switch (c.errno(fd)) {
                 .INTR => continue,
                 // The peer left before it was taken, or no more wait: the next pump looks again.
-                else => return,
+                .AGAIN, .CONNABORTED, .PROTO => return,
+                // With no descriptor left Linux keeps the connection waiting and the socket readable:
+                // looked at again at once, it would take a whole core until one is freed.
+                else => {
+                    self.accept_after_ns = try nowNs() + accept_pause_ms * std.time.ns_per_ms;
+                    return;
+                },
             };
             if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
                 _ = c.close(fd);
