@@ -297,32 +297,40 @@ function resolveDarwinHomebrewBoundaryParts(env) {
   return parts;
 }
 
-/** @param {string} platform @param {NodeJS.ProcessEnv} env @returns {string | null} */
-function detectBoundaryLibs(platform, env) {
+/**
+ * The commands that identify the libraries the engine links against, and what each one's output
+ * stands for. The first that answers wins.
+ * @param {string} platform @param {NodeJS.ProcessEnv} env
+ * @returns {{ command: [string, string[]], value: (output: string) => string }[]}
+ */
+function boundaryLibProbes(platform, env) {
   if (platform.startsWith('Darwin ')) {
     const parts = resolveDarwinHomebrewBoundaryParts(env);
-    if (!parts) return null;
-    const sdk = runTool('xcrun', ['--sdk', 'macosx', '--show-sdk-version'], env);
-    return sdk ? [...parts, `sdk=${sdk}`].join(';') : null;
+    if (!parts) return [];
+    return [{ command: ['xcrun', ['--sdk', 'macosx', '--show-sdk-version']], value: (sdk) => [...parts, `sdk=${sdk}`].join(';') }];
   }
-  const dpkg = runTool('dpkg-query', ['-W', '-f=${Package}=${Version};', 'libssl-dev', 'libzstd-dev', 'libbrotli-dev', 'zlib1g-dev'], env);
-  if (dpkg) return dpkg;
-  const pkg = runTool('pkg-config', ['--modversion', 'openssl', 'libzstd', 'libbrotlidec', 'zlib'], env);
-  return pkg ? pkg.replace(/\s+/g, ';') : null;
+  return [
+    { command: ['dpkg-query', ['-W', '-f=${Package}=${Version};', 'libssl-dev', 'libzstd-dev', 'libbrotli-dev', 'zlib1g-dev']], value: (dpkg) => dpkg },
+    { command: ['pkg-config', ['--modversion', 'openssl', 'libzstd', 'libbrotlidec', 'zlib']], value: (versions) => versions.replace(/\s+/g, ';') },
+  ];
+}
+
+/** @param {string} platform @param {NodeJS.ProcessEnv} env @returns {string | null} */
+function detectBoundaryLibs(platform, env) {
+  for (const { command, value } of boundaryLibProbes(platform, env)) {
+    const output = runTool(...command, env);
+    if (output) return value(output);
+  }
+  return null;
 }
 
 /** @param {string} platform @param {NodeJS.ProcessEnv} env @returns {Promise<string | null>} */
 async function detectBoundaryLibsAsync(platform, env) {
-  if (platform.startsWith('Darwin ')) {
-    const parts = resolveDarwinHomebrewBoundaryParts(env);
-    if (!parts) return null;
-    const sdk = await runToolAsync('xcrun', ['--sdk', 'macosx', '--show-sdk-version'], env);
-    return sdk ? [...parts, `sdk=${sdk}`].join(';') : null;
+  for (const { command, value } of boundaryLibProbes(platform, env)) {
+    const output = await runToolAsync(...command, env);
+    if (output) return value(output);
   }
-  const dpkg = await runToolAsync('dpkg-query', ['-W', '-f=${Package}=${Version};', 'libssl-dev', 'libzstd-dev', 'libbrotli-dev', 'zlib1g-dev'], env);
-  if (dpkg) return dpkg;
-  const pkg = await runToolAsync('pkg-config', ['--modversion', 'openssl', 'libzstd', 'libbrotlidec', 'zlib'], env);
-  return pkg ? pkg.replace(/\s+/g, ';') : null;
+  return null;
 }
 
 /** @param {string} key @param {NodeJS.ProcessEnv} env @returns {[string, string[]] | null} */
@@ -2272,19 +2280,20 @@ function writeVerifiedReceipt({ dir, scope, receipt }) {
  * @param {{
  *   root: string, scope: string, verdict: string, testCount: number, expectedKey?: string | null,
  *   env: NodeJS.ProcessEnv, toolchain?: Record<string, string>, session?: CacheSession, errPrefix: string,
+ *   namesCount: boolean,
  * }} opts
  * @returns {{ action: 'skip', result: Extract<PutCachedVerdictResult, { written: false }> } | { action: 'write', receipt: CacheReceipt }}
  */
-function planReceiptWrite({ root, scope, verdict, testCount, expectedKey, env, toolchain, session, errPrefix }) {
+function planReceiptWrite({ root, scope, verdict, testCount, expectedKey, env, toolchain, session, errPrefix, namesCount }) {
   if (typeof verdict !== 'string' || verdict.trim().length === 0) throw new Error(`${errPrefix}: missing or empty verdict`);
   for (const pat of ZERO_TEST_PATTERNS) {
     if (pat.test(verdict)) throw new Error(`${errPrefix}: verdict reports zero tests: ${verdict}`);
   }
   if (typeof testCount !== 'number' || !Number.isInteger(testCount) || testCount < 1) {
-    throw new Error(`${errPrefix}: invalid or zero testCount: ${String(testCount)}`);
+    throw new Error(`${errPrefix}: invalid or zero testCount${namesCount ? `: ${String(testCount)}` : ''}`);
   }
   if (env.RAVINE_NO_CACHE === '1') {
-    if (!session) computeScopeKey({ root, scope, env, toolchain });
+    computeScopeKey({ root, scope, env, toolchain, session });
     return { action: 'skip', result: { written: false, reason: 'bypassed by RAVINE_NO_CACHE=1' } };
   }
   const computed = computeScopeKey({ root, scope, env, toolchain, session });
@@ -2332,7 +2341,7 @@ export function putCachedVerdict({
 }) {
   if (env.RAVINE_NO_CACHE === '1') return { written: false, reason: 'bypassed by RAVINE_NO_CACHE=1' };
   const planned = planReceiptWrite({
-    root, scope, verdict, testCount, expectedKey, env, toolchain, session, errPrefix: 'refusing to cache invalid receipt',
+    root, scope, verdict, testCount, expectedKey, env, toolchain, session, errPrefix: 'refusing to cache invalid receipt', namesCount: true,
   });
   if (planned.action === 'skip') return planned.result;
   const dir = resolveCacheDir(env, cacheDir);
@@ -2444,24 +2453,11 @@ export function batchPutCachedVerdicts({ root, entries, cacheDir, env = process.
     if (item.expectedKey !== undefined && item.expectedKey !== null && typeof item.expectedKey !== 'string') {
       throw new Error(`batch-put entry ${idx} (${item.scope}) has non-string expectedKey`);
     }
-    const errPrefix = `refusing to cache invalid receipt for ${item.scope}`;
-    if (typeof item.verdict !== 'string' || item.verdict.trim().length === 0) throw new Error(`${errPrefix}: missing or empty verdict`);
-    for (const pat of ZERO_TEST_PATTERNS) {
-      if (pat.test(item.verdict)) throw new Error(`${errPrefix}: verdict reports zero tests: ${item.verdict}`);
-    }
-    if (typeof item.testCount !== 'number' || !Number.isInteger(item.testCount) || item.testCount < 1) {
-      throw new Error(`${errPrefix}: invalid or zero testCount`);
-    }
-    if (env.RAVINE_NO_CACHE === '1') {
-      computeScopeKey({ root: absRoot, scope: item.scope, env, toolchain, session });
-      plan.push({ scope: item.scope, action: 'skip', result: { written: false, reason: 'bypassed by RAVINE_NO_CACHE=1' } });
-      continue;
-    }
     plan.push({
       scope: item.scope,
       ...planReceiptWrite({
-        root: absRoot, scope: item.scope, verdict: item.verdict, testCount: item.testCount,
-        expectedKey: item.expectedKey, env, toolchain, session, errPrefix,
+        root: absRoot, scope: item.scope, verdict: item.verdict, testCount: item.testCount, expectedKey: item.expectedKey,
+        env, toolchain, session, errPrefix: `refusing to cache invalid receipt for ${item.scope}`, namesCount: false,
       }),
     });
   }
