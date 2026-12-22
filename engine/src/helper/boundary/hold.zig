@@ -481,6 +481,7 @@ pub const Hooks = struct {
     /// rule matches.
     decide: *const fn (ctx: *anyopaque, fp: *const Fingerprint) ?Action,
     /// A held request ended without going on: its line stays open, and shows how it ended.
+    /// Told once no other copy of it waits: until then the line is still one of a held request.
     ended: ?*const fn (ctx: *anyopaque, fp: *const Fingerprint, why: Ended) void = null,
     /// A yes there was no room to keep, or that a damaged log named, was let go: the engine's line
     /// holds it still.
@@ -1060,7 +1061,11 @@ pub const Table = struct {
         t.unlink(w);
         w.outcome = o;
         switch (o) {
-            .refuse => |why| if (t.hooks.ended) |f| f(t.hooks.ctx, &w.fp, why),
+            // While another copy waits, the line is still one of a held request, and is told so
+            // once that one ends.
+            .refuse => |why| if (t.newestParked(w.fp.key) == null) {
+                if (t.hooks.ended) |f| f(t.hooks.ctx, &w.fp, why);
+            },
             .go => {},
         }
         _ = c.pthread_cond_broadcast(&t.changed);

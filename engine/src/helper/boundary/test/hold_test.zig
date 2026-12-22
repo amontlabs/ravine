@@ -1819,3 +1819,32 @@ test "one yes given back again and again adds one line to the log, not one each 
     }
     try testing.expectEqual(size, try logSize(&dir));
 }
+
+test "the engine hears that a hold ended once the last copy that waited is gone" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var ended: usize = 0;
+    var hooks = rules.hooks();
+    // The hooks share one context: the count lies beside the rules only for this test.
+    const Count = struct {
+        var n: *usize = undefined;
+        fn one(_: *anyopaque, _: *const Fingerprint, _: hold.Ended) void {
+            n.* += 1;
+        }
+    };
+    Count.n = &ended;
+    hooks.ended = Count.one;
+    var t = try Table.init(testing.allocator, hooks, 1, null);
+    defer t.deinit();
+    const f = request("api.example.com", "x");
+    var a: Waiter = .{ .fp = f };
+    var b: Waiter = .{ .fp = f };
+    var other: Waiter = .{ .fp = request("other.example", "x") };
+    for ([_]*Waiter{ &a, &b, &other }) |w| try testing.expectEqual(hold.Admitted.parked, try t.admit(w, .hold));
+    try testing.expectEqual(hold.Outcome{ .refuse = .limit }, t.wait(&a, 0, {}, never, 1));
+    try testing.expectEqual(@as(usize, 0), ended);
+    try testing.expectEqual(hold.Outcome{ .refuse = .closed }, t.wait(&b, hold.monotonicMs() + 1000, {}, always, 1));
+    try testing.expectEqual(@as(usize, 1), ended);
+    t.endAll();
+    try testing.expectEqual(@as(usize, 2), ended);
+}
