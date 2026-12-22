@@ -692,8 +692,14 @@ const Channel = struct {
             const room = self.shared.service_bodies_max -| self.shared.service_bodies.load(.monotonic);
             const most = self.bodyPart(@min(self.bbuf.len, limit -| self.wire.items.len, room / copies));
             if (most == 0 or !self.reserve(most * copies)) return false;
-            const n = try self.client.read(self.bbuf[0..most], self.shared.timeouts.idle_ms);
-            if (n == 0) return error.Closed;
+            const n = self.client.read(self.bbuf[0..most], self.shared.timeouts.idle_ms) catch |err| {
+                self.refund(most * copies);
+                return err;
+            };
+            if (n == 0) {
+                self.refund(most * copies);
+                return error.Closed;
+            }
             try self.takeBody(self.bbuf[0..n], most * copies);
         }
         return true;
@@ -2130,4 +2136,60 @@ test "service readBody refunds unused reservation across many small reads and bo
     var reply_buf: [4096]u8 = undefined;
     try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, full, &reply_buf)));
     try testing.expectEqual(@as(usize, 0), b.h.shared.service_bodies.load(.monotonic));
+}
+
+/// A connection of the channel whose call's body is read on its own, the program's side held by
+/// the test.
+const BodyBench = struct {
+    ch: Channel,
+    program: net.Fd,
+
+    fn open(shared: *relay.Shared) !BodyBench {
+        var pair: [2]net.Fd = undefined;
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair)) return error.NoSocket;
+        try net.setNonBlocking(pair[0]);
+        const bbuf = try testing.allocator.alloc(u8, read_max);
+        return .{ .ch = .{ .shared = shared, .id = 1, .client = .{ .fd = pair[0] }, .cancel = -1, .port = 1, .bbuf = bbuf }, .program = pair[1] };
+    }
+
+    fn endProgram(b: *BodyBench) void {
+        if (b.program >= 0) net.close(b.program);
+        b.program = -1;
+    }
+
+    fn close(b: *BodyBench) void {
+        b.endProgram();
+        b.ch.leave();
+    }
+
+    /// Reads the body of a call that declares `len` bytes of it, none of which came with its head.
+    fn read(b: *BodyBench, comptime len: usize) !bool {
+        const head = std.fmt.comptimePrint("POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n", .{len});
+        var request: http1.Request = undefined;
+        try request.parseAnyHost(head);
+        return b.ch.readBody(&request, 0, fields.read_max);
+    }
+};
+
+test "a call whose body stopped coming holds no room another call's body needs, from its last read on" {
+    const h = try relay.Harness.create("{\"computer\":\"c1\",\"mode\":\"open\",\"roots\":\"r\"}", null);
+    defer h.destroy();
+    h.shared.service_bodies_max = 128;
+    const body: [100]u8 = @splat('a');
+    for ([_]bool{ true, false }) |leaves| {
+        // The program leaves, or sends nothing for as long as a read waits. Its call has not ended.
+        var ended = try BodyBench.open(h.shared);
+        defer ended.close();
+        if (leaves) ended.endProgram();
+        h.shared.timeouts.idle_ms = if (leaves) 5000 else 1;
+        try testing.expectError(if (leaves) error.Closed else error.TimedOut, ended.read(body.len));
+        try testing.expectEqual(@as(usize, 0), h.shared.service_bodies.load(.acquire));
+        // Meanwhile another call's body is read whole, as one held for your answer must be.
+        var other = try BodyBench.open(h.shared);
+        defer other.close();
+        const p: relay.Peer = .{ .fd = other.program };
+        try p.write(&body);
+        h.shared.timeouts.idle_ms = 5000;
+        try testing.expect(try other.read(body.len));
+    }
 }
