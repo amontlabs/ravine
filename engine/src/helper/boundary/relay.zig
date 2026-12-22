@@ -2370,6 +2370,10 @@ const Exchange = struct {
     /// for. A newer policy that changes what this connection holds cuts it.
     applied: *Applied,
     secrets: []const swap.Secret,
+    /// What is still to be sent of the request's body. It goes on while the reply is waited for,
+    /// read and forwarded: a host may answer before it has all of it, and may need the rest to go
+    /// on answering.
+    upload: ?Upload = null,
 
     fn create(conn: *Connection, applied: *Applied) !*Exchange {
         const gpa = conn.shared.gpa;
@@ -2401,6 +2405,7 @@ const Exchange = struct {
         if (self.redactor) |*r| r.deinit(gpa);
         if (self.reader_redactor) |*r| r.deinit(gpa);
         if (self.detector) |*d| d.deinit(gpa);
+        self.dropUpload();
         // These held requests with the real values in them.
         std.crypto.secureZero(u8, self.out);
         std.crypto.secureZero(u8, self.scratch);
@@ -2890,7 +2895,7 @@ const Exchange = struct {
         }
         const request_coding = decode.codingOf(if (request.fields.content_encoding) |s| s.of(head) else null);
         var rest = self.cbuf[head_len..self.clen];
-        var body = http1.Body.init(request.body);
+        const body = http1.Body.init(request.body);
         // A request read before it is sent is held here, as it came, until it is.
         var held: std.ArrayList(u8) = .empty;
         defer {
@@ -2903,8 +2908,17 @@ const Exchange = struct {
             // HTTP lets a program read several.
             try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", timeouts.idle_ms);
         }
-        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (whole) &held else null, hold_to_parse);
-        const early_reply = sent_body.early;
+        var early_reply = false;
+        var sent_body: BodyEnd = .{};
+        if (whole) {
+            sent_body = try self.holdRequestBody(body, &rest, request_coding, &self.request_body, &held, hold_to_parse);
+            // What is left belongs to the next request.
+            std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
+            self.clen = rest.len;
+        } else {
+            self.upload = .of(body, rest, request_coding);
+            early_reply = try self.sendBody();
+        }
         var tools_past = false;
         var call_read = sent_body.read_whole;
         // What was read of the request: the tools it turns on, for the tool rules.
@@ -2926,9 +2940,6 @@ const Exchange = struct {
                 },
             }
         } else call_read = false;
-        // What is left belongs to the next request.
-        std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
-        self.clen = rest.len;
 
         if (whole) {
             // A request with no content turns nothing on. One with content goes on only when it
@@ -2973,10 +2984,16 @@ const Exchange = struct {
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
             try sent;
-            try upstream.writeAll(held.items, timeouts.idle_ms);
+            self.upload = .ofHeld(held.items, self.cbuf[0..self.clen]);
+            early_reply = try self.sendBody();
         }
+        // `held` is freed on return.
+        defer self.dropUpload();
+        // What is still sent is not read for the record: its reader was asked for what it read.
+        if (early_reply) self.request_body.release();
 
         const keep = try self.relayReplies(is_head, early_reply, route, &upgrade);
+        if (self.upload) |*u| if (!u.was_held) self.noteBody(u);
         return keep and !request.fields.connection_close;
     }
 
@@ -3076,8 +3093,9 @@ const Exchange = struct {
         // The reply: one monotonic `response_header_ms` limit across interim 1xx and final head.
         const reply_deadline = net.deadlineIn(self.conn.shared.timeouts.response_header_ms);
         while (true) {
-            const reply_head_len = (http1.readHead(&self.conn.upstream, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
+            const reply_head_len = (http1.readHead(HostHead{ .ex = self }, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
                 error.Closed => return error.Closed,
+                error.Cut => return error.Cut,
                 error.TimedOut => return error.TimedOut,
                 else => {
                     self.note("\"reply-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
@@ -3188,111 +3206,315 @@ const Exchange = struct {
 
     /// How a request's body went.
     const BodyEnd = struct {
-        /// The host answered before the body ended: the reply is then forwarded and the
-        /// connection is not used again.
-        early: bool = false,
         /// Every byte of its content was decoded and handed to the reader.
         read_whole: bool = true,
         /// Bytes of content, as they came.
         content: u64 = 0,
     };
 
-    /// Forwards the request's body, or, with `keep`, keeps it there, as it came, for the caller
-    /// to send once it has read it.
-    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, keep: ?*std.ArrayList(u8), hold_to_parse: bool) OneError!BodyEnd {
-        const idle_ms = self.idleMs();
+    /// The body of a request on its way to the host.
+    const Upload = struct {
+        body: http1.Body,
+        /// Read from the program and not taken apart yet, in `cbuf`.
+        rest: []u8,
+        /// Taken apart, and to be written to the host as it came.
+        out: []const u8 = &.{},
+        coding: decode.Coding,
+        /// Reads what the coding hides, for as long as it can.
+        decoder: ?decode.Decoder = null,
+        unread: ?[]const u8 = null,
+        content: u64 = 0,
+        /// The body was read before it is sent: nothing of it is read again.
+        was_held: bool = false,
+        /// The host takes no more of it.
+        refused: bool = false,
+        /// What a step that could not go on waits for.
+        waits: enum { program_in, program_out, host_in, host_out } = .host_out,
+
+        fn of(body: http1.Body, rest: []u8, coding: decode.Coding) Upload {
+            var u: Upload = .{ .body = body, .rest = rest, .coding = coding };
+            switch (coding) {
+                .identity => {},
+                else => {
+                    u.decoder = decode.Decoder.init(coding, request_decode_max) catch null;
+                    if (u.decoder == null) u.unread = "coding-not-read";
+                },
+            }
+            return u;
+        }
+
+        /// A body read whole before it is sent. `rest` is what came after it.
+        fn ofHeld(bytes: []const u8, rest: []u8) Upload {
+            return .{ .body = .init(.none), .rest = rest, .out = bytes, .coding = .identity, .was_held = true };
+        }
+
+        fn deinit(u: *Upload) void {
+            if (u.decoder) |*d| d.deinit();
+            u.decoder = null;
+        }
+
+        fn isDone(u: *const Upload) bool {
+            return u.out.len == 0 and u.body.done();
+        }
+    };
+
+    /// Takes apart what of `rest` belongs to the body: its content is looked through for
+    /// placeholders and given to `reader`. Returns how many bytes that is.
+    fn takeBody(self: *Exchange, u: *Upload, reader: *model.MaybeReader) struct { used: usize, broken: ?anyerror } {
+        var tee: RequestTee = .{ .detector = if (self.detector) |*d| d else null, .body = reader };
+        var used: usize = 0;
+        while (used < u.rest.len and !u.body.done()) {
+            const seg = u.body.next(u.rest[used..]) catch |err| return .{ .used = used, .broken = err };
+            const bytes = u.rest[used..][0..seg.len];
+            switch (seg.kind) {
+                // A placeholder in a request's trailer is noted as anywhere else.
+                .trailer => if (self.detector) |*d| d.feed(bytes),
+                .content => {
+                    u.content += bytes.len;
+                    if (u.unread) |_| {} else if (u.decoder) |*d| {
+                        d.feed(bytes, self.dscratch, &tee) catch |err| {
+                            u.unread = switch (err) {
+                                error.TooLarge => "unpacks-past-the-limit",
+                                else => "not-what-its-coding-says",
+                            };
+                        };
+                    } else tee.plain(bytes);
+                },
+                .framing, .end => {},
+            }
+            used += seg.len;
+        }
+        return .{ .used = used, .broken = null };
+    }
+
+    /// Says what could not be read of a body, and which placeholders it held.
+    fn noteBody(self: *Exchange, u: *Upload) void {
+        if (u.decoder) |*d| {
+            // A coding that stops before the body does leaves bytes nobody read.
+            if (u.unread == null and !d.atEnd()) u.unread = "not-what-its-coding-says";
+        }
+        if (u.unread) |why| self.note("\"request-body-not-read\",\"why\":\"{s}\",\"coding\":\"{s}\"", .{ why, u.coding.name() });
+        const d = if (self.detector) |*d| d else return;
+        for (d.found.slice()) |r| {
+            self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"where\":\"body\",\"form\":\"{s}\",\"at\":{d}", .{ self.placeholderName(r.secret), r.kind.name(), r.at });
+        }
+        if (d.found.more > 0) self.note("\"placeholder-seen\",\"where\":\"body\",\"more\":{d}", .{d.found.more});
+    }
+
+    /// Reads the request's body whole into `held`, as it came, for the caller to send once it has
+    /// read it.
+    fn holdRequestBody(self: *Exchange, body: http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, held: *std.ArrayList(u8), hold_to_parse: bool) OneError!BodyEnd {
+        if (self.detector) |*d| d.reset();
+        var u: Upload = .of(body, rest.*, coding);
+        defer u.deinit();
+        while (!u.body.done()) {
+            if (u.rest.len == 0) {
+                const n = try self.conn.client.read(self.cbuf[0..read_max], self.idleMs());
+                if (n == 0) return error.Closed;
+                u.rest = self.cbuf[0..n];
+            }
+            const took = self.takeBody(&u, reader);
+            // A request that breaks its framing is not sent at all.
+            if (took.broken) |err| {
+                self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
+                return error.Cut;
+            }
+            if (held.items.len + took.used > request_hold_max) {
+                self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
+                self.answer("413 Content Too Large", if (hold_to_parse)
+                    "a limited computer's model call is read before it is sent, and this one is too large"
+                else
+                    "a request held for your answer is read whole first, and this one is too large");
+                return error.Cut;
+            }
+            held.appendSlice(self.gpa, u.rest[0..took.used]) catch return error.Cut;
+            u.rest = u.rest[took.used..];
+        }
+        rest.* = u.rest;
+        self.noteBody(&u);
+        return .{ .read_whole = u.unread == null, .content = u.content };
+    }
+
+    /// Sends the request's body. Returns true when the host answered before it had all of it, or
+    /// takes no more of it: its reply is then forwarded while what can be sent still is, and the
+    /// connection is not used again.
+    fn sendBody(self: *Exchange) OneError!bool {
+        if (self.detector) |*d| {
+            if (self.upload) |*u| if (!u.was_held) d.reset();
+        }
+        var limit: Limit = .idle(self);
+        while (self.upload) |*u| {
+            if (u.refused) return true;
+            if (u.isDone()) {
+                self.endUpload(u);
+                return false;
+            }
+            // The host may answer before the body ends, with `100 Continue` or with a refusal.
+            if (try self.interimOrEarly()) return true;
+            try self.waitWith(&self.conn.upstream, c.POLL.IN, &limit);
+        }
+        return false;
+    }
+
+    /// Sends what can be of the body without waiting, one piece at most. Returns whether anything
+    /// moved.
+    fn stepUpload(self: *Exchange, u: *Upload) OneError!bool {
+        const upstream = &self.conn.upstream;
+        var moved = false;
+        while (!u.refused) {
+            if (u.out.len > 0) {
+                switch (upstream.tryWrite(u.out) catch net.Stream.Step.ended) {
+                    .moved => |n| {
+                        u.out = u.out[n..];
+                        return true;
+                    },
+                    .want_read => u.waits = .host_in,
+                    .want_write => u.waits = .host_out,
+                    // It may have said why first.
+                    .ended => u.refused = true,
+                }
+                return moved;
+            }
+            if (u.body.done()) return moved;
+            if (u.rest.len == 0) {
+                switch (try self.conn.client.tryRead(self.cbuf[0..read_max])) {
+                    .moved => |n| u.rest = self.cbuf[0..n],
+                    .want_read => {
+                        u.waits = .program_in;
+                        return moved;
+                    },
+                    .want_write => {
+                        u.waits = .program_out;
+                        return moved;
+                    },
+                    .ended => return error.Closed,
+                }
+                moved = true;
+            }
+            // Everything of this piece that belongs to the body goes on as it came.
+            const took = self.takeBody(u, &self.request_body);
+            if (took.broken) |err| {
+                // What was well-formed before the break was the program's to send.
+                try upstream.writeAll(u.rest[0..took.used], self.idleMs());
+                self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
+                return error.Cut;
+            }
+            u.out = u.rest[0..took.used];
+            u.rest = u.rest[took.used..];
+        }
+        return moved;
+    }
+
+    /// The whole body was sent: what came after it belongs to the next request.
+    fn endUpload(self: *Exchange, u: *Upload) void {
+        if (!u.was_held) {
+            self.noteBody(u);
+            std.mem.copyForwards(u8, self.cbuf[0..u.rest.len], u.rest);
+            self.clen = u.rest.len;
+        }
+        self.dropUpload();
+    }
+
+    fn dropUpload(self: *Exchange) void {
+        if (self.upload) |*u| u.deinit();
+        self.upload = null;
+    }
+
+    /// How long a wait of the exchange may last.
+    const Limit = struct {
+        at: i64,
+        /// Starts again each time something moves; null for a limit on the whole.
+        idle_ms: ?i32 = null,
+
+        fn idle(self: *const Exchange) Limit {
+            return .{ .at = net.deadlineIn(self.idleMs()), .idle_ms = self.idleMs() };
+        }
+
+        fn moved(l: *Limit) void {
+            if (l.idle_ms) |ms| l.at = net.deadlineIn(ms);
+        }
+    };
+
+    /// Waits until `s` is ready for `event`, or something else moved meanwhile: what is left of
+    /// the request's body goes on, whatever the exchange waits for. The caller tries again.
+    fn waitWith(self: *Exchange, s: *const net.Stream, event: i16, limit: *Limit) OneError!void {
+        const sends: ?*Upload = if (self.upload) |*u| (if (u.refused) null else u) else null;
+        if (sends) |u| {
+            if (try self.stepUpload(u)) {
+                limit.moved();
+                return;
+            }
+        }
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
-        if (self.detector) |*d| d.reset();
-        var decoder: ?decode.Decoder = null;
-        defer if (decoder) |*d| d.deinit();
-        var unread: ?[]const u8 = null;
-        switch (coding) {
-            .identity => {},
-            else => {
-                decoder = decode.Decoder.init(coding, request_decode_max) catch null;
-                if (decoder) |_| {} else unread = "coding-not-read";
-            },
+        var fds = [3]c.pollfd{
+            .{ .fd = client.fd, .events = 0, .revents = 0 },
+            .{ .fd = upstream.fd, .events = 0, .revents = 0 },
+            .{ .fd = self.conn.cancel, .events = c.POLL.IN, .revents = 0 },
+        };
+        const program = &fds[0];
+        const host = &fds[1];
+        (if (s == client) program else host).events |= event;
+        if (sends) |u| if (!u.refused and !u.isDone()) switch (u.waits) {
+            .program_in => program.events |= c.POLL.IN,
+            .program_out => program.events |= c.POLL.OUT,
+            .host_in => host.events |= c.POLL.IN,
+            .host_out => host.events |= c.POLL.OUT,
+        };
+        // A socket nothing is asked of would still say that its other side is gone, and end every
+        // wait at once.
+        for (fds[0..2]) |*p| {
+            if (p.events == 0) p.fd = -1;
         }
-        var tee: RequestTee = .{ .detector = if (self.detector) |*d| d else null, .body = reader };
-        var end: BodyEnd = .{};
+        while (true) {
+            const rc = c.poll(&fds, 3, try net.leftMs(limit.at));
+            if (rc > 0) break;
+            if (rc == 0) return error.TimedOut;
+            switch (c.errno(rc)) {
+                .INTR => {},
+                else => return error.Closed,
+            }
+        }
+        if (fds[2].revents != 0) return error.Closed;
+    }
 
-        while (!body.done()) {
-            if (rest.len == 0) {
-                // The host may answer before the body ends, with 100 Continue or with a refusal.
-                // It has nothing to answer while the request is held.
-                const from_host = if (keep) |_| false else switch (try net.waitEither(client, upstream, idle_ms)) {
-                    .first => false,
-                    .second => true,
-                };
-                if (from_host) {
-                    if (try self.interimOrEarly()) {
-                        end.early = true;
-                        break;
-                    }
-                    continue;
-                }
-                const n = try client.read(self.cbuf[0..read_max], idle_ms);
-                if (n == 0) return error.Closed;
-                rest.* = self.cbuf[0..n];
+    /// Reads what the host sends into `buf`. 0 at its end.
+    fn readHost(self: *Exchange, buf: []u8, limit: *Limit) OneError!usize {
+        const upstream = &self.conn.upstream;
+        while (true) {
+            _ = try net.leftMs(limit.at);
+            switch (try upstream.tryRead(buf)) {
+                .moved => |n| return n,
+                .ended => return 0,
+                .want_read => try self.waitWith(upstream, c.POLL.IN, limit),
+                .want_write => try self.waitWith(upstream, c.POLL.OUT, limit),
             }
-            // Everything of this piece that belongs to the body goes on in one write, as it came.
-            var used: usize = 0;
-            while (used < rest.len and !body.done()) {
-                const seg = body.next(rest.*[used..]) catch |err| {
-                    // What was well-formed before the break was the program's to send, unless
-                    // the request is held: then none of it goes.
-                    if (keep) |_| {} else try upstream.writeAll(rest.*[0..used], idle_ms);
-                    self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
-                    return error.Cut;
-                };
-                const bytes = rest.*[used..][0..seg.len];
-                switch (seg.kind) {
-                    // A placeholder in a request's trailer is noted as anywhere else.
-                    .trailer => if (self.detector) |*d| d.feed(bytes),
-                    .content => {
-                        end.content += bytes.len;
-                        if (unread) |_| {} else if (decoder) |*d| {
-                            d.feed(bytes, self.dscratch, &tee) catch |err| {
-                                unread = switch (err) {
-                                    error.TooLarge => "unpacks-past-the-limit",
-                                    else => "not-what-its-coding-says",
-                                };
-                            };
-                        } else {
-                            tee.plain(bytes);
-                        }
-                    },
-                    .framing, .end => {},
-                }
-                used += seg.len;
+        }
+    }
+
+    /// The host's side, for `http1.readHead`.
+    const HostHead = struct {
+        ex: *Exchange,
+
+        pub fn readUntil(h: HostHead, buf: []u8, deadline: i64) OneError!usize {
+            var limit: Limit = .{ .at = deadline };
+            return h.ex.readHost(buf, &limit);
+        }
+    };
+
+    fn sendProgram(self: *Exchange, bytes: []const u8) OneError!void {
+        const client = &self.conn.client;
+        var limit: Limit = .idle(self);
+        var done: usize = 0;
+        while (done < bytes.len) {
+            _ = try net.leftMs(limit.at);
+            switch (try client.tryWrite(bytes[done..])) {
+                .moved => |n| done += n,
+                .ended => return error.Closed,
+                .want_read => try self.waitWith(client, c.POLL.IN, &limit),
+                .want_write => try self.waitWith(client, c.POLL.OUT, &limit),
             }
-            if (keep) |h| {
-                if (h.items.len + used > request_hold_max) {
-                    self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
-                    self.answer("413 Content Too Large", if (hold_to_parse)
-                        "a limited computer's model call is read before it is sent, and this one is too large"
-                    else
-                        "a request held for your answer is read whole first, and this one is too large");
-                    return error.Cut;
-                }
-                h.appendSlice(self.gpa, rest.*[0..used]) catch return error.Cut;
-            } else try upstream.writeAll(rest.*[0..used], idle_ms);
-            rest.* = rest.*[used..];
         }
-        if (decoder) |*d| {
-            // A coding that stops before the body does leaves bytes nobody read.
-            if (unread == null and !d.atEnd()) unread = "not-what-its-coding-says";
-        }
-        end.read_whole = unread == null;
-        if (unread) |why| self.note("\"request-body-not-read\",\"why\":\"{s}\",\"coding\":\"{s}\"", .{ why, coding.name() });
-        if (self.detector) |*d| {
-            for (d.found.slice()) |r| {
-                self.note("\"placeholder-seen\",\"secret\":\"{s}\",\"where\":\"body\",\"form\":\"{s}\",\"at\":{d}", .{ self.placeholderName(r.secret), r.kind.name(), r.at });
-            }
-            if (d.found.more > 0) self.note("\"placeholder-seen\",\"where\":\"body\",\"more\":{d}", .{d.found.more});
-        }
-        return end;
     }
 
     /// The headers and query parameters a credential sits in, whatever its format. A header's
@@ -3413,19 +3635,21 @@ const Exchange = struct {
         return "";
     }
 
-    /// The host sent something while the request's body was still coming. An interim reply is
-    /// forwarded; anything else is a reply ahead of time, left for the caller.
+    /// Reads what the host sent while the request's body is still sent, if anything. An interim
+    /// reply is forwarded; anything else is a reply ahead of time, left for the caller.
     fn interimOrEarly(self: *Exchange) OneError!bool {
-        const idle_ms = self.idleMs();
-        const upstream = &self.conn.upstream;
-        const n = try upstream.read(self.ubuf[self.ulen..], idle_ms);
-        if (n == 0) return error.Closed;
-        self.ulen += n;
-        const end = (http1.headEnd(self.ubuf[0..self.ulen]) catch return true) orelse return false;
-        var response: http1.Response = undefined;
-        response.parse(self.ubuf[0..end]) catch return true;
-        if (response.status >= 200 or response.status == 101) return true;
-        try self.forwardInterim(end, &response);
+        // A side that ended or was reset may have said why first: the caller finds out.
+        switch (self.conn.upstream.tryRead(self.ubuf[self.ulen..]) catch return true) {
+            .moved => |n| self.ulen += n,
+            .ended => return true,
+            .want_read, .want_write => return false,
+        }
+        while (http1.headEnd(self.ubuf[0..self.ulen]) catch return true) |end| {
+            var response: http1.Response = undefined;
+            response.parse(self.ubuf[0..end]) catch return true;
+            if (response.status >= 200 or response.status == 101) return true;
+            try self.forwardInterim(end, &response);
+        }
         return false;
     }
 
@@ -3556,15 +3780,12 @@ const Exchange = struct {
         return keep;
     }
 
-    fn sendProgram(self: *Exchange, bytes: []const u8) net.Error!void {
-        return self.conn.client.writeAll(bytes, self.idleMs());
-    }
-
     /// Reads more of a reply into `rest` once nothing is left in it. False at the end of a reply
     /// that lasts until its host closes.
     fn moreOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8) OneError!bool {
         if (rest.len > 0) return true;
-        const n = try self.conn.upstream.read(self.ubuf[0..read_max], self.idleMs());
+        var limit: Limit = .idle(self);
+        const n = try self.readHost(self.ubuf[0..read_max], &limit);
         if (n == 0) return if (kind.isUntilClose()) false else error.Cut;
         rest.* = self.ubuf[0..n];
         return true;
@@ -3647,7 +3868,7 @@ const Exchange = struct {
     }
 
     /// Sends the program what `r` may let go, and gives it to `reader` when there is one.
-    fn sendReady(self: *Exchange, r: *redact.Redactor, reader: ?*model.MaybeReader) net.Error!void {
+    fn sendReady(self: *Exchange, r: *redact.Redactor, reader: ?*model.MaybeReader) OneError!void {
         const ready = r.ready();
         if (ready.len == 0) return;
         if (reader) |rd| rd.plain(ready);
@@ -3750,7 +3971,8 @@ const Exchange = struct {
         // Read where it is kept: `head` still lies in `ubuf`, and goes on only once the body was
         // searched.
         while (have < wire.len) {
-            const n = try self.conn.upstream.read(wire[have..], self.idleMs());
+            var limit: Limit = .idle(self);
+            const n = try self.readHost(wire[have..], &limit);
             if (n == 0) return error.Cut;
             have += n;
         }
@@ -7348,4 +7570,85 @@ fn expectNext(p: Peer, want: []const u8) !void {
         n += k;
     }
     try testing.expectEqualStrings(want, buf[0..n]);
+}
+
+/// The head of a request that uploads `n` bytes.
+fn uploadHead(comptime n: usize) []const u8 {
+    return std.fmt.comptimePrint("PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: {d}\r\n\r\n", .{n});
+}
+
+test "a host's refusal of an upload reaches the program though the host stops reading and closes" {
+    for ([_]bool{ false, true }) |closes| {
+        const h = try Harness.create(reads_without_secret, null);
+        defer h.destroy();
+        h.shared.timeouts.idle_ms = 2000;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        // Room for much more than the host takes: the program's bytes are always there to read.
+        const room: c_int = 1024 * 1024;
+        try testing.expectEqual(@as(c_int, 0), c.setsockopt(t.conn.client.fd, c.SOL.SOCKET, c.SO.RCVBUF, &room, @sizeOf(c_int)));
+        try t.program.write(uploadHead(both_ways_total));
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = both_ways_total }});
+        defer sender.join();
+        defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        // The host reads some of it, says no, and reads no more.
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        while (got < 2 * read_max) got += try t.host.readSome(&buf);
+        const no = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+        try t.host.write(no);
+        if (closes) _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+        try expectNext(t.program, no);
+    }
+}
+
+test "a host that answers an upload as it reads it gets the whole of it" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(uploadHead(both_ways_total));
+    var buf: [4096]u8 = undefined;
+    const at_host = try t.host.readSome(&buf);
+    try testing.expect(std.mem.endsWith(u8, buf[0..at_host], "\r\n\r\n"));
+    const head = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{both_ways_total});
+    try t.host.write(head);
+    try testing.expectEqual(@as(usize, both_ways_total), try echoed(t.program, t.host, false, both_ways_total));
+}
+
+test "a final reply that comes with an interim one while the program still waits to send reaches it" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    // The program waits to be told to send its body.
+    try t.program.write("PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+    _ = try t.host.readSome(&buf);
+    const both = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno";
+    try t.host.write(both);
+    try expectNext(t.program, both);
+}
+
+test "a model provider's refusal of a call too large for it reaches the program though the provider stops reading" {
+    const gpa = testing.allocator;
+    const h = try Harness.create(modelPolicy("limited"), FakeDecoders.decoders());
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 2000;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    // The call is read whole before any of it is sent.
+    const words = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(words);
+    @memset(words, 'x');
+    const call = try std.fmt.allocPrint(gpa, "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nContent-Length: {d}\r\n\r\n{{\"messages\":\"{s}\"}}", .{ words.len + 15, words });
+    defer gpa.free(call);
+    try t.program.write(call);
+    var buf: [4096]u8 = undefined;
+    _ = try t.host.readSome(&buf);
+    const no = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno";
+    try t.host.write(no);
+    try expectNext(t.program, no);
 }
