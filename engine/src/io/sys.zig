@@ -894,13 +894,18 @@ pub fn renameOrSwap(from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
 
 /// The path with every symbolic link and `.` and `..` resolved, of a file that exists.
 pub fn realpath(path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8 {
-    const p = c.realpath(path.ptr, buf) orelse return switch (c.errno(@as(c_int, -1))) {
+    // The C library writes up to the system's own longest path, on Linux four times a path here.
+    var whole: [c.PATH_MAX]u8 = undefined;
+    const p = c.realpath(path.ptr, &whole) orelse return switch (c.errno(@as(c_int, -1))) {
         .NOENT, .NOTDIR => error.NotFound,
         .ACCES, .PERM, .LOOP => error.AccessDenied,
         .NAMETOOLONG => error.NameTooLong,
         else => error.OpenFailed,
     };
-    return std.mem.sliceTo(p, 0);
+    const real_path = std.mem.sliceTo(p, 0);
+    if (real_path.len >= buf.len) return error.NameTooLong;
+    @memcpy(buf[0..real_path.len], real_path);
+    return buf[0..real_path.len];
 }
 
 /// Sets `fd` to return at once from reads and writes that would wait. One that cannot be set
@@ -1861,4 +1866,28 @@ test "a file is written through a link to its directory, and the write is a succ
     const got = try readFileAlloc(std.testing.allocator, try pathZ(&file_buf, "{s}/file", .{kept}), 16);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("new", got);
+}
+
+test "a path whose real one is longer than a path here is refused, and nothing past the buffer is written" {
+    // A Mac makes no directory whose real path is that long.
+    if (comptime is_darwin) return error.SkipZigTest;
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    // Three links, each to a directory deeper than the last: a short path of a long real one.
+    const part: [200]u8 = @splat('d');
+    var at_buf: PathBuf = undefined;
+    var at: [:0]const u8 = try pathZ(&at_buf, "{s}", .{td.path()});
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        var dir_buf: PathBuf = undefined;
+        const dir = try pathZ(&dir_buf, "{s}/{s}", .{ at, &part });
+        try mkdirPrivate(dir);
+        var link_buf: PathBuf = undefined;
+        const link = try pathZ(&link_buf, "{s}/l{d}", .{ td.path(), i });
+        try std.testing.expectEqual(@as(c_int, 0), c.symlink(dir.ptr, link.ptr));
+        at = try pathZ(&at_buf, "{s}", .{link});
+    }
+    var held: struct { buf: [path_max]u8, after: [2 * path_max]u8 } = .{ .buf = undefined, .after = @splat(0xaa) };
+    try std.testing.expectError(error.NameTooLong, realpath(at, &held.buf));
+    for (held.after) |b| try std.testing.expectEqual(@as(u8, 0xaa), b);
 }
