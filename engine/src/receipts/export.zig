@@ -817,6 +817,12 @@ fn writeFactMdRaw(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, raw
     if (std.mem.eql(u8, kind_slice, "computer_checkpoint")) return false;
 
     const tail_start = pos;
+    if (consumeLit(raw, &pos, ",\"count\":{\"id\":")) {
+        pos += scanSimpleUintLen(raw[pos..]) orelse return false;
+        if (!consumeLit(raw, &pos, ",\"n\":")) return false;
+        pos += scanSimpleUintLen(raw[pos..]) orelse return false;
+        if (!consumeLit(raw, &pos, "}")) return false;
+    }
     if (tail_start >= raw.len) return false;
     if (raw[tail_start] == '}') {
         if (tail_start + 1 != raw.len) return false;
@@ -876,7 +882,10 @@ fn writeFactMdRaw(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, raw
 /// as code. They hold text from outside the engine (a URL, a host, a kind a program chose), and
 /// none of it is read as Markdown or HTML.
 fn writeFactMd(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, l: *const Line) (std.Io.Writer.Error || error{OutOfMemory})!void {
-    if (try writeFactMdRaw(w, scratch_buf, l.raw)) return;
+    if (!try writeFactMdRaw(w, scratch_buf, l.raw)) try writeFactMdParsed(w, scratch_buf, l);
+}
+
+fn writeFactMdParsed(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, l: *const Line) (std.Io.Writer.Error || error{OutOfMemory})!void {
     try w.writeAll("- ");
     try writeProse(w, l.time);
     try w.writeAll(" ");
@@ -1026,7 +1035,7 @@ fn writeMdSection(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src
         src.rewindSection(sectionBit(section));
         while (try src.nextRaw()) |raw| {
             if (!try writeFactMdRaw(w, scratch_buf, raw)) {
-                try writeFactMd(w, scratch_buf, try src.parseRaw(raw));
+                try writeFactMdParsed(w, scratch_buf, try src.parseRaw(raw));
             }
             any = true;
         }
@@ -1099,7 +1108,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
             src.rewindSection(sectionBit(.reports));
             while (try src.nextRaw()) |raw| {
                 if (!try writeFactMdRaw(w, &scratch_buf, raw)) {
-                    try writeFactMd(w, &scratch_buf, try src.parseRaw(raw));
+                    try writeFactMdParsed(w, &scratch_buf, try src.parseRaw(raw));
                 }
                 any = true;
             }
@@ -2180,6 +2189,25 @@ test "a checkpoint's or a computer's line from outside the engine takes no check
     var scratch_buf: std.Io.Writer.Allocating = .init(arena);
     try writeFactMd(&aw.writer, &scratch_buf, &back[0]);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "went back to `#1` from `#3`") != null);
+}
+
+test "a line written to Markdown from its text reads as the one written from its fields" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try std.mem.concat(arena, u8, &.{
+        try testLine(arena, 1, "2026-11-28T10:00:01.000000000Z", "fact", "tool_call", ""),
+        try testLine(arena, 2, "2026-11-28T10:00:02.000000000Z", "fact", "tool_call", ",\"count\":{\"id\":2,\"n\":7}"),
+        try testLine(arena, 3, "2026-11-28T10:00:03.000000000Z", "report", "agent`s", ",\"count\":{\"id\":2,\"n\":8},\"text\":\"a <b> `c`\",\"exit\":-1"),
+    });
+    for (try parseLines(arena, text)) |*l| {
+        var scratch_buf: std.Io.Writer.Allocating = .init(arena);
+        var from_text: std.Io.Writer.Allocating = .init(arena);
+        var from_fields: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expect(try writeFactMdRaw(&from_text.writer, &scratch_buf, l.raw));
+        try writeFactMdParsed(&from_fields.writer, &scratch_buf, l);
+        try std.testing.expectEqualStrings(from_fields.written(), from_text.written());
+    }
 }
 
 test "B5: parseLines rejects engine computer_checkpoint with checkpoint 0" {

@@ -1040,6 +1040,7 @@ pub const Scope = struct {
                         .is_report = read.is_report,
                         .is_valid_class = read.is_valid_class,
                         .clean_json = read.head.clean_json,
+                        .counted = read.head.counted,
                         .kind_name = read.head.kind,
                         .block_end_seq = b.seq + b.lines - 1,
                         .bytes = l.bytes,
@@ -1225,6 +1226,8 @@ pub const Line = struct {
     is_report: bool = false,
     is_valid_class: bool = true,
     clean_json: bool = false,
+    /// As `segment.LineHead.counted`.
+    counted: ?segment.Counted = null,
     kind_name: []const u8 = "",
     /// True on the last line of this block handed to a `walk` visitor.
     block_end: bool = false,

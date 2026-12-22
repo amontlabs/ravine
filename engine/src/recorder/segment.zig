@@ -106,7 +106,6 @@ pub fn hexOf(hash: *const [32]u8) [64]u8 {
     return std.fmt.bytesToHex(hash.*, .lower);
 }
 
-/// The fields every line carries, as a reader checks them.
 /// Where a line comes from, as it says: an event of the engine in one history, or something
 /// outside the engine.
 pub const LineSource = struct {
@@ -116,6 +115,10 @@ pub const LineSource = struct {
     inside: ?[]const u8 = null,
 };
 
+/// The number a source gave a line, in one of its counts (`counts.zig`).
+pub const Counted = struct { id: u64, n: u64 };
+
+/// The fields every line carries, as a reader checks them.
 pub const LineHead = struct {
     v: u16,
     seq: u64,
@@ -130,6 +133,9 @@ pub const LineHead = struct {
     /// True when the line is a flat canonical JSON object with unique keys, no escapes, depth <= 2,
     /// `seq <= maxInt(i64)`, valid `is`, and (for engine `computer_checkpoint`) positive `checkpoint`.
     clean_json: bool = false,
+    /// The line's `count`, read only when `clean_json` is set: null then says the line has none
+    /// that names both a count and a number.
+    counted: ?Counted = null,
 };
 
 pub const LineError = error{ Damaged, VersionUnsupported, OutOfMemory };
@@ -254,8 +260,9 @@ fn isEnvelopeKey(k: []const u8) bool {
 }
 
 /// Fast path for canonical recorder lines (`{"v":1|2,"seq":...}` with no escapes, whitespace,
-/// or nested non-`source` values). Returns null on any deviation so `parseLineHead` falls back
-/// to the full streaming `std.json.Scanner`.
+/// or nested values but `source` and the `count` a counted line has right after its kind).
+/// Returns null on any deviation so `parseLineHead` falls back to the full streaming
+/// `std.json.Scanner`.
 fn parseLineHeadFast(line: []const u8) ?LineHead {
     var pos: usize = 0;
     const v_val: u16 = if (consumeLiteral(line, &pos, "{\"v\":1,\"seq\":"))
@@ -324,6 +331,19 @@ fn parseLineHeadFast(line: []const u8) ?LineHead {
     var extra_count: usize = 0;
     var checkpoint_ok = false;
 
+    var counted: ?Counted = null;
+    if (consumeLiteral(line, &pos, ",\"count\":{\"id\":")) {
+        const id = scanSimpleUint(line[pos..]) orelse return null;
+        pos += id.len;
+        if (!consumeLiteral(line, &pos, ",\"n\":")) return null;
+        const n = scanSimpleUint(line[pos..]) orelse return null;
+        pos += n.len;
+        if (!consumeLiteral(line, &pos, "}")) return null;
+        counted = .{ .id = id.val, .n = n.val };
+        extra_keys[0] = "count";
+        extra_count = 1;
+    }
+
     while (pos < line.len and line[pos] == ',') {
         pos += 1;
         if (pos >= line.len or line[pos] != '"') return null;
@@ -379,6 +399,7 @@ fn parseLineHeadFast(line: []const u8) ?LineHead {
         .kind = kind_val,
         .source_is_engine = source_is_engine,
         .clean_json = true,
+        .counted = counted,
     };
 }
 
@@ -387,7 +408,10 @@ fn parseLineHeadFast(line: []const u8) ?LineHead {
 /// from `arena`. Version checks take precedence over missing or mistyped non-`v` fields so a
 /// newer line version is always reported as `VersionUnsupported`.
 pub fn parseLineHead(arena: std.mem.Allocator, line: []const u8) LineError!LineHead {
-    if (parseLineHeadFast(line)) |fast| return fast;
+    return parseLineHeadFast(line) orelse parseLineHeadFull(arena, line);
+}
+
+fn parseLineHeadFull(arena: std.mem.Allocator, line: []const u8) LineError!LineHead {
     var scanner: std.json.Scanner = .initCompleteInput(arena, line);
     defer scanner.deinit();
 
@@ -688,6 +712,39 @@ test "a header round-trips and refuses a newer format" {
     try std.testing.expectError(error.Damaged, decodeHeader(&damaged));
     try std.testing.expectEqual(@as(?u32, 12), segmentNumber("000012.ravinerec"));
     try std.testing.expectEqual(@as(?u32, null), segmentNumber("head"));
+}
+
+test "a line read the fast way says what the full reader says of it, and one it cannot vouch for goes to the full reader" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { source: []const u8 = "\"outside\":\"boundary\"", rest: []const u8, fast: bool, counted: ?Counted = null };
+    const cases = [_]Case{
+        .{ .rest = "", .fast = true },
+        .{ .rest = ",\"count\":{\"id\":3,\"n\":0}", .fast = true, .counted = .{ .id = 3, .n = 0 } },
+        .{ .rest = ",\"count\":{\"id\":3,\"n\":41},\"tool\":\"sh\",\"exit\":-1,\"ok\":true", .fast = true, .counted = .{ .id = 3, .n = 41 } },
+        .{ .source = "\"inside\":\"extension\"", .rest = ",\"count\":{\"id\":1,\"n\":2}", .fast = true, .counted = .{ .id = 1, .n = 2 } },
+        .{ .source = "\"engine_event\":9", .rest = ",\"checkpoint\":4", .fast = true },
+        .{ .rest = ",\"count\":7", .fast = true },
+        .{ .rest = ",\"count\":{\"id\":3}", .fast = false },
+        .{ .rest = ",\"count\":{\"id\":3,\"n\":1,\"x\":1}", .fast = false },
+        .{ .rest = ",\"count\":{\"n\":1,\"id\":3}", .fast = false },
+        .{ .rest = ",\"count\":{\"id\":3,\"n\":18446744073709551615}", .fast = false },
+        .{ .rest = ",\"count\":{\"id\":3,\"n\":1},\"count\":2", .fast = false },
+        .{ .rest = ",\"tool\":\"sh\",\"count\":{\"id\":3,\"n\":1}", .fast = false },
+        .{ .rest = ",\"tool\":\"a\\nb\"", .fast = false },
+    };
+    for (cases) |c| {
+        const line = try std.fmt.allocPrint(arena.allocator(), "{{\"v\":1,\"seq\":5,\"prev\":\"ab\",\"time\":\"t\",\"computer\":\"7\",\"source\":{{{s}}},\"is\":\"fact\",\"kind\":\"tool_call\"{s}}}", .{ c.source, c.rest });
+        var full = try parseLineHeadFull(arena.allocator(), line);
+        const fast = parseLineHeadFast(line);
+        try std.testing.expectEqual(c.fast, fast != null);
+        const got = fast orelse continue;
+        try std.testing.expect(got.clean_json);
+        try std.testing.expectEqualDeep(c.counted, got.counted);
+        full.clean_json = true;
+        full.counted = c.counted;
+        try std.testing.expectEqualDeep(full, got);
+    }
 }
 
 test "a frame of length zero is torn, never an empty line" {

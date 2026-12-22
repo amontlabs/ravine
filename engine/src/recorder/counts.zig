@@ -773,7 +773,7 @@ pub const ScopeLog = struct {
 
             fn visit(v: *@This(), l: *const recorder.Line) recorder.QueryError!bool {
                 _ = v.arena.reset(.retain_capacity);
-                if (try recoveredOf(v.arena.allocator(), l.bytes)) |r| v.counts.recover(r);
+                if (try saidOfCounts(v.arena.allocator(), l)) |r| v.counts.recover(r);
                 return true;
             }
         };
@@ -782,6 +782,17 @@ pub const ScopeLog = struct {
         try self.scope.walk(gpa, 1, .{}, &visit, Visit.visit);
     }
 };
+
+/// `recoveredOf`, without reading the line again when the chain already read all it says: a line
+/// of any other kind than these three says only that its own number was held.
+fn saidOfCounts(arena: std.mem.Allocator, l: *const recorder.Line) recorder.QueryError!?Recovered {
+    const more = for ([_][]const u8{ "mark", "gap", "silence" }) |kind| {
+        if (std.mem.eql(u8, l.kind_name, kind)) break true;
+    } else false;
+    if (!l.clean_json or more) return recoveredOf(arena, l.bytes);
+    const c = l.counted orelse return null;
+    return .{ .held = .{ .count = c.id, .last = c.n } };
+}
 
 /// What one stored line says about counts, or null when it says nothing.
 fn recoveredOf(arena: std.mem.Allocator, bytes: []const u8) recorder.QueryError!?Recovered {
@@ -2040,11 +2051,25 @@ test "counts on a scope: hostile frames never write a number twice, and every li
     var held: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     defer held.deinit(testing.allocator);
     var lines: usize = 0;
+    var read_once: usize = 0;
     var it = std.mem.splitScalar(u8, out.items, '\n');
     while (it.next()) |l| {
         if (l.len == 0) continue;
         lines += 1;
-        switch ((try recoveredOf(arena.allocator(), l)) orelse continue) {
+        // The same said of a line whether the chain read it or it is read again here.
+        const head = try recorder.segment.parseLineHead(arena.allocator(), l);
+        const whole = try recoveredOf(arena.allocator(), l);
+        try testing.expectEqualDeep(whole, try saidOfCounts(arena.allocator(), &.{
+            .at = undefined,
+            .time_ns = 0,
+            .kind = undefined,
+            .clean_json = head.clean_json,
+            .counted = head.counted,
+            .kind_name = head.kind,
+            .bytes = l,
+        }));
+        if (head.clean_json and head.counted != null) read_once += 1;
+        switch (whole orelse continue) {
             .open => |o| try held.put(testing.allocator, o.count, 0),
             .held => |h| {
                 const before = held.get(h.count).?;
@@ -2055,6 +2080,7 @@ test "counts on a scope: hostile frames never write a number twice, and every li
         }
     }
     try testing.expect(lines > 100);
+    try testing.expect(read_once > 0);
     try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
 }
 
