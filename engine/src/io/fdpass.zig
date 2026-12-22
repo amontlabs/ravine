@@ -50,13 +50,7 @@ const ctrunc: u32 = if (sys.is_darwin) 0x20 else std.os.linux.MSG.CTRUNC;
 const cmsg_cloexec: u32 = if (sys.is_darwin) 0 else std.os.linux.MSG.CMSG_CLOEXEC;
 const nosignal: u32 = if (sys.is_darwin) 0 else std.os.linux.MSG.NOSIGNAL;
 
-/// A write to a socket whose peer is gone is an error, not a signal.
-pub fn noSigpipe(sock: Fd) void {
-    if (sys.is_darwin) {
-        const one: c_int = 1;
-        _ = c.setsockopt(sock, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-    }
-}
+pub const noSigpipe = socket.noSigpipe;
 
 /// Sends `fd` over `sock` with one byte of data. `fd` stays open here.
 pub fn send(sock: Fd, fd: Fd) SendError!void {

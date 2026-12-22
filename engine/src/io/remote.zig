@@ -147,11 +147,8 @@ fn makeSocketPair() error{SpawnFailed}![2]Fd {
             return error.SpawnFailed;
         }
     }
-    if (sys.is_darwin) {
-        // A write to a session that ended is an error to read, not a signal.
-        const one: c_int = 1;
-        _ = c.setsockopt(ends[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-    }
+    socket.noSigpipe(ends[0]);
+    for (ends) |end| socket.makeRoom(end, socket.frame_size_max);
     return ends;
 }
 

@@ -5,7 +5,6 @@ const io = @import("io");
 
 pub const Fd = io.sys.Fd;
 pub const peer_close_wait_ms: i32 = io.fdpass.peer_close_wait_ms;
-pub const noSigpipe = io.fdpass.noSigpipe;
 pub const waitPeerClose = io.fdpass.waitPeerClose;
 
 pub const Error = error{

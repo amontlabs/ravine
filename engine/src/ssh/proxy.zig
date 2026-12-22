@@ -431,8 +431,8 @@ pub fn relay(streams: Streams, conn: Fd) RelayError!void {
     socket.setNonBlocking(streams.stdin) catch return error.RelayFailed;
     socket.setNonBlocking(streams.stdout) catch return error.RelayFailed;
     // A write to a socket whose peer is gone is an error here, not a signal.
-    fdpass.noSigpipe(conn);
-    fdpass.noSigpipe(streams.stdout);
+    socket.noSigpipe(conn);
+    socket.noSigpipe(streams.stdout);
     var up: Direction = .{};
     var down: Direction = .{};
     var shut = false;

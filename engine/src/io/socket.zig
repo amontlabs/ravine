@@ -55,11 +55,28 @@ fn sockaddrOf(path: []const u8) error{SocketPathTooLong}!c.sockaddr.un {
     return addr;
 }
 
-fn noSigpipe(fd: Fd) void {
-    if (sys.is_darwin) {
-        const one: c_int = 1;
-        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-    }
+/// Makes a write to a socket whose peer left an error, never a signal. Linux is asked at each
+/// write (`MSG_NOSIGNAL`).
+pub fn noSigpipe(fd: Fd) void {
+    if (sys.is_darwin) setInt(fd, c.SO.NOSIGPIPE, 1);
+}
+
+/// Gives a Unix socket room for `bytes` each way. A Mac gives it 8 KiB, so that a frame of 64 KiB
+/// wakes its writer and its reader 8 times; Linux gives it more than a frame already. The two
+/// ends of a connection each say their own.
+pub fn makeRoom(fd: Fd, bytes: c_int) void {
+    if (!sys.is_darwin) return;
+    setInt(fd, c.SO.SNDBUF, bytes);
+    setInt(fd, c.SO.RCVBUF, bytes);
+}
+
+/// The room of a connection to the engine or a helper. What a peer that does not read is owed
+/// fills it before the engine's own queue for that peer, whose limit lets it go: half a frame
+/// keeps the first small beside the second.
+const connection_room = 32 * 1024;
+
+fn setInt(fd: Fd, option: u32, value: c_int) void {
+    _ = c.setsockopt(fd, c.SOL.SOCKET, option, &value, @sizeOf(c_int));
 }
 
 fn cloexec(fd: Fd) void {
@@ -96,6 +113,7 @@ pub fn connect(path: []const u8) ConnectError!Fd {
     errdefer sys.close(fd);
     cloexec(fd);
     noSigpipe(fd);
+    makeRoom(fd, connection_room);
     while (true) {
         if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) == 0) break;
         switch (c.errno(@as(c_int, -1))) {
@@ -119,6 +137,7 @@ pub fn connectStarted(path: []const u8) ConnectError!Started {
     errdefer sys.close(fd);
     cloexec(fd);
     noSigpipe(fd);
+    makeRoom(fd, connection_room);
     setNonBlocking(fd) catch |err| switch (err) {
         error.NonBlockingFailed => return error.EngineUnreachable,
     };
@@ -155,6 +174,7 @@ pub fn acceptNext(listen_fd: Fd) AcceptError!?Fd {
         if (fd >= 0) {
             cloexec(fd);
             noSigpipe(fd);
+            makeRoom(fd, connection_room);
             return fd;
         }
         switch (c.errno(fd)) {
