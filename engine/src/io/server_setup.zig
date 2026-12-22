@@ -731,7 +731,10 @@ pub const uninstall_script: []const u8 =
     \\  REMOVED_BIN=0
     \\  REMOVED_LIB=0
     \\  if command -v systemctl >/dev/null 2>&1; then
-    \\    systemctl --user disable --now ravine-engine.service >/dev/null 2>&1 || true
+    \\    if ! systemctl --user disable --now ravine-engine.service >/dev/null 2>&1; then
+    \\      # One that is not there fails too: only an engine that still runs keeps its files.
+    \\      if systemctl --user is-active --quiet ravine-engine.service >/dev/null 2>&1; then exit 1; fi
+    \\    fi
     \\  fi
     \\  UNIT="$HOME_CLEAN/.config/systemd/user/ravine-engine.service"
     \\  if [ -e "$UNIT" ] || [ -L "$UNIT" ]; then
@@ -2185,6 +2188,27 @@ test "a data directory in the programs' directory is kept by an uninstall, and n
         try rig.expectNone(lib_path ++ "/0.1.0");
         try rig.expectNone(lib_path ++ "/.staging-0.2.0-1");
     };
+}
+
+test "an uninstall whose service cannot be stopped removes nothing and says it failed" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    try rig.write(lib_path ++ "/0.2.0", "ravine-engine", "running");
+    try rig.write(".config/systemd/user", "ravine-engine.service", "unit");
+    try rig.program("systemctl", "case \"$*\" in *disable*) exit 1 ;; *is-active*) exit 0 ;; esac\n", .{});
+    var res = try rig.uninstall(testing.allocator);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(UninstallOutcome.failed, res.outcome);
+    try rig.expectFile(unit_path, "unit");
+    try rig.expectFile(lib_path ++ "/0.2.0/ravine-engine", "running");
+
+    // One that was never enabled, or is stopped already, is no failure.
+    try rig.program("systemctl", "case \"$*\" in *disable*|*is-active*) exit 1 ;; esac\n", .{});
+    var again = try rig.uninstall(testing.allocator);
+    defer again.deinit(testing.allocator);
+    try testing.expectEqual(UninstallOutcome.ok, again.outcome);
+    try rig.expectNone(unit_path);
 }
 
 test "uninstallServer waits for a service for as long as systemd gives it to stop, and no longer than its own limit" {
