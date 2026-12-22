@@ -955,10 +955,14 @@ public final class FleetStore {
         case .installed, .newerInstalled, .unreachable, .unsupportedPlatform: return nil
         }
         guard check.hidesRunningEngine else { return nil }
+        // The one that runs can be newer than this Mac's: an update is asked for only of an older one.
+        let next = check.installedVersion.map {
+            "The ravine found there is \($0). If that is the release that runs, update Ravine there to \(localVersion). "
+                + "If not, put the ravine of the release that runs there in ~/.local/bin. Then check again."
+        } ?? "Put the ravine of the release that runs there in ~/.local/bin, then check again."
         return .leftAsIs(
             title: "Ravine on \(name) is left as it is",
-            detail: "ravine-engine.service runs there, and which release it starts could not be read. "
-                + "Update Ravine there to \(localVersion), with ravine in ~/.local/bin, then check again.")
+            detail: "ravine-engine.service runs there, and which release it starts could not be read. " + next)
     }
 
     /// Probes a remote server over SSH without changing anything on it.

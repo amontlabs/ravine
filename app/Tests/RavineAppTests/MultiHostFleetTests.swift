@@ -1741,12 +1741,18 @@ final class FleetHarness {
         // A service that does not say its release is not installed over, whether or not a `ravine` is
         // in the path: the plan says so at once, and offers no install.
         for outcome in [ServerCheckOutcome.ready, .olderInstalled, .rootNeeded] {
-            let hidden = ServerCheckResult(outcome: outcome, serviceActive: true, tellsRunningEngine: false)
+            let found = outcome == .ready ? nil : "0.1.4"
+            let hidden = ServerCheckResult(outcome: outcome, installedVersion: found, serviceActive: true, tellsRunningEngine: false)
             try await updating([hidden]) { fleet, _, _, installs in
                 let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: hidden)
                 guard case .leftAsIs(let title, let detail) = stage else { Issue.record("\(outcome): \(stage)"); return }
                 #expect(AddServerView.step(of: stage) == AddServerView.step(of: .serverNewer(hidden)))
                 #expect(title == "Ravine on gpu-box is left as it is" && detail.contains("ravine-engine.service"))
+                // The release that runs can be newer: nobody is told to put this Mac's over it.
+                #expect(detail.hasSuffix(found == nil
+                    ? "Put the ravine of the release that runs there in ~/.local/bin, then check again."
+                    : "The ravine found there is 0.1.4. If that is the release that runs, update Ravine there to 0.2.0. "
+                        + "If not, put the ravine of the release that runs there in ~/.local/bin. Then check again."))
                 #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == stage)
                 #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
             }
