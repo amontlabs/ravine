@@ -26,6 +26,13 @@
 //! its processes later, one step each, before the job is gone; a bootstrap can fail with the job
 //! loaded or not; launchd can unload a job by itself, or start a job's program a second time.
 //!
+//! A computer's helper is a launchd job, or, for about half of them, a process the engine started
+//! itself (`Comp.direct`), as on a Mac without `--launchd`: it outlives the engine all the same, and
+//! the engine started next has no child of its own to kill and no lifeline until it takes one. Such
+//! a helper is ended by the process that listens on its socket, or by nothing: no launchd boots it
+//! out, starts it again or unloads it. The process of one that ended is all that is left of it, so
+//! what stands for its job goes once its lock is free.
+//!
 //! Each seed runs one history: random inputs, protocol steps and faults (at most the history's
 //! fault budget), every safety law checked after every step; then a settle, with no input and
 //! no fault, which must reach agreement within a number of steps (`liveness-has-a-number`); then,
@@ -109,6 +116,13 @@ pub const Planted = enum {
     no_gvproxy_restart_on_sealed_flip,
     /// A policy that stops reading a host leaves the connections read until then open.
     no_unread_cut,
+    /// A helper an earlier engine started is never killed: the engine has no child of its own.
+    taken_back_not_killed,
+    /// The engine keeps the pid of a helper it took back, and kills by it from then on.
+    taken_back_killed_by_pid,
+    /// A narrowing's deadline ends no gvproxy of a helper an earlier engine started: the engine
+    /// never took its lifeline.
+    taken_back_line_not_taken,
 };
 
 pub const Law = enum {
@@ -161,6 +175,10 @@ pub fn caughtBy(p: Planted) []const Law {
         .launch_before_lease => &.{ .a_start_with_no_fault_runs, .only_the_leased_helper_runs, .wanted_and_seen_agree },
         .no_boot_claim => &.{.a_generation_boots_once},
         .no_gvproxy_restart_on_sealed_flip => &.{.one_network_stack_per_computer},
+        .taken_back_not_killed => &.{.wanted_and_seen_agree},
+        // The helper that should have been killed lives on, or another program is.
+        .taken_back_killed_by_pid => &.{ .engine_ends_only_what_is_wanted_gone, .wanted_and_seen_agree },
+        .taken_back_line_not_taken => &.{ .gvproxy_restarts_no_wider_than_the_lease, .no_request_after_a_narrowing_is_told, .no_connection_outlives_its_policy },
         .no_unread_cut => &.{ .no_connection_outlives_its_policy, .no_request_after_a_narrowing_is_told },
     };
 }
@@ -293,6 +311,12 @@ const Job = struct {
 
 const Comp = struct {
     id: u64,
+    /// Whether the engine starts the helper itself, with no launchd.
+    direct: bool = false,
+    /// With `direct`: whether this engine started the helper, and not one before it.
+    child: bool = false,
+    /// With `taken_back_killed_by_pid`: the pid of the helper the engine took back.
+    kept_pid: u64 = 0,
     phase: Phase = .stopped,
     /// The lease as the engine wrote it last, and the file's bytes.
     lease: Lease,
@@ -484,6 +508,14 @@ pub const Action = enum {
 
 const Class = enum { input, protocol, fault };
 
+/// Whether a fault is planted in how an engine takes back the helpers of the one before.
+fn plantedInTakingBack(p: Planted) bool {
+    return switch (p) {
+        .taken_back_not_killed, .taken_back_killed_by_pid, .taken_back_line_not_taken => true,
+        else => false,
+    };
+}
+
 /// Whether an action exists only under a planted fault, and so need not fire without one.
 fn plantedOnly(a: Action) bool {
     return switch (a) {
@@ -556,7 +588,8 @@ pub const World = struct {
             // Random 64-bit ids, never 0, never the same (A3).
             var id = w.rand.random().int(u64) | 1;
             if (i > 0 and id == w.comps[0].id) id +%= 2;
-            c.* = .{ .id = id, .lease = .{ .computer = id }, .procs = undefined };
+            // A fault planted in the taking back is looked for where it is: every helper is direct.
+            c.* = .{ .id = id, .direct = plantedInTakingBack(opts.planted) or (opts.seed *% 0x9e37_79b9_7f4a_7c15) >> @intCast(60 + i) & 1 == 1, .lease = .{ .computer = id }, .procs = undefined };
             for (&c.procs) |*p| p.* = blankProc(id);
             c.policies[0] = .{};
             w.writeLease(i);
@@ -687,6 +720,7 @@ pub const World = struct {
     /// `launchctl bootstrap`: it may fail with the job loaded (ELaunchB) or not (ELaunchA).
     fn bootstrap(w: *World, ci: usize, g: u64) void {
         const c = &w.comps[ci];
+        c.child = true;
         if (c.job != null) {
             // Already loaded: launchctl says so, and the engine knows it is.
             c.view_loaded = true;
@@ -703,6 +737,30 @@ pub const World = struct {
         c.job = .{ .gen = g };
         c.view_loaded = true;
         c.bootstrap_failed = false;
+    }
+
+    /// SIGKILL to the helper that listens on the computer's socket, which is the one that holds its
+    /// lock: this engine's child, or the process the kernel names behind the socket. Only while the
+    /// machine is wanted gone.
+    fn killDirect(w: *World, ci: usize) void {
+        const c = &w.comps[ci];
+        if (!hd.deadline.wantsGone(opOf(c.phase))) w.fail(.engine_ends_only_what_is_wanted_gone, ci, "a helper killed while its machine is wanted");
+        var pid: u64 = if (c.lock_holder) |i| c.procs[i].pid else return;
+        switch (w.opts.planted) {
+            .taken_back_not_killed => if (!c.child) return,
+            .taken_back_killed_by_pid => if (c.kept_pid != 0) {
+                pid = c.kept_pid;
+            },
+            else => {},
+        }
+        for (w.foreign[0..w.foreign_len]) |f| {
+            if (f == pid) w.fail(.engine_ends_only_what_is_wanted_gone, ci, "a pid given to another program killed");
+        }
+        for (&c.procs, 0..) |*p, i| {
+            if (!p.alive or p.pid != pid) continue;
+            if (p.h.computer != c.id) w.fail(.engine_ends_only_what_is_wanted_gone, ci, "another computer's helper killed");
+            w.die(ci, i);
+        }
     }
 
     /// `launchctl kill SIGKILL` by the job's label: launchd signals the job's processes, the
@@ -1077,7 +1135,7 @@ pub const World = struct {
             },
             .f_launch_again => blk: {
                 // launchd starts the job's program once more, the lease unchanged.
-                if (!w.mayFault()) break :blk false;
+                if (!w.mayFault() or c.direct) break :blk false;
                 const j = &(c.job orelse break :blk false);
                 if (j.unloading or j.launches == 0 or j.launches >= 3) break :blk false;
                 w.faults += 1;
@@ -1086,7 +1144,7 @@ pub const World = struct {
             },
             .f_unload => blk: {
                 // launchd unloads the job by itself: it ends its processes, then forgets it.
-                if (!w.mayFault() or w.r().uintLessThan(u8, 3) != 0) break :blk false;
+                if (!w.mayFault() or c.direct or w.r().uintLessThan(u8, 3) != 0) break :blk false;
                 const j = &(c.job orelse break :blk false);
                 if (j.unloading) break :blk false;
                 w.faults += 1;
@@ -1418,6 +1476,8 @@ pub const World = struct {
                 // The engine boots the job out once its helper is proved gone, or for a drop;
                 // launchd ends what is left of it later.
                 if (!c.view_known or !c.view_loaded) break :blk false;
+                // Nothing boots out a helper the engine started itself.
+                if (c.direct and !c.lockFree()) break :blk false;
                 switch (c.phase) {
                     .dropping => switch (w.opts.planted) {
                         .drop_without_bootout => break :blk false,
@@ -1442,8 +1502,11 @@ pub const World = struct {
                     .giving_up, .stopping, .restoring_stop, .dropping => {},
                     .stopped, .starting, .running, .restoring_start, .dropped => break :blk false,
                 }
-                if (!c.op_deadline.passed(w.now) or c.lockFree() or !c.view_known or !c.view_loaded) break :blk false;
-                w.killJob(ci);
+                if (!c.op_deadline.passed(w.now) or c.lockFree()) break :blk false;
+                if (c.direct) w.killDirect(ci) else {
+                    if (!c.view_known or !c.view_loaded) break :blk false;
+                    w.killJob(ci);
+                }
                 // A kill is sent once a deadline: the next waits for the deadline again.
                 c.op_deadline.clear();
                 c.op_deadline.set(w.now, deadline_span);
@@ -1468,8 +1531,12 @@ pub const World = struct {
                         if (c.unreads(e)) w.unread_kills += 1;
                         // GvKill: the engine closes gvproxy's lifeline; its guard ends it, never
                         // the helper, and every connection with it.
+                        const cut = switch (w.opts.planted) {
+                            .taken_back_line_not_taken => !c.direct or c.child,
+                            else => true,
+                        };
                         for (&c.procs) |*p| {
-                            if (!p.alive) continue;
+                            if (!p.alive or !cut) continue;
                             p.gv = null;
                             p.belief.ended(p.belief.socket);
                             p.conns.clear();
@@ -1700,8 +1767,10 @@ pub const World = struct {
             // Counted by `bootstrap`, where it happens.
             .f_bootstrap_fails => false,
             .f_engine_crash => blk: {
-                // The engine ends and starts again. Rarer than the faults it would starve.
-                if (!w.mayFault() or w.r().uintLessThan(u8, 8) != 0) break :blk false;
+                // The engine ends and starts again. Rarer than the faults it would starve, unless
+                // what it does then is what is looked at.
+                if (!w.mayFault()) break :blk false;
+                if (!plantedInTakingBack(w.opts.planted) and w.r().uintLessThan(u8, 8) != 0) break :blk false;
                 w.faults += 1;
                 w.crashEngine();
                 break :blk true;
@@ -1728,6 +1797,8 @@ pub const World = struct {
                 }
             }
             x.stop_saw_free = false;
+            x.child = false;
+            if (x.lock_holder) |i| x.kept_pid = x.procs[i].pid;
             // What the engine held in memory alone is gone: what launchd holds, a
             // bootstrap's failure, what the helper said it applies, a control under way.
             // What is under way is rebuilt from the record and the lease.
@@ -2679,4 +2750,52 @@ test "after a failed bootstrap the engine asks launchd again only on a fresh pri
     try testing.expect(w.run(.e_print, 0, 0));
     try testing.expect(c.view_loaded);
     try testing.expect(!w.run(.e_rebootstrap, 0, 0));
+}
+
+test "a hung helper taken back by the next engine is ended when its computer is stopped, and no program that got an earlier one's pid is" {
+    const Case = struct { planted: Planted, again: bool, stopped: bool, law: ?Law };
+    for ([_]Case{
+        .{ .planted = .none, .again = false, .stopped = true, .law = null },
+        .{ .planted = .none, .again = true, .stopped = true, .law = null },
+        .{ .planted = .taken_back_not_killed, .again = false, .stopped = false, .law = null },
+        .{ .planted = .taken_back_killed_by_pid, .again = true, .stopped = false, .law = .engine_ends_only_what_is_wanted_gone },
+    }) |case| {
+        const w = try std.testing.allocator.create(World);
+        defer std.testing.allocator.destroy(w);
+        w.init(.{ .seed = 4, .faults_max = 0, .planted = case.planted });
+        w.calm = true;
+        const c = &w.comps[0];
+        c.direct = true;
+        const In = struct {
+            fn done(x: *World, phase: Phase) bool {
+                return x.comps[0].phase == phase;
+            }
+        };
+        try testing.expect(w.run(.u_start, 0, 0));
+        try testing.expect(w.settleUntil(probe_bound, Phase.running, In.done));
+        w.crashEngine();
+        try testing.expect(!c.child);
+        if (case.again) {
+            // It ends, its pid goes to another program, and the computer is started again.
+            const first = c.lock_holder.?;
+            w.foreign[0] = c.procs[first].pid;
+            w.foreign_len = 1;
+            w.die(0, first);
+            try testing.expect(w.settleUntil(probe_bound, Phase.stopped, In.done));
+            const Gone = struct {
+                fn done(x: *World, _: void) bool {
+                    return x.comps[0].view_known and !x.comps[0].view_loaded;
+                }
+            };
+            try testing.expect(w.settleUntil(probe_bound, {}, Gone.done));
+            try testing.expect(w.run(.u_start, 0, 0));
+            try testing.expect(w.settleUntil(probe_bound, Phase.running, In.done));
+        }
+        c.procs[c.lock_holder.?].hung = true;
+        try testing.expect(w.run(.u_stop, 0, 0));
+        // It returns at a broken law too: what the computer came to says whether it stopped.
+        _ = w.settleUntil(probe_bound, Phase.stopped, In.done);
+        try testing.expectEqual(case.stopped, In.done(w, .stopped));
+        try testing.expectEqual(case.law, if (w.violation) |v| v.law else null);
+    }
 }
