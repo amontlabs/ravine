@@ -638,7 +638,6 @@ pub const Observer = struct {
         errdefer self.deinitTables();
         try self.allocTables(limits);
         try self.layout();
-        self.learnRoot();
         self.openJournal() catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => self.gap(.{ .reason = .journal }),
@@ -650,6 +649,7 @@ pub const Observer = struct {
             self.head = self.tail;
             self.following = if (sup.start == 0) .whole else .{ .found = .{ .at = self.tail } };
         }
+        self.learnRoot();
         return self;
     }
 
@@ -730,13 +730,15 @@ pub const Observer = struct {
         self.geo.deinit(self.gpa);
     }
 
-    /// The root directory, which no transaction need name before its entries change.
+    /// The root directory, which no transaction need name before its entries change. When where it
+    /// lies is not known for sure, the names say it once the log was looked up.
     fn learnRoot(self: *Observer) void {
+        self.unsure = false;
         const n = self.inode(root_ino) catch {
-            self.gap(.{ .reason = .structure, .ino = root_ino });
+            if (!self.unsure) self.gap(.{ .reason = .structure, .ino = root_ino });
             return;
         };
-        _ = self.learn(0, root_ino, &n);
+        if (!self.unsure) _ = self.learn(0, root_ino, &n);
     }
 
     fn openJournal(self: *Observer) Error!void {
@@ -3884,6 +3886,46 @@ const Racing = struct {
         x.then(x);
     }
 };
+
+test "a start on a disk whose root is listed in a block of its own says nothing" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var runs: [5]image.Run = undefined;
+    for (&runs, 0..) |*x, i| x.* = .{ .start = if (i == 0) image.root_block else 40 + 2 * i, .len = 1 };
+    for (runs[1..]) |x| r.disk[@intCast(x.start * block_size)..][0..block_size].* = names_test.block(&.{});
+    image.writeInodeTree(r.disk, root_ino, 0x41ED, 5 * block_size, 2, 60, &runs, 1);
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try testing.expectEqual(@as(usize, 0), r.rec.events.items.len);
+    // Nor does a transaction missed say more than its own gap.
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{image.bbitmap_block}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{image.journal_block + 2});
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.transaction));
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+}
+
+test "the root's blocks are not taken from an inode older than the log's" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    r.sync();
+    // The log a guest left moves the root to block 44, and its old block is the data of a file.
+    r.logical[44 * block_size ..][0..block_size].* = r.logical[image.root_block * block_size ..][0..block_size].*;
+    image.writeInode(r.logical, root_ino, 0x41ED, block_size, 2, 44, 1, 1);
+    image.writeInode(r.logical, 11, 0x81A4, 3, 1, image.root_block, 1, 11);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ 44, image.inodeBlock(root_ino) }, &r.touched, testing.allocator);
+    if (image.inodeBlock(11) != image.inodeBlock(root_ino)) try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.touched.clearRetainingCapacity();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try testing.expectEqual(@as(?u32, null), obs.directoryOf(image.root_block));
+    try r.readNames(&obs);
+    try testing.expectEqual(@as(?u32, null), obs.directoryOf(image.root_block));
+    try testing.expectEqual(@as(?u32, root_ino), obs.directoryOf(44));
+}
 
 test "a block written as the names' reader reads it is read again" {
     const r = try leafRig();
