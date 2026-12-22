@@ -79,6 +79,11 @@ pub const File = struct {
     synced_below: Number = 0,
     /// A write of it was let go before its data was seen to land: a sync could still bring it.
     waiting: bool = false,
+    /// A write of it with no opinion was let go for room: a sync is held against the oldest, and may
+    /// have settled that one.
+    short: bool = false,
+    /// Past the last sync of it let go for room: how far a write before it reaches is not known.
+    unsynced_below: Number = 0,
     /// Who removed one of its names last: whose the freeing of its inode is.
     remover: ?Remover = null,
 
@@ -94,8 +99,10 @@ pub const Files = struct {
     clock: u32 = 0,
     /// The last commit a file that gave its place was changed by.
     forgotten_to: Tid = 0,
-    /// One of them was waiting for the data of a write let go.
+    /// One of them was waiting for the data of a write let go, had one let go open, or a sync.
     forgotten_waiting: bool = false,
+    forgotten_short: bool = false,
+    forgotten_sync: bool = false,
 
     pub fn init(self: *Files) void {
         self.clear();
@@ -107,6 +114,8 @@ pub const Files = struct {
         self.clock = 0;
         self.forgotten_to = 0;
         self.forgotten_waiting = false;
+        self.forgotten_short = false;
+        self.forgotten_sync = false;
     }
 
     fn rowOf(count: Count, key: FileKey) usize {
@@ -151,6 +160,8 @@ pub const Files = struct {
             if (f.count == count) {
                 self.forgotten_to = @max(self.forgotten_to, f.state_at, f.ended_at, f.content_at);
                 if (f.waiting) self.forgotten_waiting = true;
+                if (f.short) self.forgotten_short = true;
+                if (f.unsynced_below > 0) self.forgotten_sync = true;
             }
             break :blk oldest;
         };

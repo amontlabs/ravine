@@ -855,8 +855,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (f.content_at > 0 and f.content_at >= tid - 1) k.content_at = tid - 1;
             };
             if (tid > s) return;
-            // The time of a commit let go is not after the first kept.
-            if (class == .write) k.body.write.time = self.timeOf(k.count, tid) orelse if (self.commit_len > 0) self.commits[0].time else null;
+            if (class == .write) {
+                const opened = if (self.counts.infos[k.count].parent) |p| p.commit else 0;
+                if (tid <= opened) {
+                    // The checkpoint the count started from holds its data.
+                    k.closed_at = tid;
+                } else if (self.commitSeen(k.count, tid) == null) {
+                    // How long ago it was is not known: its commit was let go.
+                    k.author.of = .{ .none = .gap };
+                }
+            }
             switch (class) {
                 .name, .attribute => {
                     opinion.* = .{ .none = .nothing_to_compare };
@@ -1576,7 +1584,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// no fact that says so.
         fn accountWrite(self: *Self, sum: *Summary, j: u32) void {
             self.account(sum, j);
-            if (self.isBlind(self.kept[j].count, self.kept[j].body.write.file.ino)) sum.gap = true;
+            const w = &self.kept[j];
+            if (self.isBlind(w.count, w.body.write.file.ino)) sum.gap = true;
+            // A sync that bounded it may be gone.
+            if (if (self.files.find(w.count, w.body.write.file)) |x| x.unsynced_below > w.n else self.files.forgotten_sync) sum.gap = true;
             const h = self.forgotten[self.kept[j].count].left_out orelse return;
             if (self.tids[j] <= h.hi) sum.gap = true;
         }
@@ -2023,6 +2034,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const forgotten = self.files.forgotten_to;
             if (forgotten > 0 and from <= forgotten +| 1 and self.files.find(c, key) == null) return .nothing_to_compare;
             if (self.forgotten[c].left_out) |h| if (from <= h.hi +| 1) return .disk_gap;
+            if (if (self.files.find(c, key)) |x| x.short else self.files.forgotten_short) return .kernel_gap;
             if (self.forgotten[c].file) |f| if (from <= f.tid +| 1) return .kernel_gap;
             return null;
         }
@@ -2382,7 +2394,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const left = self.namesAt(r.count, r.body.write.file, s);
                 const over = self.isOver(j) or (left != null and left.? <= 0) or self.isExpired(j, s, latest);
                 if (!over) continue;
-                self.files.get(r.count, r.body.write.file).waiting = true;
+                const x = self.files.get(r.count, r.body.write.file);
+                x.waiting = true;
+                x.short = true;
                 try self.settle(j, .{ .none = .nothing_to_compare });
                 self.flags[j].leaving = true;
                 open += 1;
@@ -2395,10 +2409,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const r = &self.kept[j];
                 const tid = self.tids[j];
                 switch (self.classes[j]) {
-                    .plain, .sync => {},
+                    .plain => {},
+                    .sync => {
+                        const x = self.files.get(r.count, r.body.sync.file);
+                        x.unsynced_below = @max(x.unsynced_below, r.n +| 1);
+                    },
                     .name, .attribute, .write => {
                         const time = (if (self.classes[j] == .write) r.body.write.time else null) orelse self.timeOf(r.count, tid);
                         self.forgotten[r.count].noteFile(tid, time);
+                        if (self.classes[j] == .write) self.files.get(r.count, r.body.write.file).short = true;
                     },
                     .raw => try self.counts.lost(r.count, .act, r.n, 1),
                     .connection => self.forgotten[r.count].connection = true,
