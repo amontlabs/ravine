@@ -1184,6 +1184,25 @@ test "a flag of an import given with a recipe is said to go with --import, writt
     }
 }
 
+test "a path too long once it is absolute is said by the name it was given under" {
+    // Short enough as it is written, and too long after the current directory.
+    const deep = "/" ++ repeat("d", 200);
+    const cwd = "/tmp" ++ deep ++ deep ++ deep;
+    const given = repeat("f", 500);
+    for ([_]struct { args: []const []const u8, named: []const u8, never: []const u8 }{
+        .{ .args = &.{ "computers", "import", "7", given }, .named = "<path>", .never = "--dest-path" },
+        .{ .args = &.{ "computers", "setup", "new", "open", "--import", given }, .named = "--import", .never = "--dest-path" },
+        .{ .args = &.{ "receipts", "export", "2", "--dest-path", given }, .named = "--dest-path", .never = "<path>" },
+    }) |case| {
+        const ran = try runIn("/tmp/ravine-no-engine-here", case.args, .{ .cwd = cwd });
+        defer ran.deinit();
+        try ran.expectCode(2);
+        var buf: [128]u8 = undefined;
+        try expectHolds(ran.err, try std.fmt.bufPrint(&buf, "{s}, made absolute, is longer than ", .{case.named}));
+        try expectLacks(ran.err[0..std.mem.indexOfScalar(u8, ran.err, '\n').?], case.never);
+    }
+}
+
 test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();

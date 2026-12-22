@@ -286,7 +286,7 @@ pub const Problem = union(enum) {
     /// The directory a `--dest-path` names does not exist: the path, as it was given.
     no_such_dir: []const u8,
     /// A `--dest-path`, made absolute, is longer than a path the engine takes.
-    path_too_long,
+    path_too_long: *const Param,
     /// `ravine proxy` is given anything but one computer id, with or without `--data`.
     proxy_usage,
     /// `ravine ssh-install` is given an unknown flag or extra arguments.

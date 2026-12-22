@@ -462,7 +462,10 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             try writeWord(w, scope, path);
             try w.writeAll(" does not exist.");
         },
-        .path_too_long => try w.print("--dest-path, made absolute, is longer than {d} bytes.", .{api.Path.capacity}),
+        .path_too_long => |p| {
+            try writeParamName(w, p);
+            try w.print(", made absolute, is longer than {d} bytes.", .{api.Path.capacity});
+        },
         .proxy_usage => try w.writeAll("ravine proxy takes one computer id: ravine proxy <computer> [--server <name> | --host <name>] [--data <dir>] [--allow-env <pattern>]... ssh runs it as the ProxyCommand of a Ravine entry."),
         .ssh_install_usage => try w.writeAll("ravine ssh-install takes optional flags: ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]."),
         .bad_host => |given| {

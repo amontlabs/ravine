@@ -1554,10 +1554,10 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
         if (s.host != null) return .path_on_another_host;
         const problem: parse.Problem = switch (destPath(&path_buf, s.world.cwd, given)) {
             .ok => |path| if (api.Path.init(path)) |taken| break :blk taken else |err| switch (err) {
-                error.TooLong => .path_too_long,
+                error.TooLong => .{ .path_too_long = paramOf(.receipts_export, "dest_path") },
             },
             .no_such_dir => .{ .no_such_dir = given },
-            .too_long => .path_too_long,
+            .too_long => .{ .path_too_long = paramOf(.receipts_export, "dest_path") },
         };
         return badUsage(.receipts_export, problem);
     } else null;
@@ -1737,15 +1737,15 @@ fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []c
         sys.pathZ(&joined_buf, "{s}/{s}", .{ cwd, given })
     else
         return .{ .failure = notTaken(action, .source_unreadable) }) catch |err| switch (err) {
-        error.NameTooLong => return .{ .failure = badUsage(action, .path_too_long) },
+        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = comptime paramOf(action, if (action == .computers_setup) "import" else "path") }) },
     };
     var real_buf: [sys.path_max]u8 = undefined;
     const real = sys.realpath(joined, &real_buf) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return .{ .failure = notTaken(action, .source_unreadable) },
-        error.NameTooLong => return .{ .failure = badUsage(action, .path_too_long) },
+        error.NameTooLong => return .{ .failure = badUsage(action, .{ .path_too_long = comptime paramOf(action, if (action == .computers_setup) "import" else "path") }) },
     };
     const source = api.Path.init(real) catch |err| switch (err) {
-        error.TooLong => return .{ .failure = badUsage(action, .path_too_long) },
+        error.TooLong => return .{ .failure = badUsage(action, .{ .path_too_long = comptime paramOf(action, if (action == .computers_setup) "import" else "path") }) },
     };
     // The root itself is a destination nobody can name: the last name of `/` is none.
     const dest_text = p.optText(action, "to") orelse std.fs.path.basename(real);
