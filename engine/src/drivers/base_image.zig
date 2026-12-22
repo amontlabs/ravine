@@ -643,8 +643,9 @@ fn endSockets(gpa: std.mem.Allocator, dir: [:0]const u8) void {
     const is_socket = if (sys.stat(path)) |info| info.kind == .socket and info.uid == sys.geteuid() else |_| false;
     if (is_socket) if (peer.Peer.at(path, sys.geteuid())) |found| {
         var helper = found;
-        helper.kill();
-        helper.close();
+        defer helper.close();
+        // One that ended since is not there to end.
+        _ = helper.kill();
     };
     sys.removeTreeQuiet(gpa, dir, 2);
 }

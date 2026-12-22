@@ -3,14 +3,21 @@
 //!
 //! A helper outlives an engine that ended, and the next engine did not start it: it has no child
 //! to kill, and a pid it remembered could be another program's by now. So the process is asked of
-//! the kernel at the moment of the kill, from a connection to the helper's own socket, and never
-//! as a pid:
+//! the kernel, on a connection to the helper's own socket, and kept as what names that one process
+//! for good, never as a pid:
 //!
 //! - on a Mac, as the peer's audit token (`LOCAL_PEERTOKEN`), which names one run of one process:
 //!   the kernel signals it (`proc_signal_with_audittoken`) only while the pid still is that run's;
 //! - on Linux, as a pidfd, which is one process for as long as it is held. The kernel gives the
 //!   peer's (`SO_PEERPIDFD`, Linux 6.5); before, one is opened by the peer's pid and kept only if
-//!   the connection still stands after, which it does not once that process ended.
+//!   the connection still stands after, which it does not once that process ended. That rests on
+//!   nothing but the helper holding its listening socket: it is close-on-exec, and every program
+//!   the helper forks is executed at once. A copy of it in another process would keep the
+//!   connection standing with the helper gone, and its pid given to another.
+//!
+//! It is asked on the connection the driver holds to a helper from the first (`of`), for a helper
+//! that hangs takes no new one once its queue of them is full; on a connection of its own (`at`)
+//! only without one.
 //!
 //! The caller checks that the computer's lock is still held once it has the process, and signals
 //! after: a helper that ended meanwhile is not there to signal, and one started since is another
@@ -42,8 +49,22 @@ pub const Peer = struct {
         // it would have no end.
         const conn = socket.connectStarted(path) catch return null;
         defer sys.close(conn.fd);
-        if (conn.pending or !socket.peerIs(conn.fd, uid)) return null;
-        return if (sys.is_darwin) ofMac(conn.fd) else ofLinux(conn.fd);
+        if (conn.pending) return null;
+        return of(conn.fd, uid);
+    }
+
+    /// The process that listens at the other end of the connection `fd`, whether it took the
+    /// connection yet or not; null as in `at`.
+    pub fn of(fd: sys.Fd, uid: sys.Uid) ?Peer {
+        if (!socket.peerIs(fd, uid)) return null;
+        return if (sys.is_darwin) ofMac(fd) else ofLinux(fd);
+    }
+
+    /// The same process, held once more; null when no descriptor is left.
+    pub fn copy(p: *const Peer) ?Peer {
+        if (sys.is_darwin) return p.*;
+        const held = c.fcntl(p.handle, c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        return if (held < 0) null else .{ .handle = held };
     }
 
     fn ofMac(fd: sys.Fd) ?Peer {
@@ -84,13 +105,14 @@ pub const Peer = struct {
         return .{ .handle = pidfd };
     }
 
-    /// Sends the process SIGKILL; one that ended gets nothing, and neither does any other.
-    pub fn kill(p: *Peer) void {
+    /// Sends the process SIGKILL: whether it was there to get it. One that ended gets nothing,
+    /// and neither does any other.
+    pub fn kill(p: *const Peer) bool {
         if (sys.is_darwin) {
-            _ = proc_signal_with_audittoken(&p.handle, @backingInt(c.SIG.KILL));
-        } else {
-            _ = linux.pidfd_send_signal(p.handle, c.SIG.KILL, null, 0);
+            var token = p.handle;
+            return proc_signal_with_audittoken(&token, @backingInt(c.SIG.KILL)) == 0;
         }
+        return linux.errno(linux.pidfd_send_signal(p.handle, c.SIG.KILL, null, 0)) == .SUCCESS;
     }
 
     pub fn close(p: *Peer) void {
@@ -139,13 +161,15 @@ test "a kill ends the process that listens, once, and a process that ended takes
         defer sys.close(conn.fd);
         var older = Peer.byPid(conn.fd, pid) orelse return error.TestUnexpectedResult;
         defer older.close();
-        older.kill();
+        try testing.expect(older.kill());
         try testing.expectEqual(@as(u32, 9), (try helper_daemon.spawn.wait(pid)).signal);
         try testing.expect(Peer.byPid(conn.fd, c.getpid()) == null);
-        return peer.kill();
+        return testing.expect(!peer.kill());
     }
-    peer.kill();
+    var again = peer.copy() orelse return error.TestUnexpectedResult;
+    defer again.close();
+    try testing.expect(again.kill());
     const how = try helper_daemon.spawn.wait(pid);
     try testing.expectEqual(@as(u32, 9), how.signal);
-    peer.kill();
+    try testing.expect(!peer.kill());
 }

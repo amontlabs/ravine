@@ -419,6 +419,9 @@ const Watched = struct {
     cuts: u32 = 0,
     claim_cuts: u32 = 0,
     cuts_done: u32 = 0,
+    /// The helper's process, as the kernel named it on the monitor's connection: what a kill
+    /// reaches (`peer`).
+    process: ?peer.Peer = null,
     /// Lines sent on the monitor's connection that the helper has not answered yet.
     unanswered: u32 = 0,
     /// It let something asked of it time out, and has answered nothing since. It is asked nothing
@@ -1774,7 +1777,7 @@ pub const HelperDriver = struct {
                 return failed;
             },
             .helper_may_live => {
-                self.kill(l.computer, pid);
+                self.kill(l.computer, pid, null);
                 return .gave_up;
             },
         }
@@ -1842,7 +1845,7 @@ pub const HelperDriver = struct {
             self.bootout(id);
             return .stopped;
         }
-        self.kill(id, if (w) |old| old.pid else null);
+        if (w) |*old| self.kill(id, old.pid, if (old.process) |*held| held else null) else self.kill(id, null, null);
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             if (w) |old| self.forget(old);
             self.bootout(id);
@@ -1856,6 +1859,10 @@ pub const HelperDriver = struct {
     fn forget(self: *HelperDriver, w: Watched) void {
         _ = self;
         if (w.lifeline) |fd| sys.close(fd);
+        if (w.process) |held| {
+            var process = held;
+            process.close();
+        }
         if (w.pid) |p| reapQuietly(p);
     }
 
@@ -2767,16 +2774,16 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Kills a helper wanted gone: the child this driver spawned, one an earlier engine spawned by
-    /// its own socket, or the launchd job by its label or the scope by its unit, never a pid that
-    /// may have been given to another process since.
-    fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t) void {
+    /// Kills a helper wanted gone: the child this driver spawned, one an earlier engine spawned as
+    /// the process `held` that the monitor's connection reached, or the launchd job by its label or
+    /// the scope by its unit, never a pid that may have been given to another process since.
+    fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t, held: ?*const peer.Peer) void {
         switch (self.config.launch_mode) {
             .direct => if (pid) |p| {
                 spawn.killChild(p) catch |err| switch (err) {
                     error.KillFailed => {},
                 };
-            } else self.killListening(id),
+            } else self.killListening(id, held),
             .launchd => _ = self.launchctl(.kill, id, ""),
             .systemd_scope => _ = self.systemctl(.kill, id),
         }
@@ -2784,25 +2791,36 @@ pub const HelperDriver = struct {
 
     /// Kills the watched helper of computer `id`.
     fn killWatched(self: *HelperDriver, id: u64) void {
-        const pid = pid: {
+        var pid: ?c.pid_t = null;
+        var held: ?peer.Peer = null;
+        {
             self.watch_mutex.lock();
             defer self.watch_mutex.unlock();
-            const w = self.watchedOf(id) orelse break :pid null;
-            break :pid w.pid;
-        };
-        self.kill(id, pid);
+            if (self.watchedOf(id)) |w| {
+                pid = w.pid;
+                if (w.process) |*p| held = p.copy();
+            }
+        }
+        defer if (held) |*p| p.close();
+        self.kill(id, pid, if (held) |*p| p else null);
     }
 
     /// Kills the helper that listens on computer `id`'s socket, while the computer's lock is held:
-    /// it is asked who it is first, and the lock after, so a helper that let it go meanwhile is
-    /// not there to kill, and neither is one started since.
-    fn killListening(self: *HelperDriver, id: u64) void {
+    /// who it is is known first, and the lock read after, so a helper that let it go meanwhile is
+    /// not there to kill, and neither is one started since. It is `held`, or, without it or once
+    /// that one is gone, whoever a new connection reaches.
+    fn killListening(self: *HelperDriver, id: u64, held: ?*const peer.Peer) void {
+        if (held) |process| switch (self.life(id)) {
+            .alive => if (process.kill()) return,
+            .gone, .unknown => return,
+        };
         var buf: [socket.path_len_max + 1]u8 = undefined;
         const path = control.socketPath(&buf, self.config.data_dir, id) catch return;
         var listening = peer.Peer.at(path, sys.geteuid()) orelse return;
         defer listening.close();
         switch (self.life(id)) {
-            .alive => listening.kill(),
+            // One that ended since is not there to kill.
+            .alive => _ = listening.kill(),
             .gone, .unknown => {},
         }
     }
@@ -3008,7 +3026,15 @@ pub const HelperDriver = struct {
             w.silent = old.silent;
             w.cuts = old.cuts;
             w.cuts_done = old.cuts_done;
+            if (w.process == null) {
+                w.process = old.process;
+                return;
+            }
         };
+        if (old.process) |held| {
+            var process = held;
+            process.close();
+        }
     }
 
     /// Forgets when the monitor asked computer `id`'s helper to stop: the helper it asked is
@@ -3126,6 +3152,11 @@ pub const HelperDriver = struct {
                     w.fd = fresh;
                     w.len = 0;
                     w.unanswered = hello_lines;
+                    // Who it is, while the connection stands.
+                    if (peer.Peer.of(fresh, sys.geteuid())) |process| {
+                        if (w.process) |*old| old.close();
+                        w.process = process;
+                    }
                     if (now_after) |t| w.next_life_ns = t + life_probe_ns;
                     self.sayListening(w);
                 } else sys.close(fresh);
@@ -3392,6 +3423,7 @@ pub const HelperDriver = struct {
         self.closeWatched(w);
         dropClaim(w);
         if (w.lifeline) |fd| sys.close(fd);
+        if (w.process) |*held| held.close();
         if (w.pid) |p| reapQuietly(p);
         w.* = .{};
     }

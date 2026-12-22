@@ -3862,6 +3862,22 @@ fn roomLeft(b: *Bench, want: usize) !usize {
     return n;
 }
 
+test "a helper that has hung until its queue of connections is full is killed all the same" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 200 });
+    defer b.deinit();
+    const h = try takeBack(&b);
+    var gone = false;
+    defer if (!gone) h.end();
+    try testing.expectEqual(@as(c_int, 0), c.kill(h.pid, c.SIG.STOP));
+    try testing.expect(try roomLeft(&b, 80) < 80);
+    try testing.expectEqual(@as(usize, 0), try roomLeft(&b, 80));
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    gone = true;
+    try testing.expectEqual(@as(u32, 9), ((try h.ended()) orelse return error.TestUnexpectedResult).signal);
+}
+
 test "what is asked of a helper that does not answer does not fill its queue" {
     if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
