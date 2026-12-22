@@ -248,4 +248,15 @@ import Testing
         #expect(conversations.map(\.conversation) == ["conv_1"])
         #expect(conversations.first?.requests.count == 1)
     }
+
+    // MARK: Reports
+
+    /// A program inside can report a model call of any model: it is not among what Ravine saw.
+    @MainActor
+    @Test func aReportedCallIsNotListedAsSeen() {
+        let report = Wire.recordLine(
+            seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: 2, kind: "model_call", is: "report",
+            fields: ["model": "report-says-model", "tokens_in": 1], outside: "agent")
+        #expect(Self.conversations([report]).isEmpty)
+    }
 }

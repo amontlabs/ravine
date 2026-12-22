@@ -383,6 +383,9 @@ struct TrafficConversation: Identifiable {
             var requests: [TrafficRequestEntry] = []
         }
 
+        // What a program inside reports of its own calls is not something Ravine saw: it is in the
+        // Record lens, marked as a report.
+        let lines = lines.filter { $0.is == .fact }
         var conversations: [TrafficCallKey: String] = [:]
         var statuses: [TrafficCallKey: String] = [:]
         var hosts: [Connection: String] = [:]
