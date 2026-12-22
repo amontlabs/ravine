@@ -97,6 +97,9 @@ pub const GapReason = enum {
     table_full,
     /// The log was followed again from a later transaction.
     resync,
+    /// Directory `Gap.ino` was removed, or its names moved among its blocks, while not all of them
+    /// were known: those known are said, and other files of it may have gained or lost a name.
+    names_unknown,
     /// Something of a transaction was compared with a copy that may be older than what one missed
     /// before it gave: what is said of it is true, and more may have changed.
     older_copy,
@@ -1863,7 +1866,7 @@ pub const Observer = struct {
             const dir = first + @as(u32, @intCast(i));
             var it = self.names.entries(dir);
             while (it.next()) |e| self.nameGoes(seq, e.block, dir, .{ .ino = e.ino, .name = e.name });
-            if (!self.names.whole(dir)) self.gap(.{ .reason = .table_full, .commit = seq, .ino = dir });
+            if (!self.names.whole(dir)) self.gap(.{ .reason = .names_unknown, .commit = seq, .ino = dir });
         }
     }
 
@@ -2083,7 +2086,7 @@ pub const Observer = struct {
                 while (it.next()) |i| {
                     if (self.pairOf(olds, &went, i, news, &came) == null) self.nameGoes(seq, b, dir, olds[i]);
                 }
-                if (unsure) self.gap(.{ .reason = .table_full, .block = b, .commit = seq, .ino = dir });
+                if (unsure) self.gap(.{ .reason = .names_unknown, .block = b, .commit = seq, .ino = dir });
             },
             .comes => {
                 var it = came.iterator(.{});
@@ -3805,7 +3808,7 @@ test "a name given to another file as its directory grows is told, or is a gap w
         const want = try std.mem.concat(testing.allocator, u8, &.{ went, came });
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, try told(r, &obs, &out));
-        if (known) try testing.expectEqual(@as(usize, 0), r.rec.gaps()) else try testing.expect(r.gapsOf(.table_full) > 0);
+        if (known) try testing.expectEqual(@as(usize, 0), r.rec.gaps()) else try testing.expect(r.gapsOf(.names_unknown) > 0);
     };
 }
 
