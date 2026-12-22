@@ -70,8 +70,8 @@ pub const Store = struct {
     owns_buffers: bool = true,
     /// What the start found, for the engine's status.
     replayed: usize = 0,
-    /// The wall time of the last input replayed, or of the start when none was: the time the
-    /// record gives events it writes again after a stop.
+    /// The wall time of the last input written or replayed, or of the start when none was: the
+    /// time the record gives events it writes late, after a stop or a want of memory.
     last_wall_ns: i64 = 0,
     dropped_torn_tail: bool = false,
     /// True when startup replayed an older saved state or log slot format and upgraded it on disk.
@@ -337,26 +337,54 @@ pub const Store = struct {
         try self.saveNow();
     }
 
+    /// The highest id of a computer whose folder or record remains, 0 when none does. Every
+    /// history keeps its records in a directory of its own (`recording.zig`), and a record made
+    /// before histories had one lies in `record/` itself: both are read.
     fn maxExistingComputerId(self: *const Store) OpenError!u64 {
-        const a = try self.maxIdInDir("computers", parseHexComputerFolder);
-        const b = try self.maxIdInDir("record", parseRecordComputerScope);
-        return @max(a, b);
+        var max_id = @max(try self.maxIdInDir("computers", parseHexComputerFolder), try self.maxIdInDir("record", parseRecordComputerScope));
+        const names = try self.namesIn("record");
+        defer sys.freeNames(self.gpa, names);
+        for (names) |name| {
+            if (!isHistoryDir(name)) continue;
+            var rel_buf: [64]u8 = undefined;
+            const rel = std.fmt.bufPrint(&rel_buf, "record/{s}", .{name}) catch |err| switch (err) {
+                error.NoSpaceLeft => unreachable, // a history's name has 33 bytes
+            };
+            max_id = @max(max_id, try self.maxIdInDir(rel, parseRecordComputerScope));
+        }
+        return max_id;
     }
 
-    fn maxIdInDir(self: *const Store, rel: []const u8, comptime parse: fn ([]const u8) ?u64) OpenError!u64 {
+    /// The names in `rel` of the data directory, none when it is not there. Freed with
+    /// `sys.freeNames`.
+    fn namesIn(self: *const Store, rel: []const u8) OpenError![][]u8 {
         var dir_buf: sys.PathBuf = undefined;
-        const names = self.ops.listDir(self.gpa, try self.dir.sub(&dir_buf, rel)) catch |err| switch (err) {
-            error.NotFound => return 0,
+        return self.ops.listDir(self.gpa, try self.dir.sub(&dir_buf, rel)) catch |err| switch (err) {
+            error.NotFound => &.{},
             error.OutOfMemory => return error.OutOfMemory,
             error.NameTooLong => return error.NameTooLong,
             error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         };
+    }
+
+    fn maxIdInDir(self: *const Store, rel: []const u8, comptime parse: fn ([]const u8) ?u64) OpenError!u64 {
+        const names = try self.namesIn(rel);
         defer sys.freeNames(self.gpa, names);
         var max_id: u64 = 0;
         for (names) |name| {
             if (parse(name)) |cid| max_id = @max(max_id, cid);
         }
         return max_id;
+    }
+
+    /// Whether `name` is the directory of a history's records: `h` and 32 hex digits.
+    fn isHistoryDir(name: []const u8) bool {
+        if (name.len != 33 or name[0] != 'h') return false;
+        for (name[1..]) |c| switch (c) {
+            '0'...'9', 'a'...'f' => {},
+            else => return false,
+        };
+        return true;
     }
 
     fn parseHexComputerFolder(name: []const u8) ?u64 {
@@ -395,6 +423,7 @@ pub const Store = struct {
         try self.ops.pwriteAll(self.log_fd, self.slot_buf, self.slots * slot_size);
         try self.ops.flush(self.log_fd);
         self.slots += 1;
+        self.last_wall_ns = wall_ns;
         return wall_ns;
     }
 
@@ -849,6 +878,29 @@ test "a new store's last wall time is the time it started" {
     defer store.deinit();
     try testing.expectEqual(@as(usize, 0), store.replayed);
     try testing.expectEqual(sim.wall_ns, store.last_wall_ns);
+}
+
+test "B20a: a new store gives no id of a computer whose record remains, in any history or at the top" {
+    const cases = [_]struct { kept: []const []const u8, next: u64 }{
+        .{ .kept = &.{}, .next = 1 },
+        .{ .kept = &.{"/data/record/c7"}, .next = 8 },
+        .{ .kept = &.{ "/data/record/h0000000000000000000000000000002a/c7", "/data/record/h0000000000000000000000000000002a/engine" }, .next = 8 },
+        // The highest of every history, of the top and of the folders.
+        .{ .kept = &.{ "/data/record/h0000000000000000000000000000002a/c12", "/data/record/hffffffffffffffffffffffffffffffff/c3", "/data/record/c5", "/data/computers/c-0000000000000009" }, .next = 13 },
+        // A name that is neither a history's nor a computer's says nothing of an id.
+        .{ .kept = &.{ "/data/record/h2a/c40", "/data/record/h0000000000000000000000000000002A/c41", "/data/record/h0000000000000000000000000000002a/c042" }, .next = 1 },
+    };
+    for (cases) |c| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        for (c.kept) |path| sim.mkdirDurable(path);
+        const ops = sim.ops();
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        var store = try Store.open(testing.allocator, &dir, History.save_every);
+        defer store.deinit();
+        try testing.expectEqual(c.next, store.state.next.computer);
+    }
 }
 
 noinline fn applyValidatedRaw(state: *core.State, raw: *const core.input.Raw, out: *core.Outputs) !void {

@@ -356,7 +356,7 @@ fn benchCounts(gpa: std.mem.Allocator, dir: [:0]const u8) !void {
     defer scope.close();
     const fields = try gpa.alloc(u8, recorder.counts.frame_size_max);
     defer gpa.free(fields);
-    var log: recorder.counts.ScopeLog = .{ .scope = &scope, .filter = null };
+    var log: recorder.counts.ScopeLog = .{ .scope = &scope, .guard = null };
     var counts: recorder.counts.Counts(recorder.counts.ScopeLog) = .init(&log, fields, std.time.ns_per_s);
     const start = nowNs();
     try log.recover(gpa, &counts);

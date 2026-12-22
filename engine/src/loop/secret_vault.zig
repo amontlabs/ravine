@@ -22,6 +22,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
+const recorder = @import("recorder");
 
 const api = engine.api;
 const limits = engine.core.limits;
@@ -167,6 +168,43 @@ const Prefilter = struct {
         return false;
     }
 
+    /// Where the first form of four bytes or more starts in `text`, from `from` on and before
+    /// `until`.
+    fn firstLong(pf: *const Prefilter, entries: []const *Entry, text: []const u8, from: usize, until: usize) ?usize {
+        if (pf.long_len == 0) return null;
+        const m: usize = pf.min_len;
+        var pos: usize = from + m - 1;
+        while (pos < text.len and pos + 1 - m < until) {
+            const h = hash2(text[pos - 1], text[pos]);
+            const sh = pf.shift[h];
+            if (sh > 0) {
+                pos += sh;
+                continue;
+            }
+            const start = pos + 1 - m;
+            var cur = pf.bucket_head[h];
+            while (cur != none) : (cur = pf.form_next[cur]) {
+                const form = entries[pf.form_entry[cur]].forms.sliceAt(pf.form_slot[cur]);
+                if (std.mem.startsWith(u8, text[start..], form)) return start;
+            }
+            pos += 1;
+        }
+        return null;
+    }
+
+    /// `firstLong`, of the forms shorter than that.
+    fn firstShort(pf: *const Prefilter, entries: []const *Entry, text: []const u8, from: usize, until: usize) ?usize {
+        if (pf.short_len == 0) return null;
+        for (text[from..until], from..) |b, i| {
+            if ((pf.short_first[b >> 6] & (@as(u64, 1) << @intCast(b & 63))) == 0) continue;
+            for (0..pf.short_len) |si| {
+                const form = entries[pf.short_entry[si]].forms.sliceAt(pf.short_slot[si]);
+                if (std.mem.startsWith(u8, text[i..], form)) return i;
+            }
+        }
+        return null;
+    }
+
     fn appearsIn(pf: *const Prefilter, entries: []const *Entry, text: []const u8) bool {
         if (pf.long_len > 0 and text.len >= pf.min_len) {
             const m: usize = pf.min_len;
@@ -217,6 +255,9 @@ pub const Vault = struct {
     entries: std.ArrayList(*Entry),
     /// Fixed-size zero-alloc Wu-Manber prefilter over active forms; wiped with `secureZero`.
     pf: Prefilter = .{},
+    /// How many values were ever kept. Text searched when it was the same as now was searched
+    /// for every value kept now.
+    values_kept: u64 = 0,
 
     /// Allocates and zeroes a reusable base slab of `limits.secrets` entries.
     pub fn allocBase(gpa: std.mem.Allocator) error{OutOfMemory}![]Entry {
@@ -349,6 +390,7 @@ pub const Vault = struct {
         @memcpy(e.bytes[0..bytes.len], bytes);
         e.len = @intCast(bytes.len);
         e.forms.fill(e.bytes[0..bytes.len]);
+        self.values_kept += 1;
         self.rebuildIndex();
     }
 
@@ -475,6 +517,57 @@ pub const Vault = struct {
             if (e.forms.foundIn(text)) return true;
         }
         return false;
+    }
+
+    /// The value searched for that starts first in `text`, from `from` on, and the longest of those
+    /// that start there. It reads no further than it must: going on from one to the next reads a
+    /// text once.
+    pub fn firstIn(self: *const Vault, text: []const u8, from: usize) ?recorder.search.Found {
+        if (self.indexFresh()) {
+            var at = from;
+            var width: usize = 256;
+            while (at < text.len) : (width *|= 2) {
+                const until = @min(text.len, at +| width);
+                const long = self.pf.firstLong(self.entries.items, text, at, until);
+                const short = self.pf.firstShort(self.entries.items, text, at, until);
+                if (long) |l| return self.foundAt(text, if (short) |s| @min(l, s) else l);
+                if (short) |s| return self.foundAt(text, s);
+                at = until;
+            }
+            return null;
+        }
+        var at = from;
+        var width: usize = 256;
+        while (at < text.len) : (width *|= 2) {
+            // Where the next one has to start to be the first.
+            var until = @min(text.len, at +| width);
+            const last = until;
+            for (self.entries.items) |e| {
+                if (!e.used or e.len == 0) continue;
+                for (e.forms.slices()) |form| {
+                    if (form.len == 0) continue;
+                    const end = @min(text.len, until + form.len - 1);
+                    until = std.mem.indexOfPos(u8, text[0..end], at, form) orelse continue;
+                }
+            }
+            if (until < last) return self.foundAt(text, until);
+            at = until;
+        }
+        return null;
+    }
+
+    fn foundAt(self: *const Vault, text: []const u8, start: usize) recorder.search.Found {
+        var end = start;
+        var id = orphan_id;
+        for (self.entries.items) |e| {
+            if (!e.used or e.len == 0) continue;
+            for (e.forms.slices()) |form| {
+                if (start + form.len <= end or !std.mem.startsWith(u8, text[start..], form)) continue;
+                end = start + form.len;
+                id = e.id;
+            }
+        }
+        return .{ .start = start, .end = end, .place = api.placeholder(id) };
     }
 
     /// A copy of `text` with every byte that a form of a value covers replaced. Matches that
@@ -1146,4 +1239,42 @@ test "a value added and deleted again and again is searched for in one entry" {
     try std.testing.expectEqual(@as(usize, 1), v.searched());
     try std.testing.expectEqual(@as(usize, limits.secrets), v.entries.items.len);
     try std.testing.expect(v.appearsIn("x same-value-every-time y"));
+}
+
+test "the first value in a text from any place is the one a plain reading finds, whatever the lengths of the values" {
+    var prng: std.Random.DefaultPrng = .init(0xf1457);
+    const r = prng.random();
+    for (0..300) |_| {
+        var v = try Vault.init(std.testing.allocator);
+        defer v.deinit();
+        var forms: [3]Forms = undefined;
+        var values: [3][12]u8 = undefined;
+        var lens: [3]usize = undefined;
+        for (&values, &lens, &forms, 1..) |*value, *len, *f, id| {
+            len.* = r.intRangeAtMost(usize, 1, value.len);
+            for (value[0..len.*]) |*b| b.* = "ab\"\\"[r.uintLessThan(usize, 4)];
+            try v.putSearched(@fromBackingInt(id), value[0..len.*]);
+            f.fill(value[0..len.*]);
+        }
+        // Past the number of values the index holds, the text is read for each form.
+        if (r.boolean()) v.pf.overflow = true;
+        var text: [700]u8 = undefined;
+        for (&text) |*b| b.* = if (r.uintLessThan(u8, 8) == 0) 'z' else "ab\"\\"[r.uintLessThan(usize, 4)];
+        var from: usize = 0;
+        while (from <= text.len) : (from += r.intRangeAtMost(usize, 1, 90)) {
+            var start: ?usize = null;
+            var end: usize = 0;
+            for (from..text.len) |at| {
+                for (&forms) |*f| for (f.slices()) |form| {
+                    if (form.len > 0 and std.mem.startsWith(u8, text[at..], form)) end = @max(end, at + form.len);
+                };
+                if (end == 0) continue;
+                start = at;
+                break;
+            }
+            const got = v.firstIn(&text, from);
+            try std.testing.expectEqual(start, if (got) |g| g.start else null);
+            if (got) |g| try std.testing.expectEqual(end, g.end);
+        }
+    }
 }

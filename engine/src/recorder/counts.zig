@@ -26,6 +26,8 @@ const recorder = @import("recorder.zig");
 const segment = @import("segment.zig");
 
 const json = io.json;
+const own_fields = @import("fields.zig");
+const search = @import("search.zig");
 const Source = recorder.Source;
 
 /// A source that numbers its lines: anything but the engine's own events, which the ring numbers.
@@ -243,7 +245,7 @@ pub const Entry = union(enum) {
     /// asked.
     open: struct { count: u64, origin: Origin, process: u64, version: u32 },
     /// A line of the source, its number `n`, its fields read from the frame.
-    line: struct { count: u64, n: u64, origin: Origin, kind: []const u8, fields: *const std.json.ObjectMap, keys_checked: bool = false },
+    line: struct { count: u64, n: u64, origin: Origin, kind: []const u8, fields: *const std.json.ObjectMap },
     /// Numbers `first` to `first + missing - 1` are missing: an exact gap.
     gap: struct { count: u64, first: u64, missing: u64 },
     /// The count ends after number `after` with a gap of unknown size.
@@ -407,10 +409,9 @@ pub fn Counts(comptime Log: type) type {
             const fields = readFields(self.fields_fba.allocator(), fields_text) orelse return self.violate(origin, .bad_frame);
             // A name the filter would change holds a secret's value: written changed, it could be
             // the same as another name, and the line would not read.
-            const keys_checked = comptime @hasDecl(Log, "namesPass");
-            if (keys_checked and !self.log.namesPass(&fields)) return self.violate(origin, .bad_frame);
+            if (comptime @hasDecl(Log, "namesPass")) if (!self.log.namesPass(&fields)) return self.violate(origin, .bad_frame);
             try self.fillTo(o, n - 1);
-            self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields, .keys_checked = keys_checked } }) catch |err| {
+            self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields } }) catch |err| {
                 // A line the filter made longer than a line may be is a gap of one: the source
                 // goes on, and the number is accounted for.
                 if (comptime hasError(Log.Error, "LineTooLong")) switch (err) {
@@ -523,6 +524,14 @@ pub fn Counts(comptime Log: type) type {
                     s.open = null;
                 },
             }
+        }
+
+        /// Every count open is quiet since `now_ns` and no earlier: after `recover`, for the log
+        /// does not say when a source was last heard, and while no source can send.
+        pub fn quietSince(self: *Self, now_ns: u64) void {
+            for (&self.slots) |*s| if (s.open) |*o| {
+                o.quiet_since_ns = now_ns;
+            };
         }
 
         fn slotOfCount(self: *Self, count: u64) ?*Slot {
@@ -699,11 +708,11 @@ fn bigUint(s: []const u8) ?u64 {
 // The log of the engine: a scope of the record
 // ---------------------------------------------------------------------------------------------
 
-/// Writes the counts' entries as lines of a scope, each string of a source's fields through
-/// `filter`, which takes out a secret's value.
+/// Writes the counts' entries as lines of a scope, a source's fields with what `guard` finds taken
+/// out of them (`fields`).
 pub const ScopeLog = struct {
     scope: *recorder.Scope,
-    filter: ?json.Filter,
+    guard: ?search.Guard,
     /// While true, no line of a source is written (`VaultGate`): a secret's value is missing, so
     /// the filter does not know all it must take out. The line is refused, never acknowledged,
     /// and the source sends it again.
@@ -726,7 +735,7 @@ pub const ScopeLog = struct {
         // A scope's lines never go back in time, even when the wall clock does.
         const time_ns = @max(now, self.scope.last_time_ns orelse now);
         const recorder_source: Source = .{ .outside_fact = .recorder };
-        const fields: EntryFields = .{ .entry = e, .filter = self.filter };
+        const fields: EntryFields = .{ .entry = e, .guard = self.guard };
         switch (e) {
             .open, .end => try self.scope.append(time_ns, "mark", recorder_source, fields),
             .gap, .lost => try self.scope.append(time_ns, "gap", recorder_source, fields),
@@ -739,10 +748,10 @@ pub const ScopeLog = struct {
         try self.scope.commit();
     }
 
-    /// Whether the filter leaves every name of `fields`, at any depth, as it is.
+    /// Whether the guard leaves every name of `fields`, at any depth, as it is.
     pub fn namesPass(self: *const ScopeLog, fields: *const std.json.ObjectMap) bool {
-        const f = self.filter orelse return true;
-        return namesPassIn(f, .{ .object = fields.* });
+        const g = &(self.guard orelse return true);
+        return namesPassIn(g, .{ .object = fields.* });
     }
 
     /// Reads back what the scope's lines say about counts, for `Counts.recover`.
@@ -846,7 +855,7 @@ fn writeObjectFields(jw: *json.Stringify, fields: anytype) json.Error!void {
 /// The fields of an entry's line, after the ones every line carries.
 const EntryFields = struct {
     entry: Entry,
-    filter: ?json.Filter,
+    guard: ?search.Guard,
 
     pub fn writeFields(self: EntryFields, jw: *json.Stringify) json.Error!void {
         switch (self.entry) {
@@ -878,53 +887,33 @@ const EntryFields = struct {
             },
             .line => |l| {
                 try writeCount(jw, l.count, l.n);
-                const key_filter = if (l.keys_checked) null else self.filter;
                 var it = l.fields.iterator();
-                while (it.next()) |kv| {
-                    try writeKey(jw, kv.key_ptr.*, key_filter);
-                    try writeValue(jw, kv.value_ptr.*, self.filter, key_filter);
-                }
+                while (it.next()) |kv| try own_fields.writeField(jw, l.fields, kv.key_ptr.*, kv.value_ptr.*, if (self.guard) |*g| g else null);
             },
         }
     }
 };
 
-fn namesPassIn(f: json.Filter, v: std.json.Value) bool {
+fn namesPassIn(g: *const search.Guard, v: std.json.Value) bool {
     switch (v) {
-        .array => |a| for (a.items) |item| if (!namesPassIn(f, item)) return false,
+        .array => |a| for (a.items) |item| if (!namesPassIn(g, item)) return false,
         .object => |o| {
             var it = o.iterator();
             while (it.next()) |kv| {
-                const changed = f.filter_fn(f.ctx, f.gpa, kv.key_ptr.*) catch |err| switch (err) {
+                const changed = g.clean(kv.key_ptr.*, .{}) catch |err| switch (err) {
                     // Not known to pass: refused.
                     error.OutOfMemory => return false,
                 };
                 if (changed) |c| {
-                    std.crypto.secureZero(u8, c);
-                    f.gpa.free(c);
+                    search.wipeFree(g.filter.gpa, c);
                     return false;
                 }
-                if (!namesPassIn(f, kv.value_ptr.*)) return false;
+                if (!namesPassIn(g, kv.value_ptr.*)) return false;
             }
         },
         .null, .bool, .integer, .float, .number_string, .string => {},
     }
     return true;
-}
-
-/// Writes the name of a source's field, through `filter` as its strings are.
-fn writeKey(jw: *json.Stringify, key: []const u8, filter: ?json.Filter) json.Error!void {
-    var owned: ?[]u8 = null;
-    if (filter) |f| owned = f.filter_fn(f.ctx, f.gpa, key) catch |err| switch (err) {
-        error.OutOfMemory => return error.WriteFailed,
-    };
-    defer if (owned) |o| {
-        std.crypto.secureZero(u8, o);
-        filter.?.gpa.free(o);
-    };
-    try jw.beginObjectFieldRaw();
-    try json.writeStringLiteral(jw.writer, owned orelse key);
-    jw.endObjectFieldRaw();
 }
 
 fn writeCount(jw: *json.Stringify, count: u64, n: ?u64) json.Error!void {
@@ -937,34 +926,6 @@ fn writeCount(jw: *json.Stringify, count: u64, n: ?u64) json.Error!void {
         try jw.write(num);
     }
     try jw.endObject();
-}
-
-/// Writes a value of a source's fields, every string, names of fields among them, through
-/// `filter` (keys use `key_filter`, which is null when `namesPass` already verified every key).
-fn writeValue(jw: *json.Stringify, v: std.json.Value, filter: ?json.Filter, key_filter: ?json.Filter) json.Error!void {
-    switch (v) {
-        .null => try jw.write(null),
-        .bool => |b| try jw.write(b),
-        .integer => |i| try jw.write(i),
-        .float => |f| try jw.write(f),
-        // `readFields` took it only as a whole number of 64 bits.
-        .number_string => |s| try jw.write(bigUint(s) orelse return error.WriteFailed),
-        .string => |s| try json.writeString(jw, s, filter),
-        .array => |a| {
-            try jw.beginArray();
-            for (a.items) |item| try writeValue(jw, item, filter, key_filter);
-            try jw.endArray();
-        },
-        .object => |o| {
-            try jw.beginObject();
-            var it = o.iterator();
-            while (it.next()) |kv| {
-                try writeKey(jw, kv.key_ptr.*, key_filter);
-                try writeValue(jw, kv.value_ptr.*, filter, key_filter);
-            }
-            try jw.endObject();
-        },
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1841,7 +1802,7 @@ const ScopeRun = struct {
     fn run(r: *ScopeRun, ops: *const sys.Sys) !void {
         var scope = try recorder.Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
         defer scope.close();
-        var log: ScopeLog = .{ .scope = &scope, .filter = null };
+        var log: ScopeLog = .{ .scope = &scope, .guard = null };
         var c = Counts(ScopeLog).init(&log, &r.fields, 1000);
         try log.recover(testing.allocator, &c);
         var buf: [replies_max]Reply = undefined;
@@ -1977,7 +1938,7 @@ test "counts on a scope: hostile frames never write a number twice, and every li
     const ops = sim.ops();
     var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
     defer scope.close();
-    var log: ScopeLog = .{ .scope = &scope, .filter = null };
+    var log: ScopeLog = .{ .scope = &scope, .guard = null };
     var fields: [16384]u8 = undefined;
     var c = Counts(ScopeLog).init(&log, &fields, 5);
     var prng: std.Random.DefaultPrng = .init(0x5eed);
@@ -2071,13 +2032,8 @@ test "counts on a scope: a source's text passes through the filter, and a name t
     const ops = sim.ops();
     var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
     defer scope.close();
-    const Hide = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
-        }
-    };
-    var log: ScopeLog = .{ .scope = &scope, .filter = .{ .ctx = &scope, .filter_fn = Hide.filter, .gpa = testing.allocator } };
+    const words: search.Words = .{ .words = &.{.{ "hunter2", "ravine-secret-1" }} };
+    var log: ScopeLog = .{ .scope = &scope, .guard = words.guard(testing.allocator) };
     var fields: [4096]u8 = undefined;
     var c = Counts(ScopeLog).init(&log, &fields, 5);
     const origin: Origin = .{ .outside_fact = .boundary };
@@ -2098,7 +2054,109 @@ test "counts on a scope: a source's text passes through the filter, and a name t
     try testing.expect(std.mem.indexOf(u8, out.items, "\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\"") != null);
 }
 
-/// A scope of the simulated machine at `/rec/c1`, with its counts, the filter `filter` on every
+test "counts on a scope: a secret's value is taken out of a name held as its bytes, or escaped, and the line says the name is escaped" {
+    // A value of letters, and one with a byte that is no character and a backslash.
+    const words: search.Words = .{ .words = &.{ .{ "hunter2", "PLACE" }, .{ "k\xfe\\y", "PLACE" } } };
+    var b: Bench = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    try b.open(words.guard(testing.allocator));
+    defer b.close();
+    const origin: Origin = .{ .outside_fact = .disk_tap };
+    try b.c.hello(origin, 1, 1, null, 0);
+    // What a source sends, and what the record holds of it.
+    const lines = [_]struct { []const u8, []const u8 }{
+        // `/hunter2\xff`, then with a backslash of its own.
+        .{ "{\"path\":[47,104,117,110,116,101,114,50,255],\"size\":3}", "\"path\":\"/PLACE\\\\xff\",\"path_escaped\":true,\"size\":3}" },
+        .{ "{\"path\":[92,104,117,110,116,101,114,50,255]}", "\"path\":\"\\\\\\\\PLACE\\\\xff\",\"path_escaped\":true}" },
+        // One argument of several.
+        .{ "{\"argv\":[\"rm\",[104,117,110,116,101,114,50,255],[97,255]]}", "\"argv\":[\"rm\",\"PLACE\\\\xff\",[97,255]],\"argv_escaped\":true}" },
+        .{ "{\"o\":{\"path\":[104,117,110,116,101,114,50]}}", "\"o\":{\"path\":\"PLACE\",\"path_escaped\":true}}" },
+        // Escaped by the helper: the value is there as it is, or only as the bytes it stands for.
+        .{ "{\"path\":\"/hunter2\\\\xff\",\"path_escaped\":true}", "\"path\":\"/PLACE\\\\xff\",\"path_escaped\":true}" },
+        .{ "{\"path\":\"/k\\\\xfe\\\\\\\\y\",\"path_escaped\":true}", "\"path\":\"/PLACE\",\"path_escaped\":true}" },
+        .{ "{\"path\":\"/hunter2k\\\\xfe\\\\\\\\y\",\"path_escaped\":true}", "\"path\":\"/PLACEPLACE\",\"path_escaped\":true}" },
+        // No value in it, and numbers that are no text.
+        .{ "{\"path\":[47,97,255],\"ports\":[22,8080],\"none\":[]}", "\"path\":[47,97,255],\"ports\":[22,8080],\"none\":[]}" },
+        .{ "{\"n\":[104,117,110,116,101,114,50,256]}", "\"n\":[104,117,110,116,101,114,50,256]}" },
+    };
+    for (lines, 1..) |line, n| try b.c.line(origin, 1, n, "file_change", line[0], 1);
+    try testing.expectEqual(@as(u64, 0), b.c.violations);
+    try b.scope.commit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
+    var it = std.mem.tokenizeScalar(u8, out.items, '\n');
+    // The line the count begins with.
+    _ = it.next();
+    for (lines) |line| {
+        const got = it.next().?;
+        testing.expect(std.mem.endsWith(u8, got, line[1])) catch |err| {
+            std.debug.print("sent {s}\ngot {s}\n", .{ line[0], got });
+            return err;
+        };
+    }
+}
+
+test "counts on a scope: a digest of a name is written under the recorder's key alone, so names stay apart and no guess of a value can be tried" {
+    const words: search.Words = .{ .words = &.{.{ "hunter2", "PLACE" }} };
+    const plain = struct {
+        fn of(name: []const u8) [16]u8 {
+            var h: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(name, &h, .{});
+            return std.fmt.bytesToHex(h[0..8].*, .lower);
+        }
+    }.of;
+    // A command whose last argument is not UTF-8, as its helper writes it: the digest is of all of
+    // it, and every byte but the value is in the line.
+    const argv = "curl\x00-u\x00admin:hunter2\x00caf\xe9";
+    const given = plain(argv);
+    const other = plain("/long/other");
+    const keys = [_]?[32]u8{ @splat(1), @splat(1), @splat(2), null };
+    var written: [keys.len][]const u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (&keys, &written) |*key, *digest| {
+        var b: Bench = .{ .sim = .init(testing.allocator, .{}) };
+        defer b.sim.deinit();
+        b.sim.mkdirDurable("/rec");
+        var guard = words.guard(testing.allocator);
+        if (key.*) |*k| guard.name_key = k;
+        try b.open(guard);
+        defer b.close();
+        const origin: Origin = .{ .outside_fact = .disk_tap };
+        try b.c.hello(origin, 1, 1, null, 0);
+        try b.c.line(origin, 1, 1, "process", try std.fmt.allocPrint(arena, "{{\"argv\":[\"curl\",\"-u\",\"admin:hunter2\",\"caf\\\\xe9\"],\"argv_escaped\":true,\"argv_digest\":\"{s}\"}}", .{&given}), 1);
+        // No value in this one: its digest is keyed all the same.
+        try b.c.line(origin, 1, 2, "file", try std.fmt.allocPrint(arena, "{{\"o\":{{\"path\":\"/long\",\"path_cut\":true,\"path_bytes\":11,\"path_digest\":\"{s}\"}},\"old_path_digest\":\"{s}\",\"name_digest\":7}}", .{ &other, &given }), 1);
+        try b.scope.commit();
+        var out: std.ArrayList(u8) = .empty;
+        _ = try recorder.queryWithSys(arena, &b.ops, "/rec/c1", 1, .{}, &out);
+        for ([_][]const u8{ "hunter2", &given, &other }) |not| try testing.expect(std.mem.indexOf(u8, out.items, not) == null);
+        var it = std.mem.tokenizeScalar(u8, out.items, '\n');
+        _ = it.next();
+        const one = (try std.json.parseFromSliceLeaky(std.json.Value, arena, it.next().?, .{})).object;
+        try testing.expectEqualStrings("admin:PLACE", one.get("argv").?.array.items[2].string);
+        const two = (try std.json.parseFromSliceLeaky(std.json.Value, arena, it.next().?, .{})).object;
+        try testing.expect(two.get("name_digest").? == .null);
+        if (key.* == null) {
+            try testing.expect(one.get("argv_digest").? == .null);
+            digest.* = "";
+            continue;
+        }
+        digest.* = one.get("argv_digest").?.string;
+        try testing.expectEqual(@as(usize, 16), digest.len);
+        // One name has one digest, in whichever field; another has another.
+        try testing.expectEqualStrings(digest.*, two.get("old_path_digest").?.string);
+        try testing.expect(!std.mem.eql(u8, digest.*, two.get("o").?.object.get("path_digest").?.string));
+    }
+    // The same key gives it again, another does not.
+    try testing.expectEqualStrings(written[0], written[1]);
+    try testing.expect(!std.mem.eql(u8, written[0], written[2]));
+}
+
+/// A scope of the simulated machine at `/rec/c1`, with its counts, the guard `guard` on every
 /// string a source sends.
 const Bench = struct {
     sim: SimSys,
@@ -2108,10 +2166,10 @@ const Bench = struct {
     fields: [8 * frame_size_max]u8 = undefined,
     c: Counts(ScopeLog) = undefined,
 
-    fn open(b: *Bench, filter: ?json.Filter) !void {
+    fn open(b: *Bench, guard: ?search.Guard) !void {
         b.ops = b.sim.ops();
         b.scope = try recorder.Scope.openWithSys(testing.allocator, &b.ops, "/rec/c1", 1);
-        b.log = .{ .scope = &b.scope, .filter = filter };
+        b.log = .{ .scope = &b.scope, .guard = guard };
         b.c = Counts(ScopeLog).init(&b.log, &b.fields, 1000);
         try b.log.recover(testing.allocator, &b.c);
     }
@@ -2184,13 +2242,8 @@ test "counts on a scope: a field whose name holds a secret's value is refused, a
     b.* = .{ .sim = .init(testing.allocator, .{}) };
     defer b.sim.deinit();
     b.sim.mkdirDurable("/rec");
-    const Hide = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
-        }
-    };
-    try b.open(.{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator });
+    const words: search.Words = .{ .words = &.{.{ "hunter2", "ravine-secret-1" }} };
+    try b.open(words.guard(testing.allocator));
     defer b.close();
     const origin: Origin = .{ .outside_fact = .boundary };
     try b.c.hello(origin, 1, 1, null, 0);
@@ -2208,13 +2261,8 @@ test "counts on a scope: a number past 2^63 is a number, too many values are ref
     b.* = .{ .sim = .init(testing.allocator, .{}) };
     defer b.sim.deinit();
     b.sim.mkdirDurable("/rec");
-    const Grow = struct {
-        fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
-            if (std.mem.indexOf(u8, text, "ab") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "ab", "ravine-secret-9");
-        }
-    };
-    try b.open(.{ .ctx = &b.scope, .filter_fn = Grow.filter, .gpa = testing.allocator });
+    const words: search.Words = .{ .words = &.{.{ "ab", "ravine-secret-9" }} };
+    try b.open(words.guard(testing.allocator));
     defer b.close();
     const origin: Origin = .{ .inside_report = .probe };
     try b.c.hello(origin, 1, 1, null, 0);
