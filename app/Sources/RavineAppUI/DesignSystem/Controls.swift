@@ -58,13 +58,6 @@ struct Surface<Content: View>: View {
     }
 }
 
-enum RavineGlass {
-    static func isEnabled(reduceTransparency: Bool, highContrast: Bool) -> Bool {
-        if #available(macOS 26, *) { return !reduceTransparency && !highContrast }
-        return false
-    }
-}
-
 // MARK: - Focus ring
 
 /// Whether the person is moving through the app with the keyboard. A click on a control gives it

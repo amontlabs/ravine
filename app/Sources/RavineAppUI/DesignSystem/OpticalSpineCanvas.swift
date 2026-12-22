@@ -593,7 +593,7 @@ final class OpticalSpineCanvasNSView: NSView {
 
     /// Converts an AppKit event location into `root`'s top-left coordinate space.
     /// `OpticalSpineCanvasNSView` keeps the default unflipped backing layer and flips `root` once
-    /// (matching `GrainBenchNSView` and `OverviewTimelineCanvasNSView`) so all `CGImage` strata
+    /// (matching `OverviewTimelineCanvasNSView`) so all `CGImage` strata
     /// and `CAShapeLayer` overlays share top-left coordinates without double-flipping.
     private func topLeftPoint(for event: NSEvent) -> CGPoint {
         let raw = convert(event.locationInWindow, from: nil)

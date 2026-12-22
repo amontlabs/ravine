@@ -134,16 +134,4 @@ import Testing
         #expect(!TimelineCanvas.isInView(CGPoint(x: 300, y: 400), visible: visible), "scrolled off below")
         #expect(TimelineCanvas.isInView(CGPoint(x: 900, y: 900), visible: .zero), "nothing measured yet")
     }
-
-    /// Glass only on macOS 26, and never under Reduce Transparency or Increase Contrast.
-    @Test func glassGivesWayToTransparencyAndContrastSettings() {
-        #expect(!RavineGlass.isEnabled(reduceTransparency: true, highContrast: false))
-        #expect(!RavineGlass.isEnabled(reduceTransparency: false, highContrast: true))
-        #expect(!RavineGlass.isEnabled(reduceTransparency: true, highContrast: true))
-        if #available(macOS 26, *) {
-            #expect(RavineGlass.isEnabled(reduceTransparency: false, highContrast: false))
-        } else {
-            #expect(!RavineGlass.isEnabled(reduceTransparency: false, highContrast: false))
-        }
-    }
 }

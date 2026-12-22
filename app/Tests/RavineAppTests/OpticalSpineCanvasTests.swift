@@ -40,22 +40,31 @@ import Testing
 
         /// Hands the view what SwiftUI would, and returns how many images it drew for it.
         @discardableResult
-        func apply(lens: ComputerLens = .record, selected: Int64? = nil) -> Int {
+        func apply(lens: ComputerLens = .record, selected: Int64? = nil, verifyFailed: Int64? = nil, isLive: Bool = true) -> Int {
             let before = view.drawnImageCount
-            view.apply(model(lens: lens, selected: selected))
+            view.apply(model(lens: lens, selected: selected, verifyFailed: verifyFailed, isLive: isLive))
             return view.drawnImageCount - before
         }
 
-        private func model(lens: ComputerLens, selected: Int64?) -> OpticalSpineModel {
+        private func model(lens: ComputerLens, selected: Int64?, verifyFailed: Int64? = nil, isLive: Bool = true) -> OpticalSpineModel {
             OpticalSpineModel(
                 computerId: 1,
                 lineage: [OpticalSpineSegment(computerId: 1, name: "agent-1", startNs: start, endNs: nil, isOwn: true)],
                 marks: [OpticalSpineMark(id: 1, computerId: 1, createdAtNs: start + 600 * second, trigger: .asked, isOwn: true, name: nil)],
-                ownStartNs: start, t0Ns: start, t1Ns: max(lastLineNs, start + 60 * second), isLive: true,
+                ownStartNs: start, t0Ns: start, t1Ns: max(lastLineNs, start + 60 * second), isLive: isLive,
                 sources: [GrainBenchSource(series: series, fromNs: start)], grainVersion: seq, gapTimesNs: [],
                 activeLens: lens, activeSpan: nil,
                 selectedLineSpan: selected.map { SelectedRecordTimeSpan(computerId: 1, startNs: $0, endNs: $0) },
-                verifyFailTimeNs: nil, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
+                verifyFailTimeNs: verifyFailed, verifyFailSeq: nil, recorderBehind: false, recorderBehindFromNs: nil)
+        }
+
+        /// Every layer of the bench, the lowest first: the backdrop, five strata, the chrome, then the
+        /// overlays.
+        var layers: [CALayer] { view.layer?.sublayers?.first?.sublayers ?? [] }
+
+        /// The overlay filled with `color`, when it shows.
+        func shown(_ color: CGColor) -> CAShapeLayer? {
+            layers.compactMap { $0 as? CAShapeLayer }.first { !$0.isHidden && $0.fillColor == color }
         }
 
         /// What each stratum's layer holds, from Model to Report.
@@ -139,6 +148,60 @@ import Testing
         bench.now += 4 * Self.second
         #expect(bench.apply(lens: .diff) == Self.everyImage)
         #expect(bench.apply(lens: .network) == 0)
+        bench.view.tearDown()
+    }
+
+    /// Each stratum sits at its own pitch under the rail, and a lens dims the ones it does not read.
+    @Test func eachStratumIsALayerThatALensDims() {
+        let bench = Bench()
+        for lens in ComputerLens.allCases {
+            bench.apply(lens: lens)
+            let strata = bench.layers[1...5]
+            #expect(strata.map(\.opacity) == GrainBenchStyle.opacities(emphasized: GrainBenchStyle.emphasizedStrata(for: lens)), "\(lens)")
+            for (index, layer) in strata.enumerated() {
+                #expect(layer.frame.minY == DesignGeometry.GrainBench.strataTop + CGFloat(index) * DesignGeometry.GrainBench.stratumPitch)
+                #expect(layer.frame.height == DesignGeometry.GrainBench.stratumPitch)
+            }
+        }
+        bench.view.tearDown()
+    }
+
+    @Test func aRefusedHostIsACarmineMarkOfTheChrome() throws {
+        let bench = Bench()
+        bench.apply()
+        let carmine = Palette(scheme: .dark).swatch(.carmine)
+        func marks() throws -> Int {
+            let contents = try #require(bench.layers[6].contents)
+            return Wave2OverviewSpineV3Tests.pixels(in: contents as! CGImage, near: carmine)
+        }
+        #expect(try marks() == 0)
+        bench.record("host_reached", at: bench.now, fields: ["host": "evil.example", "denied": true])
+        bench.apply()
+        #expect(try marks() > 0)
+        bench.view.tearDown()
+    }
+
+    @Test func theNeedleIsClayAndAFailedCheckCarmineOnlyWhileThereIsOne() throws {
+        let bench = Bench()
+        let palette = Palette(scheme: .dark)
+        let clay = palette.swatch(.clay).cgColor, carmine = palette.swatch(.carmine).cgColor
+        let moment = Self.start + 900 * Self.second
+        bench.apply(selected: moment, verifyFailed: moment)
+        let x = try #require(bench.view.drawnAxis?.x(for: moment))
+        #expect(abs(try #require(bench.shown(clay)?.path?.boundingBox).midX - x) <= 3)
+        #expect(abs(try #require(bench.shown(carmine)?.path?.boundingBox).minX - x) <= 4)
+        bench.apply()
+        #expect(bench.shown(clay) == nil && bench.shown(carmine) == nil)
+        bench.view.tearDown()
+    }
+
+    @Test func aBenchThatIsNotLiveEndsAtItsNewestLine() {
+        let bench = Bench()
+        bench.record("tool_call", at: Self.start + 1800 * Self.second)
+        bench.apply(isLive: false)
+        #expect(bench.view.drawnAxis?.t1 == Self.start + 1800 * Self.second)
+        bench.apply()
+        #expect(bench.view.drawnAxis?.t1 == bench.now)
         bench.view.tearDown()
     }
 

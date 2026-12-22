@@ -41,19 +41,6 @@ import Testing
 
     static let axis = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 6), GrainKnot(timeNs: 10 * second, x: 406)])
 
-    static func bench(_ content: GrainBenchContent) -> GrainBenchNSView {
-        let view = GrainBenchNSView()
-        view.frame = CGRect(x: 0, y: 0, width: 412, height: DesignTokens.Layout.spineHeight)
-        view.palette = Palette(scheme: .dark)
-        view.apply(content)
-        return view
-    }
-
-    static func content(version: UInt64 = 1) -> GrainBenchContent {
-        GrainBenchContent(
-            sources: [GrainBenchSource(series: series())], grainVersion: version, axis: axis, style: .spine)
-    }
-
     // MARK: Restore arcs
 
     /// A restore is drawn to the checkpoint it names as that checkpoint is now, though the record
@@ -83,37 +70,7 @@ import Testing
 
     // MARK: Grain bench
 
-    @Test func theBenchDrawsFiveStrataEachOnALayerOfItsOwn() {
-        let view = Self.bench(Self.content())
-        #expect(view.stratumLayers.count == 5)
-        #expect(view.stratumLayers.allSatisfy { $0.contents != nil })
-        #expect(view.rasterizeCount == 1)
-        // Each stratum's layer sits at its own pitch under the rail.
-        for (index, layer) in view.stratumLayers.enumerated() {
-            #expect(layer.frame.minY == DesignGeometry.GrainBench.strataTop + CGFloat(index) * DesignGeometry.GrainBench.stratumPitch)
-            #expect(layer.frame.height == DesignGeometry.GrainBench.stratumPitch)
-        }
-        // Every stratum holds its line; the Host stratum its refused host too.
-        let columns = view.columns
-        #expect(columns.own[0].reduce(0, +) == 2)
-        for stratum in 1...4 { #expect(columns.own[stratum].reduce(0, +) >= 1, "stratum \(stratum)") }
-        #expect(columns.denied.contains(true))
-        #expect(columns.gap.contains(true))
-    }
-
-    @Test func aLensMovesOnlyTheOpacityOfTheStrata() {
-        let view = Self.bench(Self.content())
-        let drawn = view.rasterizeCount
-        let images = view.stratumLayers.map { $0.contents as AnyObject? }
-        for lens in ComputerLens.allCases {
-            var next = view.content
-            next.emphasizedStrata = GrainBenchStyle.emphasizedStrata(for: lens)
-            view.apply(next)
-            let expected = GrainBenchStyle.opacities(emphasized: next.emphasizedStrata)
-            #expect(view.stratumLayers.map(\.opacity) == expected, "\(lens)")
-            #expect(view.rasterizeCount == drawn, "\(lens) drew the grain again")
-            #expect(zip(view.stratumLayers, images).allSatisfy { ($0.contents as AnyObject?) === $1 }, "\(lens)")
-        }
+    @Test func aLensEmphasizesTheStrataItReads() {
         #expect(GrainBenchStyle.emphasizedStrata(for: .record) == nil)
         #expect(GrainBenchStyle.emphasizedStrata(for: .diff) == IndexSet(integer: 2))
         #expect(GrainBenchStyle.emphasizedStrata(for: .network) == IndexSet(integer: 3))
@@ -123,114 +80,17 @@ import Testing
         #expect(GrainBenchStyle.opacities(emphasized: IndexSet([0, 1])) == [1, 1, 0.4, 0.4, 0.4])
     }
 
-    @Test func newGrainOrANewAxisDrawsAgainAndOverlaysDoNot() {
-        let view = Self.bench(Self.content())
-        var next = view.content
-        next.caliper = GrainCaliper(a: 60, b: 200)
-        next.needleX = 120
-        next.crosshairX = 140
-        view.apply(next)
-        #expect(view.rasterizeCount == 1, "an overlay drew the grain again")
-        next.grainVersion = 2
-        view.apply(next)
-        #expect(view.rasterizeCount == 2)
-        next.axis = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 6), GrainKnot(timeNs: 20 * Self.second, x: 406)])
-        view.apply(next)
-        #expect(view.rasterizeCount == 3)
-    }
-
-    @Test func theOverlaysFollowTheirPlaces() {
-        var content = Self.content()
-        content.caliper = GrainCaliper(a: 200, b: 60)
-        content.needleX = 120.3
-        content.crosshairX = 140
-        content.crosshairMarkY = 12
-        let view = Self.bench(content)
-        #expect(!view.spanFillLayer.isHidden && !view.caliperLayer.isHidden)
-        let span = view.spanFillLayer.path?.boundingBox
-        #expect(span == CGRect(x: 60, y: 0, width: 140, height: DesignGeometry.GrainBench.scaleTop))
-        let calipers = view.caliperLayer.path?.boundingBox ?? .null
-        #expect(calipers.minX <= 57 && calipers.maxX >= 203, "\(calipers)")
-        #expect(!view.needleLayer.isHidden)
-        let needle = view.needleLayer.path?.boundingBox ?? .null
-        #expect(needle.maxY == DesignGeometry.GrainBench.scaleTop)
-        #expect(abs(needle.midX - 120.5) <= 3)
-        let cross = view.crosshairLayer.path?.boundingBox ?? .null
-        #expect(!view.crosshairLayer.isHidden)
-        #expect(cross.minX >= 136 && cross.maxX <= 145)
-        #expect(view.nowLayer.isHidden, "a bench that is not live and names no now draws no rule")
-
-        // Cleared, they hide.
-        var cleared = view.content
-        cleared.caliper = nil
-        cleared.needleX = nil
-        cleared.crosshairX = nil
-        view.apply(cleared)
-        #expect(view.spanFillLayer.isHidden && view.caliperLayer.isHidden && view.needleLayer.isHidden && view.crosshairLayer.isHidden)
-    }
-
-    @Test func theOverlaysAreClayAndNowIsNeutral() {
-        let palette = Palette(scheme: .light)
-        var content = Self.content()
-        content.caliper = GrainCaliper(a: 60, b: 200)
-        content.crosshairX = 140
-        content.needleX = 100
-        content.nowX = 400
-        let view = Self.bench(content)
-        view.palette = palette
-        view.apply(view.content)
-        let clay = palette.swatch(.clay).cgColor
-        #expect(view.caliperLayer.fillColor == clay)
-        #expect(view.needleLayer.fillColor == clay)
-        #expect(view.crosshairLayer.fillColor == clay)
-        #expect(view.nowLayer.fillColor == palette.swatch(.lineStrong).cgColor)
-        #expect(view.nowLayer.fillColor != clay)
-    }
-
-    @Test func aBenchOffScreenOrNotLiveSchedulesNothing() {
-        var content = Self.content()
-        let view = Self.bench(content)
-        #expect(!view.isRefreshScheduled)
-        // Live, but in no window: nothing sleeps toward the next point either.
-        content.isLive = true
-        content.liveEndX = 406
-        view.clock = { 12 * Self.second }
-        view.apply(content)
-        #expect(!view.isVisibleOnScreen)
-        #expect(!view.isRefreshScheduled)
-        // The live end sits at the clock's now.
-        #expect(view.drawnAxis.endNs == 12 * Self.second)
-        #expect(view.drawnAxis.knots.last?.x == 406)
-        view.tearDown()
-        #expect(!view.isRefreshScheduled)
-    }
-
-    @Test func theLiveEndWaitsOneWholePoint() {
-        // A minute over 120 points: half a second a point.
-        let minute = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 0), GrainKnot(timeNs: 60 * Self.second, x: 120)])
-        #expect(GrainBenchClock.refreshDelaySeconds(axis: minute) == 0.5)
-        // An hour over 100 points: 36 seconds.
-        let hour = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 0), GrainKnot(timeNs: 3_600 * Self.second, x: 100)])
-        #expect(GrainBenchClock.refreshDelaySeconds(axis: hour) == 36)
-        // Never a frame loop, and never longer than a minute.
-        let tiny = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 0), GrainKnot(timeNs: Self.second, x: 500)])
-        #expect(GrainBenchClock.refreshDelaySeconds(axis: tiny) == GrainBenchClock.minimumSeconds)
-        let day = GrainAxis(knots: [GrainKnot(timeNs: 0, x: 0), GrainKnot(timeNs: 86_400 * Self.second, x: 50)])
-        #expect(GrainBenchClock.refreshDelaySeconds(axis: day) == GrainBenchClock.maximumSeconds)
-        #expect(GrainBenchClock.refreshDelaySeconds(axis: GrainAxis(knots: [])) == nil)
-    }
-
-    @Test func aRefusedHostIsACarmineMarkInTheHostStratum() throws {
+    @Test func theGrainHoldsALineInItsStratumAndDrawsItInInk() throws {
         let palette = Palette(scheme: .dark)
         let columns = GrainBenchColumns.project(sources: [GrainBenchSource(series: Self.series())], axis: Self.axis, columnPitch: 2)
-        let image = try #require(GrainBenchRaster.image(
-            stratum: 3, columns: columns, style: .spine, palette: palette, width: 412, scale: 2))
-        let carmine = palette.swatch(.carmine)
-        #expect(Self.pixels(in: image, near: carmine) > 0)
-        let model = try #require(GrainBenchRaster.image(
-            stratum: 0, columns: columns, style: .spine, palette: palette, width: 412, scale: 2))
-        #expect(Self.pixels(in: model, near: carmine) == 0)
-        #expect(Self.pixels(in: model, near: palette.swatch(.ink)) > 0)
+        #expect(columns.own[0].reduce(0, +) == 2)
+        for stratum in 1...4 { #expect(columns.own[stratum].reduce(0, +) >= 1, "stratum \(stratum)") }
+        #expect(columns.denied.contains(true))
+        for stratum in 0...4 {
+            let image = try #require(GrainBenchRaster.image(
+                stratum: stratum, columns: columns, style: .opticalSpine, palette: palette, width: 412, scale: 2))
+            #expect(Self.pixels(in: image, near: palette.swatch(.ink)) > 0, "stratum \(stratum)")
+        }
     }
 
     @Test func theAxisPlacesMomentsBetweenItsKnots() {

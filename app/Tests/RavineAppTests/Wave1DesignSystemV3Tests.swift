@@ -614,83 +614,12 @@ struct Wave1IntegrationTests {
         #expect(GrainBenchStyle.emphasizedStrata(for: .network) == IndexSet(integer: 3))
         #expect(GrainBenchStyle.emphasizedStrata(for: .traffic) == IndexSet([0, 1]))
         #expect(GrainBenchStyle.opacities(emphasized: IndexSet([0, 1])) == [1, 1, 0.4, 0.4, 0.4])
-
-        var content = GrainBenchContent(
-            sources: [GrainBenchSource(series: GrainSeries())], grainVersion: 1,
-            axis: GrainAxis(knots: [GrainKnot(timeNs: 0, x: 6), GrainKnot(timeNs: 10_000_000_000, x: 406)]),
-            style: .spine, emphasizedStrata: GrainBenchStyle.emphasizedStrata(for: .traffic),
-            nowX: 406, verifyFailX: 180)
-        let view = GrainBenchNSView()
-        view.frame = CGRect(x: 0, y: 0, width: 412, height: DesignTokens.Layout.spineHeight)
-        view.palette = Palette(scheme: .dark)
-        view.apply(content)
-        #expect(view.stratumLayers.map(\.opacity) == [1, 1, 0.4, 0.4, 0.4])
-        #expect(!view.verifyFailLayer.isHidden)
-        #expect(view.verifyFailLayer.fillColor == Palette(scheme: .dark).swatch(.carmine).cgColor)
-        content.verifyFailX = nil
-        view.apply(content)
-        #expect(view.verifyFailLayer.isHidden)
-        view.tearDown()
     }
 
-    @MainActor
-    @Test func grainBenchAdvancesLiveEndWithoutStarvingRefreshAndProjectsOverviewTrailingBins() {
+    @Test func theGrainsLinesPastTheAxisCountInItsLastColumn() {
         let second: Int64 = 1_000_000_000
         let history = Wire.historyHex(1)
-        var now: Int64 = 100 * second
-        var series = GrainSeries()
-        series.append(lines: [
-            Wire.recordLine(seq: 1, history: history, eventSeq: 1, computer: 1, timeNs: 20 * second, kind: "model_call", fields: [:], outside: "test"),
-        ][...], unreadableTimes: [])
-
-        let baseAxis = GrainAxis(knots: [
-            GrainKnot(timeNs: 0, x: 6),
-            GrainKnot(timeNs: 60 * second, x: 206),
-        ])
-        let view = GrainBenchNSView()
-        view.frame = CGRect(x: 0, y: 0, width: 412, height: DesignTokens.Layout.spineHeight)
-        view.palette = Palette(scheme: .dark)
-        view.visibilityOverride = true
-        view.clock = { now }
-        defer { view.tearDown() }
-
-        var content = GrainBenchContent(
-            sources: [GrainBenchSource(series: series)], grainVersion: 1,
-            axis: baseAxis, style: .spine, isLive: true, liveEndX: 406)
-        view.apply(content)
-        #expect(view.drawnAxis.endNs == 100 * second)
-        #expect(view.isRefreshScheduled)
-        #expect(view.refreshScheduleCount == 1)
-
-        // An incidental re-raster at the same live clock does not cancel & restart the refresh timer.
-        let rastersBefore = view.rasterizeCount
-        content.grainVersion = 2
-        view.apply(content)
-        #expect(view.rasterizeCount == rastersBefore + 1)
-        #expect(view.refreshScheduleCount == 1)
-        #expect(view.isRefreshScheduled)
-
-        // A new arrival at a later clock immediately advances drawnAxis to now and projects the mark.
-        now = 102 * second
-        series.append(lines: [
-            Wire.recordLine(seq: 2, history: history, eventSeq: 2, computer: 1, timeNs: now, kind: "model_call", fields: [:], outside: "test"),
-        ][...], unreadableTimes: [])
-        content.sources = [GrainBenchSource(series: series)]
-        content.grainVersion = 3
-        view.apply(content)
-        #expect(view.drawnAxis.endNs == 102 * second)
-        #expect(view.columns.own[0].reduce(0, +) == 2)
-        #expect(view.refreshScheduleCount == 2)
-
-        // Unhiding reschedules live refresh.
-        view.isHidden = true
-        view.scheduleRefresh()
-        #expect(!view.isRefreshScheduled)
-        view.isHidden = false
-        view.viewDidUnhide()
-        #expect(view.isRefreshScheduled)
-
-        // Overview trailing bins past the last knot land in the last column only when throughNs == nil.
+        // Lines past the last knot land in the last column only when throughNs == nil.
         var overviewSeries = GrainSeries()
         overviewSeries.append(lines: [
             Wire.recordLine(seq: 10, history: history, eventSeq: 10, computer: 1, timeNs: 2 * second, kind: "model_call", fields: [:], outside: "test"),
