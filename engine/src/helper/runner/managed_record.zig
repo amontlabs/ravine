@@ -751,10 +751,11 @@ pub const Link = struct {
             l.mutex.lock();
             defer l.mutex.unlock();
             const s = &l.streams[indexOf(.disk_tap)];
+            // The mark first: it takes a place of its own.
+            l.markDisk();
             const n = s.nextPlace();
             switch (ev) {
                 .fact => |f| {
-                    l.markDisk();
                     const fields = fileChange(l.fields_buf, f.commit, &f.fact, f.checksum_unchecked, obs) orelse {
                         s.skip(1);
                         break :blk n;
@@ -764,22 +765,19 @@ pub const Link = struct {
                         break :blk n;
                     });
                 },
-                .gap => |g| {
-                    l.markDisk();
-                    switch (g.reason) {
-                        // Numbers taken with no line: the recorder writes a gap of as many.
-                        .left_out => s.skip(g.events),
-                        else => {
-                            const fields = diskGap(l.fields_buf, g) orelse {
-                                s.skip(1);
-                                break :blk n;
-                            };
-                            s.putAs("disk_gap", l.withSince(fields) orelse {
-                                s.skip(1);
-                                break :blk n;
-                            }, .kept);
-                        },
-                    }
+                .gap => |g| switch (g.reason) {
+                    // Numbers taken with no line: the recorder writes a gap of as many.
+                    .left_out => s.skip(g.events),
+                    else => {
+                        const fields = diskGap(l.fields_buf, g) orelse {
+                            s.skip(1);
+                            break :blk n;
+                        };
+                        s.putAs("disk_gap", l.withSince(fields) orelse {
+                            s.skip(1);
+                            break :blk n;
+                        }, .kept);
+                    },
                 },
                 // A commit applied changes no line of its own.
                 .commit => return n,
@@ -2227,7 +2225,9 @@ test "the mark of a moment goes in before the first line after it, once; with no
     // Room again: the mark first, late, then the line.
     s.count = 1;
     s.answer(.{ .stream = .disk_tap, .what = .{ .ack = .{ .count = 1, .last = 6 } } }, link.process);
-    _ = link.diskEvent(fact, null);
+    // The place a fact is told is its own line's, not the mark's.
+    const place = link.diskEvent(fact, null);
+    try testing.expectEqual(s.at(s.len - 1).n, link.diskLine(place).?.n);
     try testing.expectEqualStrings("\x07control{\"control\":\"checkpoint_moment\",\"since\":4,\"late\":true}", s.body(s.at(s.len - 2)));
     try testing.expect(std.mem.endsWith(u8, s.body(s.at(s.len - 1)), ",\"since\":4}"));
 }

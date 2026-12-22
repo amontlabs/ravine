@@ -11,6 +11,7 @@ const storage = @import("storage");
 const matcher = @import("matcher");
 const signin = @import("signin");
 const managed = @import("managed.zig");
+const managed_record = @import("managed_record.zig");
 const prep = @import("prep.zig");
 const serve = @import("serve.zig");
 const signin_mod = @import("managed_signin.zig");
@@ -3023,6 +3024,45 @@ fn caseFaultWhilePausedIsTold(slot: usize) !void {
     try run.stop();
 }
 
+/// The number of the disk tap's line kept that holds `needle`, counted from its first line.
+fn tapLine(link: *managed_record.Link, needle: []const u8) !u64 {
+    link.mutex.lock();
+    defer link.mutex.unlock();
+    const s = &link.streams[1];
+    for (0..s.len) |i| {
+        const e = s.entries[(s.head + i) % s.entries.len];
+        if (std.mem.indexOf(u8, s.bytes[@intCast(e.off % s.bytes.len)..][0..e.len], needle) != null) return e.n;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn caseFactLineAmongMarks(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    // The mark of the start before the first fact, that of a checkpoint between two, and a gap of
+    // the helper's own before the last.
+    obs.sink.emit(obs.sink.ctx, changed(24, 1));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    obs.sink.emit(obs.sink.ctx, changed(25, 2));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 2 });
+    link.storageFault();
+    obs.sink.emit(obs.sink.ctx, changed(26, 3));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 3 });
+    try testing.expectEqual(@as(u32, 3), m.fact_len);
+    for (m.facts[0..3], [_][]const u8{ "\"ino\":24", "\"ino\":25", "\"ino\":26" }, [_]u64{ 2, 4, 6 }) |*f, needle, line| {
+        try testing.expectEqual(line, try tapLine(link, needle));
+        try testing.expectEqual(line, f.line);
+    }
+    try run.stop();
+}
+
 fn caseFaultPauseEndsHolds(slot: usize) !void {
     const hold = @import("boundary").hold;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
@@ -3265,6 +3305,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseCheckpointPastMatcherMoments,
         caseConsoleLastLine,
         caseBoundaryLogLastCount,
+        caseFactLineAmongMarks,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,
