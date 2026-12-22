@@ -3252,6 +3252,7 @@ fn caseCheckpointPastMatcherMoments(slot: usize) !void {
     // Every moment the matcher keeps is taken, as after that many checkpoints of one run.
     run.r.bridge_mutex.lock();
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    @memset(&m.counts.moments, .{ .count = m.count(), .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 });
     m.counts.moment_len = matcher.types.limits.moments;
     run.r.bridge_mutex.unlock();
     try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
