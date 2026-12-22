@@ -84,10 +84,10 @@ pub const File = struct {
     short: bool = false,
     /// Past the last sync of it let go for room: how far a write before it reaches is not known.
     unsynced_below: Number = 0,
-    /// Who removed one of its names last: whose the freeing of its inode is.
-    remover: ?Remover = null,
-
-    pub const Remover = struct { author: @import("procs.zig").Author, n: Number };
+    /// The last commit that removed one of its names, and what was said of that: the freeing of its
+    /// inode is its last remover's.
+    removed_at: Tid = 0,
+    removed: ?types.FactOpinion = null,
 };
 
 const ways = 8;

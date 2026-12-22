@@ -482,6 +482,11 @@ pub const Bridge = struct {
                     .tid = r.tid,
                     .mode = if (r.aux32 & attr_mode != 0) @intCast(r.aux & 0xffff) else null,
                     .size = if (r.aux32 & attr_size == 0 or size == size_limit) null else size,
+                    .also = .{
+                        .size = r.aux32 & attr_size != 0,
+                        .time = r.aux32 & attr_mtime != 0,
+                        .owner = r.aux32 & (attr_uid | attr_gid) != 0,
+                    },
                 } } } };
             },
             .write => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = self.fileOf(r), .tid = r.tid } } } },
@@ -867,9 +872,12 @@ fn isEmpty(stop: ring_drain.Stop) bool {
 
 /// setattr's size is cut at 2^48 - 1: that value says only "this or more".
 const size_limit: u64 = (1 << 48) - 1;
-/// The attributes a setattr says were set, as Linux numbers them (`ATTR_MODE`, `ATTR_SIZE`).
+/// The attributes a setattr says were set, as Linux numbers them (`ATTR_MODE` and those after it).
 const attr_mode = 1;
+const attr_uid = 2;
+const attr_gid = 4;
 const attr_size = 8;
+const attr_mtime = 32;
 /// blkwrite's ways (`enum ravine_blk_op`): write, discard, secure erase, zero-out, punch.
 const blk_ways = 4;
 const ip_tcp = 6;

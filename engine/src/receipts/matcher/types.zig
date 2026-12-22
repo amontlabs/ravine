@@ -127,6 +127,14 @@ pub const Flow = struct {
 
 pub const NameOp = enum { create, tmpfile, link, unlink, rename, rename_over };
 
+/// What an attribute report says was set with no value the matcher could hold against the disk.
+pub const Also = packed struct(u8) {
+    size: bool = false,
+    time: bool = false,
+    owner: bool = false,
+    _pad: u5 = 0,
+};
+
 /// What a report says. A report is what a program inside said about itself: unverified, never a
 /// fact (`never-shown-as-a-fact`).
 pub const Body = union(enum) {
@@ -137,8 +145,8 @@ pub const Body = union(enum) {
     exit: void,
     /// A name of a file made, removed or moved, in the transaction it joined.
     name: struct { op: NameOp, file: FileKey, tid: Tid, entry: Entry, old: ?Entry = null },
-    /// An attribute changed: the mode or the size it left.
-    setattr: struct { file: FileKey, tid: Tid, mode: ?u16 = null, size: ?u64 = null },
+    /// An attribute changed: the mode or the size it left, and what else it says was set.
+    setattr: struct { file: FileKey, tid: Tid, mode: ?u16 = null, size: ?u64 = null, also: Also = .{} },
     /// Content written, through `write(2)` or a shared mapping, in the transaction its last
     /// change of time or size joined. `may`: the file was only mapped, so that it can be written
     /// with no report of it: what lands can be its, and that nothing does makes it no lie.
@@ -255,10 +263,10 @@ pub const FileFact = struct {
         };
     }
 
-    /// Whether it cuts the file to nothing: a change of size to 0 that lands no data.
+    /// Whether it cuts the file to nothing: a change of size to 0, or of its blocks to none.
     pub fn isTruncate(self: *const FileFact) bool {
         return switch (self.op) {
-            .change => self.what.size and !self.what.blocks and self.size == 0,
+            .change => self.size == 0 and if (self.what.blocks) self.range_count == 0 else self.what.size,
             .create, .write, .unowned, .link, .unlink, .rename => false,
         };
     }
@@ -272,7 +280,7 @@ pub const FileFact = struct {
     pub fn landsData(self: *const FileFact) bool {
         return switch (self.op) {
             .write => true,
-            .change => self.what.blocks,
+            .change => self.what.blocks and !self.isTruncate(),
             .create, .unowned, .link, .unlink, .rename => false,
         };
     }
@@ -344,8 +352,8 @@ pub const Reason = enum {
     /// The process had no serial.
     no_serial,
     /// The fact names nothing a report could be held against: a connection whose line has no
-    /// initial sequence number, or no source port; a block of the filesystem's own; a change of an
-    /// inode in nothing the disk source names, such as the time a file was read.
+    /// initial sequence number, or no source port; a block of the filesystem's own; a change of a
+    /// file's time of access alone, which a read moves.
     no_key,
 };
 

@@ -20,14 +20,16 @@
 //! - Name reports account for the facts of names in their transaction; attribute reports for
 //!   the changes of mode or size in theirs. Both are folded per transaction and held against the
 //!   names made and removed and the state the disk shows after it.
-//! - A change of an inode that no report is about by itself is an effect of others of its commit.
-//!   When nothing above accounts for it: a name made, moved or removed accounts for the change of
-//!   its directory, for the change of its file's inode that names no time, size or data, and, once
-//!   it was the last, for the freeing of the inode, also in a later commit; an attribute set
-//!   accounts for a change of time or of nothing named (an owner); data that lands accounts for
-//!   the change of its inode in the same commit. A change that names nothing (a time of access)
-//!   with none of these, or a block of the filesystem's own, names nothing a report could be held
-//!   against (`no_key`).
+//! - A change of an inode can say several things at once (`Parts`): each has its own report, or
+//!   the change is unattributed (`no_report`), whatever the others have. An attribute set accounts
+//!   for what it says it set. Where no report is about a part by itself, it is an effect of another
+//!   act of its commit: a name made, moved or removed accounts for its directory's change of size,
+//!   time and blocks, and for a change of its file's inode that names nothing; so does data that
+//!   lands. What no report is about, such as an extended attribute, has none.
+//! - An inode freed is its last remover's, in the commit of the removal or in a later one: what is
+//!   said of the last name removed is said of it. When that was let go, it is a gap.
+//! - A change of the time of access alone, or of a block of the filesystem's own, names nothing a
+//!   report could be held against (`no_key`).
 //! - A write report accounts for its file's changes of time, size or blocks in its own
 //!   transaction, for its changes of time or size alone in the one before, and for the file's
 //!   content up to the first commit, from its transaction on, that lands the file's data and is
@@ -157,10 +159,62 @@ const unmarked: Number = std.math.maxInt(Number);
 /// goes back, when the helper read one.
 const CommitSeen = struct { count: Count, commit: Tid, mark: Number, time: ?u64 };
 
+/// What a change of an inode can change: each part has its own report.
+const Parts = packed struct(u8) {
+    mode: bool = false,
+    size: bool = false,
+    /// The time of the last change of content.
+    time: bool = false,
+    blocks: bool = false,
+    owner: bool = false,
+    /// An extended attribute or a flag.
+    attributes: bool = false,
+    /// Something of the inode none of the others is: how many names it has, its change time.
+    rest: bool = false,
+    _pad: u1 = 0,
+
+    const all: Parts = .{ .mode = true, .size = true, .time = true, .blocks = true, .owner = true, .attributes = true, .rest = true };
+    /// What writing content changes, and what making or removing a name does to its directory.
+    const content: Parts = .{ .size = true, .time = true, .blocks = true, .rest = true };
+
+    fn bits(self: Parts) u8 {
+        return @bitCast(self);
+    }
+
+    fn isNone(self: Parts) bool {
+        return self.bits() == 0;
+    }
+
+    fn meets(a: Parts, b: Parts) bool {
+        return a.bits() & b.bits() != 0;
+    }
+
+    fn less(a: Parts, b: Parts) Parts {
+        return @bitCast(a.bits() & ~b.bits());
+    }
+
+    fn with(a: Parts, b: Parts) Parts {
+        return @bitCast(a.bits() | b.bits());
+    }
+
+    fn of(f: *const FileFact) Parts {
+        if (f.op != .change) return .{ .rest = true };
+        const named: Parts = .{
+            .mode = f.what.mode,
+            .size = f.what.size,
+            .time = f.what.mtime or f.beside.time,
+            .blocks = f.what.blocks,
+            .owner = f.beside.owner,
+            .attributes = f.beside.attributes,
+        };
+        return if (named.isNone()) .{ .rest = true } else named;
+    }
+};
+
 /// What of a report the rules read. A name is kept as what the report does to the file's names.
 const Held = union(enum) {
     name: struct { file: FileKey, change: Change, parent: u64, old_parent: u64, op: types.NameOp },
-    setattr: struct { file: FileKey, size: ?u64, mode: ?u16 },
+    setattr: struct { file: FileKey, size: ?u64, mode: ?u16, sets: Parts },
     /// `time` is its transaction's, once the matcher let that commit go.
     /// `may`: a mapping it can be written through, not a write.
     write: struct { file: FileKey, time: ?u64 = null, may: bool },
@@ -229,7 +283,7 @@ const HeldFile = struct {
     size: u64,
     mode: u16,
     op: types.FileOp,
-    what: types.What,
+    parts: Parts,
     is: packed struct(u8) {
         name: bool,
         content: bool,
@@ -239,7 +293,10 @@ const HeldFile = struct {
         metadata: bool,
         /// It is the filesystem's own, whether it names blocks or not.
         own: bool,
-        _pad: u2 = 0,
+        /// Its inode was freed.
+        freed: bool,
+        /// Only its time of access changed.
+        accessed: bool,
     },
     range_count: u8,
     ranges: [limits.ranges_per_fact]types.Blocks,
@@ -261,7 +318,7 @@ const HeldFile = struct {
             .size = f.size,
             .mode = f.mode,
             .op = f.op,
-            .what = f.what,
+            .parts = .of(f),
             .is = .{
                 .name = switch (f.op) {
                     .create, .link, .unlink, .rename => true,
@@ -272,6 +329,8 @@ const HeldFile = struct {
                 .lands = f.landsData(),
                 .metadata = f.isMetadata(),
                 .own = f.metadata,
+                .freed = f.op == .change and f.beside.freed,
+                .accessed = f.op == .change and f.beside.accessed,
             },
             .range_count = f.range_count,
             .ranges = f.ranges,
@@ -355,6 +414,8 @@ const Fold = enum {
 
 /// What the reports that account for one fact say, however many there are.
 const Summary = struct {
+    /// What of the fact no report accounts for yet.
+    needs: Parts = .{ .rest = true },
     any: bool = false,
     run: ?RunId = null,
     several: bool = false,
@@ -367,7 +428,23 @@ const Summary = struct {
     /// room for could change the answer.
     gap: bool = false,
 
-    fn add(self: *Summary, author: Author, n: Number) void {
+    /// What was said of another fact is said of this one.
+    fn as(self: *Summary, o: FactOpinion) void {
+        switch (o) {
+            .matched => |x| self.run = x,
+            .unverified_touched => self.touched = true,
+            .unattributed => |why| switch (why) {
+                .no_report => return,
+                .gap => self.gap = true,
+                .several_runs, .no_run, .serial_reused, .no_serial, .no_key => self.reason = why,
+            },
+        }
+        self.any = true;
+        self.needs = .{};
+    }
+
+    fn add(self: *Summary, author: Author, n: Number, covers: Parts) void {
+        self.needs = self.needs.less(covers);
         self.any = true;
         self.lowest = @min(self.lowest, n);
         if (author.touched) {
@@ -387,6 +464,9 @@ const Summary = struct {
     }
 
     fn opinion(self: *const Summary) FactOpinion {
+        if (!self.any) return .{ .unattributed = self.reason orelse .no_report };
+        // An act no report says stands beside those that are said.
+        if (!self.needs.isNone()) return .{ .unattributed = .no_report };
         if (self.touched) return .unverified_touched;
         if (self.reason) |why| return .{ .unattributed = why };
         if (self.several) return .{ .unattributed = .several_runs };
@@ -423,7 +503,7 @@ const SyncList = struct {
 
 /// What accounted for the last fact decided: another of the same file and commit that says the
 /// same has the same answer.
-const Answered = struct { round: u64, count: Count, key: FileKey, commit: Tid, mark: Number, op: types.FileOp, what: types.What, is: @FieldType(HeldFile, "is"), sum: Summary };
+const Answered = struct { round: u64, count: Count, key: FileKey, commit: Tid, mark: Number, op: types.FileOp, parts: Parts, is: @FieldType(HeldFile, "is"), sum: Summary };
 
 const report_buckets = 32768;
 const dir_buckets = 16384;
@@ -781,7 +861,23 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     tid = nm.tid;
                 },
                 .setattr => |*sa| {
-                    k.body = .{ .setattr = .{ .file = sa.file, .size = sa.size, .mode = sa.mode } };
+                    const sized = sa.size != null or sa.also.size;
+                    k.body = .{
+                        .setattr = .{
+                            .file = sa.file,
+                            .size = sa.size,
+                            .mode = sa.mode,
+                            .sets = .{
+                                .mode = sa.mode != null,
+                                // A size set moves the time of content and frees or adds blocks.
+                                .size = sized,
+                                .blocks = sized,
+                                .time = sized or sa.also.time,
+                                .owner = sa.also.owner,
+                                .rest = true,
+                            },
+                        },
+                    };
                     class = .attribute;
                     tid = sa.tid;
                 },
@@ -1317,7 +1413,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// the reports that account for it.
         fn decideFact(self: *Self, i: u32) Error!FactOpinion {
             const f = &self.facts[i];
-            var sum: Summary = .{};
+            var sum: Summary = .{ .needs = switch (f.body) {
+                .file => |*h| h.parts,
+                .connection, .left_out => .{ .rest = true },
+            } };
             var place: Counts.Place = .{ .commit = f.commit };
             switch (f.body) {
                 .file => |*h| {
@@ -1363,17 +1462,20 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return f.commit +| 1 >= r.lo and (f.commit < r.tid or self.inWriteReach(f.count, r.tid, r.time, f.commit, self.timeOf(f.count, f.commit)));
         }
 
-        /// Report `j` accounts for the fact being decided.
-        fn account(self: *Self, sum: *Summary, j: u32) void {
+        /// Report `j` accounts for `covers` of the fact being decided, when it is of what the fact
+        /// says.
+        fn account(self: *Self, sum: *Summary, j: u32, says: Parts, covers: Parts) void {
+            if (!says.meets(covers)) return;
             self.flags[j].accounted = true;
             const r = &self.kept[j];
-            sum.add(r.author, r.n);
+            sum.add(r.author, r.n, covers);
         }
 
         /// The same for a report of a name or an attribute, by what the reports of its file's
         /// transaction come to: not when the disk shows another thing, and a gap when one may be
         /// missing.
-        fn accountFolded(self: *Self, sum: *Summary, j: u32, below: Number) Error!void {
+        fn accountFolded(self: *Self, sum: *Summary, j: u32, below: Number, says: Parts, covers: Parts) Error!void {
+            if (!says.meets(covers)) return;
             const r = &self.kept[j];
             const tid = self.tids[j];
             const settled = tid <= self.settled[r.count];
@@ -1393,7 +1495,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 },
             } else try self.fold(r.count, r.body.file().?, tid, below);
             switch (result) {
-                .matched, .nothing => self.account(sum, j),
+                .matched, .nothing => self.account(sum, j, says, covers),
                 // The report lost could be another run's, of the same act.
                 .kernel_gap => sum.gap = true,
                 .mismatch => if (self.isNameHidden(r)) {
@@ -1420,7 +1522,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .unowned => if (!f.raw_only) continue,
                     .create, .change, .link, .unlink, .rename => {},
                 }
-                if (h.is.metadata) sum.gap = true else self.account(sum, j);
+                if (h.is.metadata) sum.gap = true else self.account(sum, j, h.parts, .all);
             }
             const key = h.file orelse {
                 // A block of the filesystem's own changed by its journal: which act it served is
@@ -1433,17 +1535,21 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const alone = self.raw_len == 0;
             if (alone) if (self.answered) |*a| {
                 const same = a.round == self.round and a.count == f.count and a.key.eql(key) and a.commit == c and a.mark == f.mark and a.op == h.op;
-                if (same and @as(u8, @bitCast(a.what)) == @as(u8, @bitCast(h.what)) and @as(u8, @bitCast(a.is)) == @as(u8, @bitCast(h.is))) {
+                if (same and a.parts.bits() == h.parts.bits() and @as(u8, @bitCast(a.is)) == @as(u8, @bitCast(h.is))) {
                     sum.* = a.sum;
                     return;
                 }
             };
             defer if (alone) {
-                self.answered = .{ .round = self.round, .count = f.count, .key = key, .commit = c, .mark = f.mark, .op = h.op, .what = h.what, .is = h.is, .sum = sum.* };
+                self.answered = .{ .round = self.round, .count = f.count, .key = key, .commit = c, .mark = f.mark, .op = h.op, .parts = h.parts, .is = h.is, .sum = sum.* };
             };
+            if (h.is.accessed) {
+                if (!sum.any) sum.reason = .no_key;
+                return;
+            }
+            if (h.is.freed) return self.accountsFreeing(i, sum);
             const ended = self.endedBefore(f.count, key, c);
             const data = h.is.content and !f.raw_only and !h.is.truncate;
-            const is_attr = h.op == .change and (h.what.mode or h.what.size);
             const c_time = self.timeOf(f.count, c);
             var it = self.reportsOf(f.count, key);
             while (it.next()) |j| {
@@ -1453,39 +1559,66 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 switch (r.body) {
                     .name => |*nm| {
                         if (tid == c and h.is.name) {
-                            try self.accountFolded(sum, j, f.mark);
+                            try self.accountFolded(sum, j, f.mark, h.parts, .all);
                         } else if (creates(nm.op) and data and tid <= c and c - tid <= create_window) {
-                            if (self.reaches(j, c, ended)) try self.accountFolded(sum, j, f.mark);
+                            if (self.reaches(j, c, ended)) try self.accountFolded(sum, j, f.mark, h.parts, .content);
                         }
                     },
-                    .setattr => if (tid == c and is_attr) try self.accountFolded(sum, j, f.mark),
+                    .setattr => |*sa| if (tid == c and h.op == .change) try self.accountFolded(sum, j, f.mark, h.parts, sa.sets),
                     .write => {
                         if (f.raw_only) continue;
                         // Data lands at a writeback from the write's transaction on, never before,
                         // and only its first landing is the write's: up to the transaction a sync
                         // of the file after it made commit, and without one within the window.
-                        if (data and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time)) {
-                            self.accountWrite(sum, j);
-                            continue;
-                        }
+                        const lands = data and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time);
                         // One `write(2)` can change the time in one transaction and the size in
                         // the next: the report names the last, and accounts for a change of time
                         // or size alone in the one before. Its data, and blocks allocated for it,
                         // never land before it.
-                        const near = switch (h.op) {
-                            .change => !h.is.truncate and
-                                ((c == tid and (h.what.size or h.what.mtime or h.what.blocks)) or
-                                    (c < tid and tid - c == 1 and !h.what.blocks and (h.what.size or h.what.mtime))),
-                            .write => c == tid,
-                            .create, .unowned, .link, .unlink, .rename => false,
+                        const near: Parts = switch (h.op) {
+                            .change => if (h.is.truncate) .{} else if (c == tid) .content else if (c < tid and tid - c == 1 and !h.parts.blocks) .{ .size = true, .time = true } else .{},
+                            .write => if (c == tid) .all else .{},
+                            .create, .unowned, .link, .unlink, .rename => .{},
                         };
-                        if (near) self.accountWrite(sum, j);
+                        // Data that lands after its write moves no time: that is a later write's.
+                        const landed: Parts = if (!lands) .{} else if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
+                        self.accountWrite(sum, j, h.parts, near.with(landed));
                     },
                     .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
             }
             if (data and !sum.gap and self.couldWait(f, key)) sum.gap = true;
-            if (!sum.any and !sum.gap and h.op == .change and !h.what.mode) try self.accountsEffect(i, sum, c_time, ended);
+            if (!sum.needs.isNone() and !sum.gap and h.op == .change) try self.accountsEffect(i, sum, c_time, ended);
+        }
+
+        /// The freeing of an inode is its last remover's: what is said of the last removal of one of
+        /// its names is said of it.
+        fn accountsFreeing(self: *Self, i: u32, sum: *Summary) Error!void {
+            const f = &self.facts[i];
+            const key = f.body.file.file.?;
+            const known = self.files.find(f.count, key);
+            var at: ?Tid = if (known) |x| (if (x.removed != null) x.removed_at else null) else null;
+            var said = if (known) |x| x.removed else null;
+            var facts = self.factsOf(f.count, key);
+            while (facts.next()) |g| {
+                const x = &self.facts[g];
+                if (x.body.file.op != .unlink or x.commit > f.commit or (at != null and x.commit < at.?)) continue;
+                at = x.commit;
+                said = x.opinion;
+            }
+            const removed = at orelse {
+                // No removal was seen: it was let go, or was before the count began, unless every
+                // name it was given is known and still there.
+                const left = self.namesAt(f.count, key, f.commit);
+                if (left == null or left.? <= 0) sum.gap = true;
+                return;
+            };
+            if (removed < f.commit) if (said) |o| return sum.as(o);
+            var it = self.reportsOf(f.count, key);
+            while (it.next()) |j| {
+                if (self.classes[j] != .name or self.tids[j] != removed or !inWindow(&self.kept[j], f) or !self.isOf(j, f.count, key)) continue;
+                try self.accountFolded(sum, j, f.mark, f.body.file.parts, .all);
+            }
         }
 
         /// Whether the data that lands could be that of a write let go: one a sync of the file, which
@@ -1507,27 +1640,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const h = &f.body.file;
             const key = h.file.?;
             const c = f.commit;
-            const timed = !h.what.size and !h.what.blocks;
-            const bare = timed and !h.what.mtime;
-            const landing = bare and self.landsIn(f.count, key, c);
-            var remover: ?struct { author: Author, n: Number } = null;
-            if (self.files.find(f.count, key)) |x| if (x.remover) |r| {
-                remover = .{ .author = r.author, .n = r.n };
-            };
+            const landing = h.parts.rest and self.landsIn(f.count, key, c);
             var it = self.reportsOf(f.count, key);
             while (it.next()) |j| {
                 const r = &self.kept[j];
                 if (!inWindow(r, f) or !self.isOf(j, f.count, key)) continue;
                 const tid = self.tids[j];
                 switch (r.body) {
-                    .name => |*nm| if (tid == c and (bare or (h.is.truncate and removes(nm.op)))) {
-                        try self.accountFolded(sum, j, f.mark);
-                    } else if (tid < c and removes(nm.op) and self.flags[j].settled and self.said[j] == .matched and (remover == null or r.n > remover.?.n)) {
-                        remover = .{ .author = r.author, .n = r.n };
-                    },
-                    .setattr => if (tid == c and timed) try self.accountFolded(sum, j, f.mark),
-                    .write => if (landing and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time)) self.accountWrite(sum, j),
-                    .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+                    .name => if (tid == c) try self.accountFolded(sum, j, f.mark, h.parts, .{ .rest = true }),
+                    .write => if (landing and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time)) self.accountWrite(sum, j, h.parts, .{ .rest = true }),
+                    .setattr, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
             }
             // A name is made, moved or removed in a directory, whose inode then changes with it.
@@ -1537,7 +1659,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const which = link % 2;
                 const r = &self.kept[j];
                 link = r.next_dir[which];
-                if (self.flags[j].gone or self.tids[j] != c or !inWindow(r, f)) continue;
+                if (self.flags[j].gone or self.tids[j] != c or !inWindow(r, f) or !h.parts.meets(.content)) continue;
                 const nm = &r.body.name;
                 if ((if (which == 0) nm.parent else nm.old_parent) != key.ino or nm.file.dev != key.dev) continue;
                 if (self.forgotten[f.count].left_out) |l| if (c <= l.hi) {
@@ -1545,23 +1667,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     continue;
                 };
                 switch (try self.fold(f.count, nm.file, c, f.mark)) {
-                    .matched, .cancelled_out, .nothing => self.account(sum, j),
+                    .matched, .cancelled_out, .nothing => self.account(sum, j, h.parts, .content),
                     .kernel_gap => sum.gap = true,
                     .mismatch => if (self.isNameHidden(r)) {
                         sum.gap = true;
                     },
                 }
             }
-            if (sum.any or sum.gap) return;
-            // An inode with no name left is freed once no program holds it open.
-            if (h.is.truncate) if (remover) |r| {
-                const left = self.namesAt(f.count, key, c) orelse {
-                    sum.gap = true;
-                    return;
-                };
-                if (left <= 0) return sum.add(r.author, r.n);
-            };
-            if (bare) sum.reason = .no_key;
         }
 
         /// Whether the file's data lands in commit `c`.
@@ -1573,17 +1685,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return false;
         }
 
-        fn removes(op: types.NameOp) bool {
-            return switch (op) {
-                .unlink, .rename_over => true,
-                .create, .tmpfile, .link, .rename => false,
-            };
-        }
-
         /// Write report `j` accounts for the fact: a gap when its data could have landed before with
         /// no fact that says so.
-        fn accountWrite(self: *Self, sum: *Summary, j: u32) void {
-            self.account(sum, j);
+        fn accountWrite(self: *Self, sum: *Summary, j: u32, says: Parts, covers: Parts) void {
+            if (!says.meets(covers)) return;
+            self.account(sum, j, says, covers);
             const w = &self.kept[j];
             if (self.isBlind(w.count, w.body.write.file.ino)) sum.gap = true;
             // A sync that bounded it may be gone.
@@ -1756,7 +1862,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     const r = &self.kept[j];
                     if (!inWindow(r, f)) continue;
                     switch (r.body) {
-                        .tcp_syn => |*s| if (s.isn == c.isn and s.dst == c.flow.dst and s.dport == c.flow.dport) self.account(sum, j),
+                        .tcp_syn => |*s| if (s.isn == c.isn and s.dst == c.flow.dst and s.dport == c.flow.dport) self.account(sum, j, .all, .all),
                         .name, .setattr, .write, .sync, .blkwrite, .udp_send, .egress, .plain => {},
                     }
                 },
@@ -1780,7 +1886,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             .name, .setattr, .write, .sync, .blkwrite, .tcp_syn, .egress, .plain => {},
                         }
                     }
-                    if (best) |j| self.account(sum, j);
+                    if (best) |j| self.account(sum, j, .all, .all);
                 },
             }
             if (!sum.any and self.forgotten[f.count].connection) sum.gap = true;
@@ -2227,6 +2333,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const x = self.files.get(f.count, key);
             if (h.op == .create) x.whole = true;
             x.links +|= h.links();
+            if (h.op == .unlink and (x.removed == null or c >= x.removed_at)) {
+                x.removed_at = c;
+                x.removed = f.opinion;
+            }
             switch (h.op) {
                 .create, .change => if (c >= x.state_at) {
                     x.state = .{ .mode = h.mode, .size = h.size };
@@ -2262,10 +2372,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         .name => {
                             if (tid > s) continue;
                             if (creates(r.body.name.op) and s -| tid < create_window and r.closed_at > s) continue;
-                            if (removes(r.body.name.op) and self.said[j] == .matched) {
-                                const x = self.files.get(r.count, r.body.name.file);
-                                if (x.remover == null or r.n > x.remover.?.n) x.remover = .{ .author = r.author, .n = r.n };
-                            }
                         },
                         .write => {
                             if (tid > s or !(flags.ended or (all and (self.isOver(j) or (self.isBlind(r.count, r.body.write.file.ino) and self.isExpired(j, s, latest)))))) continue;

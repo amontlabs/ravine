@@ -205,8 +205,8 @@ test "every kind of report is read as the kernel writes it" {
     const rename_len = renameText(&rename_text, "plan.txt", "notes.txt", 0x1122_3344_5566_7788);
     r.k.emit(file, .{ .kind = kind(.rename), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 1, .aux = 12, .text = rename_text[0..rename_len] });
     r.k.emit(file, .{ .kind = kind(.tmpfile), .pser = 41, .ino = 40, .gen = 2, .tid = fk.tid, .dev = fk.dev });
-    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 1 | 8, .aux = 0o100600 | (123 << 16) });
-    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 8, .aux = 0o100600 | (((1 << 48) - 1) << 16) });
+    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 1 | 4 | 8, .aux = 0o100600 | (123 << 16) });
+    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 8 | 32, .aux = 0o100600 | (((1 << 48) - 1) << 16) });
     r.k.emit(file, .{ .kind = kind(.write), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev });
     r.k.emit(file, .{ .kind = kind(.mmap_write), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev });
     r.k.emit(file, .{ .kind = kind(.mmap_shared), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 3 });
@@ -264,9 +264,11 @@ test "every kind of report is read as the kernel writes it" {
     try testing.expectEqual(@as(?u16, 0o100600 & 0xffff), reps[at].body.setattr.mode);
     try testing.expectEqual(@as(?u64, 123), reps[at].body.setattr.size);
     try testing.expect(reps[at].body.setattr.file.eql(key));
+    try testing.expectEqual(types.Also{ .size = true, .owner = true }, reps[at].body.setattr.also);
     at += 1;
     // A size at the kernel's limit says only "this or more".
     try testing.expectEqual(@as(?u64, null), reps[at].body.setattr.size);
+    try testing.expectEqual(types.Also{ .size = true, .time = true }, reps[at].body.setattr.also);
     at += 1;
     try testing.expect(!reps[at].body.write.mapped);
     try testing.expect(reps[at].body.write.file.eql(key));
