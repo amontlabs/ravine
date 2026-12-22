@@ -934,7 +934,7 @@ test "random changes of any length, moments asked for in the middle of their cop
     var made: usize = 0;
     var faults: usize = 0;
     var turns: usize = 0;
-    for (0..40) |seed| {
+    for (0..64) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         const rand = prng.random();
         var r: Rig = undefined;
@@ -953,9 +953,9 @@ test "random changes of any length, moments asked for in the middle of their cop
             d.thread = null;
             d.asker = .{ .hook = &r.hook, .id = d.snaps.items.len + 1 };
             const open_before = d.snaps.items.len;
-            d.ask_at = if (rand.boolean()) rand.uintLessThan(u64, 14) else null;
+            d.ask_at = if (rand.boolean()) rand.uintLessThan(u64, 8) else null;
             d.turn_thread = null;
-            d.turn_at = if (rand.boolean()) (if (d.ask_at) |a| a + 2 else 0) + rand.uintLessThan(u64, 14) else null;
+            d.turn_at = if (rand.boolean()) (if (d.ask_at) |a| a + 2 else 0) + rand.uintLessThan(u64, 8) else null;
             const full = open_before > 0 and rand.uintLessThan(u8, 6) == 0;
             if (full) r.sim.fault = .{ .at = r.fullsyncs() + 1 + rand.uintLessThan(u64, 4), .op = .fullsync, .effect = .no_space };
             if (r.before(kind, offset, len) == .fail) {
