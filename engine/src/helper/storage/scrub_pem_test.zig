@@ -525,9 +525,9 @@ test "a whole key of one line goes whatever marks stand on its two sides" {
 // Each line of a log says when it was written and how bad it is, and neither stays the same.
 test "a whole key goes from a log whose lines start with different words" {
     const before = [_][]const u8{
-        "2026-12-22T10:04:59Z INFO  deploy: ", "2026-12-22T10:04:59Z WARN  deploy: ",
+        "2026-12-22T10:04:59Z INFO  deploy: ",        "2026-12-22T10:04:59Z WARN  deploy: ",
         "2026-12-22T10:05:00Z DEBUG agent[0x7f3a]: ", "2026-12-22T10:05:00Z INFO  agent[0xb21c]: ",
-        "[err] ", "[out] ",
+        "[err] ",                                     "[out] ",
     };
     var bytes: [64][64]u8 = undefined;
     for ([_][2]usize{ .{ 1, 64 }, .{ 2, 64 }, .{ 3, 64 }, .{ 5, 64 }, .{ 7, 20 }, .{ 26, 48 } }) |size| {
