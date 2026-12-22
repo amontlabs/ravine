@@ -45,6 +45,8 @@ const lookup_steps_max = (links_max + 2) * block_size;
 /// The most directory blocks read past the first link of a path, over all the paths of a disk:
 /// links can send each lookup through the longest directories again and again.
 const linked_blocks_max = 1 << 18;
+/// How many times the blocks of the disk its files may say they hold, all together.
+const held_per_block = 4;
 /// The most homes under `/home` scrubbed; a disk with more fails the scrub.
 const homes_max = 1024;
 /// The most inodes followed on the orphan list and named by the orphan file, together.
@@ -149,6 +151,8 @@ pub const Fs = struct {
     orphans: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// The orphan file, once `checkOrphanFile` found it whole; 0 before, or when there is none.
     orphan_file: u32 = 0,
+    /// The blocks the files read so far say they hold (`count`).
+    held: u64 = 0,
     /// What the scrub is at.
     where: *Where,
     /// The directory blocks read, and those of them read past a link.
@@ -212,9 +216,20 @@ pub const Fs = struct {
         return .{ .inode = try ext4.Inode.parse(raw[loc.off..][0..self.geo.inode_size]), .block = loc.block, .off = loc.off };
     }
 
+    /// Counts `n` blocks that a file says it holds, before they are read. A block belongs to one
+    /// file, and the scrub reads a file at most twice, so past `held_per_block` times the disk's
+    /// blocks the files are forged, and reading each would never end.
+    fn count(self: *Fs, n: u64) Error!void {
+        self.held += n;
+        if (self.held > held_per_block * self.geo.blocks_count) return error.Extent;
+    }
+
     /// The extents of `inode`, in the order of its blocks.
     fn extentsOf(self: *Fs, inode: *const ext4.Inode) Error![]const ext4.Extent {
         const got = try ext4.extents(self.geo, inode, self.reader, self.exts, self.tree);
+        var blocks: u64 = got.tree;
+        for (self.exts[0..got.extents]) |e| blocks += e.len;
+        try self.count(blocks);
         return self.exts[0..got.extents];
     }
 
@@ -817,6 +832,7 @@ const BlockMap = struct {
         if (!w.fs.geo.within(blk, 1)) return error.Extent;
         w.read += 1;
         if (w.read > block_map_max) return error.Extent;
+        try w.fs.count(1);
     }
 
     /// Records index block `blk`, `depth` levels above the data, and the index blocks below it.

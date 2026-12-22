@@ -1409,3 +1409,28 @@ test "a file in more than four thousand pieces does not refuse the fork" {
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
 }
+
+test "files that all say they hold the same blocks refuse the fork before each is read" {
+    for ([_]bool{ true, false }) |by_extents| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const blocks = 1024;
+        const d = try testing.allocator.alloc(u8, blocks * block_size);
+        defer testing.allocator.free(d);
+        try image.format(d, true);
+        // Root inside writes 50 inodes that each hold the disk's last 960 blocks.
+        for (12..62) |ino| {
+            if (by_extents) {
+                image.writeInode(d, @intCast(ino), 0x8180, 960 * block_size, 1, 64, 960, 1);
+            } else {
+                blockMapFile(d, @intCast(ino), 960 * block_size, &.{}, 40, 0, 0);
+            }
+            image.setInodeUsed(d, @intCast(ino), true);
+        }
+        if (!by_extents) for (0..960) |i| pointTo(d, 40, i, @intCast(64 + i));
+        const reads = sim.op_calls[@backingInt(io_mod.Op.read)];
+        if (scrubbed(&sim, d, &.{"RAVINETOK-"})) |_| return error.TestExpectedError else |err| try testing.expectEqual(error.Extent, err);
+        // Blocks read one at a time are at most a few times the disk's.
+        try testing.expect(sim.op_calls[@backingInt(io_mod.Op.read)] - reads < 6 * blocks);
+    }
+}
