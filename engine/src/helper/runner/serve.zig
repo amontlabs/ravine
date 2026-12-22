@@ -177,10 +177,16 @@ pub const Server = struct {
 
     /// Sends `r` to every monitor. One that cannot take it now is ended rather than waited on.
     pub fn push(s: *Server, r: control.Reply) void {
+        _ = s.tell(r);
+    }
+
+    /// Sends `r` as `push` does, and returns how many monitors took all of it.
+    pub fn tell(s: *Server, r: control.Reply) usize {
+        var took: usize = 0;
         var buf: [control.frame_max]u8 = undefined;
         const line = json.writeLine(&buf, r) catch |err| switch (err) {
             // An event the helper makes always fits a frame and is plain text.
-            error.TooLong, error.BadText => return,
+            error.TooLong, error.BadText => return 0,
         };
         s.mutex.lock();
         defer s.mutex.unlock();
@@ -195,8 +201,9 @@ pub const Server = struct {
                 continue;
             }
             defer conn.write_mutex.unlock();
-            if (!sendNow(conn.fd, line)) _ = c.shutdown(conn.fd, 2);
+            if (sendNow(conn.fd, line)) took += 1 else _ = c.shutdown(conn.fd, 2);
         }
+        return took;
     }
 
     /// How many connections are served now.

@@ -38,6 +38,7 @@ const daemon = @import("helper_daemon");
 const adapters = @import("helper_adapters");
 const storage = @import("storage");
 const matcher_mod = @import("matcher");
+const owed = @import("owed.zig");
 const serve = @import("serve.zig");
 const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
@@ -289,6 +290,9 @@ pub const Runner = struct {
     serving: bool = false,
     links: signin_mod.Links = undefined,
     links_running: bool = false,
+    /// What no engine was there to take, said when one asks again.
+    owed_links: owed.Links = .{},
+    owed_ends: owed.Ends = .{},
     ports: signin_mod.Ports = undefined,
     ports_ready: bool = false,
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
@@ -737,6 +741,7 @@ pub const Runner = struct {
         var sb: sys.PathBuf = undefined;
         r.links = .{
             .server = &r.server,
+            .owed = &r.owed_links,
             .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")),
             .frame_timeout_ms = r.opts.links_frame_timeout_ms,
         };
@@ -850,6 +855,7 @@ pub const Runner = struct {
         r.reached_ready = false;
         if (r.serving) r.server.stop();
         r.serving = false;
+        r.owed_links.end();
         for (&r.threads) |*t| {
             if (t.*) |th| th.join();
             t.* = null;
@@ -1153,8 +1159,7 @@ pub const Runner = struct {
     fn endedEvent(ctx: *anyopaque, key: boundary.hold.Key, why: boundary.hold.Ended) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        var key_hex: [64]u8 = undefined;
-        r.server.push(.{ .hold_ended = .{ .fingerprint = hexOf(&key_hex, key), .how = @tagName(why) } });
+        r.owed_ends.say(&r.server, &.init(key, why));
     }
 
     fn hexOf(buf: *[64]u8, bytes: [32]u8) []const u8 {
@@ -1213,7 +1218,12 @@ pub const Runner = struct {
                 return .ok;
             },
             .ask_again => {
+                // What was said while no engine was there. The ends come before the requests held
+                // now: one of those may be the same request, sent again since.
+                r.owed_links.again(&r.server, sys.tryAwakeNs() catch 0);
+                r.owed_ends.again(&r.server, 0);
                 r.net.askAgain();
+                r.ports.finishedAgain();
                 // The engine came back: it learns the computer's listeners again too.
                 r.reached.pushLast();
                 return .ok;

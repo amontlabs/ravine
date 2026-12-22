@@ -1099,6 +1099,128 @@ fn caseLinkReachesMonitors(slot: usize) !void {
     try run.stop();
 }
 
+/// What `mon` is told as it asks again, up to the answer: each event of the kinds a helper says
+/// once, in order, as `<kind> <what>;`.
+fn askedAgain(mon: *control.Client, out: []u8) ![]const u8 {
+    var wr: std.Io.Writer = .fixed(out);
+    try mon.send(.ask_again);
+    while (true) switch (try mon.next()) {
+        .ok => return wr.buffered(),
+        .link_requested => |l| try wr.print("link {s};", .{l.url}),
+        .port_finished => |p| try wr.print("port {d};", .{p.port_id}),
+        .hold_ended => |e| try wr.print("ended {s};", .{e.how}),
+        .held => |h| try wr.print("held {s};", .{h.host}),
+        .listeners => {},
+        .yes_spent, .paused_by_fault, .status, .err, .preview_opened => return error.TestUnexpectedResult,
+    };
+}
+
+test "a link asked for and a request given up while no engine is there are told once to the one that comes back" {
+    const hold = @import("boundary").hold;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    {
+        var b: sys.PathBuf = undefined;
+        var frame: [signin.browser.frame_max]u8 = undefined;
+        const fd = try io.socket.connect(try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()}));
+        defer sys.close(fd);
+        try io.socket.sendAll(fd, try signin.browser.encode(&frame, "https://example.com/login"));
+        // The links' thread closes its end once it is done with the frame.
+        _ = try hungUp(fd, 5000);
+    }
+    const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
+    // Two requests are held; one is given up, and its program sends it again.
+    var held: [3]hold.Waiter = .{
+        .{ .fp = .ofConnection("api.example.com", 443) },
+        .{ .fp = .ofConnection("www.example.com", 443) },
+        .{ .fp = .ofConnection("api.example.com", 443) },
+    };
+    for (held[0..2]) |*h| switch (try holds.admit(h, .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    };
+    // Whatever the test finds, no thread of the runner is left with a waiter of this frame.
+    errdefer holds.endAll();
+    const gone: hold.Outcome = holds.wait(&held[0], std.math.maxInt(i64), {}, struct {
+        fn gone(_: void) bool {
+            return true;
+        }
+    }.gone, 1);
+    try testing.expectEqual(hold.Ended.closed, gone.refuse);
+    switch (try holds.admit(&held[2], .hold)) {
+        .parked => {},
+        .go, .refuse => return error.TestUnexpectedResult,
+    }
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    var buf: [512]u8 = undefined;
+    const told = try askedAgain(mon, &buf);
+    // The end comes before the request sent again, whose line it would otherwise close.
+    const now = "held api.example.com;held www.example.com;";
+    const other = "held www.example.com;held api.example.com;";
+    const said = "link https://example.com/login;ended closed;";
+    try testing.expect(std.mem.startsWith(u8, told, said));
+    try testing.expect(std.mem.eql(u8, told[said.len..], now) or std.mem.eql(u8, told[said.len..], other));
+    const rest = try askedAgain(mon, &buf);
+    try testing.expect(std.mem.eql(u8, rest, now) or std.mem.eql(u8, rest, other));
+    holds.endAll();
+    try run.stop();
+}
+
+fn portFinished(r: *managed.Runner) bool {
+    r.ports.mutex.lock();
+    defer r.ports.mutex.unlock();
+    const p = r.ports.slots[0] orelse return false;
+    return p.finished.load(.acquire);
+}
+
+test "a callback port done while no engine is there is told to each that asks again until it is closed" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const port = try freeLoopbackPort();
+    var link_buf: [256]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
+    try expectOk(try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
+    var buf: [512]u8 = undefined;
+    {
+        // One still open and waiting for its callback says nothing.
+        const mon = try monitor(run.r);
+        defer closeClient(mon);
+        try testing.expectEqualStrings("", try askedAgain(mon, &buf));
+    }
+    const browser = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer sys.close(browser);
+    io.socket.setTimeouts(browser, 5000);
+    var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try testing.expectEqual(@as(c_int, 0), c.connect(browser, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var request: [256]u8 = undefined;
+    try io.socket.sendAll(browser, try std.fmt.bufPrint(&request, "GET /callback?code=1&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port}));
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (!portFinished(run.r)) {
+        if (waited_us >= 5_000_000) return error.TestUnexpectedResult;
+        waited_us += backoffUs(&step_us, 5_000);
+    }
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    // The event itself may still be on its way as the first engine asks: it says the same.
+    for (0..2) |_| {
+        const told = try askedAgain(mon, &buf);
+        try testing.expect(told.len > 0);
+        try testing.expectEqual(told.len, "port 9;".len * std.mem.count(u8, told, "port 9;"));
+    }
+    try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));
+    // Closed for good: nothing is left to say of it.
+    try testing.expectEqualStrings("", try askedAgain(mon, &buf));
+    try run.stop();
+}
+
 fn freeLoopbackPort() !u16 {
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return error.TestUnexpectedResult;
