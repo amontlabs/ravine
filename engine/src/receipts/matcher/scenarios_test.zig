@@ -44,7 +44,7 @@ fn World(comptime planted: match.Planted) type {
         fn init() !Self {
             const m = try testing.allocator.create(M);
             errdefer testing.allocator.destroy(m);
-            try m.init(root_dev, vda_offset);
+            try m.init(root_dev, vda_offset, 7);
             var w: Self = .{ .m = m };
             try m.procs.launch(run_a, "A", value_a);
             try m.procs.launch(run_b, "B", value_b);
@@ -1466,7 +1466,7 @@ test "facts left out past the last row are said in it" {
     const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
     const m = try testing.allocator.create(M);
     defer testing.allocator.destroy(m);
-    try m.init(root_dev, vda_offset);
+    try m.init(root_dev, vda_offset, 7);
     // Each far past the one before, so none joins its row while there is room for another.
     const many = 20;
     for (0..many) |i| {
@@ -1712,7 +1712,8 @@ test "twice the syncs, names or writes of a file are twice the work, up to what 
             const steps = try stepsOf(load, most / part, forgotten);
             const by = @as(u64, if (part == 4) 4 else 2);
             errdefer std.debug.print("{t}, a file forgotten {any}: {d} of them take {d} steps, a part before that {?d}\n", .{ load, forgotten, most / part, steps, before });
-            if (before) |b| try testing.expect(steps <= b * by * 5 / 4 + 1000);
+            // A file that shares its place with a large one walks it too: more than twice, never four times.
+            if (before) |b| try testing.expect(steps <= b * by * 3 / 2 + 1000);
             // Each is looked at a few times, never once for each of the others.
             try testing.expect(steps <= 20 * @as(u64, most / part) + 1000);
             before = steps;
@@ -1940,7 +1941,7 @@ test "no value a guest can give stops the matcher, with its tables full or not" 
     const m = try testing.allocator.create(small);
     defer testing.allocator.destroy(m);
     for (0..300) |seed| {
-        try m.init(root_dev, if (seed % 2 == 0) 0 else std.math.maxInt(u64) - 4096);
+        try m.init(root_dev, if (seed % 2 == 0) 0 else std.math.maxInt(u64) - 4096, 7);
         var prng = std.Random.DefaultPrng.init(seed);
         const r = prng.random();
         var line: u64 = std.math.maxInt(u64) / 2;

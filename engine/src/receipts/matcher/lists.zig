@@ -156,6 +156,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
         /// How many writes a run of the lowest level holds.
         pub const run_len = if (reports < 4096) 2 else 64;
 
+        hasher: files_mod.Hasher,
         round: u64,
         slots: [slot_count]Slot,
         lists: [list_count]List,
@@ -190,7 +191,8 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
         const Slot = struct { round: u64, first: u32 };
         const Kept = struct { answer: Answer, next: u32 };
 
-        pub fn init(self: *Self) void {
+        pub fn init(self: *Self, hasher: files_mod.Hasher) void {
+            self.hasher = hasher;
             for (&self.slots) |*s| s.* = .{ .round = 0, .first = nil };
             self.round = 0;
             self.begin();
@@ -211,7 +213,7 @@ pub fn Lists(comptime reports: u32, comptime facts: u32, comptime Answer: type, 
         }
 
         fn slotOf(self: *Self, c: Count, key: FileKey) *Slot {
-            const s = &self.slots[@intCast((files_mod.Files.hash(c, key) >> 13) % slot_count)];
+            const s = &self.slots[@intCast((self.hasher.file(c, key) >> 13) % slot_count)];
             if (s.round != self.round) s.* = .{ .round = self.round, .first = nil };
             return s;
         }
@@ -417,7 +419,7 @@ test "the least transaction of the syncs past a number is the one a walk of them
     const L = Lists(64, 8, void, void);
     const l = try testing.allocator.create(L);
     defer testing.allocator.destroy(l);
-    l.init();
+    l.init(.of(7));
     var prng: std.Random.DefaultPrng = .init(7);
     const r = prng.random();
     for (0..2000) |_| {

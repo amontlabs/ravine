@@ -147,7 +147,7 @@ const Rig = struct {
     fn init(r: *Rig) !void {
         r.m = try gpa.create(matcher.Matcher);
         errdefer gpa.destroy(r.m);
-        try r.m.init(7, 0);
+        try r.m.init(7, 0, 7);
         r.k = try Kernel.init();
         errdefer r.k.deinit();
         r.reader = try ring_drain.Reader.init(r.k.region());
@@ -720,7 +720,7 @@ test "facts past what the matcher holds are a gap at their lines, and delivered 
 test "a bridge needs the root disk's size" {
     const m = try gpa.create(matcher.Matcher);
     defer gpa.destroy(m);
-    try m.init(7, 0);
+    try m.init(7, 0, 7);
     try testing.expectError(error.EmptyDisk, rm.Bridge.init(m, 0, .{ .devs = &root_devs, .bytes = 0 }));
 }
 

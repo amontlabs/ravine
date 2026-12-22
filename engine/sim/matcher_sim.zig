@@ -460,8 +460,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const m = self.m;
             const once = self.once;
             self.* = .{ .m = m, .once = once, .opts = opts };
-            try self.m.init(root_dev, 0);
-            try self.once.init(root_dev, 0);
+            try self.m.init(root_dev, 0, 7);
+            try self.once.init(root_dev, 0, 7);
             self.rec[0] = .add;
             // The helper puts a value in each run's launch; the launches are reported first.
             inline for (.{ self.m, self.once }) |x| {

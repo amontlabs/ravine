@@ -1802,7 +1802,7 @@ test "an opinion names its fact's line in the count the line is in, and none of 
 
     const m = try testing.allocator.create(matcher_mod.Matcher);
     defer testing.allocator.destroy(m);
-    try m.init(1, 0);
+    try m.init(1, 0, 7);
     const c0 = m.count();
     var facts: [3]types.FileFact = undefined;
     for (&facts, 0..) |*f, i| f.* = .{ .op = .create, .file = .{ .dev = 1, .ino = 100 + i, .gen = 1 }, .entry = .{ .parent = 2, .name = try .of("f") } };
@@ -2381,7 +2381,7 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
 
     var m = try testing.allocator.create(matcher_mod.Matcher);
     defer testing.allocator.destroy(m);
-    try m.init(1, 0);
+    try m.init(1, 0, 7);
     try m.procs.launch(1, "agent", "tok-123");
     const c0 = m.count();
     try m.report(.{ .count = c0, .n = 1, .pser = 10, .body = .{ .exec = .{ .argv = try .of("/usr/local/bin/ravine-run\x00--token\x00tok-123\x00agent\x00sh\x00") } } });
@@ -2445,7 +2445,7 @@ test "opinions of a session longer than the matcher's tables are all written, on
     defer td.remove();
     const m = try testing.allocator.create(matcher_mod.Matcher);
     defer testing.allocator.destroy(m);
-    try m.init(1, 0);
+    try m.init(1, 0, 7);
     try m.procs.launch(1, "agent", "tok-123");
     try m.report(.{ .count = 0, .n = 0, .pser = 10, .body = .{ .exec = .{ .argv = try .of("/x/ravine-run\x00--token\x00tok-123\x00agent\x00") } } });
     var op = try Opinions.open(td.path(), 77);
@@ -2499,7 +2499,7 @@ fn flood(n: u64, takes: usize) !Flood {
     defer l.destroy();
     const m = try testing.allocator.create(matcher_mod.Matcher);
     defer testing.allocator.destroy(m);
-    try m.init(1, 0);
+    try m.init(1, 0, 7);
     var op = try Opinions.open(td.path(), 77);
     defer op.close();
     const tap = l.kernelTap();

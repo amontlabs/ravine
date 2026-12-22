@@ -502,7 +502,9 @@ pub const Runner = struct {
         r.disk = .{ .fd = try sys.open(disk_path, .read), .size = info.size };
         const m = try r.gpa.create(matcher_mod.Matcher);
         r.matcher = m;
-        try m.init(root_devs[0], 0);
+        var secret: [16]u8 = undefined;
+        try sys.randomBytes(&secret);
+        try m.init(root_devs[0], 0, @bitCast(secret));
         r.bridge = try ring_matcher.Bridge.init(m, 1, .{ .devs = &root_devs, .bytes = r.disk_bytes });
         if (r.link) |l| {
             r.bridge.tap = l.kernelTap();

@@ -620,6 +620,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         counts: Counts,
         procs: Procs,
         files: Files,
+        hasher: files_mod.Hasher,
 
         // Reports, in the order they were given. The parts read over the whole table lie apart.
         kept: [size.reports]Kept,
@@ -695,10 +696,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Sets up a matcher in place, with the boot's count open. Field by field: the matcher
         /// takes megabytes, and a literal of the whole would be built on the stack first in a
         /// debug build. The tables keep their bytes undefined; their lengths say what is held, and
-        /// a table takes memory only as far as it was ever filled.
-        pub fn init(self: *Self, root_dev: u32, partition_offset: u64) Error!void {
+        /// a table takes memory only as far as it was ever filled. `secret` is drawn anew for each
+        /// matcher: it is what no guest can know of where its tables put a key.
+        pub fn init(self: *Self, root_dev: u32, partition_offset: u64, secret: u128) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 52);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 53);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
@@ -706,7 +708,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.counts.gap_len = 0;
             self.counts.moment_len = 0;
             self.procs.init();
-            self.files.init();
+            self.hasher = .of(secret);
+            self.files.init(self.hasher);
             self.report_len = 0;
             self.report_next = 0;
             self.report_live = 0;
@@ -734,7 +737,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             @memset(&self.settled, 0);
             @memset(&self.forgotten, .{});
             self.latest = null;
-            self.lists.init();
+            self.lists.init(self.hasher);
             self.open_facts = .{};
             self.steps = if (is_test) 0 else {};
             self.looked_at = 0;
@@ -794,29 +797,25 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         // --- the reports' table -----------------------------------------------------------
 
-        fn fileBucket(c: Count, key: FileKey) usize {
+        fn fileBucket(self: *const Self, c: Count, key: FileKey) usize {
             // The low bits choose a row of `Files`: these are others.
-            return @intCast((Files.hash(c, key) >> 24) & (report_buckets - 1));
+            return @intCast((self.hasher.file(c, key) >> 24) & (report_buckets - 1));
         }
 
-        fn connectionBucket(comptime n: usize, proto: types.Proto, dst: u128, dport: u16, isn: u32) usize {
-            var h: u64 = @truncate(dst ^ (dst >> 64));
-            h ^= (@as(u64, dport) << 32) | isn;
-            h = (h ^ @backingInt(proto)) *% 0x9e3779b97f4a7c15;
-            return @intCast((h ^ (h >> 29)) >> 8 & (n - 1));
+        fn connectionBucket(self: *const Self, comptime n: usize, proto: types.Proto, dst: u128, dport: u16, isn: u32) usize {
+            return @intCast((self.hasher.connection(proto, dst, dport, isn) >> 8) & (n - 1));
         }
 
-        fn dirBucket(dir: u64, tid: Tid) usize {
-            const h = (dir ^ (@as(u64, tid) << 40)) *% 0x9e3779b97f4a7c15;
-            return @intCast((h ^ (h >> 31)) & (dir_buckets - 1));
+        fn dirBucket(self: *const Self, dir: u64, tid: Tid) usize {
+            return @intCast(self.hasher.names(dir, tid) & (dir_buckets - 1));
         }
 
-        fn bucketOf(r: *const Kept) ?usize {
+        fn bucketOf(self: *const Self, r: *const Kept) ?usize {
             return switch (r.body) {
-                .name, .setattr, .write, .sync => fileBucket(r.count, r.body.file().?),
-                .tcp_syn => |*s| connectionBucket(report_buckets, .tcp, s.dst, s.dport, s.isn),
-                .udp_send => |*s| connectionBucket(report_buckets, .udp, s.dst, s.dport, 0),
-                .egress => |*e| connectionBucket(report_buckets, e.proto, e.dst, e.dport, switch (e.proto) {
+                .name, .setattr, .write, .sync => self.fileBucket(r.count, r.body.file().?),
+                .tcp_syn => |*s| self.connectionBucket(report_buckets, .tcp, s.dst, s.dport, s.isn),
+                .udp_send => |*s| self.connectionBucket(report_buckets, .udp, s.dst, s.dport, 0),
+                .egress => |*e| self.connectionBucket(report_buckets, e.proto, e.dst, e.dport, switch (e.proto) {
                     .tcp => e.isn,
                     .udp => 0,
                 }),
@@ -829,7 +828,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const r = &self.kept[j];
             r.next = nil;
             r.next_dir = .{ nil, nil };
-            if (bucketOf(r)) |b| {
+            if (self.bucketOf(r)) |b| {
                 if (self.report_tails[b] == nil) self.report_heads[b] = j else self.kept[self.report_tails[b]].next = j;
                 self.report_tails[b] = j;
             }
@@ -837,7 +836,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .name => |*nm| {
                     for ([_]u64{ nm.parent, nm.old_parent }, 0..) |dir, which| {
                         if (which == 1 and dir == nm.parent) break;
-                        const b = dirBucket(dir, self.tids[j]);
+                        const b = self.dirBucket(dir, self.tids[j]);
                         r.next_dir[which] = self.dir_heads[b];
                         self.dir_heads[b] = j * 2 + @as(u32, @intCast(which));
                     }
@@ -942,7 +941,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         fn reportsOf(self: *Self, c: Count, key: FileKey) Chain {
-            return self.chain(fileBucket(c, key));
+            return self.chain(self.fileBucket(c, key));
         }
 
         fn isOf(self: *const Self, j: u32, c: Count, key: FileKey) bool {
@@ -1372,10 +1371,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
         }
 
-        fn factBucket(f: *const KeptFact) ?usize {
+        fn factBucket(self: *const Self, f: *const KeptFact) ?usize {
             return switch (f.body) {
-                .file => |*h| if (h.file) |key| @as(usize, @intCast((Files.hash(f.count, key) >> 40) & (fact_buckets - 1))) else null,
-                .connection => |*k| connectionBucket(fact_buckets, k.proto, k.flow.dst, k.flow.dport, switch (k.proto) {
+                .file => |*h| if (h.file) |key| @as(usize, @intCast((self.hasher.file(f.count, key) >> 40) & (fact_buckets - 1))) else null,
+                .connection => |*k| self.connectionBucket(fact_buckets, k.proto, k.flow.dst, k.flow.dport, switch (k.proto) {
                     .tcp => k.isn orelse 0,
                     .udp => 0,
                 }),
@@ -1385,7 +1384,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         fn linkFact(self: *Self, i: u32) void {
             self.facts[i].next = nil;
-            const b = factBucket(&self.facts[i]) orelse return;
+            const b = self.factBucket(&self.facts[i]) orelse return;
             if (self.fact_tails[b] == nil) self.fact_heads[b] = i else self.facts[self.fact_tails[b]].next = i;
             self.fact_tails[b] = i;
         }
@@ -1413,7 +1412,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         };
 
         fn factsOf(self: *const Self, c: Count, key: FileKey) FactChain {
-            const b: usize = @intCast((Files.hash(c, key) >> 40) & (fact_buckets - 1));
+            const b: usize = @intCast((self.hasher.file(c, key) >> 40) & (fact_buckets - 1));
             return .{ .m = self, .c = c, .key = key, .at = self.fact_heads[b] };
         }
 
@@ -1454,7 +1453,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (line > 0) self.last_line[0] = line;
             self.join(mark_n);
             // The device's reports of its packets are matched as soon as the boundary saw it.
-            var it = self.chain(connectionBucket(report_buckets, conn.proto, conn.flow.dst, conn.flow.dport, switch (conn.proto) {
+            var it = self.chain(self.connectionBucket(report_buckets, conn.proto, conn.flow.dst, conn.flow.dport, switch (conn.proto) {
                 .tcp => conn.isn orelse 0,
                 .udp => 0,
             }));
@@ -1466,7 +1465,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn meetConnection(self: *Self, j: u32) void {
             const r = &self.kept[j];
             const e = &r.body.egress;
-            const b = connectionBucket(fact_buckets, e.proto, e.dst, e.dport, switch (e.proto) {
+            const b = self.connectionBucket(fact_buckets, e.proto, e.dst, e.dport, switch (e.proto) {
                 .tcp => e.isn,
                 .udp => 0,
             });
@@ -2201,7 +2200,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (self.lists.inCommit(l, c)) |x| if (x.lands) self.accountsOpen(sum, i, l, ended, c_time, .{ .rest = true });
             }
             // A name is made, moved or removed in a directory, whose inode then changes with it.
-            var link = self.dir_heads[dirBucket(key.ino, c)];
+            var link = self.dir_heads[self.dirBucket(key.ino, c)];
             while (link != nil) {
                 const j = link / 2;
                 const which = link % 2;
@@ -2354,7 +2353,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         fn accountsConnection(self: *Self, f: *const KeptFact, c: *const types.Connection, sum: *Summary) void {
-            var it = self.chain(connectionBucket(report_buckets, c.proto, c.flow.dst, c.flow.dport, switch (c.proto) {
+            var it = self.chain(self.connectionBucket(report_buckets, c.proto, c.flow.dst, c.flow.dport, switch (c.proto) {
                 .tcp => c.isn orelse 0,
                 .udp => 0,
             }));

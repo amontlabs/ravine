@@ -31,6 +31,46 @@ pub fn nameId(e: *const types.Entry) NameId {
     return std.mem.readInt(u128, &out, .little);
 }
 
+/// What gives a key its place in the matcher's tables. A guest chooses keys (a file's generation, the
+/// sequence number of a connection) but never sees the secret, so it cannot choose many that share a
+/// place and make each question walk them all.
+pub const Hasher = struct {
+    a: u64,
+    b: u64,
+
+    pub fn of(secret: u128) Hasher {
+        // A secret with few bits set spreads keys as well as any.
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, &bytes, secret, .little);
+        return .{ .a = std.hash.Wyhash.hash(1, &bytes) | 1, .b = std.hash.Wyhash.hash(2, &bytes) | 1 };
+    }
+
+    /// Both halves of a product of two secret numbers: every bit hangs on every bit of both.
+    fn mix(x: u64, y: u64) u64 {
+        const p = @as(u128, x) *% y;
+        return @as(u64, @truncate(p)) ^ @as(u64, @truncate(p >> 64));
+    }
+
+    fn pair(self: Hasher, x: u64, y: u64) u64 {
+        return mix(mix(x ^ self.a, y ^ self.b) ^ self.b, self.a);
+    }
+
+    pub fn file(self: Hasher, count: Count, key: FileKey) u64 {
+        const h = mix(key.ino ^ self.a, ((@as(u64, key.dev) << 32) | key.gen) ^ self.b);
+        return mix(h ^ self.b ^ count, self.a);
+    }
+
+    /// The names in directory `dir` that transaction `tid` made or removed.
+    pub fn names(self: Hasher, dir: u64, tid: Tid) u64 {
+        return self.pair(dir, tid);
+    }
+
+    pub fn connection(self: Hasher, proto: types.Proto, dst: u128, dport: u16, isn: u32) u64 {
+        const to = self.pair(@truncate(dst), @truncate(dst >> 64));
+        return self.pair(to, (@as(u64, @backingInt(proto)) << 48) | (@as(u64, dport) << 32) | isn);
+    }
+};
+
 /// What a set of names made and removed comes to: the sum of the digests of those made less those
 /// removed. A name made and removed is no change, in any order; two sets of changes are the same
 /// when their sums are.
@@ -97,6 +137,7 @@ pub const Files = struct {
     table: [rows][ways]File = undefined,
     filled: [rows]u8 = @splat(0),
     clock: u32 = 0,
+    hasher: Hasher = .of(0),
     /// The last commit a file that gave its place was changed by.
     forgotten_to: Tid = 0,
     /// One of them was waiting for the data of a write let go, had one let go open, or a sync.
@@ -104,7 +145,8 @@ pub const Files = struct {
     forgotten_short: bool = false,
     forgotten_sync: bool = false,
 
-    pub fn init(self: *Files) void {
+    pub fn init(self: *Files, hasher: Hasher) void {
+        self.hasher = hasher;
         self.clear();
     }
 
@@ -118,21 +160,12 @@ pub const Files = struct {
         self.forgotten_sync = false;
     }
 
-    fn rowOf(count: Count, key: FileKey) usize {
-        return @intCast(hash(count, key) & (rows - 1));
-    }
-
-    pub fn hash(count: Count, key: FileKey) u64 {
-        var h: u64 = key.ino *% 0x9e3779b97f4a7c15;
-        h ^= (@as(u64, key.dev) << 32) | key.gen;
-        h ^= @as(u64, count) *% 0xc2b2ae3d27d4eb4f;
-        h ^= h >> 33;
-        h *%= 0xff51afd7ed558ccd;
-        return h ^ (h >> 33);
+    fn rowOf(self: *const Files, count: Count, key: FileKey) usize {
+        return @intCast(self.hasher.file(count, key) & (rows - 1));
     }
 
     pub fn find(self: *const Files, count: Count, key: FileKey) ?*const File {
-        const r = rowOf(count, key);
+        const r = self.rowOf(count, key);
         for (self.table[r][0..self.filled[r]]) |*f| {
             if (f.count == count and f.key.eql(key)) return f;
         }
@@ -141,7 +174,7 @@ pub const Files = struct {
 
     /// The file's place, made when it has none.
     pub fn get(self: *Files, count: Count, key: FileKey) *File {
-        const r = rowOf(count, key);
+        const r = self.rowOf(count, key);
         self.clock +%= 1;
         const row = &self.table[r];
         var oldest: usize = 0;
@@ -296,10 +329,34 @@ test "names made and removed come to the same in any order, and to another when 
     try testing.expect(x.isNone());
 }
 
+test "keys chosen to share a place for one secret do not for another" {
+    const known: Hasher = .of(0x9e3779b97f4a7c15_c2b2ae3d27d4eb4f);
+    const drawn: Hasher = .of(0x2545f4914f6cdd1d_ff51afd7ed558ccd);
+    const Of = enum { file, names, connection };
+    for (std.enums.values(Of)) |of| for ([_]u6{ 0, 8, 13, 24, 40 }) |shift| {
+        const Place = struct {
+            fn at(h: Hasher, what: Of, from: u6, i: u64, chosen: u32) u64 {
+                return (switch (what) {
+                    .file => h.file(1, .{ .dev = 7, .ino = 1000 + i, .gen = chosen }),
+                    .names => h.names(1000 + i, chosen),
+                    .connection => h.connection(.tcp, 0xffff_0a00_0001 + i, 443, chosen),
+                } >> from) % 2048;
+            }
+        };
+        var held: [2048]u8 = @splat(0);
+        for (0..64) |i| {
+            var chosen: u32 = 0;
+            while (Place.at(known, of, shift, i, chosen) != 0) chosen += 1;
+            held[@intCast(Place.at(drawn, of, shift, i, chosen))] += 1;
+        }
+        try testing.expect(std.mem.max(u8, &held) <= 4);
+    };
+}
+
 test "the file used longest ago gives its place, and the last commit it knew is kept" {
     const f = try testing.allocator.create(Files);
     defer testing.allocator.destroy(f);
-    f.init();
+    f.init(.of(7));
     for (0..4 * limits.files) |i| {
         const key: FileKey = .{ .dev = 7, .ino = i, .gen = 1 };
         f.get(0, key).state_at = @intCast(i + 1);
