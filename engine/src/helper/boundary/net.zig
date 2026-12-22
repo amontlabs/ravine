@@ -830,6 +830,25 @@ pub fn waitUntilEither(fd: Fd, for_read: bool, deadline: i64, cancel: Fd, also: 
     }
 }
 
+/// Waits until one of `fds` is ready, by an absolute `deadline`; those that are say so in
+/// `revents`. The last is what ends every wait, as `cancel` of `waitOr`: `error.Closed` once it
+/// is readable. A deadline that passed still looks once.
+pub fn pollUntil(fds: *[3]c.pollfd, deadline: i64) Error!void {
+    while (true) {
+        const left = leftMs(deadline) catch |err| switch (err) {
+            error.TimedOut => 0,
+            error.Closed => return err,
+        };
+        const rc = c.poll(fds, 3, left);
+        if (rc > 0) return if (fds[2].revents != 0) error.Closed else {};
+        if (rc == 0) return error.TimedOut;
+        switch (c.errno(rc)) {
+            .INTR => {},
+            else => return error.Closed,
+        }
+    }
+}
+
 /// Looks at the first bytes a socket holds without taking them, until `need` says how many it
 /// wants or the limit passes. Returns how many of `buf` are filled.
 pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!usize {
@@ -861,6 +880,8 @@ pub const Stream = struct {
     /// Bytes read from, and written to, the other side, as the application's bytes.
     read_total: u64 = 0,
     written_total: u64 = 0,
+    /// The other side ended the stream without saying so in TLS: what came may be cut short.
+    cut_short: bool = false,
 
     /// Whether bytes are ready without waiting on the socket.
     pub fn buffered(s: *const Stream) bool {
@@ -876,38 +897,88 @@ pub const Stream = struct {
     pub fn readUntil(s: *Stream, buf: []u8, deadline: i64) Error!usize {
         while (true) {
             _ = try leftMs(deadline);
-            if (s.conn) |conn| {
-                const rc = tls.stls_read(conn, buf.ptr, @intCast(@min(buf.len, 1 << 30)));
-                if (rc > 0) {
-                    s.read_total += @intCast(rc);
-                    return @intCast(rc);
-                }
-                switch (rc) {
-                    tls.io_end => return 0,
-                    tls.io_want_read => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
-                    tls.io_want_write => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
-                    else => {
-                        // A host that closes without saying so in TLS ends the stream all the same.
-                        var f: tls.Fail = undefined;
-                        tls.stls_failure(conn, &f);
-                        if (f.eof != 0) return 0;
-                        return error.Closed;
-                    },
-                }
-            } else {
-                const rc = c.read(s.fd, buf.ptr, buf.len);
-                if (rc > 0) {
-                    s.read_total += @intCast(rc);
-                    return @intCast(rc);
-                }
-                if (rc == 0) return 0;
-                switch (c.errno(rc)) {
-                    .AGAIN => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
-                    .INTR => {},
-                    else => return error.Closed,
-                }
+            switch (try s.tryRead(buf)) {
+                .moved => |n| return n,
+                .ended => return 0,
+                .want_read => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
+                .want_write => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
             }
         }
+    }
+
+    /// What one try at a read or a write came to.
+    pub const Step = union(enum) {
+        /// How many bytes went, never 0.
+        moved: usize,
+        /// It cannot go on before the socket can be read.
+        want_read,
+        /// It cannot go on before the socket can be written.
+        want_write,
+        /// The other side ended the stream.
+        ended,
+    };
+
+    /// Reads what is there, without waiting.
+    pub fn tryRead(s: *Stream, buf: []u8) Error!Step {
+        const n: usize = if (s.conn) |conn| tls: {
+            const rc = tls.stls_read(conn, buf.ptr, @intCast(@min(buf.len, 1 << 30)));
+            if (rc > 0) break :tls @intCast(rc);
+            switch (rc) {
+                tls.io_end => return .ended,
+                tls.io_want_read => return .want_read,
+                tls.io_want_write => return .want_write,
+                else => {
+                    // A host that closes without saying so in TLS ends the stream all the same.
+                    var f: tls.Fail = undefined;
+                    tls.stls_failure(conn, &f);
+                    if (f.eof == 0) return error.Closed;
+                    s.cut_short = true;
+                    return .ended;
+                },
+            }
+        } else plain: while (true) {
+            const rc = c.read(s.fd, buf.ptr, buf.len);
+            if (rc > 0) break :plain @intCast(rc);
+            if (rc == 0) return .ended;
+            switch (c.errno(rc)) {
+                .AGAIN => return .want_read,
+                .INTR => {},
+                else => return error.Closed,
+            }
+        };
+        s.read_total += n;
+        return .{ .moved = n };
+    }
+
+    /// The most one try writes in TLS: one record. What was written is then known, and a peer
+    /// that reads slowly is seen to.
+    const tls_write_max = 16 * 1024;
+
+    /// Writes what the socket takes of `bytes`, which is not empty, without waiting. In TLS, a
+    /// try that wants the socket first is to be made again with the same bytes, at the same
+    /// place in memory.
+    pub fn tryWrite(s: *Stream, bytes: []const u8) Error!Step {
+        const n: usize = if (s.conn) |conn| tls: {
+            const rc = tls.stls_write(conn, bytes.ptr, @intCast(@min(bytes.len, tls_write_max)));
+            if (rc > 0) break :tls @intCast(rc);
+            switch (rc) {
+                tls.io_want_read => return .want_read,
+                tls.io_want_write => return .want_write,
+                else => return error.Closed,
+            }
+        } else plain: while (true) {
+            const flags: c_int = if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
+            const rc = c.send(s.fd, bytes.ptr, bytes.len, flags);
+            if (rc > 0) break :plain @intCast(rc);
+            if (rc == 0) return error.Closed;
+            switch (c.errno(rc)) {
+                .AGAIN => return .want_write,
+                .INTR => {},
+                else => return error.Closed,
+            }
+        };
+        s.written_total += n;
+        return .{ .moved = n };
     }
 
     /// Writes all of `bytes` within `timeout_ms` in all, however much each wait lets through.
@@ -920,33 +991,13 @@ pub const Stream = struct {
         var done: usize = 0;
         while (done < bytes.len) {
             _ = try leftMs(deadline);
-            if (s.conn) |conn| {
-                const rc = tls.stls_write(conn, bytes[done..].ptr, @intCast(@min(bytes.len - done, 1 << 30)));
-                if (rc > 0) {
-                    done += @intCast(rc);
-                    continue;
-                }
-                switch (rc) {
-                    tls.io_want_read => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
-                    tls.io_want_write => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
-                    else => return error.Closed,
-                }
-            } else {
-                const flags: c_int = if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
-                const rc = c.send(s.fd, bytes[done..].ptr, bytes.len - done, flags);
-                if (rc > 0) {
-                    done += @intCast(rc);
-                    continue;
-                }
-                if (rc == 0) return error.Closed;
-                switch (c.errno(rc)) {
-                    .AGAIN => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
-                    .INTR => {},
-                    else => return error.Closed,
-                }
+            switch (try s.tryWrite(bytes[done..])) {
+                .moved => |n| done += n,
+                .ended => return error.Closed,
+                .want_read => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
+                .want_write => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
             }
         }
-        s.written_total += bytes.len;
     }
 
     /// Runs the TLS handshake to its end.
@@ -963,10 +1014,31 @@ pub const Stream = struct {
         }
     }
 
+    /// How long a goodbye may wait for a peer that has not read what came before it.
+    const goodbye_ms = 1000;
+
+    /// Without its goodbye a reply reads as cut, and the socket may be full with the reply's own
+    /// last bytes.
+    fn sayGoodbye(s: *Stream, conn: *tls.Conn) void {
+        const deadline = deadlineIn(goodbye_ms);
+        while (tls.stls_shutdown(conn) == tls.io_want_write) {
+            waitUntilEither(s.fd, false, deadline, s.cancel, s.also) catch return;
+        }
+    }
+
+    /// Says that nothing more is written, `clean` in TLS first. What the other side still sends
+    /// can be read.
+    pub fn endWriting(s: *Stream, clean: bool) void {
+        if (s.conn) |conn| {
+            if (clean) s.sayGoodbye(conn);
+        }
+        _ = c.shutdown(s.fd, c.SHUT.WR);
+    }
+
     /// Ends the stream. `clean` says so in TLS first; without it the other side sees a cut.
     pub fn end(s: *Stream, clean: bool) void {
         if (s.conn) |conn| {
-            if (clean) tls.stls_shutdown(conn);
+            if (clean) s.sayGoodbye(conn);
             tls.stls_free(conn);
             s.conn = null;
         }

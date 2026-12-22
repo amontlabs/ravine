@@ -220,6 +220,13 @@ fn rowOf(effect: core.Effect) EffectRow {
     return .{ .id = @fromBackingInt(id), .op = @fromBackingInt(id), .effect = effect };
 }
 
+/// How long a test waits for what must come: long, for setting up one computer flushes several files,
+/// and a disk that other programs keep busy can hold those for half a minute.
+const patience_ms = 90_000;
+/// A helper's time to answer in a test that has it leave a command unanswered: longer than the test
+/// waits for anything.
+const kept_ms = 600_000;
+
 // ---------------------------------------------------------------------------------------------
 // What the driver hands the sink
 // ---------------------------------------------------------------------------------------------
@@ -281,7 +288,7 @@ const Seen = struct {
 fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
     var waited_us: u64 = 0;
     var step_us: u64 = 250;
-    while (waited_us < 20_000_000) {
+    while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d.outcome,
             .observation => |o| seen.add(o),
@@ -296,7 +303,7 @@ fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
 fn waitSeen(sink: *Sink, seen: *Seen, comptime want: fn (*const Seen) bool) !void {
     var waited_us: u64 = 0;
     var step_us: u64 = 250;
-    while (waited_us < 10_000_000) {
+    while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
             .driver => {},
             .observation => |o| seen.add(o),
@@ -364,6 +371,10 @@ const Fake = struct {
     lines_given: usize = 0,
     lines_ended: usize = 0,
 
+    /// The commands it leaves unanswered until the test lets go of them (`letGo`), and how many of
+    /// each it was sent.
+    kept: std.EnumArray(CommandTag, std.atomic.Value(bool)) = .initFill(.init(false)),
+    came: std.EnumArray(CommandTag, std.atomic.Value(usize)) = .initFill(.init(0)),
     /// How long it takes to apply a policy, to take an answer, and to hand over its lifeline or
     /// refuse it.
     delay_apply_ms: u32 = 0,
@@ -389,6 +400,8 @@ const Fake = struct {
     secret_epoch: u64 = 0,
     detached: ?control.DetachSecret = null,
     wiped: u64 = 0,
+    /// The number of the policy it had when it was told to wipe a secret.
+    wiped_at_epoch: u64 = 0,
     checkpointed: u64 = 0,
     port: u64 = 0,
     /// The guest port, host port and generation of the last forward or preview asked; a
@@ -552,6 +565,24 @@ const Fake = struct {
         return holds(text, want);
     }
 
+    /// Leaves every `tag` unanswered from now on.
+    fn keep(f: *Fake, tag: CommandTag) void {
+        f.kept.getPtr(tag).store(true, .release);
+    }
+
+    fn letGo(f: *Fake, tag: CommandTag) void {
+        f.kept.getPtr(tag).store(false, .release);
+    }
+
+    /// Waits until it was sent `n` of `tag`.
+    fn waitSent(f: *Fake, tag: CommandTag, n: usize) !void {
+        const begun = try sys.tryAwakeNs();
+        while (f.came.getPtr(tag).load(.acquire) < n) {
+            if (try msSince(begun) > patience_ms) return error.TimedOut;
+            sleepUs(500);
+        }
+    }
+
     fn serveAt(f: *Fake, fd: sys.Fd, i: usize) void {
         defer f.ended[i].store(true, .release);
         f.serve(fd);
@@ -590,6 +621,8 @@ const Fake = struct {
             len += n;
             while (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
                 const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
+                _ = f.came.getPtr(cmd).fetchAdd(1, .acq_rel);
+                while (f.kept.getPtr(cmd).load(.acquire) and !f.quit.load(.acquire)) sleepUs(500);
                 switch (cmd) {
                     // Answered with a descriptor, which ends the connection.
                     .lifeline => {
@@ -741,6 +774,7 @@ const Fake = struct {
             .wipe_secret => |w| {
                 r = f.wipe_reply;
                 f.wiped = w.id;
+                f.wiped_at_epoch = if (f.policy) |p| p.epoch else 0;
             },
             .checkpoint => |k| {
                 r = f.checkpoint_reply;
@@ -1026,7 +1060,7 @@ fn holds(hay: []const u8, needle: []const u8) bool {
 fn resultOf(sink: *Sink, row: *const EffectRow) !core.effects.DriverResult {
     var waited_us: u64 = 0;
     var step_us: u64 = 250;
-    while (waited_us < 20_000_000) {
+    while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d,
             .observation => {},
@@ -2180,7 +2214,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             var waited_us: u64 = 0;
             var step_us: u64 = 250;
             var pid: c.pid_t = 0;
-            while (waited_us < 10_000_000) {
+            while (waited_us < patience_ms * 1000) {
                 if (readAll(pid_path)) |pid_text| {
                     defer testing.allocator.free(pid_text);
                     const trimmed = std.mem.trim(u8, pid_text, " \t\r\n");
@@ -3918,6 +3952,30 @@ fn isReachedAt(comptime id: u64) fn (*const Seen) bool {
     }.reached;
 }
 
+/// As many workers as the engine has.
+const engine_workers = (helper.Config{ .data_dir = "", .helper_bin = "", .base_disk_path = "" }).workers;
+
+fn narrowingOf(id: u64, epoch: u64) core.Effect {
+    return .{ .update_network_mode = .{ .change = .{ .computer = cid(id), .mode = .limited }, .epoch = epoch, .narrowing = true } };
+}
+
+/// Computer `id`, the next that is set up, with the fake helper `f`, which keeps its start waiting for
+/// its status: that start.
+fn keptStart(b: *Bench, f: *Fake, id: u64, name: []const u8) !core.Effect {
+    const at = b.world.state.computers.len;
+    try b.setUp(id, name, .open);
+    try b.fake(f, id);
+    b.computerRow(at).state = .starting;
+    f.keep(.status);
+    return .{ .start_computer = .{ .computer = cid(id), .helper_gen = 1, .policy_epoch = 1 } };
+}
+
+/// The fork of computer `source` into `fork`, whose row it adds.
+fn forkOf(b: *Bench, source: u64, fork: u64) !core.Effect {
+    try b.world.computer(fork, "fork", .setting_up, .open, 0);
+    return .{ .fork_computer = .{ .source = cid(source), .checkpoint = @fromBackingInt(7), .fork = cid(fork), .name = try api.ComputerName.init("fork") } };
+}
+
 /// Issues `effect` and waits for nothing.
 fn issue(b: *Bench, effect: core.Effect) void {
     const row = rowOf(effect);
@@ -3940,18 +3998,192 @@ fn deletionOf(secret: u64, holders: []const u64) !core.Effect {
 
 test "an answer for a computer two of whose changes are under way is handed over at once" {
     var b: Bench = undefined;
-    try b.make(.{ .cmd_timeout_ms = 5_000, .workers = 4 });
+    try b.make(.{ .cmd_timeout_ms = 5_000, .workers = engine_workers });
     defer b.deinit();
     var f: Fake = undefined;
     try runFake(&b, &f, 1, "main");
     defer f.stop();
     b.sink.setLive(&.{cid(1)});
     f.delay_apply_ms = 1_500;
-    for (2..4) |epoch| issue(&b, .{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .limited }, .epoch = epoch, .narrowing = true } });
+    for (2..4) |epoch| issue(&b, narrowingOf(1, epoch));
     sys.sleepMs(100);
     const begun = try sys.tryAwakeNs();
     try testing.expectEqual(ok, try b.run(answerOf(1)));
     try testing.expect(try msSince(begun) < 700);
+}
+
+test "what three computers wait for holds up neither a narrowing, a stop nor an answer of the others" {
+    const Case = enum {
+        /// Two start, and one forks.
+        starts_and_fork,
+        /// Two have two answers each under way.
+        answers,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .cmd_timeout_ms = kept_ms, .start_timeout_ms = kept_ms, .workers = engine_workers });
+        defer b.deinit();
+        var one: Fake = undefined;
+        try runFake(&b, &one, 1, "main");
+        defer one.stop();
+        var two: Fake = undefined;
+        try runFake(&b, &two, 2, "second");
+        defer two.stop();
+        var other: Fake = undefined;
+        try runFake(&b, &other, 65, "other");
+        defer other.stop();
+        var ten: Fake = undefined;
+        const start_ten = try keptStart(&b, &ten, 10, "ten");
+        defer ten.stop();
+        var eleven: Fake = undefined;
+        const start_eleven = try keptStart(&b, &eleven, 11, "eleven");
+        defer eleven.stop();
+        b.sink.setLive(&.{ cid(1), cid(2), cid(65), cid(10), cid(11), cid(20) });
+        switch (case) {
+            .starts_and_fork => {
+                one.keep(.fork);
+                issue(&b, start_ten);
+                issue(&b, start_eleven);
+                issue(&b, try forkOf(&b, 1, 20));
+                try ten.waitSent(.status, 1);
+                try eleven.waitSent(.status, 1);
+                try one.waitSent(.fork, 1);
+            },
+            .answers => for ([_]*Fake{ &one, &two }) |f| {
+                f.keep(.answer);
+                for (0..2) |_| issue(&b, answerOf(f.id));
+                try f.waitSent(.answer, 2);
+            },
+        }
+        // Each ends while those still wait.
+        try testing.expectEqual(ok, try b.run(answerOf(65)));
+        try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(65) } }));
+    }
+}
+
+test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
+    const Case = enum {
+        /// The first holder is under a fork, or the last.
+        first_forks,
+        last_forks,
+        /// The first holder leaves the wipe itself unanswered.
+        first_hangs,
+        /// One holder refuses the wipe: the one that is done first, or last.
+        first_done_refuses,
+        last_done_refuses,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .cmd_timeout_ms = kept_ms, .fork_timeout_ms = kept_ms, .workers = engine_workers });
+        defer b.deinit();
+        var kept: Fake = undefined;
+        try runFake(&b, &kept, 1, "main");
+        defer kept.stop();
+        var free: Fake = undefined;
+        try runFake(&b, &free, 65, "other");
+        defer free.stop();
+        b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
+        const refused: control.Reply = .{ .err = .{ .code = .failed } };
+        const by: CommandTag = switch (case) {
+            .first_forks, .last_forks, .first_done_refuses, .last_done_refuses => .fork,
+            .first_hangs => .wipe_secret,
+        };
+        kept.keep(by);
+        if (by == .fork) {
+            issue(&b, try forkOf(&b, 1, 20));
+            try kept.waitSent(.fork, 1);
+        }
+        switch (case) {
+            .first_forks, .last_forks, .first_hangs => {},
+            .first_done_refuses => free.wipe_reply = refused,
+            .last_done_refuses => kept.wipe_reply = refused,
+        }
+        const deletion = rowOf(try deletionOf(30, if (case == .last_forks) &.{ 65, 1 } else &.{ 1, 65 }));
+        b.driver.driver().issue(&deletion, b.sink);
+        try free.waitSent(.wipe_secret, 1);
+        // Nor does it hold up a change of the holder it is done with.
+        try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
+        try testing.expectEqual(@as(usize, 0), kept.asked(.wipe_secret));
+
+        kept.letGo(by);
+        try testing.expectEqual(switch (case) {
+            .first_forks, .last_forks, .first_hangs => ok,
+            .first_done_refuses, .last_done_refuses => failed,
+        }, try outcomeOf(b.sink, &deletion, &b.seen));
+        for ([_]*Fake{ &kept, &free }) |f| try testing.expectEqual(@as(usize, 1), f.asked(.wipe_secret));
+    }
+}
+
+test "no change of a holder passes a deletion asked before it, when the holders are never free together" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = kept_ms, .fork_timeout_ms = kept_ms, .workers = engine_workers });
+    defer b.deinit();
+    var one: Fake = undefined;
+    try runFake(&b, &one, 1, "main");
+    defer one.stop();
+    var two: Fake = undefined;
+    try runFake(&b, &two, 2, "second");
+    defer two.stop();
+    b.sink.setLive(&.{ cid(1), cid(2) });
+    for ([_]*Fake{ &one, &two }) |f| {
+        f.keep(.apply_policy);
+        issue(&b, narrowingOf(f.id, 2));
+        try f.waitSent(.apply_policy, 1);
+    }
+    issue(&b, try deletionOf(30, &.{ 1, 2 }));
+    const last = [_]EffectRow{ rowOf(narrowingOf(1, 3)), rowOf(narrowingOf(2, 3)) };
+    for (&last) |*row| b.driver.driver().issue(row, b.sink);
+    // The first holder's own changes go on, the second's still waiting.
+    one.letGo(.apply_policy);
+    try testing.expectEqual(ok, try outcomeOf(b.sink, &last[0], &b.seen));
+    two.letGo(.apply_policy);
+    try testing.expectEqual(ok, try outcomeOf(b.sink, &last[1], &b.seen));
+    for ([_]*Fake{ &one, &two }) |f| {
+        try testing.expectEqual(@as(usize, 1), f.asked(.wipe_secret));
+        try testing.expectEqual(@as(u64, 2), f.wiped_at_epoch);
+    }
+}
+
+test "a deletion some of whose holders are done when the driver is let go answers nothing, and is asked of each again" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = kept_ms, .fork_timeout_ms = kept_ms, .workers = engine_workers });
+    defer b.deinit();
+    var kept: Fake = undefined;
+    try runFake(&b, &kept, 1, "main");
+    defer kept.stop();
+    var free: Fake = undefined;
+    try runFake(&b, &free, 65, "other");
+    defer free.stop();
+    b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
+    kept.keep(.fork);
+    issue(&b, try forkOf(&b, 1, 20));
+    try kept.waitSent(.fork, 1);
+    const deletion = rowOf(try deletionOf(30, &.{ 1, 65 }));
+    b.driver.driver().issue(&deletion, b.sink);
+    try free.waitSent(.wipe_secret, 1);
+    // The fork is answered once the driver is being let go, so no worker takes the holder left.
+    const Ender = struct {
+        fn run(driver: *HelperDriver, f: *Fake) void {
+            while (!driver.stopping.load(.acquire)) sleepUs(500);
+            f.letGo(.fork);
+        }
+    };
+    const ender = try std.Thread.spawn(.{}, Ender.run, .{ b.driver, &kept });
+    b.driver.driver().attach(null);
+    ender.join();
+    while (b.sink.take()) |p| switch (p) {
+        .driver => |d| try testing.expect(d.effect != deletion.id),
+        .observation => {},
+    };
+    try testing.expectEqual(@as(usize, 0), kept.asked(.wipe_secret));
+
+    b.driver.driver().attach(b.sink);
+    try testing.expectEqual(ok, try b.runRow(&deletion));
+    try testing.expectEqual(@as(usize, 1), kept.asked(.wipe_secret));
+    try testing.expectEqual(@as(usize, 2), free.asked(.wipe_secret));
 }
 
 test "computers whose helpers hang leave a worker to the others, whatever is asked of them" {
@@ -3971,7 +4203,7 @@ test "computers whose helpers hang leave a worker to the others, whatever is ask
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case: {t}\n", .{case});
         var b: Bench = undefined;
-        try b.make(.{ .cmd_timeout_ms = @as(u32, if (case == .two_silent) 1_500 else 3_000), .lifeline_retry_ms = 20, .workers = 4 });
+        try b.make(.{ .cmd_timeout_ms = @as(u32, if (case == .two_silent) 1_500 else 3_000), .lifeline_retry_ms = 20, .workers = engine_workers });
         defer b.deinit();
         const h = try takeBack(&b);
         defer h.end();
@@ -4007,7 +4239,7 @@ test "computers whose helpers hang leave a worker to the others, whatever is ask
         }
         sys.sleepMs(100);
         const begun = try sys.tryAwakeNs();
-        try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(65), .mode = .limited }, .epoch = 2, .narrowing = true } }));
+        try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
         const took = try msSince(begun);
         errdefer std.debug.print("took {d} ms\n", .{took});
         try testing.expect(took < 700);
@@ -4027,7 +4259,7 @@ test "a helper that hangs holds up no other computer, whatever is asked of its o
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case: {t}\n", .{case});
         var b: Bench = undefined;
-        try b.make(.{ .cmd_timeout_ms = 3_000, .lifeline_retry_ms = 20, .workers = 4 });
+        try b.make(.{ .cmd_timeout_ms = 3_000, .lifeline_retry_ms = 20, .workers = engine_workers });
         defer b.deinit();
         const h = try takeBack(&b);
         defer h.end();
@@ -4099,6 +4331,31 @@ test "a computer whose lease is behind is dropped while the monitor looks at it 
         var dir_buf: sys.PathBuf = undefined;
         try testing.expect(!exists(try computerDir(&dir_buf, b.tmp.path(), 1)));
     }
+}
+
+test "the monitor does not look at a stale computer while a job holds its lock" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = kept_ms, .fork_timeout_ms = kept_ms });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    f.keep(.apply_policy);
+    const narrowing = rowOf(narrowingOf(1, 2));
+    b.driver.driver().issue(&narrowing, b.sink);
+    try f.waitSent(.apply_policy, 1);
+    try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+    b.world.state.computer_marks.items[0].last_narrowing = 5;
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(b.driver.leaseStale(1));
+    // A look finds the helper alive, and has a thread stop it. The monitor turns every `poll_ms`.
+    for (0..300) |_| {
+        for (&b.driver.stoppers) |*slot| try testing.expectEqual(null, @atomicLoad(?*anyopaque, @as(*?*anyopaque, @ptrCast(slot)), .acquire));
+        sys.sleepMs(1);
+    }
+    f.letGo(.apply_policy);
+    try testing.expect(stoppedWithin(&f, patience_ms));
 }
 
 test "a helper nothing watches is stopped at once when a narrowing reaches neither it nor its lease" {
@@ -4389,6 +4646,17 @@ test "a start asked again while the helper the engine before started still boots
     try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_500));
 }
 
+/// The process number a script wrote in `path`; null while it has not written it whole.
+fn writtenPid(path: [:0]const u8) !?c.pid_t {
+    const text = readAll(path) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => |e| return e,
+    };
+    defer testing.allocator.free(text);
+    if (!std.mem.endsWith(u8, text, "\n")) return null;
+    return try std.fmt.parseInt(c.pid_t, text[0 .. text.len - 1], 10);
+}
+
 test "a start given up before its helper took the computer ends that helper" {
     var b: Bench = undefined;
     try b.make(.{ .start_timeout_ms = 300 });
@@ -4403,9 +4671,12 @@ test "a start given up before its helper took the computer ends that helper" {
     try b.setUp(1, "main", .limited);
     b.computerRow(0).state = .starting;
     try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    const text = try readAll(pid_file);
-    defer testing.allocator.free(text);
-    const pid = try std.fmt.parseInt(c.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
+    // It may have been ended before it wrote its number, on a busy computer: one that was not ended
+    // writes it a moment later.
+    const pid = for (0..200) |_| {
+        if (try writtenPid(pid_file)) |pid| break pid;
+        sys.sleepMs(10);
+    } else return;
     const lives = c.kill(pid, @fromBackingInt(0)) == 0;
     if (lives) _ = c.kill(pid, c.SIG.KILL);
     try testing.expect(!lives);

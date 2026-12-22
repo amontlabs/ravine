@@ -42,6 +42,8 @@ struct stls_conn {
     int hello_seen;
     int last_error;
     int eof;
+    // What the connection reads once it has read the bytes given to it first, or null.
+    BIO *socket_in;
     // The protocol the server side selects, with its length before it.
     uint8_t alpn[34];
     char detail[200];
@@ -276,23 +278,58 @@ static int classify(stls_conn *c, int rc, int want_read, int want_write, int fai
     if (e == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) c->eof = 1;
     last_error_text(c->detail, sizeof c->detail);
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
-    if (e == SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) c->eof = 1;
+    // The first error: the library then tries to send an alert, which a socket closed both ways
+    // refuses, and that error comes after.
+    if (e == SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) c->eof = 1;
 #endif
     ERR_clear_error();
     return failed;
 }
 
+int stls_read_first(stls_conn *c, const uint8_t *bytes, size_t len) {
+    BIO *socket = SSL_get_rbio(c->ssl);
+    BIO *first = BIO_new_mem_buf(bytes, (int)len);
+    if (!socket || !first || BIO_up_ref(socket) != 1) {
+        BIO_free(first);
+        return 0;
+    }
+    // Read to its end, it asks to be tried again rather than say that the peer closed.
+    BIO_set_mem_eof_return(first, -1);
+    c->socket_in = socket;
+    SSL_set0_rbio(c->ssl, first);
+    return 1;
+}
+
 int stls_handshake(stls_conn *c) {
     ERR_clear_error();
     int rc = SSL_do_handshake(c->ssl);
+    // Only a handshake that asks for more than the bytes given first goes on with the socket's: one
+    // that failed on them keeps its error.
+    if (rc != 1 && c->socket_in && SSL_get_error(c->ssl, rc) == SSL_ERROR_WANT_READ) {
+        SSL_set0_rbio(c->ssl, c->socket_in);
+        c->socket_in = NULL;
+        ERR_clear_error();
+        rc = SSL_do_handshake(c->ssl);
+    }
     if (rc == 1) return STLS_DONE;
     return classify(c, rc, STLS_WANT_READ, STLS_WANT_WRITE, STLS_FAILED, 0);
 }
 
 int stls_read(stls_conn *c, void *buf, int len) {
     ERR_clear_error();
+#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
+    // A peer that ends its sending side without a goodbye may still read: the library would else
+    // take that for the end of both ways. Set past the handshake, in which it is a failure.
+    SSL_set_options(c->ssl, SSL_OP_IGNORE_UNEXPECTED_EOF);
+#endif
     int rc = SSL_read(c->ssl, buf, len);
     if (rc > 0) return rc;
+    if (SSL_get_error(c->ssl, rc) == SSL_ERROR_ZERO_RETURN && c->alert_received != SSL_AD_CLOSE_NOTIFY) {
+        // The end, and no goodbye came before it.
+        c->last_error = SSL_ERROR_ZERO_RETURN;
+        c->eof = 1;
+        return STLS_IO_FAILED;
+    }
     return classify(c, rc, STLS_IO_WANT_READ, STLS_IO_WANT_WRITE, STLS_IO_FAILED, 1);
 }
 
@@ -305,15 +342,18 @@ int stls_write(stls_conn *c, const void *buf, int len) {
 
 int stls_pending(stls_conn *c) { return SSL_pending(c->ssl); }
 
-void stls_shutdown(stls_conn *c) {
+int stls_shutdown(stls_conn *c) {
     ERR_clear_error();
-    SSL_shutdown(c->ssl);
+    int rc = SSL_shutdown(c->ssl);
+    int waits = rc < 0 && SSL_get_error(c->ssl, rc) == SSL_ERROR_WANT_WRITE;
     ERR_clear_error();
+    return waits ? STLS_IO_WANT_WRITE : STLS_IO_END;
 }
 
 void stls_free(stls_conn *c) {
     if (!c) return;
     if (c->ssl) SSL_free(c->ssl);
+    BIO_free(c->socket_in);
     free(c);
 }
 

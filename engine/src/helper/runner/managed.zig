@@ -1358,6 +1358,7 @@ pub const Runner = struct {
         var gv_applied = r.helper.applied;
         _ = r.helper.apply(&p);
         r.net.applyGvproxy(&gv_applied, &p) catch {
+            r.sayLine("gvproxy did not start again for policy {d}; the last program not started had error {d}: it is tried again at once", .{ p.epoch, daemon.spawn.lastRefusal() });
             // gvproxy starts again with it on the next tick.
             r.net.killGvproxy();
             return failed;

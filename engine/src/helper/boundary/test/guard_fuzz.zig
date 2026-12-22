@@ -106,8 +106,6 @@ fn fuzzShard(w_gpa: std.mem.Allocator, worker_idx: usize, n_workers: usize, runs
     defer coded_buf.deinit(w_gpa);
     var forwarded: std.ArrayList(u8) = .empty;
     defer forwarded.deinit(w_gpa);
-    var held: std.ArrayList(u8) = .empty;
-    defer held.deinit(w_gpa);
     var readable: std.ArrayList(u8) = .empty;
     defer readable.deinit(w_gpa);
     const scratch = try w_gpa.alloc(u8, 64 * 1024);
@@ -170,7 +168,6 @@ fn fuzzShard(w_gpa: std.mem.Allocator, worker_idx: usize, n_workers: usize, runs
 
         // The boundary's loop.
         forwarded.clearRetainingCapacity();
-        held.clearRetainingCapacity();
         var g = try guard.Guard.init(w_gpa, &set, coding.coding, 1 << 30);
         defer g.deinit(w_gpa);
         var sink: Null = .{};
@@ -181,18 +178,14 @@ fn fuzzShard(w_gpa: std.mem.Allocator, worker_idx: usize, n_workers: usize, runs
             const n = @min(piece, coded.len - at);
             const p = coded[at..][0..n];
             at += n;
-            g.content(p, &sink);
+            g.content(p, 0, &sink);
             if (fixed and isZstd(coding.coding)) walker.feed(p);
             switch (if (at == coded.len) g.finish() else g.verdict()) {
-                .forward => if (fixed) {
-                    const upto: usize = if (isZstd(coding.coding) and at != coded.len) @intCast(walker.settled) else at;
+                .forward => {
+                    var upto: usize = @intCast(g.cleared);
+                    if (fixed and isZstd(coding.coding) and at != coded.len) upto = @min(upto, @as(usize, @intCast(walker.settled)));
                     try forwarded.appendSlice(w_gpa, coded[forwarded.items.len..upto]);
-                } else {
-                    try forwarded.appendSlice(w_gpa, held.items);
-                    held.clearRetainingCapacity();
-                    try forwarded.appendSlice(w_gpa, p);
                 },
-                .hold => if (!fixed) try held.appendSlice(w_gpa, p),
                 .cut => {
                     cut = true;
                     break;

@@ -155,8 +155,10 @@ pub const Config = struct {
     tool_stop_ms: u32 = 5_000,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
-    /// Worker threads, from 1 to `workers_max`.
-    workers: u8 = 4,
+    /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
+    /// computer's lock (`mayTake`), and four take those, so that three computers that start, fork or
+    /// hang, for up to minutes, leave one to the stop or the narrowing of another.
+    workers: u8 = 5,
     /// Import worker threads, from 1 to `import_threads`.
     import_workers: usize = import_threads,
     /// Where an import's scripts run in place of the computer's SSH: a test gives a local guest.
@@ -385,10 +387,10 @@ const Job = struct {
     snap: Snapshot = .{},
     /// What an import sent and left behind, once it ran.
     summary: ?api.ImportSummary = null,
-    /// What it holds up while it runs.
+    /// What it holds up while it runs; for a deletion of a secret, each turn has its own.
     holds: Holds = .{},
-    /// The worker at it; null for an import thread, and before one takes it.
-    at: ?usize = null,
+    /// How far a deletion of a secret is, under the driver's `mutex`.
+    deletion: Deletion = .{},
 
     fn deinit(job: *Job, gpa: std.mem.Allocator) void {
         for (job.snap.secrets) |*s| std.crypto.secureZero(u8, &s.value);
@@ -398,10 +400,29 @@ const Job = struct {
     }
 };
 
-/// What a job may wait on, which is what the workers are shared out by (`mayTake`).
+/// How far a deletion of a secret is. It is done holder by holder, each by a worker of its own as
+/// soon as that holder is free, so no holder waits for another's helper. Until every holder is
+/// taken the job keeps its place in the line, so no change asked after it is taken before it.
+const Deletion = struct {
+    /// The holders a worker took, by their places in the effect's list.
+    taken: std.StaticBitSet(core.limits.computers) = .empty,
+    /// The workers at one now.
+    under_way: usize = 0,
+    /// The worst outcome so far; null once one ended without any, the driver being let go.
+    outcome: ?Outcome = .ok,
+};
+
+/// What a worker takes from the line: a whole job, or one holder of a deletion of a secret.
+const Turn = struct {
+    job: *Job,
+    holds: Holds = .{},
+    /// The holder's place in the effect's list; null for a whole job.
+    holder: ?usize = null,
+};
+
+/// What a turn may wait on, which is what the workers are shared out by (`mayTake`).
 const Holds = struct {
-    /// The computers whose locks it takes, and may wait for their helpers with. A deletion of a
-    /// secret has the one holder it is at: the others are not held up by that one's helper.
+    /// The computers whose locks it takes, and may wait for their helpers with.
     locks: [2]?u64 = @splat(null),
     /// The computer whose helper it asks one thing without its lock: an answer to a request held, a
     /// pause, a resume, a port.
@@ -1174,50 +1195,60 @@ pub const HelperDriver = struct {
     // -----------------------------------------------------------------------------------------
 
     fn workerMain(self: *HelperDriver, client: *control.Client, at: usize) void {
-        while (self.next(&self.queue, null, at)) |job| self.serve(client, job, at);
+        while (self.next(&self.queue, null, at)) |turn| self.serve(client, turn, at);
     }
 
-    /// What `job` holds up from the start.
+    /// What `job` holds up while it runs.
     fn holdsOf(job: *const Job) Holds {
         return switch (job.row.effect) {
             inline .setup_computer, .start_computer, .stop_computer, .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
             inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| .{ .locks = .{ @backingInt(e.change.computer), null } },
             .fork_computer => |*e| .{ .locks = .{ @backingInt(e.source), @backingInt(e.fork) } },
-            .delete_secret => |*e| .{ .locks = .{ if (e.holders.len > 0) @backingInt(e.holders.constSlice()[0]) else null, null } },
             inline .pause_computer, .resume_computer, .answer_ask, .open_port => |*e| .{ .asks = @backingInt(e.computer) },
             .close_port => .{ .asks = job.snap.port_computer },
-            // An import takes no lock, asks no helper, and has its own threads.
-            .open_link, .import_files => .{},
+            // A deletion holds up one holder a turn (`turnOf`). An import takes no lock, asks no helper,
+            // and has its own threads.
+            .delete_secret, .open_link, .import_files => .{},
         };
     }
 
-    /// Whether a worker may take `job` now, the other workers at what they are at, so that computers
-    /// whose helpers hang leave workers to the others. The caller holds `mutex`.
+    /// What a worker may take of `job` now; null when nothing. Of a deletion of a secret, the first
+    /// holder that is free of those no worker took. The caller holds `mutex`.
+    fn turnOf(self: *const HelperDriver, job: *Job) ?Turn {
+        const holders = switch (job.row.effect) {
+            .delete_secret => |*e| e.holders.constSlice(),
+            else => &.{},
+        };
+        if (holders.len == 0) return if (self.mayTake(&job.holds)) .{ .job = job, .holds = job.holds } else null;
+        for (holders, 0..) |holder, i| {
+            if (job.deletion.taken.isSet(i)) continue;
+            const holds: Holds = .{ .locks = .{ @backingInt(holder), null } };
+            if (self.mayTake(&holds)) return .{ .job = job, .holds = holds, .holder = i };
+        }
+        return null;
+    }
+
+    /// Whether a worker may take now what holds up `holds`, the other workers at what they are at, so
+    /// that computers whose helpers hang leave workers to the others. The caller holds `mutex`.
     ///
     /// - One job at a time takes a computer's lock: a second would only wait for it.
     /// - Such jobs leave one worker, so that what asks a helper without a lock, an answer to a
     ///   request held above all, never waits for them.
     /// - Of these, a computer has at most half of the workers.
     /// - A doubted computer (`doubted`) has one worker for all of its jobs.
-    fn mayTake(self: *const HelperDriver, job: *const Job) bool {
+    fn mayTake(self: *const HelperDriver, holds: *const Holds) bool {
         const workers: usize = @min(self.config.workers, workers_max);
-        if (job.holds.locking()) {
+        if (holds.locking()) {
             var locking: usize = 0;
             for (&self.serving) |*one| if (one.*) |*h| {
                 locking += @intFromBool(h.locking());
             };
             if (locking >= @max(1, workers -| 1)) return false;
         }
-        switch (job.row.effect) {
-            // It comes to each holder in turn.
-            .delete_secret => |*e| for (e.holders.constSlice()) |holder| {
-                if (!self.mayLock(@backingInt(holder))) return false;
-            },
-            else => for (job.holds.locks) |one| if (one) |id| {
-                if (!self.mayLock(id)) return false;
-            },
-        }
-        const id = job.holds.asks orelse return true;
+        for (holds.locks) |one| if (one) |id| {
+            if (!self.mayLock(id)) return false;
+        };
+        const id = holds.asks orelse return true;
         const under_way = self.underWay(id);
         if (self.isDoubted(id)) return under_way.locks + under_way.asks == 0;
         return under_way.asks < @max(1, workers / 2);
@@ -1264,15 +1295,6 @@ pub const HelperDriver = struct {
         self.lookAgain();
     }
 
-    /// Notes that `job` comes to the lock of computer `id`, and is done with the one before.
-    fn comesTo(self: *HelperDriver, job: *const Job, id: u64) void {
-        const at = job.at orelse return;
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.serving[at] = .{ .locks = .{ id, null } };
-        self.lookAgain();
-    }
-
     /// Has the workers with nothing to do look at the queue again: a job they passed over may be
     /// taken now. The caller holds `mutex`.
     fn lookAgain(self: *HelperDriver) void {
@@ -1283,16 +1305,18 @@ pub const HelperDriver = struct {
     fn importerMain(self: *HelperDriver) void {
         // An import asks no helper anything: this client is never connected.
         var client: control.Client = .{ .fd = -1 };
-        while (self.next(&self.imports, &self.importers_idle, null)) |job| self.serve(&client, job, null);
+        while (self.next(&self.imports, &self.importers_idle, null)) |turn| self.serve(&client, turn, null);
     }
 
-    /// Runs `job` and hands its result to the sink, unless the driver is being let go. `at` is the
-    /// worker's place; an import thread has none.
-    fn serve(self: *HelperDriver, client: *control.Client, job: *Job, at: ?usize) void {
-        job.at = at;
-        const outcome: ?Outcome = self.run(client, job) catch |err| switch (err) {
+    /// Runs `turn` and, once its job is done, hands the job's result to the sink, unless the driver
+    /// is being let go. `at` is the worker's place; an import thread has none.
+    fn serve(self: *HelperDriver, client: *control.Client, turn: Turn, at: ?usize) void {
+        const job = turn.job;
+        const came: ?Outcome = self.run(client, turn) catch |err| switch (err) {
             error.Stopping => null,
         };
+        if (turn.holder != null and !self.holderDone(job, came, at.?)) return;
+        const outcome = if (turn.holder != null) job.deletion.outcome else came;
         if (outcome) |o| {
             if (self.sink) |s| s.completeWith(&job.row, o, job.summary) catch |err| switch (err) {
                 error.Full => {
@@ -1319,21 +1343,45 @@ pub const HelperDriver = struct {
         job.deinit(self.gpa);
     }
 
-    /// The next job of `lane`, or null once the driver is let go: for the worker at place `at`, the
-    /// first in line that it may take (`mayTake`).
-    fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize, at: ?usize) ?*Job {
+    /// Notes that the worker at place `at` is done with one holder of `job`, a deletion of a secret,
+    /// with outcome `came`. Whether it was the last holder: `job` is then this worker's alone to end,
+    /// and otherwise it is no longer its to touch.
+    fn holderDone(self: *HelperDriver, job: *Job, came: ?Outcome, at: usize) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const d = &job.deletion;
+        d.outcome = if (d.outcome != null and came != null) worse(d.outcome.?, came.?) else null;
+        d.under_way -= 1;
+        self.serving[at] = null;
+        self.lookAgain();
+        return d.under_way == 0 and d.taken.count() == job.row.effect.delete_secret.holders.len;
+    }
+
+    /// The next turn of `lane`, or null once the driver is let go: for the worker at place `at`, of the
+    /// first job in line that it may take or take a part of (`turnOf`).
+    fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize, at: ?usize) ?Turn {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
             if (self.stopping.load(.acquire)) return null;
             if (at) |i| {
                 for (0..lane.len) |behind| {
-                    if (!self.mayTake(lane.jobs[(lane.head + behind) % queue_capacity])) continue;
-                    const job = lane.take(behind);
-                    self.serving[i] = job.holds;
-                    return job;
+                    const turn = self.turnOf(lane.jobs[(lane.head + behind) % queue_capacity]) orelse continue;
+                    self.serving[i] = turn.holds;
+                    if (turn.holder) |holder| {
+                        const d = &turn.job.deletion;
+                        d.taken.set(holder);
+                        d.under_way += 1;
+                        if (d.taken.count() < turn.job.row.effect.delete_secret.holders.len) {
+                            // It stays in the line, and another worker may take its next holder.
+                            self.lookAgain();
+                            return turn;
+                        }
+                    }
+                    _ = lane.take(behind);
+                    return turn;
                 }
-            } else if (lane.pop()) |job| return job;
+            } else if (lane.pop()) |job| return .{ .job = job };
             if (idle) |c_idle| c_idle.* += 1;
             const rc = c.pthread_cond_wait(&lane.cond, &self.mutex.inner);
             if (idle) |c_idle| c_idle.* -= 1;
@@ -1353,7 +1401,8 @@ pub const HelperDriver = struct {
         return self.stopping.load(.acquire);
     }
 
-    fn run(self: *HelperDriver, client: *control.Client, job: *Job) Stopping!Outcome {
+    fn run(self: *HelperDriver, client: *control.Client, turn: Turn) Stopping!Outcome {
+        const job = turn.job;
         const row = &job.row;
         return switch (row.effect) {
             .setup_computer => |*e| try self.setup(job, e),
@@ -1366,7 +1415,8 @@ pub const HelperDriver = struct {
             .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
-            .delete_secret => |*e| self.deleteSecret(client, job, e),
+            // With no holder there is nothing to wipe it from.
+            .delete_secret => |*e| if (turn.holder) |i| self.wipeHolder(client, @backingInt(e.holders.constSlice()[i]), @backingInt(e.secret)) else .ok,
             .create_checkpoint => |e| self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint)),
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
             .fork_computer => |*e| self.forkComputer(client, job, e),
@@ -2343,40 +2393,32 @@ pub const HelperDriver = struct {
         return outcome;
     }
 
-    /// Wipes the secret from every holder: done only once each running holder confirmed, and a
-    /// holder whose helper is gone holds nothing.
-    fn deleteSecret(self: *HelperDriver, client: *control.Client, job: *const Job, e: *const core.effects.DeleteSecret) Stopping!Outcome {
-        const secret: u64 = @backingInt(e.secret);
+    /// Wipes secret `secret` from its holder `id`, for a deletion of the secret: done only once a
+    /// running holder confirmed, and a holder whose helper is gone holds nothing.
+    fn wipeHolder(self: *HelperDriver, client: *control.Client, id: u64, secret: u64) Stopping!Outcome {
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         var outcome: Outcome = .ok;
-        for (e.holders.constSlice()) |holder| {
-            const id: u64 = @backingInt(holder);
-            self.comesTo(job, id);
-            const m = self.lockComputer(id);
-            defer self.unlockComputer(m);
-            var dir_buf: sys.PathBuf = undefined;
-            if (self.computerDir(&dir_buf, id)) |dir| {
-                if (readLease(dir)) |current| {
-                    var l = current;
-                    unleaseSecret(&l, secret);
-                    self.writeLease(id, dir, &l) catch |err| switch (err) {
-                        error.WriteFailed, error.NameTooLong, error.HelperUpgradeRequired, error.BadVersion => outcome = worse(outcome, failed),
-                    };
-                } else |err| switch (err) {
-                    error.NotFound => {},
-                    error.Damaged, error.VersionNewer => outcome = worse(outcome, failed),
-                }
-            }
-            const holder_outcome = try self.askOrGone(client, id, .{ .wipe_secret = .{ .id = secret } });
-            switch (holder_outcome) {
-                .ok => {},
-                .failed, .gave_up => {
-                    // Deleting a secret is a narrowing on every live holder (`GvKill`, B20b).
-                    self.cutLifeline(id);
-                    outcome = worse(outcome, holder_outcome);
-                },
+        var dir_buf: sys.PathBuf = undefined;
+        if (self.computerDir(&dir_buf, id)) |dir| {
+            if (readLease(dir)) |current| {
+                var l = current;
+                unleaseSecret(&l, secret);
+                self.writeLease(id, dir, &l) catch |err| switch (err) {
+                    error.WriteFailed, error.NameTooLong, error.HelperUpgradeRequired, error.BadVersion => outcome = failed,
+                };
+            } else |err| switch (err) {
+                error.NotFound => {},
+                error.Damaged, error.VersionNewer => outcome = failed,
             }
         }
-        return outcome;
+        const wiped = try self.askOrGone(client, id, .{ .wipe_secret = .{ .id = secret } });
+        switch (wiped) {
+            .ok => {},
+            // Deleting a secret is a narrowing on every live holder (`GvKill`, B20b).
+            .failed, .gave_up => self.cutLifeline(id),
+        }
+        return worse(outcome, wiped);
     }
 
     // --- checkpoints, restores and forks
