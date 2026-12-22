@@ -38,6 +38,10 @@ pub const Planted = struct {
     no_scrub: bool = false,
     /// The fork's scrub runs before the deltas are laid over its clone.
     scrub_before_apply: bool = false,
+    /// The fork's scrub goes over a database as over any other file.
+    database_as_bytes: bool = false,
+    /// The fork's scrub leaves the checksums of a database's log as they were.
+    log_not_sealed: bool = false,
     /// A fork of a fork starts from a parent not recorded made.
     grandchild_from_unmade: bool = false,
     /// The index's CRCs are not checked: zeros read as block 0.

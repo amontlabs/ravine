@@ -213,6 +213,7 @@ pub const Fs = struct {
     kept: std.DynamicBitSetUnmanaged,
     /// What the scrub is at.
     where: *Where,
+    planted: @import("delta.zig").Planted = .{},
     /// Every block the scrub reads by itself is read through it.
     counter: *Counter,
     /// The path looked up went past a link: what is read until the next path counts.
@@ -918,7 +919,7 @@ pub const Fs = struct {
             // As many blocks as the stream holds: none is written before the first is looked at.
             const n = if (new == null) 0 else @min(e.len, stream_blocks);
             try self.feedRun(stream, tokens, e.lblk, e.pblk, n);
-            if (new) |i| if (e.lblk == 0) if (groups.kindOf(stream.block(0))) |kind| {
+            if (new) |i| if (e.lblk == 0 and !self.planted.database_as_bytes) if (groups.kindOf(stream.block(0))) |kind| {
                 self.held = held;
                 return self.aside.append(self.gpa, .{ .ino = i, .kind = kind });
             };

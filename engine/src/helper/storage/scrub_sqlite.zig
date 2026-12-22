@@ -237,12 +237,15 @@ pub const Room = struct {
     head: [64 * block_size]u8 = undefined,
     /// The page whose cells are read.
     page: [page_max]u8 = undefined,
+    /// A planted fault: the checksums of a log stay as they were.
+    unsealed: bool = false,
 
     pub fn create(gpa: std.mem.Allocator) error{OutOfMemory}!*Room {
         const room = try gpa.create(Room);
         room.cache.turn = 0;
         room.cache.drop();
         room.text.clear();
+        room.unsealed = false;
         return room;
     }
 };
@@ -362,6 +365,7 @@ pub const Log = struct {
     /// Writes again the checksum of each frame that held, from the one at byte `from` on: each goes over
     /// those before it.
     fn seal(l: *const Log, room: *Room, from: u64) Error!void {
+        if (room.unsealed) return;
         const first = (from -| head_size) / (frame_head + l.page);
         if (first >= l.held) return;
         var sum: Sum = .{ .big = l.big };
