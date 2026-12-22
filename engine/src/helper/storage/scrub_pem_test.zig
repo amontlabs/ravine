@@ -423,6 +423,29 @@ test "a title that holds the first characters of a key loses them only, and its 
     }
 }
 
+test "a title that stops inside a line of a key loses nothing behind it when the next field reads as the line's end" {
+    var bytes: [64][64]u8 = undefined;
+    const body = makeBody(4, 64, &bytes);
+    // The time 1798267402 in four bytes, of which the last is a line end. Then a field of base64.
+    const time = "\x6b\x2f\x36\x0a";
+    for (0..3) |whole| for (1..60) |part| {
+        var t: Text = .{};
+        defer t.deinit();
+        const header = "-----BEGIN RSA PRIVATE KEY-----";
+        if (whole > 0) try t.putKey(header) else try t.put("{s}", .{header});
+        try t.put("\n", .{});
+        for (body[0..whole]) |line| {
+            try t.putKey(line);
+            try t.put("\n", .{});
+        }
+        try t.put("{s}{s}{s}\x01", .{ body[whole][0..part], time, body[3] });
+        const out = try scrubbed(t.has.written());
+        defer gpa.free(out);
+        errdefer std.debug.print("{d} lines and {d} characters\n", .{ whole, part });
+        try testing.expectEqualStrings(t.want.written(), out);
+    };
+}
+
 test "base64 near a text that only names a key's lines stays" {
     var bytes: [64][64]u8 = undefined;
     const body = makeBody(40, 40, &bytes);

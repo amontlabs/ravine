@@ -213,8 +213,9 @@ const Key = struct {
     }
 
     /// Whether both ends of line `i` are shown: the marks before it and after it are alike. At an
-    /// end of the text where the key is cut, only as much of the mark is there as the cut leaves,
-    /// and the line is as wide as a line is.
+    /// end of the text where the key is cut, only as much of the mark is there as the cut leaves.
+    /// In a key that is cut anywhere, a line that is not the last before the end line is as wide as
+    /// a line is: a time behind a title's end may hold the byte of a line end.
     fn goes(key: *const Key, i: usize) bool {
         if (i == 0 and key.part) return true;
         const before = key.gap(i);
@@ -222,15 +223,16 @@ const Key = struct {
         const no_start = (i == 0 and !key.text.head) or before.len > mark_max;
         const no_end = (i + 1 == key.lines.len and !key.text.tail) or after.len > mark_max;
         if (no_start and no_end) return false;
-        if (no_start or no_end) {
-            const cut = if (no_start) before else after;
-            if (cut.len == 0 or !key.isWide(i, cut)) return false;
-        }
-        const as_far = like(before, after, if (no_end) .start else .end) orelse return false;
+        const at_cut = if (no_start) before else after;
+        if ((no_start or no_end) and at_cut.len == 0) return false;
+        const is_last = i + 1 == key.lines.len and key.text.tail;
+        const is_whole = key.text.head and key.text.tail;
+        if ((no_start or no_end or !(is_last or is_whole)) and !key.isWide(i, at_cut)) return false;
+        const more = like(before, after, if (no_end) .start else .end) orelse return false;
         if (no_start or no_end) return true;
         if (like(before, after, .start) == null) return false;
         // A sentence between a line of base64 and the only marker says that it is no key's.
-        return (key.text.head and key.text.tail) or !hasWord(as_far);
+        return is_whole or !hasWord(if (key.text.head) more.a else more.b);
     }
 
     /// Whether line `i` is as wide as the lines of a key: as its neighbour, or as programs make
@@ -459,11 +461,11 @@ fn digitsAt(b: []const u8, count: usize, base: u8) bool {
 
 const Side = enum { start, end };
 
-/// What one of the marks `a` and `b` holds more, when they are alike from their `side` on as far as
-/// the shorter goes; null when they are not. The numbers and the times in two marks of one text
+/// What each of the marks `a` and `b` holds more than the other, when they are alike from their
+/// `side` on as far as the shorter goes; null when they are not. The numbers and the times in two marks of one text
 /// differ, and so does the room around them: digits and spaces do not count, nor a plus, which is one
 /// of base64 as often as a mark.
-fn like(a: []const u8, b: []const u8, side: Side) ?[]const u8 {
+fn like(a: []const u8, b: []const u8, side: Side) ?struct { a: []const u8 = "", b: []const u8 = "" } {
     var rest_a = a;
     var rest_b = b;
     var same = false;
@@ -472,8 +474,9 @@ fn like(a: []const u8, b: []const u8, side: Side) ?[]const u8 {
         const more_b = rest_b;
         const ca = nextOf(&rest_a, side);
         const cb = nextOf(&rest_b, side);
-        if (ca == null and cb == null) return "";
-        if (ca == null or cb == null) return if (same) (if (ca == null) more_b else more_a) else null;
+        if (ca == null and cb == null) return .{};
+        if (ca == null and same) return .{ .b = more_b };
+        if (cb == null and same) return .{ .a = more_a };
         if (ca != cb) return null;
     }
 }
