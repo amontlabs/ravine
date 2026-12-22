@@ -307,6 +307,21 @@ import Testing
         #expect(ReceiptCut.origin(record: RecordLog(), of: 4) == .unknown)
     }
 
+    /// A record longer than the app holds still names where its computer came from: its first line
+    /// is read once, as it comes, and never looked for again among the lines held.
+    @Test func aRecordCutShortStillNamesWhereItsComputerCameFrom() {
+        var long = Builder(2)
+        long.added(parentComputer: 1, parentCheckpoint: 11)
+        for _ in 0..<RecordLog.capacity { long.work() }
+        #expect(long.log.isTruncated)
+        #expect(ReceiptCut.origin(record: long.log, of: 2) == .fork(computer: 1, checkpoint: 11))
+        // The same read a page at a time, the first page last.
+        var paged = RecordLog(lines: Array(long.lines.dropFirst(50)))
+        #expect(ReceiptCut.origin(record: paged, of: 2) == .unknown)
+        paged.merge(Array(long.lines.prefix(50)))
+        #expect(ReceiptCut.origin(record: paged, of: 2) == .fork(computer: 1, checkpoint: 11))
+    }
+
     /// The record's `computer_added` line is read by its two parent fields alone, as the
     /// engine's `originOf` reads it (`engine/src/loop/server.zig`).
     @Test func aComputersOriginIsReadFromItsRecordAsTheEngineReadsIt() {
