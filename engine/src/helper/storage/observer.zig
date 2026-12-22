@@ -483,6 +483,8 @@ pub const Observer = struct {
     txn_revokes: []u32 = &.{},
     /// The tag of each block of the transaction being applied.
     txn_at: Table(u64, u32),
+    /// By place among its blocks, whether one that holds attributes was rewritten, once asked.
+    rewritten: []?bool,
     exts: []ext4.Extent,
     tree: []u64,
     /// Inodes taken into use by the transaction being applied, not yet named.
@@ -532,6 +534,7 @@ pub const Observer = struct {
             .meta = &.{},
             .itables = &.{},
             .txn_at = .{},
+            .rewritten = &.{},
             .exts = &.{},
             .tree = &.{},
             .said_max = limits.said,
@@ -567,6 +570,7 @@ pub const Observer = struct {
         self.txn_tags = try gpa.alloc(jbd2.Tag, limits.journal_blocks);
         self.txn_revokes = try gpa.alloc(u32, limits.journal_blocks);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
+        self.rewritten = try gpa.alloc(?bool, limits.journal_blocks);
         self.exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.tree = try gpa.alloc(u64, tree_max);
     }
@@ -612,6 +616,7 @@ pub const Observer = struct {
         gpa.free(self.txn_tags);
         gpa.free(self.txn_revokes);
         self.txn_at.deinit(gpa);
+        gpa.free(self.rewritten);
         gpa.free(self.exts);
         gpa.free(self.tree);
     }
@@ -1184,6 +1189,7 @@ pub const Observer = struct {
         self.txn_at.clear();
         defer self.txn_at.clear();
         for (t.tagSlice(), 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
+        @memset(self.rewritten[0..t.tagSlice().len], null);
         // Inodes first: a directory's inode names the blocks its entries are in.
         for ([_]bool{ true, false }) |inodes| {
             for (t.tagSlice()) |tag| self.applyTag(t.seq, tag, inodes);
@@ -1231,8 +1237,30 @@ pub const Observer = struct {
             if (std.mem.eql(u8, ob, nb)) continue;
             const o = ext4.Inode.parse(ob) catch continue;
             const n = ext4.Inode.parse(nb) catch continue;
-            self.inodeChanged(seq, b, first + @as(u32, @intCast(i)), &o, &n, besides(ob, nb, &o, &n));
+            var beside = besides(ob, nb, &o, &n);
+            if (self.attributesRewritten(nb)) {
+                beside.attributes = true;
+                beside.accessed = false;
+            }
+            self.inodeChanged(seq, b, first + @as(u32, @intCast(i)), &o, &n, beside);
         }
+    }
+
+    /// Whether the transaction being applied rewrites the block that holds the inode's extended
+    /// attributes. Files with the same attributes share one, which then counts one more: that is no
+    /// change of theirs.
+    fn attributesRewritten(self: *Observer, inode_bytes: []const u8) bool {
+        const at = ext4.Inode.attributesBlock(inode_bytes) orelse return false;
+        const answer = &self.rewritten[self.txn_at.get(at) orelse return false];
+        if (answer.*) |x| return x;
+        var old: Block = undefined;
+        var new: Block = undefined;
+        answer.* = false;
+        if (!self.previous(at, &old)) return false;
+        readLayered(self, at, &new) catch return false;
+        const rewritten = !ext4.sameAttributes(&old, &new);
+        answer.* = rewritten;
+        return rewritten;
     }
 
     /// What of a changed inode its line does not say.
@@ -2134,6 +2162,46 @@ test "a change says what of its inode the line does not: a read, a freeing, an o
         r.feed(&obs, &.{});
         // Written in place, it leaves the log room for the next.
         try j.checkpoint(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        errdefer std.debug.print("case {d}\n", .{i});
+        const f = r.rec.find(.change) orelse return error.NoFact;
+        try testing.expectEqual(c.want, f.beside);
+    }
+}
+
+test "an attribute rewritten in a block of its own is said with the inode it is of" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    const own = 45;
+    try r.makeFile(11, "a", 30);
+    const inode = r.logical[image.itable_block * block_size + 10 * image.inode_size ..][0..image.inode_size];
+    inode[104] = own;
+    const block = r.logical[own * block_size ..][0..block_size];
+    std.mem.writeInt(u32, block[0..4], 0xEA020000, .little);
+    std.mem.writeInt(u32, block[4..8], 1, .little);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    // Bytes set in the inode and in the block, one commit after the other.
+    const cases = [_]struct { inode: []const [2]usize, block: []const [2]usize, want: types.Beside }{
+        // Its value, alone; then beside a write, and beside a read.
+        .{ .inode = &.{.{ 12, 1 }}, .block = &.{.{ 4000, 1 }}, .want = .{ .attributes = true } },
+        .{ .inode = &.{ .{ 12, 2 }, .{ 16, 2 } }, .block = &.{.{ 4000, 2 }}, .want = .{ .attributes = true, .time = true } },
+        .{ .inode = &.{.{ 8, 3 }}, .block = &.{.{ 4000, 3 }}, .want = .{ .attributes = true } },
+        // Another file came to share the block: how many do, and the checksum. Then nothing of it.
+        .{ .inode = &.{ .{ 12, 4 }, .{ 16, 4 } }, .block = &.{ .{ 4, 2 }, .{ 16, 9 } }, .want = .{ .time = true } },
+        .{ .inode = &.{ .{ 12, 5 }, .{ 16, 5 } }, .block = &.{}, .want = .{ .time = true } },
+    };
+    for (cases, 0..) |c, i| {
+        r.rec.events.clearRetainingCapacity();
+        for (c.inode) |x| inode[x[0]] = @intCast(x[1]);
+        for (c.block) |x| block[x[0]] = @intCast(x[1]);
+        const both = [_]u64{ image.inodeBlock(11), own };
+        const blocks: []const u64 = if (c.block.len > 0) &both else both[0..1];
+        try j.commit(r.logical, r.disk, blocks, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, blocks, &r.touched, testing.allocator);
         r.feed(&obs, &.{});
         errdefer std.debug.print("case {d}\n", .{i});
         const f = r.rec.find(.change) orelse return error.NoFact;

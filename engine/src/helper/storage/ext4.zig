@@ -321,6 +321,12 @@ pub const Inode = struct {
         };
     }
 
+    /// The block that holds the inode's extended attributes, when it has one.
+    pub fn attributesBlock(b: []const u8) ?u64 {
+        const at = @as(u64, le32(b, 104)) | @as(u64, le16(b, 118)) << 32;
+        return if (at == 0) null else at;
+    }
+
     /// Whether the extended attributes kept in the inode differ. A file kept inside its inode has
     /// its data there too.
     fn differsInside(old: []const u8, new: []const u8) bool {
@@ -338,8 +344,7 @@ pub const Inode = struct {
     /// in a block of its own: with such a block, only a read is sure.
     pub fn onlyAccessed(old: []const u8, new: []const u8) bool {
         if (!differs(old, new, .access)) return false;
-        const own_block = le32(new, 104) != 0 or le16(new, 118) != 0;
-        if (own_block and differs(old, new, .change)) return false;
+        if (attributesBlock(new) != null and differs(old, new, .change)) return false;
         var same: [max_inode]u8 = undefined;
         if (new.len > same.len or old.len != new.len) return false;
         @memcpy(same[0..new.len], new);
@@ -355,6 +360,12 @@ pub const Inode = struct {
         return self.mode != 0 and (self.links > 0 or self.dtime == 0);
     }
 };
+
+/// Whether two copies of a block of extended attributes hold the same ones: how many inodes share
+/// it and its checksum aside.
+pub fn sameAttributes(a: *const Block, b: *const Block) bool {
+    return std.mem.eql(u8, a[0..4], b[0..4]) and std.mem.eql(u8, a[8..16], b[8..16]) and std.mem.eql(u8, a[20..], b[20..]);
+}
 
 /// The flags ext4 sets by itself: a directory's index, extents, a file counted in blocks, one with
 /// blocks past its end, one kept inside its inode.
