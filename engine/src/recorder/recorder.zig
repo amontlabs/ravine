@@ -760,6 +760,16 @@ pub const Scope = struct {
         if (mending) {
             // Another line stands where the head's was.
             if (chain.lines >= r.committed) return error.Damaged;
+            // The lines lost stood after the last one read: in its segment, when that one ends in
+            // bytes that are no line. The segments after it that follow the same line and hold none
+            // were not begun, and are set aside like any other.
+            for (tails.items, 1..) |t, count| {
+                if (t.segment < r.last_line_segment) continue;
+                self.segment = t.segment;
+                self.size = t.end;
+                tails.shrinkRetainingCapacity(count);
+                break;
+            }
             const rest = try self.readRest(segments);
             defer self.gpa.free(rest);
             // The file of the very line the head names is not there: a segment's entry is on the
@@ -3478,6 +3488,64 @@ test "a record mended through failures and stops says each time how many lines a
     try testing.expectEqual(@as(u64, seeds), res.runs);
     const planted = try runFaultWorkers(std.Thread, Worker, seeds, Ctx{ .clean = &clean, .leaves_renamed = true });
     try testing.expect(planted.fail != null);
+}
+
+test "a line lost before a segment that was not begun is kept, and called what it is" {
+    const gpa = testing.allocator;
+    // Whether the segment that is back holds a part of a line, too.
+    for ([_][]const u8{ "", "part" }) |part| for ([_]Loss{ .changed, .not_written }) |loss| {
+        var sim: SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        const seg = "/rec/c1/000001.ravinerec";
+        // A second segment could not be begun after line 3, and a stop brought its file back once
+        // line 4 was acknowledged in the first.
+        var header: [segment.header_size]u8 = undefined;
+        {
+            var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+            defer scope.close();
+            for (1..4) |n| try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = n });
+            segment.encodeHeader(.{ .computer = 1, .segment = 2, .first_seq = scope.next_seq, .prev = scope.prev }, &header);
+            try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = 4 });
+            try scope.commit();
+        }
+        const back = try std.mem.concat(gpa, u8, &.{ &header, part });
+        defer gpa.free(back);
+        sim.writeDurable("/rec/c1/000002.ravinerec", back);
+        const hurt = try gpa.dupe(u8, sim.contents(seg).?);
+        defer gpa.free(hurt);
+        var ends: [4]usize = undefined;
+        frameEnds(hurt, &ends);
+        switch (loss) {
+            .changed => hurt[ends[3] - 3] ^= 1,
+            .not_written => @memset(hurt[ends[3] - 20 ..], 0),
+        }
+        sim.writeDurable(seg, hurt);
+
+        if (loss == .changed) {
+            try testing.expectError(error.Damaged, Scope.openWithSysOptions(gpa, &ops, "/rec/c1", 1, .{ .mends_changed = false }));
+            try testing.expectEqual(@as(usize, 0), sim.pendingCount());
+        }
+        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+        try testing.expectEqual(@as(u64, 4), scope.head().?.seq);
+        const said = try scope.readLine(gpa, .{ .seq = 4, .segment = scope.segment, .offset = ends[2], .len = @intCast(scope.size - ends[2] - segment.frame_header_size), .hash = scope.prev });
+        defer gpa.free(said);
+        var buf: [96]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, said, try std.fmt.bufPrint(&buf, "\"missing\":1,\"first_line\":4,\"cause\":\"{s}\"", .{loss.cause()})) != null);
+        try testing.expect(std.mem.endsWith(u8, said, "\"kept\":\"000001.lost-4\"}"));
+        try testing.expectEqualSlices(u8, hurt[ends[2]..], sim.contents("/rec/c1/000001.lost-4").?);
+        try testing.expectEqualSlices(u8, back, sim.contents("/rec/c1/000002.lost-4").?);
+        try testing.expect(!sim.exists("/rec/c1/000002.ravinerec"));
+        // The record goes on, in a second segment of its own.
+        scope.segment_size_max = scope.size;
+        try scope.append(t0, "gap", sourceOf(.fact), Numbered{ .n = 5 });
+        try scope.commit();
+        try testing.expectEqual(@as(u32, 2), scope.segment);
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    };
 }
 
 test "segments that go on from a line never acknowledged are set aside with the bytes before them, none of them lost" {
