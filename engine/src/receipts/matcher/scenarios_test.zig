@@ -581,6 +581,35 @@ test "an egress report the boundary never saw is a mismatch once the boundary pa
     try testing.expectEqual(types.ReportOpinion.mismatch, w.m.ofReport(e).?);
 }
 
+/// `many` connections made in the open, each with its socket's report, the opinions taken; then
+/// one with no report. `packet` is what is said of one the device reports and the boundary never saw.
+fn hiddenAfter(many: u32, packet: ?ReportOpinion) !FactOpinion {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    const flow: types.Flow = .{ .dst = ip4(203, 0, 113, 9), .dport = 443 };
+    for (0..many) |i| {
+        const isn: u32 = @intCast(i + 1);
+        try w.rep(100, .{ .tcp_syn = .{ .flow = flow, .isn = isn } });
+        _ = try w.conn(.{ .proto = .tcp, .flow = flow, .isn = isn, .boundary_n = isn });
+        if (i % 64 == 0) try w.take(&tally);
+    }
+    try w.take(&tally);
+    try w.rep(0, .{ .egress = .{ .proto = .tcp, .flow = .{ .dst = ip4(9, 9, 9, 9), .dport = 443 }, .isn = 0x7000_1234 } });
+    const left = w.m.nextReport() - 1;
+    try w.m.mark(.{ .count = 0, .drained = w.n, .boundary = many });
+    try w.m.mark(.{ .count = 0, .drained = w.n, .boundary = many + 1 });
+    const hidden = try w.conn(.{ .proto = .tcp, .flow = flow, .isn = 0x7000_0001, .boundary_n = many + 1 });
+    try testing.expectEqual(packet, w.m.ofReport(left));
+    return w.m.ofFact(hidden).?;
+}
+
+test "a hidden connection is one however many came before it" {
+    try testing.expectEqual(FactOpinion{ .unattributed = .no_report }, try hiddenAfter(10, .mismatch));
+    // One was let go by then, and the packet could be of it.
+    try testing.expectEqual(FactOpinion{ .unattributed = .no_report }, try hiddenAfter(types.limits.facts / 16 + 1, null));
+}
+
 test "a write report never stays open: its count closing gives it its last opinion" {
     var w = try W.init();
     defer w.deinit();

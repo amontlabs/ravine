@@ -388,7 +388,9 @@ const Skip = struct { line: u64, lines: u32, disk: bool, closed: bool };
 const Forgotten = struct {
     /// The transactions of the reports of files let go, the first and the last, and the last's time.
     file: ?struct { lo: Tid, tid: Tid, time: ?u64 } = null,
-    /// A report of a connection was let go.
+    /// A report of a socket was let go: a connection with none may be its own.
+    socket: bool = false,
+    /// A connection was let go: a packet the device reports may be one of it.
     connection: bool = false,
     /// The disk source forgot which blocks a file holds.
     blocks: bool = false,
@@ -1929,7 +1931,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (best) |j| self.account(sum, j, .all, .all);
                 },
             }
-            if (!sum.any and self.forgotten[f.count].connection) sum.gap = true;
+            if (!sum.any and self.forgotten[f.count].socket) sum.gap = true;
         }
 
         /// Folds the name and attribute reports of `key` in transaction `tid`, numbered below
@@ -2519,7 +2521,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const j: u32 = @intCast(jj);
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .connection or !flags.taken) continue;
-                self.forgotten[self.kept[j].count].connection = true;
+                self.forgotten[self.kept[j].count].socket = true;
                 self.leave(j);
             }
             for (0..self.report_len) |jj| {
@@ -2566,7 +2568,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         if (self.classes[j] == .write) self.files.get(r.count, r.body.write.file).short = true;
                     },
                     .raw => try self.counts.lost(r.count, .act, r.n, 1),
-                    .connection => self.forgotten[r.count].connection = true,
+                    .connection => self.forgotten[r.count].socket = true,
                 }
                 try self.settle(j, .{ .none = .kernel_gap });
                 self.flags[j].leaving = true;
