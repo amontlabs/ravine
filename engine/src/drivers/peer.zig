@@ -112,7 +112,10 @@ pub const Peer = struct {
             var token = p.handle;
             return proc_signal_with_audittoken(&token, @backingInt(c.SIG.KILL)) == 0;
         }
-        return linux.errno(linux.pidfd_send_signal(p.handle, c.SIG.KILL, null, 0)) == .SUCCESS;
+        return switch (linux.errno(linux.pidfd_send_signal(p.handle, c.SIG.KILL, null, 0))) {
+            .SUCCESS => true,
+            else => false,
+        };
     }
 
     pub fn close(p: *Peer) void {

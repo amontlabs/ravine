@@ -593,7 +593,10 @@ const socket_room = "/.t".len + 16;
 /// else can enter.
 fn ownFolder(path: [:0]const u8) bool {
     const info = sys.stat(path) catch return false;
-    return info.kind == .directory and info.uid == sys.geteuid() and !info.sharedWithOthers();
+    return switch (info.kind) {
+        .directory => info.uid == sys.geteuid() and !info.sharedWithOthers(),
+        .file, .socket, .symlink, .other => false,
+    };
 }
 
 /// Whether the folder of a prep boot's sockets may be in `parent`: one only this user can write, or
@@ -640,7 +643,10 @@ fn endSockets(gpa: std.mem.Allocator, dir: [:0]const u8) void {
     if (!ownFolder(dir)) return;
     var buf: sys.PathBuf = undefined;
     const path = pathIn(&buf, dir, control_name) catch return;
-    const is_socket = if (sys.stat(path)) |info| info.kind == .socket and info.uid == sys.geteuid() else |_| false;
+    const is_socket = if (sys.stat(path)) |info| switch (info.kind) {
+        .socket => info.uid == sys.geteuid(),
+        .file, .directory, .symlink, .other => false,
+    } else |_| false;
     if (is_socket) if (peer.Peer.at(path, sys.geteuid())) |found| {
         var helper = found;
         defer helper.close();

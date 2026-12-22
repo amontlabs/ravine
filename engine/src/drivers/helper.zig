@@ -1644,7 +1644,10 @@ pub const HelperDriver = struct {
         defer self.unlockComputer(m);
         const ended = self.helperOf(id, job);
         const outcome = try self.dropLocked(client, job, id);
-        if (outcome == .failed) self.sayStopped(id, ended);
+        switch (outcome) {
+            .failed => self.sayStopped(id, ended),
+            .ok, .gave_up => {},
+        }
         return outcome;
     }
 
@@ -1930,7 +1933,10 @@ pub const HelperDriver = struct {
         defer self.unlockComputer(m);
         const ended = self.helperOf(id, job);
         const outcome = try self.stopLocked(client, id, job.row.id);
-        if (outcome == .failed) self.sayStopped(id, ended);
+        switch (outcome) {
+            .failed => self.sayStopped(id, ended),
+            .ok, .gave_up => {},
+        }
         return outcome;
     }
 
@@ -2257,7 +2263,10 @@ pub const HelperDriver = struct {
         const ended = self.helperOf(id, job);
         const outcome = try self.restoreLocked(client, job, e);
         // Its helper was stopped first, whatever failed after.
-        if (outcome == .failed) self.sayStopped(id, ended);
+        switch (outcome) {
+            .failed => self.sayStopped(id, ended),
+            .ok, .gave_up => {},
+        }
         return outcome;
     }
 
@@ -2496,7 +2505,10 @@ pub const HelperDriver = struct {
     /// As `ask`, with `timeout_ms` for the command in place of `cmd_timeout_ms`.
     fn askWithin(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command, timeout_ms: u32) Stopping!Asked {
         // A stop is asked all the same: what comes after it is the kill.
-        const is_stop = std.meta.activeTag(cmd) == .stop;
+        const is_stop = switch (cmd) {
+            .stop => true,
+            else => false,
+        };
         if (!is_stop and self.isSilent(id)) return .lost;
         // A helper that says things unasked without end never holds the command past its time.
         const deadline = deadlineIn(timeout_ms);
@@ -2514,15 +2526,21 @@ pub const HelperDriver = struct {
         client.used = .{};
         defer client.close();
         client.send(cmd) catch |err| {
-            if (err == error.SendFailed) self.markSilent(id);
+            switch (err) {
+                error.SendFailed => self.markSilent(id),
+                error.Unreachable, error.WrongPeer, error.TooLong, error.BadText, error.Closed, error.RecvFailed, error.BadReply => {},
+            }
             return .lost;
         };
         while (true) {
             if (self.stopped()) return error.Stopping;
             if (passed(deadline)) return .lost;
             const r = client.next() catch |err| {
-                // It left what was asked unanswered for all of its time.
-                if (err == error.RecvFailed) self.markSilent(id);
+                switch (err) {
+                    // It left what was asked unanswered for all of its time.
+                    error.RecvFailed => self.markSilent(id),
+                    error.Unreachable, error.WrongPeer, error.SendFailed, error.TooLong, error.BadText, error.Closed, error.BadReply => {},
+                }
                 return .lost;
             };
             switch (r) {
