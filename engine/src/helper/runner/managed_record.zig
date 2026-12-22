@@ -349,6 +349,7 @@ pub const Numbered = struct {
                 self.welcomed = false;
                 self.hello_owed = true;
                 self.count = null;
+                self.end_sent = false;
                 self.renumber();
             },
         }
@@ -739,11 +740,18 @@ pub const Link = struct {
         l.out.len = 0;
         l.out.pos = 0;
         l.in_len = 0;
+        l.owed();
+    }
+
+    /// A new link: each source says hello on it before anything else.
+    fn owed(l: *Link) void {
         l.mutex.lock();
         defer l.mutex.unlock();
         for (&l.streams) |*s| {
             s.welcomed = false;
             s.hello_owed = !s.ended;
+            // An end the recorder did not say it took is owed again.
+            s.end_sent = false;
         }
     }
 
@@ -1569,6 +1577,26 @@ test "a link whose socket is full waits for room, never for a heartbeat it could
     }
     // Its heartbeats are long due, and still nothing can leave: only the socket ends the wait.
     try testing.expectEqual(@as(i32, -1), l.waitMs(60 * second));
+}
+
+test "a link lost after a count's end was sent ends the count again on the next one" {
+    const l = try Link.create(testing.allocator, "/nowhere", 7, .{});
+    defer l.destroy();
+    const s = &l.streams[indexOf(.kernel_ring)];
+    s.put("file", "{}");
+    s.answer(.{ .stream = .kernel_ring, .what = .{ .welcome = .{ .count = 4, .last_held = 0, .process = l.process } } }, l.process);
+    l.fill(s, .kernel_ring, 1, true);
+    try testing.expect(s.end_sent and !s.ended);
+    // The recorder is gone before it says the count ended, and comes back with what it holds.
+    l.disconnect();
+    l.owed();
+    l.fill(s, .kernel_ring, 2, true);
+    s.answer(.{ .stream = .kernel_ring, .what = .{ .welcome = .{ .count = 4, .last_held = 1, .process = l.process } } }, l.process);
+    l.out.len = 0;
+    l.fill(s, .kernel_ring, 3, true);
+    // The end, with the last number: a frame of kind 4.
+    try testing.expectEqual(@as(usize, envelope_size + 17), l.out.len);
+    try testing.expectEqual(@as(u8, 4), l.out.buf[envelope_size]);
 }
 
 test "the boundary's lines read as the record's kinds, with no field every line carries" {
