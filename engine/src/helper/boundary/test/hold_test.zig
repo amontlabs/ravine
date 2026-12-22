@@ -928,6 +928,86 @@ test "a line the disk took only in part is taken back, so the next ones are read
     try testing.expectEqual(@as(usize, 1), t.counts().late);
 }
 
+/// A disk with no room left, while it lasts: the limit on a file's size cuts a write as a full
+/// disk does, and signals it.
+const FullDisk = struct {
+    const c = std.c;
+    old_act: c.Sigaction,
+    old_limit: c.rlimit,
+
+    fn begin() !FullDisk {
+        var d: FullDisk = undefined;
+        var act: c.Sigaction = .{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.mem.zeroes(c.sigset_t), .flags = 0 };
+        try testing.expectEqual(@as(c_int, 0), c.sigaction(.XFSZ, &act, &d.old_act));
+        try testing.expectEqual(@as(c_int, 0), c.getrlimit(.FSIZE, &d.old_limit));
+        const none: c.rlimit = .{ .cur = 0, .max = d.old_limit.max };
+        try testing.expectEqual(@as(c_int, 0), c.setrlimit(.FSIZE, &none));
+        return d;
+    }
+
+    fn end(d: *const FullDisk) void {
+        _ = c.setrlimit(.FSIZE, &d.old_limit);
+        _ = c.sigaction(.XFSZ, &d.old_act, null);
+    }
+};
+
+test "a helper whose answers log holds more yeses than it keeps still starts, and loses none" {
+    var dir: TmpDir = .{};
+    try dir.make("many");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var last: Fingerprint = undefined;
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        t.faults.unflushed = true;
+        // Each answered once its hold ended: a yes kept for its next copy.
+        for (0..hold.late_max + 1) |i| {
+            var body: [8]u8 = undefined;
+            std.mem.writeInt(u64, &body, i, .little);
+            last = request("api.example.com", &body);
+            const got = t.answer(.{ .key = last.key, .gen = 1, .answer = .once, .version = 1 });
+            if (i < hold.late_max) {
+                try testing.expectEqual(Table.Applied.applied, try got);
+            } else try testing.expectError(error.Full, got);
+        }
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expectEqual(hold.late_max, t.counts().late);
+    try testing.expectEqual(@as(usize, 1), t.counts().pending);
+    // Its request comes again and is held: the same answer, sent again, lets it go.
+    var w: Waiter = .{ .fp = last };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&w, .hold));
+    try testing.expectEqual(Table.Applied.applied, try t.answer(.{ .key = last.key, .gen = 1, .answer = .once, .version = 1 }));
+    try testing.expect(w.outcome.?.go != null);
+}
+
+test "answers that waited for a version while the disk was full are applied once it has room" {
+    var dir: TmpDir = .{};
+    try dir.make("waiting");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    const a = request("a.example", "x");
+    const b = request("b.example", "y");
+    for ([_]Fingerprint{ a, b }) |f| {
+        try testing.expectEqual(Table.Applied.waiting, try t.answer(.{ .key = f.key, .gen = 1, .answer = .once, .version = 2 }));
+    }
+    {
+        const full = try FullDisk.begin();
+        defer full.end();
+        try testing.expectError(error.LogFailed, t.applyVersion(2));
+    }
+    try testing.expectEqual(@as(usize, 2), t.counts().pending);
+    try t.applyVersion(3);
+    try testing.expect(t.findLate(a.key, 1) != null);
+    try testing.expect(t.findLate(b.key, 1) != null);
+}
+
 test "an Allow & add with no request held spends its yes only when the rules in force allow the host" {
     var rules: Rules = .{};
     defer rules.deinit();

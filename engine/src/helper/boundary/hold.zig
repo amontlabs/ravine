@@ -567,7 +567,10 @@ pub const Table = struct {
         // Answers read back that the version in force already covers are applied now: nothing
         // is parked yet, so a yes becomes a late yes and an Allow & add is spent. No other
         // thread holds the table yet, so its lock is not taken (and never copied while held).
-        try t.applyReady();
+        // One that cannot be applied yet waits: it never keeps the computer from starting.
+        t.applyReady() catch |err| switch (err) {
+            error.Full, error.LogFailed => {},
+        };
     }
 
     /// A table at rule version `version`, with what `dir/answers.log` holds read back. `dir`
@@ -578,7 +581,11 @@ pub const Table = struct {
         return t;
     }
 
+    /// Applies every answer whose version is in force. One that could not be, with the disk or the
+    /// table full, waits for the next version or for the engine to send it again, and the others
+    /// are applied all the same.
     fn applyReady(t: *Table) Error!void {
+        var failed: Error!void = {};
         var i: usize = 0;
         while (i < t.pending.items.len) {
             const g = t.pending.items[i];
@@ -586,9 +593,14 @@ pub const Table = struct {
                 i += 1;
                 continue;
             }
-            _ = t.pending.orderedRemove(i);
-            try t.applyLocked(g);
+            if (t.applyLocked(g)) {
+                _ = t.pending.orderedRemove(i);
+            } else |err| {
+                failed = err;
+                i += 1;
+            }
         }
+        return failed;
     }
 
     pub fn deinit(t: *Table) void {
@@ -793,7 +805,7 @@ pub const Table = struct {
     fn keepLate(t: *Table, key: Key, gen: u32, version: u64, fp: ?*const Fingerprint) Error!void {
         if (t.isSpent(key, gen) or t.findLate(key, gen) != null) return;
         if (builtin.is_test and t.faults.forget_late) return;
-        if (t.late.items.len == late_max) return error.Full;
+        if (t.late.items.len >= late_max) return error.Full;
         var fp_buf: [fp_text_max]u8 = undefined;
         try t.append("L {x} {d} {d}{s}", .{ key, gen, version, fpText(fp, &fp_buf) });
         t.late.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = if (fp) |f| f.* else null }) catch return error.Full;
@@ -1080,7 +1092,13 @@ pub const Table = struct {
             return .applied;
         }
         for (t.pending.items, 0..) |p, i| if (p.gen == g.gen and std.mem.eql(u8, &p.key, &g.key)) {
-            if (g.answer.yes() or !p.answer.yes()) return .waiting;
+            if (g.answer.yes() or !p.answer.yes()) {
+                if (p.version > t.version) return .waiting;
+                // Its version is in force: it could not be applied when it came to be.
+                try t.applyLocked(p);
+                _ = t.pending.orderedRemove(i);
+                return .applied;
+            }
             try t.spendLocked(g.key, g.gen);
             _ = t.pending.orderedRemove(i);
             t.endKey(g.key, .{ .refuse = .you }, null);
@@ -1092,7 +1110,12 @@ pub const Table = struct {
             t.pending.append(t.gpa, g) catch return error.Full;
             return .waiting;
         }
-        try t.applyLocked(g);
+        t.applyLocked(g) catch |err| {
+            // Written down already: it is applied when it can be. With no memory to keep it, the
+            // engine sends it again.
+            t.pending.append(t.gpa, g) catch return error.Full;
+            return err;
+        };
         return .applied;
     }
 
@@ -1181,15 +1204,17 @@ pub const Table = struct {
         // A late yes the rules now decide is spent: a deny uses it up, and an allow lets its
         // next copy through anyway. One whose request was not seen since the helper started is
         // decided when that copy comes.
+        var failed: Error!void = {};
         var i: usize = 0;
         while (i < t.late.items.len) {
             if (t.late.items[i].fp) |*f| if (t.rulesDecide(f)) {
-                try t.spendLateAt(i);
-                continue;
+                if (t.spendLateAt(i)) continue else |err| failed = err;
             };
             i += 1;
         }
+        // The answers that waited are applied whatever became of the late yeses.
         try t.applyReady();
+        return failed;
     }
 
     /// How many requests are parked, late yeses kept and answers waiting.
