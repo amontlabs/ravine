@@ -276,7 +276,9 @@ static int classify(stls_conn *c, int rc, int want_read, int want_write, int fai
     if (e == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) c->eof = 1;
     last_error_text(c->detail, sizeof c->detail);
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
-    if (e == SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) c->eof = 1;
+    // The first error: the library then tries to send an alert, which a socket closed both ways
+    // refuses, and that error comes after.
+    if (e == SSL_ERROR_SSL && ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) c->eof = 1;
 #endif
     ERR_clear_error();
     return failed;

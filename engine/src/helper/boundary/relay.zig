@@ -2374,6 +2374,10 @@ const Exchange = struct {
     /// read and forwarded: a host may answer before it has all of it, and may need the rest to go
     /// on answering.
     upload: ?Upload = null,
+    /// The program ended what it sends while its reply was waited for, and the host was told.
+    program_ended: bool = false,
+    /// The host ended a reply that lasts until it closes without saying so in TLS.
+    cut_short: bool = false,
 
     fn create(conn: *Connection, applied: *Applied) !*Exchange {
         const gpa = conn.shared.gpa;
@@ -2749,7 +2753,7 @@ const Exchange = struct {
                 error.Closed, error.TimedOut => return true,
                 error.Cut => return false,
             };
-            if (!more) return true;
+            if (!more) return !self.cut_short;
         }
     }
 
@@ -3188,7 +3192,10 @@ const Exchange = struct {
                 try self.forwardInterim(reply_head_len, &response);
                 continue;
             }
-            const keep = try self.relayReply(&response, reply_head_len, is_head, route);
+            const keep = self.relayReply(&response, reply_head_len, is_head, route) catch |err| switch (err) {
+                // Begun and not ended: the program must not take it for whole.
+                error.Closed, error.TimedOut, error.Cut => return error.Cut,
+            };
             return keep and !early_reply;
         }
     }
@@ -3483,7 +3490,8 @@ const Exchange = struct {
     };
 
     /// Waits until `s` is ready for `event`, or something else moved meanwhile: what is left of
-    /// the request's body goes on, whatever the exchange waits for. The caller tries again.
+    /// the request's body goes on, whatever the exchange waits for, and once none is, the host is
+    /// told when the program ends. The caller tries again.
     fn waitWith(self: *Exchange, s: *const net.Stream, event: i16, limit: *Limit) OneError!void {
         const sends: ?*Upload = if (self.upload) |*u| (if (u.refused) null else u) else null;
         if (sends) |u| {
@@ -3508,6 +3516,22 @@ const Exchange = struct {
             .host_in => host.events |= c.POLL.IN,
             .host_out => host.events |= c.POLL.OUT,
         };
+        const watches = self.upload == null and !self.program_ended and self.clen < self.cbuf.len;
+        if (watches) {
+            // What it sends meanwhile is the start of its next request.
+            switch (try client.tryRead(self.cbuf[self.clen..])) {
+                .moved => |n| self.clen += n,
+                .ended => {
+                    // It left, or is only done sending: the host is told what Ravine was told,
+                    // and stops its work or answers, as it would without Ravine.
+                    self.program_ended = true;
+                    upstream.endWriting(!client.cut_short);
+                    return;
+                },
+                .want_read, .want_write => {},
+            }
+            program.events |= c.POLL.IN;
+        }
         // A socket nothing is asked of would still say that its other side is gone, and end every
         // wait at once.
         for (fds[0..2]) |*p| {
@@ -3823,8 +3847,16 @@ const Exchange = struct {
     fn moreOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8) OneError!bool {
         if (rest.len > 0) return true;
         var limit: Limit = .idle(self);
-        const n = try self.readHost(self.ubuf[0..read_max], &limit);
-        if (n == 0) return if (kind.isUntilClose()) false else error.Cut;
+        const n = self.readHost(self.ubuf[0..read_max], &limit) catch |err| return switch (err) {
+            error.TimedOut => self.cut("host-fell-silent"),
+            error.Closed, error.Cut => error.Cut,
+        };
+        if (n == 0) {
+            if (!kind.isUntilClose()) return self.cut("host-closed-before-the-end");
+            // As much as Ravine knows: the program is told the same.
+            self.cut_short = self.conn.upstream.cut_short;
+            return false;
+        }
         rest.* = self.ubuf[0..n];
         return true;
     }
@@ -7829,6 +7861,60 @@ test "what a host sends that answers no request is never given to the next one" 
     const head = "HTTP/1.1 200 OK\r\nContent-Length: 46\r\n\r\n";
     try t.host.write(head ++ "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged");
     try expectNext(t.program, head);
-    try t.program.write("GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+    // The connection may be closed already: the request then goes nowhere.
+    t.program.write("GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n") catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
     try testing.expect(try t.program.ended());
+}
+
+test "a reply that lasts until its host closes ends for the program as the host ended it" {
+    const reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nthe first half";
+    const Way_ = enum { says_so, cuts, falls_silent };
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        for ([_]Way_{ .says_so, .cuts, .falls_silent }) |way| {
+            const h = try Harness.create(policy_text, null);
+            defer h.destroy();
+            h.shared.timeouts.idle_ms = 300;
+            const b = try TlsConn.open(h, "api.example.com");
+            defer b.close();
+            var buf: [4096]u8 = undefined;
+            const request = "GET /a HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+            try b.program.writeAll(request, 5000);
+            _ = try TlsConn.read(&b.host, &buf, request.len);
+            try b.host.writeAll(reply, 5000);
+            switch (way) {
+                .says_so => {
+                    tls.stls_shutdown(b.host.conn.?);
+                    _ = c.shutdown(b.host.fd, c.SHUT.RDWR);
+                },
+                .cuts => _ = c.shutdown(b.host.fd, c.SHUT.RDWR),
+                .falls_silent => {},
+            }
+            const got = try TlsConn.read(&b.program, &buf, buf.len);
+            // What could be the start of a value is not sent when nothing shows it is none.
+            const whole = if (way == .falls_silent) reply.len - "half".len else reply.len;
+            try testing.expect(got.len >= whole and std.mem.startsWith(u8, reply, got));
+            // Only an end the host said is one for the program: a cut reply reads as cut.
+            try testing.expectEqual(way != .says_so, b.program.cut_short);
+        }
+    }
+}
+
+test "a host is told when the program leaves before its reply came" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    var buf: [4096]u8 = undefined;
+    const request = "GET /slow HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    try b.program.writeAll(request, 5000);
+    _ = try TlsConn.read(&b.host, &buf, request.len);
+    tls.stls_shutdown(b.program.conn.?);
+    _ = c.shutdown(b.program.fd, c.SHUT.WR);
+    try testing.expectEqual(@as(usize, 0), try b.host.read(&buf, 5000));
+    // It may still answer, as it could without Ravine: the program may only be done sending.
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    try b.host.writeAll(reply, 5000);
+    try testing.expectEqualStrings(reply, try TlsConn.read(&b.program, &buf, reply.len));
 }
