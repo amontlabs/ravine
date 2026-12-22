@@ -336,29 +336,20 @@ pub const Deadline = struct {
 /// comes from the caller, and a caller's mistake never stops the process.
 pub fn pollReadable(fd: Fd, timeout_ms: i32) WaitError!bool {
     if (timeout_ms < -1) return error.InvalidTimeout;
-    const deadline: ?u64 = if (timeout_ms > 0)
-        (sys.tryAwakeNs() catch |err| switch (err) {
-            error.ClockFailed => return error.PollFailed,
-        }) + @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms
-    else
-        null;
+    const deadline: ?Deadline = if (timeout_ms > 0) Deadline.afterMs(@intCast(timeout_ms)) catch return error.PollFailed else null;
     var wait = timeout_ms;
     var fds = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
     while (true) {
         const rc = c.poll(&fds, 1, wait);
         if (rc > 0) {
             if (fds[0].revents & c.POLL.NVAL != 0) return error.PollFailed;
-            return fds[0].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0;
+            return fds[0].revents & poll_readable != 0;
         }
         if (rc == 0) return false;
         switch (c.errno(rc)) {
             .INTR => if (deadline) |d| {
-                const now = sys.tryAwakeNs() catch |err| switch (err) {
-                    error.ClockFailed => return error.PollFailed,
-                };
-                if (now >= d) return false;
-                const left_ms = (d - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
-                wait = @intCast(@min(left_ms, @as(u64, @intCast(timeout_ms))));
+                wait = d.remainingMs() catch return error.PollFailed;
+                if (wait == 0) return false;
             },
             else => return error.PollFailed,
         }

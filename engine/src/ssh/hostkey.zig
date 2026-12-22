@@ -79,9 +79,9 @@ pub fn publicKeyLine(out: []u8, key: *const Key) ?[]const u8 {
 /// Connects to the SSH server at `sock` and reads its `ssh-ed25519` host key into `out`, within
 /// `timeout_ms` in all.
 pub fn peekHostKey(sock: [:0]const u8, timeout_ms: u32, out: *Key) Error!void {
-    const now = sys.tryAwakeNs() catch return error.TimedOut;
+    const deadline = io.socket.Deadline.afterMs(timeout_ms) catch return error.TimedOut;
     const started = io.socket.connectStarted(sock) catch return error.Unreachable;
-    var conn: Conn = .{ .fd = started.fd, .until = now + @as(u64, timeout_ms) * std.time.ns_per_ms };
+    var conn: Conn = .{ .fd = started.fd, .deadline = deadline };
     defer sys.close(conn.fd);
     if (started.pending) {
         try conn.wait(io.socket.poll_out);
@@ -161,16 +161,15 @@ fn has(list: []const u8, name: []const u8) bool {
 
 const Conn = struct {
     fd: Fd,
-    until: u64,
+    deadline: io.socket.Deadline,
     buf: [packet_max + 4]u8 = undefined,
     start: usize = 0,
     end: usize = 0,
 
     fn wait(conn: *Conn, events: i16) Error!void {
         while (true) {
-            const now = sys.tryAwakeNs() catch return error.TimedOut;
-            if (now >= conn.until) return error.TimedOut;
-            const ms: i32 = @intCast(@min((conn.until - now) / std.time.ns_per_ms + 1, 1000));
+            const ms = conn.deadline.remainingMs() catch return error.TimedOut;
+            if (ms == 0) return error.TimedOut;
             var fds = [_]io.socket.PollFd{.{ .fd = conn.fd, .events = events, .revents = 0 }};
             _ = io.socket.pollMany(&fds, ms) catch return error.Unreachable;
             if (fds[0].revents != 0) return;
