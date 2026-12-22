@@ -1128,14 +1128,14 @@ fn parseBoundaryConnection(o: std.json.ObjectMap) ?types.Connection {
         .string => |s| if (std.ascii.eqlIgnoreCase(s, "udp")) .udp else .tcp,
         else => .tcp,
     } else .tcp;
-    const sport: u16 = if (o.get("sport")) |sv| switch (sv) {
-        .integer => |n| if (n >= 0 and n <= 65535) @intCast(n) else 0,
-        else => 0,
-    } else 0;
-    const isn: u32 = if (o.get("isn")) |iv| switch (iv) {
-        .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) @intCast(n) else 0,
-        else => 0,
-    } else 0;
+    const sport: ?u16 = if (o.get("sport")) |sv| switch (sv) {
+        .integer => |n| std.math.cast(u16, n),
+        else => null,
+    } else null;
+    const isn: ?u32 = if (o.get("isn")) |iv| switch (iv) {
+        .integer => |n| std.math.cast(u32, n),
+        else => null,
+    } else null;
     return .{
         .proto = proto,
         .flow = .{ .dst = parsed.ip, .dport = parsed.port, .sport = sport },
@@ -2282,6 +2282,22 @@ test "B6 and B7: program.* accounts route as reports and tool_call facts classif
     const model = boundaryLine(&scratch, &out, &kind_buf, "{\"kind\":\"model\",\"side\":\"reply\",\"fact\":\"model_answered=\\\"claude-sonnet\\\"\"}") orelse return error.TestUnexpectedResult;
     try testing.expect(!model.is_report);
     try testing.expectEqualStrings("model_call", model.kind);
+}
+
+test "a connection's line says its keys, and one it does not say is absent" {
+    var scratch: [1 << 14]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var kind_buf: [64]u8 = undefined;
+    const start = "{\"kind\":\"connection\",\"id\":1,\"address\":\"1.1.1.1:443\",\"way\":\"passed\"";
+    const said = boundaryLine(&scratch, &out, &kind_buf, start ++ ",\"isn\":0,\"sport\":0}").?.connection.?;
+    try testing.expectEqual(@as(?u32, 0), said.isn);
+    try testing.expectEqual(@as(?u16, 0), said.flow.sport);
+    for ([_][]const u8{ "}", ",\"isn\":-1,\"sport\":65536}" }) |end| {
+        var line: [160]u8 = undefined;
+        const none = boundaryLine(&scratch, &out, &kind_buf, try std.fmt.bufPrint(&line, "{s}{s}", .{ start, end })).?.connection.?;
+        try testing.expectEqual(@as(?u32, null), none.isn);
+        try testing.expectEqual(@as(?u16, null), none.flow.sport);
+    }
 }
 
 test "B16: kernel exit emits exit_code and rename emits structured name, old_name, old_dir" {

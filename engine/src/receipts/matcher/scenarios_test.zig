@@ -404,6 +404,11 @@ test "a connection whose line names no key is not a hidden act: nothing could be
     // One that names its key and has no report is still the sign of a hidden act.
     const hidden = try w.conn(.{ .proto = .tcp, .flow = .{ .dst = web, .dport = 443 }, .isn = 78, .boundary_n = 3 });
     try w.expect(hidden, .{ .unattributed = .no_report });
+    // A raw socket chooses both, and 0 is a choice like another.
+    const zero = try w.conn(.{ .proto = .tcp, .flow = .{ .dst = web, .dport = 443 }, .isn = 0, .boundary_n = 4 });
+    try w.expect(zero, .{ .unattributed = .no_report });
+    const port = try w.conn(.{ .proto = .udp, .flow = .{ .sport = 0, .dst = web, .dport = 53 }, .boundary_n = 5 });
+    try w.expect(port, .{ .unattributed = .no_report });
 }
 
 test "a restore opens a new count: a report of one side never matches a fact of the other" {

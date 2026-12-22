@@ -221,8 +221,8 @@ const Held = union(enum) {
     sync: struct { file: FileKey, head: Number },
     blkwrite: struct { offset: u64, len: u64 },
     tcp_syn: struct { dst: u128, isn: u32, dport: u16 },
-    udp_send: struct { dst: u128, sport: u16, dport: u16 },
-    egress: struct { src: u128, dst: u128, isn: u32, sport: u16, dport: u16, original_sport: ?u16, proto: types.Proto },
+    udp_send: struct { dst: u128, sport: ?u16, dport: u16 },
+    egress: struct { src: u128, dst: u128, isn: u32, sport: ?u16, dport: u16, original_sport: ?u16, proto: types.Proto },
     /// A report nothing is held against.
     plain: void,
 
@@ -1192,7 +1192,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return switch (f.body) {
                 .file => |*h| if (h.file) |key| @as(usize, @intCast((Files.hash(f.count, key) >> 40) & (fact_buckets - 1))) else null,
                 .connection => |*k| connectionBucket(fact_buckets, k.proto, k.flow.dst, k.flow.dport, switch (k.proto) {
-                    .tcp => k.isn,
+                    .tcp => k.isn orelse 0,
                     .udp => 0,
                 }),
                 .left_out => null,
@@ -1271,7 +1271,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.join(mark_n);
             // The device's reports of its packets are matched as soon as the boundary saw it.
             var it = self.chain(connectionBucket(report_buckets, conn.proto, conn.flow.dst, conn.flow.dport, switch (conn.proto) {
-                .tcp => conn.isn,
+                .tcp => conn.isn orelse 0,
                 .udp => 0,
             }));
             while (it.next()) |j| {
@@ -1896,7 +1896,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         fn accountsConnection(self: *Self, f: *const KeptFact, c: *const types.Connection, sum: *Summary) void {
             var it = self.chain(connectionBucket(report_buckets, c.proto, c.flow.dst, c.flow.dport, switch (c.proto) {
-                .tcp => c.isn,
+                .tcp => c.isn orelse 0,
                 .udp => 0,
             }));
             switch (c.proto) {

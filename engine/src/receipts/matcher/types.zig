@@ -120,7 +120,8 @@ pub const Proto = enum { tcp, udp };
 /// The addresses and ports of a flow. Addresses are IPv6, IPv4 mapped.
 pub const Flow = struct {
     src: u128 = 0,
-    sport: u16 = 0,
+    /// Null when what says the flow does not say it: 0 is a port a raw socket can choose.
+    sport: ?u16 = null,
     dst: u128,
     dport: u16,
 };
@@ -290,16 +291,16 @@ pub const FileFact = struct {
 pub const Connection = struct {
     proto: Proto,
     flow: Flow,
-    /// 0 when the boundary's line does not say it, as a source port of 0 for UDP.
-    isn: u32 = 0,
+    /// Null when the boundary's line does not say it: 0 is one a raw socket can choose.
+    isn: ?u32 = null,
     /// The boundary's own number for the line.
     boundary_n: u64,
 
     /// Whether a report of its socket could be told from another's.
     pub fn hasKey(self: *const Connection) bool {
         return switch (self.proto) {
-            .tcp => self.isn != 0,
-            .udp => self.flow.sport != 0,
+            .tcp => self.isn != null,
+            .udp => self.flow.sport != null,
         };
     }
 };
