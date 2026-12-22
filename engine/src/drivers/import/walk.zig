@@ -164,6 +164,9 @@ pub const Hooks = struct {
     between: ?*const fn (ctx: ?*anyopaque) void = null,
     /// Once the root is open, before the folders above it are looked at.
     above: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// Whether the entry `name` is taken for one whose data is not on this Mac: a test can make
+    /// none.
+    in_icloud: ?*const fn (ctx: ?*anyopaque, name: []const u8) bool = null,
 };
 
 pub const Options = struct {
@@ -476,7 +479,8 @@ pub const Root = struct {
             .file, .directory => {},
             .symlink, .other => return error.SourceUnreadable,
         }
-        if (meta.dataless or !onLocalVolume(fd)) return error.SourceUnreadable;
+        if (meta.dataless) return stop(opts, "{s} " ++ in_icloud ++ ", then import again.", .{source});
+        if (!onLocalVolume(fd)) return error.SourceUnreadable;
         var trimmed = source;
         while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') trimmed = trimmed[0 .. trimmed.len - 1];
         const base = std.fs.path.basenamePosix(trimmed);
@@ -1956,7 +1960,6 @@ const Walker = struct {
             },
             error.Failed => return error.SourceUnreadable,
         };
-        if (meta.dataless) return error.SourceUnreadable;
         const path_mark = w.path.items.len;
         const full_mark = w.full.length();
         defer {
@@ -1971,6 +1974,12 @@ const Walker = struct {
                 w.summary.skipped_ignored += 1;
                 return;
             }
+        }
+        // Asked only of what is sent: reading it would fetch it.
+        const dataless = meta.dataless or if (w.opts.hooks.in_icloud) |h| h(w.opts.hooks.ctx, name) else false;
+        if (dataless) {
+            var dir_buf: [sys.path_max]u8 = undefined;
+            return stop(w.opts, "{s}/{s} " ++ in_icloud ++ ", then import again.", .{ realPathOf(dir, &dir_buf) orelse "", name });
         }
         switch (meta.kind) {
             .directory => {

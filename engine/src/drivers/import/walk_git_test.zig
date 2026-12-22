@@ -1119,3 +1119,29 @@ test "files imported: a folder renamed as it is looked for is still found, and o
         }
     }
 }
+
+test "files imported: a file that is only in iCloud stops the import only when it would be sent" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("root");
+    _ = try tmp.writeFile("root/.gitignore", "node_modules/\n*.iso\n");
+    _ = try tmp.mkdir("root/node_modules");
+    _ = try tmp.writeFile("root/disk.iso", "LEFT-SECRET");
+    _ = try tmp.writeFile("root/notes.txt", "KEPT-FILE");
+    const Cloud = struct {
+        fn away(_: ?*anyopaque, name: []const u8) bool {
+            return !std.mem.eql(u8, name, "notes.txt") and !std.mem.eql(u8, name, ".gitignore");
+        }
+        fn all(_: ?*anyopaque, name: []const u8) bool {
+            return std.mem.eql(u8, name, "notes.txt");
+        }
+    };
+    const root = try tmp.path("root");
+    var walked = try walkTo(root, &.{ .hooks = .{ .in_icloud = Cloud.away } });
+    defer walked.deinit();
+    try testing.expect(!walked.holds("LEFT-SECRET") and walked.holds("KEPT-FILE"));
+    try testing.expectEqual(@as(u32, 2), walked.summary.skipped_ignored);
+    var why: walk.Why = .{};
+    try testing.expectError(error.SourceUnreadable, walkTo(root, &.{ .why = &why, .hooks = .{ .in_icloud = Cloud.all } }));
+    try testing.expect(std.mem.indexOf(u8, why.text(), "notes.txt is only in iCloud") != null);
+}
