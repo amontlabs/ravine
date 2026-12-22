@@ -1932,18 +1932,7 @@ pub const Engine = struct {
 
     const LineVerdict = enum { clean, damaged, leaked };
 
-    const ScopedKey = struct { obj_id: u32, key: []const u8 };
-    const ScopedKeyCtx = struct {
-        pub fn hash(_: @This(), k: ScopedKey) u64 {
-            var h = std.hash.Wyhash.init(k.obj_id);
-            h.update(k.key);
-            return h.final();
-        }
-        pub fn eql(_: @This(), a: ScopedKey, b: ScopedKey) bool {
-            return a.obj_id == b.obj_id and std.mem.eql(u8, a.key, b.key);
-        }
-    };
-
+    /// What checking one line after another keeps between them.
     const LeakScratch = struct {
         arena: std.heap.ArenaAllocator,
         keys: std.ArrayList([]const u8) = .empty,
@@ -1958,6 +1947,139 @@ pub const Engine = struct {
         }
     };
 
+    /// The names read so far of each object a line is inside of, to find one written twice.
+    const KeysSeen = struct {
+        /// The names of the open objects of few names, one object's after the other's.
+        few: *std.ArrayList([]const u8),
+        gpa: std.mem.Allocator,
+        /// The names of the objects of many.
+        many: std.HashMapUnmanaged(Scoped, void, ScopedCtx, 80) = .empty,
+        arena: std.mem.Allocator,
+
+        const few_max = 16;
+        const Scoped = struct { object: u32, key: []const u8 };
+        const ScopedCtx = struct {
+            pub fn hash(_: @This(), k: Scoped) u64 {
+                var h = std.hash.Wyhash.init(k.object);
+                h.update(k.key);
+                return h.final();
+            }
+            pub fn eql(_: @This(), a: Scoped, b: Scoped) bool {
+                return a.object == b.object and std.mem.eql(u8, a.key, b.key);
+            }
+        };
+
+        /// Adds `key` to the names of the object `of`, the innermost open one; false when it is
+        /// there already.
+        fn add(k: *KeysSeen, of: *LineFrame, key: []const u8) error{OutOfMemory}!bool {
+            if (!of.many_keys) {
+                const own = k.few.items[of.key_start..];
+                for (own) |seen| if (std.mem.eql(u8, seen, key)) return false;
+                if (own.len < few_max) {
+                    try k.few.append(k.gpa, key);
+                    return true;
+                }
+                for (own) |seen| try k.many.put(k.arena, .{ .object = of.object, .key = seen }, {});
+                of.many_keys = true;
+            }
+            return !(try k.many.getOrPut(k.arena, .{ .object = of.object, .key = key })).found_existing;
+        }
+    };
+
+    /// An object or an array of a line that is open where the check reads.
+    const LineFrame = struct {
+        is_object: bool,
+        depth: u8,
+        /// Whether its strings may hold text from outside the engine.
+        outside: bool = false,
+        /// Whether it is part of a field every line carries.
+        in_envelope: bool = false,
+        in_source: bool = false,
+        key_start: usize = 0,
+        object: u32 = 0,
+        many_keys: bool = false,
+    };
+
+    /// What a line's own fields say, as `receipts.parseLines` reads them, so far.
+    const LineSaid = struct {
+        has_seq: bool = false,
+        has_time: bool = false,
+        is_fact: ?bool = null,
+        kind: ?[]const u8 = null,
+        has_source: bool = false,
+        engine_event: bool = false,
+        source_valid: bool = true,
+        checkpoint: bool = false,
+        host: ?[]const u8 = null,
+        bytes_out: u64 = 0,
+        bytes_in: u64 = 0,
+
+        /// `receipts.fromEngine`.
+        fn fromEngine(l: *const LineSaid) bool {
+            return (l.is_fact orelse false) and l.has_source and l.engine_event and l.source_valid;
+        }
+
+        /// Takes in the field `key` of the line; false when no line of the record holds `value`
+        /// there. For an object or an array, `value` is its beginning.
+        fn field(l: *LineSaid, key: []const u8, value: std.json.Token) bool {
+            if (std.mem.eql(u8, key, "seq")) {
+                if (tokNonNegI64(value) != null) l.has_seq = true;
+            } else if (std.mem.eql(u8, key, "time")) {
+                if (tokStr(value)) |t| if (json.parseRfc3339(t) != null) {
+                    l.has_time = true;
+                };
+            } else if (std.mem.eql(u8, key, "is")) {
+                const is = tokStr(value) orelse return false;
+                l.is_fact = std.mem.eql(u8, is, "fact");
+                if (!l.is_fact.? and !std.mem.eql(u8, is, "report")) return false;
+            } else if (std.mem.eql(u8, key, "kind")) {
+                l.kind = tokStr(value) orelse return false;
+            } else if (std.mem.eql(u8, key, "source")) {
+                l.has_source = true;
+                switch (value) {
+                    .object_begin => {},
+                    else => l.source_valid = false,
+                }
+            } else if (std.mem.eql(u8, key, "checkpoint")) {
+                if (tokNonNegI64(value)) |n| if (n > 0) {
+                    l.checkpoint = true;
+                };
+            } else if (std.mem.eql(u8, key, "host")) {
+                if (tokStr(value)) |h| l.host = h;
+            } else if (std.mem.eql(u8, key, "bytes_out")) {
+                if (tokNonNegI64(value)) |n| l.bytes_out = n;
+            } else if (std.mem.eql(u8, key, "bytes_in")) {
+                if (tokNonNegI64(value)) |n| l.bytes_in = n;
+            }
+            return true;
+        }
+
+        /// Takes in the field `key` of the line's source.
+        fn sourceField(l: *LineSaid, key: []const u8, value: std.json.Token) void {
+            if (std.mem.eql(u8, key, "engine_event")) {
+                const is_event = switch (value) {
+                    .number, .allocated_number => |s| if (std.fmt.parseInt(u64, s, 10)) |_| true else |err| switch (err) {
+                        error.Overflow, error.InvalidCharacter => false,
+                    },
+                    else => false,
+                };
+                if (is_event) l.engine_event = true else l.source_valid = false;
+            } else if (std.mem.eql(u8, key, "history")) {
+                const is_history = if (tokStr(value)) |h| recorder.segment.isHistoryHex(h) else false;
+                if (!is_history) l.source_valid = false;
+            } else {
+                l.source_valid = false;
+            }
+        }
+
+        /// Whether the line, read to its end, is one of the record's.
+        fn whole(l: *const LineSaid) bool {
+            const kind = l.kind orelse return false;
+            if (!l.has_seq or !l.has_time or l.is_fact == null) return false;
+            return l.checkpoint or !l.fromEngine() or !std.mem.eql(u8, kind, "computer_checkpoint");
+        }
+    };
+
     fn isOutsideTextField(key: []const u8) bool {
         const fields = [_][]const u8{ "name", "label", "url", "host", "env_var", "text", "summary", "path", "title", "model", "tool", "command" };
         for (fields) |f| if (std.mem.eql(u8, key, f)) return true;
@@ -1968,15 +2090,6 @@ pub const Engine = struct {
         const fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
         for (fields) |f| if (std.mem.eql(u8, key, f)) return true;
         return false;
-    }
-
-    fn isHistoryHex(text: []const u8) bool {
-        if (text.len != 32) return false;
-        for (text) |c| {
-            const hex = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
-            if (!hex) return false;
-        }
-        return true;
     }
 
     fn isJsonNumberString(s: []const u8) bool {
@@ -2010,229 +2123,118 @@ pub const Engine = struct {
         };
     }
 
-    /// Zero-DOM streaming equivalent of `receipts.parseLines` + `receipts.anyString`, optionally
-    /// extracting `host_reached` totals in the same token pass for `receiptExport`.
+    /// Whether `text`, lines of the record as they are stored, holds no form of any secret's
+    /// value, whatever a line of it says: with no escape in it, each string is there as it reads.
+    fn clearOfSecrets(self: *const Engine, text: []const u8) bool {
+        const vault = &self.rt.vault;
+        return vault.isEmpty() or (std.mem.indexOfScalar(u8, text, '\\') == null and !vault.appearsIn(text));
+    }
+
+    /// Whether the line `raw` reads as `receipts.parseLines` reads one, and holds no secret's
+    /// value where `receipts.anyString` looks, in one pass over its tokens. With `text_clear`
+    /// the text it is of is `clearOfSecrets`. With `host_acc`, what a `host_reached` line says
+    /// was sent is added to it.
     fn checkLineStreaming(
         self: *const Engine,
         scratch: *LeakScratch,
         raw: []const u8,
-        page_clean: bool,
+        text_clear: bool,
         host_acc: ?*receipts.HostAcc,
         host_arena: std.mem.Allocator,
     ) error{OutOfMemory}!LineVerdict {
-        const skip_vault = page_clean or (std.mem.indexOfScalar(u8, raw, '\\') == null and !self.rt.vault.appearsIn(raw));
+        const vault = &self.rt.vault;
+        const clear = text_clear or self.clearOfSecrets(raw);
         _ = scratch.arena.reset(.retain_capacity);
         const arena = scratch.arena.allocator();
         scratch.keys.clearRetainingCapacity();
+        var keys: KeysSeen = .{ .few = &scratch.keys, .gpa = self.gpa, .arena = arena };
 
         var scanner = std.json.Scanner.initCompleteInput(arena, raw);
         defer scanner.deinit();
-
-        const first_tok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .damaged,
-        };
-        switch (first_tok) {
+        switch (try nextTok(&scanner, arena) orelse return .damaged) {
             .object_begin => {},
             else => return .damaged,
         }
 
-        const Frame = struct {
-            is_object: bool,
-            depth: u8,
-            outside: bool,
-            in_envelope: bool,
-            in_source: bool,
-            key_start: usize,
-            obj_id: u32,
-            used_map: bool,
-        };
-        var stack: [40]Frame = undefined;
-        var sp: usize = 1;
-        stack[0] = .{ .is_object = true, .depth = 1, .outside = false, .in_envelope = false, .in_source = false, .key_start = 0, .obj_id = 0, .used_map = false };
-        var next_obj_id: u32 = 1;
-        var big_keys: std.HashMapUnmanaged(ScopedKey, void, ScopedKeyCtx, 80) = .empty;
+        var stack: [40]LineFrame = undefined;
+        stack[0] = .{ .is_object = true, .depth = 1 };
+        var open: usize = 1;
+        var objects: u32 = 1;
+        var said: LineSaid = .{};
+        // Whether a field's text may come from outside depends on what the line says it is and
+        // whose it is. The recorder writes both first; a line that does not is read whole below.
+        var out_of_order = false;
 
-        var has_seq = false;
-        var has_time = false;
-        var is_fact: ?bool = null;
-        var kind_slice: ?[]const u8 = null;
-        var has_source = false;
-        var source_has_engine_event = false;
-        var source_valid_engine = true;
-        var checkpoint_ok = false;
-        var out_of_order_non_env = false;
-
-        var host_str: ?[]const u8 = null;
-        var bytes_out: u64 = 0;
-        var bytes_in: u64 = 0;
-
-        while (sp > 0) {
-            const top = &stack[sp - 1];
-            const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return .damaged,
-            };
-            var vtok: std.json.Token = tok;
-            const val_depth: u8 = top.depth + 1;
-            var val_outside: bool = top.outside;
-            var val_in_env: bool = top.in_envelope;
-            var child_in_source = false;
-
-            if (top.is_object) {
-                switch (tok) {
-                    .object_end => {
-                        scratch.keys.shrinkRetainingCapacity(top.key_start);
-                        sp -= 1;
-                        continue;
-                    },
-                    else => {},
-                }
-                const key = tokStr(tok) orelse return .damaged;
-                if (!top.used_map) {
-                    const slice = scratch.keys.items[top.key_start..];
-                    for (slice) |prev| if (std.mem.eql(u8, prev, key)) return .damaged;
-                    if (slice.len >= 16) {
-                        for (slice) |prev| try big_keys.put(arena, .{ .obj_id = top.obj_id, .key = prev }, {});
-                        top.used_map = true;
-                        const gop = try big_keys.getOrPut(arena, .{ .obj_id = top.obj_id, .key = key });
-                        if (gop.found_existing) return .damaged;
-                    } else {
-                        try scratch.keys.append(self.gpa, key);
-                    }
-                } else {
-                    const gop = try big_keys.getOrPut(arena, .{ .obj_id = top.obj_id, .key = key });
-                    if (gop.found_existing) return .damaged;
-                }
-
-                val_in_env = top.in_envelope or (top.depth == 1 and isEnvelopeField(key));
-                val_outside = false;
-                if (!val_in_env) {
-                    if (val_depth > 32) return .leaked;
-                    if (!skip_vault and !out_of_order_non_env) {
-                        if (is_fact == null or !has_source) {
-                            out_of_order_non_env = true;
-                        } else {
-                            const every_field = !(is_fact.? and source_has_engine_event and source_valid_engine);
-                            const check_key = top.outside or every_field;
-                            if (check_key and self.rt.vault.appearsIn(key)) return .leaked;
-                            val_outside = check_key or isOutsideTextField(key);
-                        }
-                    }
-                }
-
-                vtok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return .damaged,
-                };
-                if (top.in_source) {
-                    if (std.mem.eql(u8, key, "engine_event")) {
-                        switch (vtok) {
-                            .number, .allocated_number => |s| if (std.fmt.parseInt(u64, s, 10)) |_| {
-                                source_has_engine_event = true;
-                            } else |err| switch (err) {
-                                error.Overflow, error.InvalidCharacter => source_valid_engine = false,
-                            },
-                            else => source_valid_engine = false,
-                        }
-                    } else if (std.mem.eql(u8, key, "history")) {
-                        if (tokStr(vtok)) |s| {
-                            if (!isHistoryHex(s)) source_valid_engine = false;
-                        } else source_valid_engine = false;
-                    } else {
-                        source_valid_engine = false;
-                    }
-                } else if (top.depth == 1) {
-                    if (std.mem.eql(u8, key, "seq")) {
-                        if (tokNonNegI64(vtok) != null) has_seq = true;
-                    } else if (std.mem.eql(u8, key, "time")) {
-                        if (tokStr(vtok)) |s| if (json.parseRfc3339(s) != null) {
-                            has_time = true;
-                        };
-                    } else if (std.mem.eql(u8, key, "is")) {
-                        const s = tokStr(vtok) orelse return .damaged;
-                        if (std.mem.eql(u8, s, "fact")) {
-                            is_fact = true;
-                        } else if (std.mem.eql(u8, s, "report")) {
-                            is_fact = false;
-                        } else return .damaged;
-                    } else if (std.mem.eql(u8, key, "kind")) {
-                        kind_slice = tokStr(vtok) orelse return .damaged;
-                    } else if (std.mem.eql(u8, key, "source")) {
-                        has_source = true;
-                        child_in_source = true;
-                        switch (vtok) {
-                            .object_begin => {},
-                            else => source_valid_engine = false,
-                        }
-                    } else if (std.mem.eql(u8, key, "checkpoint")) {
-                        if (tokNonNegI64(vtok)) |n| if (n > 0) {
-                            checkpoint_ok = true;
-                        };
-                    } else if (host_acc != null) {
-                        if (std.mem.eql(u8, key, "host")) {
-                            if (tokStr(vtok)) |s| host_str = s;
-                        } else if (std.mem.eql(u8, key, "bytes_out")) {
-                            if (tokNonNegI64(vtok)) |n| bytes_out = n;
-                        } else if (std.mem.eql(u8, key, "bytes_in")) {
-                            if (tokNonNegI64(vtok)) |n| bytes_in = n;
-                        }
-                    }
-                }
-            } else {
-                switch (tok) {
-                    .array_end => {
-                        sp -= 1;
-                        continue;
-                    },
-                    else => {},
-                }
-                if (!val_in_env and val_depth > 32) return .leaked;
+        while (open > 0) {
+            const top = &stack[open - 1];
+            var value = try nextTok(&scanner, arena) orelse return .damaged;
+            switch (value) {
+                .object_end, .array_end => {
+                    if (top.is_object) scratch.keys.shrinkRetainingCapacity(top.key_start);
+                    open -= 1;
+                    continue;
+                },
+                else => {},
             }
+            var frame: LineFrame = .{
+                .is_object = false,
+                .depth = top.depth + 1,
+                .outside = top.outside,
+                .in_envelope = top.in_envelope,
+            };
+            if (top.is_object) {
+                const key = tokStr(value) orelse return .damaged;
+                if (!try keys.add(top, key)) return .damaged;
+                frame.in_envelope = top.in_envelope or (top.depth == 1 and isEnvelopeField(key));
+                frame.outside = false;
+                if (!frame.in_envelope) {
+                    if (frame.depth > 32) return .leaked;
+                    if (said.is_fact == null or !said.has_source) out_of_order = true;
+                    if (!clear and !out_of_order) {
+                        const check_key = top.outside or !said.fromEngine();
+                        if (check_key and vault.appearsIn(key)) return .leaked;
+                        frame.outside = check_key or isOutsideTextField(key);
+                    }
+                }
+                value = try nextTok(&scanner, arena) orelse return .damaged;
+                if (top.in_source) {
+                    said.sourceField(key, value);
+                } else if (top.depth == 1) {
+                    if (!said.field(key, value)) return .damaged;
+                    frame.in_source = std.mem.eql(u8, key, "source");
+                }
+            } else if (!frame.in_envelope and frame.depth > 32) return .leaked;
 
-            switch (vtok) {
+            const looked_at = !frame.in_envelope and frame.outside;
+            switch (value) {
                 .object_begin, .array_begin => {
-                    if (!val_in_env and val_depth > 32) return .leaked;
-                    if (sp >= stack.len) return .damaged;
-                    const is_obj = switch (vtok) {
+                    if (open >= stack.len) return .damaged;
+                    frame.is_object = switch (value) {
                         .object_begin => true,
                         else => false,
                     };
-                    stack[sp] = .{
-                        .is_object = is_obj,
-                        .depth = val_depth,
-                        .outside = val_outside,
-                        .in_envelope = val_in_env,
-                        .in_source = is_obj and child_in_source,
-                        .key_start = scratch.keys.items.len,
-                        .obj_id = if (is_obj) next_obj_id else 0,
-                        .used_map = false,
-                    };
-                    if (is_obj) next_obj_id += 1;
-                    sp += 1;
+                    frame.in_source = frame.in_source and frame.is_object;
+                    frame.key_start = scratch.keys.items.len;
+                    frame.object = objects;
+                    objects += 1;
+                    stack[open] = frame;
+                    open += 1;
                 },
-                .string, .allocated_string => |s| {
-                    if (!val_in_env and val_outside and self.rt.vault.appearsIn(s)) return .leaked;
-                },
-                .number, .allocated_number => |s| {
-                    if (!val_in_env and val_outside and isJsonNumberString(s) and self.rt.vault.appearsIn(s)) return .leaked;
-                },
+                .string, .allocated_string => |s| if (looked_at and vault.appearsIn(s)) return .leaked,
+                .number, .allocated_number => |s| if (looked_at and isJsonNumberString(s) and vault.appearsIn(s)) return .leaked,
                 .true, .false, .null => {},
                 else => return .damaged,
             }
         }
 
-        const end_tok = scanner.next() catch return .damaged;
-        switch (end_tok) {
+        switch (try nextTok(&scanner, arena) orelse return .damaged) {
             .end_of_document => {},
             else => return .damaged,
         }
-        if (!has_seq or !has_time or is_fact == null or kind_slice == null) return .damaged;
-        const from_engine = is_fact.? and has_source and source_has_engine_event and source_valid_engine;
-        if (from_engine and std.mem.eql(u8, kind_slice.?, "computer_checkpoint") and !checkpoint_ok) return .damaged;
-        if (!skip_vault) {
-            if (!from_engine and self.rt.vault.appearsIn(kind_slice.?)) return .leaked;
-            if (out_of_order_non_env) {
+        if (!said.whole()) return .damaged;
+        if (!clear) {
+            if (!said.fromEngine() and vault.appearsIn(said.kind.?)) return .leaked;
+            if (out_of_order) {
                 const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Damaged => return .damaged,
@@ -2240,20 +2242,26 @@ pub const Engine = struct {
                 if (self.linesLeak(lines)) return .leaked;
             }
         }
-        if (host_acc) |acc| {
-            if (host_str) |h| try acc.add(host_arena, h, bytes_out, bytes_in);
-        }
+        if (host_acc) |acc| if (said.host) |h| try acc.add(host_arena, h, said.bytes_out, said.bytes_in);
         return .clean;
     }
 
+    /// The next token of a line, or null when the line does not read.
+    fn nextTok(scanner: *std.json.Scanner, arena: std.mem.Allocator) error{OutOfMemory}!?std.json.Token {
+        return scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+
     fn textLeaks(self: *const Engine, text: []const u8) error{OutOfMemory}!bool {
-        const page_clean = std.mem.indexOfScalar(u8, text, '\\') == null and !self.rt.vault.appearsIn(text);
+        const text_clear = self.clearOfSecrets(text);
         var scratch = LeakScratch.init(self.gpa);
         defer scratch.deinit(self.gpa);
         var it = std.mem.splitScalar(u8, text, '\n');
         while (it.next()) |raw| {
             if (raw.len == 0) continue;
-            switch (try self.checkLineStreaming(&scratch, raw, page_clean, null, self.gpa)) {
+            switch (try self.checkLineStreaming(&scratch, raw, text_clear, null, self.gpa)) {
                 .clean => {},
                 .damaged, .leaked => return true,
             }
@@ -2284,8 +2292,7 @@ pub const Engine = struct {
             .after_seq = q.after_seq,
             .byte_budget = api.RecordText.capacity,
         }, &self.block_cache, &out);
-        const no_secret = self.rt.vault.isEmpty() or (std.mem.indexOfScalar(u8, out.items, '\\') == null and !self.rt.vault.appearsIn(out.items));
-        if (!(page.all_clean_json and no_secret)) {
+        if (!(page.all_clean_json and self.clearOfSecrets(out.items))) {
             if (try self.textLeaks(out.items)) return self.refuse(.not_allowed);
         }
         if (page.lines == 0 and page.next_seq != null) return self.refuse(.source_full);
@@ -4141,9 +4148,7 @@ const PieceSource = struct {
         const pc = &src.pieces[src.piece];
         if (pc.cut != null or !src.chunk_all_clean) return null;
         if ((src.chunk_sections_mask & recorder.sectionBit(.hosts)) != 0) return null;
-        const vault = &src.engine.rt.vault;
-        const no_secret = vault.isEmpty() or (std.mem.indexOfScalar(u8, src.chunk.items, '\\') == null and !vault.appearsIn(src.chunk.items));
-        if (!no_secret) return null;
+        if (!src.engine.clearOfSecrets(src.chunk.items)) return null;
         src.chunk_pos = src.chunk.items.len;
         src.chunk_line_idx = src.chunk_secs.items.len;
         return src.chunk_sections_mask;
@@ -6830,4 +6835,91 @@ test "a computer's opinions page by page are its file's lines, whatever ends a p
     try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = n + 1, .limit = 1 } } }, api.version));
     try std.testing.expectEqualStrings("{\"after\":1}\n", e.reply.read.record_opinions.lines.slice());
     try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
+}
+
+test "the check of a stored line finds what reading it whole finds, on lines of every shape, with a secret's value anywhere" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    // A value of letters, and one that reads as a number past what JSON's integers hold.
+    const word = "s3cret-value";
+    const number = "99999999999999999999999999999999";
+    try e.rt.vault.put(@fromBackingInt(91), word);
+    defer e.rt.vault.remove(@fromBackingInt(91));
+    try e.rt.vault.put(@fromBackingInt(92), number);
+    defer e.rt.vault.remove(@fromBackingInt(92));
+
+    const envelope = [_][2][]const u8{
+        .{ "v", "1" },             .{ "seq", "5" },
+        .{ "prev", "\"00\"" },     .{ "time", "\"2026-11-28T10:00:00.000000000Z\"" },
+        .{ "computer", "\"c1\"" }, .{ "source", "{\"outside\":\"boundary\"}" },
+        .{ "is", "\"fact\"" },     .{ "kind", "\"tool_call\"" },
+    };
+    const engine_sources = [_][]const u8{
+        "{\"engine_event\":3}",                   "{\"engine_event\":3,\"history\":\"00112233445566778899aabbccddeeff\"}",
+        "{\"engine_event\":-3}",                  "{\"engine_event\":3,\"history\":\"short\"}",
+        "{\"engine_event\":3,\"outside\":\"x\"}", "[3]",
+    };
+    const keys = [_][]const u8{ "tool", "host", "state", "checkpoint", "bytes_out", "count", "seq", "text", word, "a\\nb" };
+    const values = [_][]const u8{
+        "1",                          "0",                  "-7",                   "1.5e3",                  "null",
+        "true",                       "\"idle\"",           "\"\"",                 number,                   "\"" ++ word ++ "\"",
+        "\"x s3cret\\u002dvalue y\"", "{\"id\":1,\"n\":2}", "[]",                   "[1,\"" ++ word ++ "\"]", "{\"state\":\"" ++ word ++ "\"}",
+        "{\"name\":[{\"a\":\"b\"}]}", "{\"a\":1,\"a\":2}",  "\"" ++ number ++ "\"",
+    };
+    var prng: std.Random.DefaultPrng = .init(5);
+    const r = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var scratch = Engine.LeakScratch.init(gpa);
+    defer scratch.deinit(gpa);
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    var found: std.EnumArray(Engine.LineVerdict, usize) = .initFill(0);
+    for (0..20_000) |_| {
+        _ = arena.reset(.retain_capacity);
+        line.clearRetainingCapacity();
+        var fields: std.ArrayList([2][]const u8) = .empty;
+        const from_engine = r.boolean();
+        for (envelope) |f| {
+            var field = f;
+            if (from_engine and std.mem.eql(u8, f[0], "source")) field[1] = engine_sources[if (r.uintLessThan(u8, 4) > 0) r.uintLessThan(usize, 2) else r.uintLessThan(usize, engine_sources.len)];
+            if (std.mem.eql(u8, f[0], "kind")) field[1] = ([_][]const u8{ "\"tool_call\"", "\"computer_checkpoint\"", "\"" ++ word ++ "\"" })[r.uintLessThan(usize, 3)];
+            if (r.uintLessThan(u8, 60) == 0) field[1] = values[r.uintLessThan(usize, values.len)];
+            if (r.uintLessThan(u8, 100) != 0) try fields.append(arena.allocator(), field);
+        }
+        // More names than the check keeps in a list, now and then.
+        if (r.uintLessThan(u8, 10) == 0) for (0..20) |i| try fields.append(arena.allocator(), .{ try std.fmt.allocPrint(arena.allocator(), "f{d}", .{i}), "1" });
+        for (0..r.uintLessThan(usize, 4)) |_| try fields.append(arena.allocator(), .{ keys[r.uintLessThan(usize, keys.len)], values[r.uintLessThan(usize, values.len)] });
+        if (r.uintLessThan(u8, 6) == 0) r.shuffle([2][]const u8, fields.items);
+        try line.append(gpa, '{');
+        for (fields.items, 0..) |f, i| try line.print(gpa, "{s}\"{s}\":{s}", .{ if (i == 0) "" else ",", f[0], f[1] });
+        try line.append(gpa, '}');
+        if (r.uintLessThan(u8, 60) == 0) line.shrinkRetainingCapacity(r.uintLessThan(usize, line.items.len) + 1);
+
+        const want: Engine.LineVerdict = if (receipts.parseLines(arena.allocator(), line.items)) |lines|
+            (if (e.linesLeak(lines)) .leaked else .clean)
+        else |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Damaged => .damaged,
+        };
+        found.getPtr(want).* += 1;
+        const got = try e.checkLineStreaming(&scratch, line.items, false, null, gpa);
+        // A line that does not read may be refused for a value it holds before its end is found.
+        const same = got == want or (want == .damaged and got == .leaked);
+        if (!same) {
+            std.debug.print("{t}, read whole {t}: {s}\n", .{ got, want, line.items });
+            return error.TestUnexpectedResult;
+        }
+    }
+    for (std.enums.values(Engine.LineVerdict)) |v| try std.testing.expect(found.get(v) > 1000);
 }

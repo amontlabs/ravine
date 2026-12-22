@@ -140,7 +140,8 @@ pub const LineHead = struct {
 
 pub const LineError = error{ Damaged, VersionUnsupported, OutOfMemory };
 
-fn isHistoryHex(text: []const u8) bool {
+/// Whether `text` is a history as a line's source writes one: 32 hexadecimal digits.
+pub fn isHistoryHex(text: []const u8) bool {
     if (text.len != 32) return false;
     for (text) |c| {
         const digit = c >= '0' and c <= '9';
