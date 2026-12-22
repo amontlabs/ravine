@@ -81,7 +81,7 @@ public enum EpistemicClassifier {
     public static func classify(recordLine line: RecordLine) -> EpistemicKind {
         if line.is == .report { return .report }
         switch line.kind {
-        case .gap, .diskGap, .silence: return .gap
+        case .gap, .diskGap, .silence: return line.isLoss ? .gap : .fact
         case .report: return .report
         case .event, .modelCall, .toolCall, .fileChange, .hostReached, .control,
              .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,

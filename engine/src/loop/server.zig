@@ -4382,7 +4382,7 @@ fn labelOf(l: *const receipts.Line) ?api.Label {
 /// The protocol's kind of a fact line, or null for a line that is not one of a receipt's facts.
 fn factKind(l: *const receipts.Line) ?api.FactKind {
     if (!l.is_fact) return null;
-    return switch (recorder.kindIndex(false, l.kind)) {
+    return switch (receipts.kindOf(l).queryKind(false)) {
         .model_call => .model_call,
         .tool_call => .tool_call,
         .file_change => .file_change,

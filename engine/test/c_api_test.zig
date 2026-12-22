@@ -2461,7 +2461,7 @@ const exported = [_][]const u8{
     "ravine_version_info",          "ravine_ssh_include_state",       "ravine_ssh_include_install",      "ravine_ssh_include_uninstall",
     "ravine_cli_link_state",        "ravine_cli_link_install",        "ravine_cli_link_remove",          "ravine_host_sync_ssh",
     "ravine_host_drop_ssh",         "ravine_host_platform",           "ravine_server_check",             "ravine_server_install",
-    "ravine_server_uninstall",      "ravine_ports_preview_key",
+    "ravine_server_uninstall",      "ravine_record_disk_gap_is_loss", "ravine_ports_preview_key",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2486,7 +2486,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 94), exported.len);
+    try testing.expectEqual(@as(usize, 95), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3393,6 +3393,12 @@ fn everyFunction() !void {
         try expectOk(lib("ravine_buf_free")(&about));
         defer _ = lib("ravine_buf_free")(&manifest_out);
         try checkManifestAnswer(shipped, bufText(&manifest_out));
+        // Nor does what a line of the disk's gaps is.
+        var is_loss = false;
+        for ([_][]const u8{ "written_back", "journal", "a reason of a later build" }, [_]bool{ false, true, true }) |reason, want| {
+            try expectOk(lib("ravine_record_disk_gap_is_loss")(str(reason), &is_loss));
+            try testing.expectEqual(want, is_loss);
+        }
     }
     try everyFunctionLooseAndServer(a, data);
 

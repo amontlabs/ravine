@@ -246,7 +246,11 @@ enum RecordLineWords {
             guard let after = f["after"]?.whole else { return nil }
             return "Lines missing from the record after a source's line \(WorkbenchFormat.number(after))"
                 + why(f["cause"]?.stringValue)
-        case .diskGap: return "Changes on the disk may be missing" + why(f["reason"]?.stringValue)
+        case .diskGap:
+            guard line.isLoss else {
+                return "The computer's disk was left with changes in its log; they were written in place at its start"
+            }
+            return "Changes on the disk may be missing" + why(f["reason"]?.stringValue)
         case .silence:
             guard let after = f["after"]?.whole else { return "A source said nothing for longer than it should" }
             return "A source said nothing after its line \(WorkbenchFormat.number(after)) for longer than it should"

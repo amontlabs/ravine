@@ -3151,6 +3151,37 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     try run.stop();
 }
 
+/// A run that reads none of its disk says so once, in the disk tap's first line.
+fn expectDiskUnread(run: *Running) !void {
+    try testing.expect(run.r.obs == null);
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const tap = link.snapshot(.disk_tap);
+    try testing.expectEqual(@as(u64, 2), tap.next_n);
+    try testing.expect(std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null);
+    try testing.expectEqual(@as(u64, 1), run.r.bridge.stats.disk_gaps);
+    // The matcher takes no report of a file for one that the disk bore out or not.
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expect(m.counts.diskGapUpTo(run.r.bridge.count, 1));
+}
+
+fn caseDiskNobodyCanReadIsOneGap(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var pb: sys.PathBuf = undefined;
+    {
+        // A guest's root wiped the superblock before the last power-off.
+        const fd = try sys.open(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.disk_name }), .write_existing);
+        defer sys.close(fd);
+        const nothing: [storage.ext4.block_size]u8 = @splat(0);
+        try sys.pwriteAll(fd, &nothing, 0);
+    }
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    try expectDiskUnread(&run);
+    try run.stop();
+}
+
 test "managed helper scenarios run concurrently across isolated fake machines" {
     const CaseFn = *const fn (usize) anyerror!void;
     const cases = [_]CaseFn{
@@ -3181,6 +3212,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseAttachTimedOutDetach,
         caseB20fPauseOnFault,
         caseFactLineAfterFaultGap,
+        caseDiskNobodyCanReadIsOneGap,
         caseResumeAfterFault,
         caseStatusSaysWhy,
         caseResumeRefusedAfterFault,
@@ -3276,6 +3308,44 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
         },
         .file => return error.TestUnexpectedResult,
     }
+    try run.stop();
+}
+
+test "a file the disk came with is said by its path from the guest's first write" {
+    const image = storage.image;
+    const bs = storage.ext4.block_size;
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    // The base disk holds /home/ravine/f1.
+    const disk = try gpa.alloc(u8, disk_blocks * bs);
+    defer gpa.free(disk);
+    try image.format(disk, true);
+    try image.makeDir(disk, 12, 26, image.root_ino, image.root_block, "home");
+    try image.makeDir(disk, 13, 27, 12, 26, "ravine");
+    try image.makeFile(disk, 14, 28, 27, "f1", "one");
+    var db: sys.PathBuf = undefined;
+    {
+        const fd = try sys.open(try sys.pathZ(&db, "{s}/disk.raw", .{w.dir()}), .write_existing);
+        defer sys.close(fd);
+        try sys.pwriteAll(fd, disk, 0);
+    }
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    // f1 is written again: its inode alone changes.
+    const logical = try gpa.dupe(u8, disk);
+    defer gpa.free(logical);
+    image.writeInode(logical, 14, 0x8180, 4, 1, 28, 1, 1);
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(gpa);
+    var j: image.Journal = .{};
+    try j.commit(logical, disk, &.{image.inodeBlock(14)}, &touched, gpa);
+    for (touched.items) |b| try Fake.guestWrite(b * bs, disk[@intCast(b * bs)..][0..bs]);
+    const l = run.r.link orelse return error.TestUnexpectedResult;
+    l.mutex.lock();
+    const said = std.mem.indexOf(u8, l.fields_buf, "\"path\":\"/home/ravine/f1\"") != null;
+    l.mutex.unlock();
+    try testing.expect(said);
     try run.stop();
 }
 

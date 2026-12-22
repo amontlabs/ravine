@@ -509,6 +509,7 @@ const World = struct {
             if (j.start != 0) {
                 std.mem.writeInt(u32, blk(w.want, image.journal_block)[0x1C..0x20], 0, .big);
                 std.mem.writeInt(u32, blk(w.want, image.journal_block)[0x18..0x1C], w.journal.seq, .big);
+                image.sealJournal(blk(w.want, image.journal_block)[0..bs]);
                 try w.queue(.write, image.journal_block);
             }
         }
