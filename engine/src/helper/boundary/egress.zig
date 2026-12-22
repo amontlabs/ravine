@@ -443,15 +443,10 @@ const HostAddrs = struct {
         defer _ = c.pthread_mutex_unlock(&h.mutex);
         const now = net.monotonicMs();
         if (!h.valid or now - h.read_at >= host_addrs_ttl_ms) {
-            var got: [host_addrs_max]HostPrefix = undefined;
-            if (h.reader(&got)) |n| {
-                @memcpy(h.prefixes[0..n], got[0..n]);
-                h.len = n;
-                h.valid = true;
-                h.read_at = now;
-            } else {
-                h.valid = false;
-            }
+            const n = h.reader(&h.prefixes);
+            h.valid = n != null;
+            h.len = n orelse 0;
+            h.read_at = now;
         }
         if (!h.valid) return true;
         for (h.prefixes[0..h.len]) |p| {
