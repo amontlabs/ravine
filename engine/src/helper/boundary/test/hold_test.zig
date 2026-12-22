@@ -88,7 +88,7 @@ fn freeSlot(live: []const bool, carried: []const ?hold.Yes) ?usize {
 }
 
 fn request(host: []const u8, body: []const u8) Fingerprint {
-    return Fingerprint.ofRequest(host, "POST", "/v1/upload", hold.bodyHash(body));
+    return Fingerprint.ofRequest(host, 443, "POST", "/v1/upload", hold.bodyHash(body));
 }
 
 /// The requests random histories make: two hosts, two bodies each.
@@ -1074,8 +1074,8 @@ test "the fingerprint covers the query: an Allow once for ?id=1 never lets ?id=2
     var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
     defer t.deinit();
     const body = hold.bodyHash("{}");
-    const one = Fingerprint.ofRequest("api.example", "POST", "/v1/charges?id=1", body);
-    const two = Fingerprint.ofRequest("api.example", "POST", "/v1/charges?id=2", body);
+    const one = Fingerprint.ofRequest("api.example", 443, "POST", "/v1/charges?id=1", body);
+    const two = Fingerprint.ofRequest("api.example", 443, "POST", "/v1/charges?id=2", body);
     try testing.expect(!std.mem.eql(u8, &one.key, &two.key));
     // Both match the rules by their path alone.
     try testing.expectEqualStrings("/v1/charges", one.rulePath().?);
@@ -1404,7 +1404,7 @@ test "a held call to a service is named by its port, grant, method, target and b
     try testing.expect(!std.mem.eql(u8, &fp.key, &other_grant.finish(hold.bodyHash("{\"model\":\"llama3\"}")).key));
     var other_body = Fingerprint.Begun.ofService(11434, 7, "POST", "/api/chat");
     try testing.expect(!std.mem.eql(u8, &fp.key, &other_body.finish(hold.bodyHash("{\"model\":\"qwen\"}")).key));
-    try testing.expect(!std.mem.eql(u8, &fp.key, &Fingerprint.ofRequest("", "POST", "/api/chat", hold.bodyHash("{\"model\":\"llama3\"}")).key));
+    try testing.expect(!std.mem.eql(u8, &fp.key, &Fingerprint.ofRequest("", 443, "POST", "/api/chat", hold.bodyHash("{\"model\":\"llama3\"}")).key));
 
     var dir: TmpDir = .{};
     try dir.make("late-service");
@@ -1448,17 +1448,17 @@ const OverrideSeen = struct {
 };
 
 test "a request that asks its server for another method or path is another fingerprint, and its late yes's line keeps that across a restart" {
-    var b = Fingerprint.Begun.of("x.com", "GET", "/users/42");
+    var b = Fingerprint.Begun.of("x.com", 443, "GET", "/users/42");
     b.override(.method, "DELETE");
     const fp = b.finish(hold.bodyHash(""));
     try testing.expect(fp.overridden.method and !fp.overridden.path);
     // The same request with no override, or another one, is another fingerprint.
-    const plain = Fingerprint.ofRequest("x.com", "GET", "/users/42", hold.bodyHash(""));
+    const plain = Fingerprint.ofRequest("x.com", 443, "GET", "/users/42", hold.bodyHash(""));
     try testing.expect(!std.mem.eql(u8, &fp.key, &plain.key));
-    var put = Fingerprint.Begun.of("x.com", "GET", "/users/42");
+    var put = Fingerprint.Begun.of("x.com", 443, "GET", "/users/42");
     put.override(.method, "PUT");
     try testing.expect(!std.mem.eql(u8, &fp.key, &put.finish(hold.bodyHash("")).key));
-    var by_path = Fingerprint.Begun.of("x.com", "GET", "/users/42");
+    var by_path = Fingerprint.Begun.of("x.com", 443, "GET", "/users/42");
     by_path.override(.path, "DELETE");
     try testing.expect(!std.mem.eql(u8, &fp.key, &by_path.finish(hold.bodyHash("")).key));
 

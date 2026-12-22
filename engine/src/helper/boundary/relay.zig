@@ -2752,7 +2752,7 @@ const Exchange = struct {
         // held by its tools, which are known only once its body is read.
         var begun: ?hold.Fingerprint.Begun = null;
         if (held_by_rule or limited_model) {
-            var b = hold.Fingerprint.Begun.of(self.conn.host, request.method.of(head), request.target.of(head));
+            var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
             self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
@@ -4533,9 +4533,9 @@ test "a request a rule holds waits alone for your yes, and goes on with the exac
 
     try t.program.write(charge);
     try waitParked(h, 1);
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
     // A yes for another body lets nothing go (`ApprovalBindsExactBody`).
-    const other = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash("{\"amount\":999}")).key;
+    const other = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash("{\"amount\":999}")).key;
     _ = try h.shared.holds.answer(.{ .key = other, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
@@ -4591,6 +4591,7 @@ test "a held request ends at Ravine's limit, saying it was held and not answered
 
 /// What the engine was told of held requests, in a test.
 const HeldSeen = struct {
+    port: u16 = 0,
     path_buf: [hold.path_shown_max]u8 = undefined,
     path_len: usize = 0,
     rule_buf: [rules.id_max]u8 = undefined,
@@ -4602,6 +4603,7 @@ const HeldSeen = struct {
     }
     fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
         const self: *HeldSeen = @ptrCast(@alignCast(ctx));
+        self.port = fp.port;
         self.path_len = fp.path().len;
         @memcpy(self.path_buf[0..self.path_len], fp.path());
         self.rule_len = fp.heldRule().len;
@@ -4694,7 +4696,7 @@ test "a model call a tool rule holds waits for your yes on an ask naming the rul
     // still hold the tool, leaves it held.
     try h.apply(toolPolicy("2", allow_search_rule ++ "," ++ hold_fetch_rule), 2000);
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
-    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 2 });
     const at_host = try t.host.message(&hb);
     try testing.expect(std.mem.endsWith(u8, at_host, fetch_body));
@@ -4739,7 +4741,7 @@ test "a held tool whose kind carries a value of a secret shows it cleared on the
     }
     // A yes given once the hold ended is written down with the tools, and keeps no byte of the
     // value, as it is or in hex.
-    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(body)).key;
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
     var file_buf: [8192]u8 = undefined;
@@ -4801,7 +4803,7 @@ test "a model call held by both a rule on its path and a tool rule waits on one 
     try t.program.write(call_with_fetch);
     try waitParked(h, 1);
     try testing.expect(std.mem.find(u8, try h.lines(), "\"rule\":\"hold-fetch\",\"tool\":\"web_fetch_20250910\"") != null);
-    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expect(std.mem.endsWith(u8, try t.host.message(&hb), fetch_body));
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -4956,7 +4958,7 @@ test "a held request's fingerprint covers its query: a yes for ?id=1 never lets 
     var hb: [4096]u8 = undefined;
     var pb: [4096]u8 = undefined;
     const body = hold.bodyHash(charge_body);
-    const one = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges?id=1", body).key;
+    const one = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges?id=1", body).key;
     {
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
@@ -5021,7 +5023,7 @@ test "a held request's path keeps no value of a secret in the answers log: a lat
     }
     // Answered once the hold ended: the yes is kept for the next copy, written down with what
     // the rules match of the request.
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", target, hold.bodyHash(charge_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
     var file_buf: [8192]u8 = undefined;
@@ -5069,7 +5071,7 @@ test "a rule put in force during a hold matches the held path as sent, though a 
         h.shared.holds.endAll();
         _ = try t.program.message(&pb);
     }
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", target, hold.bodyHash(charge_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
     {
@@ -5109,7 +5111,7 @@ test "a request let go after its host closed the idle connection reaches it on a
     h.shared.dial = .{ .test_unchecked = true };
     var hb: [4096]u8 = undefined;
     var pb: [4096]u8 = undefined;
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
     const listener = try net.listenTcp(net.Address.loopback(0));
     defer net.close(listener);
     {
@@ -5151,7 +5153,7 @@ test "a request let go is decided again on its path once its host is reached aga
     defer h.destroy();
     h.shared.dial = .{ .test_unchecked = true };
     var pb: [4096]u8 = undefined;
-    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
     const listener = try net.listenTcp(net.Address.loopback(0));
     defer net.close(listener);
     var meanwhile: ApplyMeanwhile = .{
@@ -5528,6 +5530,37 @@ test "a read host off the list is asked about once, by its request, and is reach
     }
 }
 
+test "a yes for a request on one port lets no request go on another, and its ask names a port that is not the usual one" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    // The program asks on 443 and leaves; you say yes to the ask that stays.
+    {
+        var p = try r.tls.program(r.path, 443);
+        defer p.end(false);
+        try p.writeAll(post_x, 3000);
+        try waitParked(r.h, 1);
+        try testing.expectEqual(@as(u16, 0), r.seen.port);
+    }
+    try waitParked(r.h, 0);
+    const key = try r.give(1, .once);
+    // The same request to another port of the host is another request.
+    var other = try r.tls.program(r.path, 8443);
+    defer other.end(false);
+    var buf: [4096]u8 = undefined;
+    try other.writeAll("POST /v1/x?a=1 HTTP/1.1\r\nHost: new.example:8443\r\nContent-Length: 4\r\n\r\nbody", 3000);
+    try waitParked(r.h, 1);
+    try testing.expectEqual(@as(u16, 8443), r.seen.port);
+    try testing.expect(!std.mem.eql(u8, &key, &heldKey(r.h)));
+    try testing.expect(std.mem.find(u8, try r.h.lines(), "\"host\":\"new.example\",\"port\":8443,\"method\":\"POST\"") != null);
+    try testing.expectEqual(@as(u32, 0), r.reached());
+    // The first one goes with the yes given for it.
+    var same = try r.tls.program(r.path, 443);
+    defer same.end(false);
+    try same.writeAll(post_x, 3000);
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&same, &buf), "\r\n\r\nok"));
+}
+
 test "a held request to a read host that gets no yes, or a deny, leaves its host not looked up and not reached" {
     const silent = try net.listenUdp(net.Address.loopback(0));
     defer net.close(silent);
@@ -5873,8 +5906,8 @@ test "two requests with the same amz-sdk-invocation-id and other bodies are two 
     try waitParked(h, 1);
     try b.program.write(chargeWithId(other_body));
     try waitParked(h, 2);
-    const key_a = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
-    const key_b = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(other_body)).key;
+    const key_a = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key_b = hold.Fingerprint.ofRequest("api.example.com", 443, "POST", "/v1/charges", hold.bodyHash(other_body)).key;
     _ = try h.shared.holds.answer(.{ .key = key_a, .gen = 1, .answer = .once, .version = 1 });
     try testing.expect(std.mem.endsWith(u8, try a.host.message(&hb), charge_body));
     try a.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");

@@ -5,7 +5,7 @@
 //!
 //! - **Only the held request waits.** Each connection runs on its own thread: a request a rule
 //!   holds parks that thread here, and every other connection of the computer goes on.
-//! - **A fingerprint names the exact request** (`ApprovalBindsExactBody`): its computer, host,
+//! - **A fingerprint names the exact request** (`ApprovalBindsExactBody`): its computer, host, port,
 //!   method, whole target (path and query) and the SHA-256 of its body as the program sent it; a
 //!   connection held as a whole is named by its host and port, and is one Ravine does not read. Your answer, a held request and a late yes
 //!   match only by fingerprint. A client request id never joins copies with different bodies:
@@ -62,6 +62,9 @@ pub const KeptField = struct {
     one: bool = false,
 };
 
+/// The port a request Ravine reads goes to when nothing says otherwise: HTTPS's.
+pub const usual_port = 443;
+
 /// The longest host, method and target an ask shows.
 pub const host_max = 253;
 pub const method_max = 16;
@@ -76,6 +79,8 @@ pub const Fingerprint = struct {
     key: Key,
     host_buf: [host_max]u8 = undefined,
     host_len: u8 = 0,
+    /// The port its ask names: a connection's, or a request's when it is not the usual one; 0 for a
+    /// request on `usual_port`.
     port: u16 = 0,
     method_buf: [method_max]u8 = undefined,
     method_len: u8 = 0,
@@ -250,9 +255,9 @@ pub const Fingerprint = struct {
         @memcpy(f.logged_buf[0..f.logged_len], cleared[0..f.logged_len]);
     }
 
-    /// A request Ravine reads: the host, method, whole target and body hash make the key.
-    pub fn ofRequest(host_name: []const u8, method_name: []const u8, target: []const u8, body_sha: [32]u8) Fingerprint {
-        var b = Begun.of(host_name, method_name, target);
+    /// A request Ravine reads: the host, port, method, whole target and body hash make the key.
+    pub fn ofRequest(host_name: []const u8, port_number: u16, method_name: []const u8, target: []const u8, body_sha: [32]u8) Fingerprint {
+        var b = Begun.of(host_name, port_number, method_name, target);
         return b.finish(body_sha);
     }
 
@@ -265,13 +270,16 @@ pub const Fingerprint = struct {
         /// Begun from the request's whole target, path and query: both are part of what was
         /// asked for. The ask shows the target and the rules match its path until the caller
         /// sets them otherwise (`show`, `setRulePath`).
-        pub fn of(host_name: []const u8, method_name: []const u8, target: []const u8) Begun {
+        pub fn of(host_name: []const u8, port_number: u16, method_name: []const u8, target: []const u8) Begun {
             var h = Sha256.init(.{});
-            part(&h, "request");
+            part(&h, "request-on-port");
             part(&h, host_name);
+            var p: [2]u8 = undefined;
+            std.mem.writeInt(u16, &p, port_number, .big);
+            h.update(&p);
             part(&h, method_name);
             part(&h, target);
-            var f: Fingerprint = .{ .key = @splat(0), .read = true };
+            var f: Fingerprint = .{ .key = @splat(0), .read = true, .port = if (port_number == usual_port) 0 else port_number };
             f.setHost(host_name);
             f.method_len = @intCast(@min(method_name.len, method_max));
             @memcpy(f.method_buf[0..f.method_len], method_name[0..f.method_len]);
@@ -286,7 +294,7 @@ pub const Fingerprint = struct {
         /// A yes kept for the next copy is a yes under that grant: a revoke and a new grant of
         /// the port make another key, which no yes given before matches.
         pub fn ofService(port_number: u16, grant_id: u64, method_name: []const u8, target: []const u8) Begun {
-            var b = of("", method_name, target);
+            var b = of("", usual_port, method_name, target);
             var h = Sha256.init(.{});
             part(&h, "service");
             var p: [2]u8 = undefined;
