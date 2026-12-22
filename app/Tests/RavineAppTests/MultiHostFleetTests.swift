@@ -609,6 +609,27 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// A server connected until the app quits was last seen then: the next opening says so when it
+    /// is out of reach.
+    @Test func quittingWritesWhenEachServerWasLastSeen() async throws {
+        let h = try FleetHarness()
+        h.fleet.start()
+        try await h.settle(devbox, h.remote(), "devbox live")
+        let lock = try HostsLock(folder: h.folder)
+        var stopped = false
+        let stopping = Task {
+            await h.fleet.stopRemoteHosts()
+            stopped = true
+        }
+        try await waitUntil("devbox's connection ended") { h.transport("devbox")?.shutDownCount == 1 }
+        #expect(try await !poll(timeout: .milliseconds(50), step: .milliseconds(2)) { stopped })
+        lock.release()
+        await stopping.value
+        let seen = try #require(h.fleet.lastSeenNs[devbox])
+        #expect(try h.registry.load().first?.lastSeenNs == seen)
+        await h.cleanUp()
+    }
+
     /// Quitting waits for the engine it stopped to exit even while `ravine` holds the lock of
     /// `hosts.json` and an add waits for it.
     @Test func aQuitWaitsForTheEngineToExitWhileAnAddWaitsForHostsJson() async throws {

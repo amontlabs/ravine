@@ -251,8 +251,8 @@ public final class FleetStore {
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
     @ObservationIgnored private var started = false
     @ObservationIgnored private var remoteHostsStopped = false
-    /// Holds each add until `hosts.json` holds it, and each removal until the host's SSH entries
-    /// are gone too.
+    /// Holds each add until `hosts.json` holds it, each removal until the host's SSH entries are
+    /// gone too, and when each host was last seen until it is written.
     @ObservationIgnored private let hostChanges = DispatchGroup()
     @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
     /// The syncs `stopRemoteHosts` let go of: cancelled, yet still writing until their `ssh` ends.
@@ -275,7 +275,7 @@ public final class FleetStore {
     @ObservationIgnored private var localSetupReads: UInt64 = 0
     @ObservationIgnored private var localSetupReadShown: [PartialKeyPath<FleetStore>: UInt64] = [:]
     @ObservationIgnored private var ravineConfExistsCache: (path: String, exists: Bool) = ("", false)
-    @ObservationIgnored private let seenWriter = SeenWriter()
+    @ObservationIgnored private let seenWriter: SeenWriter
     /// The removal under way of each host, by name.
     @ObservationIgnored private var removals: [String: Task<Result<Void, HostRegistryError>, Never>] = [:]
 
@@ -467,6 +467,7 @@ public final class FleetStore {
         self.bundleDirectoryProvider = bundleDirectoryProvider ?? { FleetStore.defaultLinuxBundleDirectory() }
 
         self.nowNs = nowNs
+        seenWriter = SeenWriter(writing: hostChanges)
         // `~/.ssh/config` can be a link to a slow disk, and the CLI link is looked for along `PATH`.
         let sshRead = refreshLocalSshInclude(), cliRead = refreshCliLinkState()
         firstLocalSetupRead = Task {
@@ -1207,8 +1208,12 @@ public final class FleetStore {
         changeLocalSetup(cliLinkRemoverOp, into: \.cliLinkState)
     }
 
-    /// Coalesces and serializes `HostRegistry.noteSeen` writes on `fleetIO` off `@MainActor`.
+    /// Coalesces and serializes `HostRegistry.noteSeen` writes on `fleetIO` off `@MainActor`,
+    /// holding `writing` until the last one asked for has ended.
     private final class SeenWriter: Sendable {
+        private let writing: DispatchGroup
+        init(writing: DispatchGroup) { self.writing = writing }
+
         struct Item: Sendable { let registry: HostRegistry; let nowNs: Int64; let os: String?; let arch: String? }
         private let state = Mutex<(pending: [String: Item], busy: Bool)>(([:], false))
 
@@ -1216,7 +1221,12 @@ public final class FleetStore {
             let start = state.withLock { s -> Bool in
                 s.pending[name] = item; guard !s.busy else { return false }; s.busy = true; return true
             }
-            if start { fleetIO.async { self.drain(onError: onError) } }
+            guard start else { return }
+            writing.enter()
+            fleetIO.async {
+                self.drain(onError: onError)
+                self.writing.leave()
+            }
         }
 
         private func drain(onError: @escaping @MainActor @Sendable (HostRegistryError) -> Void) {
@@ -1279,7 +1289,7 @@ public final class FleetStore {
     }
 
     /// Stops following the remote hosts and ends their relays, then waits for the adds and removals
-    /// already asked for to end. Another process can hold the lock of `hosts.json` for as long as it
+    /// already asked for to end and for when each host was last seen to be written. Another process can hold the lock of `hosts.json` for as long as it
     /// likes, so the caller bounds the wait. This Mac's store is left to its owner, which
     /// stops it with its own engine.
     public func stopRemoteHosts() async {
