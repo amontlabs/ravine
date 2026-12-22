@@ -8072,21 +8072,14 @@ test "a program is told at once when its host closes a connection kept for anoth
 
 extern fn SSL_CTX_set_num_tickets(ctx: *anyopaque, count: usize) c_int;
 
-/// A connection of the boundary with TLS on both sides, as `endTls` leaves it: one authority
-/// signs what the boundary shows the program and what the host shows the boundary.
-const TlsConn = struct {
+/// What both sides of a test in TLS need: one authority, trusted by the clients, which signed the
+/// certificate the servers show for a name.
+const TlsSides = struct {
     server_ctx: *tls.Ctx,
     client_ctx: *tls.Ctx,
-    t: *TestConn,
-    program: net.Stream,
-    host: net.Stream,
+    leaf: []u8,
 
-    fn open(h: *Harness, name: [:0]const u8) !*TlsConn {
-        return openWith(h, name, "\x08http/1.1");
-    }
-
-    /// `open`, the program offering the protocols `alpn`, as a hello lists them.
-    fn openWith(h: *Harness, name: [:0]const u8, alpn: []const u8) !*TlsConn {
+    fn create(name: [:0]const u8) !TlsSides {
         const gpa = testing.allocator;
         const now = @divTrunc(net.nowMs(), 1000);
         var seed: [32]u8 = undefined;
@@ -8098,7 +8091,7 @@ const TlsConn = struct {
         var key_der: [160]u8 = undefined;
         const key_slice = try mint.privateKeyDer(key, &key_der);
         const leaf = try mint.leafCertificate(gpa, &authority, key.public_key, name, seed[0..16].*, now, 1);
-        defer gpa.free(leaf);
+        errdefer gpa.free(leaf);
         const roots = try mint.pem(gpa, "CERTIFICATE", authority.cert);
         defer gpa.free(roots);
         // The library reads the authority from a file.
@@ -8120,6 +8113,63 @@ const TlsConn = struct {
         const client_ctx = tls.stls_ctx_new(0, path_z, 0, &err, err.len) orelse return error.NoTls;
         errdefer tls.stls_ctx_free(client_ctx);
         try testing.expect(tls.stls_ctx_set_server_creds(server_ctx, authority.cert.ptr, authority.cert.len, key_slice.ptr, key_slice.len) != 0);
+        return .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .leaf = leaf };
+    }
+};
+
+test "a hello taken from the socket that offers no protocol Ravine reads is refused for that" {
+    const name = "api.example.com";
+    const sides = try TlsSides.create(name);
+    defer testing.allocator.free(sides.leaf);
+    defer tls.stls_ctx_free(sides.server_ctx);
+    defer tls.stls_ctx_free(sides.client_ctx);
+    for ([_]bool{ false, true }) |taken| {
+        const pair = try connectedPair(false);
+        defer net.close(pair[1]);
+        var server: net.Stream = .{ .fd = pair[0] };
+        defer server.end(false);
+        try net.setNonBlocking(pair[1]);
+        const offers = "\x02h2";
+        const client = tls.stls_client_new(sides.client_ctx, pair[1], name, offers, offers.len) orelse return error.NoTls;
+        defer tls.stls_free(client);
+        // Its hello is sent, and it waits for the answer.
+        try testing.expectEqual(tls.want_read, tls.stls_handshake(client));
+        var hello: [8192]u8 = undefined;
+        const n = if (taken) try server.read(&hello, 5000) else 0;
+        const conn = tls.stls_server_new(sides.server_ctx, server.fd, sides.leaf.ptr, sides.leaf.len, "http/1.1") orelse return error.NoTls;
+        server.conn = conn;
+        if (taken) try testing.expect(tls.stls_read_first(conn, &hello, n) != 0);
+        try testing.expectError(error.Closed, server.handshake(5000));
+        var f: tls.Fail = undefined;
+        tls.stls_failure(conn, &f);
+        try testing.expectEqualStrings("no-common-protocol", tls.whyComputerSide(&f));
+        try testing.expect(!std.mem.eql(u8, f.text(), "no library error"));
+    }
+}
+
+/// A connection of the boundary with TLS on both sides, as `endTls` leaves it: one authority
+/// signs what the boundary shows the program and what the host shows the boundary.
+const TlsConn = struct {
+    server_ctx: *tls.Ctx,
+    client_ctx: *tls.Ctx,
+    t: *TestConn,
+    program: net.Stream,
+    host: net.Stream,
+
+    fn open(h: *Harness, name: [:0]const u8) !*TlsConn {
+        return openWith(h, name, "\x08http/1.1");
+    }
+
+    /// `open`, the program offering the protocols `alpn`, as a hello lists them.
+    fn openWith(h: *Harness, name: [:0]const u8, alpn: []const u8) !*TlsConn {
+        const gpa = testing.allocator;
+        const sides = try TlsSides.create(name);
+        defer gpa.free(sides.leaf);
+        const server_ctx = sides.server_ctx;
+        const client_ctx = sides.client_ctx;
+        const leaf = sides.leaf;
+        errdefer tls.stls_ctx_free(server_ctx);
+        errdefer tls.stls_ctx_free(client_ctx);
 
         const t = try TestConn.make(h, name);
         const self = try gpa.create(TlsConn);

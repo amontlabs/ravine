@@ -303,7 +303,9 @@ int stls_read_first(stls_conn *c, const uint8_t *bytes, size_t len) {
 int stls_handshake(stls_conn *c) {
     ERR_clear_error();
     int rc = SSL_do_handshake(c->ssl);
-    if (rc != 1 && c->socket_in && BIO_pending(SSL_get_rbio(c->ssl)) == 0) {
+    // Only a handshake that asks for more than the bytes given first goes on with the socket's: one
+    // that failed on them keeps its error.
+    if (rc != 1 && c->socket_in && SSL_get_error(c->ssl, rc) == SSL_ERROR_WANT_READ) {
         SSL_set0_rbio(c->ssl, c->socket_in);
         c->socket_in = NULL;
         ERR_clear_error();
