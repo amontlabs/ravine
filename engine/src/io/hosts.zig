@@ -148,27 +148,23 @@ pub const SaveError = error{ WriteFailed, NameTooLong, OutOfMemory };
 /// Exclusive advisory lock on `{data}/.hosts.json.lock`, serializing read-modify-write across
 /// `ravine` and the Mac app. Released on `release` (or when the process ends).
 pub const Lock = struct {
-    fd: sys.Fd,
+    inner: sys.FileLock,
 
     pub fn acquire(data: []const u8) error{ WriteFailed, NameTooLong }!Lock {
         var dir_buf: sys.PathBuf = undefined;
         const dir = try sys.pathZ(&dir_buf, "{s}", .{std.mem.trimEnd(u8, data, "/")});
         try sys.mkdirPrivate(dir);
         var lock_buf: sys.PathBuf = undefined;
-        const lock_path = try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_file_name });
-        const fd = sys.open(lock_path, .read_write_create) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        const path = try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_file_name });
+        return .{ .inner = sys.FileLock.acquire(path, true) catch |err| switch (err) {
             error.NameTooLong => return error.NameTooLong,
-        };
-        errdefer sys.close(fd);
-        sys.lockExclusiveWait(fd) catch |err| switch (err) {
-            error.LockFailed => return error.WriteFailed,
-        };
-        return .{ .fd = fd };
+            error.AlreadyLocked, error.LockFailed => return error.WriteFailed,
+        } };
     }
 
     pub fn release(self: Lock) void {
-        sys.close(self.fd);
+        var held = self.inner;
+        held.release();
     }
 };
 

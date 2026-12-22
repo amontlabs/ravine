@@ -231,7 +231,8 @@ pub const RavineState = struct {
     }
 };
 
-fn betterState(a: State, b: State) State {
+/// Of two answers for one line, asked under two names of its file, the one that applies more.
+pub fn betterState(a: State, b: State) State {
     return switch (a) {
         .first => .first,
         .misplaced => switch (b) {
@@ -251,40 +252,51 @@ fn countExactLine(text: []const u8, line: []const u8) usize {
     return n;
 }
 
+/// The files of a data directory that the user's settings include, and the line that includes
+/// each: `ravine.conf`, which includes the other two, and those two, which an older Ravine
+/// included by a line of their own.
+const Managed = struct {
+    ravine: File = .{},
+    local: File = .{},
+    remote: File = .{},
+
+    const File = struct {
+        path_buf: sys.PathBuf = undefined,
+        path: [:0]const u8 = "",
+        line_buf: [line_max]u8 = undefined,
+        line: []const u8 = "",
+    };
+
+    /// Fills `self`, which stays where it is: its texts point into it.
+    fn of(self: *Managed, data_dir: []const u8) error{ BadPath, NameTooLong }!void {
+        const names_of = .{ .ravine = ravine_conf_name, .local = local_conf_name, .remote = remote_conf_name };
+        inline for (.{ "ravine", "local", "remote" }) |field| {
+            const file = &@field(self, field);
+            file.path = try sys.pathZ(&file.path_buf, "{s}/ssh/{s}", .{ std.mem.trimEnd(u8, data_dir, "/"), @field(names_of, field) });
+            file.line = try lineOf(&file.line_buf, file.path);
+        }
+    }
+
+    fn lines(self: *const Managed) [3][]const u8 {
+        return .{ self.ravine.line, self.local.line, self.remote.line };
+    }
+};
+
 /// Ensures `{data_dir}/ssh/config` and `{data_dir}/ssh/remote.conf` exist (with the managed header
 /// when missing) and atomically writes `{data_dir}/ssh/ravine.conf` including both.
 pub fn ensureRavineConf(gpa: std.mem.Allocator, data_dir: []const u8) EnsureError!void {
-    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
-    var local_buf: sys.PathBuf = undefined;
-    const local_path = sys.pathZ(&local_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
-    var remote_buf: sys.PathBuf = undefined;
-    const remote_path = sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
-    var ravine_buf: sys.PathBuf = undefined;
-    const ravine_path = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
-
-    if (!names.validPath(local_path) or !names.validPath(remote_path) or !names.validPath(ravine_path)) {
-        return error.BadPath;
+    var managed: Managed = .{};
+    try managed.of(data_dir);
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&dir_buf, "{s}", .{std.mem.trimEnd(u8, data_dir, "/")}));
+    const ssh_dir = try sys.pathZ(&dir_buf, "{s}/ssh", .{std.mem.trimEnd(u8, data_dir, "/")});
+    try sys.mkdirPrivate(ssh_dir);
+    for ([_][]const u8{ local_conf_name, remote_conf_name }) |name| {
+        switch (try sys.writeFileNew(ssh_dir, name, managed_header)) {
+            .written, .kept => {},
+        }
     }
-
-    var data_buf: sys.PathBuf = undefined;
-    const data_z = sys.pathZ(&data_buf, "{s}", .{trimmed}) catch return error.NameTooLong;
-    sys.mkdirPrivate(data_z) catch return error.WriteFailed;
-    var ssh_dir_buf: sys.PathBuf = undefined;
-    const ssh_dir = sys.pathZ(&ssh_dir_buf, "{s}/ssh", .{trimmed}) catch return error.NameTooLong;
-    sys.mkdirPrivate(ssh_dir) catch return error.WriteFailed;
-
-    switch (try sys.writeFileNew(ssh_dir, local_conf_name, managed_header)) {
-        .written, .kept => {},
-    }
-    switch (try sys.writeFileNew(ssh_dir, remote_conf_name, managed_header)) {
-        .written, .kept => {},
-    }
-
-    const body = try std.fmt.allocPrint(
-        gpa,
-        ravine_conf_header ++ "Include \"{s}\"\nInclude \"{s}\"\n",
-        .{ local_path, remote_path },
-    );
+    const body = try std.fmt.allocPrint(gpa, ravine_conf_header ++ "{s}\n{s}\n", .{ managed.local.line, managed.remote.line });
     defer gpa.free(body);
     try sys.writeFileAtomic(ssh_dir, ravine_conf_name, body);
 }
@@ -292,79 +304,42 @@ pub fn ensureRavineConf(gpa: std.mem.Allocator, data_dir: []const u8) EnsureErro
 /// Checks whether `user_ssh_config` is a symlink (`lstat`) and where Ravine's include stands:
 /// single-line `Include "<data>/ssh/ravine.conf"` or legacy two-line `config` + `remote.conf`.
 pub fn ravineState(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_dir: []const u8) Error!RavineState {
-    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
-    var ravine_path_buf: sys.PathBuf = undefined;
-    const ravine_path = sys.pathZ(&ravine_path_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
-    var local_path_buf: sys.PathBuf = undefined;
-    const local_path = sys.pathZ(&local_path_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
-    var remote_path_buf: sys.PathBuf = undefined;
-    const remote_path = sys.pathZ(&remote_path_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
-
-    var ravine_line_buf: [line_max]u8 = undefined;
-    const ravine_line = try lineOf(&ravine_line_buf, ravine_path);
-    var local_line_buf: [line_max]u8 = undefined;
-    const local_line = try lineOf(&local_line_buf, local_path);
-    var remote_line_buf: [line_max]u8 = undefined;
-    const remote_line = try lineOf(&remote_line_buf, remote_path);
-
-    const is_symlink: bool = if (sys.stat(user_ssh_config)) |info| switch (info.kind) {
-        .symlink => true,
-        .file, .directory, .socket, .other => false,
-    } else |err| switch (err) {
+    var managed: Managed = .{};
+    try managed.of(data_dir);
+    const is_symlink = if (sys.stat(user_ssh_config)) |info| info.kind == .symlink else |err| switch (err) {
         error.NotFound => false,
         error.NameTooLong => return error.NameTooLong,
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
     };
-
-    const include_line_copy = try gpa.dupe(u8, ravine_line);
-    errdefer gpa.free(include_line_copy);
-    const ravine_conf_copy = try gpa.dupe(u8, ravine_path);
-    errdefer gpa.free(ravine_conf_copy);
-
-    const loaded = (try readConfig(gpa, user_ssh_config, .look)) orelse return .{
+    const include_line = try gpa.dupe(u8, managed.ravine.line);
+    errdefer gpa.free(include_line);
+    const ravine_conf_path = try gpa.dupe(u8, managed.ravine.path);
+    errdefer gpa.free(ravine_conf_path);
+    var res: RavineState = .{
         .state = .absent,
         .is_symlink = is_symlink,
-        .include_line = include_line_copy,
-        .ravine_conf_path = ravine_conf_copy,
+        .include_line = include_line,
+        .ravine_conf_path = ravine_conf_path,
         .local = .absent,
         .remote = .absent,
     };
+    const loaded = (try readConfig(gpa, user_ssh_config, .look)) orelse return res;
     defer gpa.free(loaded.text);
 
-    const leading = [_][]const u8{ ravine_line, local_line, remote_line };
-    const r_state = stateAmong(loaded.text, ravine_line, &leading);
-    const l_state = stateAmong(loaded.text, local_line, &leading);
-    const rem_state = stateAmong(loaded.text, remote_line, &leading);
-
-    if (r_state == .first or (l_state == .first and rem_state == .first)) {
-        return .{
-            .state = .first,
-            .is_symlink = is_symlink,
-            .include_line = include_line_copy,
-            .ravine_conf_path = ravine_conf_copy,
-            .local = .first,
-            .remote = .first,
-        };
-    }
-    if (r_state == .misplaced) {
-        return .{
-            .state = .misplaced,
-            .is_symlink = is_symlink,
-            .include_line = include_line_copy,
-            .ravine_conf_path = ravine_conf_copy,
-            .local = betterState(l_state, .misplaced),
-            .remote = betterState(rem_state, .misplaced),
-        };
-    }
-    const combined: State = if (l_state == .misplaced or rem_state == .misplaced) .misplaced else .absent;
-    return .{
-        .state = combined,
-        .is_symlink = is_symlink,
-        .include_line = include_line_copy,
-        .ravine_conf_path = ravine_conf_copy,
-        .local = l_state,
-        .remote = rem_state,
-    };
+    const leading = managed.lines();
+    const ravine = stateAmong(loaded.text, managed.ravine.line, &leading);
+    const local = stateAmong(loaded.text, managed.local.line, &leading);
+    const remote = stateAmong(loaded.text, managed.remote.line, &leading);
+    // `ravine.conf` includes the other two: they stand at least where it does.
+    res.local = betterState(local, ravine);
+    res.remote = betterState(remote, ravine);
+    res.state = if (res.local == .first and res.remote == .first)
+        .first
+    else if (ravine == .misplaced or local == .misplaced or remote == .misplaced)
+        .misplaced
+    else
+        .absent;
+    return res;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -511,24 +486,14 @@ const lock_name = ".ravine-config.lock";
 /// a change and a rename. A run that finds it taken stops: it never waits, and never writes over
 /// the other's result. The file stays where it is when a run ends: one that was removed while held
 /// would let a run that opened it before, and one that makes it again, each hold a lock.
-const Lock = struct {
-    inner: sys.FileLock,
-
-    fn take(ssh_dir: [:0]const u8) Error!Lock {
-        var path_buf: sys.PathBuf = undefined;
-        const path = sys.pathZ(&path_buf, "{s}/{s}", .{ ssh_dir, lock_name }) catch return error.NameTooLong;
-        const inner = sys.FileLock.acquire(path, false) catch |err| return switch (err) {
-            error.NameTooLong => error.NameTooLong,
-            error.AlreadyLocked => error.Busy,
-            error.LockFailed => error.WriteFailed,
-        };
-        return .{ .inner = inner };
-    }
-
-    fn release(self: *Lock) void {
-        self.inner.release();
-    }
-};
+fn takeLock(ssh_dir: [:0]const u8) Error!sys.FileLock {
+    var path_buf: sys.PathBuf = undefined;
+    return sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/{s}", .{ ssh_dir, lock_name }), false) catch |err| switch (err) {
+        error.NameTooLong => error.NameTooLong,
+        error.AlreadyLocked => error.Busy,
+        error.LockFailed => error.WriteFailed,
+    };
+}
 
 /// Writes `bytes` as `name` in `dir` in place of any file there, with `mode`: a new file beside
 /// it under a name of its own, flushed, then renamed over it, then the directory flushed.
@@ -540,31 +505,24 @@ fn replaceKeeping(dir: [:0]const u8, name: []const u8, bytes: []const u8, mode: 
     };
     var tmp_buf: sys.PathBuf = undefined;
     var dst_buf: sys.PathBuf = undefined;
-    const tmp = sys.pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name }) catch return error.NameTooLong;
-    const dst = sys.pathZ(&dst_buf, "{s}/{s}", .{ dir, name }) catch return error.NameTooLong;
+    const tmp = try sys.pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
+    const dst = try sys.pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
     const fd = sys.open(tmp, .create_exclusive) catch |err| switch (err) {
         error.NameTooLong => return error.NameTooLong,
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
     };
-    var closed = false;
-    errdefer {
-        if (!closed) sys.close(fd);
-        sys.unlink(tmp) catch |err| switch (err) {
-            // The write failed and says so; the new file left beside the old one is never read.
-            error.WriteFailed => {},
-        };
+    errdefer sys.unlink(tmp) catch |err| switch (err) {
+        // The write failed and says so; the new file left beside the old one is never read.
+        error.WriteFailed => {},
+    };
+    {
+        defer sys.close(fd);
+        try sys.writeAll(fd, bytes);
+        try sys.flush(fd);
     }
-    try writeAndFlush(fd, bytes);
-    sys.close(fd);
-    closed = true;
-    sys.chmod(tmp, @intCast(mode)) catch return error.WriteFailed;
-    sys.rename(tmp, dst) catch return error.WriteFailed;
-    sys.flushDir(dir) catch return error.WriteFailed;
-}
-
-fn writeAndFlush(fd: sys.Fd, bytes: []const u8) Error!void {
-    sys.writeAll(fd, bytes) catch return error.WriteFailed;
-    sys.flush(fd) catch return error.WriteFailed;
+    try sys.chmod(tmp, @intCast(mode));
+    try sys.rename(tmp, dst);
+    try sys.flushDir(dir);
 }
 
 /// The include lines of `include_paths`, each in its buffer.
@@ -602,10 +560,8 @@ pub fn installAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []
     if (!names.validFileName(config_name)) return error.BadPath;
     var held: Lines = .{};
     const lines = try held.of(include_paths);
-    sys.mkdirPrivate(ssh_dir) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-    };
-    var lock = try Lock.take(ssh_dir);
+    try sys.mkdirPrivate(ssh_dir);
+    var lock = try takeLock(ssh_dir);
     defer lock.release();
     var config_buf: sys.PathBuf = undefined;
     const config = sys.pathZ(&config_buf, "{s}/{s}", .{ ssh_dir, config_name }) catch return error.NameTooLong;
@@ -643,7 +599,7 @@ pub fn uninstallAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: 
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
     };
-    var lock = try Lock.take(ssh_dir);
+    var lock = try takeLock(ssh_dir);
     defer lock.release();
     const loaded = (try readConfig(gpa, config, .rewrite)) orelse return false;
     defer gpa.free(loaded.text);
@@ -695,27 +651,12 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
     var dir_buf: sys.PathBuf = undefined;
     const split = try splitConfigPath(&dir_buf, user_ssh_config);
 
-    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
-    var ravine_path_buf: sys.PathBuf = undefined;
-    const ravine_path = sys.pathZ(&ravine_path_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
-    var local_path_buf: sys.PathBuf = undefined;
-    const local_path = sys.pathZ(&local_path_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
-    var remote_path_buf: sys.PathBuf = undefined;
-    const remote_path = sys.pathZ(&remote_path_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
-
-    var ravine_line_buf: [line_max]u8 = undefined;
-    const ravine_line = try lineOf(&ravine_line_buf, ravine_path);
-    var local_line_buf: [line_max]u8 = undefined;
-    const local_line = try lineOf(&local_line_buf, local_path);
-    var remote_line_buf: [line_max]u8 = undefined;
-    const remote_line = try lineOf(&remote_line_buf, remote_path);
-
+    var managed: Managed = .{};
+    try managed.of(data_dir);
     try ensureRavineConf(gpa, data_dir);
 
-    sys.mkdirPrivate(split.dir) catch |err| switch (err) {
-        error.WriteFailed => return error.WriteFailed,
-    };
-    var lock = try Lock.take(split.dir);
+    try sys.mkdirPrivate(split.dir);
+    var lock = try takeLock(split.dir);
     defer lock.release();
 
     const loaded = try readConfig(gpa, user_ssh_config, .rewrite);
@@ -725,9 +666,9 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
     // Check managed computer aliases from `{data}/ssh/config` and `{data}/ssh/remote.conf`
     // against `user_ssh_config` before rewriting, so installing the include never shadows a
     // user's existing `Host` block.
-    const local_loaded = try readConfig(gpa, local_path, .look);
+    const local_loaded = try readConfig(gpa, managed.local.path, .look);
     defer if (local_loaded) |l| gpa.free(l.text);
-    const remote_loaded = try readConfig(gpa, remote_path, .look);
+    const remote_loaded = try readConfig(gpa, managed.remote.path, .look);
     defer if (remote_loaded) |l| gpa.free(l.text);
     var managed_aliases: std.ArrayList([]const u8) = .empty;
     defer managed_aliases.deinit(gpa);
@@ -735,18 +676,17 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
     if (remote_loaded) |l| try collectManagedAliases(gpa, &managed_aliases, l.text);
     if (findCollision(text, managed_aliases.items) != null) return error.AliasCollision;
 
-    const legacy = [_][]const u8{ local_line, remote_line };
-    if (leads(text, &.{ravine_line}) and countExactLine(text, ravine_line) == 1 and !holdsAny(text, &legacy)) {
+    const ravine_line = managed.ravine.line;
+    if (leads(text, &.{ravine_line}) and countExactLine(text, ravine_line) == 1 and !holdsAny(text, &.{ managed.local.line, managed.remote.line })) {
         return false;
     }
 
-    const all_managed = [_][]const u8{ ravine_line, local_line, remote_line };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     out.writer.print("{s}\n", .{ravine_line}) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
-    copyWithout(&out.writer, text, &all_managed) catch |err| switch (err) {
+    copyWithout(&out.writer, text, &managed.lines()) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     try replaceKeeping(split.dir, split.name, out.written(), if (loaded) |l| l.mode & 0o644 else 0o600);
@@ -759,15 +699,9 @@ pub fn uninstallRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, da
     var dir_buf: sys.PathBuf = undefined;
     const split = try splitConfigPath(&dir_buf, user_ssh_config);
 
-    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
-    var ravine_path_buf: sys.PathBuf = undefined;
-    const ravine_path = sys.pathZ(&ravine_path_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
-    var local_path_buf: sys.PathBuf = undefined;
-    const local_path = sys.pathZ(&local_path_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
-    var remote_path_buf: sys.PathBuf = undefined;
-    const remote_path = sys.pathZ(&remote_path_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
-
-    return uninstallAll(gpa, split.dir, split.name, &.{ ravine_path, local_path, remote_path });
+    var managed: Managed = .{};
+    try managed.of(data_dir);
+    return uninstallAll(gpa, split.dir, split.name, &.{ managed.ravine.path, managed.local.path, managed.remote.path });
 }
 
 const testing = std.testing;
@@ -800,12 +734,14 @@ test "the line is found first only when no other setting stands before it" {
     try testing.expectEqual(State.absent, stateIn("Include \"/other\"\n", inc_line));
 }
 
-/// The includes of the local and the remote entries of `data` stand so in the settings `file`.
-fn expectIncluded(file: [:0]const u8, data: []const u8, local: State, remote: State) !void {
+/// The includes of the local and the remote entries of `data` stand so in the settings `file`, and
+/// `whole` is what is said of the two together.
+fn expectIncluded(file: [:0]const u8, data: []const u8, local: State, remote: State, whole: State) !void {
     var got = try ravineState(testing.allocator, file, data);
     defer got.deinit(testing.allocator);
     try testing.expectEqual(local, got.local);
     try testing.expectEqual(remote, got.remote);
+    try testing.expectEqual(whole, got.state);
 }
 
 test "ravineState reports both local and remote includes as first when they lead the file" {
@@ -820,18 +756,18 @@ test "ravineState reports both local and remote includes as first when they lead
     const data = "/Users/me/Library/Application Support/Ravine";
     const local = data ++ "/ssh/config";
     const remote = data ++ "/ssh/remote.conf";
-    try expectIncluded(file, data, .absent, .absent);
+    try expectIncluded(file, data, .absent, .absent, .absent);
 
     try testing.expect(try installAll(testing.allocator, dir, "config", &.{ local, remote }, &.{}));
-    try expectIncluded(file, data, .first, .first);
+    try expectIncluded(file, data, .first, .first, .first);
 
     // Only the local include installed: remote is absent.
     try writeFile(file, "Include \"" ++ local ++ "\"\nHost prod\n", 0o600);
-    try expectIncluded(file, data, .first, .absent);
+    try expectIncluded(file, data, .first, .absent, .absent);
 
     // Remote include placed inside a Host block is misplaced, not active.
     try writeFile(file, "Include \"" ++ local ++ "\"\nHost prod\n  Include \"" ++ remote ++ "\"\n", 0o600);
-    try expectIncluded(file, data, .first, .misplaced);
+    try expectIncluded(file, data, .first, .misplaced, .misplaced);
 }
 
 test "the include line is put first and every other byte stays" {

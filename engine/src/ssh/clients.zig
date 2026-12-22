@@ -90,27 +90,16 @@ fn readOwn(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) ReadError!
     return loaded.bytes;
 }
 
-/// The lock of a base directory, held until `release`. It is never waited for: the preparation
-/// of a base image holds it for minutes.
-const Lock = struct {
-    inner: sys.FileLock,
-
-    fn take(base_dir: []const u8) error{ Busy, WriteFailed, NameTooLong }!Lock {
-        var path_buf: sys.PathBuf = undefined;
-        const path = sys.pathZ(&path_buf, "{s}/{s}", .{ base_dir, lock_name }) catch return error.NameTooLong;
-        const inner = sys.FileLock.acquire(path, false) catch |err| return switch (err) {
-            error.NameTooLong => error.NameTooLong,
-            error.AlreadyLocked => error.Busy,
-            error.LockFailed => error.WriteFailed,
-        };
-        return .{ .inner = inner };
-    }
-
-    /// Lets go: closing the descriptor releases the lock.
-    fn release(self: *Lock) void {
-        self.inner.release();
-    }
-};
+/// Takes the lock of a base directory. It is never waited for: the preparation of a base image
+/// holds it for minutes.
+pub fn takeLock(base_dir: []const u8) error{ Busy, WriteFailed, NameTooLong }!sys.FileLock {
+    var path_buf: sys.PathBuf = undefined;
+    return sys.FileLock.acquire(try sys.pathZ(&path_buf, "{s}/{s}", .{ base_dir, lock_name }), false) catch |err| switch (err) {
+        error.NameTooLong => error.NameTooLong,
+        error.AlreadyLocked => error.Busy,
+        error.LockFailed => error.WriteFailed,
+    };
+}
 
 fn makeDir(base_dir: []const u8) error{ WriteFailed, NameTooLong }!void {
     var dir_buf: sys.PathBuf = undefined;
@@ -186,7 +175,7 @@ pub fn authorize(gpa: std.mem.Allocator, base_dir: []const u8, text: []const u8)
     var line_buf: [line_len]u8 = undefined;
     const line = lineOf(&line_buf, text) orelse return error.BadKey;
     try makeDir(base_dir);
-    var lock = try Lock.take(base_dir);
+    var lock = try takeLock(base_dir);
     defer lock.release();
     const have = try authorized(gpa, base_dir);
     defer gpa.free(have);
@@ -248,7 +237,7 @@ pub const IdentityError = error{
 pub fn ensureIdentity(gpa: std.mem.Allocator, base_dir: []const u8, out: *[line_len]u8) IdentityError![]const u8 {
     if (try publicOf(gpa, base_dir, out)) |line| return line;
     try makeDir(base_dir);
-    var lock = try Lock.take(base_dir);
+    var lock = try takeLock(base_dir);
     defer lock.release();
     // The preparation of a base image may have made the pair before the lock was taken.
     if (try publicOf(gpa, base_dir, out)) |line| return line;

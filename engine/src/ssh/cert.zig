@@ -141,7 +141,7 @@ pub fn ensureCa(gpa: std.mem.Allocator, data_dir: []const u8) CaError!Ca {
 
     sys.mkdirPrivate(data_z) catch return error.WriteFailed;
     sys.mkdirPrivate(base_z) catch return error.WriteFailed;
-    var lock = try takeBaseLock(base_z);
+    var lock = try clients.takeLock(base_z);
     defer lock.release();
     return ensureCaInBaseLocked(gpa, base_z);
 }
@@ -504,16 +504,6 @@ fn readCaFile(gpa: std.mem.Allocator, dir: [:0]const u8, name: []const u8, priva
         return error.Damaged;
     }
     return loaded.bytes;
-}
-
-fn takeBaseLock(base_dir: [:0]const u8) CaError!sys.FileLock {
-    var path_buf: sys.PathBuf = undefined;
-    const path = sys.pathZ(&path_buf, "{s}/{s}", .{ base_dir, clients.lock_name }) catch return error.NameTooLong;
-    return sys.FileLock.acquire(path, false) catch |err| switch (err) {
-        error.NameTooLong => error.NameTooLong,
-        error.AlreadyLocked => error.Busy,
-        error.LockFailed => error.WriteFailed,
-    };
 }
 
 // ---------------------------------------------------------------------------------------------
