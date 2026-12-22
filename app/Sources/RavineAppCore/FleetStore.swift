@@ -752,8 +752,8 @@ public final class FleetStore {
                 let asks: Bool
                 switch self.serverUpdateState[host] {
                 case .newer(let probed?) where probed != self.localVersion: asks = false
-                case .updateFailed: asks = false
-                case .older: asks = true
+                // Someone else may update it since.
+                case .older, .updateFailed: asks = true
                 case .newer, .same, .updating, nil:
                     self.remoteVersions[host] = nil
                     self.serverUpdateState[host] = .newer(remoteVersion: nil)
@@ -1163,7 +1163,12 @@ public final class FleetStore {
 
     private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
         let host = HostID.remote(hostName)
-        guard !probedNewerVersionHosts.contains(hostName), versionProbeTasks[hostName] == nil,
+        // One known to be older is asked at each try to connect; any other until it answers once.
+        let older = switch serverUpdateState[host] {
+        case .older, .updateFailed: true
+        case .same, .updating, .newer, nil: false
+        }
+        guard older || !probedNewerVersionHosts.contains(hostName), versionProbeTasks[hostName] == nil,
               hasCustomServerChecker || transports[hostName] is SSHRelayTransport,
               let hostEntry = entry(for: host) else { return }
         let checker = serverChecker, version = localVersion
@@ -1175,8 +1180,8 @@ public final class FleetStore {
             guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil,
                   let check, check.outcome != .unreachable else { return }
             switch self.serverUpdateState[host] {
-            case .newer, .older: break
-            case .same, .updating, .updateFailed, nil: return
+            case .newer, .older, .updateFailed: break
+            case .same, .updating, nil: return
             }
             self.probedNewerVersionHosts.insert(hostName)
             if Self.isUpdatable(check), self.attemptedAutoUpdateVersions[hostName] != version,

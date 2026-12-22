@@ -1831,9 +1831,9 @@ final class FleetHarness {
             try await waitUntil("devbox is known older, and silent") { checks() >= 3 }
             let asked = checks()
             var shown: Set<String> = []
-            while checks() < asked + 3 {
+            try await waitUntil("it is asked again") {
                 shown.insert(fleet.reachability(of: devbox).badge())
-                await Task.yield()
+                return checks() >= asked + 3
             }
             #expect(shown == ["Connecting"] && fleet.remoteVersions[devbox] == "0.1.0" && installs() == 0)
         }
@@ -1847,12 +1847,21 @@ final class FleetHarness {
             let failed = HostReachability.updateFailed(from: "0.1.0", to: "0.2.0")
             try await waitUntil("the failure is said") { fleet.reachability(of: devbox) == failed }
             #expect(fleet.reachability(of: devbox).badge() == "Update failed" && !fleet.canAct(on: devbox))
+            // It is asked again, and not updated again.
             let asked = checks()
-            for _ in 0..<50 {
-                try await Task.sleep(for: .milliseconds(2))
+            try await waitUntil("it is asked again") {
                 #expect(fleet.reachability(of: devbox) == failed)
+                return checks() >= asked + 5
             }
-            #expect(installs() == 1 && checks() == asked)
+            #expect(installs() == 1)
+        }
+        // Someone else updated it since, past what this Mac speaks.
+        let newer = ServerCheckResult(outcome: .newerInstalled, installedVersion: "0.3.0", installedProtocol: 10)
+        try await updating([older, older, older, newer], unsupported: true, installed: false) { fleet, _, checks, installs in
+            try await waitUntil("this Mac is the older one") {
+                fleet.reachability(of: devbox) == .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0")
+            }
+            #expect(installs() == 1 && checks() == 4)
         }
         // One that needs root first cannot be updated at all.
         let rootless = ServerCheckResult(
