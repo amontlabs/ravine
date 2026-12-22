@@ -3,9 +3,9 @@
 //! login rules of `RavineLoginIsolation` (`checkpoints-taken-on-their-own`, "Protocol model").
 //!
 //! A guest runs ext4 with a journal on the disk: it writes files, renews a login token into a
-//! new block and frees the old one, quotes the token in a transcript, discards and zeroes blocks,
-//! commits its metadata through the journal and checkpoints it in place, and flushes. Its writes
-//! go through the hook, two in flight at most. The engine takes moments, flushes the disk, drops
+//! new block and frees the old one, quotes the token in a transcript and in a row of a database,
+//! cut by the end of a page, discards and zeroes blocks, commits its metadata through the journal
+//! and checkpoints it in place, and flushes. Its writes go through the hook, two in flight at most. The engine takes moments, flushes the disk, drops
 //! checkpoints, restores, forks and forks forks, one step at a time; the page cache writes single
 //! blocks of the disk and of the deltas out on its own (`WbLive`, `WbEnt`).
 //!
@@ -18,6 +18,8 @@
 //! - `fork_holds_no_login_of_main` and `fork_holds_its_source` for forks recorded made, and the
 //!   same for grandchildren (`ForkDiskClean`, `ForkIsolation`, `GrandchildDiskClean`,
 //!   `GrandchildIsolation`);
+//! - `fork_reads_mains_rows` for both: the fork's database and its log are the ones that hold main's
+//!   rows without the tokens;
 //! - `operations_succeed_without_faults`: with no fault, every moment is taken at the next flush,
 //!   and every restore, fork and drop succeeds (`*SucceedsIfNoFault`).
 //!
@@ -47,6 +49,10 @@ const token = "RAVINETOK-";
 const tokens = [_][]const u8{token};
 const login_ino = image.first_ino;
 const transcript_ino = image.first_ino + 1;
+const database_ino = image.first_ino + 2;
+const log_ino = image.first_ino + 3;
+const database_block = image.first_data + 2;
+const log_block = image.first_data + 3;
 const inflight_max = 2;
 
 pub const Law = enum {
@@ -55,6 +61,7 @@ pub const Law = enum {
     restore_swaps_only_after_its_save,
     fork_holds_no_login_of_main,
     fork_holds_its_source,
+    fork_reads_mains_rows,
     grandchild_holds_no_login_of_main,
     grandchild_holds_its_source,
     operations_succeed_without_faults,
@@ -72,7 +79,7 @@ pub const Violation = struct {
     }
 };
 
-pub const Fault = enum { none, no_fence, no_batch_wait, no_scrub, scrub_before_apply, grandchild_from_unmade, skip_crc };
+pub const Fault = enum { none, no_fence, no_batch_wait, no_scrub, scrub_before_apply, grandchild_from_unmade, skip_crc, database_as_bytes, log_not_sealed };
 
 fn plantedOf(f: Fault) Planted {
     return switch (f) {
@@ -83,6 +90,8 @@ fn plantedOf(f: Fault) Planted {
         .scrub_before_apply => .{ .scrub_before_apply = true },
         .grandchild_from_unmade => .{ .grandchild_from_unmade = true },
         .skip_crc => .{ .skip_crc = true },
+        .database_as_bytes => .{ .database_as_bytes = true },
+        .log_not_sealed => .{ .log_not_sealed = true },
     };
 }
 
@@ -92,6 +101,7 @@ fn catchers(f: Fault) []const Law {
         .none => &.{},
         .no_fence, .no_batch_wait, .skip_crc => &.{.checkpoints_read_back_as_taken},
         .no_scrub, .scrub_before_apply => &.{ .fork_holds_no_login_of_main, .grandchild_holds_no_login_of_main },
+        .database_as_bytes, .log_not_sealed => &.{.fork_reads_mains_rows},
         .grandchild_from_unmade => &.{ .grandchild_holds_no_login_of_main, .grandchild_holds_its_source },
     };
 }
@@ -101,6 +111,7 @@ const Action = enum {
     write_same_twice,
     renew,
     transcript,
+    commit_row,
     discard,
     zeroes,
     commit_meta,
@@ -196,6 +207,14 @@ const World = struct {
         try image.addEntry(w.logical, image.root_block, transcript_ino, "transcript.jsonl", 1);
         w.putToken(w.logical, w.login_block, 100);
         w.putToken(w.logical, w.transcript_block, 300);
+        for ([_]u32{ database_ino, log_ino }, [_]u64{ database_block, log_block }, [_]u64{ bs, Rows.log_size }, [_][]const u8{ "state.db", "state.db-wal" }) |ino, b, size, name| {
+            image.writeInode(w.logical, ino, 0x8180, size, 1, b, 1, 1);
+            image.setInodeUsed(w.logical, ino, true);
+            image.setBlockUsed(w.logical, b, true);
+            try image.addEntry(w.logical, image.root_block, ino, name, 1);
+        }
+        Rows.writeDatabase(blk(w.logical, database_block), false);
+        Rows.writeLog(blk(w.logical, log_block), 1, false);
         // The transcript's other name starts like a token and is none. What a longer name left after
         // it reads on as one, and a name removed further on was one.
         try image.addEntry(w.logical, image.root_block, transcript_ino, token ++ "a", 1);
@@ -290,6 +309,13 @@ const World = struct {
         w.prng.random().bytes(blk(w.want, w.transcript_block));
         w.putToken(w.want, w.transcript_block, 300);
         try w.queue(.write, w.transcript_block);
+    }
+
+    /// A commit in the database: its log starts anew over the one before, and the row it holds has
+    /// another token.
+    fn commitRow(w: *World) !void {
+        Rows.writeLog(blk(w.want, log_block), Rows.commitOf(blk(w.want, log_block)) + 1, false);
+        try w.queue(.write, log_block);
     }
 
     fn discard(w: *World, kind: Kind) !void {
@@ -624,6 +650,10 @@ const World = struct {
             };
             if (!std.mem.eql(u8, disk, want)) {
                 const at = std.mem.indexOfDiff(u8, disk, want) orelse 0;
+                if (at / bs == database_block or at / bs == log_block) {
+                    w.fail(.fork_reads_mains_rows, "byte {d} of fork {d}'s {s} is not as its source's rows without the tokens make it", .{ at % bs, f.id, if (at / bs == log_block) "log" else "database" });
+                    return;
+                }
                 w.fail(isolation, "fork {d}'s block {d} is not its source's", .{ f.id, at / bs });
                 return;
             }
@@ -667,6 +697,7 @@ const World = struct {
             .write_same_twice => try w.write(true),
             .renew => try w.renew(),
             .transcript => try w.transcript(),
+            .commit_row => try w.commitRow(),
             .discard => try w.discard(.discard),
             .zeroes => try w.discard(.write_zeroes),
             .commit_meta => try w.commitMeta(),
@@ -839,7 +870,8 @@ fn holdsLogin(disk: []const u8) bool {
 
 /// A fork's disk as the scrub's rules make it from `source`, written apart from the scrub: its
 /// journal's committed transactions replayed in place and the journal emptied, every block of the
-/// journal past its superblock zeroed, every token overwritten, every free block zeroed.
+/// journal past its superblock zeroed, every token overwritten, every free block zeroed, and the
+/// database and its log made again from their rows.
 fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
     const out = try a.dupe(u8, source);
     const jsb = out[image.journal_block * bs ..][0..bs];
@@ -896,8 +928,135 @@ fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
     for (0..disk_blocks) |b| {
         if (!image.blockUsed(out, b)) @memset(out[b * bs ..][0..bs], 0);
     }
+    Rows.writeDatabase(out[database_block * bs ..][0..bs], true);
+    // A crash can have left no log.
+    const last = Rows.commitOf(source[log_block * bs ..][0..bs]);
+    if (last > 0) Rows.writeLog(out[log_block * bs ..][0..bs], last, true);
     return out;
 }
+
+/// A SQLite database of one block, and its log of one more, made whole from their rows: as the guest
+/// writes them, or `clean`, as the scrub's rule leaves them. The database holds two rows, each with a
+/// token that lies over the end of the row's part in the table's page and the start of the page the
+/// row goes on in, and free pages with old text. The log's one commit changes the second row, and old
+/// frames stand behind it.
+const Rows = struct {
+    const page = 512;
+    const pages = bs / page;
+    /// A row's bytes, and those of them in the table's page (the file format, "B-tree Pages").
+    const row_len = 703;
+    const here = 195;
+    const frame = 24 + page;
+    const log_size = 32 + 4 * frame;
+    const Page = [page]u8;
+
+    fn put(b: []u8, at: usize, comptime T: type, v: T) void {
+        std.mem.writeInt(T, b[at..][0..@sizeOf(T)], v, .big);
+    }
+
+    /// A text with the token of row `n` as commit `commit` left it.
+    fn fill(out: []u8, n: u32, commit: u32, clean: bool, at: usize) void {
+        for (out, 0..) |*c, i| c.* = "the row says what was said "[(i + n + commit) % 27];
+        var buf: [40]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{s}v{d:0>4}-{x:0>8}", .{ token, commit % 10000, (commit *% 8 + n) *% 0x9E3779B1 }) catch unreachable;
+        if (clean) @memset(out[at..][0..text.len], 0) else @memcpy(out[at..][0..text.len], text);
+        out[at - 1] = ' ';
+        out[at + text.len] = ' ';
+    }
+
+    fn row(n: u32, commit: u32, clean: bool) [row_len]u8 {
+        var out: [row_len]u8 = undefined;
+        // One column: a text of 700 bytes.
+        out[0..3].* = .{ 3, 0x80 | (1413 >> 7), 1413 & 127 };
+        fill(out[3..], n, commit, clean, here - 3 - 12);
+        return out;
+    }
+
+    /// The table's page, with row 1 as the database was made and row 2 of `commit`.
+    fn table(commit: u32, clean: bool) Page {
+        var out: Page = @splat(0);
+        const cell = 3 + here + 4;
+        out[0] = 13;
+        put(&out, 3, u16, 2);
+        put(&out, 5, u16, page - 2 * cell);
+        for ([_]u32{ 1, 2 }, [_]u32{ 0, commit }) |n, c| {
+            const at = page - n * cell;
+            put(&out, 8 + 2 * (n - 1), u16, @intCast(at));
+            out[at..][0..3].* = .{ 0x80 | (row_len >> 7), row_len & 127, @intCast(n) };
+            const bytes = row(n, c, clean);
+            out[at + 3 ..][0..here].* = bytes[0..here].*;
+            put(&out, at + 3 + here, u32, 2 + n);
+        }
+        return out;
+    }
+
+    /// The page row `n` goes on in, the last of its chain.
+    fn further(n: u32, commit: u32, clean: bool) Page {
+        var out: Page = @splat(0);
+        const bytes = row(n, commit, clean);
+        out[4..].* = bytes[here..].*;
+        return out;
+    }
+
+    fn writeDatabase(out: *[bs]u8, clean: bool) void {
+        @memset(out, 0);
+        const schema = "tablemm\x02CREATE TABLE m(t)";
+        const cell = 2 + 6 + schema.len;
+        out[0..16].* = "SQLite format 3\x00".*;
+        put(out, 16, u16, page);
+        out[18..24].* = .{ 2, 2, 0, 64, 32, 32 };
+        // The change counter, the pages, the first free page and how many are free.
+        for ([_]u32{ 1, pages, 5, 4, 1, 4 }, 0..) |v, i| put(out, 24 + 4 * i, u32, v);
+        put(out, 56, u32, 1);
+        put(out, 92, u32, 1);
+        put(out, 96, u32, 3045000);
+        out[100] = 13;
+        put(out, 103, u16, 1);
+        put(out, 105, u16, page - cell);
+        put(out, 108, u16, page - cell);
+        out[page - cell ..][0..8].* = .{ 6 + schema.len, 1, 6, 23, 15, 15, 1, 47 };
+        out[page - cell + 8 ..][0..schema.len].* = schema.*;
+        out[page..][0..page].* = table(0, clean);
+        out[2 * page ..][0..page].* = further(1, 0, clean);
+        out[3 * page ..][0..page].* = further(2, 0, clean);
+        for ([_]u32{ 3, 6, 7, 8 }, 1..) |v, i| put(out, 4 * page + 4 * i, u32, v);
+        if (!clean) for (5..pages) |p| fill(out[p * page ..][0..page], 3, @intCast(p), false, 77);
+    }
+
+    fn writeLog(out: *[bs]u8, commit: u32, clean: bool) void {
+        @memset(out, 0);
+        var sum: [2]u32 = @splat(0);
+        for ([_]u32{ 0x377f0683, 3007000, page, commit, commit, 7 }, 0..) |v, i| put(out, 4 * i, u32, v);
+        add(&sum, out[0..24]);
+        for (sum, 0..) |v, i| put(out, 24 + 4 * i, u32, v);
+        for ([_]u32{ commit, commit - 1 }, 0..) |c, i| {
+            // The old frames' sums went on from others. Their pages are emptied, and their heads stay.
+            if (i == 1) sum = .{ c, 7 };
+            for ([_]Page{ table(c, clean and i == 0), further(2, c, clean and i == 0) }, [_]u32{ 2, 4 }, [_]u32{ 0, pages }, 0..) |bytes, p, end, k| {
+                const at = out[32 + (2 * i + k) * frame ..][0..frame];
+                for ([_]u32{ p, end, c, 7 }, 0..) |v, j| put(at, 4 * j, u32, v);
+                at[24..].* = bytes;
+                add(&sum, at[0..8]);
+                add(&sum, at[24..]);
+                for (sum, 0..) |v, j| put(at, 16 + 4 * j, u32, v);
+                if (i == 1 and clean) @memset(at[24..], 0);
+            }
+        }
+    }
+
+    /// The commit a log holds, or 0.
+    fn commitOf(b: *const [bs]u8) u32 {
+        return std.mem.readInt(u32, b[12..16], .big);
+    }
+
+    fn add(sum: *[2]u32, bytes: []const u8) void {
+        var i: usize = 0;
+        while (i < bytes.len) : (i += 8) {
+            sum[0] +%= std.mem.readInt(u32, bytes[i..][0..4], .big) +% sum[1];
+            sum[1] +%= std.mem.readInt(u32, bytes[i + 4 ..][0..4], .big) +% sum[0];
+        }
+    }
+};
 
 /// The scripted history: every case of the table, in an order that reaches them.
 const script = [_]Action{
@@ -922,47 +1081,51 @@ const script = [_]Action{
     .flush_batch,      .land,
     .submit,           .land,
     .guest_flush,
-    // Checkpoint 2, a renewal after it, a moment with a write in flight, checkpoint 3.
-         .moment,
-    .guest_flush,      .renew,
-    .transcript,       .commit_meta,
-    .submit,           .submit,
-    .moment,           .flush_batch,
-    .land,             .submit,
-    .submit,           .flush_batch,
-    .land,             .submit,
+    // A row with another token goes into the database's log.
+         .commit_row,
     .submit,           .flush_batch,
     .land,             .guest_flush,
-    .checkpoint_meta,  .submit,
+    // Checkpoint 2, a renewal after it, a moment with a write in flight, checkpoint 3.
+    .moment,           .guest_flush,
+    .renew,            .transcript,
+    .commit_meta,      .submit,
+    .submit,           .moment,
+    .flush_batch,      .land,
+    .submit,           .submit,
+    .flush_batch,      .land,
+    .submit,           .submit,
+    .flush_batch,      .land,
+    .guest_flush,      .checkpoint_meta,
+    .submit,           .submit,
+    .flush_batch,      .land,
     .submit,           .flush_batch,
     .land,             .submit,
     .flush_batch,      .land,
-    .submit,           .flush_batch,
-    .land,             .guest_flush,
+    .guest_flush,
     // A fork of an older checkpoint, a grandchild tried while it is half made, the fork
     // finished, then a grandchild of it.
-    .fork_start,       .fork_step,
-    .grandchild_start, .fork_step,
+         .fork_start,
+    .fork_step,        .grandchild_start,
     .fork_step,        .fork_step,
     .fork_step,        .fork_step,
-    .grandchild_start,
+    .fork_step,        .grandchild_start,
     // More writes, checkpoint 4, drops, a restore and writes after it.
-    .write,
-    .renew,            .commit_meta,
-    .submit,           .submit,
-    .flush_batch,      .land,
-    .submit,           .submit,
-    .flush_batch,      .land,
-    .moment,           .guest_flush,
-    .thin,             .thin,
-    .write,            .submit,
-    .flush_batch,      .land,
-    .restore,          .write,
+    .write,            .renew,
+    .commit_meta,      .submit,
+    .submit,           .flush_batch,
+    .land,             .submit,
     .submit,           .flush_batch,
     .land,             .moment,
-    .guest_flush,      .write,
+    .guest_flush,      .thin,
+    .thin,             .write,
     .submit,           .flush_batch,
-    .land,             .guest_flush,
+    .land,             .restore,
+    .write,            .submit,
+    .flush_batch,      .land,
+    .moment,           .guest_flush,
+    .write,            .submit,
+    .flush_batch,      .land,
+    .guest_flush,
 };
 
 const Outcome = struct { v: ?Violation, calls: u64 };
@@ -997,7 +1160,7 @@ fn randomAction(r: std.Random) Action {
         .{ .submit, 16 },   .{ .land, 12 },            .{ .flush_batch, 8 },    .{ .guest_flush, 4 },
         .{ .moment, 3 },    .{ .thin, 2 },             .{ .restore, 1 },        .{ .fork_start, 1 },
         .{ .fork_step, 4 }, .{ .grandchild_start, 1 }, .{ .writeback_live, 2 }, .{ .writeback_delta, 2 },
-        .{ .unpause, 2 },
+        .{ .unpause, 2 },   .{ .commit_row, 2 },
     };
     var total: u32 = 0;
     for (weighted) |x| total += x[1];
@@ -1350,7 +1513,7 @@ test "a few random histories keep every law" {
 }
 
 test "the planted faults the script reaches without a crash are caught" {
-    for ([_]Fault{ .no_scrub, .scrub_before_apply, .grandchild_from_unmade }) |p| {
+    for ([_]Fault{ .no_scrub, .scrub_before_apply, .grandchild_from_unmade, .database_as_bytes, .log_not_sealed }) |p| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const o = try runScript(arena.allocator(), p, 1, .{ null, null });

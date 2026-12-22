@@ -133,7 +133,7 @@ pub const Job = struct {
                 if (!store.planted.no_scrub) {
                     const h = try s.open(tmp);
                     defer s.close(h);
-                    try scrub_mod.scrubSaying(store.gpa, s, h, self.tokens, &self.where);
+                    try scrub_mod.scrubSaying(store.gpa, s, h, self.tokens, &self.where, store.planted);
                     if (self.log) |w| self.sayCut(w) catch |full| switch (full) {
                         // The line is cut where the writer's room ends.
                         error.WriteFailed => {},

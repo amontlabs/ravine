@@ -21,7 +21,7 @@ pub const span_max = 16384;
 /// text.
 pub const look = span_max + marker_max;
 /// The longest header or end line.
-const marker_max = 80;
+pub const marker_max = 80;
 /// The fewest characters of base64 that are a line of a key by themselves. A path or a name in
 /// source code that holds a capital, a small letter and a digit is not that long.
 const line_min = 40;
@@ -52,9 +52,11 @@ pub const Found = struct {
     changed: bool = false,
     /// A key was found of which one end is missing.
     cut: bool = false,
+    /// What changed is a private key's.
+    key: bool = false,
 
     pub fn with(a: Found, b: Found) Found {
-        return .{ .changed = a.changed or b.changed, .cut = a.cut or b.cut };
+        return .{ .changed = a.changed or b.changed, .cut = a.cut or b.cut, .key = a.key or b.key };
     }
 };
 
@@ -69,6 +71,37 @@ pub fn keyAt(b: []const u8, at: usize) bool {
     const header = markerEnd(b, at, begin_marker) orelse return false;
     const run = nextLine(b, header, b.len) orelse return false;
     return run.from - header <= mark_max;
+}
+
+/// What a marker says of the bytes around it when nothing uses them, as a page of a database that
+/// was freed.
+pub const Sign = union(enum) {
+    none,
+    /// The header or the end line of a private key.
+    key,
+    /// A header of any kind that reads on up to here: a private key's when a page cuts it there.
+    header_to: usize,
+};
+
+/// The next marker that starts in `b[from..starts]`, and what it says by itself.
+pub fn nextSign(b: []const u8, from: usize, starts: usize) ?struct { at: usize, sign: Sign } {
+    const at = nextMarker(b, from, starts) orelse return null;
+    if (markerEnd(b, at, begin_marker) != null or markerEnd(b, at, end_marker) != null) return .{ .at = at, .sign = .key };
+    if (!std.mem.startsWith(u8, b[at..], begin_marker)) return .{ .at = at, .sign = .none };
+    var to = at + begin_marker.len;
+    while (to < @min(b.len, at + marker_max) and labelChar(b[to])) to += 1;
+    // A label holds no five dashes: a header that has them ends there, and is of another kind.
+    if (std.mem.indexOf(u8, b[at + begin_marker.len .. to], "-----") != null) return .{ .at = at, .sign = .none };
+    return .{ .at = at, .sign = .{ .header_to = to } };
+}
+
+/// Whether the rest of a private key's header stands at `at`, where a page of a database goes on with
+/// one that was cut in its label or before.
+pub fn restAt(b: []const u8, at: usize) bool {
+    const line = b[@min(at, b.len)..@min(at + marker_max, b.len)];
+    const t = std.mem.indexOf(u8, line, tail) orelse return false;
+    for (line[0..t]) |c| if (!labelChar(c)) return false;
+    return true;
 }
 
 /// Erases every private key whose header or end line starts in `window[first..starts]`, where
@@ -158,7 +191,7 @@ fn eraseLines(window: []u8, text: Text, header: ?Span, end_line: ?Span, dirty: [
     const changed = from_header > 0 or from_end < n;
     // A key for tests, whose lines all go, is no part of one.
     const whole = text.tail and (text.head or (text.other and from_end == 0));
-    return .{ .changed = changed, .cut = changed and !whole };
+    return .{ .changed = changed, .cut = changed and !whole, .key = changed };
 }
 
 /// The runs of a text that may be a key's lines.
@@ -323,11 +356,16 @@ fn markerEnd(window: []const u8, at: usize, marker: []const u8) ?usize {
     if (!std.mem.startsWith(u8, line, marker)) return null;
     const t = std.mem.indexOfPos(u8, line, marker.len, tail) orelse return null;
     if (std.mem.indexOf(u8, line[marker.len..t], "-----") != null) return null;
-    for (line[marker.len..t]) |c| switch (c) {
-        'A'...'Z', '0'...'9', ' ', '-' => {},
-        else => return null,
-    };
+    for (line[marker.len..t]) |c| if (!labelChar(c)) return null;
     return at + t + tail.len;
+}
+
+/// Whether `c` can stand in the label of a header or an end line.
+fn labelChar(c: u8) bool {
+    return switch (c) {
+        'A'...'Z', '0'...'9', ' ', '-' => true,
+        else => false,
+    };
 }
 
 /// Where the text after the header at `at` stops, which ends at `header`: at a byte that is no

@@ -60,11 +60,11 @@ pub const Where = files.Where;
 
 pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8) Error!void {
     var where: Where = .{};
-    return scrubSaying(gpa, s, h, tokens, &where);
+    return scrubSaying(gpa, s, h, tokens, &where, .{});
 }
 
 /// Scrubs the disk; `where` holds what the scrub was at when it fails.
-pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8, where: *Where) Error!void {
+pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8, where: *Where, planted: @import("delta.zig").Planted) Error!void {
     where.enter(.filesystem);
     for (tokens) |t| if (t.len == 0 or t.len > prefix_max) return error.Journal;
     const size = try s.size(h);
@@ -94,6 +94,7 @@ pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, token
     }
     var counter: files.Counter = .{ .from = dr.reader() };
     var fs = try files.Fs.init(gpa, s, h, &geo, &counter, b0[1024..2048], where);
+    fs.planted = planted;
     defer fs.deinit();
     // The orphan list first: the removals put more files on it.
     where.enter(.open_deleted_files);
@@ -479,6 +480,7 @@ test {
     _ = @import("scrub_links_test.zig");
     _ = @import("scrub_names_test.zig");
     _ = @import("scrub_pem_test.zig");
+    _ = @import("scrub_sqlite_test.zig");
 }
 const image = @import("image.zig");
 
