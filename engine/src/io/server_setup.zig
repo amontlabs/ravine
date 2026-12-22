@@ -578,6 +578,13 @@ pub const install_script: []const u8 =
     \\  LIB_EXISTED=0
     \\  if [ -d "$LIB" ]; then LIB_EXISTED=1; fi
     \\  mkdir -p "$LIB" || exit 1
+    \\  # The directories of an install end with its process id: one that is no more left them.
+    \\  clear_left() {
+    \\    for left in "$LIB/$1"*; do
+    \\      if [ -d "$left" ] && ! kill -0 "${left##*-}" 2>/dev/null; then rm -rf "$left"; fi
+    \\    done
+    \\  }
+    \\  clear_left .staging-
     \\  STAGE="$LIB/.staging-$VER-$$"
     \\  rm -rf "$STAGE"
     \\  mkdir -m 0700 "$STAGE" || exit 1
@@ -680,6 +687,7 @@ pub const install_script: []const u8 =
     \\    exit 1
     \\  fi
     \\  if [ -n "$OLD" ]; then rm -rf "$OLD"; fi
+    \\  clear_left .old-
     \\  mkdir -p "$HOME_CLEAN/.local/bin" || exit 1
     \\  if [ -d "$BIN" ] && [ ! -L "$BIN" ]; then
     \\    printf 'RAVINE_ERR file_in_way\n'
@@ -2209,6 +2217,30 @@ test "an uninstall whose service cannot be stopped removes nothing and says it f
     defer again.deinit(testing.allocator);
     try testing.expectEqual(UninstallOutcome.ok, again.outcome);
     try rig.expectNone(unit_path);
+}
+
+test "what an install cut short left on the server is removed by the next one, and not what a running one uses" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    // A process that has ended, and this one.
+    const gone = proc.forkChild();
+    if (gone == 0) c._exit(0);
+    _ = proc.wait(gone);
+    var stage_buf: [96]u8 = undefined;
+    const stage = try std.fmt.bufPrint(&stage_buf, lib_path ++ "/.staging-0.1.0-{d}", .{gone});
+    var old_buf: [96]u8 = undefined;
+    const old = try std.fmt.bufPrint(&old_buf, lib_path ++ "/.old-0.1.0-{d}", .{gone});
+    var live_buf: [96]u8 = undefined;
+    const live = try std.fmt.bufPrint(&live_buf, lib_path ++ "/.staging-0.3.0-{d}", .{c.getpid()});
+    for ([_][]const u8{ stage, old, live }) |dir| try rig.write(dir, "ravine", "part");
+    var res = try rig.install(testing.allocator);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, res.outcome);
+    try rig.expectNone(stage);
+    try rig.expectNone(old);
+    var file_buf: [128]u8 = undefined;
+    try rig.expectFile(try std.fmt.bufPrint(&file_buf, "{s}/ravine", .{live}), "part");
 }
 
 test "uninstallServer waits for a service for as long as systemd gives it to stop, and no longer than its own limit" {
