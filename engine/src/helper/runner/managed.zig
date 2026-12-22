@@ -193,7 +193,8 @@ pub const Runner = struct {
     helper: daemon.Helper,
     held: ?daemon.lock.Lock = null,
     /// Every command but those of the disk, and the supervisor's tick, under it. Its holder never
-    /// waits for `disk_mutex`, the write hook's lock or `bridge_mutex`, which the guest's disk keeps.
+    /// waits for `disk_mutex`, the write hook's lock or `bridge_mutex`, which the guest's disk keeps,
+    /// nor for a thread that waits for one of them.
     mutex: sys.Mutex = .{},
     /// The last of the hook's faults told to the engine and the record. Under `mutex`.
     faults_told: u32 = 0,
@@ -212,6 +213,7 @@ pub const Runner = struct {
     matcher: ?*matcher_mod.Matcher = null,
     bridge: ring_matcher.Bridge = undefined,
     bridge_ready: bool = false,
+    /// Let go by `letBridgeGo` alone.
     bridge_mutex: sys.Mutex = .{},
     /// The observer said a gap since the rings were last drained for one.
     gap_undrained: std.atomic.Value(bool) = .init(false),
@@ -404,7 +406,7 @@ pub const Runner = struct {
     fn onDiskEvent(ctx: *anyopaque, ev: observer.Event) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         r.bridge_mutex.lock();
-        defer r.bridge_mutex.unlock();
+        defer r.letBridgeGo();
         if (r.link) |l| l.diskEvent(ev, r.obs);
         r.bridge.onDiskEvent(ev);
         switch (ev) {
@@ -428,26 +430,54 @@ pub const Runner = struct {
         if (r.gap_undrained.swap(false, .acq_rel)) r.drain();
     }
 
-    fn onBoundaryConnection(ctx: *anyopaque, conn: matcher_mod.types.Connection, line_n: u64) void {
+    /// Every thread that has `bridge_mutex` lets it go here: a connection recorded meanwhile found
+    /// it taken, and left its fact to whoever had it.
+    pub fn letBridgeGo(r: *Runner) void {
+        while (true) {
+            r.takeConnections();
+            r.bridge_mutex.unlock();
+            // One recorded since then finds it free, or is seen here: both look under the link's lock.
+            const l = r.link orelse return;
+            if (l.connectionsWaiting() == 0 or !r.bridge_mutex.tryLock()) return;
+        }
+    }
+
+    /// How many connections may wait for whoever has the bridge before their threads wait for it.
+    const connections_wait_max = 1024;
+
+    /// The boundary recorded a connection, on that connection's thread: a policy that cut it waits
+    /// for the thread to end, so it does not wait for what the guest's disk holds.
+    fn onBoundaryConnection(ctx: *anyopaque) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.bridge_ready) return;
-        r.bridge_mutex.lock();
-        defer r.bridge_mutex.unlock();
-        const m = r.matcher orelse return;
-        m.connection(m.count(), r.bridge.next, line_n, conn) catch |err| switch (err) {
-            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
-                r.undecided += 1;
-                return;
-            },
-        };
-        r.noteOpinions();
+        const l = r.link orelse return;
+        if (l.connectionsWaiting() > connections_wait_max) {
+            r.bridge_mutex.lock();
+        } else if (!r.bridge_mutex.tryLock()) return;
+        r.letBridgeGo();
+    }
+
+    /// The matcher hears the connections that wait for it, and decides once for all. Under
+    /// `bridge_mutex`.
+    fn takeConnections(r: *Runner) void {
+        const l = r.link orelse return;
+        var heard = false;
+        while (l.nextConnection()) |ev| {
+            const m = r.matcher orelse continue;
+            if (m.connection(m.count(), r.bridge.next, ev.line_n, ev.conn)) |_| {
+                heard = true;
+            } else |err| switch (err) {
+                error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => r.undecided += 1,
+            }
+        }
+        if (heard) r.noteOpinions();
     }
 
     /// Registers a one-time run launch token with the matcher's process tracker (`B15`).
     pub fn registerLaunch(r: *Runner, run_id: u32, name: []const u8, token: []const u8) control.Reply {
         if (!r.bridge_ready) return refused;
         r.bridge_mutex.lock();
-        defer r.bridge_mutex.unlock();
+        defer r.letBridgeGo();
         const m = r.matcher orelse return refused;
         m.procs.launch(run_id, name, token) catch |err| switch (err) {
             error.TooMany, error.TooLong, error.UnknownCount, error.AlreadyDecided => return refused,
@@ -643,7 +673,7 @@ pub const Runner = struct {
             r.bridge_mutex.lock();
             r.region = null;
             r.reader = null;
-            r.bridge_mutex.unlock();
+            r.letBridgeGo();
         }
         r.stopping.store(true, .release);
         r.mutex.lock();
@@ -705,7 +735,7 @@ pub const Runner = struct {
         r.bridge_mutex.lock();
         r.region = null;
         r.reader = null;
-        r.bridge_mutex.unlock();
+        r.letBridgeGo();
         if (r.ring_alias) |a| ring_map.unmap(a);
         r.ring_alias = null;
         if (r.signals_caught) process.releaseStopSignals();
@@ -843,7 +873,7 @@ pub const Runner = struct {
     fn lastOpinions(r: *Runner) void {
         if (!r.bridge_ready) return;
         r.bridge_mutex.lock();
-        defer r.bridge_mutex.unlock();
+        defer r.letBridgeGo();
         // The rings are read from the helper's own mapping, which stays until the end; with none,
         // only when the machine never ran, as `run` drops them when libkrun's loop ends.
         r.drainRingsLocked();
@@ -858,7 +888,7 @@ pub const Runner = struct {
 
     fn drain(r: *Runner) void {
         r.bridge_mutex.lock();
-        defer r.bridge_mutex.unlock();
+        defer r.letBridgeGo();
         r.drainLocked();
     }
 
@@ -1375,7 +1405,7 @@ pub const Runner = struct {
         r.net.endHolds();
         // Another thread that has the bridge drains the rings itself, or their loop does next.
         if (r.bridge_mutex.tryLock()) {
-            defer r.bridge_mutex.unlock();
+            defer r.letBridgeGo();
             r.drainLocked();
         }
         return .ok;
@@ -1431,7 +1461,7 @@ pub const Runner = struct {
         if (std.mem.indexOfScalar(u64, taken, id) == null) return failed;
         r.drain();
         r.bridge_mutex.lock();
-        defer r.bridge_mutex.unlock();
+        defer r.letBridgeGo();
         r.bridge.flushFacts();
         const m = r.matcher orelse return failed;
         const next = r.bridge.kernelNext();

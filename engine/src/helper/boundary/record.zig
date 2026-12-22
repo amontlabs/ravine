@@ -13,10 +13,13 @@ const escaped = @import("escaped.zig");
 const c = std.c;
 
 /// Takes each line the record writes, under its lock, its secrets' values already replaced. It
-/// never waits: every connection's thread writes through the same lock.
+/// never waits: every connection's thread writes through the same lock, and a new policy takes it.
 pub const LineHook = struct {
     ctx: *anyopaque,
     line_fn: *const fn (ctx: *anyopaque, line: []const u8) void,
+    /// Called on the same thread once the lock is let go: for what a line leads to and may take
+    /// time. Another thread's lines may come in between.
+    after_fn: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// Largest line `Record.write` will allocate on the heap when a formatted line outgrows its 8 KiB
@@ -98,6 +101,12 @@ pub const Record = struct {
 
     /// Searches `line` and writes it, or a `gap` line in its place. Returns what `put` does.
     fn emit(r: *Record, ms: i64, line: Line) bool {
+        const whole = r.emitLocked(ms, line);
+        if (r.on_line) |hook| if (hook.after_fn) |after| after(hook.ctx);
+        return whole;
+    }
+
+    fn emitLocked(r: *Record, ms: i64, line: Line) bool {
         // Under the lock: the sets are changed, and the older one freed, only under it.
         _ = c.pthread_mutex_lock(&r.mutex);
         defer _ = c.pthread_mutex_unlock(&r.mutex);
@@ -200,6 +209,40 @@ fn wholeUtf8(bytes: []const u8) usize {
         return if (at + want > bytes.len) at else bytes.len;
     }
     return bytes.len;
+}
+
+test "what a line leads to runs once the record's lock is let go" {
+    const After = struct {
+        record: ?*Record = null,
+        in_line: bool = true,
+        calls: u32 = 0,
+        calls_free: u32 = 0,
+
+        fn lockFree(r: *Record) bool {
+            if (c.pthread_mutex_trylock(&r.mutex) != .SUCCESS) return false;
+            _ = c.pthread_mutex_unlock(&r.mutex);
+            return true;
+        }
+
+        fn line(ctx: *anyopaque, _: []const u8) void {
+            const a: *@This() = @ptrCast(@alignCast(ctx));
+            a.in_line = lockFree(a.record orelse return);
+        }
+
+        fn done(ctx: *anyopaque) void {
+            const a: *@This() = @ptrCast(@alignCast(ctx));
+            a.calls += 1;
+            a.calls_free += @intFromBool(lockFree(a.record orelse return));
+        }
+    };
+    var a: After = .{};
+    var r: Record = .{ .fd = -1, .gpa = std.testing.allocator, .computer = "c" };
+    a.record = &r;
+    r.on_line = .{ .ctx = &a, .line_fn = After.line, .after_fn = After.done };
+    r.write("\"kind\":\"x\"", .{});
+    try std.testing.expect(!a.in_line);
+    try std.testing.expectEqual(@as(u32, 1), a.calls);
+    try std.testing.expectEqual(@as(u32, 1), a.calls_free);
 }
 
 test "a string's quotes, backslashes and line breaks are escaped" {

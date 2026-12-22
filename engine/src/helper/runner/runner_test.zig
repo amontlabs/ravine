@@ -2728,6 +2728,9 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
     // Feed a boundary connection line through the real LineHook into Matcher.connection.
     const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
     hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
+    // As the record does once it let its lock go.
+    const after = hook.after_fn orelse return error.TestUnexpectedResult;
+    after(hook.ctx);
     try testing.expectEqual(@as(u32, 1), m.fact_len);
     switch (m.facts[0].body) {
         .connection => |conn| {
@@ -3018,5 +3021,85 @@ test "a fault told as the computer was resumed is not told again when it is paus
     run.r.mutex.lock();
     run.r.mutex.unlock();
     try testing.expectEqual(line + 2, link.snapshot(.disk_tap).next_n);
+    try run.stop();
+}
+
+test "a policy and a connection's own thread wait for nothing the guest's disk holds, and the matcher hears connections in the order of their lines" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    const Lines = struct {
+        fn write(record: *@import("boundary").record.Record, done: *std.atomic.Value(bool)) void {
+            for (1..4) |id| record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":1,\"received\":2", .{id});
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const first = link.snapshot(.boundary).next_n;
+    // The disk's worker says one event after another, and has the bridge.
+    run.r.bridge_mutex.lock();
+    const writer = std.Thread.spawn(.{}, Lines.write, .{ shared.record, &done }) catch |err| {
+        run.r.letBridgeGo();
+        return err;
+    };
+    const said = said: {
+        defer writer.join();
+        defer run.r.letBridgeGo();
+        for (0..2000) |_| {
+            if (link.snapshot(.boundary).next_n > first) break;
+            sys.sleepMs(5);
+        }
+        // The boundary takes a policy only once no line is searched with the values before it.
+        const reply = ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } });
+        for (0..200) |_| {
+            if (done.load(.acquire)) break;
+            sys.sleepMs(5);
+        }
+        try testing.expectEqual(@as(u32, 0), m.fact_len);
+        break :said .{ .reply = reply, .done = done.load(.acquire) };
+    };
+    try expectOk(try said.reply);
+    try testing.expect(said.done);
+    try testing.expectEqual(@as(u32, 3), m.fact_len);
+    for (m.facts[0..3], first..) |f, line| try testing.expectEqual(line, f.line);
+    try run.stop();
+}
+
+test "a connection recorded while another thread lets the matcher go is heard, with nobody else to come" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const Line = struct {
+        fn write(record: *@import("boundary").record.Record) void {
+            record.write("\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":1,\"received\":2", .{});
+        }
+    };
+    const rounds = 400;
+    for (0..rounds) |n| {
+        // One waits already: whoever lets the matcher go hears it and decides, and a second comes
+        // at any point of that.
+        run.r.bridge_mutex.lock();
+        Line.write(shared.record);
+        const other = std.Thread.spawn(.{}, Line.write, .{shared.record}) catch |err| {
+            run.r.letBridgeGo();
+            return err;
+        };
+        for (0..n % 40 * 50) |_| std.atomic.spinLoopHint();
+        run.r.letBridgeGo();
+        other.join();
+        try testing.expectEqual(@as(usize, 0), link.connectionsWaiting());
+    }
+    try testing.expectEqual(@as(u32, 2 * rounds), m.fact_len);
+    for (m.facts[1..m.fact_len], m.facts[0 .. m.fact_len - 1]) |f, before| try testing.expect(f.line > before.line);
     try run.stop();
 }
