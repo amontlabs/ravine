@@ -551,14 +551,28 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };
         try core.apply(out, &in, &outputs);
-        // A slot holds only an input that changed the state; one that changes nothing now is not
-        // the input that was written.
-        if (!outputs.changed or out.last_input != slot.input) return error.LogDamaged;
+        // A slot holds only an input that changed the state. A report may have changed no more than
+        // its own number for the build that wrote it, and nothing for this one; any other input
+        // that changes nothing now is not the input that was written.
+        if (!outputs.changed) {
+            if (!isReport(&body)) return error.LogDamaged;
+            out.last_input = slot.input;
+        }
+        if (out.last_input != slot.input) return error.LogDamaged;
         result.applied += 1;
     }
     for (slots[stop..]) |later| try checkLeftOver(later, out.history, saved.save);
     if (!invariants.stateHolds(out)) return error.StateDamaged;
     return result;
+}
+
+/// Whether `body` is what a driver reports: its answer to an effect, or what it saw unasked. What
+/// one tells the core that it holds already is for each build to say.
+fn isReport(body: *const input.Body) bool {
+    return switch (body.*) {
+        .driver, .observation => true,
+        .register, .request, .clock, .extension_part => false,
+    };
 }
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot

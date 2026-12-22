@@ -998,6 +998,50 @@ test "a saved state and its log replay to the same state, over the slots of olde
     try testing.expectError(error.LogDamaged, codec.replay(.none, back, save2, &wrong_number));
 }
 
+test "a report an older build logged and this one takes as nothing new replays, numbered as it was" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save = try testing.allocator.dupe(u8, try codec.encodeState(h.state, 1, saved_buf));
+    defer testing.allocator.free(save);
+
+    // Builds up to 0.1.0-preview.1 logged a request told again at the same awake time, and one
+    // told to a full ask, as inputs of their own; this one changes nothing on either. An answer
+    // to an effect they asked again and this one ended finds nothing of it.
+    const told = try heldOf(m.base, gen, 1, "api.example.com", 0, 1);
+    const late: input.Raw = .{ .driver = .{ .op = ids.make(ids.OperationId, h.state.next.operation - 1), .effect = ids.make(ids.EffectId, h.state.next.effect - 1), .outcome = .ok } };
+    var log: Log = .{};
+    try log.write(&h, 1, told);
+    for ([_]input.Raw{ told, late }) |again| {
+        const before = h.digest();
+        const number = h.state.last_input;
+        try h.run(again);
+        try testing.expect(!h.out.changed);
+        try testing.expectEqualSlices(u8, &before, &h.digest());
+        h.state.last_input = number + 1;
+        const in = try input.validate(&again);
+        log.used[log.len] = try codec.encodeSlot(.{ .input = number + 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &log.slots[log.len]);
+        log.len += 1;
+    }
+    try log.write(&h, 1, try heldOf(m.base, gen, 2, "api.example.com", 0, 1));
+    const r = try codec.replay(.none, back, save, log.view());
+    try testing.expectEqual(@as(usize, 4), r.applied);
+    try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
+
+    // The clock is logged only when it moves something: a tick that does not is damage.
+    log.len = 1;
+    const tick: input.Body = .{ .clock = .{ .awake_ns = 0 } };
+    log.used[1] = try codec.encodeSlot(.{ .input = h.state.last_input - 2, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &tick, &log.slots[1]);
+    log.len = 2;
+    try testing.expectError(error.LogDamaged, codec.replay(.none, back, save, log.view()));
+}
+
 test "a slot or a state of another format is refused by name, and damage is never read as one" {
     var h = try Harness.init();
     defer h.deinit();
