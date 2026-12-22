@@ -1057,7 +1057,7 @@ fn caseCheckpointAndFork(slot: usize) !void {
     var log_buf: sys.PathBuf = undefined;
     const said = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&log_buf, "{s}/helper.log", .{w.dir()}), 1 << 20);
     defer testing.allocator.free(said);
-    try testing.expectEqualStrings("fork 5 was not made: removing the logins, reading the filesystem's layout: NotExt4\n", said);
+    try testing.expectEqualStrings("fork 5 was not made: removing the logins: reading the filesystem's layout: NotExt4\n", said);
     try run.stop();
 }
 

@@ -82,24 +82,19 @@ pub const Error = io_mod.Error || ext4.Error || error{
     Checksum,
 };
 
-/// What the scrub was at, for the line that says why it refused a disk: a path or an inode of the
-/// image, never what a file or a link holds.
+/// What the scrub was at, for the line that says why it refused a disk: words of Ravine's own and an
+/// inode of the image. The names on the disk are the guest's and may hold a login: none is kept
+/// here.
 pub const Where = struct {
     pub const Step = enum { filesystem, journal, open_deleted_files, logins, files, free_blocks, whole_disk };
 
-    /// The longest path the scrub looks up: a home of the longest name, and a login file in it.
-    const path_max = 320;
-
     step: Step = .filesystem,
-    /// The path of a login, a host key or the folder of either, as the scrub looks it up.
-    path_buf: [path_max]u8 = undefined,
-    path_len: usize = 0,
+    look: ?Look = null,
     /// The inode read last on the way: of the image, 0 for none.
     ino: u32 = 0,
 
-    fn at(w: *Where, path: []const u8) void {
-        w.path_len = @min(path.len, w.path_buf.len);
-        @memcpy(w.path_buf[0..w.path_len], path[0..w.path_len]);
+    fn at(w: *Where, look: Look) void {
+        w.look = look;
         w.ino = root_ino;
     }
 
@@ -107,8 +102,7 @@ pub const Where = struct {
         w.* = .{ .step = step };
     }
 
-    /// Says where the scrub was. The path may hold a name of the guest's: what is not printable
-    /// ASCII in it is escaped, so that it stays one line.
+    /// Says where the scrub was.
     pub fn write(w: *const Where, out: *std.Io.Writer) std.Io.Writer.Error!void {
         try out.writeAll(switch (w.step) {
             .filesystem => "reading the filesystem's layout",
@@ -119,22 +113,39 @@ pub const Where = struct {
             .free_blocks => "emptying the free blocks",
             .whole_disk => "reading the whole disk for tokens and keys",
         });
-        if (w.path_len > 0) {
-            try out.writeAll(" at ");
-            for (w.path_buf[0..w.path_len]) |b| {
-                if (std.ascii.isPrint(b) and b != '\\') try out.writeByte(b) else try out.print("\\x{x:0>2}", .{b});
-            }
-        }
+        if (w.look) |look| switch (look) {
+            .host_keys => try out.writeAll(", the host keys in /etc/ssh"),
+            .homes => try out.writeAll(", the homes in /home"),
+            .of_root => |login| try out.print(", {s} of root", .{login.path()}),
+            .of_home => |login| try out.print(", {s} in a home", .{login.path()}),
+        };
         if (w.ino != 0) try out.print(", inode {d}", .{w.ino});
     }
 };
 
 /// The login files of the agents Ravine knows, under a home.
-const login_files = [_][]const u8{
-    ".codex/auth.json",
-    ".claude/.credentials.json",
-    ".claude.json",
-    ".gemini/oauth_creds.json",
+const Login = enum {
+    codex,
+    claude_credentials,
+    claude,
+    gemini,
+
+    fn path(login: Login) []const u8 {
+        return switch (login) {
+            .codex => ".codex/auth.json",
+            .claude_credentials => ".claude/.credentials.json",
+            .claude => ".claude.json",
+            .gemini => ".gemini/oauth_creds.json",
+        };
+    }
+};
+
+/// What a path of the scrub is looked up for.
+const Look = union(enum) {
+    host_keys,
+    homes,
+    of_root: Login,
+    of_home: Login,
 };
 
 pub const Fs = struct {
@@ -308,8 +319,8 @@ pub const Fs = struct {
     /// name a file, a file has a part or a slash after it, or more than `links_max` links lie on
     /// it. What cannot be read is an error, and so is anything on the path itself, no link
     /// followed yet, that is neither a directory, a file nor a link where a directory should be.
-    fn resolve(self: *Fs, path: []const u8) Error!?Place {
-        self.where.at(path);
+    fn resolve(self: *Fs, path: []const u8, look: Look) Error!?Place {
+        self.where.at(look);
         // What is left of the path to look up, and the directories it went through, the root first.
         var rest = try self.gpa.dupe(u8, path);
         defer self.gpa.free(rest);
@@ -499,14 +510,14 @@ pub const Fs = struct {
         // Names first, then the removals: a removal rewrites the block being read.
         var keys: NameList = .{ .gpa = self.gpa, .max = host_keys_max, .wanted = isHostKey };
         defer keys.deinit();
-        try self.list("/etc/ssh/", &keys);
-        for (keys.names.items) |*key| try self.removeAt(&.{ "/etc/ssh/", key.slice() });
-        for (login_files) |login| try self.removeAt(&.{ "/root/", login });
+        try self.list("/etc/ssh/", .host_keys, &keys);
+        for (keys.names.items) |*key| try self.removeAt(&.{ "/etc/ssh/", key.slice() }, .host_keys);
+        for (std.enums.values(Login)) |login| try self.removeAt(&.{ "/root/", login.path() }, .{ .of_root = login });
         var homes: NameList = .{ .gpa = self.gpa, .max = homes_max };
         defer homes.deinit();
-        try self.list("/home/", &homes);
+        try self.list("/home/", .homes, &homes);
         for (homes.names.items) |*home| {
-            for (login_files) |login| try self.removeAt(&.{ "/home/", home.slice(), "/", login });
+            for (std.enums.values(Login)) |login| try self.removeAt(&.{ "/home/", home.slice(), "/", login.path() }, .{ .of_home = login });
         }
     }
 
@@ -550,16 +561,16 @@ pub const Fs = struct {
 
     /// The names in the directory `path`, which ends with a slash, leads to: none when it leads to
     /// none.
-    fn list(self: *Fs, path: []const u8, out: *NameList) Error!void {
-        const place = try self.resolve(path) orelse return;
+    fn list(self: *Fs, path: []const u8, look: Look, out: *NameList) Error!void {
+        const place = try self.resolve(path, look) orelse return;
         try self.entries(place.ino, out, NameList.visit);
     }
 
     /// Removes the file the path of `parts` leads to, if it leads to one.
-    fn removeAt(self: *Fs, parts: []const []const u8) Error!void {
+    fn removeAt(self: *Fs, parts: []const []const u8, look: Look) Error!void {
         const path = try std.mem.concat(self.gpa, u8, parts);
         defer self.gpa.free(path);
-        const place = try self.resolve(path) orelse return;
+        const place = try self.resolve(path, look) orelse return;
         if (place.name_len > 0) try self.remove(place.dir, place.ino, place.name());
     }
 

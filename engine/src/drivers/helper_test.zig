@@ -1541,7 +1541,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             var log_buf: sys.PathBuf = undefined;
             const said = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
             defer testing.allocator.free(said);
-            try testing.expect(holds(said, "fork 4 was not made: removing the logins, reading the filesystem's layout: NotExt4\n"));
+            try testing.expect(holds(said, "fork 4 was not made: removing the logins: reading the filesystem's layout: NotExt4\n"));
             try testing.expect(holds(text, "\nHost main\n"));
         }
 

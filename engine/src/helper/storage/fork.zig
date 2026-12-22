@@ -80,38 +80,21 @@ pub const Job = struct {
 
     /// Says that the fork was not made, at which step, and for a scrub what of the disk it was at.
     fn say(self: *const Job, w: *std.Io.Writer, err: Error) std.Io.Writer.Error!void {
-        try w.print("fork {d} was not made: {s}", .{ self.id, switch (self.step) {
+        try w.print("fork {d} was not made: {s}: ", .{ self.id, switch (self.step) {
             .clone => "cloning the disk",
             .apply => "laying the checkpoint over the disk",
-            .scrub => "removing the logins, ",
+            .scrub => "removing the logins",
             .sync => "flushing the disk",
             .rename => "naming the disk",
             .made => "after it was made",
         } });
         switch (self.step) {
-            .scrub => try self.where.write(w),
-            .clone, .apply, .sync, .rename, .made => {},
+            .scrub => {
+                try self.where.write(w);
+                try w.print(": {s}\n", .{scrubReason(err)});
+            },
+            .clone, .apply, .sync, .rename, .made => try w.print("{s}\n", .{reason(err)}),
         }
-        try w.print(": {s}\n", .{reason(err)});
-    }
-
-    /// Why a step failed, in words where the name of the error does not say it.
-    fn reason(err: Error) []const u8 {
-        return switch (err) {
-            error.NoSpace => "the volume is full",
-            error.Dirent => "a folder or a link that cannot be read, or something that is neither where a folder should be",
-            error.TooMany => "more entries than Ravine reads",
-            error.Links => "links that lead through more folders than Ravine reads",
-            error.Extent => "the blocks of a file cannot be read",
-            error.Inode => "a name that leads to no file",
-            error.Unreadable => "a block cannot be read",
-            error.Checksum => "a wrong checksum",
-            error.Pem => "a private key that starts and never ends",
-            error.Orphans => "a broken list of deleted files",
-            error.Journal => "a journal that cannot be replayed",
-            error.Feature => "a feature of ext4 that Ravine does not read",
-            else => |e| @errorName(e),
-        };
     }
 
     fn runStep(self: *Job, store: *delta.Store) Error!void {
@@ -178,6 +161,33 @@ pub const Job = struct {
     }
 };
 
+/// Why a step failed, in words where the name of the error does not say it.
+fn reason(err: Error) []const u8 {
+    return switch (err) {
+        error.NoSpace => "the volume is full",
+        error.TooMany => "the folder holds as many forks or checkpoints as Ravine keeps of one computer",
+        else => |e| @errorName(e),
+    };
+}
+
+/// Why the scrub refused the disk.
+fn scrubReason(err: Error) []const u8 {
+    return switch (err) {
+        error.Dirent => "a folder or a link that cannot be read, or something that is neither where a folder should be",
+        error.TooMany => "more entries than Ravine reads",
+        error.Links => "links that lead through more folders than Ravine reads",
+        error.Extent => "the blocks of a file cannot be read",
+        error.Inode => "a name that leads to no file",
+        error.Unreadable => "a block cannot be read",
+        error.Checksum => "a wrong checksum",
+        error.Pem => "a private key that starts and never ends",
+        error.Orphans => "a broken list of deleted files",
+        error.Journal => "a journal that cannot be replayed",
+        error.Feature => "a feature of ext4 that Ravine does not read",
+        else => |e| reason(e),
+    };
+}
+
 /// Refuses a fork more than the folder holds, which would keep the store from listing it: every
 /// fork's file counts, made or being made.
 fn roomForOne(s: StorageIo) Error!void {
@@ -209,10 +219,16 @@ fn clone(store: *delta.Store, source: Source, tmp: []const u8) Error!void {
 /// The longest line a fork that is not made says of itself.
 pub const log_line_max = 2048;
 
-/// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once. A step that fails says
-/// so in `log`, a line that holds nothing of a file's bytes.
+/// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once. When it is not made, a
+/// line in `log` says why, with nothing in it of the disk's text.
 pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, log: *std.Io.Writer) Error!void {
-    var job = try Job.start(store, source, id, tokens);
+    var job = Job.start(store, source, id, tokens) catch |err| {
+        log.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
+            // The line is cut where the writer's room ends.
+            error.WriteFailed => {},
+        };
+        return err;
+    };
     job.log = log;
     for (0..std.enums.values(Step).len) |_| {
         if (job.isMade()) return;
@@ -279,20 +295,19 @@ fn forkLine(disk: []const u8, out: *[log_line_max]u8) ![]const u8 {
     return w.buffered();
 }
 
-test "a fork that is not made says at which path and why, and nothing a file or a link holds" {
+test "a fork that is not made says at which login and inode and why, and nothing of the disk's text" {
     const disk = try testing.allocator.alloc(u8, 64 * image.block_size);
     defer testing.allocator.free(disk);
     var out: [log_line_max]u8 = undefined;
     try image.format(disk, true);
     try testing.expectEqualStrings("", try forkLine(disk, &out));
-    // A home whose name holds a line's end and a terminal's escape, and in it a link to a folder
-    // that is broken.
+    // A home whose name holds a token, and in it a link to a folder that is broken.
     try image.makeDir(disk, 13, 40, image.root_ino, image.root_block, "home");
-    try image.makeDir(disk, 14, 41, 13, 40, "a\n\x1b[2J");
+    try image.makeDir(disk, 14, 41, 13, 40, "ghp_0123456789abcdefghijABCDEFGHIJ012345");
     try image.makeDir(disk, 15, 42, image.root_ino, image.root_block, "secretplace");
     try image.makeLink(disk, 16, 41, ".codex", "/secretplace", 0);
     std.mem.writeInt(u16, disk[image.itable_block * image.block_size + 14 * image.inode_size ..][0..2], 0, .little);
-    try testing.expectEqualStrings("fork 9 was not made: removing the logins, looking for logins and host keys at /home/a\\x0a\\x1b[2J/.codex/auth.json, inode 15: a folder or a link that cannot be read, or something that is neither where a folder should be\n", try forkLine(disk, &out));
+    try testing.expectEqualStrings("fork 9 was not made: removing the logins: looking for logins and host keys, .codex/auth.json in a home, inode 15: a folder or a link that cannot be read, or something that is neither where a folder should be\n", try forkLine(disk, &out));
     // A file with a key that starts and never ends.
     const big = try testing.allocator.alloc(u8, 140 * image.block_size);
     defer testing.allocator.free(big);
@@ -302,7 +317,23 @@ test "a fork that is not made says at which path and why, and nothing a file or 
     @memset(big[30 * image.block_size ..][0 .. 100 * image.block_size], 'Q');
     const head = "-----BEGIN RSA PRIVATE KEY-----\nabc\n";
     @memcpy(big[30 * image.block_size ..][0..head.len], head);
-    try testing.expectEqualStrings("fork 9 was not made: removing the logins, reading the files for tokens and keys, inode 13: a private key that starts and never ends\n", try forkLine(big, &out));
+    try testing.expectEqualStrings("fork 9 was not made: removing the logins: reading the files for tokens and keys, inode 13: a private key that starts and never ends\n", try forkLine(big, &out));
+}
+
+test "a fork refused before it starts says why" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testFolder(&sim);
+    var rb: [io_mod.name_max]u8 = undefined;
+    for (0..forks_max) |i| try sim.writeDurable(chain_mod.fork_raw(&rb, 100 + i), "made");
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    var out: [log_line_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try testing.expectError(error.TooMany, make(&store, .{ .checkpoint = 1 }, 9, &.{"RAVINETOK-"}, &w));
+    try testing.expectEqualStrings("fork 9 was not made: starting: the folder holds as many forks or checkpoints as Ravine keeps of one computer\n", w.buffered());
 }
 
 test "a start removes the disks of forks the engine never recorded made" {
