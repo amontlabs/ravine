@@ -2702,7 +2702,7 @@ pub const HelperDriver = struct {
                 return .lost;
             };
             switch (r) {
-                .ok, .err, .status => self.trust(id),
+                .ok, .err, .status, .preview_opened => self.trust(id),
                 .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
             }
             switch (r) {
@@ -3617,7 +3617,7 @@ pub const HelperDriver = struct {
             if (control_json.parseTracked(control.Reply, buf[0..nl], &self.scratch, &used)) |r| {
                 switch (r) {
                     // What it was asked last is answered: it is there.
-                    .ok, .err, .status => {
+                    .ok, .err, .status, .preview_opened => {
                         w.unanswered -|= 1;
                         if (w.unanswered == 0 and w.silent) self.speaksAgain(w);
                     },
