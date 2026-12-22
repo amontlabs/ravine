@@ -21,10 +21,11 @@
 //!   are matched without regard to case.
 //! - Git's patterns are read where Git reads them: `.gitignore` files, `info/exclude` of the
 //!   repository's Git directory (found through a `.git` file and a `commondir` for a linked
-//!   worktree or a submodule), and the user's global excludes (`readGlobalExcludes`). Those
+//!   worktree or a submodule), the file the repository's config names as `core.excludesFile`,
+//!   and the user's global excludes (`readGlobalExcludes`), which stay in force beside it. Those
 //!   outside the root are read only as patterns, bounded, and never sent. A `.git` file or link
-//!   may name any folder of the Mac: it is followed only to a Git directory (`Repository`), and
-//!   only plain files of a bounded size are opened there.
+//!   may name any folder of the Mac, and a config any file: a `.git` is followed only to a Git
+//!   directory (`Repository`), and only plain files of a bounded size are opened.
 //! - A file that changes while it is read (size, time, inode) ends the walk: what was sent is not
 //!   a copy of any state the file was in.
 //! - Git configs are sent without their credentials, and with their SSH remotes rewritten to
@@ -534,9 +535,12 @@ pub const Root = struct {
         const top = levels.items[n - 1].fd;
         if (try Repository.open(gpa, top, opts.limits.ignore_file)) |repository| {
             defer repository.close();
-            if (try repository.infoExclude(gpa, opts.limits.ignore_file)) |bytes| {
-                errdefer gpa.free(bytes);
-                try files.append(gpa, .{ .base = try gpa.dupe(u8, ""), .bytes = bytes });
+            var excludes = try repository.excludes(gpa, top, opts);
+            defer for (excludes) |left| if (left) |bytes| gpa.free(bytes);
+            for (&excludes) |*slot| {
+                const bytes = slot.* orelse continue;
+                slot.* = null;
+                try addPatterns(gpa, &files, "", bytes);
             }
         }
         // From the top (the last level) down to the root's folder (the first).
@@ -557,6 +561,15 @@ pub const Root = struct {
         r.above = try files.toOwnedSlice(gpa);
     }
 };
+
+/// Adds a file of patterns whose folder is `base` to `files`, which own `bytes` from here on.
+/// They are freed when they cannot be added.
+fn addPatterns(gpa: std.mem.Allocator, files: *std.ArrayList(PatternFile), base: []const u8, bytes: []u8) error{OutOfMemory}!void {
+    errdefer gpa.free(bytes);
+    const own_base = try gpa.dupe(u8, base);
+    errdefer gpa.free(own_base);
+    try files.append(gpa, .{ .base = own_base, .bytes = bytes });
+}
 
 /// The name under which `parent` holds the file `child` is, found by device and inode.
 fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutOfMemory, NotThere }![]u8 {
@@ -644,6 +657,32 @@ const Repository = struct {
         return r.common orelse r.gitdir;
     }
 
+    /// The patterns that hold in all of the repository, whose top is `top`, those that decide last
+    /// at the end: of the file its own config names, and of its `info/exclude`.
+    fn excludes(r: Repository, gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error![2]?[]u8 {
+        const named = try r.namedExcludes(gpa, top, opts);
+        errdefer if (named) |bytes| gpa.free(bytes);
+        return .{ named, try r.infoExclude(gpa, opts.limits.ignore_file) };
+    }
+
+    /// The patterns of the file its config, or its worktree's own, names as `core.excludesFile`:
+    /// a path from `top` when relative.
+    fn namedExcludes(r: Repository, gpa: std.mem.Allocator, top: Fd, opts: *const Options) Error!?[]u8 {
+        const max = opts.limits.ignore_file;
+        var top_buf: [sys.path_max]u8 = undefined;
+        var config: Config = .{ .gpa = gpa, .home = opts.home, .max = max, .top = realPathOf(top, &top_buf) orelse return error.SourceUnreadable };
+        defer config.deinit();
+        for ([_]struct { Fd, []const u8 }{ .{ r.shared(), "config" }, .{ r.gitdir, "config.worktree" } }) |at| {
+            var dir_buf: [sys.path_max]u8 = undefined;
+            var buf: sys.PathBuf = undefined;
+            try config.read(sys.pathZ(&buf, "{s}/{s}", .{ realPathOf(at[0], &dir_buf) orelse return error.SourceUnreadable, at[1] }) catch return error.SourceUnreadable);
+        }
+        var buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&buf, "{s}", .{config.excludes orelse return null}) catch return error.SourceUnreadable;
+        const file = (try readUserFile(gpa, path, max)) orelse return null;
+        return compose.lines(gpa, file.bytes) catch |err| composeError(err);
+    }
+
     /// The patterns of its `info/exclude`, each link on the way followed.
     fn infoExclude(r: Repository, gpa: std.mem.Allocator, max: u32) Error!?[]u8 {
         const info = (try openDirFollowing(r.shared(), "info")) orelse return null;
@@ -728,7 +767,7 @@ fn readWhole(gpa: std.mem.Allocator, fd: Fd, m: Meta, max: u32) error{ OutOfMemo
 }
 
 /// The user's global excludes, as Git finds them: the last `core.excludesFile` of the global
-/// config (`GlobalConfig`) when it is a path, else the default file, `$XDG_CONFIG_HOME/git/ignore`
+/// config (`Config`) when it is a path, else the default file, `$XDG_CONFIG_HOME/git/ignore`
 /// or `~/.config/git/ignore`. Only patterns are read from it; a file there that cannot be read
 /// whole fails the walk.
 fn readGlobalExcludes(gpa: std.mem.Allocator, opts: *const Options) Error!?[]u8 {
@@ -742,7 +781,7 @@ fn readGlobalExcludes(gpa: std.mem.Allocator, opts: *const Options) Error!?[]u8 
         const home = opts.home orelse break :blk null;
         break :blk sys.pathZ(&xdg_buf, "{s}/.config/git", .{home}) catch return error.SourceUnreadable;
     };
-    var global: GlobalConfig = .{ .gpa = gpa, .home = opts.home, .max = max };
+    var global: Config = .{ .gpa = gpa, .home = opts.home, .max = max };
     defer global.deinit();
     var path_buf: sys.PathBuf = undefined;
     if (xdg_git) |d| try global.read(sys.pathZ(&path_buf, "{s}/config", .{d}) catch return error.SourceUnreadable);
@@ -763,15 +802,18 @@ const include_depth_max = 10;
 /// out to.
 const config_files_max = 64;
 
-/// The user's global Git config, read as Git reads it for `core.excludesFile`: the XDG file, then
-/// `~/.gitconfig`, each `include.path` read where it stands, so that a value set after an include
-/// wins over the include's. `includeIf` is not read: whether its condition holds depends on the
-/// repository Git runs in. A cycle of includes or a chain deeper than Git's bound fails the
+/// A Git config, read as Git reads it for `core.excludesFile`: the user's (the XDG file, then
+/// `~/.gitconfig`) or a repository's own, each `include.path` read where it stands, so that a value
+/// set after an include wins over the include's. `includeIf` is not read: whether its condition
+/// holds depends on the repository Git runs in. A cycle of includes or a chain deeper than Git's bound fails the
 /// walk, as Git refuses it; an include that is not there is passed over, as Git does.
-const GlobalConfig = struct {
+const Config = struct {
     gpa: std.mem.Allocator,
     home: ?[]const u8,
     max: u32,
+    /// The top of the repository whose config it is, where a relative `core.excludesFile` is read
+    /// from; null for the user's.
+    top: ?[]const u8 = null,
     files: u32 = 0,
     /// The files being read, outermost first, by device and inode: one named again is a cycle.
     open: [include_depth_max + 1][2]u64 = undefined,
@@ -780,12 +822,12 @@ const GlobalConfig = struct {
     /// path this walk resolves (relative, or `~user/`).
     excludes: ?[]u8 = null,
 
-    fn deinit(g: *GlobalConfig) void {
+    fn deinit(g: *Config) void {
         if (g.excludes) |e| g.gpa.free(e);
         g.excludes = null;
     }
 
-    fn read(g: *GlobalConfig, path: []const u8) Error!void {
+    fn read(g: *Config, path: []const u8) Error!void {
         var buf: sys.PathBuf = undefined;
         const z = sys.pathZ(&buf, "{s}", .{path}) catch return error.SourceUnreadable;
         const file = (try readUserFile(g.gpa, z, g.max)) orelse return;
@@ -809,7 +851,7 @@ const GlobalConfig = struct {
                 if (e.header.sub != null) continue;
                 const v = e.value orelse continue;
                 if (std.ascii.eqlIgnoreCase(e.header.name, "core") and std.ascii.eqlIgnoreCase(e.key, "excludesfile")) {
-                    const resolved = try g.resolve(v, null);
+                    const resolved = try g.resolve(v, g.top);
                     if (g.excludes) |old| g.gpa.free(old);
                     g.excludes = resolved;
                 } else if (std.ascii.eqlIgnoreCase(e.header.name, "include") and std.ascii.eqlIgnoreCase(e.key, "path")) {
@@ -823,7 +865,7 @@ const GlobalConfig = struct {
 
     /// `value` as a path: absolute, from the home after `~/`, or from `dir` when relative and a
     /// `dir` is given; null otherwise.
-    fn resolve(g: *const GlobalConfig, value: []const u8, dir: ?[]const u8) error{OutOfMemory}!?[]u8 {
+    fn resolve(g: *const Config, value: []const u8, dir: ?[]const u8) error{OutOfMemory}!?[]u8 {
         if (value.len == 0) return null;
         if (value[0] == '/') return try g.gpa.dupe(u8, value);
         if (value[0] == '~') {
@@ -837,11 +879,20 @@ const GlobalConfig = struct {
     }
 };
 
-/// A file of the user's own settings, read whole, and what it is.
+/// A file of settings or patterns outside the root, read whole, and what it is.
 const UserFile = struct { bytes: []u8, meta: Meta };
 
-/// A file of the user's own settings, its links followed: null when it is not there.
+/// A file of the user's own settings, or one a repository's config names, its links followed: null
+/// when it is not there. What is no plain file is not opened: a config may name a device.
 fn readUserFile(gpa: std.mem.Allocator, path: [:0]const u8, max: u32) Error!?UserFile {
+    const there = statWith(c.AT.FDCWD, path.ptr, .followed) catch |err| switch (err) {
+        error.NotFound => return null,
+        error.AccessDenied, error.Failed => return error.SourceUnreadable,
+    };
+    switch (there.kind) {
+        .file => {},
+        .directory, .symlink, .other => return error.SourceUnreadable,
+    }
     const fd = while (true) {
         const rc = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
         if (rc >= 0) break rc;
@@ -1316,10 +1367,9 @@ const Walker = struct {
                 defer repository.close();
                 w.scope_offset = if (w.full.items.len == 0) 0 else w.full.items.len + 1;
                 w.scope_first = w.set.patterns.items.len;
-                if (try repository.infoExclude(w.gpa, w.opts.limits.ignore_file)) |bytes| {
-                    defer w.gpa.free(bytes);
-                    try w.push("", bytes);
-                }
+                const excludes = try repository.excludes(w.gpa, fd, w.opts);
+                defer for (excludes) |bytes| if (bytes) |b| w.gpa.free(b);
+                for (excludes) |bytes| try w.push("", bytes orelse continue);
             };
             if (listed.has.gitignore) {
                 if (try readPatterns(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file, .not_followed)) |bytes| {

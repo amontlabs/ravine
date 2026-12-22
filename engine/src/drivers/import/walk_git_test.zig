@@ -522,3 +522,45 @@ test "files imported: a pattern leaves a name behind whichever way the Mac spell
         try testing.expect(walked.holds("KEPT-FILE"));
     }
 }
+
+test "files imported: the excludes file a repository's own config names is read" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/all\n");
+    _ = try tmp.writeFile("home/all", "*.all\n");
+    _ = try tmp.writeFile("home/mine", "secret.txt\n");
+    _ = try tmp.writeFile("shared.cfg", "[core]\n\texcludesFile = ~/mine\n");
+    const values = [_][]const u8{ "team/patterns", "~/mine", try tmp.path("home/mine"), "" };
+    for (values, 0..) |value, i| {
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const repo = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        if (value.len > 0) {
+            try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.excludesFile", value });
+        } else {
+            try fixture.expectRun(&.{ "git", "-C", repo, "config", "include.path", try tmp.path("shared.cfg") });
+        }
+        for ([_][]const u8{ "team", "sub" }) |dir| _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, dir }));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/team/patterns", .{rel}), "secret.txt\n");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/secret.txt", .{rel}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/x.all", .{rel}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/sub/keep.txt", .{rel}), "KEPT-FILE");
+        const said = try fixture.run(testing.allocator, &.{ "git", "-C", repo, "check-ignore", "sub/secret.txt", "sub/keep.txt" }, "", home);
+        defer testing.allocator.free(said.out);
+        try testing.expectEqualStrings("sub/secret.txt\n", said.out);
+        for ([_][]const u8{ rel, try std.fmt.allocPrint(a, "{s}/sub", .{rel}) }) |root| {
+            // The user's own excludes stay in force beside the repository's.
+            var walked = try walkTo(try tmp.path(root), &.{ .home = home });
+            defer walked.deinit();
+            if (walked.holds("LEFT-SECRET")) std.debug.print("{s} ({s}): an ignored file was sent\n", .{ root, value });
+            try testing.expect(!walked.holds("LEFT-SECRET"));
+            try testing.expect(walked.holds("KEPT-FILE"));
+        }
+    }
+    // A project names what it likes: what is no plain file is not opened, and refuses the import.
+    try fixture.expectRun(&.{ "/usr/bin/mkfifo", try tmp.path("pipe") });
+    try fixture.expectRun(&.{ "git", "-C", try tmp.path("r0"), "config", "core.excludesFile", try tmp.path("pipe") });
+    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("r0"), &.{ .home = home }));
+}
