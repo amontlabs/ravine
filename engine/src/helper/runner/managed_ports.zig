@@ -1547,13 +1547,15 @@ const Lane = struct {
     head: ?*ReplyHead = null,
     /// When the bytes that wait came, or `to` last took some: a write has its whole time from there.
     since: u64 = 0,
+    /// How long `to` may take nothing of what waits. Tests only: other than `send_timeout_ms`.
+    send_ms: u32 = send_timeout_ms,
 
     const Over = enum {
         /// The `left` bytes all came.
         whole,
         /// `from` ended its writing, or broke.
         from_ended,
-        /// `to` closed, or took nothing for `send_timeout_ms`.
+        /// `to` closed, or took nothing for `send_ms`.
         to_refused,
     };
 
@@ -1598,8 +1600,10 @@ const Lane = struct {
     }
 
     /// What to poll `from` for this way: no bytes while some wait, so that it is read no faster than
-    /// `to` takes them, but the end of a client in its body, which is not to hold a connection for as
-    /// long as its program takes nothing.
+    /// `to` takes them, but the end of a client in its body. It is heard within `watch_ms` when all the
+    /// client sent is here. A client that left with bytes its own side still held is not heard: TCP
+    /// says its end after them, and nothing here makes room for them until the program takes some. That
+    /// connection ends once the program took nothing for `send_ms`.
     fn fromFd(l: *const Lane) io.socket.PollFd {
         return .{ .fd = if (l.reads() or l.watches()) l.from else -1, .events = if (l.reads()) io.socket.poll_in else poll_ended, .revents = 0 };
     }
@@ -1654,12 +1658,12 @@ const Lane = struct {
     }
 
     /// Hands on what waits, as much as `to` takes now. A `to` that takes no more, or took nothing
-    /// for `send_timeout_ms`, ends this way.
+    /// for `send_ms`, ends this way.
     fn write(l: *Lane) void {
         while (l.pending() > 0) {
             const n = io.socket.sendSome(l.to, l.buf[l.at..l.end]) catch return l.refuse();
             if (n == 0) {
-                if (nowMs() -| l.since >= send_timeout_ms) l.refuse();
+                if (nowMs() -| l.since >= l.send_ms) l.refuse();
                 return;
             }
             l.at += n;
@@ -1726,7 +1730,7 @@ fn turn(x: *Lane, y: *Lane, wait_ms: i32) bool {
     var wait = wait_ms;
     for ([_]*Lane{ x, y }, fds[2..4]) |l, *fd| if (l.pending() > 0) {
         fd.* = .{ .fd = l.to, .events = io.socket.poll_out, .revents = 0 };
-        const left: i32 = @intCast(send_timeout_ms -| (nowMs() -| l.since) + 1);
+        const left: i32 = @intCast(l.send_ms -| (nowMs() -| l.since) + 1);
         wait = if (wait < 0) left else @min(wait, left);
     };
     const began = nowMs();
@@ -2954,6 +2958,17 @@ const Ends = struct {
     mac: Fd,
     guest: Fd,
     server: Fd,
+    /// How long the program may take nothing of the body.
+    send_ms: u32 = send_timeout_ms,
+
+    /// As `make`, the client on TCP as a real one is: what its own side holds comes before its end.
+    fn makeTcp() !Ends {
+        const client = try tcpPair();
+        var b: [2]Fd = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &b) != 0) return error.SocketPairFailed;
+        for (b) |fd| setBlocking(fd);
+        return .{ .client = client[0], .mac = client[1], .guest = b[0], .server = b[1] };
+    }
 
     fn make() !Ends {
         var a: [2]Fd = undefined;
@@ -2972,6 +2987,7 @@ const Ends = struct {
     fn exchangeFrom(e: *const Ends, early: []const u8, body_len: usize, head_ms: u32) void {
         var up: Lane = undefined;
         up.setBody(e.mac, e.guest, early, body_len);
+        up.send_ms = e.send_ms;
         Forward.finishExchange(&up, head_ms);
         sys.close(e.mac);
         sys.close(e.guest);
@@ -3341,38 +3357,56 @@ test "a program that ends in the middle of an upload has its whole reply passed 
     try testing.expectEqualStrings(want, got[0..want.len]);
 }
 
-test "a program that refuses an upload and neither reads nor closes holds its place for as long as its client stays" {
-    const body_len = 4 << 20;
-    const e = try Ends.make();
-    defer sys.close(e.client);
-    const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 60_000 });
-    defer relay.join();
-    defer sys.close(e.server);
-    const body = try testing.allocator.alloc(u8, body_len);
-    defer testing.allocator.free(body);
-    @memset(body, 'b');
-    const upload = try std.Thread.spawn(.{}, Ends.write, .{ e.client, body });
-    defer upload.join();
-    // What the relay may hand on fills up.
-    while (io.socket.bytesWaiting(e.server) < 4096) sys.sleepMs(1);
-    try sendAll(e.server, "HTTP/1.1 413 Content Too Large\r\nConnection: Keep-Alive, Close\r\nContent-Length: 7\r\n\r\ntoo big");
-    io.socket.setTimeouts(e.client, 5000);
+test "a client that leaves in its upload to a program that neither reads nor closes is heard at once when all it sent is here, else at the idle limit" {
+    const reply = "HTTP/1.1 413 Content Too Large\r\nConnection: Keep-Alive, Close\r\nContent-Length: 7\r\n\r\ntoo big";
     const want = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo big";
-    var got: [want.len]u8 = undefined;
-    try testing.expectEqual(want.len, try io.socket.recvFull(e.client, &got));
-    try testing.expectEqualStrings(want, &got);
-    // The client leaves with bytes of its body on the way, and nobody has room for one.
-    _ = c.shutdown(e.client, c.SHUT.RDWR);
-    try expectEnd(e.server);
+    for ([_]bool{ false, true }) |backed_up| {
+        errdefer std.debug.print("case backed up: {}\n", .{backed_up});
+        var e = try Ends.makeTcp();
+        if (backed_up) e.send_ms = 2500;
+        var left = false;
+        defer if (!left) sys.close(e.client);
+        const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, 64 << 20, 60_000 });
+        defer relay.join();
+        defer sys.close(e.server);
+        try sendAll(e.server, reply);
+        io.socket.setTimeouts(e.client, 5000);
+        var got: [want.len]u8 = undefined;
+        try testing.expectEqual(want.len, try io.socket.recvFull(e.client, &got));
+        try testing.expectEqualStrings(want, &got);
+        const block: [16 * 1024]u8 = @splat('b');
+        if (backed_up) {
+            // As much as it can, until nothing more is taken: its own side is full too.
+            try io.socket.setNonBlocking(e.client);
+            var quiet: u32 = 0;
+            while (quiet < 20) {
+                if (try io.socket.sendSome(e.client, &block) > 0) {
+                    quiet = 0;
+                } else {
+                    quiet += 1;
+                    sys.sleepMs(10);
+                }
+            }
+        } else {
+            // More than the relay and the program's side hold, and less than the relay's side of the
+            // connection has room for.
+            for (0..7) |_| try sendAll(e.client, &block);
+        }
+        sys.close(e.client);
+        left = true;
+        if (backed_up) {
+            sys.sleepMs(3 * watch_ms);
+            var fds = [_]io.socket.PollFd{.{ .fd = e.server, .events = poll_ended, .revents = 0 }};
+            try testing.expectEqual(@as(usize, 0), try io.socket.pollMany(&fds, 0));
+        }
+        // With the limit as it is, 30 s, only a client that was heard ends the first in time.
+        try expectEnd(e.server);
+    }
 }
 
 test "a client that leaves once its whole body is on the way takes none of it back" {
     const body_len = 120_000;
-    const ends = try tcpPair();
-    var guest: [2]Fd = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &guest));
-    for (guest) |fd| setBlocking(fd);
-    const e: Ends = .{ .client = ends[0], .mac = ends[1], .guest = guest[0], .server = guest[1] };
+    const e = try Ends.makeTcp();
     defer sys.close(e.server);
     const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 60_000 });
     defer relay.join();
