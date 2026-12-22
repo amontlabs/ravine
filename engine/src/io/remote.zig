@@ -26,6 +26,11 @@ pub const ssh_default: [:0]const u8 = "/usr/bin/ssh";
 /// The options of every session, before the target: no terminal, no prompt, no agent or port
 /// forwarded whatever the user's settings say, and a session that ends once the other machine
 /// stops answering.
+///
+/// They hold for the session to the target alone. A jump host on the way (`ProxyJump`) is reached by
+/// an ssh of its own, which the first one starts with the user's settings for that host and none of
+/// these: with `ControlMaster auto` there, it may be the user's shared connection to the jump host,
+/// and end with the session.
 pub const fixed_options = [_][]const u8{
     "-T",
     "-o",
@@ -47,6 +52,18 @@ pub const fixed_options = [_][]const u8{
     // end with it. One the user has already is still gone through.
     "-o",
     "ControlMaster=no",
+    // An ssh from before 8.7 knows none of the three below, and would refuse the whole line. It is
+    // told to pass over every option it does not know, not over these alone: this takes the place of
+    // the user's own `IgnoreUnknown`, and what theirs lets pass must still pass.
+    "-o",
+    "IgnoreUnknown=*",
+    // The session runs the command, reads its input here and stays the process that was started.
+    "-o",
+    "SessionType=default",
+    "-o",
+    "StdinNull=no",
+    "-o",
+    "ForkAfterAuthentication=no",
 };
 
 /// The most words of a command, and the most bytes of the whole command line.
@@ -418,6 +435,14 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
         "-o",
         "ControlMaster=no",
         "-o",
+        "IgnoreUnknown=*",
+        "-o",
+        "SessionType=default",
+        "-o",
+        "StdinNull=no",
+        "-o",
+        "ForkAfterAuthentication=no",
+        "-o",
         "ConnectTimeout=10",
         "me@devbox",
         "ravine",
@@ -461,15 +486,45 @@ test "the user's own settings for a host change nothing of what a session needs"
     var td = try testdir.make();
     defer td.remove();
     // What the system's ssh, with these settings of the user, would do with a session's arguments.
-    try testdir.writeFile(td.path(), "config", "Host *\n  RemoteCommand tmux attach\n  ControlMaster auto\n  ControlPath /tmp/ravine-none-%C\n  ForwardAgent yes\n  LocalForward 9999 localhost:80\n");
+    try testdir.writeFile(td.path(), "config", "Host *\n  RemoteCommand tmux attach\n  ControlMaster auto\n  ControlPath /tmp/ravine-none-%C\n  ForwardAgent yes\n  LocalForward 9999 localhost:80\n" ++
+        "  SessionType none\n  StdinNull yes\n  ForkAfterAuthentication yes\n" ++
+        // One option this ssh does not know, which the user has it pass over.
+        "  IgnoreUnknown NoSuchOption\n  NoSuchOption yes\n");
     var body_buf: [sys.path_max + 64]u8 = undefined;
     var ssh_buf: sys.PathBuf = undefined;
     const ssh = try writeTestExecutable(td.path(), "ssh", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\nexec /usr/bin/ssh -F '{s}/config' -G \"$@\"\n", .{td.path()}), 0o755, &ssh_buf);
     const said = (try runBounded(testing.allocator, ssh, "me@devbox", &.{"ravine"}, .{})).?;
     defer said.deinit(testing.allocator);
     try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
-    for ([_][]const u8{ "\ncontrolmaster false\n", "\nforwardagent no\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
+    for ([_][]const u8{ "\ncontrolmaster false\n", "\nforwardagent no\n", "\nsessiontype default\n", "\nstdinnull no\n", "\nforkafterauthentication no\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
     for ([_][]const u8{ "\nremotecommand ", "\nlocalforward " }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) == null);
+}
+
+test "an ssh too old to know an option of a session runs it all the same" {
+    var td = try testdir.make();
+    defer td.remove();
+    // The system's ssh, given each such option under a name it does not know either.
+    var body_buf: [512]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const body =
+        \\#!/bin/sh
+        \\n=$#
+        \\while [ "$n" -gt 0 ]; do
+        \\  case "$1" in SessionType=*|StdinNull=*|ForkAfterAuthentication=*) set -- "$@" "Old$1"; echo "$1" >> {s}/given ;; *) set -- "$@" "$1" ;; esac
+        \\  shift; n=$((n - 1))
+        \\done
+        \\exec /usr/bin/ssh -F /dev/null -G "$@"
+        \\
+    ;
+    const ssh = try writeTestExecutable(td.path(), "ssh", try std.fmt.bufPrint(&body_buf, body, .{td.path()}), 0o755, &ssh_buf);
+    const said = (try runBounded(testing.allocator, ssh, "me@devbox", &.{"ravine"}, .{})).?;
+    defer said.deinit(testing.allocator);
+    try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
+    try testing.expect(std.mem.indexOf(u8, said.stdout, "\ncontrolmaster false\n") != null);
+    var given_buf: sys.PathBuf = undefined;
+    const given = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&given_buf, "{s}/given", .{td.path()}), 256);
+    defer testing.allocator.free(given);
+    try testing.expectEqualStrings("SessionType=default\nStdinNull=no\nForkAfterAuthentication=no\n", given);
 }
 
 test "a target ssh would read as an option, or a word a shell would read as more, runs nothing" {
