@@ -76,4 +76,33 @@ import Testing
         let ten = OverviewTimeRange.fit(earliestNs: Self.ns(2016, 6, 1, in: calendar), latestNs: now, nowNs: now)
         #expect(ten.ticks(width: 500, calendar: calendar).map(\.text) == ["2018", "2020", "2022", "2024", "2026"])
     }
+
+    // MARK: Kinds of change
+
+    static func entry(
+        _ title: String, _ category: HistoryCategory = .boundary, id: String = "h1:1", computer: UInt64? = 1
+    ) -> HistoryEntry {
+        HistoryEntry(
+            id: id, eventSeq: 1, time: nil, computer: computer, category: category, title: title, kind: .fact,
+            source: .record(lineSeq: 1), revert: nil)
+    }
+
+    /// A host, a computer or a rule named like a kind of change is not filed under it.
+    @Test func aNameNeverDecidesTheKindOfAChange() {
+        for title in [
+            "Allowed api.linkedin.com on web", "Revoked secrets.example.com on web", "Allowed example.com on secret-lab",
+            "Added a rule that denies GET /links on api.example.com on web", "Opened port 3000 of linker",
+            "Set the network of uplink to open",
+        ] {
+            #expect(HistoryDisplayKind.of(Self.entry(title)) == .network, "\(title)")
+        }
+        for title in [
+            "Added secret link", "Deleted secret link", "Gave secret GH to web as GH_TOKEN", "Took secret GH back from web",
+        ] {
+            #expect(HistoryDisplayKind.of(Self.entry(title)) == .secret, "\(title)")
+        }
+        for title in ["Approved a browser sign-in link", "Denied a browser sign-in link"] {
+            #expect(HistoryDisplayKind.of(Self.entry(title)) == .link, "\(title)")
+        }
+    }
 }

@@ -24,12 +24,17 @@ enum HistoryDisplayKind: String, CaseIterable, Hashable, Identifiable, Sendable 
             return .lifecycle
         case .boundary:
             if case .detachSecret = entry.revert?.call { return .secret }
-            let lower = entry.title.lowercased()
-            if lower.contains("secret") { return .secret }
-            if lower.contains("link") { return .link }
+            if secretOpenings.contains(where: entry.title.hasPrefix) { return .secret }
+            if linkTitles.contains(entry.title) { return .link }
             return .network
         }
     }
+
+    /// How `HistoryBuilder` opens the title of a change of a secret and says a link was answered.
+    /// Only these words are read: the rest of a title holds names of hosts, computers and rules,
+    /// which may be any word.
+    private static let secretOpenings = ["Added secret ", "Deleted secret ", "Gave secret ", "Took secret "]
+    private static let linkTitles = ["Approved a browser sign-in link", "Denied a browser sign-in link"]
 }
 
 /// One active filter chip in History's 32pt bar.
