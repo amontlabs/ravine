@@ -1951,7 +1951,10 @@ const Tunnel = struct {
     /// Whether the host was reset, or left without saying so in TLS: what the program got may be
     /// cut short.
     fn wasCut(t: *const Tunnel) bool {
-        return t.down.lost == .from or t.down.from.cut_short;
+        return switch (t.down.lost) {
+            .from => true,
+            .none, .to => t.down.from.cut_short,
+        };
     }
 
     /// Waits until one of the ways may go on.
@@ -2063,7 +2066,10 @@ const HostFrames = struct {
     /// A message starts that is compressed.
     fn turnToCompressed(f: *HostFrames) FeedError!void {
         try f.ensureComp();
-        if (f.last_kind == .compressed) return;
+        switch (f.last_kind) {
+            .compressed => return,
+            .none, .as_it_is => {},
+        }
         f.last_kind = .compressed;
         defer f.missed_total = 0;
         const d = if (f.comp_detectors) |*d| d else return;
@@ -2075,7 +2081,10 @@ const HostFrames = struct {
 
     /// A message starts that came as it is.
     fn turnToPlain(f: *HostFrames) FeedError!void {
-        if (f.last_kind == .as_it_is) return;
+        switch (f.last_kind) {
+            .as_it_is => return,
+            .none, .compressed => {},
+        }
         f.last_kind = .as_it_is;
         defer f.missed_total = 0;
         const r = f.r orelse return;

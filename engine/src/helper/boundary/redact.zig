@@ -52,7 +52,7 @@ pub const Removals = struct {
     /// that another reader's view gave already is the same removal.
     pub fn noteEscaped(r: *Removals, secret: u32, at: u64, len: u32) void {
         for (r.slice()) |x| {
-            if (x.secret == secret and x.kind == .escaped and at >= x.at and at + len <= x.at + x.len) return;
+            if (x.secret == secret and x.kind.isEscaped() and at >= x.at and at + len <= x.at + x.len) return;
         }
         r.note(secret, .escaped, at, len);
     }

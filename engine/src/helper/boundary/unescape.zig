@@ -40,6 +40,13 @@ pub const Zeros = enum {
     apart,
     /// No escape is read, and no line break left out.
     as_is,
+
+    fn areInside(z: Zeros) bool {
+        return switch (z) {
+            .inside => true,
+            .apart, .as_is => false,
+        };
+    }
 };
 
 /// What of the view of hex a search needs. A match that counts holds a byte read from a pair of
@@ -146,7 +153,7 @@ pub const Unescaper = struct {
                     continue;
                 }
             }
-            if (bytes[i] == 0 and u.len > 0 and u.opts.zeros == .inside and u.span() < span_max) {
+            if (bytes[i] == 0 and u.len > 0 and u.opts.zeros.areInside() and u.span() < span_max) {
                 u.zeros += 1;
                 u.spread = true;
                 i += 1;
