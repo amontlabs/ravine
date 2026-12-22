@@ -229,7 +229,7 @@ public enum HistoryBuilder {
             modes = modes.filter { keep.contains($0.key) }
         }
 
-        func name(_ c: UInt64) -> String { names[c] ?? "computer \(c)" }
+        func name(_ c: UInt64) -> String { names[c] ?? "computer #\(c)" }
         func secretName(_ s: UInt64) -> String { secretNames[s] ?? "secret \(s)" }
 
         /// The computer as shown now, when it can take a call: no operation holds it and it is
@@ -378,7 +378,12 @@ public enum HistoryBuilder {
                     return make(.boundary, row.computer, "Held a request to \(row.destination) on \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
-                    return make(.boundary, row.computer, "\(answer.title) for \(row.destination) on \(name(row.computer))")
+                    // An answer that adds a rule is about the host, whatever port was asked for.
+                    let place = switch answer {
+                    case .allowAndAdd, .alwaysDeny: row.host
+                    case .allowOnce, .deny: row.destination
+                    }
+                    return make(.boundary, row.computer, "\(answer.title) for \(place) on \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }

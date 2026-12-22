@@ -116,7 +116,7 @@ import Testing
         await h.stop()
     }
 
-    /// What cannot be done names the server its computer is on, in the row as in the notice.
+    /// What cannot be done names the server its computer is on. The row and the notice both show this.
     @Test func whyAnAnswerWasNotTakenNamesTheServer() async throws {
         let s = try await setup()
         let h = s.h
@@ -286,6 +286,30 @@ import Testing
         #expect(titles.filter { $0.hasPrefix("Held a request to registry.npmjs.org") }.count == 1)
         #expect(titles.filter { $0.hasPrefix("Always deny for registry.npmjs.org") }.count == 1)
         #expect(titles.contains { $0.hasPrefix("Added a rule that denies registry.npmjs.org") })
+        await h.stop()
+    }
+
+    /// An answer that adds a rule is about the host on every port, and History names no port for it. One
+    /// that lets a single request go, or refuses it, names where that request went.
+    @Test func historyNamesThePortOnlyOfAnAnswerToOneRequest() async throws {
+        let s = try await setup()
+        let h = s.h
+        h.engine.autoFinish = true
+        for (action, place) in [
+            (AskAction.allowOnce, "a.example.com:8443"), (.deny, "b.example.com:8443"),
+            (.allowAndAdd, "c.example.com"), (.alwaysDeny, "d.example.com"),
+        ] {
+            let host = place.replacingOccurrences(of: ":8443", with: "")
+            let line = try #require(h.engine.holdRequest(s.computer, host: host, method: "POST", path: "/v1/x", port: 8443))
+            try await h.converge("held")
+            let held = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line })
+            await h.store.submitAnswered(
+                .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: line, action: action, revision: try row(s).askRevision),
+                history: h.store.projection?.history)
+            try await h.eventually("\(action) in History") {
+                h.store.historyEntries.contains { $0.title.hasPrefix("\(action.title) for \(place) on ") }
+            }
+        }
         await h.stop()
     }
 

@@ -989,7 +989,7 @@ struct ShellHealthStrip: View {
         var what = action.kind.title
         if let subject = action.key.subject { what += " \(subject)" }
         if let computer = action.key.computer {
-            what += " on \(store.computerName(computer) ?? "computer \(computer)")"
+            what += " on \(store.computerName(computer) ?? "computer #\(computer)")"
         }
         let rest = more > 0 ? " and \(more) more" : ""
         return "\(what)\(rest). It shows here once the engine's state says how it ended."
