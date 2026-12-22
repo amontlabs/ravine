@@ -209,6 +209,8 @@ pub const Registry = struct {
         const pin = resolved.primaryPin() orelse return error.BadLock;
         var lock = try nix.lockAlloc(gpa, recipe, resolved);
         defer lock.deinit(gpa);
+        // One larger is one `load` would not read back.
+        if (lock.text.len > nix.lock_max) return error.BadLock;
         try r.place(gpa, name, source, lock.text);
         return .{ .pin = pin, .content_hash = lock.content_hash };
     }
@@ -308,11 +310,25 @@ pub const Registry = struct {
         }
     }
 
-    /// Reads the recipe registered under `name` with its lock, and holds the lock to it.
+    /// Reads the recipe registered under `name` with its lock, and holds the lock to it. The two
+    /// are read one after the other, so another writer may put a pair in place in between: a pair
+    /// that does not hold together is read again with no writer at work before it is `Corrupt`.
     pub fn load(r: *const Registry, gpa: std.mem.Allocator, name: []const u8) LoadError!Loaded {
         if (!validName(name)) return error.BadName;
         var defs_buf: sys.PathBuf = undefined;
         const definitions = try r.definitionsDir(&defs_buf);
+        return r.loadPair(gpa, definitions, name) catch |err| switch (err) {
+            error.Corrupt => {
+                var lock_buf: sys.PathBuf = undefined;
+                var held = FileLock.acquire(r.s, try lockPath(&lock_buf, definitions), r.lock_wait_ms, 10, null) catch return error.Corrupt;
+                defer held.release();
+                return r.loadPair(gpa, definitions, name);
+            },
+            else => |e| return e,
+        };
+    }
+
+    fn loadPair(r: *const Registry, gpa: std.mem.Allocator, definitions: [:0]const u8, name: []const u8) LoadError!Loaded {
         var recipe_buf: sys.PathBuf = undefined;
         const recipe_path = sys.pathZ(&recipe_buf, "{s}/{s}/{s}", .{ definitions, name, recipe_file }) catch return error.IoFailed;
         var lock_buf: sys.PathBuf = undefined;
@@ -353,10 +369,7 @@ pub const Registry = struct {
         const definitions = try r.definitionsDir(&defs_buf);
         var final_buf: sys.PathBuf = undefined;
         const final_dir = sys.pathZ(&final_buf, "{s}/{s}", .{ definitions, name }) catch return error.IoFailed;
-        _ = s.stat(final_dir) catch |err| switch (err) {
-            error.NotFound => return error.NotFound,
-            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.IoFailed,
-        };
+        try mustBeThere(s, final_dir);
 
         var lock_buf: sys.PathBuf = undefined;
         var held = FileLock.acquire(s, try lockPath(&lock_buf, definitions), r.lock_wait_ms, 10, null) catch |err| switch (err) {
@@ -364,6 +377,8 @@ pub const Registry = struct {
             error.Cancelled, error.IoFailed => return error.IoFailed,
         };
         defer held.release();
+        // Another may have removed it while this one waited.
+        try mustBeThere(s, final_dir);
         try r.sweep(gpa, definitions);
 
         // The folder leaves its name in one step, then goes: a stop in between leaves a folder
@@ -375,6 +390,13 @@ pub const Registry = struct {
         s.rename(final_dir, gone_dir) catch return error.IoFailed;
         s.flushDir(definitions) catch return error.IoFailed;
         removeDefinition(s, gone_dir);
+    }
+
+    fn mustBeThere(s: *const Sys, dir: [:0]const u8) error{ NotFound, IoFailed }!void {
+        _ = s.stat(dir) catch |err| switch (err) {
+            error.NotFound => return error.NotFound,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.IoFailed,
+        };
     }
 
     /// The names recipes are registered under, sorted, in memory the caller frees with
