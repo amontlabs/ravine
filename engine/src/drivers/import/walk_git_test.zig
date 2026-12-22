@@ -1302,6 +1302,13 @@ test "files imported: a config that came with the folder is read whole, or the i
         .{ .config = "[core\n\texcludesFile = hidden\n", .line = 1, .refused = true },
         .{ .config = "[core]\n\t\x00excludesFile = hidden\n", .line = 2, .refused = true },
         .{ .config = "[core]\n\texcludesFile = hidden\x00den\n", .line = 2 },
+        // What continues a line is on a line of its own.
+        .{ .config = "[core]\n\texcludesFile = hidden\\\nsuffix\\q\n", .line = 3, .refused = true },
+        .{ .config = "[core]\n\texcludesFile = hid\\\r\nd\\\nen\\q\n", .line = 4, .refused = true },
+        .{ .config = "[core]\n\texcludesFile = \"hid\\\nden\n[x]\n\ty = z\n", .line = 3, .refused = true },
+        .{ .config = "[core]\n\texcludesFile = \"hid\\\n", .line = 3, .refused = true },
+        .{ .config = "[core]\n\texcludesFile = hid\\\nd\ren\n", .line = 3, .names = "hidd\ren" },
+        .{ .config = "[core]\n\texcludesFile = hidden ; a\\\n\tb c\n", .line = 3, .refused = true },
     };
     for (cases, 0..) |case, i| {
         const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
@@ -1315,7 +1322,14 @@ test "files imported: a config that came with the folder is read whole, or the i
             _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
         }
         if (case.refused) {
-            try testing.expectError(error.TestUnexpectedResult, gitIgnoresFor(home, repo, "secret.txt"));
+            const said = try fixture.run(a, &.{ "/bin/sh", "-c", "exec git -C \"$1\" config --list 2>&1", "sh", repo }, "", home);
+            try testing.expect(said.code != 0);
+            // The line Git itself names.
+            const named = try std.fmt.allocPrint(a, "bad config line {d} in file", .{std.mem.count(u8, had, "\n") + case.line.?});
+            if (std.mem.indexOf(u8, said.out, named) == null) {
+                std.debug.print("\"{s}\" is not in: {s}\n", .{ named, said.out });
+                return error.TestUnexpectedResult;
+            }
         } else try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
         if (case.line) |line| {
             const at = std.mem.count(u8, had, "\n") + line;

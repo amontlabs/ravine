@@ -21,7 +21,7 @@
 //! The file is read as Git reads it (`config.c`): a UTF-8 byte order mark at its start skipped
 //! (and sent as it is), sections in brackets with an optional quoted subsection, `key = value` lines whose values may be quoted, escaped and continued over lines
 //! with a trailing `\`, and comments after `#` or `;`. A line that does not read is left as it is,
-//! and one that Git may read otherwise says so (`Line.plain`).
+//! and one that Git may read otherwise says so (`Line.odd`).
 
 const std = @import("std");
 
@@ -40,10 +40,11 @@ pub const Line = struct {
     start: usize,
     /// After its newline, or the end of the text.
     end: usize,
-    /// Whether Git reads it so for certain: false for a line that does not read, and for one no Git
-    /// writes, which another reader may take for something else: a second header after the first, a
-    /// carriage return that ends no line and stands in no quotes, a zero byte in a value.
-    plain: bool,
+    /// Where in the text it is what no Git writes; null when Git reads the line so for certain. It
+    /// is set in a line that does not read, and in one another reader may take for something else:
+    /// a second header after the first, a carriage return that ends no line and stands in no
+    /// quotes, a zero byte in a value.
+    odd: ?usize,
     kind: union(enum) {
         /// Blank, a comment, or a line that does not read.
         other,
@@ -67,8 +68,8 @@ pub const Reader = struct {
     /// Past the byte order mark, when the text starts with one.
     pos: usize = 0,
     header: Header = .{ .name = "", .sub = null },
-    /// `Line.plain` of the line being read.
-    plain: bool = true,
+    /// `Line.odd` of the line being read.
+    odd: ?usize = null,
     value_buf: std.ArrayList(u8) = .empty,
     sub_buf: std.ArrayList(u8) = .empty,
     spare_buf: std.ArrayList(u8) = .empty,
@@ -89,21 +90,29 @@ pub const Reader = struct {
         if (r.pos >= r.text.len) return null;
         const start = r.pos;
         const t = r.text;
-        r.plain = true;
+        r.odd = null;
         var i = r.afterBlanks(start);
         const headed = i < t.len and t[i] == '[';
         if (headed) {
-            const parsed = try r.parseHeader(i) orelse return r.skipLine(start, .other, false);
+            const parsed = try r.parseHeader(i) orelse {
+                r.oddAt(i);
+                return r.skipLine(start, .other);
+            };
             r.header = parsed.header;
             i = r.afterBlanks(parsed.after);
         }
         // A key may follow the header on the same line.
         if (i < t.len and std.ascii.isAlphabetic(t[i])) {
             // The header and the key, as one line whose key starts after the header.
-            if (try r.parseEntry(i)) |entry| return .{ .start = start, .end = entry.end, .plain = r.plain, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = i, .value = entry.value } } };
-            r.plain = false;
+            if (try r.parseEntry(i)) |entry| return .{ .start = start, .end = entry.end, .odd = r.odd, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = i, .value = entry.value } } };
         }
-        return r.skipLine(start, if (headed) .{ .section = r.header } else .other, r.endsAt(i) or t[i] == '#' or t[i] == ';');
+        if (!r.endsAt(i) and t[i] != '#' and t[i] != ';') r.oddAt(i);
+        return r.skipLine(start, if (headed) .{ .section = r.header } else .other);
+    }
+
+    /// Notes that the line being read is odd at `i`, when it was not before.
+    fn oddAt(r: *Reader, i: usize) void {
+        r.odd = r.odd orelse i;
     }
 
     fn afterBlanks(r: *const Reader, from: usize) usize {
@@ -115,10 +124,10 @@ pub const Reader = struct {
         return i >= r.text.len or std.mem.startsWith(u8, r.text[i..], "\n") or std.mem.startsWith(u8, r.text[i..], "\r\n");
     }
 
-    fn skipLine(r: *Reader, start: usize, kind: @FieldType(Line, "kind"), plain: bool) Line {
+    fn skipLine(r: *Reader, start: usize, kind: @FieldType(Line, "kind")) Line {
         const nl = std.mem.indexOfScalarPos(u8, r.text, start, '\n');
         r.pos = if (nl) |n| n + 1 else r.text.len;
-        return .{ .start = start, .end = r.pos, .plain = plain, .kind = kind };
+        return .{ .start = start, .end = r.pos, .odd = r.odd, .kind = kind };
     }
 
     const ParsedHeader = struct { header: Header, after: usize };
@@ -163,11 +172,11 @@ pub const Reader = struct {
         while (i < t.len and (std.ascii.isAlphanumeric(t[i]) or t[i] == '-')) i += 1;
         const key = t[key_start..i];
         i = r.afterBlanks(i);
-        if (r.endsAt(i)) return .{ .key = key, .value = null, .end = r.skipLine(key_start, .other, true).end };
+        if (r.endsAt(i)) return .{ .key = key, .value = null, .end = r.skipLine(key_start, .other).end };
         if (t[i] == '#' or t[i] == ';') {
             // Git takes a comment here for an error.
-            r.plain = false;
-            return .{ .key = key, .value = null, .end = r.skipLine(key_start, .other, false).end };
+            r.oddAt(i);
+            return .{ .key = key, .value = null, .end = r.skipLine(key_start, .other).end };
         }
         if (t[i] != '=') return null;
         i += 1;
@@ -178,13 +187,15 @@ pub const Reader = struct {
         // How much of it counts: all but the white space it ends with.
         var len: usize = 0;
         while (i < t.len) {
+            const at = i;
             const ch = r.take(&i);
             if (ch == '\n') {
-                if (quote) return null;
-                break;
+                if (!quote) break;
+                r.oddAt(at);
+                return null;
             }
             if (comment) continue;
-            if (ch == 0 or (ch == '\r' and !quote)) r.plain = false;
+            if (ch == 0 or (ch == '\r' and !quote)) r.oddAt(at);
             if ((ch == ' ' or ch == '\t' or ch == '\r') and !quote) {
                 if (r.value_buf.items.len > 0) try r.value_buf.append(r.gpa, ch);
                 continue;
@@ -198,21 +209,27 @@ pub const Reader = struct {
                     quote = !quote;
                     break :blk null;
                 },
-                '\\' => switch (if (i < t.len) r.take(&i) else return null) {
+                '\\' => switch (if (i < t.len) r.take(&i) else 0) {
                     '\n' => null,
                     't' => '\t',
                     'b' => 8,
                     'n' => '\n',
                     '\\' => '\\',
                     '"' => '"',
-                    else => return null,
+                    else => {
+                        r.oddAt(at);
+                        return null;
+                    },
                 },
                 else => ch,
             };
             if (kept) |byte| try r.value_buf.append(r.gpa, byte);
             len = r.value_buf.items.len;
         }
-        if (quote) return null;
+        if (quote) {
+            r.oddAt(i);
+            return null;
+        }
         r.pos = i;
         return .{ .key = key, .value = r.value_buf.items[0..len], .end = i };
     }

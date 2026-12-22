@@ -1307,7 +1307,7 @@ const Config = struct {
             defer by.line += std.mem.count(u8, file.bytes[line.start..line.end], "\n");
             // Read otherwise than Git reads it, a line could hide what Git ignores. A person's own
             // is read as far as it can be: no one else wrote it.
-            if (!line.plain and g.reach != null) return stop(g.opts, "Line {d} of {s} is not written as Git writes one, so Ravine cannot tell what Git ignores here. Correct the line, or take it out.", .{ by.line, path });
+            if (line.odd) |at| if (g.reach != null) return stop(g.opts, "Line {d} of {s} is not written as Git writes one, so Ravine cannot tell what Git ignores here. Correct the line, or take it out.", .{ by.line + std.mem.count(u8, file.bytes[line.start..at], "\n"), path });
             const e = switch (line.kind) {
                 .other, .section => continue,
                 .entry => |e| e,
