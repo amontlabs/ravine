@@ -69,6 +69,8 @@ const held_decode_max = 16 * 1024 * 1024;
 const request_hold_max = 32 * 1024 * 1024;
 /// Bounds for in-place `permessage-deflate` WebSocket message decoding (`ending-the-encrypted-connection-v2`).
 const ws_decode_max = 16 * 1024 * 1024;
+/// How much of a WebSocket may wait: of a compressed message until it is searched, and of what came
+/// as it is behind the bytes a value could start in.
 const ws_hold_max = 4 * 1024 * 1024;
 
 /// What a computer's connections may keep at once of what they hold back before it goes on:
@@ -2012,8 +2014,9 @@ const HostFrames = struct {
     share: Share = .{ .shared = null },
     buf_first: usize = 0,
     comp_active: bool = false,
-    /// How many bytes the compressed message under way took so far.
-    comp_len: usize = 0,
+    /// How many bytes the compressed message under way took so far, or came as they are since the
+    /// last one.
+    taken: usize = 0,
     comp_dec: ?decode.Decoder = null,
     comp_scratch: ?[]u8 = null,
     /// The search of compressed messages as they came: what the decoder steps over reaches the
@@ -2089,11 +2092,13 @@ const HostFrames = struct {
 
     /// Takes bytes that go on as they are, once those before them do.
     fn emitFraming(f: *HostFrames, bytes: []const u8) FeedError!void {
-        if (f.comp_active) {
-            if (f.comp_len + bytes.len > ws_hold_max) return error.HeldTooMuch;
-            f.comp_len += bytes.len;
-        }
+        f.taken += bytes.len;
+        if (f.comp_active and f.taken > ws_hold_max) return error.HeldTooMuch;
         if (f.r) |r| {
+            // A host can send without end what adds nothing to the text, so that nothing before it
+            // goes on. A compressed message that still waits before it was counted by itself.
+            const waits = r.waiting();
+            if (waits > 0 and @min(f.taken, waits + bytes.len) > ws_hold_max) return error.HeldTooMuch;
             try f.makeRoom(r, bytes.len);
             return r.framing(bytes);
         }
@@ -2105,7 +2110,7 @@ const HostFrames = struct {
     fn startCompressed(f: *HostFrames) FeedError!void {
         try f.ensureComp();
         f.comp_active = true;
-        f.comp_len = 0;
+        f.taken = 0;
         if (f.r) |r| try r.startCoded();
     }
 
@@ -2118,6 +2123,7 @@ const HostFrames = struct {
         try f.refuseFound();
         if (sink.failed) |err| return err;
         f.comp_active = false;
+        f.taken = 0;
         if (f.r) |r| {
             r.endCoded();
         } else {
@@ -2163,6 +2169,7 @@ const HostFrames = struct {
                         try f.refuseFound();
                         if (sink.failed) |err| return err;
                     } else if (f.r) |r| {
+                        f.taken += b.len;
                         try f.makeRoom(r, b.len);
                         try r.content(b);
                         // The value starts in a compressed message that waits: neither goes on.
@@ -8425,6 +8432,99 @@ test "a long value cut between a compressed message and a plain one never goes o
             try testing.expectError(error.ValueInCompressedFrame, frames.feed(second.items, 1000));
         }
     }
+}
+
+/// A frame of a text message that says nothing and does not end it.
+const empty_frame = "\x00\x00";
+
+test "a host cannot have a WebSocket keep more than the bound behind a few held bytes" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try openWebSocket(t, "");
+    // The end of these characters waits for the next ones, which never come.
+    try t.host.write("\x01\x0c" ++ "twelve chars");
+    const frames: [32 * 1024]u8 = @bitCast(@as([16 * 1024][2]u8, @splat(empty_frame.*)));
+    var sent: usize = 0;
+    while (sent < ws_hold_max + 4 * read_max) : (sent += frames.len) t.host.write(&frames) catch break;
+    try waitRecorded(h, "\"why\":\"held-too-much\"");
+}
+
+test "what waits behind held bytes of a WebSocket is bounded, and an honest message of any length is not" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask: [value.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .runs });
+    defer set.deinit(gpa);
+    var red = try redact.Redactor.init(gpa, &set, read_max);
+    defer red.deinit(gpa);
+    const piece = 32 * 1024;
+    // Behind the first bytes of a message: frames of it that say nothing, pings, and whole messages
+    // that say nothing.
+    for ([_][]const u8{ empty_frame, "\x89\x00", "\x80\x00\x01\x00" }) |unit| {
+        red.reset();
+        var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa };
+        defer frames.deinit();
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        try frames.feed("\x01\x0c" ++ "twelve chars", 1000);
+        var many: [piece]u8 = undefined;
+        for (&many, 0..) |*b, i| b.* = unit[i % unit.len];
+        var sent: usize = 0;
+        const err = while (sent < 2 * ws_hold_max) : (sent += piece) {
+            frames.feed(&many, 1000) catch |err| break err;
+            try takeOutgoing(&frames, &got);
+        } else return error.NotBounded;
+        try testing.expectEqual(error.HeldTooMuch, err);
+        // As much as a compressed message may take, and no less.
+        try testing.expect(sent > ws_hold_max - 2 * piece and sent <= ws_hold_max);
+        try testing.expect(got.items.len < 14);
+    }
+    // One message three times as long as the bound, in frames of a few characters and stretches of
+    // frames that say nothing, after a compressed one near the bound that still waits.
+    red.reset();
+    var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+    defer frames.deinit();
+    var prng = std.Random.DefaultPrng.init(0x4e57);
+    const rnd = prng.random();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    {
+        // Blocks as they are, the last marked so and followed by the empty byte the RFC asks for.
+        var blocks: std.ArrayList(u8) = .empty;
+        defer blocks.deinit(gpa);
+        const text: [60_000]u8 = @splat(' ');
+        while (blocks.items.len + 2 * text.len < ws_hold_max) {
+            const last = blocks.items.len + 3 * text.len >= ws_hold_max;
+            try blocks.appendSlice(gpa, if (last) "\x01\x60\xea\x9f\x15" else "\x00\x60\xea\x9f\x15");
+            try blocks.appendSlice(gpa, &text);
+        }
+        try blocks.append(gpa, 0);
+        try ws.writeFrame(&wire, gpa, .text, true, true, null, blocks.items);
+    }
+    const compressed = wire.items.len;
+    try ws.writeFrame(&wire, gpa, .ping, true, false, null, "p");
+    try ws.writeFrame(&wire, gpa, .text, false, false, null, "so");
+    while (wire.items.len < compressed + 3 * ws_hold_max) {
+        const words = "nothing to see here, and no part of a value";
+        for (0..rnd.uintLessThan(usize, 8)) |_| try ws.writeFrame(&wire, gpa, .continuation, false, false, null, words[0..rnd.uintLessThan(usize, words.len)]);
+        if (rnd.uintLessThan(u8, 8) == 0) for (0..rnd.uintLessThan(usize, 2000)) |_| try wire.appendSlice(gpa, empty_frame);
+    }
+    try ws.writeFrame(&wire, gpa, .continuation, true, false, null, "that is all");
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    try got.ensureTotalCapacity(gpa, wire.items.len);
+    var at: usize = 0;
+    while (at < wire.items.len) {
+        const n = @min(wire.items.len - at, 1 + rnd.uintLessThan(usize, read_max));
+        try frames.feed(wire.items[at..][0..n], 1000);
+        try takeOutgoing(&frames, &got);
+        at += n;
+    }
+    try frames.finish();
+    try takeOutgoing(&frames, &got);
+    try testing.expect(std.mem.eql(u8, wire.items, got.items));
 }
 
 /// Reads exactly `want` from `p`, which has to come within 5 s, without more being sent.

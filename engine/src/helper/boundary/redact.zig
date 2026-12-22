@@ -134,10 +134,9 @@ const Extent = struct {
 };
 
 /// How long the end of a message or of an event, and a piece of a compressed reply, wait for what
-/// their host sends next. It is the same
-/// for every text, and is counted from when the end came, so it tells nothing of a value. A host
-/// that sends a real value and stops for longer in the middle of it, where a message ends, gives
-/// up to 11 characters of it, as a body that ends there does.
+/// their host sends next. It is the same for every text, and is counted from when they came, so it
+/// tells nothing of a value. A host that sends a real value and stops for longer in the middle of
+/// it, where one of them ends, gives up to 11 characters of it, as a body that ends there does.
 pub const end_wait_ms = 20;
 
 /// What a search for `set` needs of a view of hex.
@@ -699,6 +698,11 @@ pub const Redactor = struct {
     /// The bytes that can be forwarded now. They stay valid until `consume`.
     pub fn ready(r: *const Redactor) []const u8 {
         return r.buf[r.sent..if (r.finished or r.n_ext == 0) r.len else r.extents[0].off];
+    }
+
+    /// How many bytes wait, from the first one held on.
+    pub fn waiting(r: *const Redactor) usize {
+        return r.len - r.sent - r.ready().len;
     }
 
     /// Says that the first `n` bytes of `ready` were forwarded.
