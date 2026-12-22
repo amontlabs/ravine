@@ -462,8 +462,11 @@ pub const Journal = struct {
 /// Reads the blocks of a disk held in memory.
 pub const MemReader = struct {
     img: []const u8,
+    /// Blocks read so far.
+    reads: usize = 0,
     fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
         const self: *MemReader = @ptrCast(@alignCast(ctx));
+        self.reads += 1;
         if (b >= self.img.len / block_size) return error.Unreadable;
         out.* = self.img[@intCast(b * block_size)..][0..block_size].*;
     }
