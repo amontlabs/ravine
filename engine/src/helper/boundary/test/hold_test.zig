@@ -521,10 +521,13 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                 const va = issued;
                 laws.failed[fi][g] = false;
                 if (t.answer(.{ .key = modelFp(fi).key, .gen = g, .answer = a, .version = va })) |_| {
-                    if (a == .once) onces[fi][g] = true;
+                    switch (a) {
+                        .once => onces[fi][g] = true,
+                        .add, .deny, .always => {},
+                    }
                 } else |err| {
                     // The engine opens the line again: the next answer is one to the same line.
-                    if (t.faults.disk == .ok) return err;
+                    if (t.faults.disk.grows()) return err;
                     laws.failed[fi][g] = true;
                     gens[fi] = g;
                 }
@@ -570,7 +573,7 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                         laws.used_up[fi][@min(y.gen, 7)] = true;
                     } else if (t.spend(y) catch no: {
                         // Not written spent: nothing goes on, and the yes goes back.
-                        if (t.faults.disk == .ok) return error.SpendFailed;
+                        if (t.faults.disk.grows()) return error.SpendFailed;
                         t.giveBack(y, &modelFp(fi));
                         break :no false;
                     } or planted.relay.forward_twice) {
@@ -603,7 +606,7 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                 t.faults.disk = disk;
             },
             // The disk is full, or takes nothing at all, and then takes writes again.
-            .disk => t.faults.disk = if (t.faults.disk != .ok) .ok else r.enumValue(hold.Disk),
+            .disk => t.faults.disk = if (!t.faults.disk.grows()) .ok else r.enumValue(hold.Disk),
         }
         collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
     }
@@ -1550,7 +1553,11 @@ fn releasedBy(t: *Table, w: *Waiter, f: *const Fingerprint) !hold.Yes {
     w.* = .{ .fp = f.* };
     try testing.expectEqual(hold.Admitted.parked, try t.admit(w, .hold));
     try testing.expectEqual(Table.Applied.applied, try t.answer(once(f, 1)));
-    return w.outcome.?.go.?;
+    const outcome = w.outcome orelse return error.TestUnexpectedResult;
+    return switch (outcome) {
+        .go => |y| y orelse error.TestUnexpectedResult,
+        .refuse => error.TestUnexpectedResult,
+    };
 }
 
 test "a yes a deny used up while the disk was full stays used up, now and after a restart" {
@@ -1699,7 +1706,11 @@ test "a full table of kept yeses blocks no answer to a request held now" {
         var w: Waiter = .{ .fp = f };
         try testing.expectEqual(hold.Admitted.parked, try t.admit(&w, .hold));
         try testing.expectEqual(Table.Applied.applied, try t.answer(.{ .key = f.key, .gen = 1, .answer = a, .version = 1 }));
-        try testing.expectEqual(a.yes(), w.outcome.? == .go);
+        const outcome = w.outcome orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(a.yes(), switch (outcome) {
+            .go => true,
+            .refuse => false,
+        });
     }
 }
 

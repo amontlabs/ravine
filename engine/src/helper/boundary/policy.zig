@@ -348,7 +348,10 @@ pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules_digest: [32]
     if (released) {
         if (now.refused() or now.reads() != was.reads()) return false;
     } else switch (was) {
-        .hold => |after| if (now.refused() or (after == .read and !now.reads())) return false,
+        .hold => |after| if (now.refused() or switch (after) {
+            .read => !now.reads(),
+            .pass => false,
+        }) return false,
         .refuse, .pass, .read => if (!now.same(was)) return false,
     }
     if (!std.mem.eql(u8, &rulesOf(p, ask.host), &rules_digest)) return false;

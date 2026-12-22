@@ -1225,10 +1225,13 @@ const Connection = struct {
         // that says nothing of it: the program's TLS ends here, and nothing of the host is looked
         // up or reached before a request is let go.
         switch (decision) {
-            .hold => |after| if (after == .read) {
-                if (!self.givenAddress(&hello)) return;
-                self.unreached = true;
-                return self.endTls(applied, &hello);
+            .hold => |after| switch (after) {
+                .read => {
+                    if (!self.givenAddress(&hello)) return;
+                    self.unreached = true;
+                    return self.endTls(applied, &hello);
+                },
+                .pass => {},
             },
             .refuse, .pass, .read => {},
         }

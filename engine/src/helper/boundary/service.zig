@@ -820,22 +820,27 @@ const Channel = struct {
             const reads_body = sending.len == 0 and !all_sent and !stopped;
             const writes_body = sending.len > 0 and !stopped;
             const deadline = if ((all_sent or stopped) and reply.status == null and reply.out.len == 0) d: {
-                head_deadline = head_deadline orelse net.deadlineIn(timeouts.response_header_ms);
-                break :d head_deadline.?;
+                const by = head_deadline orelse net.deadlineIn(timeouts.response_header_ms);
+                head_deadline = by;
+                break :d by;
             } else idle_deadline;
             const ready = try self.waitBoth(.{ .read = reads_body, .write = reply.out.len > 0 }, .{ .read = reply.out.len == 0, .write = writes_body }, deadline);
 
             // The reply first: what the service said is read even when it reads no more.
             if (ready.service.read) {
                 idle_deadline = net.deadlineIn(timeouts.idle_ms);
-                const got = receive(&self.upstream, self.ubuf[self.ulen..]);
-                switch (got) {
+                var clean = true;
+                read: switch (receive(&self.upstream, self.ubuf[self.ulen..])) {
                     .bytes => |n| {
                         self.ulen += n;
                         try self.readReply(&reply, is_head);
                     },
                     .again => {},
-                    .end, .broken => {
+                    .broken => {
+                        clean = false;
+                        continue :read .end;
+                    },
+                    .end => {
                         // Its side shut down by a newer policy's cut, not closed by the service.
                         if (self.entry.isCut()) return error.Closed;
                         if (reply.status == null) {
@@ -844,7 +849,7 @@ const Channel = struct {
                             return .{ .keep = false, .whole = false };
                         }
                         if (!reply.done) {
-                            if (!reply.kind.isUntilClose() or got == .broken) return self.cut("reply-cut-short");
+                            if (!reply.kind.isUntilClose() or !clean) return self.cut("reply-cut-short");
                             self.endReply(&reply);
                         }
                         reply.closes = true;
@@ -1176,7 +1181,10 @@ const FakeService = struct {
         f.fd = try net.listenTcp(net.Address.loopback(f.port));
         // A buffer of a size of its own never grows: once full, it stays full.
         const size: c_int = 32 * 1024;
-        if (f.early == .refuses_and_closes and c.setsockopt(f.fd, c.SOL.SOCKET, c.SO.RCVBUF, &size, @sizeOf(c_int)) != 0) return error.NoBuffer;
+        switch (f.early) {
+            .refuses_and_closes => if (c.setsockopt(f.fd, c.SOL.SOCKET, c.SO.RCVBUF, &size, @sizeOf(c_int)) != 0) return error.NoBuffer,
+            .no, .refuses, .echoes, .hangs_up => {},
+        }
         f.port = net.boundPort(f.fd);
         f.thread = try std.Thread.spawn(.{}, loop, .{f});
     }
@@ -1231,6 +1239,13 @@ const FakeService = struct {
         s.end(false);
     }
 
+    /// Waits `ms`, or less when the service stops.
+    fn pause(f: *FakeService, ms: i32) void {
+        net.waitOr(f.cancel_pipe[0], true, ms, -1) catch |err| switch (err) {
+            error.TimedOut, error.Closed => {},
+        };
+    }
+
     /// Reads what comes, until the service stops: null once the connection or the service ends.
     fn read(f: *FakeService, s: *net.Stream, buf: []u8) ?usize {
         while (!f.stopping.load(.acquire)) {
@@ -1270,12 +1285,12 @@ const FakeService = struct {
                         const there = c.recv(s.fd, &peeked, peeked.len, c.MSG.PEEK);
                         if (there > 0 and there == was) break;
                         was = there;
-                        net.waitOr(f.cancel_pipe[0], true, 100, -1) catch {};
+                        f.pause(100);
                     }
                     s.writeAll("HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig", 3000) catch return;
                     // Nothing more is read: what is sent meanwhile fills its buffer. Held open until
                     // the other side ends, so that no reset takes the reply back.
-                    while (!f.stopping.load(.acquire) and !relay.peerGone(s.fd, true)) net.waitOr(f.cancel_pipe[0], true, 2, -1) catch {};
+                    while (!f.stopping.load(.acquire) and !relay.peerGone(s.fd, true)) f.pause(2);
                     return;
                 },
                 .echoes => {

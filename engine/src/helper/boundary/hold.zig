@@ -27,7 +27,7 @@
 //!   exact copy, unless the rules in force now let that copy through or deny it: then the yes is
 //!   spent. One there is no room to keep is let go: the engine's line still holds it, and it
 //!   sends the answer again once the next copy is held.
-//! - **An answer refused leaves nothing** : room for it, on disk and here, is made sure of before
+//! - **An answer refused leaves nothing**: room for it, on disk and here, is made sure of before
 //!   it is applied, so that an answer the engine is told failed never takes effect later.
 //! - **A deny needs no room**: it uses the yes up in memory at once, and on disk by a line of its
 //!   own or, on a full disk, by writing over the line that holds the yes.
@@ -557,7 +557,27 @@ pub const Faults = struct {
 };
 
 /// Tests only: what a disk takes. A full one lets what is there be written over.
-pub const Disk = enum { ok, full, dead };
+pub const Disk = enum {
+    ok,
+    full,
+    dead,
+
+    /// Whether a new line fits.
+    pub fn grows(d: Disk) bool {
+        return switch (d) {
+            .ok => true,
+            .full, .dead => false,
+        };
+    }
+
+    /// Whether anything is written at all.
+    pub fn writes(d: Disk) bool {
+        return switch (d) {
+            .ok, .full => true,
+            .dead => false,
+        };
+    }
+};
 
 pub const Table = struct {
     mutex: c.pthread_mutex_t = .{},
@@ -761,7 +781,7 @@ pub const Table = struct {
         if (t.log_fd < 0) return;
         var buf: [line_max]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return error.LogFailed;
-        if (builtin.is_test and t.faults.disk != .ok) return error.LogFailed;
+        if (builtin.is_test and !t.faults.disk.grows()) return error.LogFailed;
         try t.mend();
         if (writeAll(t.log_fd, line) and t.makeDurable(t.log_fd)) {
             t.log_bytes += line.len;
@@ -793,7 +813,7 @@ pub const Table = struct {
     /// log says it, durably. Any one line of the yes is enough: spent wins over the others.
     fn writeOver(t: *Table, key: Key, gen: u32) bool {
         const dir = t.log_dir orelse return false;
-        if (builtin.is_test and t.faults.disk == .dead) return false;
+        if (builtin.is_test and !t.faults.disk.writes()) return false;
         var path_buf: [1024]u8 = undefined;
         const path = std.mem.printSentinel(&path_buf, "{s}/{s}", .{ dir, log_name }, 0) catch return false;
         // Opened again: a file open to append writes at its end whatever place it is given.
@@ -845,7 +865,7 @@ pub const Table = struct {
     /// makes the folder's new entry durable.
     fn compact(t: *Table) Error!void {
         const dir = t.log_dir orelse return;
-        if (builtin.is_test and t.faults.disk != .ok) return error.LogFailed;
+        if (builtin.is_test and !t.faults.disk.grows()) return error.LogFailed;
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(t.gpa);
         for (t.spent.keys()) |sp| try t.addLine(&text, "S {x} {d}", .{ sp.key, sp.gen });
@@ -1368,7 +1388,11 @@ pub const Table = struct {
         var i: usize = 0;
         while (i < t.going.items.len) {
             const y = &t.going.items[i];
-            const denied = if (y.fp) |*f| if (t.hooks.decide(t.hooks.ctx, f)) |a| a == .deny else false else false;
+            const action = if (y.fp) |*f| t.hooks.decide(t.hooks.ctx, f) else null;
+            const denied = if (action) |a| switch (a) {
+                .deny => true,
+                .allow, .hold => false,
+            } else false;
             if (denied and !(builtin.is_test and t.faults.release_under_deny)) {
                 const gone = t.going.orderedRemove(i);
                 t.useUpLocked(gone.key, gone.gen);
