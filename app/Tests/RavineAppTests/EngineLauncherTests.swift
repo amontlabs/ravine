@@ -7,260 +7,86 @@ import Testing
 
 @Suite("EngineLauncher")
 struct EngineLauncherTests {
-    private final class StubClient: RavineClientProtocol, @unchecked Sendable {
-        func close() {}
-        func engineStatus() throws(RavineError) -> EngineStatus { throw .failed(.notSupportedInMvp, message: "stub") }
-        func snapshot() throws(RavineError) -> RavineProjection { throw .failed(.notSupportedInMvp, message: "stub") }
-        func follow(timeoutMs: Int32) throws(RavineError) -> FollowResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func engineStop(force: Bool, appManagedOnly: Bool) throws(RavineError) { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersSetup(name: String, networkMode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersImport(computer: UInt64, spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersList() throws(RavineError) -> [ComputerSummary] { [] }
-        func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersStart(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersStop(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersPause(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersResume(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersDrop(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func computersSshInfo(computer: UInt64) throws(RavineError) -> SshInfo { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkSetMode(computer: UInt64, mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkAllowHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkRevokeHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkGrantService(computer: UInt64, port: UInt16, name: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkRevokeService(computer: UInt64, port: UInt16) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkAnswerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64) throws(RavineError) -> RavineAcceptedResult {
-            throw .failed(.notSupportedInMvp, message: "stub")
-        }
-        func networkDismissAsk(computer: UInt64, fingerprint: String, line: UInt32) throws(RavineError) -> RavineAcceptedResult {
-            throw .failed(.notSupportedInMvp, message: "stub")
-        }
-        func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func secretsList() throws(RavineError) -> [SecretSummary] { [] }
-        func secretsAttach(secret: UInt64, computer: UInt64, envVar: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func secretsDetach(secret: UInt64, computer: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func secretsDelete(secret: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func checkpointsCreate(computer: UInt64, label: String?) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow] { [] }
-        func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] { [] }
-        func linksListPending() throws(RavineError) -> [LinkRow] { [] }
-        func linksApprove(link: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func linksDeny(link: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func portsList(computer: UInt64?) throws(RavineError) -> PortList { PortList(rows: [], listeners: [], grants: []) }
-        func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func recordEntries(_ query: RecordQuery) throws(RavineError) -> [RecordEntry] { [] }
-        func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { throw .failed(.notSupportedInMvp, message: "stub") }
-        func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { throw .failed(.notSupportedInMvp, message: "stub") }
-        func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] { [] }
-        func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] { [] }
-        func receiptsGet(receipt: UInt64) throws(RavineError) -> ReceiptDetail { throw .failed(.notSupportedInMvp, message: "stub") }
-        func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> ReceiptDetail { throw .failed(.notSupportedInMvp, message: "stub") }
-        func receiptsExport(receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?) throws(RavineError) -> ExportOutput { throw .failed(.notSupportedInMvp, message: "stub") }
-        func receiptsExportBetween(computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?) throws(RavineError) -> ExportOutput { throw .failed(.notSupportedInMvp, message: "stub") }
-        func networkAddToolRule(computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func extensionsList() throws(RavineError) -> ExtensionList { throw .failed(.notSupportedInMvp, message: "stub") }
-        func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect { throw .failed(.notSupportedInMvp, message: "stub") }
-        func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func panelsList(where: PanelWhere?) throws(RavineError) -> PanelList { throw .failed(.notSupportedInMvp, message: "stub") }
-        func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView { throw .failed(.notSupportedInMvp, message: "stub") }
+    private static let dataDirectory = "/Users/test/Library/Application Support/Ravine"
+    private static let contents = "/Applications/Ravine.app/Contents"
+
+    /// What the app bundle holds that runs.
+    private static let programs: Set<String> = [
+        "\(contents)/MacOS/ravine-engine", "\(contents)/MacOS/ravine-helper", "\(contents)/MacOS/gvproxy",
+    ]
+    /// The programs and the two files a computer boots from.
+    private static let runtime = programs.union(["\(contents)/Frameworks/libkrun.dylib", "\(contents)/Resources/Image"])
+
+    /// What the app launches from its bundle on a disk that holds `files`, of which `executables` run.
+    private static func plan(
+        files: Set<String>, executables: Set<String>, environment: [String: String] = [:]
+    ) throws -> EngineLaunchPlan {
+        try #require(EngineLaunchPlan.resolve(
+            config: EngineLaunchConfig(
+                dataDirectory: dataDirectory, executableDirectory: "\(contents)/MacOS", environment: environment),
+            fileExists: { files.contains($0) },
+            isExecutable: { executables.contains($0) }))
     }
 
+    /// The arguments of an engine that runs computers through the bundle's helper.
+    private static let helperArguments = [
+        "--data", dataDirectory,
+        "--managed-by-app",
+        "--driver", "helper",
+        "--helper", "\(contents)/MacOS/ravine-helper",
+        "--base-disk", "\(dataDirectory)/base/disk.raw",
+        "--kernel", "\(contents)/Resources/Image",
+        "--libkrun", "\(contents)/Frameworks/libkrun.dylib",
+        "--gvproxy", "\(contents)/MacOS/gvproxy",
+    ]
+
     @Test func resolvesNestedRavineEngineHelperBundleAndOuterAssets() throws {
-        let cfg = EngineLaunchConfig(
-            dataDirectory: "/Users/test/Library/Application Support/Ravine",
-            executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
-            environment: [:]
-        )
-        let nestedEngine = "/Applications/Ravine.app/Contents/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine"
-        let files: Set<String> = [
-            nestedEngine,
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-            "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
-            "/Applications/Ravine.app/Contents/Resources/Image",
-        ]
-        let execs: Set<String> = [
-            nestedEngine,
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-        ]
-        let plan = try #require(EngineLaunchPlan.resolve(
-            config: cfg,
-            fileExists: { files.contains($0) },
-            isExecutable: { execs.contains($0) }
-        ))
-        #expect(plan.executablePath == nestedEngine)
+        let nested = "\(Self.contents)/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine"
+        let plan = try Self.plan(files: Self.runtime.union([nested]), executables: Self.programs.union([nested]))
+        #expect(plan.executablePath == nested)
         #expect(plan.usesHelperDriver)
-        #expect(plan.arguments == [
-            "--data", "/Users/test/Library/Application Support/Ravine",
-            "--managed-by-app",
-            "--driver", "helper",
-            "--helper", "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "--base-disk", "/Users/test/Library/Application Support/Ravine/base/disk.raw",
-            "--kernel", "/Applications/Ravine.app/Contents/Resources/Image",
-            "--libkrun", "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
-            "--gvproxy", "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-        ])
+        #expect(plan.arguments == Self.helperArguments)
     }
 
     @Test func resolvesBundledLocalEngineWhenBaseDiskAbsent() throws {
-        let cfg = EngineLaunchConfig(
-            dataDirectory: "/Users/test/Library/Application Support/Ravine",
-            executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
-            environment: [:]
-        )
-        let executables: Set<String> = [
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-        ]
-        let plan = try #require(EngineLaunchPlan.resolve(
-            config: cfg,
-            fileExists: { executables.contains($0) },
-            isExecutable: { executables.contains($0) }
-        ))
-        #expect(plan.executablePath == "/Applications/Ravine.app/Contents/MacOS/ravine-engine")
-        #expect(plan.arguments == ["--data", "/Users/test/Library/Application Support/Ravine", "--managed-by-app"])
+        let executables = Self.programs.subtracting(["\(Self.contents)/MacOS/gvproxy"])
+        let plan = try Self.plan(files: executables, executables: executables)
+        #expect(plan.executablePath == "\(Self.contents)/MacOS/ravine-engine")
+        #expect(plan.arguments == ["--data", Self.dataDirectory, "--managed-by-app"])
         #expect(!plan.usesHelperDriver)
     }
 
     @Test func resolvesHelperDriverWhenHelperAndBaseDiskPresent() throws {
-        let cfg = EngineLaunchConfig(
-            dataDirectory: "/Users/test/Library/Application Support/Ravine",
-            executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
-            environment: ["RAVINE_ENGINE_LAUNCHD": "1"]
-        )
-        let files: Set<String> = [
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-            "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
-            "/Applications/Ravine.app/Contents/Resources/Image",
-            "/Users/test/Library/Application Support/Ravine/base/disk.raw",
-        ]
-        let execs: Set<String> = [
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-        ]
-        let plan = try #require(EngineLaunchPlan.resolve(
-            config: cfg,
-            fileExists: { files.contains($0) },
-            isExecutable: { execs.contains($0) }
-        ))
+        let plan = try Self.plan(
+            files: Self.runtime.union(["\(Self.dataDirectory)/base/disk.raw"]), executables: Self.programs,
+            environment: ["RAVINE_ENGINE_LAUNCHD": "1"])
         #expect(plan.usesHelperDriver)
-        #expect(plan.arguments == [
-            "--data", "/Users/test/Library/Application Support/Ravine",
-            "--managed-by-app",
-            "--driver", "helper",
-            "--helper", "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "--base-disk", "/Users/test/Library/Application Support/Ravine/base/disk.raw",
-            "--kernel", "/Applications/Ravine.app/Contents/Resources/Image",
-            "--libkrun", "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
-            "--gvproxy", "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-            "--launchd",
-        ])
+        #expect(plan.arguments == Self.helperArguments + ["--launchd"])
     }
 
     @Test func resolvesHelperDriverBeforeFirstBaseDiskWhenBundledRuntimePresent() throws {
-        let cfg = EngineLaunchConfig(
-            dataDirectory: "/Users/test/Library/Application Support/Ravine",
-            executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
-            environment: [:]
-        )
-        let files: Set<String> = [
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-            "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
-            "/Applications/Ravine.app/Contents/Resources/Image",
-        ]
-        let execs: Set<String> = [
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-        ]
-        let plan = try #require(EngineLaunchPlan.resolve(
-            config: cfg,
-            fileExists: { files.contains($0) },
-            isExecutable: { execs.contains($0) }
-        ))
+        let plan = try Self.plan(files: Self.runtime, executables: Self.programs)
         #expect(plan.usesHelperDriver)
-        #expect(plan.arguments == [
-            "--data", "/Users/test/Library/Application Support/Ravine",
-            "--managed-by-app",
-            "--driver", "helper",
-            "--helper", "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "--base-disk", "/Users/test/Library/Application Support/Ravine/base/disk.raw",
-            "--kernel", "/Applications/Ravine.app/Contents/Resources/Image",
-            "--libkrun", "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
-            "--gvproxy", "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-        ])
+        #expect(plan.arguments == Self.helperArguments)
     }
 
     @Test func signedBundleRuntimeBeatsDataBaseCopiesUnlessEnvOverrides() throws {
-        let dataDir = "/Users/test/Library/Application Support/Ravine"
-        let files: Set<String> = [
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-            "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
-            "/Applications/Ravine.app/Contents/Resources/Image",
-            "\(dataDir)/base/disk.raw",
-            "\(dataDir)/base/Image",
-            "\(dataDir)/base/libkrun.dylib",
-            "\(dataDir)/base/gvproxy",
-            "/opt/dev/Image",
-        ]
-        let execs: Set<String> = [
-            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
-            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
-            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
-            "\(dataDir)/base/gvproxy",
-        ]
-        let bundleFirst = try #require(EngineLaunchPlan.resolve(
-            config: EngineLaunchConfig(
-                dataDirectory: dataDir,
-                executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
-                environment: [:]
-            ),
-            fileExists: { files.contains($0) },
-            isExecutable: { execs.contains($0) }
-        ))
-        #expect(bundleFirst.arguments.contains("/Applications/Ravine.app/Contents/Resources/Image"))
-        #expect(bundleFirst.arguments.contains("/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib"))
-        #expect(bundleFirst.arguments.contains("/Applications/Ravine.app/Contents/MacOS/gvproxy"))
-        #expect(!bundleFirst.arguments.contains("\(dataDir)/base/Image"))
-        #expect(!bundleFirst.arguments.contains("\(dataDir)/base/libkrun.dylib"))
-        #expect(!bundleFirst.arguments.contains("\(dataDir)/base/gvproxy"))
+        let base = "\(Self.dataDirectory)/base"
+        let files = Self.runtime.union([
+            "\(base)/disk.raw", "\(base)/Image", "\(base)/libkrun.dylib", "\(base)/gvproxy", "/opt/dev/Image",
+        ])
+        let executables = Self.programs.union(["\(base)/gvproxy"])
+        let bundleFirst = try Self.plan(files: files, executables: executables)
+        #expect(bundleFirst.arguments.contains("\(Self.contents)/Resources/Image"))
+        #expect(bundleFirst.arguments.contains("\(Self.contents)/Frameworks/libkrun.dylib"))
+        #expect(bundleFirst.arguments.contains("\(Self.contents)/MacOS/gvproxy"))
+        #expect(!bundleFirst.arguments.contains("\(base)/Image"))
+        #expect(!bundleFirst.arguments.contains("\(base)/libkrun.dylib"))
+        #expect(!bundleFirst.arguments.contains("\(base)/gvproxy"))
 
-        let envOverride = try #require(EngineLaunchPlan.resolve(
-            config: EngineLaunchConfig(
-                dataDirectory: dataDir,
-                executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
-                environment: ["RAVINE_KERNEL": "/opt/dev/Image"]
-            ),
-            fileExists: { files.contains($0) },
-            isExecutable: { execs.contains($0) }
-        ))
+        let envOverride = try Self.plan(files: files, executables: executables, environment: ["RAVINE_KERNEL": "/opt/dev/Image"])
         #expect(envOverride.arguments.contains("/opt/dev/Image"))
-        #expect(envOverride.arguments.contains("/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib"))
+        #expect(envOverride.arguments.contains("\(Self.contents)/Frameworks/libkrun.dylib"))
     }
 
     @Test func baseImageStatusReadsOfflineDiagnosticAndIgnoresReadyState() throws {
@@ -412,7 +238,7 @@ struct EngineLauncherTests {
         )
         let launcher = EngineLauncher(
             config: cfg,
-            openClient: { _ in StubClient() },
+            openClient: { _ throws(RavineError) in try FakeEngine().connect() },
             spawnProcess: { _, _ in Issue.record("must not spawn when already listening"); return SpawnedEngine() },
             fileExists: { _ in true },
             isExecutable: { _ in true }
@@ -436,7 +262,7 @@ struct EngineLauncherTests {
             openClient: { _ throws(RavineError) in
                 let n = attempts.withLock { v -> Int in v += 1; return v }
                 if n < 3 { throw .failed(.engineUnreachable, message: "not up yet") }
-                return StubClient()
+                return try FakeEngine().connect()
             },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: false) },
             fileExists: { _ in true },
@@ -489,7 +315,7 @@ struct EngineLauncherTests {
                 // Attempt 1 fails (triggers spawn), child exits immediately (lost flock race),
                 // attempt 2 connects to the winning engine.
                 if n == 1 { throw .failed(.engineUnreachable, message: "racing") }
-                return StubClient()
+                return try FakeEngine().connect()
             },
             spawnProcess: { _, _ in SpawnedEngine(syntheticExited: true) },
             fileExists: { _ in true },
