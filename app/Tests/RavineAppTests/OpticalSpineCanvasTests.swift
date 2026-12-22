@@ -222,6 +222,87 @@ import Testing
         bench.view.tearDown()
     }
 
+    /// A window that is on screen when the test says so.
+    private final class SeenWindow: NSWindow {
+        var isSeen = true {
+            didSet { NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self) }
+        }
+        override var occlusionState: NSWindow.OcclusionState { isSeen ? .visible : [] }
+    }
+
+    /// The waits of a view for its next refresh, which end when the test says so.
+    @MainActor
+    private final class Pauses {
+        private(set) var asked: [Double] = []
+        private var last: AsyncStream<Void>.Continuation?
+
+        func wait(_ seconds: Double) async throws {
+            asked.append(seconds)
+            let (over, end) = AsyncStream<Void>.makeStream()
+            last = end
+            for await _ in over {}
+            try Task.checkCancellation()
+        }
+
+        func end() { last?.finish() }
+
+        /// What was asked for once every task that was ready has run.
+        func settled() async -> [Double] {
+            for _ in 0..<50 { await Task.yield() }
+            return asked
+        }
+    }
+
+    /// The live end is drawn again each time it moved a whole point, half a second to a minute
+    /// apart, and only for a computer that runs, on a window that is seen.
+    @Test func theLiveEndIsDrawnAgainByItselfWhileItIsSeen() async {
+        let bench = Bench()
+        let pauses = Pauses()
+        bench.view.pause = { try await pauses.wait($0) }
+        let window = SeenWindow(contentRect: bench.view.frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(bench.view)
+        #expect(await pauses.settled().isEmpty)
+
+        bench.apply()
+        let point = (bench.view.drawnAxis?.nanosecondsPerPoint ?? 0) / Double(Self.second)
+        #expect((3.6...3.8).contains(point))
+        #expect(await pauses.settled() == [point])
+        let before = bench.view.drawnImageCount
+        bench.now += 4 * Self.second
+        pauses.end()
+        #expect(await pauses.settled().count == 2)
+        #expect(bench.view.drawnImageCount - before == Self.everyImage)
+        #expect(bench.view.drawnAxis?.t1 == bench.now)
+
+        // Out of sight nothing waits, and what is seen again is up to date at once.
+        window.isSeen = false
+        bench.now += 40 * Self.second
+        pauses.end()
+        #expect(await pauses.settled().count == 2)
+        #expect(bench.view.drawnAxis?.t1 != bench.now)
+        window.isSeen = true
+        #expect(bench.view.drawnAxis?.t1 == bench.now)
+        #expect(await pauses.settled().count == 3)
+
+        // A computer that stopped has no live end.
+        bench.apply(isLive: false)
+        pauses.end()
+        #expect(await pauses.settled().count == 3)
+        bench.view.tearDown()
+
+        for (age, seconds) in [(60 * Self.second, 0.5), (10 * 86_400 * Self.second, 60)] {
+            let other = Bench(age: age)
+            let asked = Pauses()
+            other.view.pause = { try await asked.wait($0) }
+            window.contentView?.addSubview(other.view)
+            other.apply()
+            #expect(await asked.settled() == [seconds])
+            other.view.tearDown()
+        }
+        window.close()
+    }
+
     @Test func aNewSizeOrPaletteDrawsEverythingAgain() {
         let bench = Bench()
         #expect(bench.apply() == Self.everyImage)

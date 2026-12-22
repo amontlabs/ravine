@@ -536,6 +536,8 @@ final class OpticalSpineCanvasNSView: NSView {
     private(set) var drawnImageCount = 0
     /// The clock of the live end, for tests.
     var clock: () -> Int64 = GrainBenchClock.nowNs
+    /// Waits the seconds until the live end is drawn again, for tests.
+    var pause: @MainActor (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
 
     private static let strataTop = DesignGeometry.GrainBench.strataTop
     private static let stratumPitch = DesignGeometry.GrainBench.stratumPitch
@@ -1211,8 +1213,8 @@ final class OpticalSpineCanvasNSView: NSView {
         guard let m = model, m.isLive, isVisibleOnScreen, bounds.width > 16 else { return }
         let axis = axis(for: m)
         let delay = min(max(axis.nanosecondsPerPoint / 1_000_000_000, GrainBenchClock.minimumSeconds), GrainBenchClock.maximumSeconds)
-        refreshTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        refreshTask = Task { @MainActor [weak self, pause] in
+            do { try await pause(delay) } catch { return }
             guard let self, !Task.isCancelled else { return }
             self.refreshTask = nil
             self.liveNowNs = self.clock()
