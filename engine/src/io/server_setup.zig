@@ -1248,9 +1248,15 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (std.mem.eql(u8, line, "RAVINE_UNINSTALLED")) res.outcome = .ok;
         if (std.mem.startsWith(u8, line, "DATA=")) try replaceDupe(gpa, &res.kept_data_dir, line["DATA=".len..]);
-        if (std.mem.eql(u8, line, "REMOVED_SERVICE=1")) res.removed_service = true;
-        if (std.mem.eql(u8, line, "REMOVED_BIN=1")) res.removed_bin = true;
-        if (std.mem.eql(u8, line, "REMOVED_LIB=1")) res.removed_lib = true;
+        // The last value said of a thing is the one that holds.
+        for ([_]struct { []const u8, *bool }{
+            .{ "REMOVED_SERVICE=", &res.removed_service },
+            .{ "REMOVED_BIN=", &res.removed_bin },
+            .{ "REMOVED_LIB=", &res.removed_lib },
+        }) |named| {
+            const prefix, const removed = named;
+            if (std.mem.startsWith(u8, line, prefix)) removed.* = std.mem.eql(u8, line[prefix.len..], "1");
+        }
     }
     if (res.outcome == .ok) return res;
     // An output without the script's own last word is no report of what was removed.
@@ -1999,6 +2005,20 @@ test "uninstallServer and uninstallLocal remove only the 3 fixed paths without s
             }
         }
     }.run);
+}
+
+test "uninstallServer reports the last value the server says of each thing removed" {
+    const gpa = testing.allocator;
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    const body = "cat > /dev/null\nprintf 'DATA=/first\\nREMOVED_SERVICE=1\\nREMOVED_BIN=1\\nREMOVED_LIB=0\\nRAVINE_UNINSTALLED\\nDATA=/last\\nREMOVED_SERVICE=0\\nREMOVED_BIN=\\nREMOVED_LIB=1\\n'";
+    rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-twice", body, &rig.ssh_buf);
+    var res = try rig.uninstall(gpa);
+    defer res.deinit(gpa);
+    try testing.expectEqual(UninstallOutcome.ok, res.outcome);
+    try testing.expectEqualStrings("/last", res.kept_data_dir.?);
+    try testing.expectEqual([3]bool{ false, false, true }, .{ res.removed_service, res.removed_bin, res.removed_lib });
 }
 
 test "installServer refuses regular file, foreign symlink, or traversal symlink at ~/.local/bin/ravine without touching bin or lib" {
