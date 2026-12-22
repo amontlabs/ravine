@@ -2060,9 +2060,8 @@ const Tap = struct {
                 return;
             };
         }
-        var to_body: ToBody = .{ .body = t.body };
         if (t.dec) |*d| {
-            d.feed(b, t.scratch, &to_body) catch {
+            d.feed(b, t.scratch, t.body) catch {
                 t.msg_failed = true;
             };
         }
@@ -2084,9 +2083,8 @@ const Tap = struct {
                     return;
                 };
             }
-            var to_body: ToBody = .{ .body = t.body };
             if (t.dec) |*d| {
-                d.feed("\x00\x00\xff\xff", t.scratch, &to_body) catch {
+                d.feed("\x00\x00\xff\xff", t.scratch, t.body) catch {
                     t.unread += 1;
                     t.msg_failed = false;
                     d.deinit();
@@ -2118,13 +2116,6 @@ fn parseWsExtensions(head: []const u8, headers: []const http1.Header) ws.Extensi
 }
 
 /// Gives decoded bytes to a model call's parser, when there is one.
-const ToBody = struct {
-    body: *model.MaybeReader,
-    pub fn plain(t: *ToBody, bytes: []const u8) void {
-        t.body.plain(bytes);
-    }
-};
-
 /// Gives a reply's decoded content to its parser only once every value of a secret in it is
 /// replaced, as the program receives it: a reading map never reads a value a host sent back
 /// (`reading-maps-and-provider-extensions`). With no search, nothing is read. Content the
@@ -2533,29 +2524,18 @@ const Exchange = struct {
     /// cut to what an ask shows. The rules still match the path as sent, kept in memory only: a
     /// value with a slash in it, cleared, would change what the path names.
     fn clearShown(self: *Exchange, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
-        var t_stack: [1024]u8 = undefined;
-        const t_heap = target.len > t_stack.len;
-        const t = if (t_heap) try self.gpa.dupe(u8, target) else blk: {
-            @memcpy(t_stack[0..target.len], target);
-            break :blk t_stack[0..target.len];
-        };
+        const shown = try self.gpa.alloc(u8, target.len + method.len);
         defer {
-            std.crypto.secureZero(u8, t);
-            if (t_heap) self.gpa.free(t);
+            std.crypto.secureZero(u8, shown);
+            self.gpa.free(shown);
         }
+        const t = shown[0..target.len];
+        const m = shown[target.len..];
+        @memcpy(t, target);
+        @memcpy(m, method);
         if (try self.conn.shared.record.scrubAll(t, .{ .lines = false })) {
             f.show(t);
             f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
-        }
-        var m_stack: [hold.method_max]u8 = undefined;
-        const m_heap = method.len > m_stack.len;
-        const m = if (m_heap) try self.gpa.dupe(u8, method) else blk: {
-            @memcpy(m_stack[0..method.len], method);
-            break :blk m_stack[0..method.len];
-        };
-        defer {
-            std.crypto.secureZero(u8, m);
-            if (m_heap) self.gpa.free(m);
         }
         if (try self.conn.shared.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
     }
@@ -3250,20 +3230,33 @@ const Exchange = struct {
     /// value is replaced in place, and a value in what frames the reply cuts it.
     fn searchHead(self: *Exchange, head: []u8, response: *const http1.Response) OneError!void {
         const hs = self.host_set orelse return;
-        const accept_before: ?u64 = if (response.fields.sec_websocket_accept) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
-        const proto_before: ?u64 = if (response.fields.sec_websocket_protocol) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
+        const before = handshakeOf(response, head);
         var removals: redact.Removals = .{};
         escaped.redactAll(self.gpa, &hs.set, head, &removals, .{ .lines = false }) catch return self.cut("out-of-memory");
         if (removals.count() == 0) return;
         self.noteRemovals(&removals, "header");
         var again: http1.Response = undefined;
         again.parse(head) catch return self.cut("value-in-the-framing");
-        const accept_after: ?u64 = if (again.fields.sec_websocket_accept) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
-        const proto_after: ?u64 = if (again.fields.sec_websocket_protocol) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
         if (again.status != response.status or
             again.isWebSocketUpgrade() != response.isWebSocketUpgrade() or
-            accept_after != accept_before or
-            proto_after != proto_before) return self.cut("value-in-the-framing");
+            !before.same(handshakeOf(&again, head))) return self.cut("value-in-the-framing");
+    }
+
+    /// What a program checks of a WebSocket handshake, hashed: the search writes over the head.
+    const Handshake = struct {
+        accept: ?u64,
+        protocol: ?u64,
+
+        fn same(a: Handshake, b: Handshake) bool {
+            return a.accept == b.accept and a.protocol == b.protocol;
+        }
+    };
+
+    fn handshakeOf(r: *const http1.Response, head: []const u8) Handshake {
+        return .{
+            .accept = if (r.fields.sec_websocket_accept) |s| std.hash.Wyhash.hash(0, s.of(head)) else null,
+            .protocol = if (r.fields.sec_websocket_protocol) |s| std.hash.Wyhash.hash(0, s.of(head)) else null,
+        };
     }
 
     fn cut(self: *Exchange, why: []const u8) OneError {
@@ -3282,9 +3275,6 @@ const Exchange = struct {
     /// Forwards one reply. Returns whether the connection can carry another request.
     fn relayReply(self: *Exchange, response: *const http1.Response, head_len: usize, is_head: bool, route: ?model.Route) OneError!bool {
         const shared = self.conn.shared;
-        const idle_ms = self.idleMs();
-        const client = &self.conn.client;
-        const upstream = &self.conn.upstream;
         const head = self.ubuf[0..head_len];
         const kind = response.body(is_head);
         const coding = decode.codingOf(if (response.fields.content_encoding) |s| s.of(head) else null);
@@ -3313,8 +3303,7 @@ const Exchange = struct {
             std.mem.copyForwards(u8, self.ubuf[0..rest.len], rest);
             self.ulen = rest.len;
         }
-        var body = http1.Body.init(kind);
-        var to_body: ToBody = .{ .body = reader };
+        const keep = !kind.isUntilClose() and !response.fields.connection_close;
         defer if (reader.reader) |rd| {
             const read = rd.finishReply();
             const unread = read.unread + reader.not_given;
@@ -3324,46 +3313,9 @@ const Exchange = struct {
 
         const hs = self.host_set orelse {
             // No secret goes to this host: nothing to search for, the reply passes as it came.
-            try client.writeAll(head, idle_ms);
-            var decoder: ?decode.Decoder = null;
-            defer if (decoder) |*d| d.deinit();
-            var decodable = true;
-            if (!coding.isIdentity() and reader.reader != null) {
-                decoder = decode.Decoder.init(coding, reply_decode_max) catch null;
-                decodable = decoder != null;
-            }
-            while (!body.done()) {
-                if (rest.len == 0) {
-                    const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
-                    if (n == 0) {
-                        if (kind.isUntilClose()) break;
-                        return error.Cut;
-                    }
-                    rest = self.ubuf[0..n];
-                }
-                // Everything of this piece that belongs to the reply goes on in one write.
-                var used: usize = 0;
-                while (used < rest.len and !body.done()) {
-                    const seg = body.next(rest[used..]) catch |err| {
-                        try client.writeAll(rest[0..used], idle_ms);
-                        return self.cut(http1.refusalName(err));
-                    };
-                    const bytes = rest[used..][0..seg.len];
-                    if (seg.kind.isContent() and reader.reader != null and decodable) {
-                        if (decoder) |*d| {
-                            d.feed(bytes, self.dscratch, &to_body) catch {
-                                decodable = false;
-                            };
-                        } else {
-                            to_body.plain(bytes);
-                        }
-                    }
-                    used += seg.len;
-                }
-                try client.writeAll(rest[0..used], idle_ms);
-                rest = rest[used..];
-            }
-            return !kind.isUntilClose() and !response.fields.connection_close;
+            try self.sendProgram(head);
+            try self.relayUnsearched(kind, coding, &rest, reader);
+            return keep;
         };
 
         // The head: a value in a header is replaced in place. If that changed how the reply is
@@ -3379,79 +3331,123 @@ const Exchange = struct {
         }
 
         if (coding.isIdentity()) {
-            try client.writeAll(head, idle_ms);
-            const r = if (self.redactor) |*red| red else return self.cut("not-searched");
-            r.reset();
-            // Non-chunked identity replies contain only content bytes: feed `r.ready()` directly
-            // to the model reader instead of running a duplicate `reader_redactor` pass.
-            const direct_reader = !kind.isChunked();
-            var red_body: RedactedBody = .of(if (direct_reader) null else self.readerRedactor(), reader);
-            while (!body.done()) {
-                if (rest.len == 0) {
-                    const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
-                    if (n == 0) {
-                        if (kind.isUntilClose()) break;
-                        return error.Cut;
-                    }
-                    rest = self.ubuf[0..n];
-                }
-                // Batch all segments of this read chunk into `r` before a single `writeAll`.
-                while (rest.len > 0 and !body.done()) {
-                    const seg = body.next(rest) catch |err| return self.cut(http1.refusalName(err));
-                    const bytes = rest[0..seg.len];
-                    if (r.buf.len - r.len < bytes.len or r.n_ext + 1 >= r.extents.len) {
-                        const ready = r.ready();
-                        if (ready.len > 0) {
-                            if (direct_reader) to_body.plain(ready);
-                            try client.writeAll(ready, idle_ms);
-                            r.consume(ready.len);
-                        }
-                    }
-                    switch (seg.kind) {
-                        .content, .trailer => {
-                            r.content(bytes) catch return self.cut("held-too-much");
-                            if (!direct_reader and seg.kind.isContent()) red_body.plain(bytes);
-                        },
-                        .framing => r.framing(bytes) catch return self.cut("held-too-much"),
-                        .end => {},
-                    }
-                    rest = rest[seg.len..];
-                }
-                const ready = r.ready();
-                if (ready.len > 0) {
-                    if (direct_reader) to_body.plain(ready);
-                    try client.writeAll(ready, idle_ms);
-                    r.consume(ready.len);
-                }
-            }
-            r.finish();
-            if (!direct_reader) red_body.finish();
-            const tail_ready = r.ready();
-            if (tail_ready.len > 0) {
-                if (direct_reader) to_body.plain(tail_ready);
-                try client.writeAll(tail_ready, idle_ms);
-                r.consume(tail_ready.len);
-            }
-            self.noteRemovals(&r.removals, "body");
-            return !kind.isUntilClose() and !response.fields.connection_close;
+            try self.sendProgram(head);
+            try self.relayIdentity(kind, &rest, reader);
+            return keep;
         }
-
         switch (coding) {
             .unknown => return self.cut("coding-not-read"),
             else => {},
         }
-
         // A compressed reply short enough to hold whole: searched before any of it goes on.
         switch (kind) {
             .length => |length| if (length <= self.applied.cfg.hold_whole_max) {
-                return self.relayHeldWhole(response, head, length, coding, &rest, &to_body);
+                try self.relayHeldWhole(hs, response, head, length, coding, &rest, reader);
+                return keep;
             },
             .none, .chunked, .until_close => {},
         }
+        try self.sendProgram(head);
+        try self.relayCompressed(hs, kind, coding, &rest, reader);
+        return keep;
+    }
 
-        // A compressed reply that streams: its bytes go on as they came, behind a decoded copy
-        // that is searched. A value found cuts it.
-        try client.writeAll(head, idle_ms);
+    fn sendProgram(self: *Exchange, bytes: []const u8) net.Error!void {
+        return self.conn.client.writeAll(bytes, self.idleMs());
+    }
+
+    /// Reads more of a reply into `rest` once nothing is left in it. False at the end of a reply
+    /// that lasts until its host closes.
+    fn moreOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8) OneError!bool {
+        if (rest.len > 0) return true;
+        const n = try self.conn.upstream.read(self.ubuf[0..read_max], self.idleMs());
+        if (n == 0) return if (kind.isUntilClose()) false else error.Cut;
+        rest.* = self.ubuf[0..n];
+        return true;
+    }
+
+    /// Forwards a reply's body as it comes, and gives what it decodes to to `reader`, for as long
+    /// as it can be decoded.
+    fn relayUnsearched(self: *Exchange, kind: http1.BodyKind, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
+        var body = http1.Body.init(kind);
+        var decoder: ?decode.Decoder = null;
+        defer if (decoder) |*d| d.deinit();
+        var read = reader.reader != null;
+        if (read and !coding.isIdentity()) {
+            decoder = decode.Decoder.init(coding, reply_decode_max) catch null;
+            read = decoder != null;
+        }
+        while (!body.done()) {
+            if (!try self.moreOfReply(kind, rest)) break;
+            // Everything of this piece that belongs to the reply goes on in one write.
+            var used: usize = 0;
+            while (used < rest.len and !body.done()) {
+                const seg = body.next(rest.*[used..]) catch |err| {
+                    try self.sendProgram(rest.*[0..used]);
+                    return self.cut(http1.refusalName(err));
+                };
+                const bytes = rest.*[used..][0..seg.len];
+                if (read and seg.kind.isContent()) {
+                    if (decoder) |*d| {
+                        d.feed(bytes, self.dscratch, reader) catch {
+                            read = false;
+                        };
+                    } else reader.plain(bytes);
+                }
+                used += seg.len;
+            }
+            try self.sendProgram(rest.*[0..used]);
+            rest.* = rest.*[used..];
+        }
+    }
+
+    /// Forwards the body of a reply in no coding, every value of a secret in it replaced.
+    fn relayIdentity(self: *Exchange, kind: http1.BodyKind, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
+        const r = if (self.redactor) |*red| red else return self.cut("not-searched");
+        r.reset();
+        var body = http1.Body.init(kind);
+        // With no chunks, what goes on is content alone: the reader gets it as it goes. Else the
+        // content is searched for it apart.
+        const chunked = kind.isChunked();
+        const as_sent = if (chunked) null else reader;
+        var red_body: RedactedBody = .of(if (chunked) self.readerRedactor() else null, reader);
+        while (!body.done()) {
+            if (!try self.moreOfReply(kind, rest)) break;
+            // What this piece lets go goes on in one write, unless the search has no room left.
+            while (rest.len > 0 and !body.done()) {
+                const seg = body.next(rest.*) catch |err| return self.cut(http1.refusalName(err));
+                const bytes = rest.*[0..seg.len];
+                if (r.buf.len - r.len < bytes.len or r.n_ext + 1 >= r.extents.len) try self.sendReady(r, as_sent);
+                switch (seg.kind) {
+                    .content, .trailer => {
+                        r.content(bytes) catch return self.cut("held-too-much");
+                        if (chunked and seg.kind.isContent()) red_body.plain(bytes);
+                    },
+                    .framing => r.framing(bytes) catch return self.cut("held-too-much"),
+                    .end => {},
+                }
+                rest.* = rest.*[seg.len..];
+            }
+            try self.sendReady(r, as_sent);
+        }
+        r.finish();
+        red_body.finish();
+        try self.sendReady(r, as_sent);
+        self.noteRemovals(&r.removals, "body");
+    }
+
+    /// Sends the program what `r` may let go, and gives it to `reader` when there is one.
+    fn sendReady(self: *Exchange, r: *redact.Redactor, reader: ?*model.MaybeReader) net.Error!void {
+        const ready = r.ready();
+        if (ready.len == 0) return;
+        if (reader) |rd| rd.plain(ready);
+        try self.sendProgram(ready);
+        r.consume(ready.len);
+    }
+
+    /// Forwards the body of a compressed reply that streams: its bytes go on as they came, behind
+    /// a decoded copy that is searched. A value found cuts it.
+    fn relayCompressed(self: *Exchange, hs: *const HostSet, kind: http1.BodyKind, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
         var red_body: RedactedBody = .of(self.readerRedactor(), reader);
@@ -3462,53 +3458,42 @@ const Exchange = struct {
             std.crypto.secureZero(u8, tail.items);
             tail.deinit(self.gpa);
         }
-        while (true) {
-            var ended = body.done();
-            if (!ended and rest.len == 0) {
-                const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
-                if (n == 0) {
-                    if (!kind.isUntilClose()) return error.Cut;
-                    ended = true;
-                } else {
-                    rest = self.ubuf[0..n];
-                }
-            }
+        var body = http1.Body.init(kind);
+        var ended = false;
+        while (!ended) {
+            ended = body.done() or !try self.moreOfReply(kind, rest);
             // One piece as it came from the host, framing and content.
             while (rest.len > 0 and !body.done()) {
-                const seg = body.next(rest) catch |err| return self.cut(http1.refusalName(err));
+                const seg = body.next(rest.*) catch |err| return self.cut(http1.refusalName(err));
                 const is_trailer = switch (seg.kind) {
                     .trailer => true,
                     .framing, .content, .end => false,
                 };
                 if (is_trailer or tail.items.len > 0) {
-                    tail.appendSlice(self.gpa, rest[0..seg.len]) catch return self.cut("out-of-memory");
+                    tail.appendSlice(self.gpa, rest.*[0..seg.len]) catch return self.cut("out-of-memory");
                 } else {
-                    relay.take(self.gpa, rest[0..seg.len], seg.kind.isContent(), &red_body) catch return self.cut("out-of-memory");
+                    relay.take(self.gpa, rest.*[0..seg.len], seg.kind.isContent(), &red_body) catch return self.cut("out-of-memory");
                 }
-                rest = rest[seg.len..];
+                rest.* = rest.*[seg.len..];
             }
             ended = ended or body.done();
             try self.applyGuardDecision(&relay, ended, null);
-            if (ended) break;
         }
         red_body.finish();
         if (tail.items.len > 0) {
             var tail_removals: redact.Removals = .{};
             escaped.redactAll(self.gpa, &hs.set, tail.items, &tail_removals, .{ .lines = false }) catch return self.cut("out-of-memory");
             self.noteRemovals(&tail_removals, "trailer");
-            try client.writeAll(tail.items, idle_ms);
+            try self.sendProgram(tail.items);
         }
-        return !kind.isUntilClose() and !response.fields.connection_close;
     }
 
     fn applyGuardDecision(self: *Exchange, r: *guard.Relay, ended: bool, head_first: ?[]const u8) OneError!void {
-        const idle_ms = self.idleMs();
-        const client = &self.conn.client;
         switch (r.decide(ended)) {
             .send => |n| {
-                if (head_first) |h| try client.writeAll(h, idle_ms);
+                if (head_first) |h| try self.sendProgram(h);
                 if (n > 0) {
-                    try client.writeAll(r.heldBytes()[0..n], idle_ms);
+                    try self.sendProgram(r.heldBytes()[0..n]);
                     r.sent(n);
                 }
             },
@@ -3541,11 +3526,7 @@ const Exchange = struct {
     /// as it came. With one, the value is replaced in the decoded body, which is written again
     /// in the same coding, uncompressed, with its new length: the one change this boundary makes
     /// to a reply's framing, and it is recorded.
-    fn relayHeldWhole(self: *Exchange, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, to_body: *ToBody) OneError!bool {
-        const idle_ms = self.idleMs();
-        const client = &self.conn.client;
-        const upstream = &self.conn.upstream;
-        const hs = self.host_set orelse return self.cut("not-searched");
+    fn relayHeldWhole(self: *Exchange, hs: *const HostSet, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         const gpa = self.gpa;
         const wire = gpa.alloc(u8, @intCast(length)) catch return self.cut("out-of-memory");
         defer {
@@ -3556,7 +3537,7 @@ const Exchange = struct {
         var have: usize = 0;
         while (have < wire.len) {
             if (rest.len == 0) {
-                const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
+                const n = try self.conn.upstream.read(self.ubuf[0..read_max], self.idleMs());
                 if (n == 0) return error.Cut;
                 rest.* = self.ubuf[0..n];
             }
@@ -3581,15 +3562,14 @@ const Exchange = struct {
             // Too large to hold decoded: searched as a reply that streams, from the bytes held.
             std.crypto.secureZero(u8, plain_list.items);
             plain_list.clearAndFree(gpa);
-            var red_body: RedactedBody = .of(self.readerRedactor(), to_body.body);
-            return self.relayHeldStreaming(response, head, wire, coding, &red_body);
+            return self.relayHeldStreaming(hs, head, wire, coding, reader);
         };
         if (sink.failed) return self.cut("out-of-memory");
         if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
 
         var removals: redact.Removals = .{};
         escaped.redactAll(gpa, &hs.set, plain_list.items, &removals, .{}) catch return self.cut("out-of-memory");
-        to_body.plain(plain_list.items);
+        reader.plain(plain_list.items);
         // The bytes as they came are searched too: what the decoder stepped over reaches the
         // program as it is. Written again from the decoded body, they are gone.
         var wire_found: redact.Removals = .{};
@@ -3599,11 +3579,10 @@ const Exchange = struct {
             det.feed(wire);
             wire_found = det.found;
         }
-        const keep = !response.fields.connection_close;
         if (removals.count() == 0 and wire_found.count() == 0) {
-            try client.writeAll(head, idle_ms);
-            try client.writeAll(wire, idle_ms);
-            return keep;
+            try self.sendProgram(head);
+            try self.sendProgram(wire);
+            return;
         }
         self.noteRemovals(&removals, "body");
         self.noteRemovals(&wire_found, "body-as-sent");
@@ -3616,11 +3595,10 @@ const Exchange = struct {
         var len_buf: [24]u8 = undefined;
         const len_text = std.fmt.bufPrint(&len_buf, "{d}", .{again.len}) catch return self.cut("value-in-the-framing");
         self.note("\"reply-rewritten\",\"why\":\"value-in-a-compressed-reply\",\"length_was\":{d},\"length_is\":{d}", .{ length, again.len });
-        try client.writeAll(head[0..cl.start], idle_ms);
-        try client.writeAll(len_text, idle_ms);
-        try client.writeAll(head[cl.end..], idle_ms);
-        try client.writeAll(again, idle_ms);
-        return keep;
+        try self.sendProgram(head[0..cl.start]);
+        try self.sendProgram(len_text);
+        try self.sendProgram(head[cl.end..]);
+        try self.sendProgram(again);
     }
 
     fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
@@ -3645,14 +3623,13 @@ const Exchange = struct {
 
     /// A reply held whole whose decoded body is too large to hold: the bytes held go through
     /// the streaming guard, which keeps at most 64 KiB of what they decode to.
-    fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *RedactedBody) OneError!bool {
-        const hs = self.host_set orelse return self.cut("not-searched");
+    fn relayHeldStreaming(self: *Exchange, hs: *const HostSet, head: []u8, wire: []const u8, coding: decode.Coding, reader: *model.MaybeReader) OneError!void {
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
-        relay.take(self.gpa, wire, true, to_body) catch return self.cut("out-of-memory");
-        to_body.finish();
+        var red_body: RedactedBody = .of(self.readerRedactor(), reader);
+        relay.take(self.gpa, wire, true, &red_body) catch return self.cut("out-of-memory");
+        red_body.finish();
         try self.applyGuardDecision(&relay, true, head);
-        return !response.fields.connection_close;
     }
 
     /// After `101 Switching Protocols`: the connection is a WebSocket. Every read host's frames
