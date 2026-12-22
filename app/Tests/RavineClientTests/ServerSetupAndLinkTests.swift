@@ -303,20 +303,22 @@ import Testing
             (same, .installed, "0.2.0"), (older, .olderInstalled, "0.1.4"),
         ] {
             let found = try check(inPath: "", service: service)
-            #expect(found.outcome == outcome && found.installedVersion == version && !found.hidesRunningEngine, "\(service)")
+            #expect(found.outcome == outcome && found.installedVersion == version && !found.hidesEngine, "\(service)")
         }
         // Where its `ravine` is comes with it, also at a path no connection can name.
         #expect(try check(inPath: "", service: same).installedRavinePath?.hasSuffix("/home me/lib/ravine/9/ravine") == true)
-        #expect(try check(inPath: "", service: nil).hidesRunningEngine)
+        #expect(try check(inPath: "", service: nil).hidesEngine)
         // So is one that is stopped, or waits for its restart. One that tells nothing refuses nothing then:
         // an install that failed leaves such a service behind.
         for (service, outcome) in [
             ("ravine 0.3.0, protocol 10", ServerCheckOutcome.newerInstalled), (same, .installed), (older, .olderInstalled),
-            (nil, .ready), ("gibberish", .ready),
+            ("ravine 99.0.0+build.2, protocol 9", .newerInstalled), (nil, .ready),
         ] {
             let found = try check(inPath: "", service: service, active: false)
-            #expect(found.outcome == outcome && !found.hidesRunningEngine, "\(service ?? "none")")
+            #expect(found.outcome == outcome && !found.hidesEngine, "\(service ?? "none")")
         }
+        // One whose release cannot be read is there all the same.
+        #expect(try check(inPath: "", service: "gibberish", active: false).hidesEngine)
         // The release in the path is replaced as well: none of the two is ever set back.
         #expect(try check(inPath: "ravine 0.3.0, protocol 10", service: older).outcome == .newerInstalled)
         #expect(try check(inPath: same, service: older).outcome == .olderInstalled)

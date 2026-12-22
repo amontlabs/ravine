@@ -34,8 +34,8 @@ const output_max = 64 * 1024;
 /// Maximum bytes allowed for a single bundled payload file (512 MiB, well under ustar's 8 GiB limit).
 const payload_file_max: u64 = 512 * 1024 * 1024;
 
-/// Whether `v` is a valid Ravine version word: 1 to 64 bytes of `[0-9A-Za-z._-]`, no `..`, no `/`,
-/// and not starting with `-` or `.` so no remote tool reads it as a flag or hidden path.
+/// Whether `v` is a version an install can name a directory by: 1 to 64 bytes of `[0-9A-Za-z._-]`, no
+/// `..`, no `/`, and not starting with `-` or `.` so no remote tool reads it as a flag or hidden path.
 pub fn validVersion(v: []const u8) bool {
     if (v.len == 0 or v.len > version_max) return false;
     if (v[0] == '-' or v[0] == '.') return false;
@@ -46,11 +46,23 @@ pub fn validVersion(v: []const u8) bool {
     return true;
 }
 
-/// Parsed semantic version (`major.minor.patch`, optional `-prerelease`).
+/// The most bytes read of a version that a server reports.
+const reported_max = 160;
+
+/// Whether `v` can be a version that a server reports: what SemVer allows, `+build` too, and any other
+/// word of those characters. It names no directory here, so no more is asked of it.
+fn validReported(v: []const u8) bool {
+    if (v.len == 0 or v.len > reported_max or !std.ascii.isAlphanumeric(v[0])) return false;
+    for (v) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "._-+", ch) != null)) return false;
+    }
+    return true;
+}
+
+/// Parsed semantic version (`major.minor.patch`, optional `-prerelease`), its numbers as they are
+/// written: a build's date and time is past any integer.
 pub const Semver = struct {
-    major: u32,
-    minor: u32,
-    patch: u32,
+    core: [3][]const u8,
     pre: []const u8 = "",
 };
 
@@ -75,10 +87,8 @@ pub fn parseSemver(text: []const u8) ?Semver {
     const pat_s = parts.next() orelse return null;
     if (parts.next() != null) return null;
 
-    const major = parseUnsignedDecimal(maj_s) orelse return null;
-    const minor = parseUnsignedDecimal(min_s) orelse return null;
-    const patch = parseUnsignedDecimal(pat_s) orelse return null;
-    return .{ .major = major, .minor = minor, .patch = patch, .pre = pre };
+    if (!isDigits(maj_s) or !isDigits(min_s) or !isDigits(pat_s)) return null;
+    return .{ .core = .{ maj_s, min_s, pat_s }, .pre = pre };
 }
 
 fn parseUnsignedDecimal(s: []const u8) ?u32 {
@@ -93,13 +103,21 @@ fn isDigits(s: []const u8) bool {
     return s.len > 0;
 }
 
+/// The order of two numbers of any size: the longer is the larger, and of one length the text tells.
+fn orderNumbers(a: []const u8, b: []const u8) std.math.Order {
+    const an = std.mem.trimStart(u8, a, "0");
+    const bn = std.mem.trimStart(u8, b, "0");
+    return if (an.len != bn.len) std.math.order(an.len, bn.len) else std.mem.order(u8, an, bn);
+}
+
 /// Compares two semantic version strings numerically. Returns null if either is not valid semver.
 pub fn compareSemver(a_text: []const u8, b_text: []const u8) ?std.math.Order {
     const a = parseSemver(a_text) orelse return null;
     const b = parseSemver(b_text) orelse return null;
-    if (a.major != b.major) return std.math.order(a.major, b.major);
-    if (a.minor != b.minor) return std.math.order(a.minor, b.minor);
-    if (a.patch != b.patch) return std.math.order(a.patch, b.patch);
+    for (a.core, b.core) |an, bn| {
+        const ord = orderNumbers(an, bn);
+        if (ord != .eq) return ord;
+    }
     // SemVer 2.0.0: a release without pre-release has higher precedence than a pre-release.
     if (a.pre.len == 0 and b.pre.len == 0) return .eq;
     if (a.pre.len == 0) return .gt;
@@ -115,11 +133,7 @@ pub fn compareSemver(a_text: []const u8, b_text: []const u8) ?std.math.Order {
         const a_number = isDigits(ap.?);
         const b_number = isDigits(bp.?);
         if (a_number and b_number) {
-            // A number of any size: the longer is the larger, and of one length the text tells.
-            const an = std.mem.trimStart(u8, ap.?, "0");
-            const bn = std.mem.trimStart(u8, bp.?, "0");
-            if (an.len != bn.len) return std.math.order(an.len, bn.len);
-            const ord = std.mem.order(u8, an, bn);
+            const ord = orderNumbers(ap.?, bp.?);
             if (ord != .eq) return ord;
         } else if (a_number) {
             return .lt;
@@ -174,7 +188,7 @@ pub fn parseVersionLine(raw: []const u8) ?ParsedVersion {
         ver_part = rest[0..sp];
     }
 
-    if (!validVersion(ver_part)) return null;
+    if (!validReported(ver_part)) return null;
     if (!had_prefix and parseSemver(ver_part) == null) return null;
     return .{ .version = ver_part, .protocol = proto };
 }
@@ -272,6 +286,8 @@ pub const CheckResult = struct {
     /// Whether the engine the service starts told its release. When it did not, what is installed is
     /// no ground to update the server: what runs there can be a newer one.
     tells_running_engine: bool = true,
+    /// Whether an install refuses this server as `Reason.engine_unknown`.
+    engine_unknown: bool = false,
     /// Whether the engine the service starts has the data directory asked for. One that tells no
     /// release is not known to have another.
     serves_data_dir: bool = true,
@@ -362,7 +378,8 @@ pub const timed_out_detail = "the server stopped answering";
 /// The detail of one whose server had all the files, and did not say how it ended.
 pub const unfinished_detail = "the server stopped answering before it said how the install ended: it may still be finishing there, and running this again is safe";
 
-/// The detail of one refused over an engine that does not tell its release.
+/// The detail of one refused over an engine whose release cannot be read, which runs, or is stopped.
+const engine_unknown_stopped_detail = "Which release ravine-engine.service starts on this server could not be read, so nothing was installed. If it is older than {s}, remove ~/.config/systemd/user/ravine-engine.service there, then run this again. The computers and their data are kept.";
 const engine_unknown_detail = "ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed. If it is older than {s}, stop it there with systemctl --user stop ravine-engine.service, then run this again.";
 
 pub const InstallOutcome = enum {
@@ -381,7 +398,7 @@ pub const InstallOutcome = enum {
 pub const Reason = enum {
     /// The server has a newer release than this one: nothing was installed.
     newer_installed,
-    /// An engine runs there and does not tell its release: nothing was installed.
+    /// Which release the service starts there cannot be read: nothing was installed.
     engine_unknown,
     /// The server has another release than the one seen before the files were sent: nothing was
     /// installed.
@@ -1716,7 +1733,7 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     res.home_dir = try gpa.dupe(u8, said.home);
     res.data_dir = try gpa.dupe(u8, said.data_dir);
     const mine: Release = .{ .version = opts.local_version, .protocol = opts.local_protocol, .min_protocol = opts.min_protocol };
-    const seen: Seen = .{ .active = res.service_active, .served = parseServed(said.served_version), .found = parseVersionLine(said.ravine_version) };
+    const seen: Seen = .of(res.service_active, said.served_version, said.ravine_version);
     const judged = judge(seen, mine);
     if (seen.shown(judged)) |v| {
         res.installed_version = try gpa.dupe(u8, v.version);
@@ -1729,6 +1746,7 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
     res.serves_data_dir = !is(u8, said.same_data, "no");
     res.tells_running_engine = res.platform != .linux or seen.served != null;
     res.relation = judged.relation();
+    res.engine_unknown = judged == .hidden;
 
     const kvm, const cow, const linger = switch (res.platform) {
         .linux => linux: {
@@ -1795,8 +1813,16 @@ const Seen = struct {
     active: bool,
     /// The release of the engine that service starts; null when it does not tell it.
     served: ?ParsedVersion,
+    /// Its `ravine` says something of itself, and no release that can be read.
+    unread: bool = false,
     /// The release of the first `ravine` in the path.
     found: ?ParsedVersion,
+
+    /// Reads what the service's own `ravine` and the first in the path say of themselves.
+    fn of(active: bool, served: []const u8, found: []const u8) Seen {
+        const read = parseServed(served);
+        return .{ .active = active, .served = read, .unread = read == null and served.len > 0, .found = parseVersionLine(found) };
+    }
 
     /// The release a server judged so is told to have.
     fn shown(self: Seen, judged: Judged) ?ParsedVersion {
@@ -1812,7 +1838,8 @@ const Seen = struct {
 };
 
 /// What may be done to a server: a `newer` one is never set back, and over a `hidden` one, whose
-/// engine runs and does not tell its release, nothing is installed.
+/// engine is of a release that cannot be read, nothing is installed. A service that is stopped and
+/// says nothing at all of its release hides none: an install that failed can leave one.
 const Judged = enum {
     none,
     older,
@@ -1836,7 +1863,7 @@ const Judged = enum {
 fn judge(seen: Seen, mine: Release) Judged {
     const found = if (seen.found) |v| v.relationTo(mine) else null;
     if (found == .newer) return .newer;
-    const relation = if (seen.served) |v| v.relationTo(mine) else if (seen.active) return .hidden else found orelse return .none;
+    const relation = if (seen.served) |v| v.relationTo(mine) else if (seen.active or seen.unread) return .hidden else found orelse return .none;
     return switch (relation) {
         .older => .older,
         .same => .same,
@@ -2055,7 +2082,7 @@ const Push = struct {
         const served = parts.next() orelse return null;
         const found = parts.next() orelse return null;
         return .{
-            .releases = .{ .active = std.mem.eql(u8, active, "yes"), .served = parseServed(served), .found = parseVersionLine(found) },
+            .releases = .of(std.mem.eql(u8, active, "yes"), served, found),
             .settled = std.mem.eql(u8, settled, "yes"),
             .answers = std.mem.eql(u8, answers, "yes"),
             .asked_data = std.mem.eql(u8, asked_data, "yes"),
@@ -2249,7 +2276,7 @@ const Push = struct {
                         return res;
                     },
                     .engine_unknown => {
-                        res.detail = try std.fmt.allocPrint(self.gpa, engine_unknown_detail, .{self.opts.version});
+                        res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
                         return res;
                     },
                     .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting, .unfinished => {},
@@ -2270,6 +2297,11 @@ const Push = struct {
         return res;
     }
 };
+
+/// What is said of a server whose engine is of a release that cannot be read.
+fn unknownDetail(gpa: std.mem.Allocator, active: bool, version: []const u8) error{OutOfMemory}![]u8 {
+    return if (active) std.fmt.allocPrint(gpa, engine_unknown_detail, .{version}) else std.fmt.allocPrint(gpa, engine_unknown_stopped_detail, .{version});
+}
 
 fn handOver(slot: *?[]u8) ?[]u8 {
     defer slot.* = null;
@@ -3289,6 +3321,16 @@ test "version validation, semver comparison, and version line parsing" {
     try testing.expectEqualStrings("0.1.4", pv2.version);
     try testing.expectEqual(@as(?u16, null), pv2.protocol);
 
+    // What a server reports names no directory: all that SemVer allows is read.
+    for ([_][]const u8{ "0.2.0+build.2", "0.2.0-rc.1+20261222.sha-0f1e2d", "0.2.0-rc.1", "1.2.3-0.3.7+" ++ @as([64]u8, @splat('f')) }) |version| {
+        var line_buf: [256]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "ravine {s}, protocol 9", .{version});
+        try testing.expectEqualStrings(version, parseVersionLine(line).?.version);
+        try testing.expectEqual(std.mem.indexOfScalar(u8, version, '+') == null, validVersion(version));
+    }
+    try testing.expectEqual(@as(?std.math.Order, .eq), compareSemver("0.2.0+build.2", "0.2.0"));
+    try testing.expectEqual(@as(?std.math.Order, .gt), compareSemver("0.2.20261222105359", "0.2.9999999999"));
+
     try testing.expect(parseVersionLine("usage: some other tool") == null);
     try testing.expect(parseVersionLine("") == null);
 }
@@ -3592,6 +3634,7 @@ test "a server's release is the one its service starts, and it is newer as soon 
         version: ?[]const u8,
         tells: bool = true,
         relation: ?VersionRelation,
+        unknown: bool = false,
     };
     var td = try testdir.make();
     defer td.remove();
@@ -3609,17 +3652,21 @@ test "a server's release is the one its service starts, and it is newer as soon 
         .{ .served = same, .active = "no", .outcome = .installed, .version = "0.2.0", .relation = .same },
         .{ .served = older, .active = "no", .outcome = .older_installed, .version = "0.1.4", .relation = .older },
         .{ .served = "", .active = "no", .outcome = .ready, .version = null, .tells = false, .relation = null },
-        .{ .served = "gibberish", .active = "no", .outcome = .ready, .version = null, .tells = false, .relation = null },
+        // A release that cannot be read is an engine nobody knows, and not none.
+        .{ .served = "gibberish", .active = "no", .outcome = .ready, .version = null, .tells = false, .relation = null, .unknown = true },
+        .{ .found = older, .served = "ravine 1.x, protocol 9", .active = "no", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null, .unknown = true },
+        .{ .served = "ravine 99.0.0+build.2, protocol 9", .active = "no", .outcome = .newer_installed, .version = "99.0.0+build.2", .relation = .newer },
+        .{ .served = "ravine 0.2.0+build.2, protocol 9", .outcome = .installed, .version = "0.2.0+build.2", .relation = .same },
         // The release in the path is replaced as well: neither is ever set back.
         .{ .found = newer, .served = older, .outcome = .newer_installed, .version = "0.3.0", .relation = .newer },
         .{ .found = same, .served = older, .outcome = .older_installed, .version = "0.1.4", .relation = .older },
         .{ .found = same, .served = older, .linger = "off", .outcome = .root_needed, .version = "0.1.4", .relation = .older },
         // A service that runs and tells no release.
-        .{ .found = older, .served = "", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null },
-        .{ .found = older, .served = "ravine $(evil), protocol 9", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null },
-        .{ .found = older, .served = "ravine gibberish", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null },
+        .{ .found = older, .served = "", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null, .unknown = true },
+        .{ .found = older, .served = "ravine $(evil), protocol 9", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null, .unknown = true },
+        .{ .found = older, .served = "ravine gibberish", .outcome = .older_installed, .version = "0.1.4", .tells = false, .relation = null, .unknown = true },
         .{ .found = newer, .served = "", .outcome = .newer_installed, .version = "0.3.0", .tells = false, .relation = .newer },
-        .{ .served = "", .outcome = .ready, .version = null, .tells = false, .relation = null },
+        .{ .served = "", .outcome = .ready, .version = null, .tells = false, .relation = null, .unknown = true },
     }) |row| {
         errdefer std.debug.print("found: {s}; served: {s}; active: {s}\n", .{ row.found, row.served, row.active });
         var buf: [1024]u8 = undefined;
@@ -3630,6 +3677,7 @@ test "a server's release is the one its service starts, and it is newer as soon 
         if (row.version) |version| try testing.expectEqualStrings(version, res.installed_version.?) else try testing.expectEqual(null, res.installed_version);
         try testing.expectEqual(row.tells, res.tells_running_engine);
         try testing.expectEqual(row.relation, res.relation);
+        try testing.expectEqual(row.unknown, res.engine_unknown);
         // An older engine that needs root first comes with the command.
         if (row.outcome == .root_needed) try testing.expect(std.mem.indexOf(u8, res.root_command.?, "loginctl enable-linger") != null);
     }
@@ -3798,28 +3846,43 @@ test "installServer: verified push transfers all 6 files, checks SHA-256 before 
 
 test "an install never sets a server back, whichever tells its release" {
     const gpa = testing.allocator;
-    for ([_]enum { runs, stopped, in_path }{ .runs, .stopped, .in_path }) |tells| for ([_]bool{ false, true }) |replace_same| {
+    for ([_]struct { tells: enum { runs, stopped, in_path }, version: []const u8, replace_same: bool }{
+        .{ .tells = .runs, .version = "0.3.0", .replace_same = false },
+        .{ .tells = .runs, .version = "0.3.0", .replace_same = true },
+        .{ .tells = .stopped, .version = "0.3.0", .replace_same = false },
+        .{ .tells = .stopped, .version = "0.3.0", .replace_same = true },
+        .{ .tells = .in_path, .version = "0.3.0", .replace_same = false },
+        .{ .tells = .in_path, .version = "0.3.0", .replace_same = true },
+        // Versions no install of this Mac's would name a directory by, or that are past 32 bits.
+        .{ .tells = .stopped, .version = "99.0.0+build.2", .replace_same = false },
+        .{ .tells = .in_path, .version = "0.3.0-rc.1+build.2", .replace_same = false },
+        .{ .tells = .stopped, .version = "0.2.20261222105359", .replace_same = false },
+    }) |row| {
+        errdefer std.debug.print("{s} {t}\n", .{ row.version, row.tells });
         var rig: Rig = undefined;
         try rig.make();
         defer rig.remove();
-        switch (tells) {
-            .runs, .stopped => try rig.serveRelease("0.3.0", tells == .stopped),
+        switch (row.tells) {
+            .runs => try rig.serveRelease(row.version, false),
+            .stopped => try rig.serveRelease(row.version, true),
             // The service starts an older one than the first `ravine` in the path.
             .in_path => {
                 try rig.serveRelease("0.1.4", false);
-                try writeRelease(&rig, lib_path ++ "/0.3.0", "ravine 0.3.0, protocol 9");
+                var line_buf: [256]u8 = undefined;
+                try writeRelease(&rig, lib_path ++ "/in-path", try std.fmt.bufPrint(&line_buf, "ravine {s}, protocol 9", .{row.version}));
                 try rig.mkdirs(".local/bin");
-                try rig.shell("ln -s \"$HOME/" ++ lib_path ++ "/0.3.0/ravine\" \"$HOME/" ++ bin_path ++ "\"", .{});
+                try rig.shell("ln -s \"$HOME/" ++ lib_path ++ "/in-path/ravine\" \"$HOME/" ++ bin_path ++ "\"", .{});
             },
         }
         try rig.shell("cat \"$HOME/{s}\" > \"$HOME/unit-before\"; rm -f '{s}/systemctl.log'", .{ unit_path, rig.td.path() });
         try rig.program("tar", "echo sent >> '{s}/tar.log'\nexit 1\n", .{rig.td.path()});
-        var res = if (replace_same) try rig.reinstall(gpa) else try rig.install(gpa);
+        var res = if (row.replace_same) try rig.reinstall(gpa) else try rig.install(gpa);
         defer res.deinit(gpa);
         try testing.expectEqual(InstallOutcome.failed, res.outcome);
         try testing.expectEqual(Reason.newer_installed, res.reason.?);
-        try testing.expectEqualStrings("0.3.0", res.found_version.?);
-        try testing.expectEqualStrings("the server runs a newer Ravine (0.3.0) than this machine (0.2.0): update Ravine on this Mac. Servers are never downgraded.", res.detail.?);
+        try testing.expectEqualStrings(row.version, res.found_version.?);
+        var said_buf: [256]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&said_buf, "the server runs a newer Ravine ({s}) than this machine (0.2.0): update Ravine on this Mac. Servers are never downgraded.", .{row.version}), res.detail.?);
         // Nothing was sent, and nothing changed.
         try testing.expectError(error.NotFound, rig.log("tar.log"));
         try rig.expectNone(lib_path ++ "/0.2.0");
@@ -3827,7 +3890,40 @@ test "an install never sets a server back, whichever tells its release" {
         const systemctl = try rig.log("systemctl.log");
         defer gpa.free(systemctl);
         for ([_][]const u8{ "daemon-reload", "enable", "restart" }) |word| try testing.expect(std.mem.indexOf(u8, systemctl, word) == null);
-    };
+    }
+}
+
+test "an install changes nothing where a service's release cannot be read, though it is stopped" {
+    const gpa = testing.allocator;
+    // One that says nothing at all is what an install that failed can leave: it is replaced.
+    for ([_]struct { line: []const u8, stopped: bool, says: ?[]const u8 }{
+        .{ .line = "ravine 1.x, protocol 9", .stopped = false, .says = "ravine-engine.service runs on this server, and which release it starts could not be read, so nothing was installed. If it is older than 0.2.0, stop it there with systemctl --user stop ravine-engine.service, then run this again." },
+        .{ .line = "ravine 1.x, protocol 9", .stopped = true, .says = "Which release ravine-engine.service starts on this server could not be read, so nothing was installed. If it is older than 0.2.0, remove ~/.config/systemd/user/ravine-engine.service there, then run this again. The computers and their data are kept." },
+        .{ .line = "", .stopped = true, .says = null },
+    }) |row| {
+        errdefer std.debug.print("says: {s}; stopped: {}\n", .{ row.line, row.stopped });
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.program("uname", "if [ \"$1\" = -m ]; then echo x86_64; else echo Linux; fi\n", .{});
+        try rig.serveRelease("0.1.4", true);
+        try writeRelease(&rig, lib_path ++ "/0.1.4", row.line);
+        if (!row.stopped) try rig.shell("systemctl --user restart ravine-engine.service", .{});
+        const unit = try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        var check = try rig.check(gpa);
+        defer check.deinit(gpa);
+        try testing.expect(!check.tells_running_engine);
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        const says = row.says orelse {
+            try testing.expectEqual(InstallOutcome.ok, res.outcome);
+            continue;
+        };
+        try testing.expectEqual(Reason.engine_unknown, res.reason.?);
+        try testing.expectEqualStrings(says, res.detail.?);
+        try rig.expectFile(unit_path, unit);
+    }
 }
 
 test "an install another Mac overtook while its files were sent changes nothing" {

@@ -63,6 +63,9 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     /// Whether the version is that of the engine the server runs. When nothing told which it runs,
     /// what is installed is no ground to update it: it can be a newer one.
     public let tellsRunningEngine: Bool
+    /// Whether an install refuses the server, as which release its service starts cannot be read. It can
+    /// be stopped.
+    public let engineUnknown: Bool
     /// Whether the engine the service starts has the data folder that was asked for. One that has another
     /// does not run what was asked for, though its release be this Mac's.
     public let servesDataDir: Bool
@@ -75,7 +78,7 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
     private enum CodingKeys: String, CodingKey {
         case outcome, platform, os, arch, distro, homeDir, dataDir, kvmOk, kvmDetail, cowOk, cowDetail, lingerOk
         case lingerDetail, installedVersion, installedProtocol, installedRavinePath, serviceActive, libDirExists
-        case rootCommand, installPaths, tellsRunningEngine, servesDataDir, relation, cutInstall
+        case rootCommand, installPaths, tellsRunningEngine, engineUnknown, servesDataDir, relation, cutInstall
     }
 
     public init(from decoder: any Decoder) throws {
@@ -98,6 +101,7 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
             rootCommand: try c.decodeIfPresent(String.self, forKey: .rootCommand),
             installPaths: try c.decode(ServerInstallPaths.self, forKey: .installPaths),
             tellsRunningEngine: try c.decodeIfPresent(Bool.self, forKey: .tellsRunningEngine) ?? true,
+            engineUnknown: try c.decodeIfPresent(Bool.self, forKey: .engineUnknown) ?? false,
             servesDataDir: try c.decodeIfPresent(Bool.self, forKey: .servesDataDir) ?? true,
             relation: try c.decodeIfPresent(ServerRelation.self, forKey: .relation),
             cutInstall: try c.decodeIfPresent(Bool.self, forKey: .cutInstall) ?? false)
@@ -111,7 +115,8 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         installedVersion: String? = nil, installedProtocol: UInt16? = nil, installedRavinePath: String? = nil,
         serviceActive: Bool = false, libDirExists: Bool = false, rootCommand: String? = nil,
         installPaths: ServerInstallPaths = ServerInstallPaths(libDir: "~/.local/lib/ravine/", binLink: "~/.local/bin/ravine", serviceUnit: "~/.config/systemd/user/ravine-engine.service"),
-        tellsRunningEngine: Bool = true, servesDataDir: Bool = true, relation: ServerRelation? = nil, cutInstall: Bool = false
+        tellsRunningEngine: Bool = true, engineUnknown: Bool = false, servesDataDir: Bool = true, relation: ServerRelation? = nil,
+        cutInstall: Bool = false
     ) {
         self.outcome = outcome; self.platform = platform; self.os = os; self.arch = arch; self.distro = distro
         self.homeDir = homeDir; self.dataDir = dataDir; self.kvmOk = kvmOk; self.kvmDetail = kvmDetail
@@ -119,13 +124,13 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         self.installedVersion = installedVersion; self.installedProtocol = installedProtocol
         self.installedRavinePath = installedRavinePath; self.serviceActive = serviceActive
         self.libDirExists = libDirExists; self.rootCommand = rootCommand; self.installPaths = installPaths
-        self.tellsRunningEngine = tellsRunningEngine; self.servesDataDir = servesDataDir
+        self.tellsRunningEngine = tellsRunningEngine; self.engineUnknown = engineUnknown; self.servesDataDir = servesDataDir
         self.relation = relation; self.cutInstall = cutInstall
     }
 
-    /// Whether an engine runs there as a service and nothing tells its release. The service can be the
+    /// Whether an engine is there as a service and nothing tells its release. The service can be the
     /// person's own and its engine a newer one: nothing is installed over it.
-    public var hidesRunningEngine: Bool { serviceActive && !tellsRunningEngine }
+    public var hidesEngine: Bool { engineUnknown || (serviceActive && !tellsRunningEngine) }
 
     /// Whether the server runs this Mac's release with the data folder that was asked for: nothing is
     /// installed then.
