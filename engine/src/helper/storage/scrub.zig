@@ -627,6 +627,43 @@ test "the scrub refuses a disk with a link, or anything but a file, where it loo
     }
 }
 
+/// Gives directory block `b` its one record, of no inode, and marks the block in use.
+fn emptyDirBlock(d: []u8, b: u64) void {
+    const raw = d[@intCast(b * block_size)..][0..block_size];
+    @memset(raw, 0);
+    std.mem.writeInt(u16, raw[4..6], block_size, .little);
+    image.setBlockUsed(d, b, true);
+}
+
+test "the scrub finds the secrets of directories in many pieces" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const pieces = 100;
+    const d = try testing.allocator.alloc(u8, (64 + 4 * pieces) * block_size);
+    defer testing.allocator.free(d);
+    try image.format(d, true);
+    const root = image.root_block;
+    try image.makeDir(d, 13, 40, image.root_ino, root, "root");
+    try image.makeDir(d, 14, 41, image.root_ino, root, "etc");
+    try image.makeDir(d, 15, 42, 14, 41, "ssh");
+    // The blocks of `/root` and of `/etc/ssh`, none next to another; the names are in the last.
+    var last: [2]u64 = undefined;
+    for ([_]u32{ 13, 15 }, 0..) |ino, k| {
+        var runs: [pieces]image.Run = undefined;
+        for (&runs, 0..) |*run, i| {
+            run.* = .{ .start = 64 + 4 * i + 2 * k, .len = 1 };
+            emptyDirBlock(d, run.start);
+        }
+        last[k] = runs[pieces - 1].start;
+        image.setBlockUsed(d, 50 + k, true);
+        image.writeInodeTree(d, ino, 0x41ED, pieces * block_size, 2, 50 + k, &runs, 1);
+    }
+    try image.makeFile(d, 16, 52, last[0], ".claude.json", "{\"k\":\"claudejsonsecret\"}");
+    try image.makeFile(d, 17, 53, last[1], "ssh_host_ed25519_key", "hostkeysecret");
+    const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
+    for ([_][]const u8{ "claudejsonsecret", "hostkeysecret" }) |secret| try testing.expect(std.mem.indexOf(u8, out, secret) == null);
+}
+
 test "the scrub finds a token split across a file's blocks that are not next to each other" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();

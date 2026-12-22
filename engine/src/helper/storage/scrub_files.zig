@@ -145,8 +145,8 @@ pub const Fs = struct {
             .file => return,
             .link, .other => return error.Dirent,
         }
-        var tree: [64]u64 = undefined;
-        var exts: [64]ext4.Extent = undefined;
+        var tree: [ext4.extents_max]u64 = undefined;
+        var exts: [ext4.extents_max]ext4.Extent = undefined;
         const got = try ext4.extents(self.geo, &d.inode, self.reader, &exts, &tree);
         var seen: usize = 0;
         var block: Block = undefined;
