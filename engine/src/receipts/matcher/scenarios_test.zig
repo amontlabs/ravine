@@ -901,6 +901,22 @@ test "65 reports of one fact: the 65th, of another run, still makes it several r
     try w.expect(c10, .{ .unattributed = .several_runs });
 }
 
+test "a restore puts nothing in doubt of a file the disk source knew before it" {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    // The blocks of one file are forgotten, then A writes another, just before the restore.
+    w.m.forgetBlocks(4000, 19);
+    try w.rep(100, write(notes, 20));
+    const f = w.m.nextFact();
+    try w.m.commit(c, 20, w.n, 60, &.{wfact(notes, 5000)});
+    try w.m.delivered(c, 20);
+    const to: types.Moment = .{ .count = c, .kernel = 4, .kernel_at_line = 4, .commit = 10, .boundary = 0 };
+    _ = try w.m.restore(to, w.n, 20);
+    _ = try w.m.decide();
+    try w.expect(f, .{ .matched = run_a });
+}
+
 test "names in a directory the disk source forgot put no name in doubt that it sees" {
     var w = try W.init();
     defer w.deinit();
