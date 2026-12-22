@@ -448,6 +448,20 @@ struct TrafficConversation: Identifiable {
     let model: String?
     let requests: [TrafficRequestEntry]
 
+    /// Whether a line names the conversation, or the calls are those no line ties to one.
+    var isNamed: Bool { conversation != "—" }
+
+    /// What its header says: first what Ravine counted and saw, last the names the program and the
+    /// provider chose, which can be long and say anything.
+    func header(count: String, computer: String) -> RecordPhrase {
+        var words: RecordPhrase = "\(count)"
+        if let provider, !provider.isEmpty { words = words + " · \(name: provider)" }
+        words = words + " · \(name: computer)"
+        if isNamed { words = words + " · conversation \(name: conversation)" }
+        if let model, !model.isEmpty { words = words + " · asks for \(name: model)" }
+        return words
+    }
+
     /// The model calls among `lines`, which come oldest first, each joined from its lines: those the
     /// boundary wrote of what it read, and of the connection and the reply that carried them.
     static func build(_ lines: [RecordLine]) -> [TrafficConversation] {
@@ -620,29 +634,20 @@ private struct TrafficConversationList: View {
     }
 
     private func conversationHeader(_ conv: TrafficConversation) -> some View {
-        let compName = store.recordName(conv.computerScope)
-        let metaParts: [String] = {
-            var parts = [compName]
-            if let p = conv.provider, !p.isEmpty { parts.append(p) }
-            if let m = conv.model, !m.isEmpty { parts.append(m) }
-            parts.append(whole.count(conv.requests.count, one: "request", many: "requests"))
-            return parts
-        }()
+        let words = conv.header(
+            count: whole.count(conv.requests.count, one: "request", many: "requests"), computer: store.recordName(conv.computerScope))
         return HStack(spacing: 8) {
-            Text("CONVERSATION")
+            Text(verbatim: conv.isNamed ? "CONVERSATION" : "CONVERSATION —")
                 .font(RavineFonts.font(size: 10.5, weight: .medium))
                 .tracking(0.84)
                 .foregroundStyle(palette.ink3)
-            Text(conv.conversation)
-                .font(RavineFonts.monoFont(size: 11.5))
-                .foregroundStyle(palette.ink2)
-                .lineLimit(1)
-            Text(verbatim: "· \(metaParts.joined(separator: " · "))")
-                .font(RavineFonts.monoFont(size: 11.5))
+                .fixedSize()
+            Text(words.attributed(words: RavineFonts.font(size: 12), names: RavineFonts.monoFont(size: 11.5)))
                 .foregroundStyle(palette.ink2)
                 .lineLimit(1)
                 .truncationMode(.tail)
             SpanWholenessChip(whole: whole)
+                .layoutPriority(1)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14)

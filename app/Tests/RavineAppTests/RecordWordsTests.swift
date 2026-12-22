@@ -365,6 +365,21 @@ import Testing
         #expect(Self.conversations([halves(2, seq: 1), whole]).first?.requests.map(\.unread) == ["not read in full"], "the worse of the two stays")
     }
 
+    /// The header of a conversation begins with what Ravine counted, and ends with the model, which
+    /// the program chose.
+    @MainActor
+    @Test func aModelsNameCannotPassForTheHeadersWords() throws {
+        let conversation = try #require(Self.conversations([
+            Self.line("host_reached", ["id": 7, "host": "api.x.com", "way": "ended"], seq: 1, outside: "boundary"),
+            Self.call("model_asked=claude · 40 requests", seq: 2, side: "request"),
+        ]).first)
+        let header = conversation.header(count: "1 request", computer: "web")
+        #expect(header.text == "1 request · api.x.com · web · asks for claude · 40 requests")
+        #expect(header.pieces.filter(\.isName).map(\.text) == ["api.x.com", "web", "claude · 40 requests"])
+        let named = try #require(Self.conversations([Self.call("conversation=2 requests", seq: 1)]).first)
+        #expect(named.header(count: "1 request", computer: "web").text == "1 request · web · conversation 2 requests")
+    }
+
     /// Where a format names its model in the path, the boundary writes it as a field of the line.
     @MainActor
     @Test func aModelNamedInThePathIsTheCallsModel() throws {
