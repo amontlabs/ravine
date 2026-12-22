@@ -366,6 +366,7 @@ pub const TextKind = enum {
     service_name,
     field_key,
     field_value,
+    preview_key,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -886,6 +887,12 @@ pub const ComputerFilter = struct { computer: ?ComputerId };
 pub const SecretRef = struct { secret: SecretId };
 pub const LinkRef = struct { link: LinkId };
 pub const PortRef = struct { port: PortId };
+/// The key a preview's proxy asks for, as its helper made it.
+pub const PreviewKeyText = Text(64, .preview_key);
+/// What the engine says of an open preview's key. `none`: its helper is of before keys, and the
+/// proxy serves any program of the Mac. `forgotten`: the engine started again since the preview
+/// opened, and no longer knows; closed and opened again, it has a key the engine knows.
+pub const PreviewKey = union(enum(u8)) { key: PreviewKeyText = 1, none: void = 2, forgotten: void = 3 };
 pub const SessionRef = struct { session: SessionId };
 
 pub const Follow = struct { history: HistoryId, after: EventSeq };

@@ -779,6 +779,8 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
     var fake: ContractFakeHelper = .{ .data = tmp.path(), .id = 1 };
     try fake.start();
     defer fake.stop();
+    // The engine finds the helper running, as after it started again, and has the monitor watch it.
+    helper_drv.setView(world.view());
 
     // 2. Shared effects that MUST agree between MockDriver and HelperDriver.
     const Case = struct {
@@ -807,6 +809,14 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         const m_out = try runDriverOutcome(mock_drv, mock_sink, &mock_id, tc.effect);
         const h_out = try runDriverOutcome(helper_drv, helper_sink, &helper_id, tc.effect);
         try assertDriverParity(m_out, h_out, tc.quarantined_divergence);
+    }
+    // The preview just opened is behind a key both drivers have, as its helper made it.
+    for ([_]Driver{ mock_drv, helper_drv }) |drv| {
+        const key_fn = drv.preview_key_fn orelse return error.DriverContractDivergence;
+        switch (key_fn(drv.ctx, @fromBackingInt(1), @fromBackingInt(3))) {
+            .key => |*key| try testing.expect(control.keyOf(key.slice()) != null),
+            .none, .forgotten => return error.DriverContractDivergence,
+        }
     }
 
     // 3. Reading a host: both drivers apply it, and the helper's lease carries the read hosts

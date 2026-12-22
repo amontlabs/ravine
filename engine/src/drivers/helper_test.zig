@@ -356,6 +356,12 @@ const Fake = struct {
     apply_reply: control.Reply = .ok,
     checkpoint_reply: control.Reply = .ok,
     open_port_reply: control.Reply = .ok,
+    close_port_reply: control.Reply = .ok,
+    /// Whether it knows previews behind a key, which one of before them does not, the key it
+    /// gives, and whether its answer with the key is lost, the preview open all the same.
+    knows_preview_keys: bool = true,
+    preview_key: []const u8 = &@as([64]u8, @splat('5')),
+    loses_preview_key: bool = false,
     wipe_reply: control.Reply = .ok,
     pause_reply: control.Reply = .ok,
     fork_reply: control.Reply = .ok,
@@ -796,9 +802,22 @@ const Fake = struct {
                 f.port = o.port_id;
                 f.forward = .{ 0, o.host_port, o.helper_gen };
             },
-            // The helper of before keyed previews.
-            .open_keyed_preview => r = .{ .err = .{ .code = .bad_command } },
-            .close_port => |k| f.port = k.port_id,
+            .open_keyed_preview => |o| if (!f.knows_preview_keys) {
+                r = .{ .err = .{ .code = .bad_command } };
+            } else {
+                r = f.open_port_reply;
+                f.port = o.port_id;
+                f.forward = .{ 0, o.host_port, o.helper_gen };
+                switch (r) {
+                    .ok => r = .{ .preview_opened = .{ .key = f.preview_key } },
+                    .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners, .preview_opened => {},
+                }
+                if (f.loses_preview_key) return false;
+            },
+            .close_port => |k| {
+                r = f.close_port_reply;
+                f.port = k.port_id;
+            },
             .fork => |k| {
                 r = f.fork_reply;
                 f.fork_checkpoint = k.target_id;
@@ -3438,6 +3457,9 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(7), .computer = cid(1), .guest_port = 8080, .host_port = 49152, .kind = .forward, .helper_gen = 3 } }));
             try testing.expectEqual(@as(u64, 7), f.port);
             try testing.expectEqual(.{ @as(u16, 8080), @as(u16, 49152), @as(u64, 3) }, f.forward);
+            b.computerRow(0).state = .running;
+            b.computerRow(0).helper_gen = 3;
+            b.driver.driver().setView(b.world.view());
             try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(8), .computer = cid(1), .guest_port = 0, .host_port = 49153, .kind = .preview, .helper_gen = 3 } }));
             try testing.expectEqual(.{ @as(u16, 0), @as(u16, 49153), @as(u64, 3) }, f.forward);
             f.open_port_reply = .{ .err = .{ .code = .failed } };
@@ -4535,6 +4557,165 @@ test "a stop and a restore asked again say the exit of the generation the engine
             },
         }
         try testing.expect(!f.isUp());
+    }
+}
+
+/// Computer 1 runs with the helper `f`, of generation `gen`, as an engine that starts again finds it.
+fn runsAgain(b: *Bench, gen: u32) void {
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = gen;
+    b.driver.driver().setView(b.world.view());
+}
+
+fn openPreview(b: *Bench, port: u64, gen: u32) !Outcome {
+    return b.run(.{ .open_port = .{ .port = @fromBackingInt(port), .computer = cid(1), .guest_port = 0, .host_port = 20001, .kind = .preview, .helper_gen = gen } });
+}
+
+fn closePreview(b: *Bench, port: u64, op: u64) !Outcome {
+    try b.world.operation(op, .{ .close_port = .{ .port = @fromBackingInt(port), .computer = cid(1), .port_finished = false, .helper_gen = 1, .must = false } });
+    return b.runRow(&.{ .id = @fromBackingInt(op), .op = @fromBackingInt(op), .effect = .{ .close_port = .{ .port = @fromBackingInt(port) } } });
+}
+
+fn keyOfPreview(b: *Bench, computer: u64, port: u64) !api.PreviewKey {
+    const d = b.driver.driver();
+    const key_fn = d.preview_key_fn orelse return error.TestUnexpectedResult;
+    return key_fn(d.ctx, cid(computer), @fromBackingInt(port));
+}
+
+fn expectKey(want: []const u8, got: api.PreviewKey) !void {
+    switch (got) {
+        .key => |*key| try testing.expectEqualStrings(want, key.slice()),
+        .none, .forgotten => return error.TestUnexpectedResult,
+    }
+}
+
+test "a preview opens behind its helper's key, which the driver holds until the preview is closed" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 500 });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    runsAgain(&b, 1);
+    try testing.expectEqual(api.PreviewKey.forgotten, try keyOfPreview(&b, 1, 7));
+
+    try testing.expectEqual(ok, try openPreview(&b, 7, 1));
+    try testing.expectEqual(.{ @as(u16, 0), @as(u16, 20001), @as(u64, 1) }, f.forward);
+    try testing.expectEqual(@as(usize, 1), f.asked(.open_keyed_preview));
+    try testing.expectEqual(@as(usize, 0), f.asked(.open_preview));
+    try expectKey(f.preview_key, try keyOfPreview(&b, 1, 7));
+    // Another port, and another computer, have none of it.
+    try testing.expectEqual(api.PreviewKey.forgotten, try keyOfPreview(&b, 1, 8));
+    try testing.expectEqual(api.PreviewKey.forgotten, try keyOfPreview(&b, 2, 7));
+
+    // A stop its helper sat out: watched again, it has its preview open still.
+    f.ignores_stop = true;
+    try testing.expect(try b.run(.{ .stop_computer = .{ .computer = cid(1) } }) != .ok);
+    try testing.expectEqual(@as(?u32, 1), b.driver.watching(1));
+    try expectKey(f.preview_key, try keyOfPreview(&b, 1, 7));
+
+    // A close the helper did not carry out leaves the port open: its key is still the one.
+    f.close_port_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try closePreview(&b, 7, 80));
+    try expectKey(f.preview_key, try keyOfPreview(&b, 1, 7));
+    // The close of another port is not this one's.
+    f.close_port_reply = .ok;
+    try testing.expectEqual(ok, try closePreview(&b, 6, 81));
+    try expectKey(f.preview_key, try keyOfPreview(&b, 1, 7));
+    try testing.expectEqual(ok, try closePreview(&b, 7, 82));
+    try testing.expectEqual(api.PreviewKey.forgotten, try keyOfPreview(&b, 1, 7));
+
+    // A helper of a later generation has opened nothing.
+    try testing.expectEqual(ok, try openPreview(&b, 9, 1));
+    try expectKey(f.preview_key, try keyOfPreview(&b, 1, 9));
+    runsAgain(&b, 2);
+    try testing.expectEqual(api.PreviewKey.forgotten, try keyOfPreview(&b, 1, 9));
+}
+
+test "an engine that started again has forgotten a preview's key, and has the same one when it opens it again" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    runsAgain(&b, 1);
+    try testing.expectEqual(ok, try openPreview(&b, 7, 1));
+    try expectKey(f.preview_key, try keyOfPreview(&b, 1, 7));
+
+    const config = b.driver.config;
+    b.driver.driver().setView(null);
+    b.driver.driver().attach(null);
+    b.driver.deinit();
+    b.driver = try HelperDriver.init(testing.allocator, config);
+    b.driver.driver().attach(b.sink);
+    runsAgain(&b, 1);
+    try testing.expectEqual(api.PreviewKey.forgotten, try keyOfPreview(&b, 1, 7));
+    // The open it was asking when it stopped, asked again.
+    try testing.expectEqual(ok, try openPreview(&b, 7, 1));
+    try expectKey(f.preview_key, try keyOfPreview(&b, 1, 7));
+}
+
+test "a preview is asked for without a key only of a helper that says it knows none" {
+    const Case = enum { older, older_refuses, refused, failed, lost, no_key };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .cmd_timeout_ms = 300 });
+        defer b.deinit();
+        try b.setUp(1, "main", .open);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        runsAgain(&b, 1);
+        switch (case) {
+            .older => f.knows_preview_keys = false,
+            .older_refuses => {
+                f.knows_preview_keys = false;
+                f.open_port_reply = .{ .err = .{ .code = .refused } };
+            },
+            .refused => f.open_port_reply = .{ .err = .{ .code = .refused } },
+            .failed => f.open_port_reply = .{ .err = .{ .code = .failed } },
+            .lost => f.loses_preview_key = true,
+            .no_key => f.preview_key = "5e5e",
+        }
+        const want: Outcome = switch (case) {
+            .older => ok,
+            .older_refuses, .refused => .{ .failed = .port_busy },
+            .failed, .lost, .no_key => .gave_up,
+        };
+        try testing.expectEqual(want, try openPreview(&b, 7, 1));
+        try testing.expectEqual(@as(usize, 1), f.asked(.open_keyed_preview));
+        const keyless: usize = switch (case) {
+            .older, .older_refuses => 1,
+            .refused, .failed, .lost, .no_key => 0,
+        };
+        try testing.expectEqual(keyless, f.asked(.open_preview));
+        const key: api.PreviewKey = switch (case) {
+            .older => .none,
+            .older_refuses, .refused, .failed, .lost, .no_key => .forgotten,
+        };
+        try testing.expectEqual(key, try keyOfPreview(&b, 1, 7));
+    }
+}
+
+test "a preview whose key the driver has no place to keep gives up, so that the engine closes it" {
+    for ([_]bool{ true, false }) |knows_keys| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .open);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        f.knows_preview_keys = knows_keys;
+        // No helper is watched yet, then one of another generation.
+        try testing.expectEqual(Outcome.gave_up, try openPreview(&b, 7, 1));
+        runsAgain(&b, 2);
+        try testing.expectEqual(Outcome.gave_up, try openPreview(&b, 8, 1));
+        try testing.expectEqual(api.PreviewKey.forgotten, try keyOfPreview(&b, 1, 8));
     }
 }
 
