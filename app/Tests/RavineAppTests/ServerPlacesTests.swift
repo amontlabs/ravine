@@ -31,4 +31,22 @@ import Testing
         #expect(NewComputerPanel.takesCopyIn(on: .local))
         #expect(!NewComputerPanel.takesCopyIn(on: devbox))
     }
+
+    /// A grant on a server opens a port of that server: what is confirmed names it.
+    @Test func aServiceOfAServerIsNamedAsTheServers() {
+        let said = [
+            DesignCopy.Hosts.serviceTitle, DesignCopy.Hosts.serviceNone, DesignCopy.Hosts.serviceConfirm,
+            DesignCopy.Hosts.serviceRevokeWhy, DesignCopy.Extensions.servicePreset, DesignCopy.Extensions.serviceGrantStep,
+            NetworkMode.limited.summary(services: 1), NetworkMode.closed.summary(services: 2),
+        ]
+        for text in said {
+            #expect(ServiceCopy.on(.local, text) == text)
+            let onServer = ServiceCopy.on(devbox, text)
+            #expect(!onServer.replacingOccurrences(of: "LAN or Mac", with: "").contains("Mac"), "\(onServer)")
+            #expect(onServer.contains("devbox"), "\(onServer)")
+        }
+        #expect(ServiceCopy.on(devbox, DesignCopy.Hosts.serviceConfirm) == "Let {computer} reach port {port} on devbox")
+        #expect(ServiceCopy.on(devbox, DesignCopy.Hosts.serviceTitle) == "Services on devbox")
+        #expect(ServiceCopy.on(devbox, NetworkMode.closed.summary(services: 2)) == "No internet; 2 devbox services granted")
+    }
 }

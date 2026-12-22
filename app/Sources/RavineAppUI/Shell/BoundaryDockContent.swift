@@ -338,6 +338,8 @@ private struct BoundaryModeSection: View {
     let ghosts: BoundaryGhosts
     let held: Bool
 
+    @Environment(\.fleetHost) private var fleetHost
+
     var body: some View {
         let key = ActionKey.networkMode(computer: computer.id)
         let change = store.actions[key]
@@ -353,7 +355,7 @@ private struct BoundaryModeSection: View {
                 store.submit(.setNetworkMode(computer: computer.id, mode: mode), history: history)
             }
             .disabled(!store.connectionState.isLive || held)
-            .help(computer.networkMode.summary(services: computer.services.count))
+            .help(ServiceCopy.on(fleetHost.host, computer.networkMode.summary(services: computer.services.count)))
             .accessibilityLabel("Network mode")
             ActionProblem(store.lastProblem(key))
         }

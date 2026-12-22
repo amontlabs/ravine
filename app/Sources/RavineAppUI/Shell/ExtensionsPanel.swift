@@ -327,6 +327,7 @@ private struct ExtensionDetail: View {
     @Binding var file: String
 
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     private var inspect: LoadState<ExtensionInspect>? {
         store.extensionInspect(id: row.id, computer: computer)
@@ -432,7 +433,7 @@ private struct ExtensionDetail: View {
                 if computer == nil {
                     Text(DesignCopy.Extensions.pickComputer).foregroundStyle(palette.ink3)
                 } else if let plan = inspect?.value?.plan {
-                    let lines = ExtensionPlanLines.lines(plan)
+                    let lines = ExtensionPlanLines.lines(plan, on: fleetHost.host)
                     if lines.isEmpty {
                         Text(DesignCopy.Extensions.nothingChanges).foregroundStyle(palette.ink3)
                     } else {
@@ -518,9 +519,9 @@ private struct ExtensionDetail: View {
 /// What installing or enabling an extension would change on a computer, one line each, as the
 /// engine's plan names it.
 enum ExtensionPlanLines {
-    static func lines(_ plan: ExtensionPlan) -> [String] {
+    static func lines(_ plan: ExtensionPlan, on host: HostID = .local) -> [String] {
         plan.hostsToAllow.map { "+ allow \($0)" } + plan.hostsToRead.map { "+ read \($0)" }
-            + plan.servicesToReach.map { CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name]) }
+            + plan.servicesToReach.map { CopyTemplate.fill(ServiceCopy.on(host, DesignCopy.Extensions.servicePreset), ["port": String($0.port), "name": $0.name]) }
             + plan.rulesToAdd.map { "+ \($0.action.rawValue) \($0.id) \($0.service != 0 ? "on port \($0.service)" : "on \($0.host)")" }
             + plan.rulesReplaced.map { "~ \($0.id) \(DesignCopy.Extensions.replaces) its \($0.action.rawValue)" }
     }
@@ -531,6 +532,7 @@ struct ExtensionGrantsView: View {
     let grants: ExtensionGrants
 
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -579,7 +581,7 @@ struct ExtensionGrantsView: View {
                 }
                 row(DesignCopy.Extensions.services) {
                     list(grants.servicePresets.map {
-                        CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name])
+                        CopyTemplate.fill(ServiceCopy.on(fleetHost.host, DesignCopy.Extensions.servicePreset), ["port": String($0.port), "name": $0.name])
                     })
                 }
                 row(DesignCopy.Extensions.decoders) { list(grants.decoders) }
