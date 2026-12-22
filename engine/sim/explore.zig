@@ -332,7 +332,7 @@ const Canon = struct {
                         c.put(v.slice());
                     },
                     .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command => noReading(T),
-                    .record_lines, .receipt_title, .fact, .chunk, .manifest, .manifest_reason, .manifest_field, .panel_id => noReading(T),
+                    .record_lines, .receipt_title, .fact, .chunk, .manifest, .manifest_reason, .manifest_field, .panel_id, .preview_key => noReading(T),
                 }
             } else if (comptime core.meta.isList(T)) {
                 c.place(v.len);

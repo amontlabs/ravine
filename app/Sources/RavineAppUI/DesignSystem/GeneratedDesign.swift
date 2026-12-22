@@ -608,6 +608,7 @@ enum DesignCopy {
         static let previewWhy = "Preview through the computer's rules"
         static let previewBusy = "Preview opening or closing"
         static let previewUnguarded = "Some lookups may skip this computer's rules"
+        static let previewShared = "Other programs on this Mac can use this preview until the computer restarts"
         static let loopback = "loopback"
         static let loopbackWhy = "Loopback only; bridged once open"
         static let gone = "no listener"

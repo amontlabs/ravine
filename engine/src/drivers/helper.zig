@@ -486,13 +486,21 @@ const Watched = struct {
     /// The lease format version of the running helper (below `lease_mod.version` when an older
     /// helper is adopted across an in-place upgrade).
     helper_lease_version: u16 = lease_mod.version,
+    /// The preview this helper has open. Its key is kept here and nowhere else: an engine that
+    /// started again no longer has it, and says so (`previewKey`).
+    preview: ?struct { port: u64, key: ?PreviewKeyText } = null,
 };
+
+/// The key a helper asks for on its preview proxy, as it said it: 64 lowercase hex digits.
+const PreviewKeyText = [64]u8;
 
 /// What a command to a helper came to.
 const Asked = union(enum) {
     ok,
     err: control.ErrCode,
     status: struct { generation: u64, phase: control.Phase },
+    /// The preview is open, behind this key.
+    keyed: PreviewKeyText,
     /// No helper listens on the computer's socket.
     absent,
     /// The connection failed or timed out, or the reply did not read.
@@ -632,7 +640,7 @@ pub const HelperDriver = struct {
     }
 
     pub fn driver(self: *HelperDriver) driver_mod.Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .supports_diff = true };
+        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .preview_key_fn = previewKey, .supports_diff = true };
     }
 
     /// The alias of the computer named `name`, its name when ssh takes it as a host: a
@@ -1889,7 +1897,7 @@ pub const HelperDriver = struct {
         var lifeline: ?sys.Fd = null;
         const booted = switch (try self.ask(client, id, .status)) {
             .status => |s| s.generation == l.generation and phaseBooted(s.phase),
-            .ok, .err, .absent, .lost => false,
+            .ok, .err, .keyed, .absent, .lost => false,
         };
         if (!booted) {
             const launched = self.launch(dir, id, gen) catch return self.giveUp(dir, l, effect, null);
@@ -1929,14 +1937,14 @@ pub const HelperDriver = struct {
             if (s.missing) continue;
             switch (try self.askSecret(client, id, s, l.policy.epoch)) {
                 .ok => {},
-                .err, .status, .absent, .lost => return self.stopOrGiveUp(client, dir, l, effect, pid),
+                .err, .status, .keyed, .absent, .lost => return self.stopOrGiveUp(client, dir, l, effect, pid),
             }
         }
         switch (restart) {
             .none, .run => {},
             .pause => switch (try self.ask(client, id, .pause)) {
                 .ok => {},
-                .err, .status, .absent, .lost => return self.unpaused(client, dir, id, gen),
+                .err, .status, .keyed, .absent, .lost => return self.unpaused(client, dir, id, gen),
             },
         }
         return .ok;
@@ -2028,7 +2036,7 @@ pub const HelperDriver = struct {
             if (self.stopped()) return error.Stopping;
             switch (try self.ask(client, id, .status)) {
                 .status => |s| if (s.generation == generation and phaseBooted(s.phase)) return .booted,
-                .ok, .err, .absent, .lost => {},
+                .ok, .err, .keyed, .absent, .lost => {},
             }
             // A child that ended is reaped: whether its helper is gone is the lock's to say.
             if (pid.*) |p| {
@@ -2060,7 +2068,7 @@ pub const HelperDriver = struct {
             .alive, .unknown => {},
         }
         switch (try self.ask(client, id, .stop)) {
-            .ok, .err, .status, .absent, .lost => {},
+            .ok, .err, .status, .keyed, .absent, .lost => {},
         }
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
             if (w) |old| self.forget(old);
@@ -2171,7 +2179,7 @@ pub const HelperDriver = struct {
     fn simple(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command) Stopping!Outcome {
         return switch (try self.ask(client, id, cmd)) {
             .ok => .ok,
-            .err, .status, .absent => failed,
+            .err, .status, .keyed, .absent => failed,
             .lost => .gave_up,
         };
     }
@@ -2218,7 +2226,7 @@ pub const HelperDriver = struct {
                 .bad_command => lease_ver < lease_mod.version,
                 .refused, .frame_too_long, .failed => false,
             },
-            .ok, .status, .absent, .lost => false,
+            .ok, .status, .keyed, .absent, .lost => false,
         };
         if (unsupported_cmd) {
             if (narrowing) self.markStale(.{ .computer = id, .epoch = epoch });
@@ -2305,7 +2313,7 @@ pub const HelperDriver = struct {
             .rule_version = e.version,
         } })) {
             .ok => .ok,
-            .err, .status => failed,
+            .err, .status, .keyed => failed,
             .absent, .lost => .gave_up,
         };
     }
@@ -2428,7 +2436,7 @@ pub const HelperDriver = struct {
         defer self.unlockComputer(m);
         switch (try self.ask(client, id, .{ .checkpoint = .{ .id = checkpoint_id } })) {
             .ok => return .ok,
-            .err, .status => return failed,
+            .err, .status, .keyed => return failed,
             .absent, .lost => switch (self.life(id)) {
                 .gone => {},
                 .alive, .unknown => return .gave_up,
@@ -2566,7 +2574,7 @@ pub const HelperDriver = struct {
             // disk in the fork's folder. A stopped source's is made here.
             const by_helper: ?Outcome = switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
                 .ok => null,
-                .err, .status => failed,
+                .err, .status, .keyed => failed,
                 .absent, .lost => switch (self.life(source)) {
                     .gone => self.forkStopped(src, dst, @backingInt(e.checkpoint), fork),
                     .alive, .unknown => Outcome.gave_up,
@@ -2658,7 +2666,7 @@ pub const HelperDriver = struct {
         const asked = switch (e.kind) {
             .oneshot_callback => try self.ask(client, id, .{ .open_port = .{ .port_id = port_id, .link_url = (job.snap.link_url orelse return failed).slice() } }),
             .forward => try self.ask(client, id, .{ .open_forward = .{ .port_id = port_id, .guest_port = e.guest_port, .host_port = e.host_port, .helper_gen = e.helper_gen } }),
-            .preview => try self.ask(client, id, .{ .open_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } }),
+            .preview => try self.askPreview(client, e),
         };
         return switch (asked) {
             .ok => .ok,
@@ -2667,7 +2675,7 @@ pub const HelperDriver = struct {
                 .bad_command => failed,
                 .frame_too_long, .failed => .gave_up,
             },
-            .status, .lost => .gave_up,
+            .status, .keyed, .lost => .gave_up,
             .absent => switch (self.life(id)) {
                 .gone => failed,
                 .alive, .unknown => .gave_up,
@@ -2675,9 +2683,72 @@ pub const HelperDriver = struct {
         };
     }
 
+    /// Asks for the computer's preview behind a key of its helper's, and keeps the key. Only a
+    /// helper that says it does not know the command is asked for a preview without one: a helper
+    /// that did not answer may have the proxy bound already. A preview open that the driver has no
+    /// place to keep is `lost`: the engine closes it, so none stays open with a key nobody holds.
+    fn askPreview(self: *HelperDriver, client: *control.Client, e: *const core.effects.OpenPort) Stopping!Asked {
+        const id = @backingInt(e.computer);
+        const port_id = @backingInt(e.port);
+        const keyed = try self.ask(client, id, .{ .open_keyed_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } });
+        switch (keyed) {
+            .keyed => |key| return if (self.keepPreview(e, key)) .ok else .lost,
+            .err => |code| switch (code) {
+                .bad_command => {},
+                .refused, .frame_too_long, .failed => return keyed,
+            },
+            // No answer to this command.
+            .ok => return .lost,
+            .status, .absent, .lost => return keyed,
+        }
+        const keyless = try self.ask(client, id, .{ .open_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } });
+        return switch (keyless) {
+            .ok => if (self.keepPreview(e, null)) .ok else .lost,
+            .err, .status, .keyed, .absent, .lost => keyless,
+        };
+    }
+
+    /// Notes the preview `e` opened and its key, null for one without. False when the helper that
+    /// opened it is no longer the one watched.
+    fn keepPreview(self: *HelperDriver, e: *const core.effects.OpenPort, key: ?PreviewKeyText) bool {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const w = self.watchedOf(@backingInt(e.computer)) orelse return false;
+        if (w.generation != e.helper_gen) return false;
+        w.preview = .{ .port = @backingInt(e.port), .key = key };
+        return true;
+    }
+
+    /// What the preview `port` of `computer` asks for, from memory alone.
+    fn previewKey(ctx: *anyopaque, computer: core.ids.ComputerId, port: core.ids.PortId) api.PreviewKey {
+        const self = of(ctx);
+        const port_id = @backingInt(port);
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const w = self.watchedOf(@backingInt(computer)) orelse return .forgotten;
+        const held = if (w.preview) |*p| p else return .forgotten;
+        if (held.port != port_id) return .forgotten;
+        const key = if (held.key) |*k| k else return .none;
+        return .{ .key = .{ .len = key.len, .bytes = key.* } };
+    }
+
+    /// Closes a port. The key of a preview is forgotten once its helper let go of it: a close that
+    /// did not come through leaves the port open, and its window with the key it has.
     fn closePort(self: *HelperDriver, client: *control.Client, job: *Job, port: u64) Stopping!Outcome {
         const id = job.snap.port_computer orelse return .ok;
-        return self.askOrGone(client, id, .{ .close_port = .{ .port_id = port } });
+        const outcome = try self.askOrGone(client, id, .{ .close_port = .{ .port_id = port } });
+        switch (outcome) {
+            .ok => {
+                self.watch_mutex.lock();
+                defer self.watch_mutex.unlock();
+                const w = self.watchedOf(id) orelse return outcome;
+                if (w.preview) |p| if (p.port == port) {
+                    w.preview = null;
+                };
+            },
+            .failed, .gave_up => {},
+        }
+        return outcome;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2689,7 +2760,7 @@ pub const HelperDriver = struct {
     fn outcomeOrGone(self: *HelperDriver, id: u64, asked: Asked) Outcome {
         return switch (asked) {
             .ok => .ok,
-            .err, .status => failed,
+            .err, .status, .keyed => failed,
             .absent, .lost => switch (self.life(id)) {
                 .gone => .ok,
                 .alive, .unknown => .gave_up,
@@ -2757,8 +2828,10 @@ pub const HelperDriver = struct {
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
                 .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => self.deliverUnasked(id, null, r),
-                // The answer to a command that is not asked here.
-                .preview_opened => return .lost,
+                .preview_opened => |p| {
+                    if (control.keyOf(p.key) == null) return .lost;
+                    return .{ .keyed = p.key[0..@sizeOf(PreviewKeyText)].* };
+                },
             }
         }
     }
@@ -3309,6 +3382,7 @@ pub const HelperDriver = struct {
             w.silent_from_ns = old.silent_from_ns;
             w.cuts = old.cuts;
             w.cuts_done = old.cuts_done;
+            w.preview = old.preview;
             if (w.process == null) {
                 w.process = old.process;
                 return;
@@ -3614,7 +3688,7 @@ pub const HelperDriver = struct {
         switch (try self.ask(client, id, .stop)) {
             .ok => {},
             // Asked and not stopping: killed now.
-            .err, .status, .absent, .lost => self.killWatched(id),
+            .err, .status, .keyed, .absent, .lost => self.killWatched(id),
         }
         return true;
     }

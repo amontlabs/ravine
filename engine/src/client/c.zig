@@ -1661,6 +1661,10 @@ pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf
     return readActionJson(h, out, .ports, .list, &.{ .computer = recordOf(computer) });
 }
 
+pub export fn ravine_ports_preview_key(h: RavineClient, port: u64, out: ?*RavineBuf) RavineStatus {
+    return readActionJson(h, out, .ports, .preview_key, &.{ .port = idOf(api.PortId, port) });
+}
+
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const k = std.enums.fromInt(api.PortKind, kind) orelse return refused(.invalid_input);

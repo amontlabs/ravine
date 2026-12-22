@@ -951,6 +951,26 @@ public final class RavineStore {
         return PortPreview.isBusy(computer: computer, guestPort: guestPort, in: projection, actions: actions)
     }
 
+    /// What the open preview `port` asks for before it serves anyone, asked of the engine now. The
+    /// answer goes to the caller alone: the store keeps none of it and traces none of it.
+    public func previewKey(port: UInt64) async -> Result<PreviewKey, RavineError> {
+        guard case .live(let c) = phase, projection != nil else { return .failure(.failed(.engineUnreachable, message: "")) }
+        let client = c.client
+        // Before the reads that wait: a person asked for the window that needs it.
+        let answer = await tracked {
+            await c.calls.submit(.action) { () throws(RavineError) -> PreviewKey in try client.portsPreviewKey(port: port) }
+        }
+        if case .failure(let error) = answer, Self.readLostItsConnection(error) {
+            replaceConnection(c.id, reason: Self.replacementReason(error))
+        }
+        return answer
+    }
+
+    /// Says that a preview could not be shown, as an open that `error` refused is said.
+    public func previewFailed(_ error: RavineError) {
+        toasts.push(.error, host.placed(ActionEnd.refused(error).text ?? error.userMessage))
+    }
+
     private func keep(_ sequence: ActionSequence) {
         sequences[sequence.id] = sequence
         guard sequences.count > Self.sequenceCapacity else { return }

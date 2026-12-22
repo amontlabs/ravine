@@ -746,6 +746,7 @@ test "every read the core's tables answer has its bucket, and no read the loop a
     const of_the_loop = [_]api.ReadCall{
         .{ .engine = .snapshot },
         .{ .computers = .{ .ssh_info = .{ .computer = ids.make(ids.ComputerId, 1) } } },
+        .{ .ports = .{ .preview_key = .{ .port = ids.make(ids.PortId, 1) } } },
         .{ .checkpoints = .{ .list = .{ .computer = ids.make(ids.ComputerId, 1), .after = null } } },
         .{ .record = .{ .head = .{ .computer = ids.make(ids.ComputerId, 1) } } },
         .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = ids.make(ids.ReceiptId, 1) }, .format = .jsonl, .include_record = false, .include_diffs = false, .dest_path = null } } },
