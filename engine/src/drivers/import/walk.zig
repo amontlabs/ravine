@@ -267,6 +267,26 @@ fn openWith(dir: Fd, name: [*:0]const u8, what: Opening, links: Links) OpenError
     }
 }
 
+/// Opens the folder above `dir` to look for what it holds by name, never to list it: a folder one
+/// may only pass through is opened too, as Git passes through it.
+fn openAbove(dir: Fd) OpenError!Fd {
+    const flags: c.O = if (is_darwin)
+        // `O_SEARCH`, which is `O_EXEC` for a folder.
+        @bitCast(@as(u32, @bitCast(c.O{ .DIRECTORY = true, .CLOEXEC = true })) | 0x4000_0000)
+    else
+        .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true };
+    while (true) {
+        const fd = c.openat(dir, "..", flags);
+        if (fd >= 0) return fd;
+        switch (c.errno(fd)) {
+            .INTR => continue,
+            .ACCES, .PERM => return error.AccessDenied,
+            .NOENT, .LOOP, .NOTDIR => return error.Changed,
+            else => return error.Failed,
+        }
+    }
+}
+
 /// Whether the volume of `fd` tells names apart only by case: macOS's default volumes.
 pub fn caseInsensitive(fd: Fd) bool {
     if (!is_darwin) return false;
@@ -481,9 +501,12 @@ pub const Root = struct {
         }
         var cur_fd = r.fd;
         var cur = r.meta;
+        var path_buf: [sys.path_max]u8 = undefined;
+        // The path of the folder whose parent is looked at.
+        var path: []const u8 = realPathOf(r.fd, &path_buf) orelse "";
         var found = false;
         while (levels.items.len < opts.limits.depth) {
-            const parent = openAt(cur_fd, "..", .directory) catch break;
+            const parent = openAbove(cur_fd) catch break;
             const pm = statAt(parent, null) catch {
                 sys.close(parent);
                 break;
@@ -492,7 +515,7 @@ pub const Root = struct {
                 sys.close(parent);
                 break;
             }
-            const name = nameOf(gpa, parent, cur, opts.limits.entries) catch |err| {
+            const name = nameOf(gpa, parent, cur, std.fs.path.basenamePosix(path), opts.limits.entries) catch |err| {
                 sys.close(parent);
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -510,6 +533,7 @@ pub const Root = struct {
             }
             cur_fd = parent;
             cur = pm;
+            path = std.fs.path.dirnamePosix(path) orelse "";
         }
         if (!found) return;
         const n = levels.items.len;
@@ -561,6 +585,14 @@ pub const Root = struct {
     }
 };
 
+/// Whether `parent` holds the file `child` is under `name`.
+fn hasFile(parent: Fd, name: []const u8, child: Meta) bool {
+    var buf: sys.PathBuf = undefined;
+    const z = sys.pathZ(&buf, "{s}", .{name}) catch return false;
+    const m = statAt(parent, z.ptr) catch return false;
+    return m.dev == child.dev and m.ino == child.ino;
+}
+
 /// Adds a file of patterns whose folder is `base` to `files`, which own `bytes` from here on.
 /// They are freed when they cannot be added.
 fn addPatterns(gpa: std.mem.Allocator, files: *std.ArrayList(PatternFile), base: []const u8, bytes: []u8) error{OutOfMemory}!void {
@@ -570,8 +602,10 @@ fn addPatterns(gpa: std.mem.Allocator, files: *std.ArrayList(PatternFile), base:
     try files.append(gpa, .{ .base = own_base, .bytes = bytes });
 }
 
-/// The name under which `parent` holds the file `child` is, found by device and inode.
-fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutOfMemory, NotThere }![]u8 {
+/// The name under which `parent` holds the file `child` is: `likely`, the one its path gives, when
+/// it is there by that name, else the one found by device and inode among all it holds.
+fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, likely: []const u8, max: u32) error{ OutOfMemory, NotThere }![]u8 {
+    if (hasFile(parent, likely, child)) return gpa.dupe(u8, likely);
     var slab: NameSlab = .{};
     defer slab.deinit(gpa);
     const listed = listInto(&slab, gpa, parent, max, false) catch |err| switch (err) {
@@ -974,7 +1008,7 @@ fn placeOf(fd: Fd, meta: Meta, max_up: u32) Place {
     defer if (owned) |o| sys.close(o);
     var up: u32 = 0;
     while (up < max_up and !place.dot_git) : (up += 1) {
-        const parent = openAt(cur_fd, "..", .directory) catch break;
+        const parent = openAbove(cur_fd) catch break;
         const pm = statAt(parent, null) catch {
             sys.close(parent);
             break;

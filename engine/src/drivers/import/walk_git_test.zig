@@ -613,3 +613,31 @@ test "files imported: a walk that runs out of memory says so, and keeps none of 
         try testing.checkAllAllocationFailures(testing.allocator, walkOnce, .{ @as([]const u8, try tmp.path(rel)), @as([]const u8, home) });
     }
 }
+
+test "files imported: the patterns above the chosen folder are found whatever the folders between hold or allow" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("repo/.gitignore", "secret.txt\n");
+    for ([_][]const u8{ "crowded", "closed" }) |between| {
+        const a = tmp.arena.allocator();
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "repo/{s}", .{between}));
+        const root = try std.fmt.allocPrint(a, "repo/{s}/root", .{between});
+        _ = try tmp.mkdir(root);
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/secret.txt", .{root}), "LEFT-SECRET");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/keep.txt", .{root}), "KEPT-FILE");
+    }
+    // More names beside the chosen folder than the walk sends of one folder.
+    for (0..8) |i| _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/crowded/f{d}", .{i}), "x");
+    // A folder one may pass through and not list.
+    if (c.chmod((try tmp.path("repo/closed")).ptr, 0o311) != 0) return error.TestUnexpectedResult;
+    for ([_][]const u8{ "repo/crowded/root", "repo/closed/root" }) |root| {
+        try testing.expect(try gitIgnores(try tmp.path(root), "secret.txt"));
+        var walked = try walkTo(try tmp.path(root), &.{ .limits = .{ .entries = 6 } });
+        defer walked.deinit();
+        if (walked.holds("LEFT-SECRET")) std.debug.print("{s}: an ignored file was sent\n", .{root});
+        try testing.expect(!walked.holds("LEFT-SECRET"));
+        try testing.expect(walked.holds("KEPT-FILE"));
+    }
+}
