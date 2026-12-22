@@ -926,3 +926,8 @@
   .ws-chev,
   .ws-area-go { transition: none; }
 }
+
+/* The page takes focus from "Skip to content"; the whole of it needs no ring. */
+main.workshop:focus {
+  outline: none;
+}

@@ -181,6 +181,21 @@ describe('Workshop App', () => {
     expect(loadNotes).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the area in view when "Skip to content" is used', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/workshop#area/core');
+    const skip = document.body.appendChild(Object.assign(document.createElement('a'), { href: '#main', className: 'skip-link' }));
+    const main = document.body.appendChild(Object.assign(document.createElement('main'), { id: 'main' }));
+    render(<App data={REAL_DATA} />, { container: main });
+    await user.click(skip);
+    await new Promise((done) => setTimeout(done, 0));
+    expect(screen.getByRole('heading', { name: 'Engine & checks' })).toBeInTheDocument();
+    expect(window.location.hash).toBe('#area/core');
+    expect(document.activeElement).toBe(main);
+    skip.remove();
+    main.remove();
+  });
+
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
     expect(trimmed.entries.every((e) => e.kind === 'feature' && e.needs === undefined && e.status !== undefined)).toBe(true);

@@ -93,6 +93,22 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
     };
   }, [active, readAddress]);
 
+  // "Skip to content" moves the keyboard to the page without following its own `#main`, which reads here as the
+  // address of the whole plan.
+  useEffect(() => {
+    if (!active) return;
+    const skip = (event: MouseEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest('.skip-link')) return;
+      const main = document.getElementById('main');
+      if (!main) return;
+      event.preventDefault();
+      main.tabIndex = -1;
+      main.focus();
+    };
+    document.addEventListener('click', skip);
+    return () => document.removeEventListener('click', skip);
+  }, [active]);
+
   useEffect(() => {
     if (!active || typeof document === 'undefined') return;
     if (route.openKey) {
