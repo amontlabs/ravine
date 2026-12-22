@@ -1649,9 +1649,10 @@ final class FleetHarness {
     }
 
     /// A fleet of one server whose checks answer `checks` in turn, the last one again and again, and
-    /// whose connections fail with `unsupported` until an install, which succeeds when `installed`.
+    /// whose connections fail with `unsupported` until an install succeeded. Each install ends as
+    /// `ends` says in turn, the last again and again, `sending` files first.
     private func updating(
-        _ checks: [ServerCheckResult?], unsupported: Bool = false, installed: Bool = true,
+        _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false,
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-older-\(UUID().uuidString)")
@@ -1660,12 +1661,12 @@ final class FleetHarness {
         let registry = HostRegistry(dataDirectory: folder.path)
         try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux"), nowNs: 1)
         let engine = FakeEngine()
-        let count = Mutex((checks: 0, installs: 0))
+        let count = Mutex((checks: 0, installs: 0, installed: false))
         let fleet = FleetStore(
             local: FleetHarness.store(of: FakeEngine()), registry: registry,
             transportFactory: { entry in
                 FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
-                    if unsupported, !installed || count.withLock({ $0.installs == 0 }) {
+                    if unsupported, count.withLock({ !$0.installed }) {
                         throw .failed(.versionUnsupported, message: "version_unsupported")
                     }
                     return try engine.connect()
@@ -1681,10 +1682,15 @@ final class FleetHarness {
                 guard let check = checks[min(n, checks.count) - 1] else { throw .failed(.engineUnreachable, message: "") }
                 return check
             },
-            serverInstaller: { _, _, _, _, _ throws(RavineError) in
-                count.withLock { $0.installs += 1 }
-                guard installed else { return ServerInstallResult(outcome: .failed, detail: "tar_failed") }
-                return ServerInstallResult(outcome: .ok, remoteRavinePath: "/home/me/.local/bin/ravine")
+            serverInstaller: { _, _, _, _, onProgress throws(RavineError) in
+                onProgress(ServerInstallProgress(phase: .programs, bytesSent: sending ? 1 : 0, bytesTotal: 9))
+                let end = count.withLock { c in
+                    c.installs += 1
+                    let end = ends[min(c.installs, ends.count) - 1]
+                    if end == .ok { c.installed = true }
+                    return end
+                }
+                return ServerInstallResult(outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil)
             },
             localVersion: "0.2.0")
         fleet.start()
@@ -1839,11 +1845,36 @@ final class FleetHarness {
         }
     }
 
+    /// An install that did not reach the server is no failed update: it is made again as the server
+    /// answers. One cut on its way is too, a few times, as it has every file to send again.
+    @Test func anInstallThatDidNotReachTheServerIsMadeAgain() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        for (sending, lost) in [(false, 5), (true, 2)] {
+            try await updating(
+                [older], unsupported: true, ends: Array(repeating: .unreachable, count: lost) + [.ok], sending: sending
+            ) { fleet, _, _, installs in
+                try await waitUntil("devbox updated and live") {
+                    #expect(fleet.reachability(of: devbox).badge() != "Update failed")
+                    return fleet.reachability(of: devbox) == .live
+                }
+                #expect(installs() == lost + 1)
+            }
+        }
+        try await updating([older], unsupported: true, ends: [.unreachable], sending: true) { fleet, _, checks, installs in
+            try await waitUntil("the failure is said") {
+                fleet.reachability(of: devbox) == .updateFailed(from: "0.1.0", to: "0.2.0")
+            }
+            let asked = checks()
+            try await waitUntil("it is asked again") { checks() >= asked + 3 }
+            #expect(installs() == 3)
+        }
+    }
+
     /// An older server that could not be updated says that, at every later try too: updating this
     /// Mac's app would not help it.
     @Test func anOlderServerThatCouldNotBeUpdatedSaysSo() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
-        try await updating([older], unsupported: true, installed: false) { fleet, _, checks, installs in
+        try await updating([older], unsupported: true, ends: [.failed]) { fleet, _, checks, installs in
             let failed = HostReachability.updateFailed(from: "0.1.0", to: "0.2.0")
             try await waitUntil("the failure is said") { fleet.reachability(of: devbox) == failed }
             #expect(fleet.reachability(of: devbox).badge() == "Update failed" && !fleet.canAct(on: devbox))
@@ -1857,7 +1888,7 @@ final class FleetHarness {
         }
         // Someone else updated it since, past what this Mac speaks.
         let newer = ServerCheckResult(outcome: .newerInstalled, installedVersion: "0.3.0", installedProtocol: 10)
-        try await updating([older, older, older, newer], unsupported: true, installed: false) { fleet, _, checks, installs in
+        try await updating([older, older, older, newer], unsupported: true, ends: [.failed]) { fleet, _, checks, installs in
             try await waitUntil("this Mac is the older one") {
                 fleet.reachability(of: devbox) == .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0")
             }

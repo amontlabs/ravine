@@ -279,6 +279,10 @@ public final class FleetStore {
     @ObservationIgnored private var syncDirty: Set<String> = []
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
+    /// The installs of each remote host cut in a row while its files were sent, and how many end in
+    /// a failed update.
+    @ObservationIgnored private var cutInstalls: [String: Int] = [:]
+    private static let cutInstallsMax = 3
     /// How many times each remote host was reached.
     @ObservationIgnored private var timesReached: [String: UInt64] = [:]
     @ObservationIgnored private var probedNewerVersionHosts: Set<String> = []
@@ -664,6 +668,7 @@ public final class FleetStore {
         updateTasks.removeValue(forKey: name)?.cancel()
         attemptedAutoUpdateVersions.removeValue(forKey: name)
         timesReached.removeValue(forKey: name)
+        cutInstalls.removeValue(forKey: name)
         versionProbeTasks.removeValue(forKey: name)?.cancel()
         probedNewerVersionHosts.remove(name)
         sshSyncErrors[host] = nil
@@ -1281,8 +1286,23 @@ public final class FleetStore {
             return
         }
         let installer = serverInstaller, bundlePath = bundleURL?.path ?? ""
-        let result = await Self.runBlockingIO { try? installer(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion, bundlePath) { _ in } }
+        let sent = Mutex(false)
+        let result = await Self.runBlockingIO {
+            try? installer(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion, bundlePath) { progress in
+                if progress.bytesSent > 0 { sent.withLock { $0 = true } }
+            }
+        }
         guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
+        if result?.outcome == .unreachable {
+            // Tried again as a check without an answer is. One cut while the files were on their way
+            // has them all to send again, so a server that keeps cutting it is given up on.
+            if sent.withLock({ $0 }) { cutInstalls[hostName, default: 0] += 1 }
+            if cutInstalls[hostName, default: 0] < Self.cutInstallsMax {
+                updateUnanswered(hostName, fromVersion: check.installedVersion, before: before)
+                return
+            }
+        }
+        cutInstalls[hostName] = nil
         if result?.outcome == .ok {
             if let newPath = result?.remoteRavinePath, !newPath.isEmpty {
                 if let idx = remoteHosts.firstIndex(where: { $0.name == hostName }), remoteHosts[idx].remoteRavinePath != newPath {
