@@ -6,6 +6,9 @@
 //! No question of ssh's passes here: a password, a passphrase or a host key is asked for on the
 //! person's terminal itself (`/dev/tty`). A few of its messages it says only to a terminal, as to
 //! touch a security key, so ssh is given one of its own when this process's standard error is one.
+//!
+//! The session never waits for this process's standard error, nor does the caller: what comes while
+//! nobody reads it is lost after a short wait, and a reader that went away ends only the printing.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -21,13 +24,14 @@ extern "c" fn openpty(master: *Fd, slave: *Fd, name: ?[*]u8, termp: ?*const anyo
 /// and never fall silent.
 const left_max = 64 * 1024;
 
+/// How long an output that takes nothing is waited for before what is said is passed over, and how
+/// long the caller waits for the last of it once the session ended.
+const wait_ms = 1000;
+
 pub const Said = struct {
     /// What ssh writes to. It stays open here too, so that nothing it wrote is lost when it ends.
     given: Fd,
-    source: Fd,
-    out: Fd,
-    ended: sys.Wake,
-    thread: std.Thread,
+    printer: *Printer,
 
     /// Starts to print, on `out`, what is written to `given`. The caller calls `finish`.
     pub fn start(self: *Said, out: Fd) error{SpawnFailed}!void {
@@ -38,22 +42,66 @@ pub const Said = struct {
         const ends = own orelse sys.pipe() catch return error.SpawnFailed;
         errdefer for (ends) |end| sys.close(end);
         sys.setNonBlocking(ends[0]) catch return error.SpawnFailed;
-        self.* = .{ .source = ends[0], .given = ends[1], .out = out, .ended = sys.Wake.init() catch return error.SpawnFailed, .thread = undefined };
-        errdefer self.ended.deinit();
-        self.thread = std.Thread.spawn(.{}, print, .{self}) catch return error.SpawnFailed;
+        const printer = std.heap.page_allocator.create(Printer) catch return error.SpawnFailed;
+        errdefer std.heap.page_allocator.destroy(printer);
+        var ended = sys.Wake.init() catch return error.SpawnFailed;
+        errdefer ended.deinit();
+        var done = sys.Wake.init() catch return error.SpawnFailed;
+        errdefer done.deinit();
+        printer.* = .{ .source = ends[0], .out = out, .ended = ended, .done = done };
+        const thread = std.Thread.spawn(.{}, Printer.run, .{printer}) catch return error.SpawnFailed;
+        thread.detach();
+        self.* = .{ .given = ends[1], .printer = printer };
     }
 
-    /// Prints what the session said to its end, once it ended, and stops.
+    /// Prints what the session said to its end, once it ended, and stops. What the output has not
+    /// taken after `wait_ms` is left to the printer, which stops by itself.
     pub fn finish(self: *Said) void {
-        self.ended.signal();
-        self.thread.join();
-        self.ended.deinit();
+        self.printer.ended.signal();
+        _ = socket.pollReadable(self.printer.done.read_fd, wait_ms) catch false;
         sys.close(self.given);
+        self.printer.release();
+    }
+};
+
+/// The thread that prints one session. It and the caller each hold it, and the last to let go
+/// frees it: a write the system does not come back from holds up the thread alone.
+const Printer = struct {
+    source: Fd,
+    out: Fd,
+    /// The session is over.
+    ended: sys.Wake,
+    /// All it said is printed, or passed over.
+    done: sys.Wake,
+    holders: std.atomic.Value(u8) = .init(2),
+    /// Set once the session is over: nothing is waited for after.
+    last: ?socket.Deadline = null,
+    state: enum {
+        /// The output takes what is written.
+        open,
+        /// It took nothing for `wait_ms`: it is not waited for until it does again.
+        full,
+        /// Its reader went away.
+        gone,
+    } = .open,
+
+    fn release(self: *Printer) void {
+        if (self.holders.fetchSub(1, .acq_rel) != 1) return;
         sys.close(self.source);
+        self.ended.deinit();
+        self.done.deinit();
+        std.heap.page_allocator.destroy(self);
     }
 
-    fn print(self: *Said) void {
-        var text: Text = .{ .out = self.out };
+    fn run(self: *Printer) void {
+        blockPipeSignal();
+        self.print();
+        self.done.signal();
+        self.release();
+    }
+
+    fn print(self: *Printer) void {
+        var text: Text = .{ .printer = self };
         defer text.end();
         while (true) {
             var fds = [_]socket.PollFd{
@@ -62,6 +110,7 @@ pub const Said = struct {
             };
             _ = socket.pollMany(&fds, -1) catch return;
             const over = fds[1].revents != 0;
+            if (over) self.last = socket.Deadline.afterMs(wait_ms) catch .{ .end_ns = 0 };
             var left: usize = if (over) left_max else 1;
             while (left > 0) {
                 const got = (socket.recvSome(self.source, text.room()) catch return) orelse break;
@@ -72,7 +121,108 @@ pub const Said = struct {
             if (over) return;
         }
     }
+
+    /// Writes `bytes` on the output as it takes them; the rest is passed over once it takes no more.
+    fn put(self: *Printer, bytes: []const u8) void {
+        var left = bytes;
+        while (left.len > 0 and self.ready()) {
+            quiet.enter(self.out);
+            // No more than a pipe that is ready takes at once.
+            const wrote = c.write(self.out, left.ptr, @min(left.len, 512));
+            const failure = c.errno(wrote);
+            quiet.leave();
+            if (wrote >= 0) {
+                left = left[@intCast(wrote)..];
+            } else switch (failure) {
+                .INTR, .AGAIN => {},
+                else => self.state = .gone,
+            }
+        }
+    }
+
+    /// Whether the output takes more, waited for as long as it may be.
+    fn ready(self: *Printer) bool {
+        const deadline = self.last orelse socket.Deadline.afterMs(wait_ms) catch return false;
+        while (true) {
+            const left_ms: i32 = switch (self.state) {
+                .gone => return false,
+                .full => 0,
+                .open => deadline.remainingMs() catch return false,
+            };
+            var fds = [_]socket.PollFd{
+                .{ .fd = self.out, .events = socket.poll_out, .revents = 0 },
+                // The end of the session cuts the wait to what is left then.
+                .{ .fd = if (self.last == null) self.ended.read_fd else -1, .events = socket.poll_in, .revents = 0 },
+            };
+            _ = socket.pollMany(&fds, left_ms) catch return false;
+            const said = fds[0].revents;
+            // A device a Mac cannot ask of, as `/dev/null`, is written to unasked.
+            if (said & c.POLL.NVAL != 0) return true;
+            if (said & (c.POLL.HUP | c.POLL.ERR) != 0) {
+                self.state = .gone;
+                return false;
+            }
+            if (said & socket.poll_out != 0) {
+                self.state = .open;
+                return true;
+            }
+            if (left_ms == 0) {
+                self.state = .full;
+                return false;
+            }
+            if (fds[1].revents != 0) return self.state == .open and self.readyAtLast();
+        }
+    }
+
+    /// `ready`, once the session was seen to be over.
+    fn readyAtLast(self: *Printer) bool {
+        self.last = socket.Deadline.afterMs(wait_ms) catch .{ .end_ns = 0 };
+        return self.ready();
+    }
 };
+
+/// Keeps a write to an output with no reader from raising a signal in this thread. Only Linux
+/// gives the signal to the thread that wrote: see `Quiet` for a Mac.
+fn blockPipeSignal() void {
+    if (sys.is_darwin) return;
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, .PIPE);
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, &set, null);
+}
+
+/// A Mac gives the signal of a write with no reader to the whole process, unless the open file is
+/// set to give none. This process's standard error may be open in others too: it is so only while
+/// one of the printers writes.
+const Quiet = struct {
+    lock: sys.Mutex = .{},
+    writers: usize = 0,
+    out: Fd = -1,
+    was: c_int = 0,
+
+    const set_no_sigpipe = 73;
+    const get_no_sigpipe = 74;
+
+    fn enter(self: *Quiet, out: Fd) void {
+        if (!sys.is_darwin) return;
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.writers += 1;
+        if (self.writers > 1) return;
+        self.out = out;
+        self.was = c.fcntl(out, get_no_sigpipe);
+        _ = c.fcntl(out, set_no_sigpipe, @as(c_int, 1));
+    }
+
+    fn leave(self: *Quiet) void {
+        if (!sys.is_darwin) return;
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.writers -= 1;
+        if (self.writers == 0 and self.was == 0) _ = c.fcntl(self.out, set_no_sigpipe, @as(c_int, 0));
+    }
+};
+
+var quiet: Quiet = .{};
 
 /// A terminal of ssh's own, its end for us first, that passes what is written as it is.
 fn terminal() error{SpawnFailed}![2]Fd {
@@ -90,7 +240,7 @@ fn terminal() error{SpawnFailed}![2]Fd {
 
 /// A text printed as it comes, in pieces cut anywhere.
 const Text = struct {
-    out: Fd,
+    printer: *Printer,
     buf: [1024]u8 = undefined,
     /// The start of a character, or of an end of line, whose rest has not come yet.
     held: usize = 0,
@@ -118,8 +268,7 @@ const Text = struct {
         var safe: [4 * 1024]u8 = undefined;
         var w: std.Io.Writer = .fixed(&safe);
         write(&w, text) catch return;
-        // An output that takes no more is not waited for: ssh goes on.
-        sys.writeAll(self.out, w.buffered()) catch return;
+        self.printer.put(w.buffered());
     }
 };
 
@@ -193,4 +342,53 @@ test "what a session says is printed whole, with nothing a terminal obeys, howev
     try testing.expectEqualStrings("a\\xe2\\x82", try printed(&buf, &.{ "a\xe2", "\x82" }, false));
     const long: [3000]u8 = @splat('l');
     try testing.expectEqualStrings(&long, try printed(&buf, &.{&long}, false));
+}
+
+/// A session that says more than any pipe holds, on `out`, and ends.
+fn talkMuch(out: Fd, done: *sys.Wake) void {
+    defer done.signal();
+    var said: Said = undefined;
+    said.start(out) catch return;
+    defer said.finish();
+    const piece: [4096]u8 = @splat('m');
+    for (0..64) |_| sys.writeAll(said.given, &piece) catch return;
+}
+
+test "an output nobody reads holds up neither a session nor its end" {
+    const ends = try sys.pipe();
+    defer sys.close(ends[1]);
+    var done = try sys.Wake.init();
+    defer done.deinit();
+    const session = try std.Thread.spawn(.{}, talkMuch, .{ ends[1], &done });
+    const ended = try socket.pollReadable(done.read_fd, 20_000);
+    // One still held is let go before the test fails.
+    sys.close(ends[0]);
+    session.join();
+    try testing.expect(ended);
+}
+
+test "an output whose reader went away ends nothing of this process" {
+    const Pipe = struct {
+        var signals: std.atomic.Value(u32) = .init(0);
+        fn taken(_: std.posix.SIG) callconv(.c) void {
+            _ = signals.fetchAdd(1, .monotonic);
+        }
+    };
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.PIPE, &.{ .handler = .{ .handler = Pipe.taken }, .mask = std.posix.sigemptyset(), .flags = 0 }, &old);
+    defer std.posix.sigaction(.PIPE, &old, null);
+    const ends = try sys.pipe();
+    defer sys.close(ends[1]);
+    var said: Said = undefined;
+    try said.start(ends[1]);
+    var buf: [16]u8 = undefined;
+    try sys.writeAll(said.given, "first\n");
+    try testing.expectEqual(@as(usize, 6), try sys.readSome(ends[0], &buf));
+    sys.close(ends[0]);
+    for (0..8) |_| try sys.writeAll(said.given, "more\n");
+    said.finish();
+    try testing.expectEqual(@as(u32, 0), Pipe.signals.load(.monotonic));
+    // What this process does with the signal elsewhere is as it was.
+    try testing.expectEqual(@as(isize, -1), c.write(ends[1], "x", 1));
+    try testing.expectEqual(@as(u32, 1), Pipe.signals.load(.monotonic));
 }

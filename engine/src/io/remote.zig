@@ -140,7 +140,8 @@ fn buildArgv(argv: *Argv, ssh_path: [:0]const u8, target: []const u8, command: [
 /// socket pair, and returns the other end. What it says on its standard error is printed on this
 /// process's as it comes, escaped (`said.zig`), so what ssh says of a host it cannot reach, or a
 /// key it is refused with, reaches the user. The caller ends the session with `reap`, `wait` or
-/// `waitUntil`, each of which returns once all it said is printed.
+/// `waitUntil`, each of which returns once all it said is printed, or a moment later when nobody
+/// reads it.
 pub fn spawn(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!Child {
     var argv: Argv = .{};
     try buildArgv(&argv, ssh_path, target, command, connect_timeout_s);
