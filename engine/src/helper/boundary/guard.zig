@@ -14,6 +14,7 @@ const decode = @import("decode.zig");
 const redact = @import("redact.zig");
 const zstd_blocks = @import("zstd_blocks.zig");
 const escaped = @import("escaped.zig");
+const unescape = @import("unescape.zig");
 
 pub const Verdict = enum {
     /// Everything given so far may be forwarded.
@@ -26,9 +27,10 @@ pub const Verdict = enum {
 
 pub const Cut = enum { none, value_found, not_decodable, too_large };
 
-/// The six detectors run over any compressed payload (HTTP replies and WebSocket messages):
-/// plain decoded bytes, raw compressed bytes (for stored/metadata fields), and the four decoded
-/// escape/hex views. Reusable across messages via `reset`.
+/// The detectors run over any compressed payload (HTTP replies and WebSocket messages): plain
+/// decoded bytes, raw compressed bytes (for stored/metadata fields), the four decoded escape/hex
+/// views, and those of text with zero bytes in it as it stands. Reusable across messages via
+/// `reset`.
 pub const SecretDetectors = struct {
     det: redact.Detector,
     raw: redact.Detector,
@@ -36,6 +38,13 @@ pub const SecretDetectors = struct {
     esc2: escaped.Detector,
     hex: escaped.Detector,
     hex_odd: escaped.Detector,
+    wide: [escaped.wide_options.len]escaped.Detector,
+    /// Whether a zero byte came: before one, `wide` finds nothing of its own, and is given nothing.
+    wide_active: bool = false,
+    /// The second reader's that reads an escape whose first byte is written as it is, and whether
+    /// one may have come: before one, it is `esc2`.
+    left: escaped.Detector,
+    left_active: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!SecretDetectors {
         var det = try redact.Detector.init(gpa, set);
@@ -48,8 +57,14 @@ pub const SecretDetectors = struct {
         errdefer esc2.deinit(gpa);
         var hex = try escaped.Detector.init(gpa, set, .{ .hex = true });
         errdefer hex.deinit(gpa);
-        const hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
-        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd };
+        var hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
+        errdefer hex_odd.deinit(gpa);
+        var apart = try escaped.Detector.init(gpa, set, escaped.wide_options[0]);
+        errdefer apart.deinit(gpa);
+        var as_is = try escaped.Detector.init(gpa, set, escaped.wide_options[1]);
+        errdefer as_is.deinit(gpa);
+        const left = try escaped.Detector.init(gpa, set, .{ .nest = true, .left = true });
+        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd, .wide = .{ apart, as_is }, .left = left };
     }
 
     pub fn deinit(d: *SecretDetectors, gpa: std.mem.Allocator) void {
@@ -58,6 +73,8 @@ pub const SecretDetectors = struct {
         d.esc2.deinit(gpa);
         d.hex.deinit(gpa);
         d.hex_odd.deinit(gpa);
+        for (&d.wide) |*w| w.deinit(gpa);
+        d.left.deinit(gpa);
         d.det.deinit(gpa);
         d.* = undefined;
     }
@@ -69,9 +86,24 @@ pub const SecretDetectors = struct {
         d.esc2.reset();
         d.hex.reset();
         d.hex_odd.reset();
+        for (&d.wide) |*w| w.reset();
+        d.wide_active = false;
+        d.left.reset();
+        d.left_active = false;
     }
 
     pub fn feedPlain(d: *SecretDetectors, bytes: []const u8) void {
+        if (!d.wide_active and std.mem.findScalar(u8, bytes, 0) != null) {
+            d.wide[0].follow(&d.esc);
+            d.wide[1].followPlain(&d.det);
+            d.wide_active = true;
+        }
+        if (d.wide_active) for (&d.wide) |*w| w.feed(bytes);
+        if (!d.left_active and unescape.Unescaper.mayBeLeft(d.esc2.un.buf[0..d.esc2.un.len], bytes)) {
+            d.left.follow(&d.esc2);
+            d.left_active = true;
+        }
+        if (d.left_active) d.left.feed(bytes);
         d.det.feed(bytes);
         d.esc.feed(bytes);
         d.esc2.feed(bytes);
@@ -88,14 +120,20 @@ pub const SecretDetectors = struct {
         d.esc2.finish();
         d.hex.finish();
         d.hex_odd.finish();
+        if (d.wide_active) for (&d.wide) |*w| w.finish();
+        if (d.left_active) d.left.finish();
     }
 
     pub fn found(d: *const SecretDetectors) bool {
+        if (d.wide_active) for (&d.wide) |*w| if (w.foundAny()) return true;
+        if (d.left_active and d.left.foundAny()) return true;
         return d.det.found.count() > 0 or d.raw.found.count() > 0 or
             d.esc.foundAny() or d.esc2.foundAny() or d.hex.foundAny() or d.hex_odd.foundAny();
     }
 
     pub fn pending(d: *const SecretDetectors) bool {
+        if (d.wide_active) for (&d.wide) |*w| if (w.pending()) return true;
+        if (d.left_active and d.left.pending()) return true;
         return d.det.pending() or d.raw.pending() or
             d.esc.pending() or d.esc2.pending() or d.hex.pending() or d.hex_odd.pending();
     }

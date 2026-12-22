@@ -236,6 +236,14 @@ pub const Matcher = struct {
         return .{ .set = set, .verifiers = verifiers[0..set.forms.len] };
     }
 
+    /// Goes on from where `from` is, a search for the same set.
+    pub fn follow(m: *Matcher, from: *const Matcher) void {
+        const verifiers = m.verifiers;
+        m.* = from.*;
+        m.verifiers = verifiers;
+        @memcpy(verifiers, from.verifiers);
+    }
+
     /// Takes the next bytes of the stream, and tells `sink` what they complete:
     ///
     /// - `sink.mask(at, form, offset, len)`: bytes `at` to `at + len` of the stream are

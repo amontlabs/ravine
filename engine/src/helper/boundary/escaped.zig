@@ -21,9 +21,13 @@
 //! `\n` or `%2F` in it, written once, reads back whole in the first view only. HTML references
 //! are read as the HTML standard reads them: any number of digits, `;` optional after a number,
 //! and the standard's names for ASCII punctuation (`&sol;`, `&plus;`, `&equals;` and others).
-//! An escape whose first byte is written as it is, before an escape, is read again too: `\&quot;`
-//! is JSON's `\"` in HTML. Zero bytes are dropped, between the characters of an escape as well, so
+//! An escape whose first byte is written as it is, before an escape, is read again too, in a third
+//! view: `\&quot;` is JSON's `\"` in HTML. Zero bytes are dropped, between the characters of an escape as well, so
 //! text in UTF-16 or UTF-32 reads as its ASCII.
+//!
+//! Text with a zero byte is read as it stands too, the zero bytes alone left out, with its line
+//! breaks and without (`unescape.Zeros`): the search of the bytes as they are finds nothing in it,
+//! and a value with an escape's letters in it (`%2F`, `\\n`) is whole in no view that reads escapes.
 //!
 //! `+` is not read as a space: base64 values hold `+`. A value with a space is searched with its
 //! spaces written `+` as one more form (`forms.zig`).
@@ -44,6 +48,9 @@ pub const Unescaper = unescape.Unescaper;
 /// Which bytes of the last `ring_bits` of the view came from an escape. A form is at most
 /// `forms.value_max` bytes of value written in base64, under 5,500 bytes.
 const ring_bits = 8192;
+
+/// The views of text with a zero byte in it that read it as it stands.
+pub const wide_options = [_]Options{ .{ .zeros = .apart }, .{ .zeros = .as_is } };
 
 /// Searches the view of text that arrives in pieces, and is never changed: a reply that streams.
 pub const Detector = struct {
@@ -81,6 +88,30 @@ pub const Detector = struct {
         d.batch_len = 0;
         d.found_escaped = false;
         d.found_any = false;
+    }
+
+    /// Goes on, with its own options, from where `from` is: a view that read all before it as
+    /// this one would have.
+    pub fn follow(d: *Detector, from: *const Detector) void {
+        const opts = d.un.opts;
+        d.un = from.un;
+        d.un.opts = opts;
+        d.escapes = from.escapes;
+        d.pos = from.pos;
+        d.followSearch(&from.det);
+    }
+
+    /// `follow`, of the search of the bytes as they are.
+    pub fn followPlain(d: *Detector, from: *const redact.Detector) void {
+        d.un = .{ .opts = d.un.opts, .start = from.m.total };
+        d.escapes = .empty;
+        d.pos = from.m.total;
+        d.followSearch(from);
+    }
+
+    fn followSearch(d: *Detector, from: *const redact.Detector) void {
+        d.det.m.follow(&from.m);
+        d.batch_len = 0;
     }
 
     pub fn feed(d: *Detector, bytes: []const u8) void {
@@ -172,42 +203,59 @@ pub const Detector = struct {
 
 /// Replaces, in `text`, every match of the view that holds a byte from an escape: the bytes of
 /// the text it came from are written `*`, line breaks left where they are. The value as it is is
-/// left to `redact.redactWhole`, which runs after.
+/// left to `redact.redactWhole`.
 pub fn redactWhole(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!void {
-    _ = try redactWholeRun(gpa, set, text, removals, opts);
+    var found: Found = .empty;
+    defer found.deinit(gpa);
+    _ = try searchWhole(gpa, set, text, removals, opts, &found);
+    replace(text, found.items);
+}
+
+/// Where in the text matches were found.
+const Found = std.ArrayList(struct { from: u32, len: u32 });
+
+fn replace(text: []u8, found: []const std.meta.Elem(@FieldType(Found, "items"))) void {
+    for (found) |f| {
+        for (text[f.from..][0..f.len]) |*c| {
+            if (c.* != '\r' and c.* != '\n') c.* = '*';
+        }
+    }
 }
 
 const stack_view_max = 8192;
 
-fn redactWholeRun(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!bool {
-    if (text.len <= stack_view_max) return @call(.never_inline, redactWholeStack, .{ gpa, set, text, removals, opts });
-    return redactWholeHeap(gpa, set, text, removals, opts);
+/// Adds every such match of `text` to `found`. Returns whether a second reader may read `text` in
+/// another way (`Options.nest`).
+fn searchWhole(gpa: std.mem.Allocator, set: *const match.Set, text: []const u8, removals: *redact.Removals, opts: Options, found: *Found) error{OutOfMemory}!bool {
+    if (text.len <= stack_view_max) return @call(.never_inline, searchWholeStack, .{ gpa, set, text, removals, opts, found });
+    return searchWholeHeap(gpa, set, text, removals, opts, found);
 }
 
-fn redactWholeStack(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!bool {
+fn searchWholeStack(gpa: std.mem.Allocator, set: *const match.Set, text: []const u8, removals: *redact.Removals, opts: Options, found: *Found) error{OutOfMemory}!bool {
     var bytes_buf: [stack_view_max]u8 = undefined;
     var from_buf: [stack_view_max]u16 = undefined;
     var meta_buf: [stack_view_max]u8 = undefined;
-    return redactWholeWith(u16, gpa, set, text, removals, opts, bytes_buf[0..text.len], from_buf[0..text.len], meta_buf[0..text.len]);
+    return searchWholeWith(u16, gpa, set, text, removals, opts, found, bytes_buf[0..text.len], from_buf[0..text.len], meta_buf[0..text.len]);
 }
 
-fn redactWholeHeap(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!bool {
+fn searchWholeHeap(gpa: std.mem.Allocator, set: *const match.Set, text: []const u8, removals: *redact.Removals, opts: Options, found: *Found) error{OutOfMemory}!bool {
     const bytes_buf = try gpa.alloc(u8, text.len);
     defer gpa.free(bytes_buf);
     const from_buf = try gpa.alloc(u32, text.len);
     defer gpa.free(from_buf);
     const meta_buf = try gpa.alloc(u8, text.len);
     defer gpa.free(meta_buf);
-    return redactWholeWith(u32, gpa, set, text, removals, opts, bytes_buf, from_buf, meta_buf);
+    return searchWholeWith(u32, gpa, set, text, removals, opts, found, bytes_buf, from_buf, meta_buf);
 }
 
-fn redactWholeWith(
+fn searchWholeWith(
     comptime From: type,
     gpa: std.mem.Allocator,
     set: *const match.Set,
-    text: []u8,
+    text: []const u8,
     removals: *redact.Removals,
     opts: Options,
+    found: *Found,
     bytes_buf: []u8,
     from_buf: []From,
     meta_buf: []u8,
@@ -236,9 +284,7 @@ fn redactWholeWith(
         if (!any) continue;
         const from: u32 = from_buf[start];
         const to: u32 = @as(u32, from_buf[end - 1]) + (meta_buf[end - 1] & 0x7f);
-        for (text[from..to]) |*c| {
-            if (c.* != '\r' and c.* != '\n') c.* = '*';
-        }
+        try found.append(gpa, .{ .from = from, .len = to - from });
         removals.noteEscaped(reg.secret, from, to - from);
     }
     return v.nested_trigger;
@@ -339,10 +385,12 @@ const InPlace = struct {
     pub fn trail(_: *InPlace, _: u64, _: u32) void {}
 };
 
-/// The searches of text held whole, in the order that keeps it readable: the escape and hex views
-/// first, each only when the text holds something it could decode, then the bytes as they are.
+/// The searches of text held whole: each view only when the text holds something it reads in its
+/// own way, and the bytes as they are.
 pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!void {
     if (text.len == 0) return;
+    var w: Whole = .{ .gpa = gpa, .set = set, .text = text, .removals = removals };
+    defer w.deinit();
     const has_esc = for (text) |ch| {
         switch (ch) {
             '%', '\\', '&', 0 => break true,
@@ -351,24 +399,60 @@ pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, remo
         }
     } else false;
     if (has_esc) {
-        var one = opts;
-        one.nest = false;
-        const need_nest = try redactWholeRun(gpa, set, text, removals, one);
-        if (need_nest) {
-            var two = opts;
-            two.nest = true;
-            _ = try redactWholeRun(gpa, set, text, removals, two);
-        }
+        // Asked of the text before anything in it is replaced.
+        const has_zero = std.mem.findScalar(u8, text, 0) != null;
+        const has_left = Unescaper.mayBeLeft(&.{}, text);
+        const lines = opts.lines;
+        if (try w.pass(.{ .lines = lines })) _ = try w.pass(.{ .lines = lines, .nest = true });
+        if (has_left) _ = try w.pass(.{ .lines = lines, .nest = true, .left = true });
+        if (has_zero) for (wide_options) |wide| {
+            _ = try w.pass(.{ .lines = lines, .zeros = wide.zeros });
+        };
     }
     if (redact.nearOf(set).next(text, 0) < text.len) {
-        var hex = opts;
-        hex.hex = true;
-        _ = try redactWholeRun(gpa, set, text, removals, hex);
-        hex.hex_odd = true;
-        _ = try redactWholeRun(gpa, set, text, removals, hex);
+        _ = try w.pass(.{ .hex = true });
+        _ = try w.pass(.{ .hex = true, .hex_odd = true });
     }
-    try redact.redactWhole(gpa, set, text, removals);
+    try w.plain();
 }
+
+/// Text held whole, searched one view after the other. Each searches it as it came, since a part
+/// that another replaced would hide the rest from it, and as the ones before left it, since what is
+/// beside a part replaced may read in another way then.
+const Whole = struct {
+    gpa: std.mem.Allocator,
+    set: *const match.Set,
+    text: []u8,
+    removals: *redact.Removals,
+    /// The text as it came, once something in it was replaced.
+    came: ?[]u8 = null,
+
+    fn deinit(w: *Whole) void {
+        const came = w.came orelse return;
+        std.crypto.secureZero(u8, came);
+        w.gpa.free(came);
+    }
+
+    /// Returns whether a second reader may read the text in another way (`Options.nest`).
+    fn pass(w: *Whole, opts: Options) error{OutOfMemory}!bool {
+        var found: Found = .empty;
+        defer found.deinit(w.gpa);
+        var nests = try searchWhole(w.gpa, w.set, w.text, w.removals, opts, &found);
+        if (w.came) |came| {
+            if (try searchWhole(w.gpa, w.set, came, w.removals, opts, &found)) nests = true;
+        } else if (found.items.len > 0) w.came = try w.gpa.dupe(u8, w.text);
+        replace(w.text, found.items);
+        return nests;
+    }
+
+    fn plain(w: *Whole) error{OutOfMemory}!void {
+        try redact.redactWhole(w.gpa, w.set, w.text, w.removals);
+        const came = w.came orelse return;
+        var removals: redact.Removals = .{};
+        try redact.redactWholeFrom(w.gpa, w.set, came, w.text, &removals);
+        w.removals.mergeNew(&removals);
+    }
+};
 
 const testing = std.testing;
 
@@ -521,8 +605,8 @@ test "text held whole is left out of the hex views only when they find nothing i
             const copy = try testing.allocator.dupe(u8, some);
             defer testing.allocator.free(copy);
             var removals: redact.Removals = .{};
-            _ = try redactWholeRun(testing.allocator, set, copy, &removals, .{ .hex = true });
-            _ = try redactWholeRun(testing.allocator, set, copy, &removals, .{ .hex = true, .hex_odd = true });
+            try redactWhole(testing.allocator, set, copy, &removals, .{ .hex = true });
+            try redactWhole(testing.allocator, set, copy, &removals, .{ .hex = true, .hex_odd = true });
             try testing.expectEqualStrings(some, copy);
         }
     }.check);
@@ -542,27 +626,31 @@ fn searchedEveryWay(set: *const match.Set, text: []const u8, piece: usize) ![]u8
     defer r.deinit(gpa);
     var streamed: std.ArrayList(u8) = .empty;
     defer streamed.deinit(gpa);
-    var one = try Detector.init(gpa, set, .{});
-    defer one.deinit(gpa);
-    var two = try Detector.init(gpa, set, .{ .nest = true });
-    defer two.deinit(gpa);
+    var all = try @import("guard.zig").SecretDetectors.init(gpa, set);
+    defer all.deinit(gpa);
     var at: usize = 0;
     while (at < text.len) : (at += piece) {
         const bytes = text[at..@min(text.len, at + piece)];
         try r.content(bytes);
         try streamed.appendSlice(gpa, r.ready());
         r.consume(r.ready().len);
-        one.feed(bytes);
-        two.feed(bytes);
+        all.feedPlain(bytes);
     }
     r.finish();
     try streamed.appendSlice(gpa, r.ready());
     r.consume(r.ready().len);
-    one.finish();
-    two.finish();
-    try testing.expect(one.found_escaped or two.found_escaped);
+    all.finish();
+    try testing.expect(all.found());
     try testing.expectEqualStrings(whole, streamed.items);
     return whole;
+}
+
+/// `text` in UTF-16 or UTF-32: each byte at `at` of `width` bytes, the others zero.
+fn widened(gpa: std.mem.Allocator, text: []const u8, width: usize, at: usize) ![]u8 {
+    const wide = try gpa.alloc(u8, width * text.len);
+    @memset(wide, 0);
+    for (text, 0..) |ch, i| wide[width * i + at] = ch;
+    return wide;
 }
 
 test "a value written with escapes in UTF-16 or UTF-32 text is removed, as in UTF-8" {
@@ -578,10 +666,8 @@ test "a value written with escapes in UTF-16 or UTF-32 text is removed, as in UT
         var set = try match.Set.init(testing.allocator, &.{.{ .value = value, .mask = &mask }}, .{ .mode = mode });
         defer set.deinit(testing.allocator);
         for (texts) |text| for ([_]struct { width: usize, at: usize }{ .{ .width = 1, .at = 0 }, .{ .width = 2, .at = 0 }, .{ .width = 2, .at = 1 }, .{ .width = 4, .at = 0 } }) |form| {
-            const wide = try testing.allocator.alloc(u8, form.width * text.len);
+            const wide = try widened(testing.allocator, text, form.width, form.at);
             defer testing.allocator.free(wide);
-            @memset(wide, 0);
-            for (text, 0..) |ch, i| wide[form.width * i + form.at] = ch;
             for ([_]usize{ 1, 7, 4096 }) |piece| {
                 const got = try searchedEveryWay(&set, wide, piece);
                 defer testing.allocator.free(got);
@@ -593,6 +679,62 @@ test "a value written with escapes in UTF-16 or UTF-32 text is removed, as in UT
                 for (got[start + form.at .. end - (form.width - 1 - form.at)]) |ch| try testing.expectEqual(@as(u8, '*'), ch);
             }
         };
+    }
+}
+
+test "a value that holds the letters of an escape is removed from UTF-16 text as it stands, as from UTF-8" {
+    const gpa = testing.allocator;
+    const values = [_][]const u8{
+        "Zq7pb%2Fkf0aN2uVx8Lp1",
+        "pa\\tss-Wm6Hc4eLp1Vx8",
+        "user:p%40ss@db.internal.example",
+        "ab%2Fcd%2Fef%2Fgh%2Fij%2Fkl%2Fmn",
+        "-----BEGIN KEY-----\\nMIIEvQ\\nIBADAN\\nBgkqhk\\nG9w0BA\\n-----END KEY-----",
+        "Tom&amp;Jerry&lt;3&#47;4ever&more",
+        // Line breaks as they are, which a reader of escapes leaves out.
+        "-----BEGIN KEY-----\nMIIEvQ\nIBADAN\n-----END KEY-----",
+    };
+    for (values) |value| for ([_]match.Mode{ .runs, .whole }) |mode| {
+        const mask: [96]u8 = @splat('*');
+        var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = mask[0..value.len] }}, .{ .mode = mode });
+        defer set.deinit(gpa);
+        const text = try std.fmt.allocPrint(gpa, "{{\"echo\":\"{s}\"}}", .{value});
+        defer gpa.free(text);
+        for ([_]struct { width: usize, at: usize }{ .{ .width = 2, .at = 0 }, .{ .width = 2, .at = 1 }, .{ .width = 4, .at = 0 } }) |form| {
+            const wide = try widened(gpa, text, form.width, form.at);
+            defer gpa.free(wide);
+            for ([_]usize{ 1, 7, 4096 }) |piece| {
+                const got = searchedEveryWay(&set, wide, piece) catch |err| {
+                    std.debug.print("{s} {t}\n", .{ value, mode });
+                    return err;
+                };
+                defer gpa.free(got);
+                for (text, 0..) |ch, i| {
+                    const in = i >= 9 and i < 9 + value.len;
+                    const want = if (in and ch != '\n') '*' else ch;
+                    try testing.expectEqual(want, got[form.width * i + form.at]);
+                }
+            }
+        }
+    };
+}
+
+test "a backslash that only stands before a value takes no letter of it" {
+    const gpa = testing.allocator;
+    const value = "tW2FR/Qx=9kLp1/aZ";
+    const mask: [value.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .whole });
+    defer set.deinit(gpa);
+    // The value in a URL, each character of which another URL writes escaped, after `C:\\`.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "C:\\");
+    for ("tW2FR%2FQx=9kLp1%2FaZ") |ch| try text.print(gpa, "%{X:0>2}", .{ch});
+    for ([_]usize{ 1, 7, 4096 }) |piece| {
+        const got = try searchedEveryWay(&set, text.items, piece);
+        defer gpa.free(got);
+        try testing.expectEqualStrings("C:\\", got[0..3]);
+        for (got[3..]) |ch| try testing.expectEqual(@as(u8, '*'), ch);
     }
 }
 
