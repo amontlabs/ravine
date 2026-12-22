@@ -20,13 +20,13 @@ const Summary = walk.Summary;
 /// What names one import: the effect that asked for it, its operation and the engine's history.
 pub const Key = struct { effect: u64, op: u64, history: u128 };
 
-/// The parts of an import's spec the digest covers: all of them.
-pub const SpecView = struct { source: []const u8, dest: []const u8, include_ignored: bool, include_env: bool, https_remotes: bool };
+/// What an import copies, where to and how. The digest covers all of it.
+pub const Spec = struct { source: []const u8, dest: []const u8, include_ignored: bool, include_env: bool, https_remotes: bool };
 
 pub const Digest = [32]u8;
 
 /// The digest of an import: its key and its spec, each part with its length.
-pub fn digest(key: Key, spec: SpecView) Digest {
+pub fn digest(key: Key, spec: Spec) Digest {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update("ravine import 1\x00");
     var num: [16]u8 = undefined;
@@ -189,7 +189,7 @@ test "a journal reads back what was written, and only for its own key and spec" 
     const dir = try tmp.path("imports");
     try ensureDir(dir);
     const key: Key = .{ .effect = 0xab, .op = 3, .history = 0x1234_5678_9abc_def0_1111 };
-    const spec: SpecView = .{ .source = "/Users/me/app", .dest = "app", .include_ignored = false, .include_env = false, .https_remotes = true };
+    const spec: Spec = .{ .source = "/Users/me/app", .dest = "app", .include_ignored = false, .include_env = false, .https_remotes = true };
     const d = digest(key, spec);
     try testing.expectEqual(@as(?Staged, null), try readStaged(testing.allocator, dir, key.effect, d));
     try writeSending(dir, key.effect, d, .{ .nonce = 0xfeed, .attempts = 1 });

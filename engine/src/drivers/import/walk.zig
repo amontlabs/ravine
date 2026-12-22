@@ -1003,9 +1003,9 @@ const Place = struct {
     /// A folder named `git`, as `$XDG_CONFIG_HOME/git`: its `config` is the user's Git config.
     git_named: bool = false,
 
-    /// The place of the folder `name` below this one, before its entries are inspected for
-    /// `isGitDir` inside `walkDir`.
-    fn childPending(p: Place, name: []const u8, fold: bool) Place {
+    /// The place of the folder `name` below this one, by its name alone: whether it is a Git
+    /// directory by what it holds is `walkDir`'s to add, once it is listed.
+    fn child(p: Place, name: []const u8, fold: bool) Place {
         const is_dot_git = sameName(name, ".git", fold);
         return .{ .dot_git = p.dot_git or is_dot_git, .gitdir = p.gitdir or is_dot_git, .git_named = sameName(name, "git", fold) };
     }
@@ -1329,8 +1329,7 @@ const Walker = struct {
                 w.summary.dirs += 1;
                 if (!place.dot_git and sameName(name, ".git", fold)) w.summary.repositories +|= 1;
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
-                const child_place = place.childPending(name, fold);
-                try w.walkDir(sub, depth + 1, child_place);
+                try w.walkDir(sub, depth + 1, place.child(name, fold));
             },
             .file => try w.sendFile(dir, meta, z, name, place),
             .symlink => {
@@ -1465,8 +1464,9 @@ const Walker = struct {
     }
 };
 
-/// Counts what the stream would send, under the bounds: stat only, nothing read but the files of
-/// patterns.
+/// Counts what the stream would send, under the bounds, from what each entry is: nothing is read
+/// but the files of patterns and, when their remotes are rewritten, the Git configs, whose size
+/// changes.
 pub fn plan(gpa: std.mem.Allocator, root: *const Root, opts: *const Options) Error!Plan {
     var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .plan, .out = null, .set = ignore.Set.init(gpa) };
     defer w.deinit();
@@ -2014,8 +2014,8 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
             var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
             try extract(&tmp, walked.archive, "out", &got);
             try testing.expect(std.mem.indexOf(u8, got.get(".git/config").?.data, "url = https://h/x") != null);
-            // Bug 10: `plan` accounts for `https_remotes` growth (`git@h:o/r` -> `https://h/o/r`
-            // adds 4 bytes per remote) so `plan.bytes` matches `stream` and enforces `limits.bytes`.
+            // A remote rewritten to HTTPS is longer (`git@h:o/r` to `https://h/o/r` adds 4 bytes):
+            // the plan counts what is sent, and holds that to the bound.
             _ = try tmp.mkdir("grow");
             _ = try tmp.mkdir("grow/.git");
             const cfg_raw = "[remote \"origin\"]\n\turl = git@github.com:o/r.git\n";

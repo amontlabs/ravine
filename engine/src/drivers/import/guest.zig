@@ -189,7 +189,7 @@ fn build(w: *Writer, script: []const u8, args: []const []const u8) Writer.Error!
 /// How a child ended.
 pub const Exit = union(enum) {
     code: u8,
-    signal: u32,
+    signal,
 };
 
 pub const StartError = error{ SpawnFailed, OutOfMemory, BadArgument };
@@ -304,7 +304,7 @@ pub const Process = struct {
 fn mapEnded(ended: proc_io.Ended) error{WaitFailed}!Exit {
     return switch (ended) {
         .exited => |code| .{ .code = code },
-        .signalled => .{ .signal = 0 },
+        .signalled => .signal,
         .gone => error.WaitFailed,
     };
 }

@@ -28,7 +28,7 @@ pub const remotes = @import("remotes.zig");
 
 const sys = io.sys;
 
-pub const Spec = struct { source: []const u8, dest: []const u8, include_ignored: bool, include_env: bool, https_remotes: bool };
+pub const Spec = journal.Spec;
 pub const Summary = walk.Summary;
 pub const Limits = walk.Limits;
 pub const Key = journal.Key;
@@ -102,7 +102,7 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
     defer policy.restore();
     const spec = ctx.spec;
     const effect = ctx.key.effect;
-    const d = journal.digest(ctx.key, .{ .source = spec.source, .dest = spec.dest, .include_ignored = spec.include_ignored, .include_env = spec.include_env, .https_remotes = spec.https_remotes });
+    const d = journal.digest(ctx.key, spec);
     // Until the journal said whether this import's stage is whole, the import may be one issued
     // again whose earlier issue asked the commit: what ends it here is unknown.
     journal.ensureDir(ctx.journal_dir) catch return failed(.unknown, null);
@@ -179,26 +179,18 @@ fn stream(gpa: std.mem.Allocator, root: *const walk.Root, opts: *const walk.Opti
     var progress: walk.Progress = .{};
     var summary = walk.streamTracked(gpa, root, opts, &writer.interface, &progress) catch |err| switch (err) {
         error.WriteFailed => {
-            const why = session.failure orelse {
-                session.abort();
-                return .{ .ended = failed(.failed, null) };
-            };
-            switch (why) {
-                .stopping => {
+            switch (session.failure orelse .timed_out) {
+                .stopping, .timed_out => |why| {
                     session.abort();
-                    return .{ .ended = failed(.stopping, null) };
-                },
-                .timed_out => {
-                    session.abort();
-                    return .{ .ended = failed(.failed, null) };
+                    return .{ .ended = failed(switch (why) {
+                        .stopping => .stopping,
+                        .timed_out, .closed => .failed,
+                    }, null) };
                 },
                 // The script stopped reading: it refused, or its tar took the end of the
                 // archive and ended before the last write. Only that end makes it say `staged`.
                 .closed => {
-                    const ended = session.finish() catch |e| return .{ .ended = failed(switch (e) {
-                        error.Stopping => .stopping,
-                        error.TimedOut, error.WaitFailed => .failed,
-                    }, null) };
+                    const ended = session.finish() catch |e| return .{ .ended = failed(stageLost(e), null) };
                     if (!progress.ended or !answered(ended, "staged")) return .{ .ended = failed(stageFailure(ended), null) };
                     var sent = progress.summary;
                     sent.attempts = attempts;
@@ -212,10 +204,7 @@ fn stream(gpa: std.mem.Allocator, root: *const walk.Root, opts: *const walk.Opti
         },
     };
     summary.attempts = attempts;
-    const ended = session.finish() catch |err| return .{ .ended = failed(switch (err) {
-        error.Stopping => .stopping,
-        error.TimedOut, error.WaitFailed => .failed,
-    }, summary) };
+    const ended = session.finish() catch |err| return .{ .ended = failed(stageLost(err), summary) };
     if (!answered(ended, "staged")) return .{ .ended = failed(stageFailure(ended), summary) };
     return .{ .staged = summary };
 }
@@ -240,6 +229,14 @@ fn answered(ended: guest.Ended, word: []const u8) bool {
     }
     const a = std.mem.trimEnd(u8, ended.answer, "\n");
     return std.mem.eql(u8, a, word) and ended.answer.len <= word.len + 1;
+}
+
+/// What a stage whose session gave no end comes to: nothing was placed.
+fn stageLost(err: guest.Session.FinishError) Failure {
+    return switch (err) {
+        error.Stopping => .stopping,
+        error.TimedOut, error.WaitFailed => .failed,
+    };
 }
 
 /// What a stage script's end says, when it did not say `staged`.
@@ -452,7 +449,7 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
             try testing.expectEqual(lost, summary);
             try testing.expectEqual(@as(u8, 1), summary.attempts);
             try testing.expect(!try box.exists("app/g"));
-            const d = journal.digest(ctx.key, .{ .source = ctx.spec.source, .dest = ctx.spec.dest, .include_ignored = false, .include_env = false, .https_remotes = false });
+            const d = journal.digest(ctx.key, ctx.spec);
             try testing.expectEqual(@as(u8, 1), (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?.attempts);
         }
 
@@ -484,7 +481,7 @@ test "import end-to-end, retry, refusal and journal checks run concurrently" {
             var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .lost_after = .stage, .path_prefix = box.localPathPrefix() } });
             _ = try expectFailed(run(testing.allocator, &ctx), .failed);
             try testing.expect(!try box.exists("app"));
-            const d = journal.digest(ctx.key, .{ .source = ctx.spec.source, .dest = ctx.spec.dest, .include_ignored = false, .include_env = false, .https_remotes = false });
+            const d = journal.digest(ctx.key, ctx.spec);
             try testing.expect(try journal.readStaged(testing.allocator, ctx.journal_dir, ctx.key.effect, d) == null);
             const first = (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?;
             ctx.guest = box.guest;
