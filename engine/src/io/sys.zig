@@ -684,8 +684,15 @@ pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c
 pub const RemoveTreeError = error{ WriteFailed, NameTooLong, OutOfMemory };
 
 /// Removes directory `path` and everything under it up to `depth` nested subdirectories.
-/// Missing `path` is not an error; symlinks are unlinked without following.
+/// Missing `path` is not an error; symlinks are unlinked without following, `path` itself too.
 pub fn removeTree(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) RemoveTreeError!void {
+    // Reading a directory follows a link at the end of its path.
+    const top = stat(path) catch |err| switch (err) {
+        error.NotFound => return,
+        error.NameTooLong => return error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    };
+    if (top.kind == .symlink) return unlink(path);
     const names = listDir(gpa, path) catch |err| switch (err) {
         error.NotFound => return,
         error.NameTooLong => return error.NameTooLong,
@@ -1817,4 +1824,20 @@ test "a locked file is copied to one that is not locked, with the mode asked for
         if (mode) |m| try std.testing.expectEqual(@as(u32, m), (try stat(to)).mode);
         try unlink(to);
     }
+}
+
+test "removing a tree that is a link removes the link, and nothing of what it leads to" {
+    var td = try @import("testdir.zig").make();
+    defer td.remove();
+    var kept_buf: PathBuf = undefined;
+    const kept = try pathZ(&kept_buf, "{s}/kept", .{td.path()});
+    try mkdirPrivate(kept);
+    try @import("testdir.zig").writeFile(kept, "file", "x");
+    var link_buf: PathBuf = undefined;
+    const link = try pathZ(&link_buf, "{s}/link", .{td.path()});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(kept.ptr, link.ptr));
+    try removeTree(std.testing.allocator, link, 4);
+    try std.testing.expectError(error.NotFound, stat(link));
+    var file_buf: PathBuf = undefined;
+    _ = try stat(try pathZ(&file_buf, "{s}/file", .{kept}));
 }
