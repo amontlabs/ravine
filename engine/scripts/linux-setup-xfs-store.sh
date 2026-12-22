@@ -51,6 +51,14 @@ bytes_of() {
   numfmt --from=iec "$size"
 }
 
+# A path as a field of /etc/fstab, whose fields blanks separate: a backslash, a space and a tab
+# are written in octal.
+fstab_field() {
+  local path="${1//\\/\\134}"
+  path="${path// /\\040}"
+  printf '%s' "${path//$'\t'/\\011}"
+}
+
 # The loop device DIR is mounted from, when DIR is the mount point of an XFS on one.
 loop_of() {
   local dir="$1" source fstype target
@@ -112,8 +120,13 @@ init() {
 
   # In fstab, so the store is mounted again after a restart; nofail, so a lost file does not
   # stop the machine from starting.
-  local line="$file $dir xfs loop,noatime,nofail 0 0"
-  grep -qsF "$file $dir " /etc/fstab || echo "$line" >>/etc/fstab
+  local fields
+  fields="$(fstab_field "$file") $(fstab_field "$dir")"
+  if ! grep -qsF "$fields " /etc/fstab; then
+    # A last line with no end would take this one onto itself, and lose both.
+    [ ! -s /etc/fstab ] || [ -z "$(tail -c 1 /etc/fstab)" ] || echo >>/etc/fstab
+    echo "$fields xfs loop,noatime,nofail 0 0" >>/etc/fstab
+  fi
   mount "$dir" || die "the store was made at $file and could not be mounted on $dir"
   chown "$owner:$group" "$dir"
   chmod 700 "$dir"
