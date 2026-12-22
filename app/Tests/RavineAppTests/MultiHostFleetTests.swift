@@ -84,6 +84,23 @@ final class FakeRemoteTransport: RemoteHostTransport, @unchecked Sendable {
     func shutDown() { lock.withLock { shutDowns += 1 } }
 }
 
+/// The lock of `hosts.json`, held as `ravine` holds it until `release`.
+private final class HostsLock {
+    private var fd: Int32
+
+    init(folder: URL) throws {
+        fd = open(folder.appendingPathComponent(".hosts.json.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        try #require(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+    }
+
+    func release() {
+        if fd >= 0 { close(fd) }
+        fd = -1
+    }
+
+    deinit { release() }
+}
+
 /// This Mac's engine and one engine per remote host, followed by one `FleetStore` whose
 /// `hosts.json` is in a folder of its own.
 @MainActor
@@ -1512,6 +1529,43 @@ final class FleetHarness {
             #expect(try registry.load().isEmpty, "cancelled install must not mutate hosts.json")
             #expect(gate.lock.withLock { gate.syncCalls } == 0, "cancelled install must not run SSH sync")
         }
+    }
+
+    /// An add cancelled while it waits for the lock of `hosts.json` may still fail. The next add
+    /// shows nothing of it.
+    @Test func anAddCancelledWhileHostsJsonIsLockedLeavesTheNextOneAlone() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-addlock-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        let ready = ServerCheckResult(outcome: .ready, platform: .linux, os: "Linux", arch: "x86_64")
+        let asksForTheWrite = DispatchSemaphore(value: 0)
+        let fleet = FleetStore(
+            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            registry: registry,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/l", targetPath: nil, dirOnPath: false) },
+            serverChecker: { _, _, _ throws(RavineError) in ready },
+            serverInstaller: { _, _, _, _, _ throws(RavineError) in ServerInstallResult(outcome: .ok) },
+            localVersion: "0.2.0",
+            nowNs: {
+                asksForTheWrite.signal()
+                return 1
+            })
+        let lock = try HostsLock(folder: folder)
+        let adding = Task {
+            await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
+        }
+        try await waitUntil("the add waits for the lock") { asksForTheWrite.wait(timeout: .now()) == .success }
+        adding.cancel()
+        fleet.resetAddServer()
+        await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil)
+        // The first add fails: its server was registered by the process that held the lock.
+        try registry.save([HostEntry(name: "gpu-box", sshTarget: "me@gpu-box")])
+        lock.release()
+        _ = await adding.value
+        #expect(fleet.addServerError == nil)
+        #expect(fleet.addServerStage == .planReady(ready))
     }
 
     @Test func runSshSyncNowCoalescesWithInFlightSyncTask() async throws {

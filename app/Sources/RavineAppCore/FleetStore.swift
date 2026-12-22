@@ -952,6 +952,7 @@ public final class FleetStore {
                     remoteVersion: version, markAutoUpdated: true, generation: gen)
                 return addServerStage
             } catch {
+                guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
                 addServerError = error.errorDescription; addServerStage = .target; return .target
             }
         case .hashMismatch: addServerStage = .failHash(file: result.failedFile ?? "unknown")
