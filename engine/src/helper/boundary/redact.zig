@@ -928,3 +928,74 @@ test "the hex views remove what they remove when every byte is read" {
         }
     }.check);
 }
+
+test "text that comes in pieces is changed as the same text in one piece, whatever a value is written in" {
+    const gpa = testing.allocator;
+    const value = "Zq7/b+3kRf0 aN2u=Vx8&Lp1\\Hc4e%Wm6";
+    const mask_: [value.len]u8 = @splat('*');
+    var prng = std.Random.DefaultPrng.init(0x9ece5);
+    const rnd = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for ([_]match.Mode{ .runs, .whole }) |mode| {
+        var set = try Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{ .mode = mode });
+        defer set.deinit(gpa);
+        var whole = try Redactor.init(gpa, &set, 8192);
+        defer whole.deinit(gpa);
+        var pieces = try Redactor.init(gpa, &set, 8192);
+        defer pieces.deinit(gpa);
+        for (0..1500) |_| {
+            text.clearRetainingCapacity();
+            while (text.items.len < 700) {
+                const full = rnd.uintLessThan(u8, 3) != 0;
+                const from = if (full) 0 else rnd.uintLessThan(usize, value.len);
+                const to = if (full) value.len else from + rnd.uintAtMost(usize, value.len - from);
+                const part = value[from..to];
+                switch (rnd.uintLessThan(u8, 8)) {
+                    0 => for (0..rnd.uintLessThan(usize, 20)) |_| try text.append(gpa, value[rnd.uintLessThan(usize, value.len)]),
+                    1 => try text.appendSlice(gpa, "\r\n\r\ndata: "),
+                    2 => try text.appendSlice(gpa, part),
+                    3 => for (part) |b| if (rnd.boolean()) try text.print(gpa, "%{X:0>2}", .{b}) else try text.append(gpa, b),
+                    4 => for (part) |b| if (rnd.boolean()) try text.print(gpa, "\\u{x:0>4}", .{b}) else try text.append(gpa, b),
+                    5 => for (part) |b| try text.print(gpa, "{x:0>2}", .{b}),
+                    6 => for (part) |b| if (b == '%' or b == '\\' or b == '&') try text.print(gpa, "\\u0025{X:0>2}", .{b}) else try text.append(gpa, b),
+                    else => {
+                        var plain: [80]u8 = undefined;
+                        const before = rnd.uintLessThan(usize, 5);
+                        rnd.bytes(plain[0..before]);
+                        @memcpy(plain[before..][0..part.len], part);
+                        var enc: [120]u8 = undefined;
+                        try text.appendSlice(gpa, std.base64.standard.Encoder.encode(&enc, plain[0 .. before + part.len]));
+                    },
+                }
+            }
+            whole.reset();
+            try whole.content(text.items);
+            whole.finish();
+            pieces.reset();
+            out.clearRetainingCapacity();
+            var at: usize = 0;
+            while (at < text.items.len) {
+                const n = @min(text.items.len - at, 1 + rnd.uintLessThan(usize, 40));
+                try pieces.content(text.items[at..][0..n]);
+                at += n;
+                try out.appendSlice(gpa, pieces.ready());
+                pieces.consume(pieces.ready().len);
+            }
+            pieces.finish();
+            try out.appendSlice(gpa, pieces.ready());
+            pieces.consume(pieces.ready().len);
+            // The same bytes are replaced. By which of the masks may differ, where two searches
+            // find the same bytes: the last to finish writes over the other.
+            try testing.expectEqual(whole.ready().len, out.items.len);
+            for (text.items, whole.ready(), out.items) |was, a, b| {
+                if ((a == was) == (b == was)) continue;
+                // The mask in base64, which may be the byte that was there.
+                try testing.expect(std.mem.findScalar(u8, "Kioq*", was) != null);
+            }
+            whole.consume(whole.ready().len);
+        }
+    }
+}
