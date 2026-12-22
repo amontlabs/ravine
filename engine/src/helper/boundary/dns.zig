@@ -1116,14 +1116,17 @@ pub const Server = struct {
     /// Tests only: the TCP loop's thread cannot be started, and this runs just before it is tried.
     test_no_tcp_thread: bool = false,
     test_before_tcp_thread: ?*const fn (s: *Server) void = null,
+    /// Tests only: no thread can be had for a UDP worker once this many run.
+    test_workers_max: usize = std.math.maxInt(usize),
     /// Tests only: a UDP worker waits this long after its answer, before it ends.
     test_answer_hold_ms: u32 = 0,
 
     /// Queries over UDP queued or active upstream at once; past it a query is dropped, and the
     /// computer asks again. Local verdicts answer inline in `udpLoop` without taking a slot.
     const udp_max = 64;
-    /// Workers that wait for the next query rather than end.
-    const udp_idle_max = 8;
+    /// Workers started with the resolver, and how many wait for the next query rather than end:
+    /// there are never fewer.
+    const udp_workers_min = 8;
     const udp_buf_len = 4096;
     const tcp_max = 16;
     /// How long one query over TCP may take, from its first byte to the last of its answer.
@@ -1136,9 +1139,9 @@ pub const Server = struct {
         buf: [udp_buf_len]u8,
     };
 
-    /// The queries over UDP that wait on the upstream, and the threads that ask them. Every query
-    /// in the queue has a worker of its own on its way to it, so one the upstream is slow to
-    /// answer, or never answers, holds up no other.
+    /// The queries over UDP that wait on the upstream, and the threads that ask them. There are as
+    /// many workers as queries under way while threads can be had, so one the upstream is slow to
+    /// answer, or never answers, holds up no other. With no more threads a query waits its turn.
     const UdpPool = struct {
         mutex: c.pthread_mutex_t = .{},
         /// A query was queued, the pool closed, or its last worker ended.
@@ -1162,7 +1165,7 @@ pub const Server = struct {
         /// the pool closed, or enough others wait already. Called with the lock held.
         fn take(pool: *UdpPool, job: *UdpJob) bool {
             while (pool.count == 0) {
-                if (pool.closed or pool.idle >= udp_idle_max) return false;
+                if (pool.closed or pool.idle >= udp_workers_min) return false;
                 pool.idle += 1;
                 _ = c.pthread_cond_wait(&pool.changed, &pool.mutex);
                 pool.idle -= 1;
@@ -1177,18 +1180,23 @@ pub const Server = struct {
         }
     };
 
-    /// Queues the query `msg` for a worker, and starts one when none waits for it. A query past
-    /// `udp_max`, or with no thread to be had for it, is dropped.
+    /// Starts one more worker. Called with the lock held.
+    fn startWorker(s: *Server, pool: *UdpPool) std.Thread.SpawnError!void {
+        if (builtin.is_test and pool.workers >= s.test_workers_max) return error.SystemResources;
+        const t = try std.Thread.spawn(.{}, udpWorker, .{ s, pool });
+        t.detach();
+        pool.workers += 1;
+    }
+
+    /// Queues the query `msg` for a worker, and starts one more when none waits for it. A query past `udp_max` is dropped.
     fn queueUdp(s: *Server, pool: *UdpPool, msg: []const u8, from: net.Address) void {
         pool.lock();
         defer pool.unlock();
         if (s.udp_inflight.load(.acquire) >= udp_max) return;
-        if (pool.count >= pool.idle) {
-            if (std.Thread.spawn(.{}, udpWorker, .{ s, pool })) |t| {
-                t.detach();
-                pool.workers += 1;
-            } else |_| if (pool.workers == 0) return;
-        }
+        if (pool.count >= pool.idle) s.startWorker(pool) catch |err| switch (err) {
+            // No thread to be had: the query waits for one of the workers there are.
+            error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory, error.LockedMemoryLimitExceeded, error.Unexpected => {},
+        };
         const job = &pool.jobs[(pool.head + pool.count) % udp_max];
         job.from = from;
         job.len = @intCast(msg.len);
@@ -1236,6 +1244,11 @@ pub const Server = struct {
         pool.* = .{};
         s.udp_pool = pool;
         errdefer s.stopUdpPool();
+        {
+            pool.lock();
+            defer pool.unlock();
+            for (0..udp_workers_min) |_| try s.startWorker(pool);
+        }
         s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{ s, pool });
         if (builtin.is_test) {
             if (s.test_before_tcp_thread) |f| f(s);
@@ -2277,6 +2290,49 @@ test "lookups the upstream never answers hold up no other lookup" {
     try net.sendTo(fd, testQuery(1000, "example.com", type_a, false, &qbuf), server.address());
     _ = try net.recvFrom(fd, &out, 5000);
     try testing.expectEqual(@as(u16, 1000), readU16(&out, 0));
+}
+
+test "lookups are answered by the workers the resolver started with when no other can be made" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    const t = try TestResolver.create(open_policy, mock.upstream());
+    defer t.destroy();
+    var server: Server = .{ .resolver = &t.r, .test_workers_max = 8 };
+    try server.start();
+    defer server.stop();
+    // From here on, no thread can be had.
+    server.test_workers_max = 0;
+    const fd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
+    defer net.close(fd);
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    // More lookups than the resolver has workers: each waits for one, and none is lost.
+    const asked = 24;
+    for (0..asked) |i| {
+        try net.sendTo(fd, testQuery(@intCast(i), "example.com", type_a, false, &qbuf), server.address());
+    }
+    var answered: std.StaticBitSet(asked) = .empty;
+    for (0..asked) |_| {
+        _ = try net.recvFrom(fd, &out, 5000);
+        answered.set(readU16(&out, 0));
+    }
+    try testing.expectEqual(@as(usize, asked), answered.count());
+}
+
+test "a resolver that cannot start all its first workers does not start, and closes everything" {
+    const t = try TestResolver.create(open_policy, .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true } });
+    defer t.destroy();
+    var server: Server = .{ .resolver = &t.r, .test_workers_max = 3 };
+    if (server.start()) |_| {
+        server.stop();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.SystemResources, err);
+    try testing.expect(server.udp_pool == null);
+    try testing.expect(server.udp_thread == null);
+    try testing.expectEqual(@as(net.Fd, -1), server.udp);
+    try testing.expectEqual(@as(net.Fd, -1), server.tcp);
+    try testing.expectEqual([2]net.Fd{ -1, -1 }, server.cancel_pipe);
 }
 
 test "the boundary's own lookup with no resolver to answer is told apart from a name with no address" {
