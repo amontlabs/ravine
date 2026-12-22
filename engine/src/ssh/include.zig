@@ -406,46 +406,44 @@ fn criterionTakesArgument(name: []const u8) bool {
     return true;
 }
 
-/// Earliest index in `aliases` matched by `pattern`, or null.
-fn firstTakenPlace(pattern: []const u8, aliases: []const []const u8) ?usize {
-    for (aliases, 0..) |name, i| {
-        if (takesPlaceOf(pattern, name)) return i;
+/// Earliest index in `aliases` that the pattern list `patterns` takes the place of, or null: one
+/// a pattern of it matches, and no negated pattern, which leaves the name out whatever else does.
+/// `patterns` is read anew for each look at it.
+fn listTakesPlaceOfAny(patterns: anytype, aliases: []const []const u8) ?usize {
+    var from: usize = 0;
+    while (true) {
+        var best: ?usize = null;
+        var it = patterns;
+        while (it.next()) |item| {
+            for (aliases[from .. best orelse aliases.len], from..) |name, i| if (takesPlaceOf(item, name)) {
+                best = i;
+                break;
+            };
+        }
+        const found = best orelse return null;
+        it = patterns;
+        while (it.next()) |item| {
+            if (item.len > 1 and item[0] == '!' and globMatch(item[1..], aliases[found])) break;
+        } else return found;
+        from = found + 1;
     }
-    return null;
 }
 
 /// Earliest index in `aliases` that the single settings line `raw` takes the place of, or null.
-/// Parses the `Host`/`Match` line once and tests each pattern against `aliases`.
 fn lineTakesPlaceOfAny(raw: []const u8, aliases: []const []const u8) ?usize {
     const line = std.mem.trim(u8, raw, " \t\r");
     if (line.len == 0 or line[0] == '#') return null;
     var it: LineWords = .{ .rest = line };
     const keyword = it.next() orelse return null;
-    var best: ?usize = null;
-    if (std.ascii.eqlIgnoreCase(keyword, "host")) {
-        while (it.next()) |item| {
-            const limit = best orelse aliases.len;
-            if (firstTakenPlace(item, aliases[0..limit])) |idx| {
-                best = idx;
-                if (idx == 0) return 0;
-            }
-        }
-        return best;
-    }
+    if (std.ascii.eqlIgnoreCase(keyword, "host")) return listTakesPlaceOfAny(it, aliases);
     if (!std.ascii.eqlIgnoreCase(keyword, "match")) return null;
+    var best: ?usize = null;
     while (it.next()) |criterion| {
         if (!criterionTakesArgument(criterion)) continue;
         const argument = it.next() orelse return best;
         const is_host = std.ascii.eqlIgnoreCase(criterion, "host") or std.ascii.eqlIgnoreCase(criterion, "originalhost");
         if (!is_host) continue;
-        var patterns = std.mem.splitScalar(u8, argument, ',');
-        while (patterns.next()) |item| {
-            const limit = best orelse aliases.len;
-            if (firstTakenPlace(item, aliases[0..limit])) |idx| {
-                best = idx;
-                if (idx == 0) return 0;
-            }
-        }
+        if (listTakesPlaceOfAny(std.mem.splitScalar(u8, argument, ','), aliases[0 .. best orelse aliases.len])) |idx| best = idx;
     }
     return best;
 }
@@ -719,6 +717,19 @@ fn writeFile(path: [:0]const u8, bytes: []const u8, mode: u32) !void {
 
 fn readAll(path: [:0]const u8) ![]u8 {
     return sys.readFileAlloc(testing.allocator, path, 1 << 16);
+}
+
+test "a Host line that leaves a name out with a negated pattern takes no place of it" {
+    const names_of = [_][]const u8{ "api.devbox", "web.devbox" };
+    for ([_]struct { []const u8, ?usize }{
+        .{ "Host *.devbox !api.devbox\n", 1 },
+        .{ "Host !api.devbox *.devbox\n", 1 },
+        .{ "Host *.devbox !*.devbox\n", null },
+        .{ "Match host *.devbox,!api.devbox\n", 1 },
+        // What another line leaves out, this one names.
+        .{ "Host *.devbox !api.devbox\nHost api.devbox\n", 0 },
+        .{ "Host *.devbox !other.devbox\n", 0 },
+    }) |case| try testing.expectEqual(case[1], findCollision(case[0], &names_of));
 }
 
 test "the line is found first only when no other setting stands before it" {
