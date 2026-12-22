@@ -73,8 +73,8 @@ name, so its rules match the beginning (`web_fetch_` for `web_fetch_20250910`); 
 `search_model`; Google names a tool by its key and puts no version after it, so its rules match the
 whole key (`urlContext`, never `urlContextual`). No rule matches a tool of the program, whatever
 name the program gives it: the engine's tests read requests with each map and check which rules
-apply to each tool. A request that turns on web fetch, or Google's URL context, is held until you
-answer the rule's question:
+apply to each tool. On a limited computer, a request that turns on web fetch, or Google's URL
+context, is held until you answer the rule's question:
 
 ```text
 Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any
@@ -93,17 +93,19 @@ calls. Its language is written up in `engine/src/panels/spec.zig`.
 
 These extensions are data only: Ravine reads them directly and makes no computer for them. The
 engine embeds these files when it is built (`engine/src/extensions/registry.zig`), and the app
-reads the same manifests to fill its forms (`app/Sources/RavineAppCore/ExtensionPresets.swift`).
-Both read the cases of `engine/src/extensions/parity_corpus.json` and must refuse each one for the
+fills its forms from the extensions the engine lists
+(`app/Sources/RavineAppCore/ExtensionCatalog.swift`). The app's own reader of manifests
+(`app/Sources/RavineAppCore/ExtensionPresets.swift`) and the engine both read the cases of `engine/src/extensions/parity_corpus.json` and must refuse each one for the
 same reason, at the same place, or show every grant it brings in the same words, line for line.
 
-Built so far: reading and refusing manifests, the grants and services they show, importing, and the
-plan of what enabling would change, in the engine; compiling the shipped reading maps and showing the
-shipped panels over the record, in the engine's tests; reading the same manifests and filling the
-Add Host and Add Secret forms, in the app's model. Not built yet: a `ravine extensions` command,
-the app's screens for them, applying a plan to a computer, the boundary holding a request by an
-extension's rule, and the boundary reading traffic with the shipped maps in place of its own
-decoders.
+Built so far: `ravine extensions` and the app's Extensions panel list, inspect, import, install,
+disable, enable and remove extensions. Installing or enabling one adds its hosts and its rules to
+the computer as one change. The boundary reads model calls with the shipped reading maps, and
+applies an extension's rules to what it reads; a rule on a tool the provider runs is applied on a
+limited computer only. `ravine panels` and the app's Traffic screen show the panels. The Add Host
+and Add Secret forms are filled from the extensions the engine holds. Not built yet: using the
+reading maps of an extension you import, and its panels kept in files beside the manifest. Both are
+checked at import and not kept. A panel written in the manifest itself is shown.
 
 ## The manifest
 
@@ -232,7 +234,7 @@ An import sends the engine the manifest alone. Before that, `ravine extensions i
 check the reading maps and the panels the manifest names, in the folder it is in, and the panels
 written in it. When Ravine would refuse one, or when a map or a panel file is a link, nothing is
 imported, and you are told the file, the line when it is known, and what is wrong. A file that is
-not there is passed over. The engine does not make this check itself, so a manifest that reaches it
+not there or cannot be read is passed over. The engine does not make this check itself, so a manifest that reaches it
 another way, such as through `ravine extensions import -`, which reads no file, is taken without its
 files being read.
 

@@ -544,8 +544,8 @@ RavineStatus ravine_extension_manifest_read(RavineStr manifest_json, RavineBuf *
  * ravine_extension_files_check, called before it, checks the reading maps and the panels the
  * manifest at manifest_path names, read from the folder it is in, and the panels written in it.
  * RAVINE_OK when none is refused, when manifest_json is no manifest (the engine says why), and for
- * a file that is not there or is no plain file. A link is never followed: it is refused as one. A
- * refused one is RAVINE_INVALID_INPUT with the message
+ * a file that is not there, cannot be read or is no plain file. A link is never followed: it is
+ * refused as one. A refused one is RAVINE_INVALID_INPUT with the message
  * {"error":"<reason>","field":"<path>","file":"<name>","about":"<text>"}: file is empty for the
  * manifest itself, and about is what to show, such as: messages.rvn, line 12: the "when" named
  * "x" is never used: use it in a rule, or remove it. manifest_path empty: no file is read.
