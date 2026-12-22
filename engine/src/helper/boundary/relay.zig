@@ -7301,7 +7301,7 @@ test "a reply's content the search cannot hold is not read, and is said not read
     const value = "0123456789abcdefghijklmnopqrstuvwxyz";
     const mask_: [value.len]u8 = @splat('-');
     const secrets = [_]match.SecretIn{.{ .value = value, .mask = &mask_ }};
-    var set = try redact.Set.init(testing.allocator, &secrets, .{ .mode = .runs });
+    var set = try redact.Set.init(testing.allocator, &secrets, .{ .mode = .runs, .window = 8 });
     defer set.deinit(testing.allocator);
     // A search that holds less than one piece the body hands it.
     var r = try redact.Redactor.init(testing.allocator, &set, 64);

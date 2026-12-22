@@ -74,6 +74,12 @@ pub const Unescaper = struct {
     opts: Options,
     buf: [buf_len]u8 = undefined,
     len: u8 = 0,
+    /// Where each byte of `buf` is in the text, from `start`, and whether zero bytes that stood
+    /// before it were left out: text in UTF-16 holds them between the characters of an escape.
+    off: [buf_len]u8 = undefined,
+    gap: [buf_len]bool = undefined,
+    /// Zero bytes left out since the last byte of `buf`.
+    zeros: u8 = 0,
     /// Where `buf[0]` is in the text.
     start: u64 = 0,
     /// A line break was dropped since the last byte of the view.
@@ -93,8 +99,10 @@ pub const Unescaper = struct {
     /// view of another (a URL in JSON, JSON in JSON), or a numeric reference written with zeros
     /// before its digits, is read from at most this many.
     pub const buf_len = 48;
+    /// The most bytes of text an escape may span with the zero bytes between its characters.
+    const span_max = 2 * buf_len;
     /// The most bytes of text one byte of the view stands for, with what was dropped before it.
-    pub const text_per_byte = buf_len + dropped_max;
+    pub const text_per_byte = span_max + dropped_max;
 
     pub fn feed(u: *Unescaper, bytes: []const u8, out: anytype) void {
         if (u.opts.hex) {
@@ -115,11 +123,34 @@ pub const Unescaper = struct {
                     continue;
                 }
             }
-            u.buf[u.len] = bytes[i];
-            u.len += 1;
+            if (bytes[i] == 0 and u.len > 0 and u.span() < span_max) {
+                u.zeros += 1;
+                i += 1;
+                continue;
+            }
+            u.hold(bytes[i]);
             i += 1;
             u.resolve(out, false);
         }
+    }
+
+    /// Takes one more byte of the escape under way.
+    fn hold(u: *Unescaper, b: u8) void {
+        u.off[u.len] = if (u.len == 0) 0 else u.off[u.len - 1] + 1 + u.zeros;
+        u.gap[u.len] = u.len > 0 and u.zeros > 0;
+        u.zeros = 0;
+        u.buf[u.len] = b;
+        u.len += 1;
+    }
+
+    /// How many bytes of text the escape under way spans.
+    fn span(u: *const Unescaper) usize {
+        return @as(usize, u.off[u.len - 1]) + 1 + u.zeros;
+    }
+
+    /// Where the first `n` bytes of `buf` end in the text.
+    fn endOf(u: *const Unescaper, n: u8) u64 {
+        return u.start + u.off[n - 1] + 1;
     }
 
     /// How many bytes at the start of `b` start no escape and are no dropped byte.
@@ -233,8 +264,7 @@ pub const Unescaper = struct {
                     continue;
                 }
                 u.in_run = true;
-                u.buf[0] = bytes[i];
-                u.len = 1;
+                u.hold(bytes[i]);
                 i += 1;
                 continue;
             }
@@ -264,7 +294,8 @@ pub const Unescaper = struct {
             const step = u.classify();
             switch (step) {
                 .more => {
-                    if (!final) return;
+                    // An escape that spans more than is held for one is none.
+                    if (!final and u.len < buf_len and u.span() < span_max) return;
                     if (u.line_start) {
                         u.line_start = false;
                         continue;
@@ -275,7 +306,7 @@ pub const Unescaper = struct {
                 .drop => |d| {
                     if (u.dropped_run + d.n > dropped_max) {
                         // Too many in a row: this one is a line break in the view.
-                        out.view('\n', u.start, u.start + d.n, false);
+                        out.view('\n', u.start, u.endOf(d.n), false);
                         u.dropped = false;
                         u.dropped_run = 0;
                     } else {
@@ -286,7 +317,7 @@ pub const Unescaper = struct {
                     u.line_start = d.newline;
                 },
                 .decoded => |d| {
-                    for (d.bytes[0..d.n_bytes]) |b| out.view(b, u.start, u.start + d.used, true);
+                    for (d.bytes[0..d.n_bytes]) |b| out.view(b, u.start, u.endOf(d.used), true);
                     u.dropped = false;
                     u.dropped_run = 0;
                     u.shift(d.used);
@@ -303,9 +334,17 @@ pub const Unescaper = struct {
     }
 
     fn shift(u: *Unescaper, n: u8) void {
-        std.mem.copyForwards(u8, u.buf[0 .. u.len - n], u.buf[n..u.len]);
-        u.len -= n;
-        u.start += n;
+        const left = u.len - n;
+        const by: u8 = if (left > 0) u.off[n] else @intCast(u.span());
+        if (left > 0 and u.gap[n]) u.dropped = true;
+        for (0..left) |i| {
+            u.buf[i] = u.buf[n + i];
+            u.off[i] = u.off[n + i] - by;
+            u.gap[i] = i > 0 and u.gap[n + i];
+        }
+        if (left == 0) u.zeros = 0;
+        u.len = left;
+        u.start += by;
     }
 
     fn classify(u: *Unescaper) Step {
@@ -325,22 +364,24 @@ pub const Unescaper = struct {
     /// The escape at the start of `b`. `final`: no byte comes after `b`. With
     /// `nest`, an escape whose byte starts another escape (`%`, `\`, `&`: a URL inside JSON, JSON
     /// inside JSON or a URL, a reference inside either) is read once more with the bytes of the
-    /// view after it, as the program's second reader reads them. Never a third time.
+    /// view after it, as the program's second reader reads them. So is such a byte written as it
+    /// is, before an escape: `\&quot;`, JSON inside HTML. Never a third time.
     fn escapeAt(b: []const u8, lines: bool, final: bool, nest: bool) Step {
         const first = escape1(b, lines, final);
         if (!nest) return first;
-        const d = switch (first) {
-            .decoded => |d| d,
-            else => return first,
+        const head: u8, const head_used: u8 = switch (first) {
+            .decoded => |d| if (d.n_bytes == 1) .{ d.bytes[0], d.used } else return first,
+            .raw => .{ b[0], 1 },
+            .more, .drop => return first,
         };
-        if (d.n_bytes != 1 or !(d.bytes[0] == '%' or d.bytes[0] == '\\' or d.bytes[0] == '&')) return first;
+        if (!startsEscape(head)) return first;
         // The view after the escape, byte by byte, with where each byte ends in `b`.
         var tmp: [buf_len]u8 = undefined;
         var ends: [buf_len]u8 = undefined;
-        tmp[0] = d.bytes[0];
-        ends[0] = d.used;
+        tmp[0] = head;
+        ends[0] = head_used;
         var n: usize = 1;
-        var pos: usize = d.used;
+        var pos: usize = head_used;
         var short = false;
         fill: while (n < tmp.len) {
             if (pos == b.len) {
@@ -376,6 +417,8 @@ pub const Unescaper = struct {
                 .raw, .drop, .decoded => break,
             }
         }
+        // As many bytes as one escape is read from, and not the end of it.
+        if (n == tmp.len) short = true;
         const inner = escape1(tmp[0..n], false, !short);
         switch (inner) {
             .decoded => |e| {
@@ -388,6 +431,27 @@ pub const Unescaper = struct {
             .more => return if (short and b.len < buf_len) .more else first,
             else => return first,
         }
+    }
+
+    /// Whether an escape may start with `b`.
+    pub fn startsEscape(b: u8) bool {
+        return b == '%' or b == '\\' or b == '&';
+    }
+
+    /// Whether a second reader may read an escape at `at` of `text` that the first one does not
+    /// (`escapeAt`): one the first leaves, or that it decodes to the start of another. What is
+    /// past the end of `text` could be anything.
+    pub fn mayNest(text: []const u8, at: usize) bool {
+        const next = if (at + 1 < text.len) text[at + 1] else return true;
+        // A zero byte stands between two characters of text in UTF-16.
+        if (next == 0 or startsEscape(next)) return true;
+        return switch (text[at]) {
+            // `%25`, `%26` and `%5C`, or a digit as it is before one in an escape.
+            '%' => next == '2' or next == '5' or at + 2 >= text.len or startsEscape(text[at + 2]) or text[at + 2] == 0,
+            '\\' => next == 'x' or next == 'u',
+            '&' => next == '#' or next == 'a' or next == 'A' or next == 'p' or next == 'b',
+            else => false,
+        };
     }
 
     /// One escape at the start of `b`, as a single reader reads it.
@@ -664,8 +728,11 @@ test "without nest the view is one reader's: a value with an escape's letters in
 test "text in UTF-16 or UTF-32 reads as its ASCII in the view" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "\xff\xfek\x00e\x00y\x00=\x00a\x00/\x00b\x00", "\xff\xfekey=a/b" },
-        // An escape written in UTF-16 is not read: its bytes are not next to each other.
-        .{ "\x00k\x00e\x00y\x00%\x002\x00F", "key%2F" },
+        // An escape written in UTF-16 is read across the zero bytes between its characters.
+        .{ "\x00k\x00e\x00y\x00%\x002\x00F", "key/" },
+        .{ "\\\x00u\x000\x000\x002\x00f\x00;\x00", "/;" },
+        // As it is when it is none, the zero bytes left out all the same.
+        .{ "a\x00%\x00z\x00z\x00", "a%zz" },
         .{ "k\x00\x00\x00e\x00\x00\x00y\x00\x00\x00", "key" },
     };
     for (cases) |case| {

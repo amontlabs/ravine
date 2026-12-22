@@ -257,19 +257,12 @@ pub const Redactor = struct {
         }
     };
 
-    /// Whether `pending ++ bytes` can decode to `%`, `\`, or `&` in `escape1`, which is the only
-    /// case where `views[1]` (`nest = true`) can ever diverge from `views[0]`.
-    fn couldDecodeNestedTrigger(pending: []const u8, bytes: []const u8) bool {
-        if (pending.len > 0 and (pending[0] == '%' or pending[0] == '\\' or pending[0] == '&')) return true;
+    /// Whether a second reader may read `pending ++ bytes` in another way than one does: the only
+    /// case where `views[1]` (`nest = true`) can ever differ from `views[0]`.
+    fn mayNest(pending: []const u8, bytes: []const u8) bool {
+        if (pending.len > 0 and unescape.Unescaper.startsEscape(pending[0])) return true;
         for (bytes, 0..) |ch, i| {
-            const next = if (i + 1 < bytes.len) bytes[i + 1] else 0;
-            const hit = switch (ch) {
-                '%' => next == 0 or next == '2' or next == '5',
-                '\\' => next == 0 or next == '\\' or next == 'x' or next == 'u',
-                '&' => next == 0 or next == '#' or next == 'a' or next == 'A' or next == 'p' or next == 'b',
-                else => false,
-            };
-            if (hit) return true;
+            if (unescape.Unescaper.startsEscape(ch) and unescape.Unescaper.mayNest(bytes, i)) return true;
         }
         return false;
     }
@@ -384,7 +377,7 @@ pub const Redactor = struct {
         r.piece = bytes;
         r.piece_at = at;
         r.m.feed(bytes, r);
-        if (!r.nest_active and couldDecodeNestedTrigger(r.views[0].un.buf[0..r.views[0].un.len], bytes)) {
+        if (!r.nest_active and mayNest(r.views[0].un.buf[0..r.views[0].un.len], bytes)) {
             r.activateNest();
         }
         for (&r.views, 0..) |*v, vi| {

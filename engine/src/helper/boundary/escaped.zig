@@ -21,7 +21,9 @@
 //! `\n` or `%2F` in it, written once, reads back whole in the first view only. HTML references
 //! are read as the HTML standard reads them: any number of digits, `;` optional after a number,
 //! and the standard's names for ASCII punctuation (`&sol;`, `&plus;`, `&equals;` and others).
-//! Zero bytes are dropped, so text in UTF-16 or UTF-32 reads as its ASCII.
+//! An escape whose first byte is written as it is, before an escape, is read again too: `\&quot;`
+//! is JSON's `\"` in HTML. Zero bytes are dropped, between the characters of an escape as well, so
+//! text in UTF-16 or UTF-32 reads as its ASCII.
 //!
 //! `+` is not read as a space: base64 values hold `+`. A value with a space is searched with its
 //! spaces written `+` as one more form (`forms.zig`).
@@ -258,7 +260,10 @@ fn BufView(comptime From: type) type {
             v.meta[v.len] = @as(u8, @intCast(to - from)) | (if (escaped) @as(u8, 0x80) else 0);
             if (escaped) {
                 v.any_escaped = true;
-                if (b == '%' or b == '\\' or b == '&') v.nested_trigger = true;
+                // It starts another escape, or may be part of one that starts before it.
+                for (v.bytes[v.len -| 2 .. v.len + 1]) |x| {
+                    if (Unescaper.startsEscape(x)) v.nested_trigger = true;
+                }
             }
             v.len += 1;
         }
@@ -521,4 +526,98 @@ test "text held whole is left out of the hex views only when they find nothing i
             try testing.expectEqualStrings(some, copy);
         }
     }.check);
+}
+
+/// Has `text` searched each way a reply is: held whole, as it streams in pieces of `piece` bytes,
+/// and by the detector of a compressed one. Returns what a reader gets of the first.
+fn searchedEveryWay(set: *const match.Set, text: []const u8, piece: usize) ![]u8 {
+    const gpa = testing.allocator;
+    const whole = try gpa.dupe(u8, text);
+    errdefer gpa.free(whole);
+    var removals: redact.Removals = .{};
+    try redactAll(gpa, set, whole, &removals, .{});
+    try testing.expect(removals.count() > 0);
+
+    var r = try redact.Redactor.init(gpa, set, 4096);
+    defer r.deinit(gpa);
+    var streamed: std.ArrayList(u8) = .empty;
+    defer streamed.deinit(gpa);
+    var one = try Detector.init(gpa, set, .{});
+    defer one.deinit(gpa);
+    var two = try Detector.init(gpa, set, .{ .nest = true });
+    defer two.deinit(gpa);
+    var at: usize = 0;
+    while (at < text.len) : (at += piece) {
+        const bytes = text[at..@min(text.len, at + piece)];
+        try r.content(bytes);
+        try streamed.appendSlice(gpa, r.ready());
+        r.consume(r.ready().len);
+        one.feed(bytes);
+        two.feed(bytes);
+    }
+    r.finish();
+    try streamed.appendSlice(gpa, r.ready());
+    r.consume(r.ready().len);
+    one.finish();
+    two.finish();
+    try testing.expect(one.found_escaped or two.found_escaped);
+    try testing.expectEqualStrings(whole, streamed.items);
+    return whole;
+}
+
+test "a value written with escapes in UTF-16 or UTF-32 text is removed, as in UTF-8" {
+    const value = "aB3xdE6/gH9yjK2/mN5zpQ8/sT1wvW4/yZ7u";
+    const texts = [_][]const u8{
+        "{\"k\":\"aB3xdE6\\/gH9yjK2\\/mN5zpQ8\\/sT1wvW4\\/yZ7u\"}",
+        "k=aB3xdE6%2FgH9yjK2%2FmN5zpQ8%2FsT1wvW4%2FyZ7u ",
+        "<a b=\"aB3xdE6&#x2F;gH9yjK2&#47;mN5zpQ8&sol;sT1wvW4/yZ7u\">",
+        "{\"k\":\"aB3xdE6\\u002FgH9yjK2\\u002fmN5zpQ8/sT1wvW4\\/yZ7u\"}",
+    };
+    const mask: [value.len]u8 = @splat('*');
+    for ([_]match.Mode{ .whole, .runs }) |mode| {
+        var set = try match.Set.init(testing.allocator, &.{.{ .value = value, .mask = &mask }}, .{ .mode = mode });
+        defer set.deinit(testing.allocator);
+        for (texts) |text| for ([_]struct { width: usize, at: usize }{ .{ .width = 1, .at = 0 }, .{ .width = 2, .at = 0 }, .{ .width = 2, .at = 1 }, .{ .width = 4, .at = 0 } }) |form| {
+            const wide = try testing.allocator.alloc(u8, form.width * text.len);
+            defer testing.allocator.free(wide);
+            @memset(wide, 0);
+            for (text, 0..) |ch, i| wide[form.width * i + form.at] = ch;
+            for ([_]usize{ 1, 7, 4096 }) |piece| {
+                const got = try searchedEveryWay(&set, wide, piece);
+                defer testing.allocator.free(got);
+                // What comes before the value and after it is as it was; nothing of it is left.
+                const start = form.width * std.mem.find(u8, text, "aB3x").?;
+                const end = form.width * (std.mem.find(u8, text, "yZ7u").? + 4);
+                try testing.expectEqualStrings(wide[0..start], got[0..start]);
+                try testing.expectEqualStrings(wide[end..], got[end..]);
+                for (got[start + form.at .. end - (form.width - 1 - form.at)]) |ch| try testing.expectEqual(@as(u8, '*'), ch);
+            }
+        };
+    }
+}
+
+test "a value whose escape was itself half written as another reader's is removed" {
+    const cases = [_]struct { value: []const u8, text: []const u8 }{
+        // JSON in an HTML attribute: `\"`, whose quote HTML writes as a reference.
+        .{ .value = "correct-horse\"battery-staple-9", .text = "<div p=\"{&quot;w&quot;:&quot;correct-horse\\&quot;battery-staple-9&quot;}\">" },
+        .{ .value = "correct-horse\"battery-staple-9", .text = "<div p='{\"w\":\"correct-horse\\&#34;battery-staple-9\"}'>" },
+        // JSON in a URL that kept its backslash.
+        .{ .value = "correct-horse\"battery-staple-9", .text = "/s?w=correct-horse\\%22battery-staple-9" },
+        // A percent sign as it is, and its digits written by JSON.
+        .{ .value = "correct-horse/battery-staple-9", .text = "{\"w\":\"correct-horse%\\u0032Fbattery-staple-9\"}" },
+        .{ .value = "correct-horse/battery-staple-9", .text = "{\"w\":\"correct-horse%2\\u0046battery-staple-9\"}" },
+    };
+    for (cases) |case| {
+        const mask: [30]u8 = @splat('*');
+        var set = try match.Set.init(testing.allocator, &.{.{ .value = case.value, .mask = mask[0..case.value.len] }}, .{ .mode = .whole });
+        defer set.deinit(testing.allocator);
+        for ([_]usize{ 1, 5, 4096 }) |piece| {
+            const got = searchedEveryWay(&set, case.text, piece) catch |err| {
+                std.debug.print("{s}\n", .{case.text});
+                return err;
+            };
+            defer testing.allocator.free(got);
+            try testing.expect(std.mem.find(u8, got, "horse") == null and std.mem.find(u8, got, "battery") == null);
+        }
+    }
 }
