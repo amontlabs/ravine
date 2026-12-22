@@ -542,7 +542,9 @@ pub const Store = struct {
                 .failed => continue,
                 .waiting, .released => {
                     req.state = .waiting;
-                    req.needs = self.batch;
+                    // No flush lets it through before its own blocks are copied: one made while
+                    // another change's blocks fill a batch says nothing of them.
+                    req.needs = std.math.maxInt(u64);
                 },
             }
         }
@@ -552,16 +554,11 @@ pub const Store = struct {
                 .failed, .released => continue,
                 .waiting => {},
             }
-            const needs = self.copyRange(req.first, req.last) catch |err| switch (err) {
+            req.needs = self.copyRange(req.first, req.last) catch |err| switch (err) {
                 error.Crashed => return err,
                 else => continue,
             };
-            // A batch filled during the copy was flushed and released the change: its later
-            // blocks are in a newer batch, which it waits for.
-            if (needs > self.flushed) {
-                req.needs = needs;
-                req.state = .waiting;
-            }
+            if (req.needs <= self.flushed) req.state = .released;
         }
     }
 
@@ -847,4 +844,30 @@ test "a batch over blocks of zeros flushes the index alone, and its checkpoint o
     const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 32, false);
     defer testing.allocator.free(image);
     try testing.expectEqualSlices(u8, zeros, image);
+}
+
+test "a moment copies every change in flight, when the first fills a batch on its own" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const blocks = batch_max + 8;
+    try testDisk(&sim, blocks);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    const before = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(before);
+    const wide = try testing.allocator.alloc(u8, (batch_max + 1) * block_size);
+    defer testing.allocator.free(wide);
+    @memset(wide, 0xEE);
+    const last = (blocks - 1) * block_size;
+    // Both let through before any checkpoint, and neither landed when the moment comes.
+    try testing.expectEqual(State.released, try store.submit(1, .write, 0, wide.len));
+    try testing.expectEqual(State.released, try store.submit(2, .write, last, block_size));
+    try store.moment(1);
+    try store.flushBatch();
+    try store.land(1, wide);
+    try store.land(2, wide[0..block_size]);
+    _ = try store.flushDisk();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, blocks, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, before, image);
 }
