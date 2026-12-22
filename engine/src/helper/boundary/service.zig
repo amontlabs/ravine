@@ -177,9 +177,8 @@ const Channel = struct {
     chunked: bool = false,
     /// The bytes of body this connection counts against `relay.Shared.service_bodies_max`.
     reserved: usize = 0,
-    /// Unfed initial body bytes remaining in `cbuf[unfed_start..unfed_end]` when `readBody` stopped early.
-    unfed_start: usize = 0,
-    unfed_end: usize = 0,
+    /// What came of the body with its head, in `cbuf`, when `readBody` left it to `streamRest`.
+    unfed: []const u8 = &.{},
 
     fn registry(self: *Channel) *policy.Registry {
         return &self.shared.policies.registry;
@@ -369,21 +368,9 @@ const Channel = struct {
             error.Closed, error.TimedOut, error.Cut, error.OutOfMemory => return error.Closed,
         };
 
-        // What the body gives for each key the service's rules name: a body not read whole as
-        // JSON gives none.
-        var key_store: [rules.rules_max][rules.field_max]u8 = undefined;
-        var key_lens: [rules.rules_max]usize = undefined;
-        const nkeys = self.registry().serviceKeys(self.port, &key_store, &key_lens);
-        var keys: [rules.rules_max][]const u8 = undefined;
-        for (keys[0..nkeys], key_store[0..nkeys], key_lens[0..nkeys]) |*k, *s, len| k.* = s[0..len];
-        var facts: [rules.rules_max]rules.FieldFact = undefined;
-        var value_bufs: fields.Bufs = undefined;
-        if (whole and request.fields.content_encoding == null) {
-            fields.read(if (self.chunked) self.content.items else self.wire.items, keys[0..nkeys], facts[0..nkeys], &value_bufs);
-        } else for (keys[0..nkeys], facts[0..nkeys]) |k, *f| {
-            f.* = .{ .key = k, .read = .unclear };
-        }
-        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = facts[0..nkeys], .overridden = overridden };
+        var read_fields: ReadFields = undefined;
+        const json: ?[]const u8 = if (!whole or request.fields.content_encoding != null) null else if (self.chunked) self.content.items else self.wire.items;
+        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = read_fields.of(self.registry(), self.port, json), .overridden = overridden };
 
         const got = self.registry().serviceVerdict(self.port, call, &text);
         var f: Fact = factOf(call, &text, got.version, got.rule);
@@ -458,15 +445,7 @@ const Channel = struct {
         // call, then each edit of its head. A call that cannot be written down goes nowhere, and
         // its yes is kept for the next exact copy.
         f.verdict = "allow";
-        var written = self.fact(f);
-        if (written) if (rewritten.host_was) |was| {
-            var was_buf: [400]u8 = undefined;
-            written = self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, rec.esc(&was_buf, was[0..@min(was.len, 200)]) });
-        };
-        if (written and rewritten.origins > 0) {
-            written = self.shared.record.put("\"kind\":\"header-removed\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"origin\",\"count\":{d}", .{ self.id, self.calls, self.port, rewritten.origins });
-        }
-        if (!written) {
+        if (!self.fact(f) or !self.recordEdits(&rewritten)) {
             self.keepYes(yes, &held);
             self.answer("503 Service Unavailable", "Ravine did not forward this call: it could not be written in the record first.");
             return false;
@@ -507,6 +486,16 @@ const Channel = struct {
         @memcpy(self.cbuf[0..self.left.items.len], self.left.items);
         self.clen = self.left.items.len;
         return keep and !request.fields.connection_close;
+    }
+
+    /// Records each edit made to the call's head. Returns whether they are all in the record.
+    fn recordEdits(self: *Channel, sent: *const Rewritten) bool {
+        if (sent.host_was) |was| {
+            var was_buf: [400]u8 = undefined;
+            if (!self.shared.record.put("\"kind\":\"header-set\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"host\",\"was\":\"{s}\"", .{ self.id, self.calls, self.port, rec.esc(&was_buf, was[0..@min(was.len, 200)]) })) return false;
+        }
+        if (sent.origins == 0) return true;
+        return self.shared.record.put("\"kind\":\"header-removed\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"origin\",\"count\":{d}", .{ self.id, self.calls, self.port, sent.origins });
     }
 
     /// Gives back the yes that let a held call go when the call goes nowhere: kept for the next
@@ -682,61 +671,46 @@ const Channel = struct {
         self.wire.clearRetainingCapacity();
         self.content.clearRetainingCapacity();
         self.left.clearRetainingCapacity();
-        self.unfed_start = 0;
-        self.unfed_end = 0;
+        self.unfed = &.{};
         self.body = .init(request.body);
         self.chunked = request.body.isChunked();
+        // A chunked body is kept twice: as it came, and its content.
+        const copies: usize = if (self.chunked) 2 else 1;
         const initial = self.cbuf[head_len..self.clen];
         if (self.body.done()) {
-            if (initial.len > 0) try self.left.appendSlice(self.gpa(), initial);
+            try self.feed(initial, false);
             return true;
         }
-        if (limit == 0) {
-            self.unfed_start = head_len;
-            self.unfed_end = self.clen;
+        const of_body = self.bodyPart(initial.len);
+        if (of_body > limit or !self.reserve(of_body * copies)) {
+            self.unfed = initial;
             return false;
         }
-        const factor: usize = if (self.chunked) 2 else 1;
-        if (initial.len > 0) {
-            const body_bytes: usize = switch (request.body) {
-                .length => |n| @intCast(@min(@as(u64, initial.len), n)),
-                .chunked, .none, .until_close => initial.len,
-            };
-            const want = body_bytes * factor;
-            if (body_bytes > limit or !self.reserve(want)) {
-                self.unfed_start = head_len;
-                self.unfed_end = self.clen;
-                return false;
-            }
-            const before = self.wire.items.len + self.content.items.len;
-            try self.feed(initial, false);
-            self.refund(want -| (self.wire.items.len + self.content.items.len - before));
-        }
+        try self.takeBody(initial, of_body * copies);
         while (!self.body.done()) {
-            if (self.wire.items.len >= limit) return false;
-            const used = self.shared.service_bodies.load(.monotonic);
-            const avail = self.shared.service_bodies_max -| used;
-            var read_cap = @min(self.bbuf.len, @min(limit - self.wire.items.len, avail / factor));
-            switch (request.body) {
-                .length => read_cap = @min(read_cap, @as(usize, @intCast(@min(self.body.remaining, @as(u64, read_cap))))),
-                .chunked, .none, .until_close => {},
-            }
-            if (read_cap == 0) return false;
-            const want = read_cap * factor;
-            if (!self.reserve(want)) return false;
-            const n = self.client.read(self.bbuf[0..read_cap], self.shared.timeouts.idle_ms) catch |err| {
-                self.refund(want);
-                return err;
-            };
-            if (n == 0) {
-                self.refund(want);
-                return error.Closed;
-            }
-            const before = self.wire.items.len + self.content.items.len;
-            try self.feed(self.bbuf[0..n], false);
-            self.refund(want -| (self.wire.items.len + self.content.items.len - before));
+            // Never past what may be kept: a read is counted before it is made.
+            const room = self.shared.service_bodies_max -| self.shared.service_bodies.load(.monotonic);
+            const most = self.bodyPart(@min(self.bbuf.len, limit -| self.wire.items.len, room / copies));
+            if (most == 0 or !self.reserve(most * copies)) return false;
+            const n = try self.client.read(self.bbuf[0..most], self.shared.timeouts.idle_ms);
+            if (n == 0) return error.Closed;
+            try self.takeBody(self.bbuf[0..n], most * copies);
         }
         return true;
+    }
+
+    /// How many of the program's next `n` bytes can be of the call's body: all of them when only
+    /// reading a chunked one tells where it ends.
+    fn bodyPart(self: *const Channel, n: usize) usize {
+        return if (self.chunked) n else @intCast(@min(self.body.remaining, n));
+    }
+
+    /// Takes `in` into `wire` and `content`, `counted` bytes reserved for it, and gives back what
+    /// it did not take.
+    fn takeBody(self: *Channel, in: []const u8, counted: usize) BodyError!void {
+        const before = self.wire.items.len + self.content.items.len;
+        try self.feed(in, false);
+        self.refund(counted -| (self.wire.items.len + self.content.items.len - before));
     }
 
     /// Counts `n` more bytes of body this connection may hold against what the computer's
@@ -752,22 +726,17 @@ const Channel = struct {
         return true;
     }
 
+    /// Takes back `n` of the bytes `reserve` counted.
     fn refund(self: *Channel, n: usize) void {
-        const back = @min(n, self.reserved);
-        if (back == 0) return;
-        _ = self.shared.service_bodies.fetchSub(back, .monotonic);
-        self.reserved -= back;
+        _ = self.shared.service_bodies.fetchSub(n, .monotonic);
+        self.reserved -= n;
     }
 
     /// Lets go of the call's body once the call ended: what it counted against the computer's
     /// bound, and the memory of a body larger than a read.
     fn dropBody(self: *Channel) void {
-        self.unfed_start = 0;
-        self.unfed_end = 0;
-        if (self.reserved > 0) {
-            _ = self.shared.service_bodies.fetchSub(self.reserved, .monotonic);
-            self.reserved = 0;
-        }
+        self.unfed = &.{};
+        self.refund(self.reserved);
         const a = self.gpa();
         for ([_]*std.ArrayList(u8){ &self.wire, &self.content }) |list| {
             if (list.capacity > read_max) list.clearAndFree(a) else list.clearRetainingCapacity();
@@ -776,13 +745,9 @@ const Channel = struct {
 
     /// Forwards the rest of a body past what was read whole, as it comes.
     fn streamRest(self: *Channel) BodyError!void {
-        if (self.unfed_start < self.unfed_end) {
-            const start = self.unfed_start;
-            const end = self.unfed_end;
-            self.unfed_start = 0;
-            self.unfed_end = 0;
-            try self.feed(self.cbuf[start..end], true);
-        }
+        const unfed = self.unfed;
+        self.unfed = &.{};
+        try self.feed(unfed, true);
         while (!self.body.done()) {
             const n = try self.client.read(self.bbuf, self.shared.timeouts.idle_ms);
             if (n == 0) return error.Closed;
@@ -862,6 +827,25 @@ const Channel = struct {
             self.shared.record.write("\"kind\":\"reply\",\"id\":{d},\"call\":{d},\"port\":{d},\"status\":{d},\"bytes\":{d}", .{ self.id, self.calls, self.port, response.status, bytes });
             return !kind.isUntilClose() and !response.fields.connection_close;
         }
+    }
+};
+
+/// What a call's body gives for each key the service's rules name, with the memory it lies in.
+const ReadFields = struct {
+    key_store: [rules.rules_max][rules.field_max]u8,
+    values: fields.Bufs,
+    facts: [rules.rules_max]rules.FieldFact,
+
+    /// Reads the fields the rules in force on `port` name from the body `json`. A null `json`,
+    /// a body not read whole or not as it is, gives none of them.
+    fn of(r: *ReadFields, registry: *policy.Registry, port: u16, json: ?[]const u8) []const rules.FieldFact {
+        var lens: [rules.rules_max]usize = undefined;
+        const n = registry.serviceKeys(port, &r.key_store, &lens);
+        var keys: [rules.rules_max][]const u8 = undefined;
+        for (keys[0..n], r.key_store[0..n], lens[0..n]) |*k, *stored, len| k.* = stored[0..len];
+        const facts = r.facts[0..n];
+        if (json) |body| fields.read(body, keys[0..n], facts, &r.values) else for (keys[0..n], facts) |k, *f| f.* = .{ .key = k, .read = .unclear };
+        return facts;
     }
 };
 
