@@ -1,33 +1,47 @@
-//! What a login token is to a fork's scrub (`scrub.zig`): a known program's prefix, and enough of
-//! the characters that follow one, together or split as text files split them.
+//! What a login token is to a fork's scrub (`scrub.zig`): a known program's prefix, whatever
+//! follows it, unless packed bytes hold it by chance.
 
 const std = @import("std");
 
 /// The longest token overwritten past its prefix.
 pub const token_span_max = 512;
-/// The shortest token, its prefix and what follows. The tokens of every program known are of 26
-/// bytes or more. Four bytes that are a prefix come by chance once in each GiB of compressed or
-/// encrypted files, and zeros there would break the file: with these eight more, once in many
-/// disks.
+/// The shortest token that is one by itself, its prefix and the characters after it: the tokens of
+/// every program known are of 26 or more. Eight characters after four bytes of a prefix come by
+/// chance once in many thousands of GiB.
 pub const token_min = 12;
 /// The longest prefix of a token.
 pub const prefix_max = 64;
-/// The most splits looked past in one token: enough for two of a terminal's after its prefix and a
-/// few of an address or a page among the characters that make `token_min`.
-const splits_max = 16;
+/// The longest prefix that packed bytes hold by chance: four given bytes come once in 4 GiB, six
+/// once in 256 TiB.
+const chance_max = 5;
+/// The windows beside a prefix that say what holds it, and how many of their bytes are text where
+/// text does. By measure, of random bytes one place in 700 looks like text on a side, and of the
+/// Git packs, archives and videos of a Mac one in 350 to 700. A page of a database that a row runs
+/// into starts with a few bytes that are not text: the longer window looks past them.
+const near: Window = .{ .len = 16, .text = 14 };
+const wide: Window = .{ .len = 64, .text = 46 };
+
+const Window = struct { len: usize, text: usize };
 
 /// Whether `c` can be part of a token after its prefix.
 pub fn tokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
 }
 
-/// The end of the token of prefix `t` that starts at `i` in `bytes`, or null when what follows the
-/// prefix makes no token. The token ends where its characters stop. One of fewer than `token_min`
-/// characters there is still a token when a text file splits it at that place and it goes on after:
-/// without its prefix the rest is no login.
+/// The end of the token of prefix `t` that starts at `i` in `bytes`, where its characters stop, or
+/// null when packed bytes hold the prefix by chance: too few characters follow it to make a token,
+/// and what lies before it and what lies after them are both no text. Zeros there would break a
+/// compressed or an encrypted file. A text splits a token in more ways than can be told (an escape,
+/// a wrapped line, two joined texts, the end of a page of a database), and a program that reads it
+/// has the login back unless its prefix is gone.
 pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
     const end = runEnd(bytes, i + t.len, token_span_max);
-    if (end - i >= token_min or goesOn(bytes, end, end - i)) return end;
+    if (t.len > chance_max or end - i >= token_min) return end;
+    for ([_]Window{ near, wide }) |w| {
+        if (textIn(bytes, i -| w.len, i) + (w.len -| i) >= w.text) return end;
+        const seen = @min(w.len, bytes.len - end);
+        if (textIn(bytes, end, end + seen) + w.len - seen >= w.text) return end;
+    }
     return null;
 }
 
@@ -38,93 +52,53 @@ fn runEnd(bytes: []const u8, at: usize, most: usize) usize {
     return end;
 }
 
-/// Whether a token of `had` characters that stop at `at` goes on past what a text file puts there.
-/// A backslash says so by itself: what it escapes may be any character. Past any other split there
-/// must be characters enough for a token: a list of prefixes, or a program that looks for one, has
-/// none.
-fn goesOn(bytes: []const u8, from: usize, had: usize) bool {
+/// How many of `bytes[from..to]` are text: what ASCII prints, white space, zeros, and the bytes of
+/// whole characters of UTF-8, those that run over an edge too. What the caller does not see past
+/// the ends of `bytes` it counts as text.
+fn textIn(bytes: []const u8, from: usize, to: usize) usize {
     var at = from;
-    var chars = had;
-    var broken = false;
-    for (0..splits_max) |_| {
-        if (at < bytes.len and bytes[at] == '\\') return true;
-        const s = splitAt(bytes[at..]) orelse return false;
-        // A second end of line starts another text.
-        if (s.line and broken) return false;
-        broken = broken or s.line;
-        at += s.len;
-        const end = runEnd(bytes, at, token_min);
-        chars += @intFromBool(s.stands) + (end - at);
-        if (chars >= token_min) return true;
-        at = end;
+    // A character that starts before the window and ends in it.
+    for (1..4) |back| {
+        if (back > from) break;
+        const len = wideChar(bytes[from - back ..]);
+        if (len > back) {
+            at = @min(to, from + len - back);
+            break;
+        }
+    }
+    var n = at - from;
+    // Each turn goes past a byte, or past a character of more.
+    while (at < to) {
+        const len = switch (bytes[at]) {
+            0, '\t', '\n', '\r', 0x20...0x7E => 1,
+            else => wideChar(bytes[at..]),
+        };
+        n += @min(len, to - at);
+        at += @max(1, len);
+    }
+    return n;
+}
+
+/// The length of the character of two bytes or more that `bytes` starts with, or 0.
+fn wideChar(bytes: []const u8) usize {
+    if (bytes[0] < 0x80) return 0;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
+    return if (len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[0..len])) len else 0;
+}
+
+/// Whether a token starts in `bytes[0..starts]` whose characters are enough by themselves, whatever
+/// lies around them. It is what is looked for in fields that the kernel reads as numbers: a prefix
+/// alone comes there by chance.
+pub fn holdsLong(bytes: []const u8, starts: usize, tokens: []const []const u8) bool {
+    for (tokens) |t| {
+        var at: usize = 0;
+        // Each turn looks at one place the prefix is at, past the last.
+        while (std.mem.indexOfPos(u8, bytes, at, t)) |i| : (at = i + 1) {
+            if (i >= starts) break;
+            if (runEnd(bytes, i + t.len, token_span_max) - i >= token_min) return true;
+        }
     }
     return false;
-}
-
-const Split = struct {
-    len: usize,
-    /// It stands for a character of the token.
-    stands: bool = false,
-    /// It is the end of a line.
-    line: bool = false,
-};
-
-/// What splits a token at the start of `b`: how an address, a page or a mail writes a character, a
-/// tag, a terminal's colour, the end of a line that was wrapped with the next one's indent or
-/// quote marks, the quotes between two texts that are joined, or a mark of no width.
-fn splitAt(b: []const u8) ?Split {
-    if (b.len < 2) return null;
-    switch (b[0]) {
-        '%' => return if (b.len >= 3 and hex(b[1]) and hex(b[2])) .{ .len = 3, .stands = true } else null,
-        '=' => {
-            if (lineEnd(b[1..])) |n| return .{ .len = 1 + n, .line = true };
-            return if (b.len >= 3 and hex(b[1]) and hex(b[2])) .{ .len = 3, .stands = true } else null;
-        },
-        '&' => {
-            const end = std.mem.indexOfScalar(u8, b[0..@min(b.len, 12)], ';') orelse return null;
-            for (b[1..end]) |c| if (!std.ascii.isAlphanumeric(c) and c != '#') return null;
-            return .{ .len = end + 1, .stands = true };
-        },
-        '<' => {
-            const end = std.mem.indexOfAny(u8, b[1..@min(b.len, 256)], "<>") orelse return null;
-            return if (b[1 + end] == '>') .{ .len = end + 2 } else null;
-        },
-        // A control sequence: its parameters, then the letter that ends it.
-        0x1B => {
-            if (b[1] != '[') return null;
-            for (b[2..@min(b.len, 32)], 3..) |c, n| switch (c) {
-                0x20...0x3F => {},
-                0x40...0x7E => return .{ .len = n },
-                else => return null,
-            };
-            return null;
-        },
-        '\r', '\n' => {
-            var n = lineEnd(b) orelse return null;
-            while (n < @min(b.len, 256) and (b[n] == ' ' or b[n] == '\t' or b[n] == '>')) n += 1;
-            return .{ .len = n, .line = true };
-        },
-        '"', '\'', '`' => {
-            // Another text joined to this one, with a plus or with nothing but spaces between.
-            const n = 1 + (std.mem.indexOfNone(u8, b[1..@min(b.len, 256)], " \t\r\n+") orelse return null);
-            if (b[n] == '"' or b[n] == '\'' or b[n] == '`') return .{ .len = n + 1 };
-            return if (n == 1) .{ .len = 1 } else null;
-        },
-        // UTF-8's zero-width space and joiners, and its soft hyphen.
-        0xE2 => return if (b.len >= 3 and b[1] == 0x80 and b[2] >= 0x8B and b[2] <= 0x8D) .{ .len = 3 } else null,
-        0xC2 => return if (b[1] == 0xAD) .{ .len = 2 } else null,
-        else => return null,
-    }
-}
-
-fn hex(c: u8) bool {
-    return std.ascii.isHex(c);
-}
-
-/// The length of the end of a line at the start of `b`.
-fn lineEnd(b: []const u8) ?usize {
-    if (std.mem.startsWith(u8, b, "\r\n")) return 2;
-    return if (std.mem.startsWith(u8, b, "\n")) 1 else null;
 }
 
 /// Whether `text` holds a whole key of a known program, by the length and the characters of the
@@ -178,7 +152,7 @@ fn isKey(text: []const u8, i: usize, t: []const u8) bool {
         const all = text[i + t.len .. runEnd(text, i + t.len, token_span_max)];
         return all.len >= 40 and std.mem.indexOfAny(u8, all, capitals) != null and std.mem.indexOfAny(u8, all, digits) != null;
     }
-    return tokenEnd(text, i, t) != null;
+    return runEnd(text, i + t.len, token_span_max) - i >= token_min;
 }
 
 const letters = "abcdefghijklmnopqrstuvwxyz";

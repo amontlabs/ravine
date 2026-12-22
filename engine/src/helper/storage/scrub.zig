@@ -1419,19 +1419,39 @@ test "files that all say they hold the same blocks refuse the fork before each i
     }
 }
 
-test "bytes that only start like a token are left as they are, and a token goes whole" {
-    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
-    defer sim.deinit();
-    const d = try testImage();
-    defer testing.allocator.free(d);
-    // A compressed file's bytes, which hold the four of a prefix by chance, as each GiB does; and
-    // a token as a program writes it.
-    const chance = "\x91\x00ghp_\xE4\x07ghs_7f\x80\xFFya29.\x02";
-    try image.makeFile(d, 26, 30, image.root_block, "objects.pack", chance ++ "\x00ghp_0123456789abcdefghijABCDEFGHIJ012345\x00after");
-    const out = try scrubbed(&sim, d, &login_token_prefixes);
-    try testing.expectEqualSlices(u8, chance, out[30 * block_size ..][0..chance.len]);
-    try testing.expect(std.mem.indexOf(u8, out, "0123456789abcdef") == null);
-    try testing.expectEqualStrings("\x00after", out[30 * block_size + chance.len + 41 ..][0..6]);
+test "a prefix that packed bytes hold by chance stays, on both sides of it packed bytes alone, and a token goes whole" {
+    var prng = std.Random.DefaultPrng.init(0x9ac);
+    const r = prng.random();
+    var kept: usize = 0;
+    const rounds = 40;
+    for (0..rounds) |_| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        try image.makeFile(d, 26, 30, image.root_block, "objects.pack", "");
+        std.mem.writeInt(u32, inodeBytes(d, 26)[4..8], block_size, .little);
+        const pack = d[30 * block_size ..][0..block_size];
+        r.bytes(pack);
+        // Each short prefix by itself among them, and a token as a program writes it.
+        const short = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "ya29.", "xoxb-", "xoxp-" };
+        for (short, 1..) |t, k| {
+            @memcpy(pack[k * 256 ..][0..t.len], t);
+            pack[k * 256 + t.len] = '\\';
+        }
+        const key = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        @memcpy(pack[3000..][0..key.len], key);
+        pack[3000 + key.len] = 0xF7;
+        const out = (try scrubbed(&sim, d, &login_token_prefixes))[30 * block_size ..][0..block_size];
+        try testing.expect(std.mem.indexOf(u8, out, "0123456789abcdef") == null);
+        for (short, 1..) |t, k| kept += @intFromBool(std.mem.eql(u8, out[k * 256 ..][0..t.len], t));
+        // Nothing but those and the token changes.
+        @memset(pack[3000..][0..key.len], 0);
+        for (short, 1..) |t, k| if (out[k * 256] == 0) @memset(pack[k * 256 ..][0..t.len], 0);
+        try testing.expectEqualSlices(u8, pack, out);
+    }
+    // One in seven hundred looks like text on a side.
+    try testing.expect(kept >= rounds * 8 - 3);
 }
 
 test "a folder elsewhere on the disk whose blocks cannot be read does not refuse the fork" {
@@ -1445,7 +1465,7 @@ test "a folder elsewhere on the disk whose blocks cannot be read does not refuse
     try testing.expect(!holdsToken(try scrubbed(&sim, d, &.{"RAVINETOK-"}), &.{"RAVINETOK-"}));
 }
 
-test "a token that a text file splits is erased where its prefix is, however few characters come before the split" {
+test "a token that a text or a database splits is erased where its prefix is, however few characters come before the split" {
     // Each text gives a program back one token, though its bytes hold no twelve of them together.
     const texts = [_][]const u8{
         // JSON's escapes, at once and after some characters; the same in shell, C, Python and JS.
@@ -1467,33 +1487,40 @@ test "a token that a text file splits is erased where its prefix is, however few
         "const t = \"ghp_\" + \"0123456789abcdefghijABCDEFGHIJ012345\";",
         "TOKEN=\"ghp_\"0123456789abcdefghijABCDEFGHIJ012345",
         "ghp_\xE2\x80\x8B0123456789abcdefghijABCDEFGHIJ012345",
+        "ghp_01\xE2\x81\xA023456789abcdefghijABCDEFGHIJ012345",
+        // What bash writes when a typed line reaches the edge of the terminal, a lone carriage
+        // return, and a terminal's reset.
+        "$ echo ghp_012 \r3456789abcdefghijABCDEFGHIJ012345",
+        "$ echo ghp_012\r3456789abcdefghijABCDEFGHIJ012345",
+        "ghp_\x1b(B\x1b[m0123456789abcdefghijABCDEFGHIJ012345",
+        // Texts joined in PHP, Lua, SQL and Rust, and one split in a comment and in a table.
+        "$t = 'ghp_' . '0123456789abcdefghijABCDEFGHIJ012345';",
+        "local t = \"ghp_\" .. \"0123456789abcdefghijABCDEFGHIJ012345\"",
+        "select 'ghp_' || '0123456789abcdefghijABCDEFGHIJ012345'",
+        "concat!(\"ghp_\", \"0123456789abcdefghijABCDEFGHIJ012345\")",
+        "# ghp_012\n# 3456789abcdefghijABCDEFGHIJ012345",
+        "\xE2\x94\x82 ghp_012 \xE2\x94\x82\n\xE2\x94\x82 3456789abcdefghijABCDEFGHIJ012345 \xE2\x94\x82",
+        // The end of a page of a database, whose next page is elsewhere: the number of that page.
+        "a long row of text, then the token ghp_0123456\x00\x00\x00\x37\x81\x5a\x07\x93\x04\x17\x82",
+        "a long row of text, then the token ghp_\x00\x01\xF3\x9c\x81\x5a\x07\x93\x04\x17\x82\x91\xA4\xE1\x90\x8F",
     };
+    var packed_bytes: [256]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x7e87);
+    prng.random().bytes(&packed_bytes);
     for (texts) |text| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
         defer sim.deinit();
         const d = try testImage();
         defer testing.allocator.free(d);
-        try image.makeFile(d, 26, 30, image.root_block, "chat.log", text);
+        // A cell of a database: what is not text lies on both sides.
+        var cell: [1024]u8 = undefined;
+        const content = try std.fmt.bufPrint(&cell, "{s}{s}{s}{s}{s}", .{ packed_bytes[0..128], "a line of text before it, ", text, ", and one after it", packed_bytes[128..] });
+        try image.makeFile(d, 26, 30, image.root_block, "chat.log", content);
         const out = try scrubbed(&sim, d, &login_token_prefixes);
         if (std.mem.indexOf(u8, out, "ghp_") != null) {
             std.debug.print("still there: {s}\n", .{text});
             return error.TestUnexpectedResult;
         }
-    }
-    // What only names a prefix is no token.
-    const names = [_][]const u8{
-        "if (t.startsWith(\"ghp_\")) return \"github\";",
-        "const prefixes = [_][]const u8{ \"ghp_\", \"gho_\", \"ghu_\", \"ghs_\" };",
-        "ghp_\ngho_\nghu_\nghs_\n",
-        "a token starts with ghp_ and has 40 characters",
-    };
-    for (names) |text| {
-        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
-        defer sim.deinit();
-        const d = try testImage();
-        defer testing.allocator.free(d);
-        try image.makeFile(d, 26, 30, image.root_block, "main.zig", text);
-        try testing.expectEqualStrings(text, (try scrubbed(&sim, d, &login_token_prefixes))[30 * block_size ..][0..text.len]);
     }
 }
 
@@ -1600,5 +1627,101 @@ test "a file in as many pieces as a disk can hold does not refuse the fork" {
         var out: [15]u8 = undefined;
         try s.preadExact(h, &out, last);
         try testing.expect(std.mem.allEqual(u8, &out, 0));
+    }
+}
+
+/// One table of a SQLite database as its file holds it: pages of 4 KiB, the first with the schema
+/// left out, the second the table's leaf. Row `k` of one text is long: `cuts[k]` bytes of its token
+/// are the last its leaf holds, and the rest is on a page of its own, whose number stands after
+/// them.
+const Rows = struct {
+    const usable = block_size;
+    const token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    /// What SQLite keeps of a long row on its leaf, for the lengths used here.
+    const local = 489;
+
+    fn varint(out: []u8, v: usize) usize {
+        out[0] = @intCast(v >> 7 | 0x80);
+        out[1] = @intCast(v & 0x7F);
+        return 2;
+    }
+
+    fn readVarint(b: []const u8, at: *usize) usize {
+        var v: usize = 0;
+        for (0..9) |_| {
+            const c = b[at.*];
+            at.* += 1;
+            v = v << 7 | (c & 0x7F);
+            if (c < 0x80) break;
+        }
+        return v;
+    }
+
+    /// Writes the row of the token cut after `cut` bytes as cell `k` of leaf page `leaf`, its rest
+    /// in page `rest`, numbered `number`.
+    fn put(leaf: []u8, k: usize, rest: []u8, number: u32, cut: usize) void {
+        // A record: the length of its header, the kind of its one column, the text.
+        const text_len = usable - 4 + local - 3;
+        var cell: [local + 16]u8 = undefined;
+        var n = varint(&cell, text_len + 3);
+        cell[n] = @intCast(k + 1);
+        n += 1;
+        const record = n;
+        cell[n] = 3;
+        n += 1;
+        n += varint(cell[n..], 13 + 2 * text_len);
+        var text: [usable + local]u8 = @splat('m');
+        for (0..text_len / 5) |w| text[5 * w] = ' ';
+        @memcpy(text[local - 3 - cut ..][0..token.len], token);
+        text[local - 3 - cut + token.len] = '.';
+        @memcpy(cell[n..][0 .. record + local - n], text[0 .. record + local - n]);
+        n = record + local;
+        std.mem.writeInt(u32, cell[n..][0..4], number, .big);
+        n += 4;
+        const at = usable - (k + 1) * (local + 16);
+        @memcpy(leaf[at..][0..n], cell[0..n]);
+        std.mem.writeInt(u16, leaf[8 + 2 * k ..][0..2], @intCast(at), .big);
+        std.mem.writeInt(u16, leaf[3..5], @intCast(k + 1), .big);
+        leaf[0] = 13;
+        std.mem.writeInt(u32, rest[0..4], 0, .big);
+        @memcpy(rest[4..usable], text[local - 3 ..][0 .. usable - 4]);
+    }
+
+    /// The text of row `k`, as SQLite reads it back.
+    fn read(leaf: []const u8, k: usize, file: []const u8, out: []u8) []u8 {
+        var at: usize = std.mem.readInt(u16, leaf[8 + 2 * k ..][0..2], .big);
+        const len = readVarint(leaf, &at);
+        _ = readVarint(leaf, &at);
+        @memcpy(out[0..local], leaf[at..][0..local]);
+        const page = std.mem.readInt(u32, leaf[at + local ..][0..4], .big);
+        @memcpy(out[local..len], file[(page - 1) * usable + 4 ..][0 .. len - local]);
+        return out[3..len];
+    }
+};
+
+test "a login in a long row of a SQLite database is broken in the fork wherever a page cuts it past its prefix" {
+    // Six rows on each leaf; each cut has a row.
+    const cuts = [_]usize{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 20, 39 };
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    const pages = 2 + cuts.len;
+    image.writeInode(d, 26, 0x8180, pages * block_size, 1, 30, pages, 1);
+    image.setInodeUsed(d, 26, true);
+    try image.addEntry(d, image.root_block, 26, "state.db", 1);
+    for (0..pages) |b| image.setBlockUsed(d, 30 + b, true);
+    const file = d[30 * block_size ..][0 .. pages * block_size];
+    for (cuts, 0..) |cut, k| Rows.put(file[k / 6 * block_size ..][0..block_size], k % 6, file[(2 + k) * block_size ..][0..block_size], @intCast(3 + k), cut);
+    var text: [2 * block_size]u8 = undefined;
+    for (cuts, 0..) |_, k| try testing.expect(std.mem.indexOf(u8, Rows.read(file[k / 6 * block_size ..][0..block_size], k % 6, file, &text), Rows.token) != null);
+    const out = (try scrubbed(&sim, d, &login_token_prefixes))[30 * block_size ..][0 .. pages * block_size];
+    for (cuts, 0..) |cut, k| {
+        const row = Rows.read(out[k / 6 * block_size ..][0..block_size], k % 6, out, &text);
+        errdefer std.debug.print("cut after {d}\n", .{cut});
+        try testing.expect(std.mem.indexOf(u8, row, Rows.token[4..]) == null or std.mem.indexOf(u8, row, "ghp_") == null);
+        // The rest of the row is there.
+        try testing.expect(std.mem.startsWith(u8, row, " mmmm mmmm"));
+        try testing.expect(std.mem.endsWith(u8, row, "mmmm"));
     }
 }
