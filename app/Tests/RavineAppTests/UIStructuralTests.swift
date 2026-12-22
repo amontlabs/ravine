@@ -99,34 +99,10 @@ struct EpistemicRailGeometryTests {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The Live diff pair
+// A diff the engine cannot make
 // ---------------------------------------------------------------------------------------------
 
-struct LiveDiffPairTests {
-    static let order = LiveDiffPair.Order(base: nil, checkpoints: [3, 5, 8, 13])
-
-    @Test func fromComesStrictlyBeforeTo() {
-        #expect(LiveDiffPair(from: 3, to: 8, in: Self.order) != nil)
-        #expect(LiveDiffPair(from: 8, to: 3, in: Self.order) == nil)
-        #expect(LiveDiffPair(from: 5, to: 5, in: Self.order) == nil)
-        #expect(LiveDiffPair(from: 4, to: 8, in: Self.order) == nil)
-        #expect(LiveDiffPair(from: 3, to: 99, in: Self.order) == nil)
-    }
-
-    @Test func liveComparesTheLatestTwo() {
-        #expect(LiveDiffPair.latest(in: Self.order) == LiveDiffPair(from: 8, to: 13, in: Self.order))
-        #expect(LiveDiffPair.latest(in: .init(base: nil, checkpoints: [3])) == nil)
-        #expect(LiveDiffPair.latest(in: .init(base: nil, checkpoints: [])) == nil)
-    }
-
-    /// A fork's first checkpoint is compared with the one it was forked from, which can only be
-    /// `from`.
-    @Test func theCheckpointForkedFromComesFirst() {
-        let fork = LiveDiffPair.Order(base: 2, checkpoints: [7])
-        #expect(LiveDiffPair.latest(in: fork) == LiveDiffPair(from: 2, to: 7, in: fork))
-        #expect(LiveDiffPair(from: 7, to: 2, in: fork) == nil)
-    }
-
+struct DiffUnavailableTests {
     @Test func theEngineSaysWhyWhenItCannotDiff() {
         #expect(DiffUnavailableCard.text("Diffs need engine 0.4.") == "Diffs need engine 0.4.")
         #expect(DiffUnavailableCard.text(nil) == "File diffs between checkpoints are not supported by this engine build yet.")

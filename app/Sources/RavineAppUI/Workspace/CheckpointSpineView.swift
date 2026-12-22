@@ -62,7 +62,7 @@ struct CheckpointSpineView: View {
             model.selectedLineSpan = selectedLineSpan
             return model
         }()
-        let effectiveFrom = resolvedEffectiveFrom(in: spineModel)
+        let effectiveFrom = spineModel.activeSpan?.from
 
         HStack(spacing: 0) {
             SpineLeftCap(
@@ -78,7 +78,9 @@ struct CheckpointSpineView: View {
                 model: spineModel,
                 onReadoutChange: { readoutBox.readout = $0 },
                 onOpenReceipt: { span in
-                    store.openReceipt(computer: computer.id, span: span)
+                    // The spine draws every checkpoint by its time, those of a branch left by a restore too.
+                    let way = ReceiptWay(store: store, computer: computer.id)
+                    store.openReceipt(computer: computer.id, span: way.opened(span))
                 },
                 onJumpToStratumTime: { stratum, timeNs in
                     jumpToNearestLine(stratum: stratum, timeNs: timeNs, model: spineModel)
@@ -152,20 +154,6 @@ struct CheckpointSpineView: View {
             copyTask = nil
             fileExport.reset()
         }
-    }
-
-    private func resolvedEffectiveFrom(in model: OpticalSpineModel) -> UInt64? {
-        guard case .receipt(let span) = scope else { return nil }
-        if let explicit = span.from { return explicit }
-        let own = model.marks.filter(\.isOwn)
-        if let idx = own.firstIndex(where: { $0.id == span.to }), idx > 0 {
-            return own[idx - 1].id
-        }
-        if let mt = model.marks.first(where: { $0.id == span.to }),
-           let prior = model.marks.last(where: { !$0.isOwn && ($0.createdAtNs, $0.id) < (mt.createdAtNs, mt.id) }) {
-            return prior.id
-        }
-        return nil
     }
 
     // MARK: Actions
@@ -319,11 +307,18 @@ struct CheckpointSpineView: View {
 
         guard let found = best else { return }
         if scope.isLive && found.computerId != computer.id {
-            let ownMarks = model.marks.filter(\.isOwn)
-            guard let firstOwn = ownMarks.first else { return }
-            let earlier = model.marks.filter { $0.createdAtNs < found.line.timeNs }
-            let nextSpan = earlier.last.map { ReceiptSpan(from: $0.id, to: firstOwn.id) } ?? ReceiptSpan(endingAt: firstOwn.id)
-            store.openReceipt(computer: computer.id, span: nextSpan)
+            // A receipt across the fork holds the line when a checkpoint on the way was taken before
+            // it; the computer it is of shows it otherwise.
+            let way = ReceiptWay(store: store, computer: computer.id)
+            let times = Dictionary(model.marks.map { ($0.id, $0.createdAtNs) }, uniquingKeysWith: { a, _ in a })
+            guard let firstOwn = model.marks.first(where: \.isOwn),
+                  let start = way.way(to: firstOwn.id).first(where: { times[$0].map { $0 < found.line.timeNs } ?? false })
+            else {
+                shell?.requestRecordNavigation(computer: found.computerId, action: .jump(found.line.seq))
+                store.openComputer(found.computerId)
+                return
+            }
+            store.openReceipt(computer: computer.id, span: ReceiptSpan(from: start, to: firstOwn.id))
         }
         onJumpToLine(found.line.seq)
     }
@@ -845,7 +840,14 @@ private enum SpineModelBuilder {
             nil
         }
 
-        let activeSpan: ReceiptSpan? = if case .receipt(let span) = scope { span } else { nil }
+        // With its start named, the spine draws the receipt from where the engine begins it.
+        let activeSpan: ReceiptSpan? = if case .receipt(let span) = scope {
+            span.from == nil
+                ? ReceiptWay(store: store, computer: computer.id).start(of: span.to).map { ReceiptSpan(from: $0, to: span.to) } ?? span
+                : span
+        } else {
+            nil
+        }
 
         return OpticalSpineModel(
             computerId: computer.id,
@@ -1020,14 +1022,10 @@ private struct SpineEndpointsPopover: View {
     }
 
     var body: some View {
-        let toMark = model.marks.first { $0.id == span.to }
-        let fromMark = effectiveFrom.flatMap { id in model.marks.first { $0.id == id } }
-        let groups = startGroups(before: toMark)
-        let endCandidates = model.marks.filter { mk in
-            guard mk.isOwn else { return false }
-            guard let fromMark else { return true }
-            return (mk.createdAtNs, mk.id) > (fromMark.createdAtNs, fromMark.id)
-        }
+        let way = ReceiptWay(store: store, computer: computer.id)
+        let groups = startGroups(on: Set(way.way(to: span.to)))
+        let ends = Set(way.ends(from: effectiveFrom))
+        let endCandidates = model.marks.filter { $0.isOwn && ends.contains($0.id) }
 
         MachinedMenuSurface(minWidth: 270) {
             ScrollView {
@@ -1074,12 +1072,11 @@ private struct SpineEndpointsPopover: View {
         }
     }
 
-    private func startGroups(before toMark: OpticalSpineMark?) -> [StartGroup] {
-        guard let toMark else { return [] }
+    private func startGroups(on way: Set<UInt64>) -> [StartGroup] {
         var out: [StartGroup] = []
         for seg in model.lineage.reversed() {
             let ms = model.marks
-                .filter { $0.computerId == seg.computerId && ($0.createdAtNs, $0.id) < (toMark.createdAtNs, toMark.id) }
+                .filter { $0.computerId == seg.computerId && way.contains($0.id) }
                 .reversed()
             let list = Array(ms)
             if !list.isEmpty {

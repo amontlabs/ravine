@@ -36,9 +36,7 @@ struct DiffPaneView: View {
     private var effectiveQuery: String { externalFilter ?? "" }
 
     var body: some View {
-        let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: computerId)
-        let order = liveOrder(checkpoints)
-        let pair = comparedPair(order)
+        let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
         let key = pair.map { DiffKey(computer: computerId, from: $0.from, to: $0.to) }
         let facts = recordedFacts(pair: pair)
         let state = key.flatMap { store.diffCache[$0] }
@@ -55,7 +53,7 @@ struct DiffPaneView: View {
 
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                workbenchHeader(checkpoints: checkpoints)
+                workbenchHeader(pair: pair)
                 Hairline()
                 content(
                     key: key, pair: pair, state: state, shownRows: shownRows, facts: facts,
@@ -118,31 +116,28 @@ struct DiffPaneView: View {
         }
     }
 
-    private func workbenchHeader(checkpoints: [CheckpointRow]) -> some View {
-        HStack(spacing: 10) {
-            switch scope {
-            case .receipt(let span):
+    /// What the list compares, live too: the engine reads no disk that is still being written.
+    private func workbenchHeader(pair: (from: UInt64, to: UInt64)?) -> some View {
+        let ends: (from: String, to: String)? = if let pair {
+            ("#\(pair.from)", "#\(pair.to)")
+        } else if case .receipt(let span) = scope {
+            ("start", "#\(span.to)")
+        } else {
+            nil
+        }
+        return HStack(spacing: 10) {
+            if let ends {
                 HStack(spacing: 4) {
                     Text("Disk at")
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
-                    Text(verbatim: span.from.map { "#\($0)" } ?? "start")
+                    Text(verbatim: ends.from)
                         .font(.ravineMono(.small, weight: .medium))
                         .foregroundStyle(palette.ink2)
                     Text("→")
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
-                    Text(verbatim: "#\(span.to)")
-                        .font(.ravineMono(.small, weight: .medium))
-                        .foregroundStyle(palette.ink2)
-                }
-            case .live:
-                let last = checkpoints.last?.id
-                HStack(spacing: 4) {
-                    Text("Disk now · since")
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink3)
-                    Text(verbatim: last.map { "#\($0)" } ?? "set-up")
+                    Text(verbatim: ends.to)
                         .font(.ravineMono(.small, weight: .medium))
                         .foregroundStyle(palette.ink2)
                 }
@@ -188,24 +183,6 @@ struct DiffPaneView: View {
             return SelectedRecordTimeSpan(computerId: cid, startNs: newest.line.timeNs, endNs: newest.line.timeNs)
         }
         return nil
-    }
-
-    // MARK: Which checkpoints
-
-    private func liveOrder(_ checkpoints: [CheckpointRow]) -> LiveDiffPair.Order {
-        LiveDiffPair.Order(
-            base: store.projection?.computer(computerId)?.parentCheckpoint, checkpoints: checkpoints.map(\.id))
-    }
-
-    private func comparedPair(_ order: LiveDiffPair.Order) -> (from: UInt64, to: UInt64)? {
-        switch scope {
-        case .receipt(let span):
-            guard let from = span.from ?? WorkspaceScoping.previousCheckpoint(before: span.to, store: store, computer: computerId) else { return nil }
-            return (from, span.to)
-        case .live:
-            guard let pair = LiveDiffPair.latest(in: order) else { return nil }
-            return (pair.from, pair.to)
-        }
     }
 
     // MARK: Recorded facts
@@ -901,44 +878,5 @@ struct DiffUnavailableCard: View {
     nonisolated static func text(_ reason: String?) -> String {
         let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return reason.isEmpty ? "File diffs between checkpoints are not supported by this engine build yet." : reason
-    }
-}
-
-// MARK: - Live pair
-
-/// The two checkpoints the Live diff compares. `from` comes strictly before `to` in the order
-/// they were saved, so a reversed or empty pair cannot be built.
-struct LiveDiffPair: Equatable {
-    let from: UInt64
-    let to: UInt64
-
-    /// The checkpoints a pair can name, oldest first: the one the computer was forked from, which
-    /// can only be `from`, then the computer's own.
-    struct Order: Equatable {
-        let base: UInt64?
-        let checkpoints: [UInt64]
-
-        init(base: UInt64?, checkpoints: [UInt64]) {
-            self.checkpoints = checkpoints
-            self.base = base.flatMap { checkpoints.contains($0) ? nil : $0 }
-        }
-
-        var ids: [UInt64] { (base.map { [$0] } ?? []) + checkpoints }
-
-        func index(of id: UInt64) -> Int? { ids.firstIndex(of: id) }
-    }
-
-    /// `nil` unless both are in `order` and `from` comes before `to`.
-    init?(from: UInt64, to: UInt64, in order: Order) {
-        guard let fromIndex = order.index(of: from), let toIndex = order.index(of: to), fromIndex < toIndex else { return nil }
-        self.from = from
-        self.to = to
-    }
-
-    /// The last checkpoint and the one before it; `nil` when `order` holds fewer than two.
-    static func latest(in order: Order) -> LiveDiffPair? {
-        let ends = order.ids.suffix(2)
-        guard ends.count == 2, let from = ends.first, let to = ends.last else { return nil }
-        return LiveDiffPair(from: from, to: to, in: order)
     }
 }
