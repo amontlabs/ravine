@@ -96,14 +96,14 @@ pub const Upstream = struct {
 };
 
 /// What Ravine said to one lookup, for the record.
-pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malformed, placeholder, denied };
+pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malformed, placeholder };
 
 /// What the resolver tells whoever keeps the record.
 pub const Facts = struct {
     ptr: *anyopaque,
     lookupFn: *const fn (ptr: *anyopaque, name: []const u8, qtype: u16, outcome: Outcome) void,
-    /// Optional atomic callback for `.denied` with rule metadata from the same policy lock.
-    deniedFn: ?*const fn (ptr: *anyopaque, name: []const u8, qtype: u16, rule: []const u8, reason: []const u8, version: u64) void = null,
+    /// A name a deny rule names, with the rule's id and reason and the version it is in.
+    deniedFn: *const fn (ptr: *anyopaque, name: []const u8, qtype: u16, rule: []const u8, reason: []const u8, version: u64) void,
     /// The first lookup of a name: the earliest sign of a host seen for the first time.
     firstSeenFn: *const fn (ptr: *anyopaque, name: []const u8) void,
 };
@@ -111,9 +111,8 @@ pub const Facts = struct {
 /// The policy the resolver answers by: the one in force when each lookup is answered.
 pub const Policy = struct {
     ptr: *anyopaque,
-    lookupFn: *const fn (ptr: *anyopaque, name: []const u8) Lookup,
-    /// Optional atomic lookup returning rule id/reason/version for `.denied`.
-    lookupRuleFn: ?*const fn (ptr: *anyopaque, name: []const u8, text: *policy.RuleText) policy.Registry.LookupWithRule = null,
+    /// The verdict and the rule it names come from one policy (`policy.lookupAndRule`).
+    lookupFn: *const fn (ptr: *anyopaque, name: []const u8, text: *policy.RuleText) policy.LookupAndRule,
 };
 
 // ---- Names -----------------------------------------------------------------------------------
@@ -938,44 +937,26 @@ pub const Resolver = struct {
         }
         // A closed computer looks nothing up, a name inside or not.
         var rule_text: policy.RuleText = undefined;
-        var denied_rule: []const u8 = "";
-        var denied_reason: []const u8 = "";
-        var denied_version: u64 = 0;
-        const looked: Lookup = if (r.policy.lookupRuleFn) |f| blk: {
-            const res = f(r.policy.ptr, name, &rule_text);
-            denied_rule = res.rule;
-            denied_reason = rule_text.reasonText();
-            denied_version = res.version;
-            break :blk res.how;
-        } else r.policy.lookupFn(r.policy.ptr, name);
-        const verdict: Lookup = switch (looked) {
+        const looked = r.policy.lookupFn(r.policy.ptr, name, &rule_text);
+        switch (looked.how) {
             .refuse => {
                 r.fact(name, q.qtype, .refused);
                 return .{ .answered = local(&q, rcode_refused, out) };
             },
             // A host a deny rule names: no such name, and the record says which rule.
             .denied => {
-                if (r.facts) |f| {
-                    if (f.deniedFn) |df| {
-                        df(f.ptr, name, q.qtype, denied_rule, denied_reason, denied_version);
-                    } else {
-                        f.lookupFn(f.ptr, name, q.qtype, .denied);
-                    }
-                }
+                if (r.facts) |f| f.deniedFn(f.ptr, name, q.qtype, looked.rule, rule_text.reasonText(), looked.version);
                 return .{ .answered = local(&q, rcode_nxdomain, out) };
             },
-            .not_found => .not_found,
-            .forward => .forward,
-            .listed => .listed,
-            .placeholder => .placeholder,
-        };
+            .not_found, .forward, .listed, .placeholder => {},
+        }
         if (q.qclass != class_in or q.qtype == type_axfr or q.qtype == type_ixfr) {
             r.fact(name, q.qtype, .refused);
             return .{ .answered = local(&q, rcode_refused, out) };
         }
         // Names inside, and reverse lookups of addresses inside, are answered here in every mode;
         // in a limited computer, every name not on its lists.
-        const not_listed = switch (verdict) {
+        const not_listed = switch (looked.how) {
             .not_found => true,
             .refuse, .forward, .listed, .placeholder, .denied => false,
         };
@@ -985,7 +966,7 @@ pub const Resolver = struct {
         }
         // A name not on the list, while the computer asks on unlisted hosts: a placeholder of
         // Ravine's own, and nothing asked of any other server.
-        switch (verdict) {
+        switch (looked.how) {
             .placeholder => {
                 const reverse = std.ascii.endsWithIgnoreCase(name, ".arpa");
                 const table = if (reverse) null else r.placeholders orelse null;
@@ -1014,7 +995,7 @@ pub const Resolver = struct {
         }
         var canonical: [255 + 4]u8 = undefined;
         var canonical_len: usize = 0;
-        switch (verdict) {
+        switch (looked.how) {
             .listed => {
                 if (!isStandardType(q.qtype)) {
                     r.fact(name, q.qtype, .empty);
@@ -1717,9 +1698,9 @@ const TestPolicy = struct {
     fn deinit(p: *TestPolicy) void {
         p.cfg.deinit();
     }
-    fn lookup(ptr: *anyopaque, name: []const u8) Lookup {
+    fn lookup(ptr: *anyopaque, name: []const u8, text: *policy.RuleText) policy.LookupAndRule {
         const p: *TestPolicy = @ptrCast(@alignCast(ptr));
-        return policy.lookupBy(&p.cfg, name);
+        return policy.lookupAndRule(&p.cfg, name, text);
     }
     fn of(p: *TestPolicy) Policy {
         return .{ .ptr = p, .lookupFn = lookup };
@@ -1736,6 +1717,10 @@ const TestFacts = struct {
         const f: *TestFacts = @ptrCast(@alignCast(ptr));
         f.lookups += 1;
     }
+    fn denied(ptr: *anyopaque, _: []const u8, _: u16, _: []const u8, _: []const u8, _: u64) void {
+        const f: *TestFacts = @ptrCast(@alignCast(ptr));
+        f.lookups += 1;
+    }
     fn seen(ptr: *anyopaque, name: []const u8) void {
         const f: *TestFacts = @ptrCast(@alignCast(ptr));
         f.first_seen += 1;
@@ -1743,7 +1728,7 @@ const TestFacts = struct {
         f.last_len = name.len;
     }
     fn of(f: *TestFacts) Facts {
-        return .{ .ptr = f, .lookupFn = lookup, .firstSeenFn = seen };
+        return .{ .ptr = f, .lookupFn = lookup, .deniedFn = denied, .firstSeenFn = seen };
     }
 };
 

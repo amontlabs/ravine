@@ -110,14 +110,6 @@ pub fn verdictOf(p: *const Config, f: rules.Facts, later: bool) rules.Verdict {
     return rules.decideFiltered(rulesMode(p.mode), p.allow, p.ask_unlisted, p.rules, f, later);
 }
 
-/// The id of the rule a verdict names; empty when no rule the engine issued decided it.
-pub fn ruleIdOf(p: *const Config, v: rules.Verdict) []const u8 {
-    return switch (v.by) {
-        .rule => |i| if (i < p.rules.len) p.rules[i].id else "",
-        .list, .open, .ask_unlisted, .closed, .none => "",
-    };
-}
-
 /// A rule's id and reason, copied out of the policy that holds them.
 pub const RuleText = struct {
     id: [rules.id_max]u8,
@@ -266,6 +258,20 @@ pub fn lookupBy(p: *const Config, name: []const u8) Lookup {
         else
             .not_found,
     };
+}
+
+/// What a policy does with a lookup, its rule version, and the id of the rule that denies the
+/// name, empty for none.
+pub const LookupAndRule = struct { how: Lookup, version: u64, rule: []const u8 };
+
+/// `lookupBy`, with the rule that denies the name copied into `text`.
+pub fn lookupAndRule(p: *const Config, name: []const u8, text: *RuleText) LookupAndRule {
+    const how = lookupBy(p, name);
+    const by: ?usize = switch (how) {
+        .denied => verdictOf(p, .{ .host = name }, false).rule(),
+        .refuse, .not_found, .forward, .listed, .placeholder => null,
+    };
+    return .{ .how = how, .version = p.rule_version, .rule = text.setFrom(if (by) |i| &p.rules[i] else null) };
 }
 
 /// A secret a connection holds the value of: its name, and a digest of what it swaps by, to
@@ -569,14 +575,10 @@ pub const Registry = struct {
         e.refused_version = r.policy.rule_version;
         switch (e.decision) {
             .refuse => |why| if (std.mem.eql(u8, why, "denied-by-rule") and e.ask.host.len > 0) {
-                const v = verdictOf(r.policy, .{ .host = e.ask.host }, false);
-                switch (v.by) {
-                    .rule => |i| if (i < r.policy.rules.len) {
-                        const id = r.policy.rules[i].id;
-                        e.refused_rule_len = @intCast(@min(id.len, e.refused_rule_buf.len));
-                        @memcpy(e.refused_rule_buf[0..e.refused_rule_len], id[0..e.refused_rule_len]);
-                    },
-                    .list, .open, .ask_unlisted, .closed, .none => {},
+                if (verdictOf(r.policy, .{ .host = e.ask.host }, false).rule()) |i| {
+                    const id = r.policy.rules[i].id;
+                    e.refused_rule_len = @intCast(id.len);
+                    @memcpy(e.refused_rule_buf[0..id.len], id);
                 }
             },
             .pass, .read, .hold => {},
@@ -719,7 +721,9 @@ pub const Registry = struct {
         reads_body: bool,
     };
 
-    /// Combined single-lock check of `serviceHeadVerdict` and `serviceReadsBody`.
+    /// What the method and path alone say of a call to the service on `port`, both under one
+    /// policy: the deny they give it whatever its body, with the rule that gave it copied into
+    /// `text`, and whether the rules read its body (`rules.decideServiceHeadInfo`).
     pub fn serviceHeadCheck(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ServiceHeadCheck {
         r.lock();
         defer r.unlock();
@@ -730,18 +734,15 @@ pub const Registry = struct {
         };
     }
 
+    /// The deny of `serviceHeadCheck` alone.
     pub fn serviceHeadVerdict(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ?ServiceHeadDenied {
         return r.serviceHeadCheck(port, method, path, overridden, text).denied;
     }
 
-    pub fn serviceReadsBody(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden) bool {
-        var text: RuleText = undefined;
-        return r.serviceHeadCheck(port, method, path, overridden, &text).reads_body;
-    }
-
+    /// Copies the text of rule `which` of the policy in force into `text`. Returns its id, empty
+    /// for none. Called with the lock held.
     fn ruleText(r: *Registry, which: ?usize, text: *RuleText) []const u8 {
-        const ptr: ?*const rules.Rule = if (which) |i| if (i < r.policy.rules.len) &r.policy.rules[i] else null else null;
-        return text.setFrom(ptr);
+        return text.setFrom(if (which) |i| &r.policy.rules[i] else null);
     }
 
     /// The keys of a call's body the service rules in force on `port` name, each once, copied
@@ -787,11 +788,7 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         const v = verdictOf(r.policy, f, later);
-        const which: ?usize = switch (v.by) {
-            .rule => |i| i,
-            .list, .open, .ask_unlisted, .closed, .none => null,
-        };
-        return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(which, text) };
+        return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(v.rule(), text) };
     }
 
     /// The verdict of the tool rules in force on a limited computer's model call to `host` that
@@ -805,17 +802,6 @@ pub const Registry = struct {
         return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(v.rule, text) };
     }
 
-    /// Whether `host` is listed by the policy in force: an open computer lists every host.
-    pub fn listedNow(r: *Registry, host: []const u8) bool {
-        r.lock();
-        defer r.unlock();
-        return switch (r.policy.mode) {
-            .open => !rules.hostDenied(r.policy.rules, host),
-            .limited => rules.listed(r.policy.allow, r.policy.rules, host),
-            .closed => false,
-        };
-    }
-
     /// The hold limit and the limit on a released request's wait for its address, in force.
     pub fn limits(r: *Registry) struct { hold_ms: u32, resolve_ms: u32 } {
         r.lock();
@@ -823,31 +809,11 @@ pub const Registry = struct {
         return .{ .hold_ms = r.policy.hold_limit_ms, .resolve_ms = r.policy.resolve_limit_ms };
     }
 
-    /// What the policy in force does with a lookup of `name` (`lookupBy`).
-    pub fn lookup(r: *Registry, name: []const u8) Lookup {
+    /// What the policy in force does with a lookup of `name` (`lookupAndRule`).
+    pub fn lookup(r: *Registry, name: []const u8, text: *RuleText) LookupAndRule {
         r.lock();
         defer r.unlock();
-        return lookupBy(r.policy, name);
-    }
-
-    pub const LookupWithRule = struct { how: Lookup, version: u64, rule: []const u8 };
-
-    /// Atomic lookup verdict + rule id/version under one lock (avoids stale re-query race).
-    pub fn lookupWithRule(r: *Registry, name: []const u8, text: *RuleText) LookupWithRule {
-        r.lock();
-        defer r.unlock();
-        const how = lookupBy(r.policy, name);
-        const which: ?usize = switch (how) {
-            .denied => blk: {
-                const v = verdictOf(r.policy, .{ .host = name }, false);
-                break :blk switch (v.by) {
-                    .rule => |i| i,
-                    .list, .open, .ask_unlisted, .closed, .none => null,
-                };
-            },
-            .refuse, .not_found, .forward, .listed, .placeholder => null,
-        };
-        return .{ .how = how, .version = r.policy.rule_version, .rule = r.ruleText(which, text) };
+        return lookupAndRule(r.policy, name, text);
     }
 
     /// The network setting of the policy in force.

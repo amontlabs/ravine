@@ -646,7 +646,7 @@ pub const Shared = struct {
     /// answered to the record. It holds `self`, which must outlive it.
     pub fn resolver(self: *Shared) dns.Resolver {
         return .{
-            .policy = .{ .ptr = self, .lookupFn = lookupName, .lookupRuleFn = lookupNameWithRule },
+            .policy = .{ .ptr = self, .lookupFn = lookupName },
             .upstream = self.upstream,
             .cache = &self.resolved,
             .placeholders = &self.placeholders,
@@ -654,14 +654,9 @@ pub const Shared = struct {
         };
     }
 
-    fn lookupName(ptr: *anyopaque, name: []const u8) dns.Lookup {
+    fn lookupName(ptr: *anyopaque, name: []const u8, text: *policy.RuleText) policy.LookupAndRule {
         const self: *Shared = @ptrCast(@alignCast(ptr));
-        return self.policies.registry.lookup(name);
-    }
-
-    fn lookupNameWithRule(ptr: *anyopaque, name: []const u8, text: *policy.RuleText) policy.Registry.LookupWithRule {
-        const self: *Shared = @ptrCast(@alignCast(ptr));
-        return self.policies.registry.lookupWithRule(name, text);
+        return self.policies.registry.lookup(name, text);
     }
 
     fn deniedLookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, rule: []const u8, reason: []const u8, version: u64) void {
@@ -675,17 +670,8 @@ pub const Shared = struct {
 
     fn lookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, outcome: dns.Outcome) void {
         const self: *Shared = @ptrCast(@alignCast(ptr));
-        switch (outcome) {
-            .denied => {
-                var rule_text: policy.RuleText = undefined;
-                const got = self.policies.registry.verdict(.{ .host = name }, false, &rule_text);
-                deniedLookupFact(ptr, name, qtype, got.rule, rule_text.reasonText(), got.version);
-            },
-            .refused, .not_found, .empty, .forwarded, .failed, .malformed, .placeholder => {
-                var esc_buf: [600]u8 = undefined;
-                self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, @tagName(outcome) });
-            },
-        }
+        var esc_buf: [600]u8 = undefined;
+        self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, @tagName(outcome) });
     }
 
     fn firstSeenFact(ptr: *anyopaque, name: []const u8) void {
@@ -5335,8 +5321,11 @@ test "two requests with the same amz-sdk-invocation-id and other bodies are two 
 test "a lookup of a host a deny rule names is recorded with that rule and its words" {
     const h = try Harness.create(ruledPolicy("3", ",\"rules\":[{\"id\":\"no-noise\",\"action\":\"deny\",\"host\":\"noisy.example\",\"reason\":\"too chatty\"}]"), null);
     defer h.destroy();
-    try testing.expectEqual(dns.Lookup.denied, Shared.lookupName(h.shared, "noisy.example"));
-    Shared.lookupFact(h.shared, "noisy.example", dns.type_a, .denied);
+    // The header, the question's name, its type A and its class.
+    const query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" ++ "\x05noisy\x07example\x00" ++ "\x00\x01\x00\x01";
+    var resolver = h.shared.resolver();
+    var out: [dns.message_max]u8 = undefined;
+    _ = resolver.answer(query, false, &out) orelse return error.NoAnswer;
     try testing.expect(std.mem.find(u8, try h.lines(), "\"answer\":\"denied\",\"rule\":\"no-noise\",\"reason\":\"too chatty\",\"rule_version\":3") != null);
 }
 

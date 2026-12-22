@@ -321,6 +321,14 @@ pub const Verdict = struct {
     action: ?Action,
     by: By,
 
+    /// The place of the rule that decided among those decided by; null when none of them did.
+    pub fn rule(v: Verdict) ?usize {
+        return switch (v.by) {
+            .rule => |i| i,
+            .list, .open, .ask_unlisted, .closed, .none => null,
+        };
+    }
+
     /// Whether the request goes on: allowed by a rule.
     pub fn allows(v: Verdict) bool {
         return if (v.action) |a| a.allows() else false;
