@@ -1859,3 +1859,35 @@ test "the engine hears that a hold ended once the last copy that waited is gone"
     t.endAll();
     try testing.expectEqual(@as(usize, 2), ended);
 }
+
+test "every yes used up while the disk took nothing is written as soon as its own line can be, whatever the others need" {
+    var dir: TmpDir = .{};
+    try dir.make("owed");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const carried = request("a.example", "x");
+    const held = request("b.example", "x");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        var w: Waiter = undefined;
+        _ = try releasedBy(&t, &w, &carried);
+        var other: Waiter = .{ .fp = held };
+        try testing.expectEqual(hold.Admitted.parked, try t.admit(&other, .hold));
+        t.faults.disk = .dead;
+        for ([_]Fingerprint{ carried, held }) |f| {
+            try testing.expectEqual(Table.Applied.applied, try t.answer(.{ .key = f.key, .gen = 1, .answer = .deny, .version = 1 }));
+        }
+        // The disk takes writes over what is there, and nothing more: the first Deny has a line to
+        // write over, the second has none.
+        t.faults.disk = .full;
+        t.applyVersion(2);
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 2, dir.path);
+    defer t.deinit();
+    try testing.expect(t.spentYes(carried.key, 1));
+    var again: Waiter = .{ .fp = carried };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&again, .hold));
+    t.endAll();
+}

@@ -850,11 +850,13 @@ pub const Table = struct {
         return false;
     }
 
-    /// Writes down the yeses spent while the disk took no write, as many as it takes now.
+    /// Writes down the yeses spent while the disk took no write, each that it takes now: a full disk
+    /// takes one with a line to write over, and not one that needs a line of its own.
     fn settleOwed(t: *Table) void {
-        while (t.owed.getLastOrNull()) |sp| {
-            if (!t.writeSpent(sp.key, sp.gen)) return;
-            _ = t.owed.pop();
+        var i: usize = 0;
+        while (i < t.owed.items.len) {
+            const sp = t.owed.items[i];
+            if (t.writeSpent(sp.key, sp.gen)) _ = t.owed.orderedRemove(i) else i += 1;
         }
     }
 
