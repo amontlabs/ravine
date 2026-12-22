@@ -87,7 +87,7 @@ fn World(comptime planted: match.Planted) type {
             try self.lostOne(.act);
         }
 
-        fn commit(self: *Self, tid: types.Tid, facts: []const FileFact) !u32 {
+        fn commit(self: *Self, tid: types.Tid, facts: []const FileFact) !u64 {
             const first = self.m.nextFact();
             try self.m.commit(self.m.count(), tid, self.n, self.line, facts);
             try self.m.delivered(self.m.count(), tid);
@@ -97,7 +97,7 @@ fn World(comptime planted: match.Planted) type {
         }
 
         /// A commit the disk source read the time of, in nanoseconds of the guest's clock.
-        fn commitAt(self: *Self, tid: types.Tid, time: u64, facts: []const FileFact) !u32 {
+        fn commitAt(self: *Self, tid: types.Tid, time: u64, facts: []const FileFact) !u64 {
             const first = self.m.nextFact();
             try self.m.commitTimed(self.m.count(), tid, time, self.n, self.line, facts);
             try self.m.delivered(self.m.count(), tid);
@@ -106,7 +106,7 @@ fn World(comptime planted: match.Planted) type {
             return first;
         }
 
-        fn conn(self: *Self, c: types.Connection) !u32 {
+        fn conn(self: *Self, c: types.Connection) !u64 {
             const first = self.m.nextFact();
             try self.m.connection(self.m.count(), self.n, self.line, c);
             self.line += 1;
@@ -119,7 +119,7 @@ fn World(comptime planted: match.Planted) type {
             var at = self.m.untaken();
             while (self.m.next(&at)) |said| switch (said) {
                 .fact => |f| {
-                    try testing.expectEqual(tally.facts, f.index);
+                    try testing.expectEqual(@as(u64, tally.facts), f.index);
                     tally.facts += 1;
                     switch (f.opinion) {
                         .matched => |r| if (r == run_a) {
@@ -146,7 +146,7 @@ fn World(comptime planted: match.Planted) type {
             try self.m.letGo();
         }
 
-        fn expect(self: *Self, fact: u32, want: FactOpinion) !void {
+        fn expect(self: *Self, fact: u64, want: FactOpinion) !void {
             const got = self.m.ofFact(fact) orelse {
                 std.debug.print("fact {d}: not matched yet, wanted {any}\n", .{ fact, want });
                 return error.TestExpectedEqual;
@@ -875,6 +875,45 @@ test "reports that stay open for good fill the table: room is made, and no hones
     try testing.expectEqual(tally.facts, tally.of_a);
 }
 
+test "room is made with writes whose minute is over, never with one whose data can still land" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    // B's writes never land, and fill the table. A writes one file, and its data lands 30 s and
+    // 300 commits later: more than any count of commits would allow.
+    const each = types.limits.reports / 1500;
+    const key: FileKey = .{ .dev = root_dev, .ino = 7, .gen = 1 };
+    var most: u32 = 0;
+    for (1..1501) |t| {
+        const tid: types.Tid = @intCast(t);
+        for (0..each) |i| try w.rep(200, write(.{ .dev = root_dev, .ino = 1 << 32 | (t * each + i), .gen = 1 }, tid));
+        if (t == 1120) try w.rep(100, write(key, tid));
+        const lands: []const FileFact = if (t == 1420) &.{wfact(key, 5000)} else &.{};
+        _ = try w.commitAt(tid, @as(u64, t) * second / 10, lands);
+        most = @max(most, w.m.report_live);
+        try w.take(&tally);
+    }
+    try testing.expectEqual(@as(u32, 1), tally.facts);
+    try testing.expectEqual(@as(u32, 1), tally.of_a);
+    // Room was made while its data was still to land.
+    try testing.expect(most > types.limits.reports / 4 * 3 and w.m.report_live < most);
+}
+
+test "a write's reach ends at the first of its file's syncs after it, however many there are" {
+    var w = try W.init();
+    defer w.deinit();
+    // Two writes, one before 40 syncs and one between the last two, which made commits 21 to 60.
+    try w.rep(100, write(notes, 20));
+    for (0..40) |i| {
+        if (i == 39) try w.rep(200, write(notes, 59));
+        try w.rep(100, .{ .sync = .{ .file = notes, .next_tid = @intCast(21 + i), .head = w.n } });
+    }
+    for (20..60) |t| _ = try w.commit(@intCast(t), &.{});
+    // A's was on the disk by 21: what lands in 60 is B's alone.
+    const f = try w.commit(60, &.{wfact(notes, 5000)});
+    try w.expect(f, .{ .matched = run_b });
+}
+
 test "more open reports than the table holds: the oldest go, and what they could have said is a gap" {
     var w = try W.init();
     defer w.deinit();
@@ -941,16 +980,16 @@ test "making, linking, renaming and removing a file accounts for what each leave
     try w.expect(made + 2, .{ .unattributed = .no_key });
     try w.rep(100, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = b } });
     const linked = try w.commit(21, &.{ .{ .op = .link, .file = key, .mode = 0o644, .entry = b }, inodeChange(key, .{}, 0), inodeChange(other, .{ .mtime = true, .size = true }, 8192) });
-    for (0..3) |i| try w.expect(linked + @as(u32, @intCast(i)), .{ .matched = run_a });
+    for (0..3) |i| try w.expect(linked + i, .{ .matched = run_a });
     // A rename changes both directories.
     try w.rep(100, .{ .name = .{ .op = .rename, .file = key, .tid = 22, .entry = c, .old = a } });
     const moved = try w.commit(22, &.{ .{ .op = .link, .file = key, .mode = 0o644, .entry = c }, .{ .op = .unlink, .file = key, .entry = a }, inodeChange(key, .{}, 0), inodeChange(dir, .{ .mtime = true }, 4096), inodeChange(other, .{ .mtime = true }, 8192) });
-    for (0..5) |i| try w.expect(moved + @as(u32, @intCast(i)), .{ .matched = run_a });
+    for (0..5) |i| try w.expect(moved + i, .{ .matched = run_a });
     // Its last names removed, its inode is freed.
     try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 23, .entry = b } });
     try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 23, .entry = c } });
     const gone = try w.commit(23, &.{ .{ .op = .unlink, .file = key, .entry = b }, .{ .op = .unlink, .file = key, .entry = c }, inodeChange(key, .{ .size = true, .mtime = true }, 0), inodeChange(other, .{ .mtime = true }, 8192) });
-    for (0..4) |i| try w.expect(gone + @as(u32, @intCast(i)), .{ .matched = run_a });
+    for (0..4) |i| try w.expect(gone + i, .{ .matched = run_a });
 }
 
 test "an owner, a time or an attribute set accounts for the inode's change" {

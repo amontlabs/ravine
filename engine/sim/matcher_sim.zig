@@ -1217,7 +1217,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             _ = try self.once.decide();
             for (0..self.given_len) |i| {
                 const a = self.taken[i];
-                const b = self.once.ofFact(@intCast(i));
+                const b = self.once.ofFact(i);
                 const same = if (a) |x| (if (b) |y| x.eql(y) else false) else b == null;
                 // With no room for all of it, what is not known is a gap: never another opinion.
                 const less = is_tight and a != null and a.?.eql(.{ .unattributed = .gap });

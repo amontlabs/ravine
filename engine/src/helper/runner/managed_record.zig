@@ -1607,16 +1607,17 @@ pub const Opinions = struct {
         };
     }
 
+    /// An index past 32 bits goes on from 0: readers take 32, and the line names the fact.
     fn line(o: *const Opinions, buf: []u8, said: matcher_mod.Said, link: ?*Link) ?[]const u8 {
         return switch (said) {
             .fact => |f| {
                 const s: Stream = if (f.disk) .disk_tap else .boundary;
-                return opinionLine(buf, o.process, f.index, if (link) |l| l.lineOf(s, f.line) else .{ .count = null, .n = f.line }, s, f.opinion);
+                return opinionLine(buf, o.process, @truncate(f.index), if (link) |l| l.lineOf(s, f.line) else .{ .count = null, .n = f.line }, s, f.opinion);
             },
             .report => |r| {
                 // A helper with no record names the report by the matcher's count and number.
                 const at: ?Numbered.Line = if (link) |l| l.lineOf(.kernel_ring, r.line) else .{ .count = r.count, .n = r.n };
-                return reportOpinionLine(buf, o.process, r.index, at, r.opinion);
+                return reportOpinionLine(buf, o.process, @truncate(r.index), at, r.opinion);
             },
         };
     }

@@ -2427,7 +2427,7 @@ fn caseDiskCommitDrainsRings(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, changed(22, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1), m.nextReport());
+    try testing.expectEqual(@as(u64, 1), m.nextReport());
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
     try run.stop();
@@ -2571,7 +2571,7 @@ fn caseBurstOfRingRecords(slot: usize) !void {
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1500), m.nextReport());
+    try testing.expectEqual(@as(u64, 1500), m.nextReport());
     try run.stop();
 }
 
@@ -2631,7 +2631,7 @@ test "the guest's last reports are read though libkrun unmaps the rings as its l
         if (n == 5 or waited_us >= 2_000_000) break n;
         waited_us += backoffUs(&step_us, 5_000);
     };
-    try testing.expectEqual(@as(u32, 5), got);
+    try testing.expectEqual(@as(u64, 5), got);
     try run.finish();
 }
 
@@ -3060,7 +3060,7 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, changed(24, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1), m.nextFact());
+    try testing.expectEqual(@as(u64, 1), m.nextFact());
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":2,") != null);
     try run.stop();

@@ -176,7 +176,7 @@ const Kept = struct {
     n: Number,
     line: u64,
     /// The report's place among all the reports given.
-    index: u32,
+    index: u64,
     count: Count,
     author: Author,
     /// The first commit let go, from its transaction on, that ended its account; for a raw write,
@@ -286,7 +286,7 @@ pub const KeptFact = struct {
     line: u64,
     lines: u32 = 1,
     /// Its place among all the facts given.
-    index: u32 = 0,
+    index: u64 = 0,
     count: Count,
     mark: Number = unmarked,
     /// Its commit; 0 for a connection, and for data written in place until a commit follows.
@@ -385,12 +385,32 @@ const Summary = struct {
 /// An opinion written and not taken yet.
 pub const Said = union(enum) {
     /// `disk`: the line is one of the disk source's, else one of the boundary's.
-    fact: struct { index: u32, line: u64, disk: bool, opinion: FactOpinion },
-    report: struct { index: u32, count: Count, n: Number, line: u64, opinion: ReportOpinion },
+    fact: struct { index: u64, line: u64, disk: bool, opinion: FactOpinion },
+    report: struct { index: u64, count: Count, n: Number, line: u64, opinion: ReportOpinion },
 };
 
 /// Where a taker of opinions stands: `took` marks everything before it.
 pub const Cursor = struct { fact: u32, line: u32, report: u32 };
+
+/// The syncs of one file reported below a number, and what was last asked of its facts: a file
+/// can have thousands of open writes (a log beside a database that syncs), and each asks the same.
+const SyncList = struct {
+    round: u64 = 0,
+    count: Count = 0,
+    key: FileKey = undefined,
+    below: Number = 0,
+    len: u8 = 0,
+    /// It has more than are listed.
+    more: bool = false,
+    /// One of them has no opinion yet.
+    open: bool = false,
+    heads: [32]Number = undefined,
+    nexts: [32]Tid = undefined,
+};
+
+/// What accounted for the last fact decided: another of the same file and commit that says the
+/// same has the same answer.
+const Answered = struct { round: u64, count: Count, key: FileKey, commit: Tid, mark: Number, op: types.FileOp, what: types.What, is: @FieldType(HeldFile, "is"), sum: Summary };
 
 const report_buckets = 32768;
 const dir_buckets = 16384;
@@ -426,7 +446,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         tids: [size.reports]Tid,
         said: [size.reports]ReportOpinion,
         report_len: u32,
-        report_next: u32,
+        report_next: u64,
         /// Reports neither gone nor free.
         report_live: u32,
         /// The first report whose own opinion may still be open, and the first not taken.
@@ -443,7 +463,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         // of the table, the last first.
         facts: [size.facts]KeptFact,
         fact_len: u32,
-        fact_next: u32,
+        fact_next: u64,
         decided: u32,
         taken_facts: u32,
         taken_lines: u32,
@@ -472,6 +492,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         latest: ?struct { count: Count, n: Number, author: Author },
         /// The folds one decision asked for, kept while nothing they read can change.
         folds: [64]struct { round: u64, count: Count, key: FileKey, tid: Tid, below: Number, fold: Fold },
+        syncs: [16]SyncList,
+        answered: ?Answered,
         round: u64,
         /// Something a report's opinion can hang on changed since reports were last settled.
         unsettled: bool,
@@ -485,7 +507,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// a table takes memory only as far as it was ever filled.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 46);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 48);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
@@ -520,6 +542,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             @memset(&self.forgotten, .{});
             self.latest = null;
             for (&self.folds) |*f| f.round = 0;
+            for (&self.syncs) |*s| s.* = .{};
+            self.answered = null;
             self.round = 1;
             self.unsettled = false;
             self.current = 0;
@@ -533,11 +557,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         /// The place the next fact, and the next report, takes among all those given.
-        pub fn nextFact(self: *const Self) u32 {
+        pub fn nextFact(self: *const Self) u64 {
             return self.fact_next;
         }
 
-        pub fn nextReport(self: *const Self) u32 {
+        pub fn nextReport(self: *const Self) u64 {
             return self.report_next;
         }
 
@@ -548,9 +572,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// The opinion of the fact at `index` among all those given: null while it is not matched
         /// yet, or once it was let go.
-        pub fn ofFact(self: *const Self, index: u32) ?FactOpinion {
+        pub fn ofFact(self: *const Self, index: u64) ?FactOpinion {
             const at = std.sort.partitionPoint(KeptFact, self.facts[0..self.fact_len], index, struct {
-                fn before(i: u32, f: KeptFact) bool {
+                fn before(i: u64, f: KeptFact) bool {
                     return f.index + f.lines <= i;
                 }
             }.before);
@@ -558,9 +582,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return self.facts[at].opinion;
         }
 
-        pub fn ofReport(self: *const Self, index: u32) ?ReportOpinion {
+        pub fn ofReport(self: *const Self, index: u64) ?ReportOpinion {
             const at = std.sort.partitionPoint(Kept, self.kept[0..self.report_len], index, struct {
-                fn before(i: u32, r: Kept) bool {
+                fn before(i: u64, r: Kept) bool {
                     return r.index < i;
                 }
             }.before);
@@ -814,6 +838,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (f.content_at > 0 and f.content_at >= tid - 1) k.content_at = tid - 1;
             };
             if (tid > s) return;
+            // The time of a commit let go is not after the first kept.
+            if (class == .write) k.body.write.time = self.timeOf(k.count, tid) orelse if (self.commit_len > 0) self.commits[0].time else null;
             switch (class) {
                 .name, .attribute => {
                     opinion.* = .{ .none = .nothing_to_compare };
@@ -1370,6 +1396,18 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (!h.is.own and !sum.any and self.forgotten[f.count].blocks) sum.gap = true;
                 return;
             };
+            const alone = self.raw_len == 0;
+            if (alone) if (self.answered) |*a| {
+                const same = a.round == self.round and a.count == f.count and a.key.eql(key) and a.commit == c and a.mark == f.mark and a.op == h.op;
+                if (same and @as(u8, @bitCast(a.what)) == @as(u8, @bitCast(h.what)) and @as(u8, @bitCast(a.is)) == @as(u8, @bitCast(h.is))) {
+                    sum.* = a.sum;
+                    return;
+                }
+            };
+            defer if (alone) {
+                self.answered = .{ .round = self.round, .count = f.count, .key = key, .commit = c, .mark = f.mark, .op = h.op, .what = h.what, .is = h.is, .sum = sum.* };
+            };
+            const ended = self.endedBefore(f.count, key, c);
             const data = h.is.content and !f.raw_only and !h.is.truncate;
             const is_attr = h.op == .change and (h.what.mode or h.what.size);
             const c_time = self.timeOf(f.count, c);
@@ -1383,7 +1421,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         if (tid == c and h.is.name) {
                             try self.accountFolded(sum, j, f.mark);
                         } else if (creates(nm.op) and data and tid <= c and c - tid <= create_window) {
-                            if (try self.reaches(i, j)) try self.accountFolded(sum, j, f.mark);
+                            if (self.reaches(j, c, ended)) try self.accountFolded(sum, j, f.mark);
                         }
                     },
                     .setattr => if (tid == c and is_attr) try self.accountFolded(sum, j, f.mark),
@@ -1392,7 +1430,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         // Data lands at a writeback from the write's transaction on, never before,
                         // and only its first landing is the write's: up to the transaction a sync
                         // of the file after it made commit, and without one within the window.
-                        if (data and tid <= c and self.landsHere(i, j, c_time) and try self.reaches(i, j)) {
+                        if (data and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time)) {
                             self.accountWrite(sum, j);
                             continue;
                         }
@@ -1412,12 +1450,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
             }
-            if (!sum.any and !sum.gap and h.op == .change and !h.what.mode) try self.accountsEffect(i, sum, c_time);
+            if (!sum.any and !sum.gap and h.op == .change and !h.what.mode) try self.accountsEffect(i, sum, c_time, ended);
         }
 
         /// The change of an inode that nothing above accounts for, as an effect of another act of
         /// its commit.
-        fn accountsEffect(self: *Self, i: u32, sum: *Summary, c_time: ?u64) Error!void {
+        fn accountsEffect(self: *Self, i: u32, sum: *Summary, c_time: ?u64, ended: ?Tid) Error!void {
             const f = &self.facts[i];
             const h = &f.body.file;
             const key = h.file.?;
@@ -1441,7 +1479,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         remover = .{ .author = r.author, .n = r.n };
                     },
                     .setattr => if (tid == c and timed) try self.accountFolded(sum, j, f.mark),
-                    .write => if (landing and tid <= c and self.landsHere(i, j, c_time) and try self.reaches(i, j)) self.accountWrite(sum, j),
+                    .write => if (landing and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time)) self.accountWrite(sum, j),
                     .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
             }
@@ -1533,40 +1571,63 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn syncReach(self: *Self, j: u32, below: Number) ?Tid {
             const w = &self.kept[j];
             const key = w.body.write.file;
+            const list = self.syncsOf(w.count, key, below);
             var reach: ?Tid = null;
+            for (list.heads[0..list.len], list.nexts[0..list.len]) |head, tid| {
+                if (head > w.n and (reach == null or tid < reach.?)) reach = tid;
+            }
+            if (!list.more) return reach;
             var it = self.reportsOf(w.count, key);
             while (it.next()) |k| {
                 const s = &self.kept[k];
-                if (s.n >= below or !self.isOf(k, w.count, key)) continue;
-                switch (s.body) {
-                    .sync => |y| if (y.head > w.n) {
-                        if (reach == null or self.tids[k] < reach.?) reach = self.tids[k];
-                    },
-                    .name, .setattr, .write, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
-                }
+                if (self.classes[k] != .sync or s.n >= below or !self.isOf(k, w.count, key)) continue;
+                if (s.body.sync.head > w.n and (reach == null or self.tids[k] < reach.?)) reach = self.tids[k];
             }
             return reach;
         }
 
-        /// Whether no commit of the file from the transaction of report `j`, a write or a creation,
-        /// to the fact `i`'s commit, before it, landed the file's data (not wholly a raw write),
-        /// cut it to nothing or unlinked its last name: the report's account still reaches fact
-        /// `i`. Every commit before the fact's is delivered, though a commit the comparer gave
-        /// back may come after it in the record.
-        fn reaches(self: *Self, i: u32, j: u32) Error!bool {
-            const f = &self.facts[i];
-            const r = &self.kept[j];
-            const c = f.commit;
-            const tid = self.tids[j];
-            if (tid > c and tid - c > 1) return false;
-            if (r.closed_at < c) return false;
-            var it = self.factsOf(f.count, r.body.file().?);
+        /// The syncs of a file numbered below `below`, looked for once a round.
+        fn syncsOf(self: *Self, c: Count, key: FileKey, below: Number) *const SyncList {
+            const list = &self.syncs[@intCast((Files.hash(c, key) >> 50) % self.syncs.len)];
+            if (list.round == self.round and list.count == c and list.key.eql(key) and list.below == below) return list;
+            list.* = .{ .round = self.round, .count = c, .key = key, .below = below };
+            var it = self.reportsOf(c, key);
+            while (it.next()) |k| {
+                if (self.classes[k] != .sync or self.kept[k].n >= below or !self.isOf(k, c, key)) continue;
+                if (!self.flags[k].settled) list.open = true;
+                if (list.len == list.heads.len) {
+                    list.more = true;
+                    continue;
+                }
+                list.heads[list.len] = self.kept[k].body.sync.head;
+                list.nexts[list.len] = self.tids[k];
+                list.len += 1;
+            }
+            return list;
+        }
+
+        /// The last commit before `c` that landed the file's data (not wholly a raw write), cut it
+        /// to nothing or unlinked its last name, of the facts kept: null when none did. Every commit
+        /// before a fact's is delivered when it is decided, though one the comparer gave back may
+        /// come after it in the record.
+        fn endedBefore(self: *Self, cnt: Count, key: FileKey, c: Tid) ?Tid {
+            var last: ?Tid = null;
+            var it = self.factsOf(cnt, key);
             while (it.next()) |g| {
                 const at = self.facts[g].commit;
-                if (g == i or at < tid or at >= c) continue;
-                if (self.endsAccount(g)) return false;
+                if (at >= c or (last != null and at <= last.?)) continue;
+                if (self.endsAccount(g)) last = at;
             }
-            return true;
+            return last;
+        }
+
+        /// Whether the account of report `j`, a write or a creation, still reaches commit `c`: none
+        /// ended it from its transaction on, before `c`. `ended` is the last that ended one.
+        fn reaches(self: *const Self, j: u32, c: Tid, ended: ?Tid) bool {
+            const tid = self.tids[j];
+            if (tid > c and tid - c > 1) return false;
+            if (self.kept[j].closed_at < c) return false;
+            return if (ended) |e| e < tid else true;
         }
 
         fn endsAccount(self: *Self, i: u32) bool {
@@ -2030,6 +2091,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Lets go of everything settled that no decision to come reads, and makes room when what
         /// is open takes three quarters of the table. For the taker of the opinions, after `took`.
         pub fn letGo(self: *Self) Error!void {
+            self.round += 1;
             if (self.commit_len > size.commits / 2) self.dropCommits();
             self.letFactsGo();
             self.letReportsGo();
@@ -2046,6 +2108,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const spare = connections -| size.facts / 16;
             var dropped: u32 = 0;
             var to: u32 = 0;
+            var noted: ?struct { key: FileKey, commit: Tid, ends: bool, content: bool } = null;
             for (0..self.fact_len) |i| {
                 const f = &self.facts[i];
                 const stays = i >= self.taken_facts or (f.count == self.current and switch (f.body) {
@@ -2058,12 +2121,19 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .left_out => false,
                 });
                 if (!stays) {
-                    if (f.count == self.current and f.body == .file) self.noteFact(f);
+                    if (f.count == self.current and f.body == .file) if (f.body.file.file) |key| {
+                        const content = f.body.file.is.content and !f.raw_only;
+                        // The facts of a file in one commit say the same to its reports.
+                        const again = if (noted) |x| x.commit == f.commit and x.key.eql(key) and (x.ends or !f.ends) and (x.content or !content) else false;
+                        self.noteFact(f, key, content, !again);
+                        if (!again) noted = .{ .key = key, .commit = f.commit, .ends = f.ends, .content = content };
+                    };
                     continue;
                 }
                 if (to != i) self.facts[to] = f.*;
                 to += 1;
             }
+            self.answered = null;
             const n = self.fact_len - to;
             if (n == 0) return;
             if (dropped > 0) self.forgotten[self.current].connection = true;
@@ -2077,13 +2147,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// What a fact let go leaves for the decisions to come: to each open report of its file,
         /// that its account ended or its content changed; to the file, its names and its state.
-        fn noteFact(self: *Self, f: *const KeptFact) void {
+        /// `to_reports` is false when a fact said the same to them already.
+        fn noteFact(self: *Self, f: *const KeptFact, key: FileKey, content: bool, to_reports: bool) void {
             const h = &f.body.file;
-            const key = h.file orelse return;
             const c = f.commit;
-            const content = h.is.content and !f.raw_only;
             var it = self.reportsOf(f.count, key);
-            while (it.next()) |j| {
+            while (if (to_reports) it.next() else null) |j| {
                 if (!self.isOf(j, f.count, key)) continue;
                 const r = &self.kept[j];
                 const tid = self.tids[j];
@@ -2169,11 +2238,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         fn hasOpenSync(self: *Self, j: u32) bool {
             const w = &self.kept[j];
-            var it = self.reportsOf(w.count, w.body.write.file);
-            while (it.next()) |k| {
-                if (self.classes[k] == .sync and !self.flags[k].settled and self.isOf(k, w.count, w.body.write.file)) return true;
-            }
-            return false;
+            return self.syncsOf(w.count, w.body.write.file, std.math.maxInt(Number)).open;
         }
 
         /// Whether a write sync `j` bounds is still kept.
@@ -2204,12 +2269,33 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.commit_len -= from;
         }
 
+        /// The time of the last commit up to `s` whose time is known.
+        fn lastTimed(self: *const Self, s: Tid) ?u64 {
+            var at = self.commitPlace(self.current, s +| 1);
+            while (at > 0) {
+                at -= 1;
+                const x = self.commits[at];
+                if (x.count != self.current) return null;
+                if (x.time) |t| return t;
+            }
+            return null;
+        }
+
+        /// Whether the data of write `j` can land in no commit after `s`, the last settled, at
+        /// `latest`: its minute is over, or, with no times, its commits are.
+        fn isExpired(self: *const Self, j: u32, s: Tid, latest: ?u64) bool {
+            const w = &self.kept[j];
+            const written = w.body.write.time orelse self.timeOf(w.count, self.tids[j]);
+            const now = latest orelse return written == null and s - self.tids[j] > write_commits;
+            return now -| (written orelse return false) > write_window_ns;
+        }
+
         /// Lets reports go until at most five eighths of the table is open, those that lose least
         /// first: the opinion of each is that it has none.
         fn makeRoom(self: *Self) Error!void {
             const want = size.reports / 8 * 5;
             const s = self.settled[self.current];
-            const s_time = self.timeOf(self.current, s);
+            const latest = self.lastTimed(s);
             // Sockets whose connection's line came, then writes no fact can match any more.
             for (0..self.report_len) |jj| {
                 if (self.report_live <= want) return;
@@ -2227,7 +2313,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (self.classes[j] != .write or self.tids[j] > s) continue;
                 const r = &self.kept[j];
                 const left = self.namesAt(r.count, r.body.write.file, s);
-                const over = self.isOver(j) or (left != null and left.? <= 0) or !self.inWriteReach(r.count, self.tids[j], r.body.write.time, s, s_time);
+                const over = self.isOver(j) or (left != null and left.? <= 0) or self.isExpired(j, s, latest);
                 if (!over) continue;
                 try self.settle(j, .{ .none = .nothing_to_compare });
                 self.flags[j].leaving = true;
