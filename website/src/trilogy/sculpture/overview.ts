@@ -22,12 +22,8 @@ import {
 } from './math';
 import { Painter } from './paint';
 import {
-  applyFaultAndFold,
-  applyHookGesture,
   computeOrbitAngle,
   computePushX,
-  computeRewoundPhi,
-  computeSepTimes,
   evalLooseOrBoundedFrame,
   paintBackHook,
   paintCheckpointsAndRewind,
@@ -40,15 +36,12 @@ import {
   type ScalePaintConfig,
 } from './beats';
 import {
-  MemBuf,
-  SwarmBuf,
   collectMoats,
   createLiveMotion,
   curve,
   drawRoundRectPartial,
   keepOffDisc,
   keepOffRect,
-  lerpGeo,
   paintAmber,
   paintCloseWordmark,
   paintFieldFromMems,
@@ -64,10 +57,9 @@ import {
   snapSwarm,
   spine,
   stepLiveMotion,
-  track,
-  type Amber,
   type Geo,
   type GeoKey,
+  type MemBuf,
   type Rect,
 } from './primitives';
 import {
@@ -79,8 +71,9 @@ import {
   type SculptureFilm,
   type SculpturePose,
 } from './stage';
-import { NP, SwarmClock, assignByX, dotText, evalSwarm, makeSeeds, type Attractor, type SwarmFrame } from './swarm';
-import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, markSlots, paintMark } from './mark';
+import { NP, assignByX, dotText, evalSwarm, type Attractor, type SwarmFrame } from './swarm';
+import { ForkingFilm, MARK_R, MARK_S, type FilmCut } from './forking-film';
+import { MARK_CORE_OFF, paintMark } from './mark';
 import { css, mix, type RGB } from './tokens';
 
 // =====================================================================================
@@ -114,8 +107,6 @@ const EXT: readonly Geo[] = [
 const CHK: Geo = { x: 1240, y: 348, R: 74 };
 const MC: Pt = { x: 960, y: 430 };
 /** Pixels per unit of the mark the film closes on (the Overhang r, 48 units across). */
-const MARK_S = 5.4;
-const MARK_R = MARK_HALF * MARK_S;
 const MC_CORE: Pt = { x: MC.x + MARK_CORE_OFF.x * MARK_S, y: MC.y + MARK_CORE_OFF.y * MARK_S };
 const POSTER: Geo = { x: 720, y: 452, R: 278 };
 
@@ -700,43 +691,44 @@ export interface OverviewOptions {
   exportMode: boolean;
 }
 
-export class OverviewSculpture implements SculptureFilm {
-  private readonly seedsA = makeSeeds(7);
-  private readonly seedsB = makeSeeds(29);
-  private readonly seedsC = makeSeeds(53);
-  private readonly clock = new SwarmClock(energy, 163);
+const CUT: FilmCut = {
+  clockEnd: 163,
+  energy,
+  home: L1,
+  homeKeys: A_KEYS,
+  forkFrom: L6,
+  forks: FORK,
+  forkAt: FORK0,
+  merge: [MERGE0, MERGE1],
+  secondComputer: [L2B_T0, L2B_T1],
+  checkpointAgents: CHK_N,
+  extensions: EXT,
+  extensionAt: EXT_T,
+  extensionAgents: EXT_N,
+  mark: MC,
+  glide: [GLIDE0, GLIDE1],
+  slotAt: SLOT_T,
+  gates: RA,
+  amberRadius: AMBER_R,
+  streamAgents: ST_N,
+  slipAgents: SLIP.n,
+  hook: HOOK_GESTURE_CFG,
+  fold: FAULT_FOLD_CFG,
+};
+
+export class OverviewSculpture extends ForkingFilm implements SculptureFilm {
   private readonly claim = dotText('148 / 148', CLAIM_CELL, NP);
-  private readonly sw = [new SwarmBuf(), new SwarmBuf(), new SwarmBuf()];
-  private readonly mem = [new MemBuf(), new MemBuf(), new MemBuf()];
-  private readonly amber: Amber = { x: 0, y: 0, r: AMBER_R, a: 0, warm: 0, morph: 0 };
-  private readonly tmpX = new Float32Array(NP);
-  private readonly tmpY = new Float32Array(NP);
   private readonly posterFlex = new Flex();
-  private readonly stream: Int16Array;
   private readonly tracerPath = new Int8Array(NP).fill(-1);
   private readonly tracerOff = new Float32Array(NP);
-  private readonly sepT: number[];
   private readonly paths: Pt[][];
   private readonly pathLens: number[];
-  private calm = 1;
-  private claimAssign: Int16Array | null = null;
-  private faultDist: Float32Array | null = null;
-  private slots: [Float32Array, Float32Array, Uint8Array] | null = null;
-  private slipMask: Uint8Array | null = null;
-  private field = 0;
-  private coreMix = 0;
-  private markAlpha = 0;
-  private surge: (Pt & { w: number }) | null = null;
-  private lean: { dx: number; dy: number; w: number } | null = null;
   private launchedFromPoster = false;
   private readonly live = createLiveMotion();
-  private lastMode: 'poster' | 'film' = 'poster';
   private readonly ones = new Float32Array(NP).fill(1);
 
   constructor(private readonly options: OverviewOptions) {
-    // The rogue upload: 34 agents picked by rank, queued in rank order.
-    const byRank = Array.from({ length: NP }, (_, i) => i).sort((a, b) => this.seedsA.rank[a] - this.seedsA.rank[b]);
-    this.stream = Int16Array.from(byRank.slice(180, 180 + ST_N));
+    super(CUT);
     this.paths = this.instrumentPaths();
     this.pathLens = this.paths.map((p) => {
       let L = 0;
@@ -744,17 +736,6 @@ export class OverviewSculpture implements SculptureFilm {
       return L;
     });
     this.assignTracers();
-    this.sepT = computeSepTimes(FORK0, (o, t) => this.forkGeo(o, t));
-  }
-
-  setCalm(reduced: boolean) {
-    const next = reduced ? 0.6 : 1;
-    if (next === this.calm) return;
-    this.calm = next;
-    this.claimAssign = null;
-    this.faultDist = null;
-    this.slots = null;
-    this.slipMask = null;
   }
 
   setLaunchedFromPoster(live: boolean) {
@@ -765,46 +746,7 @@ export class OverviewSculpture implements SculptureFilm {
     stepLiveMotion(this.live, rawT, t, motionT, this.options.exportMode, energy(t) * this.calm, 1 - pauseEnv(t));
   }
 
-  // ---------- clocks ----------
-  private phi(t: number) {
-    return computeRewoundPhi(this.clock, t, RW0, RW1, CKT[1], this.calm);
-  }
-
-  private flow(t: number) {
-    return (0.04 + 0.028 * energy(t)) * (this.calm < 1 ? 0.6 : 1);
-  }
-
   // ---------- layouts ----------
-  private geoA(t: number): Geo {
-    const g = track(L1, A_KEYS, t);
-    const em = eIO(seg(t, GLIDE0, GLIDE1));
-    return em > 0 ? lerpGeo(g, { x: MC.x, y: MC.y, R: MARK_R }, em) : g;
-  }
-
-  /** Where each fork sits: the centre copy is the original computer; the others fold back into it. */
-  private forkGeo(o: number, t: number): Geo {
-    if (o === 0) return this.geoA(t);
-    const base = track(L6, [[FORK0, FORK0 + 1, FORK[0]]], t);
-    const g = lerpGeo(base, FORK[o], eIO(seg(t, FORK0 + 0.15, FORK0 + 1.35)));
-    const mg = eIO(seg(t, MERGE0, MERGE1));
-    return mg > 0 ? lerpGeo(g, this.geoA(t), mg) : g;
-  }
-
-  /** Each extension computer, until it folds into the Clay core of the mark. */
-  private extGeo(j: number, t: number): Geo {
-    const em = eIO(seg(t, GLIDE0, GLIDE1));
-    return em > 0 ? lerpGeo(EXT[j], { x: MC_CORE.x, y: MC_CORE.y, R: (j === 0 ? 1.15 : 0.85) * MARK_CORE * MARK_S }, em) : EXT[j];
-  }
-
-  /** The boundary each membrane follows in the closing fold. */
-  private memGeo(o: number, t: number): Geo {
-    return o === 0 ? this.geoA(t) : this.extGeo(o - 1, t);
-  }
-
-  private gate(g: Geo, j: number, extra = 0): Pt {
-    return polar(g, RA[j], g.R + extra);
-  }
-
   /** Swarm geometry of the first computer, including the loose cloud before any boundary exists. */
   private frameA(t: number, live = true): SwarmFrame {
     // The pause tool holds the agents' own clock back: they stand still, then carry on from there.
@@ -812,7 +754,7 @@ export class OverviewSculpture implements SculptureFilm {
     return evalLooseOrBoundedFrame(t, BOUND0, BOUND1, cloudX(t), CY, CLOUD_R, CLOUD_STRETCH, this.geoA(t), phi, this.flow(t));
   }
 
-  private frameFor(o: number, t: number, live = true): SwarmFrame | null {
+  protected frameFor(o: number, t: number, live = true): SwarmFrame | null {
     if (o === 0) return this.frameA(t, live);
     const flow = this.flow(t);
     const ring = (g: Geo, boot: number, phiOff: number, phase: number): SwarmFrame => ({
@@ -844,25 +786,6 @@ export class OverviewSculpture implements SculptureFilm {
     return f;
   }
 
-  private seedsFor(o: number, t: number) {
-    if (o === 0 || (t >= FORK0 && t < MERGE1)) return this.seedsA;
-    return o === 1 ? this.seedsB : this.seedsC;
-  }
-
-  /** How many agents a computer holds: the small ones keep only a few, so they read as small computers. */
-  private visibleCount(o: number, t: number) {
-    if (o === 0 || (t >= FORK0 && t < MERGE1) || (t >= L2B_T0 && t < L2B_T1)) return NP;
-    return t < FORK0 ? CHK_N : EXT_N;
-  }
-
-  /** Base positions of one swarm at time t, before any of the film's gestures act on it. */
-  private basePositions(o: number, t: number, x: Float32Array, y: Float32Array) {
-    const f = this.frameFor(o, t, false);
-    if (!f) return false;
-    evalSwarm(this.seedsFor(o, t), f, x, y);
-    return true;
-  }
-
   // ---------- lazily computed, deterministic assignments ----------
   private claimTargets() {
     if (!this.claimAssign) {
@@ -870,44 +793,6 @@ export class OverviewSculpture implements SculptureFilm {
       this.claimAssign = assignByX(this.tmpX, this.tmpY, this.claim.pts);
     }
     return this.claimAssign;
-  }
-
-  private faultDistances() {
-    if (!this.faultDist) {
-      this.basePositions(0, FAULT0, this.tmpX, this.tmpY);
-      const d = new Float32Array(NP);
-      const fx = L6.x + FAULT_P.x;
-      const fy = L6.y + FAULT_P.y;
-      for (let i = 0; i < NP; i++) d[i] = Math.hypot(this.tmpX[i] - fx, this.tmpY[i] - fy);
-      this.faultDist = d;
-    }
-    return this.faultDist;
-  }
-
-  /** Where each agent of the primary computer lands in the Overhang r lattice, in mark units. */
-  private ringSlots() {
-    if (!this.slots) {
-      this.basePositions(0, SLOT_T, this.tmpX, this.tmpY);
-      const { tx, ty, part } = markSlots(this.tmpX, this.tmpY, this.visibleCount(0, SLOT_T));
-      this.slots = [tx, ty, part];
-    }
-    return this.slots;
-  }
-
-  /** The crafted cluster: the agents nearest the front, level with the gap, when it forms (none of the probes). */
-  private slipAgents() {
-    if (!this.slipMask) {
-      this.basePositions(0, SLIP.t0, this.tmpX, this.tmpY);
-      const rank = this.seedsA.rank;
-      const pool = Array.from({ length: NP }, (_, i) => i).filter(
-        (i) => Math.abs(this.tmpY[i] - (CY + SLIP_Y)) < 120 && !PROBES.some((p) => rank[i] >= p.lo && rank[i] < p.hi),
-      );
-      pool.sort((a, b) => this.tmpX[b] - this.tmpX[a]);
-      const m = new Uint8Array(NP);
-      for (const i of pool.slice(0, SLIP.n)) m[i] = 1;
-      this.slipMask = m;
-    }
-    return this.slipMask;
   }
 
   private assignTracers() {
@@ -940,40 +825,20 @@ export class OverviewSculpture implements SculptureFilm {
   // =====================================================================================
   // Composition of one moment
   // =====================================================================================
+  protected override styleExtension(m: MemBuf, j: number, t: number) {
+    // Untested, the extension's boundary is dashed; it locks solid once it has replayed past records.
+    m.dash = 1 - eIO(seg(t, LOCK[j][0], LOCK[j][1]));
+  }
+
   private compose(t: number) {
-    for (const m of this.mem) m.reset(t);
-    for (const s of this.sw) {
-      s.on = false;
-      s.alpha = 1;
-      s.uniform = 0;
-    }
-    const am = this.amber;
-    am.a = 0;
-    am.r = AMBER_R;
-    am.x = 0;
-    am.y = 0;
-    am.warm = 0;
-    am.morph = 0;
+    this.resetFrame(t);
 
     // The calm outside field arrives with Ravine, when control moves outside.
     this.field = eIO(seg(t, 33.4, 34.6)) * (1 - seg(t, 155.25, 156.45));
     this.coreMix = 0;
     this.markAlpha = eIO(seg(t, 156.72, 157.45));
 
-    // ----- swarms: base positions -----
-    for (let o = 0; o < 3; o++) {
-      const s = this.sw[o];
-      // Once condensed into the arcs of the mark, the agents are the mark itself.
-      const f = t < SWARM_END ? this.frameFor(o, t) : null;
-      if (!f) continue;
-      s.on = true;
-      s.frame = f;
-      s.seeds = this.seedsFor(o, t);
-      s.col.fill(0);
-      const n = this.visibleCount(o, t);
-      if (n >= NP) s.size.fill(1);
-      else for (let i = 0; i < NP; i++) s.size[i] = i < n ? 1 : 0;
-    }
+    this.placeSwarms(t);
 
     // ----- membranes -----
     const gA = this.geoA(t);
@@ -1005,26 +870,7 @@ export class OverviewSculpture implements SculptureFilm {
         mB.alpha = 1 - seg(t, EDGE_OUT0, EDGE_OUT1);
       }
     }
-    if (t >= FORK0 && t < MERGE1) {
-      for (let o = 1; o < 3; o++) {
-        const m = this.mem[o];
-        m.on = true;
-        m.set(this.forkGeo(o, t));
-        m.alpha = 1 - seg(t, MERGE0 + 0.5, MERGE1);
-      }
-    }
-    for (let j = 0; j < 2; j++) {
-      if (t < EXT_T[j]) continue;
-      const s = TAU * eIO(seg(t, EXT_T[j], EXT_T[j] + 0.8));
-      if (s <= 1e-3) continue;
-      const m = this.mem[j + 1];
-      m.on = true;
-      m.set(this.extGeo(j, t));
-      m.start = Math.PI - s / 2;
-      m.sweep = s;
-      // Untested, the extension's boundary is dashed; it locks solid once it has replayed past records.
-      m.dash = 1 - eIO(seg(t, LOCK[j][0], LOCK[j][1]));
-    }
+    this.composeSatellites(t);
 
     this.composeAmber(t, gA);
     this.composeGestures(t, gA);
@@ -1329,10 +1175,6 @@ export class OverviewSculpture implements SculptureFilm {
     }
   }
 
-  private gestureHook(t: number) {
-    applyHookGesture(this.sw[0], this.seedsA, t, HOOK_GESTURE_CFG, () => this.slipAgents(), this.surge);
-  }
-
   private gesturePlainVM(t: number, gA: Geo) {
     // The agents keep off the summary they are writing about themselves.
     const keep = eIO(win(t, 29.3, 29.9, 31.8, 32.4));
@@ -1428,18 +1270,6 @@ export class OverviewSculpture implements SculptureFilm {
       if (t >= on && t < off) A.col[i] = 1;
     }
     A.uniform = form;
-  }
-
-  private gestureScale(t: number) {
-    this.coreMix = applyFaultAndFold(
-      this.sw,
-      this.seedsA,
-      t,
-      FAULT_FOLD_CFG,
-      () => this.faultDistances(),
-      () => this.ringSlots(),
-      (o, tt) => this.memGeo(o, tt),
-    );
   }
 
   private static readonly TIME_ANCHORS: readonly (readonly [number, number])[] = [
