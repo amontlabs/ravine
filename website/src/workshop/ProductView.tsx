@@ -197,6 +197,32 @@ export function ProductView({
     headSub = `${plannedScope.length} of ${plan.activeFeatures.length} features`;
   }
 
+  // Built or Planned, of the focused area or of the whole plan: the rows, or the line that says there are none.
+  const statusList = (rows: Row[], empty: string) => (rows.length > 0 ? (
+    <FeatureRowList
+      rows={rows}
+      plan={plan}
+      openRows={openRows}
+      onToggleRow={onToggleRow}
+      onSelectArea={onSelectArea}
+      notes={notes}
+      hideAreaLink={activePillar !== null}
+      hideStatusTag
+    />
+  ) : (
+    <p className="ws-empty">{empty}</p>
+  ));
+  let lensList = null;
+  if (statusLens === 'built') {
+    lensList = statusList(sortedBuiltScope, activePillar
+      ? `No features in ${activePillar.title} are marked built yet.`
+      : 'No features are marked built yet.');
+  } else if (statusLens === 'planned') {
+    lensList = statusList(sortedPlannedScope, activePillar
+      ? `Every feature in ${activePillar.title} is built.`
+      : 'No planned features in this list.');
+  }
+
   return (
     <div className="ws-product">
       {plan.hasMap ? (
@@ -253,30 +279,17 @@ export function ProductView({
           <div className="ws-lens-controls">
             <div className="ws-subtabs cal-track" role="group" aria-label="Capability lens">
               <span className="cal-bar" aria-hidden="true" />
-              <button
-                type="button"
-                className="ws-lens-btn"
-                aria-pressed={!needle && statusLens === 'all'}
-                onClick={() => { onSearch(''); onLens('all'); }}
-              >
-                All <span className={`ws-count${scopeFeatures.length ? '' : ' is-zero'}`}>{scopeFeatures.length}</span>
-              </button>
-              <button
-                type="button"
-                className="ws-lens-btn"
-                aria-pressed={!needle && statusLens === 'built'}
-                onClick={() => { onSearch(''); onLens('built'); }}
-              >
-                Built <span className={`ws-count${builtScope.length ? '' : ' is-zero'}`}>{builtScope.length}</span>
-              </button>
-              <button
-                type="button"
-                className="ws-lens-btn"
-                aria-pressed={!needle && statusLens === 'planned'}
-                onClick={() => { onSearch(''); onLens('planned'); }}
-              >
-                Planned <span className={`ws-count${plannedScope.length ? '' : ' is-zero'}`}>{plannedScope.length}</span>
-              </button>
+              {([['all', 'All', scopeFeatures], ['built', 'Built', builtScope], ['planned', 'Planned', plannedScope]] as const).map(([id, label, rows]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className="ws-lens-btn"
+                  aria-pressed={!needle && statusLens === id}
+                  onClick={() => { onSearch(''); onLens(id); }}
+                >
+                  {`${label} `}<span className={`ws-count${rows.length ? '' : ' is-zero'}`}>{rows.length}</span>
+                </button>
+              ))}
             </div>
             <label className="ws-search">
               <input
@@ -317,37 +330,7 @@ export function ProductView({
               <p className="ws-focus-desc">{activePillar.desc}</p>
             </div>
 
-            {statusLens === 'built' ? (
-              sortedBuiltScope.length > 0 ? (
-                <FeatureRowList
-                  rows={sortedBuiltScope}
-                  plan={plan}
-                  openRows={openRows}
-                  onToggleRow={onToggleRow}
-                  onSelectArea={onSelectArea}
-                  notes={notes}
-                  hideAreaLink
-                  hideStatusTag
-                />
-              ) : (
-                <p className="ws-empty">No features in {activePillar.title} are marked built yet.</p>
-              )
-            ) : statusLens === 'planned' ? (
-              sortedPlannedScope.length > 0 ? (
-                <FeatureRowList
-                  rows={sortedPlannedScope}
-                  plan={plan}
-                  openRows={openRows}
-                  onToggleRow={onToggleRow}
-                  onSelectArea={onSelectArea}
-                  notes={notes}
-                  hideAreaLink
-                  hideStatusTag
-                />
-              ) : (
-                <p className="ws-empty">Every feature in {activePillar.title} is built.</p>
-              )
-            ) : (
+            {lensList ?? (
               <GroupedFeatureList
                 rows={sortedPillarFeatures}
                 plan={plan}
@@ -358,35 +341,7 @@ export function ProductView({
               />
             )}
           </div>
-        ) : statusLens === 'built' ? (
-          sortedBuiltScope.length > 0 ? (
-            <FeatureRowList
-              rows={sortedBuiltScope}
-              plan={plan}
-              openRows={openRows}
-              onToggleRow={onToggleRow}
-              onSelectArea={onSelectArea}
-              notes={notes}
-              hideStatusTag
-            />
-          ) : (
-            <p className="ws-empty">No features are marked built yet.</p>
-          )
-        ) : statusLens === 'planned' ? (
-          sortedPlannedScope.length > 0 ? (
-            <FeatureRowList
-              rows={sortedPlannedScope}
-              plan={plan}
-              openRows={openRows}
-              onToggleRow={onToggleRow}
-              onSelectArea={onSelectArea}
-              notes={notes}
-              hideStatusTag
-            />
-          ) : (
-            <p className="ws-empty">No planned features in this list.</p>
-          )
-        ) : plan.pillars.length > 0 ? (
+        ) : lensList ?? (plan.pillars.length > 0 ? (
           <div className="ws-pillar-grid">
             {plan.pillars.map((pil) => {
               const pct = pil.total > 0 ? Math.round((pil.built / pil.total) * 100) : 0;
@@ -433,7 +388,7 @@ export function ProductView({
           </div>
         ) : (
           <p className="ws-empty">No capabilities in this plan yet.</p>
-        )}
+        ))}
       </section>
 
       {/* Proposals live on GitHub: the band holds the two links to them. */}
