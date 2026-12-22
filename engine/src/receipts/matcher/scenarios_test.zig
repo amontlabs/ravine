@@ -914,27 +914,50 @@ test "a write's reach ends at the first of its file's syncs after it, however ma
     try w.expect(f, .{ .matched = run_b });
 }
 
-test "a matched write whose data is never seen to land is let go once its minute is over" {
+test "matched writes whose data is never seen to land leave room, and one a sync brings late is a gap" {
     var w = try W.init();
     defer w.deinit();
     var tally: Tally = .{};
     // Each write is matched by its inode's time; its data lands in blocks of no known file.
-    const each = 50;
-    var facts: [each]FileFact = undefined;
-    const commits = 200;
-    for (1..commits + 1) |t| {
+    const each = types.limits.reports / 200;
+    const facts = try testing.allocator.alloc(FileFact, each);
+    defer testing.allocator.free(facts);
+    for (1..301) |t| {
         const tid: types.Tid = @intCast(t);
-        for (&facts, 0..) |*f, i| {
+        for (facts, 0..) |*f, i| {
             const key: FileKey = .{ .dev = root_dev, .ino = t * each + i, .gen = 1 };
             try w.rep(100, write(key, tid));
             f.* = .{ .op = .change, .file = key, .what = .{ .mtime = true }, .mode = 0o644, .size = 9 };
         }
-        _ = try w.commitAt(tid, @as(u64, t) * second, &facts);
+        _ = try w.commitAt(tid, @as(u64, t) * second, facts);
         try w.take(&tally);
-        // Those of the last minute, and no more than that.
-        try testing.expect(w.m.report_live <= 62 * each);
+        try testing.expect(w.m.report_live <= types.limits.reports / 4 * 3);
     }
-    try testing.expectEqual(@as(u32, @intCast(commits * each)), tally.of_a);
+    try testing.expectEqual(@as(u32, 300 * each), tally.of_a);
+    // Files 10 and 299 are synced now: 10's data was written minutes ago, and what is known of it
+    // is that it was; 299's within the minute.
+    const old: FileKey = .{ .dev = root_dev, .ino = 10 * each, .gen = 1 };
+    const new: FileKey = .{ .dev = root_dev, .ino = 299 * each, .gen = 1 };
+    for ([_]FileKey{ old, new }) |key| try w.rep(200, .{ .sync = .{ .file = key, .next_tid = 301, .head = w.n } });
+    const f = try w.commitAt(301, 301 * second, &.{ wfact(old, 5000), wfact(new, 5001) });
+    try w.expect(f, .{ .unattributed = .gap });
+    try w.expect(f + 1, .{ .matched = run_a });
+}
+
+test "a sync brings a write's data past its minute: it is still its writer's" {
+    var w = try W.init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    try w.rep(100, write(notes, 20));
+    _ = try w.commitAt(20, 20 * second, &.{.{ .op = .change, .file = notes, .what = .{ .mtime = true }, .mode = 0o644, .size = 9 }});
+    try w.take(&tally);
+    for (21..40) |t| {
+        _ = try w.commitAt(@intCast(t), @as(u64, t) * 10 * second, &.{});
+        try w.take(&tally);
+    }
+    try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 40, .head = w.n } });
+    const f = try w.commitAt(40, 400 * second, &.{wfact(notes, 5000)});
+    try w.expect(f, .{ .matched = run_a });
 }
 
 test "more open reports than the table holds: the oldest go, and what they could have said is a gap" {

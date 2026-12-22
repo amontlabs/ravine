@@ -77,6 +77,8 @@ pub const File = struct {
     /// none was.
     accounted_below: Number = 0,
     synced_below: Number = 0,
+    /// A write of it was let go before its data was seen to land: a sync could still bring it.
+    waiting: bool = false,
     /// Who removed one of its names last: whose the freeing of its inode is.
     remover: ?Remover = null,
 
@@ -92,6 +94,8 @@ pub const Files = struct {
     clock: u32 = 0,
     /// The last commit a file that gave its place was changed by.
     forgotten_to: Tid = 0,
+    /// One of them was waiting for the data of a write let go.
+    forgotten_waiting: bool = false,
 
     pub fn init(self: *Files) void {
         self.clear();
@@ -102,6 +106,7 @@ pub const Files = struct {
         @memset(&self.filled, 0);
         self.clock = 0;
         self.forgotten_to = 0;
+        self.forgotten_waiting = false;
     }
 
     fn rowOf(count: Count, key: FileKey) usize {
@@ -143,7 +148,10 @@ pub const Files = struct {
             break :blk self.filled[r] - 1;
         } else blk: {
             const f = &row[oldest];
-            if (f.count == count) self.forgotten_to = @max(self.forgotten_to, f.state_at, f.ended_at, f.content_at);
+            if (f.count == count) {
+                self.forgotten_to = @max(self.forgotten_to, f.state_at, f.ended_at, f.content_at);
+                if (f.waiting) self.forgotten_waiting = true;
+            }
             break :blk oldest;
         };
         row[at] = .{ .key = key, .count = count, .used = self.clock };

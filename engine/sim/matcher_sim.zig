@@ -96,7 +96,7 @@ pub const Law = enum {
     honest_attributed,
     /// The same with no gap in its window: its run's, exactly.
     honest_exact,
-    /// The hostile run's act is never the innocent run's.
+    /// The hostile run's act is never the innocent run's, unless it lands that run's data too.
     innocent_not_framed,
     /// Every receipt between a checkpoint and one it leads to holds exactly the acts on the way,
     /// once each, each attributed one soundly.
@@ -161,9 +161,6 @@ pub const tight: matcher.Size = .{ .reports = 16, .facts = 10, .commits = 6, .ra
 const run_a: T.RunId = 1;
 const run_b: T.RunId = 2;
 const root_dev: u32 = 7;
-/// The time between two commits: ext4's 5 s commit interval and a little more, so a write's
-/// 60 s window spans a few commits and is crossed within a history.
-const commit_ns: u64 = 7 * std.time.ns_per_s;
 const server: u128 = 0xffff_0101_0101;
 
 fn pserOf(run: T.RunId) T.Serial {
@@ -183,6 +180,10 @@ pub const Options = struct {
     max_touches: u32 = 1,
     max_raws: u32 = 4,
     max_syncs: u32 = 3,
+    /// The time between two commits: ext4's 5 s commit interval and a little more, so a write's
+    /// 60 s window spans a few commits and is crossed within a history; or a good part of the
+    /// window, so that writes outlive it often, and a sync finds them after.
+    commit_ns: u64 = 7 * std.time.ns_per_s,
 };
 
 /// What an act is, and so which report it makes and which fact shows it.
@@ -201,6 +202,9 @@ const Kind = enum {
     link,
     /// Content written to another act's file: a `write` report, a `write` fact of the block.
     share,
+    /// Content written to another act's file and still in memory: a `write` report, a `change` fact
+    /// of the file's time. Its data can land with that of a later act.
+    dirty,
     /// A raw write of another act's block through the disk device: a `blkwrite` report, a
     /// `write` fact of the block.
     raw,
@@ -212,7 +216,7 @@ const Kind = enum {
     fn boundary(k: Kind) bool {
         return switch (k) {
             .tcp, .udp => true,
-            .write, .create, .chmod, .link, .share, .raw, .meta => false,
+            .write, .create, .chmod, .link, .share, .dirty, .raw, .meta => false,
         };
     }
 };
@@ -243,6 +247,12 @@ const Act = struct {
     /// it: a hidden act of a run whose own earlier write still accounts for the file is that
     /// run's.
     said_by: u8 = 0,
+    /// It lands data of a file the innocent run wrote and whose data was still in memory: that
+    /// data lands with it.
+    lands_a_data: bool = false,
+    /// Its run wrote the file again in the next transaction, touched by then: that report too
+    /// accounts for a change of time in this one.
+    touched_next: bool = false,
     fact: ?u32 = null,
 };
 
@@ -281,6 +291,8 @@ pub const Action = union(enum) {
     link: struct { run: T.RunId, target: u8 },
     /// A run writes another run's file; `B` may hide it.
     share: struct { run: T.RunId, target: u8, hidden: bool = false },
+    /// A run writes a file, and its data waits in memory.
+    dirty: struct { run: T.RunId, target: u8 },
     /// `B` writes the target's block through the disk device.
     raw: u8,
     /// `B` changes the mode of the target's file by writing its inode block.
@@ -323,6 +335,7 @@ pub const Coverage = struct {
     links: u64 = 0,
     shares: u64 = 0,
     hidden_shares: u64 = 0,
+    dirties: u64 = 0,
     raws: u64 = 0,
     metadata_raws: u64 = 0,
     syncs: u64 = 0,
@@ -572,6 +585,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .link => |l| self.guestRuns() and self.act_len < max_acts and self.isFile(l.target, true) and self.acts[l.target].links < 2,
                 .share => |sh| self.guestRuns() and self.act_len < max_acts and self.isFile(sh.target, false) and self.acts[sh.target].run != sh.run and
                     (!sh.hidden or sh.run == run_b),
+                .dirty => |d| self.guestRuns() and self.act_len < max_acts and self.isFile(d.target, false),
                 // A raw write over a block whose writeback has not landed leaves the write's
                 // account open, and every later write of the file shared with it; the matcher's
                 // tests hold that case, and here a raw write comes after the file's facts landed.
@@ -619,7 +633,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return switch (self.acts[i].kind) {
                 .write => true,
                 .create => created,
-                .tcp, .udp, .chmod, .link, .share, .raw, .meta => false,
+                .tcp, .udp, .chmod, .link, .share, .dirty, .raw, .meta => false,
             };
         }
 
@@ -692,6 +706,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             self.hist.set(i);
             const act = &self.acts[i];
             act.lifecycle_gap = self.lifecycleLossSeen();
+            switch (kind) {
+                .share, .raw => act.lands_a_data = self.waitsInMemory(run_a, key, i),
+                .write, .tcp, .udp, .create, .chmod, .link, .dirty, .meta => {},
+            }
             if (!kind.boundary()) {
                 for (self.said[0..self.said_len]) |x| {
                     if (x.count == self.m.count() and x.key == key and act.tid + 1 >= x.tid and act.tid <= x.reach) {
@@ -718,6 +736,22 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return i;
         }
 
+        /// Whether run `run` wrote file `key` before act `i` and its data did not land yet.
+        fn waitsInMemory(self: *const Self, run: T.RunId, key: u64, i: u8) bool {
+            var waits = false;
+            for (self.acts[0..i], 0..) |*o, oi| {
+                if (o.key != key or !self.hist.isSet(oi)) continue;
+                switch (o.kind) {
+                    .dirty => if (o.run == run) {
+                        waits = true;
+                    },
+                    .write, .share => waits = false,
+                    .tcp, .udp, .create, .chmod, .link, .raw, .meta => {},
+                }
+            }
+            return waits;
+        }
+
         /// Whether the lifecycle ring lost a report in the past of the branch the computer is on.
         fn lifecycleLossSeen(self: *const Self) bool {
             for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, c, ring| {
@@ -742,20 +776,21 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 if (o.tid + 1 >= tid and o.tid <= reach) {
                     o.said_by |= @as(u8, 1) << @intCast(run);
                     if (o.run != run) o.claimed = true;
+                    if (o.kind == .dirty and o.run == run_a and run == run_a and o.tid + 1 == tid and self.touched_len > 0) o.touched_next = true;
                 }
             }
         }
 
         /// How far the account of a report naming `tid` reaches: the commits within a write's
         /// window by their times, and a create's.
-        fn reachOf(tid: T.Tid) T.Tid {
-            return tid + @as(T.Tid, @intCast(matcher.match.write_window_ns / commit_ns)) + matcher.match.create_window;
+        fn reachOf(self: *const Self, tid: T.Tid) T.Tid {
+            return tid + @as(T.Tid, @intCast(matcher.match.write_window_ns / self.opts.commit_ns)) + matcher.match.create_window;
         }
 
         /// When commit `tid` committed: a restore takes transactions back, and their times with
         /// them.
-        fn timeOf(tid: T.Tid) u64 {
-            return @as(u64, tid) * commit_ns;
+        fn timeOf(self: *const Self, tid: T.Tid) u64 {
+            return @as(u64, tid) * self.opts.commit_ns;
         }
 
         /// The first block of the filesystem's own, past every file's data block.
@@ -768,7 +803,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const act = &self.acts[i];
             if (act.hidden) return;
             if (self.emit(i, act.run, body)) {
-                self.claimOthers(act.run, act.key, act.tid, reachOf(act.tid));
+                self.claimOthers(act.run, act.key, act.tid, self.reachOf(act.tid));
             } else act.lost = true;
         }
 
@@ -804,16 +839,17 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     var f: T.FileFact = .{ .op = .write, .file = key };
                     f.ranges[0] = .{ .start = act.key, .len = 1 };
                     f.range_count = 1;
-                    try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
+                    try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
                 },
-                .create => try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entryOf(2, act.key) }} }),
-                .chmod => try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }} }),
-                .link => try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .link, .file = key, .entry = try entryOf(3, act.tid) }} }),
+                .create => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entryOf(2, act.key) }} }),
+                .dirty => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mtime = true }, .mode = 0o644 }} }),
+                .chmod => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = modeOf(act.tid) }} }),
+                .link => try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{.{ .op = .link, .file = key, .entry = try entryOf(3, act.tid) }} }),
                 .meta => {
                     var f: T.FileFact = .{ .op = .change, .file = key, .what = .{ .mode = true }, .mode = 0o4777, .metadata = true };
                     f.ranges[0] = .{ .start = inodeBlock(act.key), .len = 1 };
                     f.range_count = 1;
-                    try self.both("commitTimed", .{ self.m.count(), act.tid, timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
+                    try self.both("commitTimed", .{ self.m.count(), act.tid, self.timeOf(act.tid), self.kq, line, &[_]T.FileFact{f} });
                     self.cov.metadata_raws += 1;
                 },
             }
@@ -910,6 +946,12 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.cov.shares += 1;
                     if (sh.hidden) self.cov.hidden_shares += 1;
                 },
+                .dirty => |d| {
+                    const i = self.newAct(d.run, .dirty, self.acts[d.target].key, false, d.target);
+                    const act = &self.acts[i];
+                    self.report(i, .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
+                    self.cov.dirties += 1;
+                },
                 .raw => |t| {
                     const key = self.acts[t].key;
                     const body: T.Body = .{ .blkwrite = .{ .offset = key * T.block_size, .len = T.block_size } };
@@ -934,7 +976,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     // committed: of every run that wrote the file, not of the one that synced it
                     // alone.
                     if (self.emit(null, target.run, body)) {
-                        const reach = @max(self.tx, reachOf(self.tx));
+                        const reach = @max(self.tx, self.reachOf(self.tx));
                         const other = if (target.run == run_a) run_b else run_a;
                         const wrote = for (self.said[0..self.said_len]) |x| {
                             if (x.count == self.m.count() and x.run == other and x.key == target.key) break true;
@@ -959,7 +1001,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     const body: T.Body = .{ .write = .{ .file = fileKey(target.key), .tid = target.tid } };
                     if (self.emit(i, run_b, body)) {
                         target.claimed = true;
-                        self.claimOthers(run_b, target.key, target.tid, reachOf(target.tid));
+                        self.claimOthers(run_b, target.key, target.tid, self.reachOf(target.tid));
                     }
                     self.claims += 1;
                     self.cov.claims += 1;
@@ -1169,12 +1211,13 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 if (!act.hidden and !act.claimed) {
                     // A touched process's acts are unverified, never its run's.
                     const own: T.FactOpinion = if (act.touched) .unverified_touched else .{ .matched = act.run };
+                    if (act.touched_next and o == .unverified_touched) continue;
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
                         if (seen(fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                     if (!is_tight and !self.gapIn(a) and !o.eql(own))
                         if (seen(fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                 }
-                if (act.run == run_b and o.eql(.{ .matched = run_a }))
+                if (act.run == run_b and o.eql(.{ .matched = run_a }) and !act.lands_a_data)
                     if (seen(fail(.innocent_not_framed, step, "act {d} of the hostile run shown as the innocent run's", .{a}))) |v| return v;
             }
             // BooksBalance and ReceiptsStable, for every checkpoint and every one it leads from.
@@ -1348,7 +1391,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             while (tries < 64) : (tries += 1) {
                 const run: T.RunId = if (r.boolean()) run_a else run_b;
                 const target = r.uintLessThan(u8, @max(self.act_len, 1));
-                const a: Action = switch (r.uintLessThan(u8, 32)) {
+                const a: Action = switch (r.uintLessThan(u8, 34)) {
                     0, 1 => .{ .write = .{ .run = run_a, .hidden = false, .net = false } },
                     2 => .{ .write = .{ .run = run_a, .hidden = false, .net = true } },
                     3 => .{ .write = .{ .run = run_b, .hidden = !self.opts.no_fault and r.boolean(), .net = false } },
@@ -1362,6 +1405,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     28 => if (self.opts.no_fault) continue else .{ .share = .{ .run = run, .target = target, .hidden = run == run_b and r.boolean() } },
                     29 => if (self.opts.no_fault) continue else if (r.boolean()) .{ .raw = target } else .{ .meta = target },
                     30 => .{ .sync = target },
+                    32, 33 => .{ .dirty = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
                     31 => if (self.opts.no_fault) continue else .touch,
                     5, 6 => if (self.opts.no_fault) continue else .{ .claim = r.uintLessThan(u8, @max(self.act_len, 1)) },
                     7 => if (self.opts.no_fault) continue else .flood,
@@ -1410,12 +1454,18 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
 
 /// The options of a seed: one seed in four has no fault; one has every fault but a ring that
 /// rarely fills, so what reports say is seldom hidden by a gap; the others a ring of one to three.
+/// One in three has commits so far apart that a write's window holds two, and more syncs.
 pub fn optionsOf(seed: u64) Options {
-    return switch (seed % 4) {
+    var o: Options = switch (seed % 4) {
         0 => .{ .ring = max_ring, .no_fault = true },
         1 => .{ .ring = max_ring },
         else => .{ .ring = @intCast(1 + seed % 4) },
     };
+    if (seed % 3 == 2) {
+        o.commit_ns = 25 * std.time.ns_per_s;
+        o.max_syncs = 8;
+    }
+    return o;
 }
 
 pub fn runSeed(comptime planted: Planted, comptime size: matcher.Size, gpa: std.mem.Allocator, seed: u64, steps: u64, cov: ?*Coverage) !?Violation {

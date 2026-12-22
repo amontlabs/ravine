@@ -57,12 +57,12 @@
 //!   what a later one asks of it is noted: on each open report of its file, the first commit that
 //!   ended the report's account, and in `files.zig` the file's names, mode and size.
 //! - A report is let go once it has its opinion and no fact to come can be its own: a name's or an
-//!   attribute's once its transaction is settled, a write's once its data landed, its minute is
-//!   over or the sync that bounds it is passed, a sync once the writes it settles are gone, a raw write once a commit
+//!   attribute's once its transaction is settled, a write's once its data landed or the sync that
+//!   bounds it is passed (past its minute a sync can still bring it), a sync once the writes it settles are gone, a raw write once a commit
 //!   touched its blocks.
 //! - What stays open for good (a write whose data never lands, a connection nothing passed) stays
-//!   while there is room. Once three quarters of the reports are open, those no fact can match any
-//!   more get no opinion and go first, then the oldest. A fact that one of these could have
+//!   while there is room. Once three quarters of the reports are kept, writes past their minute go
+//!   first, then the oldest. A fact that one of these could have
 //!   accounted for is then a gap, as if the ring had lost it.
 //! - A fact there is no room for is never dropped unsaid: its line gets `gap` in its place, and so
 //!   does every fact that rests on what it would have said.
@@ -1476,7 +1476,20 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
             }
+            if (data and !sum.gap and self.couldWait(f, key)) sum.gap = true;
             if (!sum.any and !sum.gap and h.op == .change and !h.what.mode) try self.accountsEffect(i, sum, c_time, ended);
+        }
+
+        /// Whether the data that lands could be that of a write let go: one a sync of the file, which
+        /// makes the fact's commit or a later one, brought past its minute, or one of a file whose
+        /// blocks the disk source forgot.
+        fn couldWait(self: *Self, f: *const KeptFact, key: FileKey) bool {
+            if (self.isBlind(f.count, key.ino)) return true;
+            const some = if (self.files.find(f.count, key)) |x| x.waiting else self.files.forgotten_waiting;
+            if (!some) return false;
+            const syncs = self.syncsOf(f.count, key, f.mark);
+            for (syncs.nexts[0..syncs.len]) |to| if (to >= f.commit) return true;
+            return syncs.more;
         }
 
         /// The change of an inode that nothing above accounts for, as an effect of another act of
@@ -2209,7 +2222,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 },
                 .write, .unowned, .link, .unlink, .rename => {},
             }
-            if (f.ends) x.ended_at = @max(x.ended_at, c);
+            if (f.ends) {
+                x.ended_at = @max(x.ended_at, c);
+                x.waiting = false;
+            }
             if (content) x.content_at = @max(x.content_at, c);
         }
 
@@ -2240,7 +2256,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             }
                         },
                         .write => {
-                            if (tid > s or !(flags.ended or (all and (self.isOver(j) or self.isExpired(j, s, latest))))) continue;
+                            if (tid > s or !(flags.ended or (all and (self.isOver(j) or (self.isBlind(r.count, r.body.write.file.ino) and self.isExpired(j, s, latest)))))) continue;
                             if (self.hasOpenSync(j)) continue;
                             if (flags.accounted) {
                                 const x = self.files.get(r.count, r.body.write.file);
@@ -2323,8 +2339,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         /// Whether the data of write `j` can land in no commit after `s`, the last settled, at
-        /// `latest`: its minute is over, or, with no times, its commits are.
+        /// `latest`, but for a sync to come: its minute is over, or, with no times, its commits are.
         fn isExpired(self: *const Self, j: u32, s: Tid, latest: ?u64) bool {
+            if (self.tids[j] > s) return false;
             const w = &self.kept[j];
             const written = w.body.write.time orelse self.timeOf(w.count, self.tids[j]);
             const now = latest orelse return written == null and s - self.tids[j] > write_commits;
@@ -2337,13 +2354,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const want = size.reports / 8 * 5;
             const s = self.settled[self.current];
             const latest = self.lastTimed(s);
-            // Sockets whose connection's line came, then writes no fact can match any more.
+            // Sockets whose connection's line came, then writes past their minute: a landing a sync
+            // brings after that is a gap from now on.
             for (0..self.report_len) |jj| {
                 if (self.report_live <= want) return;
                 const j: u32 = @intCast(jj);
                 const flags = self.flags[j];
                 if (flags.gone or self.classes[j] != .connection or !flags.taken) continue;
                 self.forgotten[self.kept[j].count].connection = true;
+                self.leave(j);
+            }
+            for (0..self.report_len) |jj| {
+                if (self.report_live <= want) return;
+                const j: u32 = @intCast(jj);
+                const flags = self.flags[j];
+                if (flags.gone or self.classes[j] != .write or !flags.taken or !self.isExpired(j, s, latest)) continue;
+                self.files.get(self.kept[j].count, self.kept[j].body.write.file).waiting = true;
                 self.leave(j);
             }
             var open: u32 = 0;
@@ -2356,6 +2382,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const left = self.namesAt(r.count, r.body.write.file, s);
                 const over = self.isOver(j) or (left != null and left.? <= 0) or self.isExpired(j, s, latest);
                 if (!over) continue;
+                self.files.get(r.count, r.body.write.file).waiting = true;
                 try self.settle(j, .{ .none = .nothing_to_compare });
                 self.flags[j].leaving = true;
                 open += 1;
