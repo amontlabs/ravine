@@ -2194,19 +2194,25 @@ pub fn checkSourceWith(
     try checkCommentedTests(gpa, zone, source, findings);
 }
 
-/// A test, or the line that makes a file's tests run, behind `//`: a check nobody runs.
+/// The column of `line` when it holds a test, or the line that makes a file's tests run, behind
+/// `//`: a check nobody runs.
+fn commentedTestColumn(line: []const u8) ?usize {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "//")) return null;
+    const text = std.mem.trimStart(u8, trimmed[2..], "/! \t");
+    const commented = std.mem.startsWith(u8, text, "test \"") or std.mem.startsWith(u8, text, "test {") or
+        std.mem.startsWith(u8, text, "_ = @import(");
+    return if (commented) line.len - trimmed.len + 1 else null;
+}
+
 fn checkCommentedTests(gpa: std.mem.Allocator, zone: Zone, source: []const u8, findings: *std.ArrayList(Finding)) !void {
     if (!applies(zone, .commented_out_test)) return;
     var lines = std.mem.splitScalar(u8, source, '\n');
     var line_no: usize = 0;
     while (lines.next()) |line| {
         line_no += 1;
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        if (!std.mem.startsWith(u8, trimmed, "//")) continue;
-        const text = std.mem.trimStart(u8, trimmed[2..], "/! \t");
-        const commented = std.mem.startsWith(u8, text, "test \"") or std.mem.startsWith(u8, text, "test {") or
-            std.mem.startsWith(u8, text, "_ = @import(");
-        if (commented) try findings.append(gpa, .{ .rule = .commented_out_test, .line = line_no, .column = line.len - trimmed.len + 1 });
+        const column = commentedTestColumn(line) orelse continue;
+        try findings.append(gpa, .{ .rule = .commented_out_test, .line = line_no, .column = column });
     }
 }
 
@@ -2543,10 +2549,12 @@ pub const TreeReport = struct {
     nested_tests: usize = 0,
     /// Files and directories that are links.
     links: usize = 0,
+    /// Commented-out tests outside `src/`, whose own are refused forms.
+    commented_tests: usize = 0,
 
     pub fn failed(self: *const TreeReport) bool {
         return self.test_roots == 0 or self.orphans != 0 or self.unlisted_skips != 0 or self.empty_roots != 0 or self.build_problems != 0 or
-            self.nested_tests != 0 or self.links != 0;
+            self.nested_tests != 0 or self.links != 0 or self.commented_tests != 0;
     }
 };
 
@@ -3254,6 +3262,16 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
 
     for (files.paths.items, files.sources.items) |path, source| {
         if (std.mem.eql(u8, path, "build.zig")) continue;
+        if (!std.mem.startsWith(u8, path, "src/")) {
+            var lines = std.mem.splitScalar(u8, source, '\n');
+            var line_no: usize = 0;
+            while (lines.next()) |line| {
+                line_no += 1;
+                if (commentedTestColumn(line) == null) continue;
+                report.commented_tests += 1;
+                if (say) std.debug.print("{s}:{d}: a test behind a comment, which nothing runs\n", .{ path, line_no });
+            }
+        }
         var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
         defer tree.deinit(gpa);
         const nested = nestedTests(&tree);
@@ -3901,8 +3919,8 @@ pub fn main(init: std.process.Init) !void {
         report.planted_missed, missing,
     });
     const t = report.tests;
-    std.debug.print("every check runs: {d} modules, {d} run their tests, {d} of them reaching none; {d} files hold tests, {d} that nothing runs; {d} skips not listed; {d} tests inside a container; {d} links\n", .{
-        t.modules, t.test_roots, t.empty_roots, t.test_files, t.orphans, t.unlisted_skips, t.nested_tests, t.links,
+    std.debug.print("every check runs: {d} modules, {d} run their tests, {d} of them reaching none; {d} files hold tests, {d} that nothing runs; {d} skips not listed; {d} tests inside a container; {d} links; {d} tests behind a comment outside src\n", .{
+        t.modules, t.test_roots, t.empty_roots, t.test_files, t.orphans, t.unlisted_skips, t.nested_tests, t.links, t.commented_tests,
     });
     const ships = report.ships;
     std.debug.print("what ships: {d} files of src nothing ships imports, {d} commands nothing sends, {d} rows of a quarantine that no longer hold\n", .{ ships.unreached, ships.unsent, ships.stale });
@@ -4782,6 +4800,19 @@ test "a test behind a comment is refused" {
     defer findings.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 2), findings.items.len);
     for (findings.items) |f| try testing.expectEqual(Rule.commented_out_test, f.rule);
+}
+
+test "a test behind a comment in a suite, a simulator or a check is refused too" {
+    const gpa = testing.allocator;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    try smallTree(&files, &.{
+        .{ "test/quiet.zig", "// test \"a suite\" {\n// }\n" },
+        .{ "sim/quiet.zig", "pub const quiet = 1;\n    // _ = @import(\"other.zig\");\n" },
+    });
+    const report = try checkTree(gpa, &files, false);
+    try testing.expectEqual(@as(usize, 0), report.orphans + report.build_problems);
+    try testing.expect(report.failed());
 }
 
 test "a test of one module naming a file of another runs none of that file's tests" {
