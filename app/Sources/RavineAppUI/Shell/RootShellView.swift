@@ -312,17 +312,15 @@ struct ShellEscapeMonitor: View {
 
     @MainActor
     static func handle(event: NSEvent, in window: NSWindow, store: RavineStore, shell: ShellState) -> Bool {
-        guard !hasVisiblePopoverOrSheet(on: window) else { return false }
+        guard !WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window) else { return false }
 
         let modifiers = event.modifierFlags.intersection([.command, .option, .control])
 
         // ⌘↩ confirms the open confirmation strip directly under the titlebar.
         if event.keyCode == UInt16(kVK_Return), modifiers == .command, shell.overlay == .none,
-           let confirmation = shell.pendingConfirmation, confirmation.holds(in: store),
-           let action = confirmation.action {
-            let pinnedHistory = confirmation.history
+           let confirmation = shell.pendingConfirmation, confirmation.holds(in: store) {
             shell.cancelConfirmation()
-            store.submit(action, history: pinnedHistory)
+            confirmation.send(in: store)
             return true
         }
 
@@ -347,11 +345,6 @@ struct ShellEscapeMonitor: View {
 
         shell.unwindEscape(in: store)
         return true
-    }
-
-    @MainActor
-    static func hasVisiblePopoverOrSheet(on window: NSWindow) -> Bool {
-        WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window)
     }
 }
 
@@ -783,13 +776,9 @@ private struct ShellConfirmationStrip: View {
     }
 
     private func confirm(_ confirmation: DestructiveConfirmation) {
-        guard confirmation.holds(in: store), let action = confirmation.action else {
-            shell.cancelConfirmation()
-            return
-        }
-        let pinnedHistory = confirmation.history
         shell.cancelConfirmation()
-        store.submit(action, history: pinnedHistory)
+        guard confirmation.holds(in: store) else { return }
+        confirmation.send(in: store)
     }
 
     static func verb(for kind: UserAction.Kind) -> String {
@@ -1127,6 +1116,79 @@ private struct ShellWaitingAsksStrip: View {
     }
 }
 
+// The parts a held request and a sign-in link share.
+
+/// The amber edge and the hairline of a row that waits for the owner, lit while pointed at.
+private struct WaitingRowChrome: ViewModifier {
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.vertical, 7)
+            .padding(.leading, 14)
+            .padding(.trailing, 10)
+            .background(hovering ? palette.e2.opacity(0.6) : palette.e1)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(palette.amber)
+                    .frame(width: 2)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+            .onHover { hovering = $0 }
+            .ravineAnimation(Motion.hover, value: hovering)
+    }
+}
+
+/// The computer that asks, in the column every row keeps for it.
+private struct WaitingRowName: View {
+    let name: String
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Text(verbatim: name)
+            .font(.ravine(.body, weight: .semibold))
+            .foregroundStyle(palette.ink)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(width: 104, alignment: .leading)
+    }
+}
+
+private struct WaitingRowProblem: View {
+    let text: String
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Text(text)
+            .font(RavineFonts.font(size: 11.5))
+            .foregroundStyle(palette.carmine)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// An answer under way, in the place of the buttons that gave it.
+private struct WaitingRowProgress: View {
+    let text: String
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            BusySpinner(size: 11, color: palette.ink2)
+            Text(text)
+                .font(RavineFonts.font(size: 12.5, weight: .medium))
+                .foregroundStyle(palette.ink2)
+                .lineLimit(1)
+        }
+        .frame(height: 26)
+    }
+}
+
 /// A request a limited computer held for your answer: its host, what was held, how many copies
 /// a burst grouped on its line, where it stands, and the four answers. An answer is given on the
 /// ask as it is shown: one the computer's ask moved past since is refused, and the row says so.
@@ -1135,7 +1197,6 @@ private struct HeldRequestRow: View {
     let row: AskLineRow
     let narrow: Bool
 
-    @State private var hovering = false
     @Environment(\.palette) private var palette
 
     private var computer: ComputerRow? { store.projection?.computer(row.computer) }
@@ -1164,12 +1225,7 @@ private struct HeldRequestRow: View {
             : row.host
 
         HStack(alignment: .center, spacing: 12) {
-            Text(verbatim: name)
-                .font(.ravine(.body, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: 104, alignment: .leading)
+            WaitingRowName(name: name)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 8) {
@@ -1191,29 +1247,13 @@ private struct HeldRequestRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     if row.copies > 1 {
-                        Text(verbatim: "×\(row.copies)")
-                            .font(RavineFonts.monoFont(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.amberText)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-                                    .strokeBorder(palette.amberText, lineWidth: 1)
-                            }
+                        amberTag("×\(row.copies)")
                             .help("\(row.copies) copies of the same request")
                             .accessibilityLabel("\(row.copies) copies")
                     }
                     if !row.tool.isEmpty {
-                        Text(verbatim: row.tool)
-                            .font(RavineFonts.monoFont(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.amberText)
+                        amberTag(row.tool)
                             .lineLimit(1)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-                                    .strokeBorder(palette.amberText, lineWidth: 1)
-                            }
                             .fixedSize()
                             .help(DesignCopy.Asks.tool)
                             .accessibilityLabel("\(DesignCopy.Asks.tool) \(row.tool)")
@@ -1231,26 +1271,13 @@ private struct HeldRequestRow: View {
                     .font(RavineFonts.font(size: 11.5))
                     .foregroundStyle(palette.ink3)
                     .lineLimit(2)
-                if let problem {
-                    Text(problem)
-                        .font(RavineFonts.font(size: 11.5))
-                        .foregroundStyle(palette.carmine)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                if let problem { WaitingRowProblem(text: problem) }
             }
             .frame(minWidth: 60, maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
                 if let underWay {
-                    HStack(spacing: 8) {
-                        BusySpinner(size: 11, color: palette.ink2)
-                        Text(underWay.kind.progressText)
-                            .font(RavineFonts.font(size: 12.5, weight: .medium))
-                            .foregroundStyle(palette.ink2)
-                            .lineLimit(1)
-                    }
-                    .frame(height: 26)
+                    WaitingRowProgress(text: underWay.kind.progressText)
                 } else {
                     if row.mayBeSetAside {
                         Button(DesignCopy.Asks.dismiss) {
@@ -1278,22 +1305,22 @@ private struct HeldRequestRow: View {
             }
             .fixedSize()
         }
-        .padding(.vertical, 7)
-        .padding(.leading, 14)
-        .padding(.trailing, 10)
-        .background(hovering ? palette.e2.opacity(0.6) : palette.e1)
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(palette.amber)
-                .frame(width: 2)
-                .allowsHitTesting(false)
-        }
-        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
-        .onHover { hovering = $0 }
-        .ravineAnimation(Motion.hover, value: hovering)
+        .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(DesignCopy.Asks.title): \(heldHost) from \(name)")
         .help(row.isServiceCall ? DesignCopy.Asks.serviceOnceOnly : "")
+    }
+
+    private func amberTag(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(RavineFonts.monoFont(size: 11, weight: .semibold))
+            .foregroundStyle(palette.amberText)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .overlay {
+                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                    .strokeBorder(palette.amberText, lineWidth: 1)
+            }
     }
 
     /// Why the last answer on this line was not taken. The engine refuses with `expired` an
@@ -1343,7 +1370,6 @@ private struct WaitingAskRow: View {
     let expanded: Bool
     let onToggleExpand: @MainActor () -> Void
 
-    @State private var hovering = false
     @Environment(\.palette) private var palette
     @Environment(\.fleetHost) private var fleetHost
 
@@ -1360,12 +1386,7 @@ private struct WaitingAskRow: View {
         let askedText = Self.askedClockText(for: link, in: store, isLocalHost: fleetHost.host == .local)
 
         HStack(alignment: .center, spacing: 12) {
-            Text(verbatim: computerName)
-                .font(.ravine(.body, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: 104, alignment: .leading)
+            WaitingRowName(name: computerName)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 8) {
@@ -1433,13 +1454,7 @@ private struct WaitingAskRow: View {
                     }
                 }
 
-                if let problem = answer.problem {
-                    Text(problem)
-                        .font(RavineFonts.font(size: 11.5))
-                        .foregroundStyle(palette.carmine)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                if let problem = answer.problem { WaitingRowProblem(text: problem) }
             }
             .frame(minWidth: 60, maxWidth: .infinity, alignment: .leading)
 
@@ -1454,14 +1469,7 @@ private struct WaitingAskRow: View {
             HStack(spacing: 6) {
                 Spacer(minLength: 0)
                 if let underWay = answer.underWay {
-                    HStack(spacing: 8) {
-                        BusySpinner(size: 11, color: palette.ink2)
-                        Text(underWay == .approveLink ? DesignCopy.Progress.approve : DesignCopy.Progress.deny)
-                            .font(RavineFonts.font(size: 12.5, weight: .medium))
-                            .foregroundStyle(palette.ink2)
-                            .lineLimit(1)
-                    }
-                    .frame(height: 26)
+                    WaitingRowProgress(text: underWay == .approveLink ? DesignCopy.Progress.approve : DesignCopy.Progress.deny)
                 } else {
                     Button("Deny") {
                         store.submit(.denyLink(link: link.id), history: pinnedHistory)
@@ -1482,19 +1490,7 @@ private struct WaitingAskRow: View {
             }
             .frame(minWidth: 214, alignment: .trailing)
         }
-        .padding(.vertical, 7)
-        .padding(.leading, 14)
-        .padding(.trailing, 10)
-        .background(hovering ? palette.e2.opacity(0.6) : palette.e1)
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(palette.amber)
-                .frame(width: 2)
-                .allowsHitTesting(false)
-        }
-        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
-        .onHover { hovering = $0 }
-        .ravineAnimation(Motion.hover, value: hovering)
+        .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Link from \(computerName)")
     }
