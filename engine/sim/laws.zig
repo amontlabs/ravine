@@ -6990,8 +6990,9 @@ pub fn tablesReadBack(state: *const State, back: *State, buf: []u8, since: u64) 
 
 /// `tablesReadBack`, skipping tables whose value did not change from `before` (which was already
 /// verified on the prior step or initial `save()`), while still round-tripping every changed table
-/// and every newly appended ring event.
-pub fn tablesReadBackChanged(before: *const Before, state: *const State, back: *State, buf: []u8) ?[]const u8 {
+/// and every newly appended ring event. Each table that reads back is kept in `before`, which is
+/// then the state before the next input.
+pub fn changedReadBack(before: *Before, state: *const State, back: *State, buf: []u8) ?[]const u8 {
     const info = @typeInfo(State).@"struct";
     inline for (info.field_names, info.field_types) |name, F| {
         if (F == core.events.Ring) {
@@ -7003,11 +7004,13 @@ pub fn tablesReadBackChanged(before: *const Before, state: *const State, back: *
                 api.decodeAll(api.EventRecord, bytes, &read) catch |err| return @errorName(err);
                 if (!same.eql(api.EventRecord, record, &read)) return "an event reads back as another event";
             }
+            before.last_event = state.ring.last;
         } else {
             if (!same.eql(F, &@field(state, name), &@field(before, name))) {
                 const bytes = api.encodeToBuffer(F, &@field(state, name), buf) catch |err| return @errorName(err);
                 api.decodeAll(F, bytes, &@field(back, name)) catch |err| return @errorName(err);
                 if (!same.eql(F, &@field(state, name), &@field(back, name))) return "a part of the state reads back as another";
+                same.copyValue(F, &@field(before, name), &@field(state, name));
             }
         }
     }

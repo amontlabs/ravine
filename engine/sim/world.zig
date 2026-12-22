@@ -384,6 +384,7 @@ pub fn World(comptime core_fault: core.Planted) type {
         closed_ports: std.AutoHashMapUnmanaged(u64, void) = .empty,
         next_history: u128 = first_history,
         awake: u64 = 0,
+        /// Whether `before` is `state` as it is now, so the next input needs no snapshot.
         before_valid: bool = false,
 
         request: *api.Request,
@@ -719,10 +720,11 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.cov.record(&t);
             w.followed(&t);
             if (w.violation != null) return .lost;
-            if (laws.tablesReadBackChanged(w.before, w.state, w.back, w.save_b)) |detail| {
+            if (laws.changedReadBack(w.before, w.state, w.back, w.save_b)) |detail| {
                 w.fail(.saved_state_round_trips, detail);
                 return .lost;
             }
+            w.before_valid = true;
             w.cov.checked(.saved_state_round_trips);
             if (out.events != null) try w.remember();
             for (out.effects.constSlice()) |row| try w.asked.append(w.gpa, .{ .row = row, .step = w.cov.steps, .restarted = false });
