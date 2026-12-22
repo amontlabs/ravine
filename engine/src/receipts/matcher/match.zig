@@ -2035,7 +2035,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 var to = from;
                 while (to < n and self.facts[all[to]].commit == commit_n) : (to += 1) {
                     const h = &self.facts[all[to]].body.file;
-                    h.count(&last.known, commit_n);
+                    self.countNames(l.count, h, &last.known, commit_n);
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
                     if (h.is.lands) last.lands = true;
@@ -2463,6 +2463,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn leftUpTo(self: *Self, l: *const List, upto: Tid) Left {
             if (self.lists.upTo(l, upto)) |x| return self.leftOf(l.count, &x.known);
             return self.leftOf(l.count, &(self.files.find(l.count, l.key) orelse return .before).names);
+        }
+
+        /// Counts what a fact of commit `tid` did to the names of its file. Of one made before a fact was
+        /// left out, that fact can have said more: its names are not all known.
+        fn countNames(self: *const Self, c: Count, h: *const HeldFile, names: *files_mod.Names, tid: Tid) void {
+            h.count(names, tid);
+            if (self.forgotten[c].left_out) |x| if (h.op == .create and tid <= x.hi) {
+                names.whole = false;
+            };
         }
 
         fn leftOf(self: *const Self, c: Count, names: *const files_mod.Names) Left {
@@ -3121,7 +3130,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const c = f.commit;
             const content = h.is.content and !f.raw_only;
             const x = self.files.get(f.count, key);
-            h.count(&x.names, c);
+            self.countNames(f.count, h, &x.names, c);
             if ((h.op == .unlink or h.isUnnamed()) and (x.removed == null or c >= x.removed_at)) {
                 x.removed_at = c;
                 x.removed = f.opinion;

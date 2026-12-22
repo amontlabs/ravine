@@ -1894,6 +1894,34 @@ fn sayAll(m: anytype, lines: anytype, past: *u64) !void {
     try m.letGo();
 }
 
+test "a file whose removal there was no room for is not taken to have its name still" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    const key: FileKey = .{ .dev = root_dev, .ino = 40, .gen = 1 };
+    const name = try entry(500, "a");
+    try m.commit(0, 20, 0, 1, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = name }});
+    // The next transaction fills the table before it says that the name is gone.
+    for (0..8) |i| try m.fact(0, 21, 2 + i, &.{ .op = .change, .file = .{ .dev = root_dev, .ino = 50 + i, .gen = 1 }, .what = .{ .mode = true }, .mode = 0o600 });
+    try m.fact(0, 21, 10, &.{ .op = .unlink, .file = key, .entry = name });
+    try m.applied(0, 21);
+    try m.flush(0, 0, null, 21);
+    try m.delivered(0, 21);
+    for (0..2) |_| {
+        _ = try m.decide();
+        var at = m.untaken();
+        while (m.next(&at)) |_| {}
+        m.took(at);
+        try m.letGo();
+    }
+    const freed = m.nextFact();
+    try m.commit(0, 23, 0, 11, &.{inodeBeside(key, truncated, 0, .{ .freed = true, .time = true })});
+    try m.delivered(0, 23);
+    _ = try m.decide();
+    try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(freed).?);
+}
+
 test "a report whose fellow the ring lost before it is not called a lie" {
     for ([_]bool{ false, true }) |before_a_checkpoint| {
         var w = try W.init();
