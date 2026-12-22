@@ -105,8 +105,8 @@ fn mib(bytes: usize) f64 {
 
 const t0: i64 = 1_764_288_000_000_000_000;
 
-/// The fields of a line of the bench's record: a checkpoint's, or a tool call's with a command
-/// long enough that a line is about 315 bytes, as in the audit of 30 November.
+/// The fields of a line of the bench's record: a checkpoint's, or a tool call's as a helper sends
+/// it, with its count and a command long enough that a line is about 340 bytes.
 const Fields = struct {
     checkpoint: ?u64,
     n: u64,
@@ -126,6 +126,8 @@ const Fields = struct {
             try jw.write(std.fmt.bufPrint(&buf, "cp {d}", .{cp}) catch "cp");
             return;
         }
+        try jw.objectField("count");
+        try jw.write(.{ .id = @as(u64, 1), .n = f.n });
         try jw.objectField("tool");
         try jw.write("bench");
         try jw.objectField("command");
@@ -151,7 +153,7 @@ fn writeRecord(gpa: std.mem.Allocator, dir: [:0]const u8, history: u128, compute
         const is_cp = n % checkpoint_every == 0;
         if (is_cp) checkpoints += 1;
         const time = t0 + @as(i64, @intCast(n)) * std.time.ns_per_ms;
-        const source: recorder.Source = if (is_cp) .{ .engine_event = .{ .seq = scope.last_engine_event, .history = history } } else .{ .outside_fact = .recorder };
+        const source: recorder.Source = if (is_cp) .{ .engine_event = .{ .seq = scope.last_engine_event, .history = history } } else .{ .outside_fact = .boundary };
         try scope.append(time, if (is_cp) "computer_checkpoint" else "tool_call", source, Fields{ .checkpoint = if (is_cp) checkpoints else null, .n = n });
         if (n % 4096 == 0) try scope.commit();
     }
@@ -285,6 +287,7 @@ fn benchReads(lines: u64) !void {
     std.debug.print("record: {d} lines, {d} checkpoints, {d:.1} MiB, written in {d:.0} ms\n\n", .{ lines, checkpoints, mib(size), ms(nowNs() - write_start) });
     std.debug.print("{s:<44} {s:>13}  {s:>13}\n", .{ "read", "engine time", "engine peak" });
 
+    try benchCounts(gpa, dir);
     var b: Bench = .{};
     const start = nowNs();
     const running = try support.Running.start(b.counting.allocator(), .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
@@ -342,6 +345,20 @@ fn benchReads(lines: u64) !void {
     try b.readAndSay("record.verify", .{ .record = .{ .verify = .{ .computer = @fromBackingInt(1) } } });
 }
 
+/// What taking up the counts of a computer's sources costs, as when the first of them says
+/// hello after the engine started: every line of its record is read.
+fn benchCounts(gpa: std.mem.Allocator, dir: [:0]const u8) !void {
+    var scope = try recorder.Scope.open(gpa, dir, 1);
+    defer scope.close();
+    const fields = try gpa.alloc(u8, recorder.counts.frame_size_max);
+    defer gpa.free(fields);
+    var log: recorder.counts.ScopeLog = .{ .scope = &scope, .filter = null };
+    var counts: recorder.counts.Counts(recorder.counts.ScopeLog) = .init(&log, fields, std.time.ns_per_s);
+    const start = nowNs();
+    try log.recover(gpa, &counts);
+    say("counts taken up from the record", .{ .ns = nowNs() - start, .peak = 0 }, "");
+}
+
 fn benchStartup(scopes: u64) !void {
     const gpa = std.heap.c_allocator;
     var tmp = try support.TmpDir.make("bench-startup");
@@ -350,7 +367,7 @@ fn benchStartup(scopes: u64) !void {
     const data = try tmp.sub(&data_buf, "data");
     var mock: drivers.MockDriver = .{};
     const history = try newHistory(gpa, data, mock.driver());
-    // Ten segments of each scope: 2,000 lines of about 315 bytes, 64 KiB a segment.
+    // Some ten segments of each scope: 2,000 lines of about 340 bytes, 64 KiB a segment.
     const per_scope = 2000;
     var c: u64 = 1;
     while (c <= scopes) : (c += 1) {
