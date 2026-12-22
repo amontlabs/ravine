@@ -33,6 +33,7 @@ pub const net = @import("net.zig");
 pub const tls = @import("tls.zig");
 pub const escaped = @import("escaped.zig");
 pub const unescape = @import("unescape.zig");
+pub const wide = @import("wide.zig");
 pub const model = @import("model.zig");
 pub const policy = @import("policy.zig");
 pub const relay = @import("relay.zig");
@@ -58,6 +59,7 @@ test {
     _ = guard;
     _ = mint;
     _ = names;
+    _ = wide;
     _ = clienthello;
     _ = record;
     _ = config;

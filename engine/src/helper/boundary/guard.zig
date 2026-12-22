@@ -15,6 +15,7 @@ const redact = @import("redact.zig");
 const zstd_blocks = @import("zstd_blocks.zig");
 const escaped = @import("escaped.zig");
 const unescape = @import("unescape.zig");
+const wide = @import("wide.zig");
 
 pub const Verdict = enum {
     /// The reply goes on: its first `Guard.cleared` bytes of content may be forwarded.
@@ -36,13 +37,22 @@ pub const SecretDetectors = struct {
     esc2: escaped.Detector,
     hex: escaped.Detector,
     hex_odd: escaped.Detector,
+    /// Those of text in UTF-16 or UTF-32, given only where the text holds some.
     wide: [escaped.wide_options.len]escaped.Detector,
-    /// Whether a zero byte came: before one, `wide` finds nothing of its own, and is given nothing.
-    wide_active: bool = false,
-    /// The second reader's that reads an escape whose first byte is written as it is, and whether
-    /// one may have come: before one, it is `esc2`.
+    finder: wide.Finder,
+    /// Where the last such stretch starts, how many there were, and how long the first of their views
+    /// was when it began.
+    wide_from: u64 = 0,
+    stretches: u64 = 0,
+    begun: u64 = 0,
+    /// The second reader's that reads an escape whose first byte is written as it is too.
     left: escaped.Detector,
-    left_active: bool = false,
+    /// How many of `esc2` and `left` are given the text now (`unescape.Turns`), and whether those of
+    /// `wide` past the first are. How often each was given it again: it then goes on from where the
+    /// first is.
+    level: u8 = 0,
+    wide_level: u8 = 0,
+    turns: [3]u64 = @splat(0),
 
     pub fn init(gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!SecretDetectors {
         var det = try redact.Detector.init(gpa, set);
@@ -57,12 +67,15 @@ pub const SecretDetectors = struct {
         errdefer hex.deinit(gpa);
         var hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
         errdefer hex_odd.deinit(gpa);
-        var apart = try escaped.Detector.init(gpa, set, escaped.wide_options[0]);
-        errdefer apart.deinit(gpa);
-        var as_is = try escaped.Detector.init(gpa, set, escaped.wide_options[1]);
-        errdefer as_is.deinit(gpa);
+        var wides: [escaped.wide_options.len]escaped.Detector = undefined;
+        var n: usize = 0;
+        errdefer for (wides[0..n]) |*w| w.deinit(gpa);
+        for (&wides, escaped.wide_options) |*w, opts| {
+            w.* = try escaped.Detector.init(gpa, set, opts);
+            n += 1;
+        }
         const left = try escaped.Detector.init(gpa, set, .{ .nest = true, .left = true });
-        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd, .wide = .{ apart, as_is }, .left = left };
+        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd, .wide = wides, .finder = .{ .min = set.w }, .left = left };
     }
 
     pub fn deinit(d: *SecretDetectors, gpa: std.mem.Allocator) void {
@@ -72,6 +85,7 @@ pub const SecretDetectors = struct {
         d.hex.deinit(gpa);
         d.hex_odd.deinit(gpa);
         for (&d.wide) |*w| w.deinit(gpa);
+        d.finder.wipe();
         d.left.deinit(gpa);
         d.det.deinit(gpa);
         d.* = undefined;
@@ -85,28 +99,81 @@ pub const SecretDetectors = struct {
         d.hex.reset();
         d.hex_odd.reset();
         for (&d.wide) |*w| w.reset();
-        d.wide_active = false;
+        d.finder.wipe();
+        d.finder = .{ .min = d.finder.min };
+        d.wide_from = 0;
+        d.stretches = 0;
+        d.begun = 0;
         d.left.reset();
-        d.left_active = false;
+        d.level = 0;
+        d.wide_level = 0;
+        d.turns = @splat(0);
     }
 
     pub fn feedPlain(d: *SecretDetectors, bytes: []const u8) void {
-        if (!d.wide_active and std.mem.findScalar(u8, bytes, 0) != null) {
-            d.wide[0].follow(&d.esc);
-            d.wide[1].followPlain(&d.det);
-            d.wide_active = true;
-        }
-        if (d.wide_active) for (&d.wide) |*w| w.feed(bytes);
-        if (!d.left_active and unescape.Unescaper.mayBeLeft(d.esc2.un.buf[0..d.esc2.un.len], bytes)) {
-            d.left.follow(&d.esc2);
-            d.left_active = true;
-        }
-        if (d.left_active) d.left.feed(bytes);
         d.det.feed(bytes);
-        d.esc.feed(bytes);
-        d.esc2.feed(bytes);
+        unescape.Turns.side_by_side.feed(Readers{ .d = d, .set = &.{ &d.esc, &d.esc2, &d.left }, .at = &d.level, .turns = d.turns[0..2] }, bytes);
+        d.finder.feed(bytes, d);
         d.hex.feed(bytes);
         d.hex_odd.feed(bytes);
+    }
+
+    /// The detectors that share a text, for `unescape.Turns`.
+    const Readers = struct {
+        d: *SecretDetectors,
+        /// With four, the last three are given it together.
+        set: []const *escaped.Detector,
+        at: *u8,
+        turns: []u64,
+
+        pub fn level(f: Readers) u8 {
+            return f.at.*;
+        }
+        fn count(f: Readers, up_to: u8) usize {
+            return if (f.areFour() and up_to > 0) 4 else 1 + @as(usize, up_to);
+        }
+        fn areFour(f: Readers) bool {
+            return f.set.len == 4;
+        }
+        pub fn held(f: Readers) []const u8 {
+            const un = &f.set[f.count(f.at.*) - 1].un;
+            return un.buf[0..un.len];
+        }
+        pub fn raise(f: Readers, to: u8) void {
+            const from = f.count(f.at.*);
+            for (from..f.count(to)) |i| f.set[i].follow(f.set[from - 1]);
+            for (f.turns[f.at.*..to]) |*n| n.* += 1;
+            f.at.* = to;
+        }
+        pub fn give(f: Readers, bytes: []const u8) void {
+            for (f.set[0..f.count(f.at.*)]) |v| v.feed(bytes);
+        }
+        pub fn settle(f: Readers) void {
+            if (f.areFour()) {
+                for (f.set[1..]) |v| if (!v.goesOnAs(f.set[0])) return;
+                f.at.* = 0;
+                return;
+            }
+            while (f.at.* > 0 and f.set[f.at.*].goesOnAs(f.set[f.at.* - 1])) f.at.* -= 1;
+        }
+    };
+
+    // What the finder calls.
+
+    pub fn wideFrom(d: *SecretDetectors, at: u64) void {
+        d.wide_from = at;
+        d.stretches += 1;
+        d.wide_level = 0;
+        d.wide[0].startAt(at);
+        d.begun = d.wide[0].det.m.total;
+    }
+
+    pub fn wideText(d: *SecretDetectors, bytes: []const u8) void {
+        unescape.Turns.wide.feed(Readers{ .d = d, .set = &.{ &d.wide[0], &d.wide[1], &d.wide[2], &d.wide[3] }, .at = &d.wide_level, .turns = d.turns[2..3] }, bytes);
+    }
+
+    pub fn wideEnd(d: *SecretDetectors) void {
+        for (&d.wide, 0..) |*w, i| if (i == 0 or d.wide_level > 0) w.finish();
     }
 
     pub fn feedRaw(d: *SecretDetectors, bytes: []const u8) void {
@@ -115,55 +182,75 @@ pub const SecretDetectors = struct {
 
     pub fn finish(d: *SecretDetectors) void {
         d.esc.finish();
-        d.esc2.finish();
+        if (d.level > 0) d.esc2.finish();
+        if (d.level > 1) d.left.finish();
         d.hex.finish();
         d.hex_odd.finish();
-        if (d.wide_active) for (&d.wide) |*w| w.finish();
-        if (d.left_active) d.left.finish();
+        if (d.finder.isIn()) d.wideEnd();
     }
 
     pub fn found(d: *const SecretDetectors) bool {
-        if (d.wide_active) for (&d.wide) |*w| if (w.foundAny()) return true;
-        if (d.left_active and d.left.foundAny()) return true;
+        for (&d.wide) |*w| if (w.foundAny()) return true;
+        if (d.left.foundAny()) return true;
         return d.det.found.count() > 0 or d.raw.found.count() > 0 or
             d.esc.foundAny() or d.esc2.foundAny() or d.hex.foundAny() or d.hex_odd.foundAny();
     }
 
-    /// A place in what was given: how much came before it, and how long each view was then.
-    pub const Place = struct { plain: u64, raw: u64, views: [view_count]u64 };
-    const view_count = 7;
-
-    /// The detectors of views, in the order of `Place.views`. One that found nothing of its own so
-    /// far goes on from where the one named for it is.
-    fn viewed(d: *const SecretDetectors) [view_count]*const escaped.Detector {
-        return .{ &d.esc, &d.esc2, &d.hex, &d.hex_odd, &d.wide[0], &d.wide[1], &d.left };
-    }
-
-    fn isActive(d: *const SecretDetectors, view: usize) bool {
-        return switch (view) {
-            4, 5 => d.wide_active,
-            6 => d.left_active,
-            else => true,
-        };
-    }
+    /// A place in what was given: how much came before it, how long each view was then, and how often
+    /// each had started again.
+    pub const Place = struct {
+        plain: u64,
+        raw: u64,
+        side: [3]u64,
+        hex: [2]u64,
+        wide: [escaped.wide_options.len]u64,
+        turns: [3]u64,
+        stretches: u64,
+    };
 
     /// Where what was given so far ends.
     pub fn place(d: *const SecretDetectors) Place {
-        var p: Place = .{ .plain = d.det.m.total, .raw = d.raw.m.total, .views = undefined };
-        for (&p.views, d.viewed(), 0..) |*at, v, i| at.* = if (d.isActive(i)) v.det.m.total else switch (i) {
-            4 => d.esc.det.m.total,
-            5 => d.det.m.total,
-            else => d.esc2.det.m.total,
+        var p: Place = .{
+            .plain = d.det.m.total,
+            .raw = d.raw.m.total,
+            .side = .{ d.esc.det.m.total, d.esc2.det.m.total, d.left.det.m.total },
+            .hex = .{ d.hex.det.m.total, d.hex_odd.det.m.total },
+            .wide = undefined,
+            .turns = d.turns,
+            .stretches = d.stretches,
         };
+        for (&p.wide, &d.wide) |*at, *w| at.* = w.det.m.total;
+        // One that is given nothing now is as the first when it is again.
+        for (p.turns[0..2], 0..) |*n, i| if (d.level <= i) {
+            n.* = never;
+        };
+        if (d.wide_level == 0) p.turns[2] = never;
         return p;
     }
+
+    const never = std.math.maxInt(u64);
 
     /// Whether no match that is not found yet covers a byte before `p`. It depends on how much
     /// came since and never on what: whatever a value starts with looks as anything else.
     pub fn isPast(d: *const SecretDetectors, p: *const Place) bool {
         if (d.det.m.holdFrom() < p.plain or d.raw.m.holdFrom() < p.raw) return false;
-        for (d.viewed(), p.views, 0..) |v, at, i| {
-            if (d.isActive(i) and !v.isPast(p.plain, at)) return false;
+        if (!d.hex.isPast(p.plain, p.hex[0]) or !d.hex_odd.isPast(p.plain, p.hex[1])) return false;
+        // A view that started again since goes on from the one before it, and counts as it did.
+        var at = p.side[0];
+        if (!d.esc.isPast(p.plain, at)) return false;
+        for ([_]*const escaped.Detector{ &d.esc2, &d.left }, p.side[1..], 0..) |v, own, i| {
+            if (d.level <= i) break;
+            if (p.turns[i] == d.turns[i]) at = own;
+            if (!v.isPast(p.plain, at)) return false;
+        }
+        if (!d.finder.isIn() or p.plain <= d.wide_from) return true;
+        // A stretch is told of late: how long its view was at a place already past is not known then,
+        // but it was no longer than its text.
+        const known = p.stretches == d.stretches;
+        const first = if (known) p.wide[0] else d.begun + (p.plain - d.wide_from);
+        for (&d.wide, p.wide, 0..) |*w, own, i| {
+            if (i > 0 and d.wide_level == 0) break;
+            if (!w.isPast(p.plain, if (i > 0 and known and p.turns[2] == d.turns[2]) own else first)) return false;
         }
         return true;
     }

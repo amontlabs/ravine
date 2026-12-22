@@ -234,6 +234,14 @@ pub const Matcher = struct {
         @memcpy(verifiers, from.verifiers);
     }
 
+    /// Whether every match this search finds from here on, `other` finds too, its stream being the
+    /// same from here on.
+    pub fn goesOnAs(m: *const Matcher, other: *const Matcher) bool {
+        for (m.verifiers) |v| if (v.active) return false;
+        return std.mem.eql(u8, m.tail[0..m.tail_len], other.tail[0..other.tail_len]) and
+            std.mem.eql(u32, m.trail[0..m.trail_len], other.trail[0..other.trail_len]);
+    }
+
     /// Takes the next bytes of the stream, and tells `sink` what they complete:
     ///
     /// - `sink.mask(at, form, offset, len)`: bytes `at` to `at + len` of the stream are

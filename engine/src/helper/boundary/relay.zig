@@ -8225,17 +8225,23 @@ test "what waits is the same for every start of a value, and for a host that get
     };
     var cuts: [2]std.ArrayList(usize) = @splat(.empty);
     defer for (&cuts) |*list| list.deinit(gpa);
-    for (std.enums.values(CutKind)) |kind| for (0..11) |known| for (letters) |next| for ([_]enum { as_is, percent, hex }{ .as_is, .percent, .hex }) |form| {
+    for (std.enums.values(CutKind)) |kind| for (0..11) |known| for (letters) |next| for ([_]enum { as_is, percent, hex, wide, wide_percent }{ .as_is, .percent, .hex, .wide, .wide_percent }) |form| {
         // What the program knows of the value, and a guess of its next character.
         var guess: [value_len]u8 = values[0];
         guess[known] = next;
-        var buf: [128]u8 = undefined;
+        var buf: [256]u8 = undefined;
         var text: std.ArrayList(u8) = .initBuffer(&buf);
-        text.appendSliceAssumeCapacity("given back: ");
+        // In UTF-16 with what comes before it, as a whole reply is.
+        switch (form) {
+            .as_is, .percent, .hex => text.appendSliceAssumeCapacity("given back: "),
+            .wide, .wide_percent => for ("given back: ") |b| text.appendSliceAssumeCapacity(&.{ b, 0 }),
+        }
         for (guess[0 .. known + 1]) |b| switch (form) {
             .as_is => text.appendAssumeCapacity(b),
             .percent => text.printAssumeCapacity("%{X:0>2}", .{b}),
             .hex => text.printAssumeCapacity("{x:0>2}", .{b}),
+            .wide => text.appendSliceAssumeCapacity(&.{ b, 0 }),
+            .wide_percent => for ("%" ++ std.fmt.bytesToHex([_]u8{b}, .upper)) |x| text.appendSliceAssumeCapacity(&.{ x, 0 }),
         };
         if (kind.isEvents()) text.appendSliceAssumeCapacity("\n\n");
         for (&cuts, &reds, &sets) |*list, *red, *set| {

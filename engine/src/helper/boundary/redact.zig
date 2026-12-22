@@ -24,7 +24,9 @@
 const std = @import("std");
 const forms = @import("forms.zig");
 const match = @import("match.zig");
+const wide_options = @import("escaped.zig").wide_options;
 const unescape = @import("unescape.zig");
+const wide = @import("wide.zig");
 
 pub const Set = match.Set;
 
@@ -175,20 +177,14 @@ pub fn eventEnd(before: []const u8, text: []const u8) ?usize {
 pub const Redactor = struct {
     set: *const Set,
     m: match.Matcher,
-    /// The same search over readers' views of the content (`escaped.zig`): one reader's, a
-    /// second one's that reads an escape again inside the first's view (activated lazily once a
-    /// nested-escape trigger appears), two hex views, and two that read text with zero bytes in
-    /// it as it stands (activated at the first one). The last is of a second reader that reads an
-    /// escape whose first byte is written as it is (activated once one may be).
+    /// The same search over readers' views of the content (`view_options`).
     views: [view_count]View,
-    /// Whether `views[1]` (nested escapes) has been activated; before activation it is identical
-    /// to `views[0]` and skipped completely.
-    nest_active: bool = false,
-    /// Whether a zero byte came: before one, `views[4..6]` find nothing of their own.
-    wide_active: bool = false,
-    /// Whether an escape came whose first byte may be written as it is: before one, `views[6]` is
-    /// the second reader's.
-    left_active: bool = false,
+    /// How many readers besides the first are given the content now (`unescape.Turns`), and of text in
+    /// UTF-16, whether the others are.
+    level: u8 = 0,
+    wide_level: u8 = 0,
+    /// Where the content holds text in UTF-16 or UTF-32: `views[first_wide..]` read it there alone.
+    finder: wide.Finder,
     /// The last content bytes before the piece being searched, as they came: to tell whether a
     /// value's public prefix stood before a removal (`match.Set.publicBefore`).
     recent: [32]u8 = undefined,
@@ -243,29 +239,34 @@ pub const Redactor = struct {
     };
 
     /// The readers whose views are searched: one reader's, a second that reads an escape again
-    /// inside the first's view, a reader of hex, and those of text in UTF-16 as it stands.
-    const view_count = 7;
-    const first_wide = 4;
-    const view_options = [view_count]unescape.Options{ .{}, .{ .nest = true }, .{ .hex = true }, .{ .hex = true, .hex_odd = true }, .{ .zeros = .apart }, .{ .zeros = .as_is }, .{ .nest = true, .left = true } };
+    /// inside the first's view, one that reads an escape whose first byte is written as it is too,
+    /// two of hex, which start at either digit of a run, and those of text in UTF-16.
+    const view_options = [_]unescape.Options{ .{}, .{ .nest = true }, .{ .nest = true, .left = true }, .{ .hex = true }, .{ .hex = true, .hex_odd = true } } ++ wide_options;
+    const view_count = view_options.len;
+    const first_hex = 3;
+    const first_wide = view_count - wide_options.len;
 
     fn isActive(r: *const Redactor, vi: usize) bool {
         return switch (vi) {
-            0, 2, 3 => true,
-            1 => r.nest_active,
-            4, 5 => r.wide_active,
-            else => r.left_active,
+            0...first_hex - 1 => vi <= r.level,
+            first_hex...first_wide - 1 => true,
+            first_wide => r.finder.isIn(),
+            else => r.finder.isIn() and r.wide_level > 0,
         };
     }
 
     /// One reader's view of the content and its search.
     const View = struct {
         const batch_len = 4096;
+        const map_spare = 64;
 
         un: unescape.Unescaper,
         vm: match.Matcher,
         /// For the last `map.len` bytes of the view: the content they came from.
         map: []ViewByte,
         total: u64 = 0,
+        /// How long the view was where the stretch it reads began: no match starts before it.
+        begun: u64 = 0,
         batch: [batch_len]u8 = undefined,
         len: usize = 0,
 
@@ -328,16 +329,58 @@ pub const Redactor = struct {
         }
     };
 
-    /// Whether a second reader may read `pending ++ bytes` in another way than one does: the only
-    /// case where `views[1]` (`nest = true`) can ever differ from `views[0]`.
-    fn mayNest(pending: []const u8, bytes: []const u8) bool {
-        if (pending.len > 0 and unescape.Unescaper.startsEscape(pending[0])) return true;
-        return unescape.Unescaper.mayNest(bytes);
+    /// The readers of the content that share it, for `unescape.Turns`.
+    const Readers = struct {
+        r: *Redactor,
+        first: usize,
+        n: usize,
+        at: *u8,
+
+        pub fn level(f: Readers) u8 {
+            return f.at.*;
+        }
+        /// The last reader that is given the content.
+        fn top(f: Readers, up_to: u8) usize {
+            return f.first + if (f.n > 3 and up_to > 0) f.n - 1 else @as(usize, up_to);
+        }
+        pub fn held(f: Readers) []const u8 {
+            const un = &f.r.views[f.top(f.at.*)].un;
+            return un.buf[0..un.len];
+        }
+        pub fn raise(f: Readers, to: u8) void {
+            const from = f.top(f.at.*);
+            for (from + 1..f.top(to) + 1) |vi| f.r.followView(vi, from);
+            f.at.* = to;
+        }
+        pub fn give(f: Readers, bytes: []const u8) void {
+            for (f.r.views[f.first .. f.top(f.at.*) + 1]) |*v| f.r.giveView(v, bytes);
+        }
+        pub fn settle(f: Readers) void {
+            if (f.n > 3) {
+                for (f.first + 1..f.first + f.n) |vi| if (!f.r.goesOnAs(vi, f.first)) return;
+                f.at.* = 0;
+                return;
+            }
+            while (f.at.* > 0 and f.r.goesOnAs(f.first + f.at.*, f.first + f.at.* - 1)) f.at.* -= 1;
+        }
+    };
+
+    fn giveView(r: *Redactor, v: *View, bytes: []const u8) void {
+        var f: ViewFeed = .{ .r = r, .v = v };
+        v.un.feed(bytes, &f);
+        r.flushView(v);
     }
 
-    fn activateNest(r: *Redactor) void {
-        r.followView(1, 0);
-        r.nest_active = true;
+    /// Whether view `vi` finds nothing from here on that view `other` does not.
+    fn goesOnAs(r: *const Redactor, vi: usize, other: usize) bool {
+        const a = &r.views[vi];
+        const b = &r.views[other];
+        if (!a.un.goesOnAs(&b.un) or !a.vm.goesOnAs(&b.vm)) return false;
+        const m = a.map.len - 1;
+        return for (1..r.set.w + 1) |back| {
+            if (back > a.total - a.begun or back > b.total - b.begun) break true;
+            if (a.map[@intCast((a.total - back) & m)] != b.map[@intCast((b.total - back) & m)]) break false;
+        } else true;
     }
 
     /// Has view `to` go on from where view `from` is, which read all before it as `to` would have.
@@ -349,6 +392,7 @@ pub const Redactor = struct {
         v1.un.opts = opts;
         v1.vm.follow(&v0.vm);
         v1.total = v0.total;
+        v1.begun = v0.begun;
         v1.len = 0;
         const m = v0.map.len - 1;
         var pos = v0.vm.holdFrom();
@@ -358,19 +402,27 @@ pub const Redactor = struct {
         }
     }
 
-    /// Called before the piece that holds the first zero byte is searched.
-    fn activateWide(r: *Redactor) void {
-        r.followView(first_wide, 0);
-        // What reads no escape read what the search of the bytes as they are did.
-        const v = &r.views[first_wide + 1];
-        v.un = .{ .opts = v.un.opts, .start = r.m.total };
-        v.vm.follow(&r.m);
-        v.total = r.m.total;
-        v.len = 0;
-        var pos = r.m.holdFrom();
-        while (pos < v.total) : (pos += 1) v.map[@intCast(pos & (v.map.len - 1))] = ViewByte.make(pos, pos + 1, false);
-        r.wide_active = true;
-    }
+    /// What the finder calls.
+    const WideFeed = struct {
+        r: *Redactor,
+
+        pub fn wideFrom(f: WideFeed, at: u64) void {
+            for (f.r.views[first_wide..]) |*v| {
+                breakOff(&v.vm);
+                v.un = .{ .opts = v.un.opts, .start = at };
+                v.begun = v.total;
+            }
+            f.r.wide_level = 0;
+        }
+        pub fn wideText(f: WideFeed, bytes: []const u8) void {
+            unescape.Turns.wide.feed(Readers{ .r = f.r, .first = first_wide, .n = wide_options.len, .at = &f.r.wide_level }, bytes);
+        }
+        pub fn wideEnd(f: WideFeed) void {
+            for (f.r.views[first_wide..], first_wide..) |*v, vi| {
+                if (vi == first_wide or f.r.wide_level > 0) f.r.endView(v);
+            }
+        }
+    };
 
     /// `feed_max` is the most bytes given between two calls of `consume`.
     pub fn init(gpa: std.mem.Allocator, set: *const Set, feed_max: usize) error{OutOfMemory}!Redactor {
@@ -385,7 +437,7 @@ pub const Redactor = struct {
         const n = set.forms.len;
         const verifiers = try gpa.alloc(match.Verifier, (1 + view_count) * n);
         errdefer gpa.free(verifiers);
-        const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + View.batch_len + 64);
+        const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + View.batch_len + View.map_spare);
         const maps = try gpa.alloc(ViewByte, view_count * map_len);
         const near = nearOf(set);
         var views: [view_count]View = undefined;
@@ -397,6 +449,7 @@ pub const Redactor = struct {
             .set = set,
             .m = match.Matcher.init(set, verifiers[0..n]),
             .views = views,
+            .finder = .{ .min = set.w },
             .buf = buf,
             .extents = extents,
         };
@@ -410,6 +463,7 @@ pub const Redactor = struct {
         // What is still held may be a value, or part of one.
         std.crypto.secureZero(u8, r.buf);
         for (&r.views) |*v| v.wipe();
+        r.finder.wipe();
         gpa.free(r.buf);
         gpa.free(r.extents);
         gpa.free(r.m.verifiers.ptr[0 .. (1 + view_count) * r.set.forms.len]);
@@ -425,9 +479,10 @@ pub const Redactor = struct {
             v.wipe();
             v.* = View.init(r.set, v.vm.verifiers, v.map, v.un.opts);
         }
-        r.nest_active = false;
-        r.wide_active = false;
-        r.left_active = false;
+        r.level = 0;
+        r.wide_level = 0;
+        r.finder.wipe();
+        r.finder = .{ .min = r.finder.min };
         r.recent_len = 0;
         r.len = 0;
         r.sent = 0;
@@ -510,24 +565,10 @@ pub const Redactor = struct {
         // The search reads the bytes as they came; the changes go to the copy in `buf`.
         r.piece = bytes;
         r.piece_at = at;
-        if (!r.wide_active and std.mem.findScalar(u8, bytes, 0) != null) r.activateWide();
         r.m.feed(bytes, r);
-        if (!r.nest_active and mayNest(r.views[0].un.buf[0..r.views[0].un.len], bytes)) {
-            r.activateNest();
-        }
-        if (!r.left_active) {
-            const second = &r.views[if (r.nest_active) 1 else 0];
-            if (unescape.Unescaper.mayBeLeft(second.un.buf[0..second.un.len], bytes)) {
-                r.followView(6, if (r.nest_active) 1 else 0);
-                r.left_active = true;
-            }
-        }
-        for (&r.views, 0..) |*v, vi| {
-            if (!r.isActive(vi)) continue;
-            var f: ViewFeed = .{ .r = r, .v = v };
-            v.un.feed(bytes, &f);
-            r.flushView(v);
-        }
+        unescape.Turns.side_by_side.feed(Readers{ .r = r, .first = 0, .n = first_hex, .at = &r.level }, bytes);
+        for (r.views[first_hex..first_wide]) |*v| r.giveView(v, bytes);
+        r.finder.feed(bytes, WideFeed{ .r = r });
         r.release();
         if (r.lost) return error.HeldTooMuch;
         // What the next piece's search may look back at.
@@ -594,13 +635,17 @@ pub const Redactor = struct {
             r.len = e.off;
         };
         for (&r.views, 0..) |*v, vi| {
-            if (!r.isActive(vi)) continue;
-            var f: ViewFeed = .{ .r = r, .v = v };
-            v.un.finish(&f);
-            r.flushView(v);
+            if (r.isActive(vi)) r.endView(v);
         }
         r.finished = true;
         r.n_ext = 0;
+    }
+
+    /// The text `v` reads ended.
+    fn endView(r: *Redactor, v: *View) void {
+        var f: ViewFeed = .{ .r = r, .v = v };
+        v.un.finish(&f);
+        r.flushView(v);
     }
 
     fn flushView(r: *Redactor, v: *View) void {
@@ -619,7 +664,7 @@ pub const Redactor = struct {
         for (&r.views, 0..) |*v, vi| {
             if (!r.isActive(vi)) continue;
             if (v.un.pending()) floor = @min(floor, v.un.start);
-            const vh = v.vm.holdFrom();
+            const vh = @max(v.vm.holdFrom(), v.begun);
             if (vh < v.total) floor = @min(floor, @as(u64, v.map[@intCast(vh & (v.map.len - 1))].from));
         }
         return floor;
@@ -1003,6 +1048,37 @@ test "headers read whole: a value in a header is replaced in place" {
     try testing.expectEqual(@as(u64, 1), removals.count());
 }
 
+test "data with zero bytes is read as text in UTF-16 only where it holds some" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask_: [value.len]u8 = @splat('*');
+    var set = try Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{});
+    defer set.deinit(gpa);
+    var r = try Redactor.init(gpa, &set, 16 * 1024);
+    defer r.deinit(gpa);
+    var prng = std.Random.DefaultPrng.init(0xb17e5);
+    const rnd = prng.random();
+    const data = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(data);
+    rnd.bytes(data);
+    // Records with zero bytes between them, as an archive holds them.
+    for (0..data.len / 2048) |i| {
+        const record = data[i * 2048 ..][0..1024];
+        @memset(record, 0);
+        for ([_]usize{ 0, 100, 108, 116, 124, 257 }) |at| @memcpy(record[at..][0..7], "0000644");
+    }
+    var at: usize = 0;
+    while (at < data.len) : (at += 16 * 1024) {
+        try r.content(data[at..][0 .. 16 * 1024]);
+        r.consume(r.ready().len);
+    }
+    for (r.views[Redactor.first_wide..]) |*v| try testing.expectEqual(@as(u64, 0), v.total);
+    var text: [2 * value.len]u8 = @splat(0);
+    for (value, 0..) |ch, i| text[2 * i] = ch;
+    try r.content(&text);
+    try testing.expect(r.removals.count() > 0);
+}
+
 test "framing made to hold content back without end is refused" {
     const value = "0123456789abcdefghijklmnopqrstuvwxyz";
     const mask_: [value.len]u8 = @splat('-');
@@ -1105,7 +1181,6 @@ test "text that comes in pieces is changed as the same text in one piece, whatev
     defer out.deinit(gpa);
     var held: std.ArrayList(u8) = .empty;
     defer held.deinit(gpa);
-    const escaped = @import("escaped.zig");
     for ([_]match.Mode{ .runs, .whole }) |mode| {
         var set = try Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{ .mode = mode });
         defer set.deinit(gpa);
@@ -1146,7 +1221,7 @@ test "text that comes in pieces is changed as the same text in one piece, whatev
             held.clearRetainingCapacity();
             try held.appendSlice(gpa, text.items);
             var removals: Removals = .{};
-            try escaped.redactAll(gpa, &set, held.items, &removals, .{});
+            try @import("escaped.zig").redactAll(gpa, &set, held.items, &removals, .{});
             for (text.items, whole.ready(), held.items, 0..) |was, a, b, at| {
                 if (b == was or a != was or std.mem.findScalar(u8, "Kioq*", was) != null) continue;
                 // It writes over the `data: ` between two parts of a value too, which holds none.

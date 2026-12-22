@@ -22,12 +22,13 @@
 //! are read as the HTML standard reads them: any number of digits, `;` optional after a number,
 //! and the standard's names for ASCII punctuation (`&sol;`, `&plus;`, `&equals;` and others).
 //! An escape whose first byte is written as it is, before an escape, is read again too, in a third
-//! view: `\&quot;` is JSON's `\"` in HTML. Zero bytes are dropped, between the characters of an escape as well, so
-//! text in UTF-16 or UTF-32 reads as its ASCII.
+//! view: `\&quot;` is JSON's `\"` in HTML. Zero bytes are dropped.
 //!
-//! Text with a zero byte is read as it stands too, the zero bytes alone left out, with its line
-//! breaks and without (`unescape.Zeros`): the search of the bytes as they are finds nothing in it,
-//! and a value with an escape's letters in it (`%2F`, `\\n`) is whole in no view that reads escapes.
+//! Text in UTF-16 or UTF-32 is read in four more ways (`wide_options`), where it holds such
+//! characters (`wide.zig`): each of these three views, an escape read across the zero bytes between
+//! its characters, and the text as it stands, the zero bytes alone left out. The search of the bytes
+//! as they are finds nothing in it, and a value with an escape's letters in it (`%2F`, `\\n`) is
+//! whole in no view that reads escapes.
 //!
 //! `+` is not read as a space: base64 values hold `+`. A value with a space is searched with its
 //! spaces written `+` as one more form (`forms.zig`).
@@ -49,8 +50,9 @@ pub const Unescaper = unescape.Unescaper;
 /// `forms.value_max` bytes of value written in base64, under 5,500 bytes.
 const ring_bits = 8192;
 
-/// The views of text with a zero byte in it that read it as it stands.
-pub const wide_options = [_]Options{ .{ .zeros = .apart }, .{ .zeros = .as_is } };
+/// The views of text in UTF-16 or UTF-32: one reader's, the text as it stands, and a second reader's
+/// both ways.
+pub const wide_options = [_]Options{ .{ .zeros = .inside }, .{ .zeros = .as_is }, .{ .zeros = .inside, .nest = true }, .{ .zeros = .inside, .nest = true, .left = true } };
 
 /// Searches the view of text that arrives in pieces, and is never changed: a reply that streams.
 pub const Detector = struct {
@@ -98,20 +100,23 @@ pub const Detector = struct {
         d.un.opts = opts;
         d.escapes = from.escapes;
         d.pos = from.pos;
-        d.followSearch(&from.det);
-    }
-
-    /// `follow`, of the search of the bytes as they are.
-    pub fn followPlain(d: *Detector, from: *const redact.Detector) void {
-        d.un = .{ .opts = d.un.opts, .start = from.m.total };
-        d.escapes = .empty;
-        d.pos = from.m.total;
-        d.followSearch(from);
-    }
-
-    fn followSearch(d: *Detector, from: *const redact.Detector) void {
-        d.det.m.follow(&from.m);
+        d.det.m.follow(&from.det.m);
         d.batch_len = 0;
+    }
+
+    /// Whether this view goes on as `other` does, which it was followed from or that from it.
+    pub fn goesOnAs(d: *const Detector, other: *const Detector) bool {
+        if (!d.un.goesOnAs(&other.un) or !d.det.m.goesOnAs(&other.det.m)) return false;
+        return for (1..d.det.m.tail_len + 1) |back| {
+            if (back > d.pos or back > other.pos) break true;
+            if (d.escapes.isSet(@intCast((d.pos - back) % ring_bits)) != other.escapes.isSet(@intCast((other.pos - back) % ring_bits))) break false;
+        } else true;
+    }
+
+    /// Starts again with the text at `at`: no match holds what was given before.
+    pub fn startAt(d: *Detector, at: u64) void {
+        d.un = .{ .opts = d.un.opts, .start = at };
+        redact.breakOff(&d.det.m);
     }
 
     pub fn feed(d: *Detector, bytes: []const u8) void {
@@ -402,12 +407,14 @@ pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, remo
     if (has_esc) {
         // Asked of the text before anything in it is replaced.
         const has_zero = std.mem.findScalar(u8, text, 0) != null;
-        const has_left = Unescaper.mayBeLeft(&.{}, text);
+        const has_left = Unescaper.mayBeLeft(text);
         const lines = opts.lines;
         if (try w.pass(.{ .lines = lines })) _ = try w.pass(.{ .lines = lines, .nest = true });
         if (has_left) _ = try w.pass(.{ .lines = lines, .nest = true, .left = true });
         if (has_zero) for (wide_options) |wide| {
-            _ = try w.pass(.{ .lines = lines, .zeros = wide.zeros });
+            var reads = wide;
+            reads.lines = lines;
+            _ = try w.pass(reads);
         };
     }
     if (redact.nearOf(set).next(text, 0) < text.len) {
@@ -725,6 +732,28 @@ test "a value that holds the letters of an escape is removed from UTF-16 text as
             }
         }
     };
+}
+
+test "a value written in two nestings is removed with a zero byte right beside it" {
+    const gpa = testing.allocator;
+    const value = "dVzeQOq8Cc45vUJE/%25";
+    const mask: [value.len]u8 = @splat('*');
+    var written: std.ArrayList(u8) = .empty;
+    defer written.deinit(gpa);
+    for (value) |ch| try written.print(gpa, "\\u{{{x}}}", .{ch});
+    for ([_]match.Mode{ .whole, .runs }) |mode| {
+        var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = mode });
+        defer set.deinit(gpa);
+        for ([_][2][]const u8{ .{ "HOME=/root\x00C:\\", "0\x00LANG=C\x00" }, .{ "\x00", "\x00" }, .{ "k\x00\x00\x00", "0\x00\x00" } }) |beside| {
+            const text = try std.mem.concat(gpa, u8, &.{ beside[0], written.items, beside[1] });
+            defer gpa.free(text);
+            for ([_]usize{ 1, 7, 4096 }) |piece| {
+                const got = try searchedEveryWay(&set, text, piece);
+                defer gpa.free(got);
+                for (got[beside[0].len..][0..written.items.len]) |ch| try testing.expectEqual(@as(u8, '*'), ch);
+            }
+        }
+    }
 }
 
 test "a backslash that only stands before a value takes no letter of it" {
