@@ -313,6 +313,16 @@ test "four bytes of a prefix among the filesystem's own numbers are left as they
     try expectKept(d);
 }
 
+test "a private key that runs into a block of names refuses the fork" {
+    const d = try testImage();
+    defer gpa.free(d);
+    // In a block in use that no file names, before the folder's.
+    @memcpy(blockOf(d, 39)[4000..][0..37], "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n");
+    image.setBlockUsed(d, 39, true);
+    image.sealAll(d);
+    try testing.expectError(error.Pem, scrubbed(d));
+}
+
 test "what lies before a block of names on the disk is erased up to it" {
     const d = try testImage();
     defer gpa.free(d);

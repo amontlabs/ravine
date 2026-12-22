@@ -357,8 +357,8 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, clean: *std.D
 /// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
 /// blocks before their punch, metadata, and blocks no file names. Skips sparse holes (`nextData`)
 /// and interior file/punched blocks already proven clean (`clean`). A block of `kept` holds names
-/// or is the filesystem's own, and is scrubbed or checked already: the pass reads nothing of it, and
-/// what comes before it ends there.
+/// or is the filesystem's own, and is scrubbed or checked already: the pass reads nothing of it, a
+/// token before it ends there, and a private key that has not ended fails the scrub.
 fn overwriteTokens(
     gpa: std.mem.Allocator,
     s: StorageIo,
@@ -431,6 +431,8 @@ fn overwriteTokens(
         if (try files.scrubWindow(buf[0..got], starts, tokens, dirty[0..dirty_blocks], &carry, final)) {
             try writeDirty(s, h, buf[0..got], at, dirty[0..dirty_blocks]);
         }
+        // A key that runs into a block of names ends in none of what the pass may erase.
+        if (carry.cut and stop < size) return error.Pem;
         // A key that runs on goes on in the next window, `starts` bytes later.
         if (carry.active) carry.at -= starts;
         at += starts;

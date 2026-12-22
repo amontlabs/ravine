@@ -1269,6 +1269,8 @@ pub const Carry = struct {
     at: usize = 0,
     /// The bytes of the key wiped so far.
     wiped: usize = 0,
+    /// The last window ended before the key did.
+    cut: bool = false,
 };
 
 /// Wipes the private key from `from` through its `-----END ... PRIVATE KEY-----` line, whatever
@@ -1280,6 +1282,7 @@ fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry)
     const tail = "PRIVATE KEY-----";
     const limit = if (final or window.len < pem_line) window.len else window.len - pem_line;
     carry.active = false;
+    carry.cut = false;
     var found: ?usize = null;
     var search = from;
     // Each turn looks at one "-----END " past the last: at most one per byte of the window.
@@ -1301,6 +1304,7 @@ fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry)
         carry.active = true;
         carry.at = limit;
     }
+    carry.cut = found == null and final;
     if (end > from) {
         carry.wiped += end - from;
         wipe(window, from, end, dirty);
