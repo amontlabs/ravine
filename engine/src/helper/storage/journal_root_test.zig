@@ -142,6 +142,8 @@ const World = struct {
     tears: bool = false,
     gap: bool = false,
     said: [blocks]bool = @splat(false),
+    /// The inode the last fact of a making was of.
+    made_ino: u64 = 0,
     failed: ?anyerror = null,
     next_file: u32 = 0,
 
@@ -150,7 +152,10 @@ const World = struct {
         switch (e) {
             .gap => w.gap = true,
             .fact => |f| {
-                if (!f.fact.what.blocks) for (f.fact.blocks()) |r| {
+                // An inode taken into use is made anew, and what is said of its blocks is said of all of them:
+                // the names of a directory made follow.
+                const made = f.fact.what.blocks and w.made_ino != 0 and f.fact.file != null and f.fact.file.?.ino == w.made_ino;
+                if (!f.fact.what.blocks or made) for (f.fact.blocks()) |r| {
                     for (0..r.len) |k| if (r.start + k < blocks) {
                         w.said[@intCast(r.start + k)] = true;
                     };
@@ -158,6 +163,7 @@ const World = struct {
                 // Its making says the inode too.
                 switch (f.fact.op) {
                     .create => if (f.fact.file) |k| {
+                        w.made_ino = k.ino;
                         if (k.ino <= image.inodes) w.said[@intCast(image.inodeBlock(@intCast(k.ino)))] = true;
                     },
                     .write, .change, .unowned, .link, .unlink, .rename => {},
@@ -247,6 +253,7 @@ const World = struct {
         w.landed = null;
         w.gap = false;
         w.said = @splat(false);
+        w.made_ino = 0;
         const from: usize = @intCast(x.b * bs);
         w.obs.written(x.b, w.disk.img[from..][0..if (x.part) 512 else @as(usize, @intCast(x.n * bs))]);
         for (0..blocks) |b| {

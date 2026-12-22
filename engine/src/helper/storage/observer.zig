@@ -1225,7 +1225,7 @@ pub const Observer = struct {
             self.gap(.{ .reason = if (ahead) .resync else .journal, .block = self.fsBlockOf(0), .commit = self.next.seq });
             return self.again(x);
         }
-        if (self.tail.pos == 0) {
+        if (self.tail.pos == 0 or x.pos == 0) {
             self.next = x;
             self.head = x;
             self.head_known = x.pos != 0;
@@ -1260,8 +1260,8 @@ pub const Observer = struct {
     /// transaction was written in place, and that one is where it says.
     fn holds(self: *Observer, x: Place) bool {
         const empty = self.tail.pos == 0;
-        // A clean mount starts one sequence further.
-        const next = x.seq == self.next.seq or (empty and x.seq == self.next.seq +% 1);
+        // A clean mount starts one sequence further, and an unmount leaves an empty log one further.
+        const next = x.seq == self.next.seq or ((empty or x.pos == 0) and x.seq == self.next.seq +% 1);
         if (x.pos == 0) return next and !self.waitsBefore(null);
         if (self.waitsBefore(x.seq)) return false;
         if (next) return (empty or x.pos == self.next.pos) and !self.startsAt(x);
@@ -3031,6 +3031,39 @@ test "a clean mount's first transaction, one past the superblock's sequence, is 
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
 
+test "a clean unmount is no gap, and what the next mount commits is told" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    try r.makeFile(11, "a", 30);
+    var j: image.Journal = .{};
+    const some = [_]u64{ image.inodeBlock(11), image.root_block };
+    try j.commit(r.logical, r.disk, &some, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The kernel writes all in place, empties the log, and numbers one past the transaction that
+    // would come next.
+    j.seq += 1;
+    try j.checkpoint(r.logical, r.disk, &some, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/a", obs.path(11, &buf));
+    // The next mount starts one further again.
+    j.seq += 1;
+    try r.makeFile(12, "b", 31);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 2), r.facts(.create));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    // The same superblock while a block of the log is not in its place is one.
+    j.seq += 1;
+    try j.checkpoint(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+}
+
 test "a rewritten journal superblock says where the log goes on" {
     const r = try Rig.init(64, true);
     defer r.deinit();
@@ -4774,6 +4807,24 @@ test "a copy older than a transaction missed accounts for no write in place" {
     r.rec.events.clearRetainingCapacity();
     r.write(&obs, 45, &old);
     try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+}
+
+test "a root directory that could not be read is read again once its inode is written" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    r.sync();
+    // The inode of the root says nothing a reader takes.
+    r.disk[image.inodeBlock(root_ino) * block_size + image.inode_size + 40] ^= 0xFF;
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    try testing.expect(!obs.namesWait());
+    r.write(&obs, image.inodeBlock(root_ino), r.logical[@intCast(image.inodeBlock(root_ino) * block_size)..][0..block_size]);
+    try testing.expect(obs.namesWait());
+    try r.readNames(&obs);
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/a", obs.path(11, &buf));
 }
 
 test "after a transaction missed no name is taken from the next" {

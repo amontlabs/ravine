@@ -280,7 +280,7 @@ pub const Names = struct {
 
     /// Nothing is known but, at most, that directories are to be read.
     pub fn isEmpty(self: *const Names) bool {
-        return self.dirs.high <= 1 and self.blks.high == 0;
+        return self.dirs.high <= 1 and self.unread_dirs == self.dirs.high and self.blks.high == 0;
     }
 
     pub fn unread(self: *const Names) bool {
