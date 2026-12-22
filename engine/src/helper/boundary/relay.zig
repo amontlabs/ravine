@@ -956,9 +956,13 @@ pub const HandoffListener = struct {
     cancel_pipe: [2]net.Fd = .{ -1, -1 },
     path_buf: [net.unix_path_max]u8 = undefined,
     path_len: usize = 0,
+    /// Tests only: how many times the loop took no connection from a socket that had one.
+    test_failed_accepts: std.atomic.Value(u32) = .init(0),
 
     pub const max_workers = 1024;
     const poll_ms = 100;
+    /// How long the loop waits after a connection it could not take.
+    const accept_pause_ms = 50;
 
     pub const Options = struct {
         /// Connections served at once; past it one is closed as soon as it is taken.
@@ -966,6 +970,8 @@ pub const HandoffListener = struct {
         /// What serves each connection: the network stack's handoffs, or another channel of the
         /// computer's that is served the same way, such as a service's (`service.zig`).
         serve: Serve = serveHandoff,
+        /// Tests only: called before the loop starts.
+        test_before_thread: ?*const fn (l: *HandoffListener) void = null,
     };
 
     /// Serves one connection taken on the socket, every wait of which ends once `cancel` is
@@ -985,6 +991,7 @@ pub const HandoffListener = struct {
         l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .serve_fn = options.serve, .cancel_pipe = pipe };
         @memcpy(l.path_buf[0..path.len], path);
         l.path_len = path.len;
+        if (builtin.is_test) if (options.test_before_thread) |hook| hook(l);
         // The pipe is closed by the `errdefer` above, once.
         l.thread = std.Thread.spawn(.{}, loop, .{l}) catch |err| {
             l.listener.close(l.socketPath());
@@ -1017,7 +1024,16 @@ pub const HandoffListener = struct {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
-            const fd = net.accept(l.listener.fd) orelse continue;
+            const fd = net.accept(l.listener.fd) orelse {
+                if (builtin.is_test) _ = l.test_failed_accepts.fetchAdd(1, .acq_rel);
+                // With no descriptor left, Linux keeps the connection waiting and the socket
+                // readable: without a pause the loop would take a whole core until one is freed.
+                net.waitOr(-1, true, accept_pause_ms, l.cancel_pipe[0]) catch |err| switch (err) {
+                    error.TimedOut => {},
+                    error.Closed => return,
+                };
+                continue;
+            };
             const slot = l.workers.take(fd, l.limit) orelse {
                 net.close(fd);
                 continue;
@@ -7917,4 +7933,39 @@ test "a host is told when the program leaves before its reply came" {
     const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     try b.host.writeAll(reply, 5000);
     try testing.expectEqualStrings(reply, try TlsConn.read(&b.program, &buf, reply.len));
+}
+
+test "a listener that cannot take the connection waiting for it pauses before it tries again, and stops at once" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "stuck");
+    const Stuck = struct {
+        var peer: net.Fd = -1;
+        /// Puts a socket that is always readable and never gives a connection in the listener's
+        /// place: what a listener is on Linux once no descriptor is left.
+        fn put(l: *HandoffListener) void {
+            var pair: [2]net.Fd = undefined;
+            if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair)) return;
+            if (c.write(pair[1], "x", 1) != 1) return;
+            net.close(l.listener.fd);
+            l.listener.fd = pair[0];
+            peer = pair[1];
+        }
+    };
+    defer if (Stuck.peer >= 0) net.close(Stuck.peer);
+    var l: HandoffListener = undefined;
+    const t0 = net.monotonicMs();
+    try l.start(h.shared, path, .{ .test_before_thread = Stuck.put });
+    var stopped = false;
+    defer if (!stopped) l.stop();
+    while (l.test_failed_accepts.load(.acquire) < 4) {
+        if (net.monotonicMs() - t0 > 10_000) return error.TestUnexpectedResult;
+        var nap: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&nap, null);
+    }
+    // Three whole pauses lie between four tries.
+    try testing.expect(net.monotonicMs() - t0 >= 3 * HandoffListener.accept_pause_ms);
+    l.stop();
+    stopped = true;
 }
