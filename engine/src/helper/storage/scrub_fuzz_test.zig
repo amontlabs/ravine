@@ -287,6 +287,8 @@ test "fuzz the scrub of a database, its log and its journal" {
     try entry(&corpus, from.journal[512..1024], (512 + 520 * 2) << 8 | 3);
     try entry(&corpus, &@as([24]u8, @splat(0xFF)), 28 << 8 | 1);
     try entry(&corpus, &@as([64]u8, @splat(1)), 7 << 8 | 4);
+    // A file that leaves 8 bytes of each page free, below a log that leaves none.
+    try entry(&corpus, &.{8}, 20 << 8);
     try testing.fuzz({}, fuzzDatabase, .{ .corpus = corpus.items });
 }
 

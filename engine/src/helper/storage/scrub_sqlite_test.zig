@@ -1456,3 +1456,20 @@ test "the pages of a change that was half written, which the journal takes back,
         try secrets.expectGone(journal);
     }
 }
+
+test "a database whose file and log leave other bytes of a page free ends the scrub" {
+    for ([_][2]u8{ .{ 0, 24 }, .{ 24, 0 } }) |keep| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(5);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        // `VACUUM` can write the database anew with other bytes left at the end of each page.
+        const was = (try growing(a, r, &secrets, .{ .keep = keep[0] }, 20, 20))[0];
+        const is = (try growing(a, r, &secrets, .{ .keep = keep[1] }, 30, 30))[0];
+        var wal = try Log.start(a, 4096, true, 5);
+        try wal.commit(was, is, true);
+        try expectLogFork(a, was, wal.out.items, 1, &secrets);
+    }
+}

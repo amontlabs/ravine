@@ -609,6 +609,8 @@ const View = struct {
     trunks: std.DynamicBitSetUnmanaged = .{},
     /// The pages that a row goes on in.
     seen: std.DynamicBitSetUnmanaged = .{},
+    /// The bytes of the page held that something uses, of those SQLite uses in this state.
+    taken: std.DynamicBitSetUnmanaged = .{},
 
     fn image(v: *const View, p: u32) ?Image {
         if (p == 0 or p > v.count) return null;
@@ -825,8 +827,6 @@ const Scrub = struct {
     log: ?Log = null,
     journal: ?Journal = null,
     page: u32 = 0,
-    /// The bytes of the page held that something uses.
-    taken: std.DynamicBitSetUnmanaged = .{},
     /// A secret was found, and one of them was a private key.
     found: bool = false,
     key: bool = false,
@@ -881,7 +881,6 @@ const Scrub = struct {
             .journal => older.items,
         } else &.{};
         var live = (try s.view(over, images, own)) orelse return false;
-        s.taken = try .initEmpty(s.a, live.usable);
         // The file as someone finds it who removes the log or the journal.
         var apart: ?View = if (over != null) try s.view(null, &.{}, own) else null;
         if (apart) |*v| v.live = &live;
@@ -948,6 +947,7 @@ const Scrub = struct {
         v.free = try .initEmpty(s.a, v.top + 1);
         v.trunks = try .initEmpty(s.a, v.top + 1);
         v.seen = try .initEmpty(s.a, v.top + 1);
+        v.taken = try .initEmpty(s.a, v.usable);
         try s.markFree(&v, u32At(&head, 32));
         return v;
     }
@@ -1006,7 +1006,7 @@ const Scrub = struct {
         if (!Tree.isKind(kind[0])) return;
         const bytes = s.room.page[0..v.usable];
         try s.room.cache.read(im.file, im.at, bytes);
-        const tree = Tree.parse(bytes, p == 1, &s.taken) orelse return;
+        const tree = Tree.parse(bytes, p == 1, &v.taken) orelse return;
         s.use(im);
         for (0..tree.cells) |i| {
             const c = tree.cell(i) orelse continue;
@@ -1105,8 +1105,8 @@ const Scrub = struct {
         const len = tree.bytes.len;
         var freed: usize = u16At(tree.bytes, tree.head + 1);
         var at: usize = 0;
-        while (nextBit(&s.taken, at, false)) |start| {
-            const to = nextBit(&s.taken, start, true) orelse len;
+        while (nextBit(&v.taken, at, false)) |start| {
+            const to = nextBit(&v.taken, start, true) orelse len;
             var from = start;
             while (freed != 0 and freed < to) {
                 const next: usize = if (freed + 4 <= len) u16At(tree.bytes, freed) else 0;
