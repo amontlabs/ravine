@@ -5,12 +5,10 @@ import './trilogy/trilogy.css';
 import { mountChrome } from './chrome';
 import { installNavigation, type RouteController } from './nav';
 import { PlaybackClock } from './trilogy/clock';
-import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
-import { FILM_ORDER, FILMS, getFilmModule, loadFilmModule, type FilmCatalogEntry } from './trilogy/registry';
+import { activeSubtitleAt, activeTheme, sceneAt, TrilogyEngine } from './trilogy/engine';
+import { FILM_ORDER, FILMS, getFilmModule, loadFilmModule } from './trilogy/registry';
 import type { FilmId, FilmModule } from './trilogy/types';
 
-export type VideoId = FilmId;
-export type VideoEntry = FilmCatalogEntry;
 export const VIDEOS = FILMS;
 export const VIDEO_ORDER = FILM_ORDER;
 
@@ -147,13 +145,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (!scrubRect) scrubRect = scrubEl.getBoundingClientRect();
     return scrubRect;
   };
-  const activeSceneAt = (t: number) => {
-    const scenes = activeModule.timeline.scenes;
-    for (let i = scenes.length - 1; i >= 0; i--) {
-      if (t >= scenes[i].start) return scenes[i];
-    }
-    return scenes[0] ?? null;
-  };
+  const activeSceneAt = (t: number) => sceneAt(activeModule.timeline.scenes, t);
   const cancelPrefetch = () => {
     if (!prefetchHandle) return;
     if (prefetchIsIdle && typeof cancelIdleCallback === 'function') {

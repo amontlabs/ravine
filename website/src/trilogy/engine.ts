@@ -46,6 +46,14 @@ export function activeSubtitleAt(cues: readonly SubtitleCue[], t: number): Subti
   return null;
 }
 
+/** The scene playing at time `t`: the last one that has started, the first before any has. */
+export function sceneAt(scenes: readonly SceneMeta[], t: number): SceneMeta | null {
+  for (let i = scenes.length - 1; i >= 0; i--) {
+    if (t >= scenes[i].start) return scenes[i];
+  }
+  return scenes[0] ?? null;
+}
+
 export class TrilogyEngine {
   readonly root: HTMLDivElement;
   private readonly stageEl: HTMLDivElement;
@@ -282,7 +290,7 @@ export class TrilogyEngine {
   }
 
   private syncCanvasSceneLayer(t: number) {
-    const activeMeta = this.sceneAt(t);
+    const activeMeta = this.film && sceneAt(this.film.timeline.scenes, t);
     for (let i = 0; i < this.built.length; i++) {
       const b = this.built[i];
       const isCurrent = activeMeta ? b.meta.id === activeMeta.id : i === 0;
@@ -424,15 +432,6 @@ export class TrilogyEngine {
 
   currentFilm(): FilmModule | null {
     return this.film;
-  }
-
-  sceneAt(t: number): SceneMeta | null {
-    if (!this.film) return null;
-    const scenes = this.film.timeline.scenes;
-    for (let i = scenes.length - 1; i >= 0; i--) {
-      if (t >= scenes[i].start) return scenes[i];
-    }
-    return scenes[0] ?? null;
   }
 
   renderAt(rawT: number, rawMotionT?: number) {
