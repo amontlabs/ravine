@@ -393,6 +393,8 @@ const Fake = struct {
     secret_epoch: u64 = 0,
     detached: ?control.DetachSecret = null,
     wiped: u64 = 0,
+    /// The number of the policy it had when it was told to wipe a secret.
+    wiped_at_epoch: u64 = 0,
     checkpointed: u64 = 0,
     port: u64 = 0,
     /// The guest port, host port and generation of the last forward or preview asked; a
@@ -765,6 +767,7 @@ const Fake = struct {
             .wipe_secret => |w| {
                 r = f.wipe_reply;
                 f.wiped = w.id;
+                f.wiped_at_epoch = if (f.policy) |p| p.epoch else 0;
             },
             .checkpoint => |k| {
                 r = f.checkpoint_reply;
@@ -4054,6 +4057,129 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
         try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
         try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(65) } }));
     }
+}
+
+test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
+    const Case = enum {
+        /// The first holder is under a fork, or the last.
+        first_forks,
+        last_forks,
+        /// The first holder leaves the wipe itself unanswered.
+        first_hangs,
+        /// One holder refuses the wipe: the one that is done first, or last.
+        first_done_refuses,
+        last_done_refuses,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .cmd_timeout_ms = 60_000, .workers = engine_workers });
+        defer b.deinit();
+        var kept: Fake = undefined;
+        try runFake(&b, &kept, 1, "main");
+        defer kept.stop();
+        var free: Fake = undefined;
+        try runFake(&b, &free, 65, "other");
+        defer free.stop();
+        b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
+        const refused: control.Reply = .{ .err = .{ .code = .failed } };
+        const by: CommandTag = switch (case) {
+            .first_forks, .last_forks, .first_done_refuses, .last_done_refuses => .fork,
+            .first_hangs => .wipe_secret,
+        };
+        kept.keep(by);
+        if (by == .fork) {
+            issue(&b, try forkOf(&b, 1, 20));
+            try kept.waitSent(.fork, 1);
+        }
+        switch (case) {
+            .first_forks, .last_forks, .first_hangs => {},
+            .first_done_refuses => free.wipe_reply = refused,
+            .last_done_refuses => kept.wipe_reply = refused,
+        }
+        const deletion = rowOf(try deletionOf(30, if (case == .last_forks) &.{ 65, 1 } else &.{ 1, 65 }));
+        b.driver.driver().issue(&deletion, b.sink);
+        try free.waitSent(.wipe_secret, 1);
+        // Nor does it hold up a change of the holder it is done with.
+        try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
+        try testing.expectEqual(@as(usize, 0), kept.asked(.wipe_secret));
+
+        kept.letGo(by);
+        try testing.expectEqual(switch (case) {
+            .first_forks, .last_forks, .first_hangs => ok,
+            .first_done_refuses, .last_done_refuses => failed,
+        }, try outcomeOf(b.sink, &deletion, &b.seen));
+        for ([_]*Fake{ &kept, &free }) |f| try testing.expectEqual(@as(usize, 1), f.asked(.wipe_secret));
+    }
+}
+
+test "no change of a holder passes a deletion asked before it, when the holders are never free together" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 60_000, .workers = engine_workers });
+    defer b.deinit();
+    var one: Fake = undefined;
+    try runFake(&b, &one, 1, "main");
+    defer one.stop();
+    var two: Fake = undefined;
+    try runFake(&b, &two, 2, "second");
+    defer two.stop();
+    b.sink.setLive(&.{ cid(1), cid(2) });
+    for ([_]*Fake{ &one, &two }) |f| {
+        f.keep(.apply_policy);
+        issue(&b, narrowingOf(f.id, 2));
+        try f.waitSent(.apply_policy, 1);
+    }
+    issue(&b, try deletionOf(30, &.{ 1, 2 }));
+    const last = [_]EffectRow{ rowOf(narrowingOf(1, 3)), rowOf(narrowingOf(2, 3)) };
+    for (&last) |*row| b.driver.driver().issue(row, b.sink);
+    // The first holder's own changes go on, the second's still waiting.
+    one.letGo(.apply_policy);
+    try testing.expectEqual(ok, try outcomeOf(b.sink, &last[0], &b.seen));
+    two.letGo(.apply_policy);
+    try testing.expectEqual(ok, try outcomeOf(b.sink, &last[1], &b.seen));
+    for ([_]*Fake{ &one, &two }) |f| {
+        try testing.expectEqual(@as(usize, 1), f.asked(.wipe_secret));
+        try testing.expectEqual(@as(u64, 2), f.wiped_at_epoch);
+    }
+}
+
+test "a deletion some of whose holders are done when the driver is let go answers nothing, and is asked of each again" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 60_000, .workers = engine_workers });
+    defer b.deinit();
+    var kept: Fake = undefined;
+    try runFake(&b, &kept, 1, "main");
+    defer kept.stop();
+    var free: Fake = undefined;
+    try runFake(&b, &free, 65, "other");
+    defer free.stop();
+    b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
+    kept.keep(.fork);
+    issue(&b, try forkOf(&b, 1, 20));
+    try kept.waitSent(.fork, 1);
+    const deletion = rowOf(try deletionOf(30, &.{ 1, 65 }));
+    b.driver.driver().issue(&deletion, b.sink);
+    try free.waitSent(.wipe_secret, 1);
+    // The fork is answered once the driver is being let go, so no worker takes the holder left.
+    const Ender = struct {
+        fn run(driver: *HelperDriver, f: *Fake) void {
+            while (!driver.stopping.load(.acquire)) sleepUs(500);
+            f.letGo(.fork);
+        }
+    };
+    const ender = try std.Thread.spawn(.{}, Ender.run, .{ b.driver, &kept });
+    b.driver.driver().attach(null);
+    ender.join();
+    while (b.sink.take()) |p| switch (p) {
+        .driver => |d| try testing.expect(d.effect != deletion.id),
+        .observation => {},
+    };
+    try testing.expectEqual(@as(usize, 0), kept.asked(.wipe_secret));
+
+    b.driver.driver().attach(b.sink);
+    try testing.expectEqual(ok, try b.runRow(&deletion));
+    try testing.expectEqual(@as(usize, 1), kept.asked(.wipe_secret));
+    try testing.expectEqual(@as(usize, 2), free.asked(.wipe_secret));
 }
 
 test "computers whose helpers hang leave a worker to the others, whatever is asked of them" {
