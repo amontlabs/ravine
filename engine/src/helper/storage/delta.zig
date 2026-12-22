@@ -392,13 +392,14 @@ pub const Store = struct {
         self.copies += n;
     }
 
-    /// One `F_FULLFSYNC` of the open delta's data and one of its index, then every write waiting
-    /// on the batch goes through.
+    /// One `F_FULLFSYNC` of the open delta's data, when the batch stored some, and one of its
+    /// index, then every write waiting on the batch goes through.
     pub fn flushBatch(self: *Store) Error!void {
         const o = if (self.open) |*open| open else return;
         if (o.batch_blocks == 0 and !self.anyWaiting()) return;
         if (!self.planted.no_fence) {
-            self.s.fullsync(o.data) catch |err| {
+            // Blocks of zeros store no data: a batch of them alone has only its entries to flush.
+            if (o.data_off > o.batch_data_off) self.s.fullsync(o.data) catch |err| {
                 self.failBatch();
                 return err;
             };
@@ -811,4 +812,39 @@ test "a moment never taken that holds copies is folded into the older delta at t
     try testing.expectEqualSlices(u8, one, image);
     try store.moment(2);
     try testing.expectEqualSlices(u64, &.{2}, try store.flushDisk());
+}
+
+test "a batch over blocks of zeros flushes the index alone, and its checkpoint outlives a power cut" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const zeros = try testing.allocator.alloc(u8, 32 * block_size);
+    defer testing.allocator.free(zeros);
+    @memset(zeros, 0);
+    zeros[20 * block_size] = 1;
+    try sim.writeDurable(chain_mod.disk_name, zeros);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        const flushes = &sim.op_calls[@backingInt(io_mod.Op.fullsync)];
+        var before = flushes.*;
+        const new: [8 * block_size]u8 = @splat(0xEE);
+        try testing.expectEqual(State.waiting, try store.submit(1, .write, 0, new.len));
+        try store.flushBatch();
+        try store.land(1, &new);
+        try testing.expectEqual(@as(u64, 1), flushes.* - before);
+        // One block that holds a byte: its data is flushed before the index.
+        before = flushes.*;
+        try testing.expectEqual(State.waiting, try store.submit(2, .write, 16 * block_size, new.len));
+        try store.flushBatch();
+        try store.land(2, &new);
+        try testing.expectEqual(@as(u64, 2), flushes.* - before);
+        _ = try store.flushDisk();
+        sim.crashAs(.lose_all);
+    }
+    sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 32, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, zeros, image);
 }
