@@ -4847,3 +4847,88 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
     }
     try expectNoLooseBuffers();
 }
+
+test "a sync of a removed host that ends after ravine registered its name again, and the app's drop after it, leave the new host's entries" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var tmp = try support.TmpDir.make("c-late-sync");
+    defer tmp.remove();
+    const root = tmp.path();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{root});
+    try sys.mkdirPrivate(data);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/ssh-config", .{root});
+    try sys.writeFileAtomic(root, "ssh-config", "");
+    const old_key = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    const new_key = "AAAAC3NzaC1lZDI1NTE5AAAAIB8eHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgEA";
+    var body_buf: [2048]u8 = undefined;
+    // The old host is asked for its computers, and answers once `go` is there.
+    const body = try std.fmt.bufPrint(&body_buf,
+        \\case "$2" in
+        \\  host) cat >/dev/null; echo "Let the key in." ;;
+        \\  ssh-entries)
+        \\    if [ "$RAVINE_TARGET" = me@old ]; then
+        \\      : > "{0s}/waiting"; while [ ! -e "{0s}/go" ]; do sleep 0.01; done
+        \\      printf 'ravine-ssh-entries 1\n3 api ravine {1s}\n4 gone ravine {1s}\n'
+        \\    else printf 'ravine-ssh-entries 1\n9 api ravine {2s}\n'; fi ;;
+        \\  *) cat >/dev/null; echo "ravine: There is no group \`$2\`." >&2; exit 2 ;;
+        \\esac
+    , .{ root, old_key, new_key });
+    var ssh_buf: sys.PathBuf = undefined;
+    ravine.useSsh(try io.remote.writeFakeSsh(root, "ssh", body, &ssh_buf));
+    defer ravine.useSsh(null);
+
+    const Command = struct {
+        fn run(d: [:0]const u8, dir: [:0]const u8, words: []const u8) !void {
+            var name_buf: sys.PathBuf = undefined;
+            var line: [1024]u8 = undefined;
+            const script = try std.fmt.bufPrint(&line, "'{s}' server {s} --data '{s}'", .{ ravine_bin.path, words, d });
+            const program = try io.remote.writeFakeSsh(dir, "run", script, &name_buf);
+            const ran = (try io.remote.runBounded(gpa, program, "x", &.{"x"}, .{ .stdout_max = 4096 })).?;
+            defer ran.deinit(gpa);
+            try testing.expectEqual(@as(u8, 0), ran.ended.exited);
+        }
+        fn sync(d: [:0]const u8, c: [:0]const u8, want_ok: bool) !void {
+            var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+            try expectOk(ravine.ravine_host_sync_ssh(str(d), str("devbox"), str("/usr/local/bin/ravine"), str(c), &out));
+            defer _ = ravine.ravine_buf_free(&out);
+            try expectHolds(bufText(&out), if (want_ok) "\"ok\":true" else "\"ok\":false");
+        }
+        fn late(d: [:0]const u8, c: [:0]const u8, failed: *bool) void {
+            sync(d, c, false) catch {
+                failed.* = true;
+            };
+        }
+    };
+    try Command.run(data, root, "add devbox me@old");
+    var failed = false;
+    const late = try std.Thread.spawn(.{}, Command.late, .{ data, cfg, &failed });
+    var flag_buf: sys.PathBuf = undefined;
+    const waiting = try sys.pathZ(&flag_buf, "{s}/waiting", .{root});
+    while (true) {
+        _ = sys.stat(waiting) catch {
+            sys.sleepMs(2);
+            continue;
+        };
+        break;
+    }
+    try Command.run(data, root, "remove devbox");
+    try Command.run(data, root, "add devbox me@new");
+    try Command.sync(data, cfg, true);
+    try sys.writeFileAtomic(root, "go", "");
+    late.join();
+    // What the app does with its stale row once that sync ended.
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_host_drop_ssh(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(cfg), &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    var p: sys.PathBuf = undefined;
+    const conf = try sys.readFileAlloc(gpa, try sys.pathZ(&p, "{s}/ssh/remote.conf", .{data}), 1 << 16);
+    defer gpa.free(conf);
+    try expectHolds(conf, " proxy 9 --host devbox");
+    try testing.expect(std.mem.indexOf(u8, conf, "gone.devbox") == null);
+    const listing = try sys.readFileAlloc(gpa, try sys.pathZ(&p, "{s}/ssh/remote/devbox/entries", .{data}), 1 << 16);
+    defer gpa.free(listing);
+    try expectHolds(listing, new_key);
+    try testing.expect(!failed);
+}
