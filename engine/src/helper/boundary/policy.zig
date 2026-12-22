@@ -771,11 +771,14 @@ pub const Registry = struct {
     }
 
     /// The verdict of the rules in force on `f`, the rule version it is given under, and the id
-    /// of the rule that decided it, copied with its reason into `text`.
+    /// of the rule that decided it, copied with its reason into `text`. A connection to a read
+    /// host, asked about by its host alone, is decided as `decide` does: a rule that names a
+    /// method or a path decides its requests.
     pub fn verdict(r: *Registry, f: rules.Facts, later: bool, text: *RuleText) struct { v: rules.Verdict, version: u64, rule: []const u8 } {
         r.lock();
         defer r.unlock();
-        const v = verdictOf(r.policy, f, later);
+        const whole = f.method == null and f.path == null and r.policy.isRead(f.host);
+        const v = verdictOf(r.policy, f, later or whole);
         return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(v.rule(), text) };
     }
 
@@ -1051,6 +1054,23 @@ test "a read host not on the list is held as a whole when the computer asks, wha
     try testing.expect(decide(&p, .{ .host = "new.example" }).same(.{ .hold = .read }));
     // On the list, its requests are held one by one.
     try testing.expect(decide(&p, .{ .host = "listed.example" }).same(.read));
+}
+
+test "a held connection to a read host is decided again as it was held, not by a rule on some of its requests" {
+    var p = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"read":["new.example"],"roots":"r","rules":[
+        \\ {"id":"d","action":"deny","host":"new.example","method":"POST"}]}
+    );
+    defer p.deinit();
+    var reg = Registry.init(&p);
+    var e: Entry = .{};
+    try testing.expect(reg.enter(&e, .{ .host = "new.example" }, NoHold{}).same(.{ .hold = .read }));
+    defer reg.leave(&e);
+    var text: RuleText = undefined;
+    // Asked of the connection by its host alone, as when your yes lets it go.
+    try testing.expectEqual(rules.Action.hold, reg.verdict(.{ .host = "new.example" }, false, &text).v.action.?);
+    // Its requests are still decided by the rule.
+    try testing.expectEqual(rules.Action.deny, reg.verdict(.{ .host = "new.example", .method = "POST", .path = "/" }, false, &text).v.action.?);
 }
 
 test "an open computer passes addresses and reads its read hosts; a closed one refuses all" {
