@@ -126,6 +126,9 @@ pub const Options = struct {
     shipped_roots: ?mac_roots.ReadFn = null,
     /// How long the start waits for them, from the moment it needs them.
     shipped_roots_wait_ms: u32 = 2000,
+    /// Whether a resume that failed with no word on how far it got is one no vCPU was asked for. On
+    /// macOS libkrun says so when some were (patch 0023); on Linux it says the same of both.
+    resume_failure_is_refusal: bool = sys.is_darwin,
     /// Writes one line to the helper's log.
     say: ?*const fn (line: []const u8) void = null,
     /// hvc0 on a pty read into `console.log`; false: libkrun's log.
@@ -285,6 +288,9 @@ pub const Runner = struct {
     roots_memory: mac_roots.InMemory = undefined,
     /// The last of the hook's faults told to the engine and the record. Under `mutex`.
     faults_told: u32 = 0,
+    /// The phase says `booted` after a resume that failed with no word on whether any vCPU runs. Under
+    /// `mutex`.
+    unsure: bool = false,
     roots_buf: sys.PathBuf = undefined,
     threads: [4]?std.Thread = @splat(null),
 
@@ -387,9 +393,9 @@ pub const Runner = struct {
         if (last) r.net.roots = path;
         const passed: []const u8 = if (there and !last) "; the list read last does not load and is passed over" else "";
         if (last)
-            r.sayRoots("the roots macOS ships could not be read ({s}): hosts are checked against those read last, in {s}", .{ why, path })
+            r.sayLine("the roots macOS ships could not be read ({s}): hosts are checked against those read last, in {s}", .{ why, path })
         else
-            r.sayRoots("the roots macOS ships could not be read ({s}){s}: hosts are checked against {s}, which may lack some and may hold one marked as never trusted", .{ why, passed, r.opts.roots });
+            r.sayLine("the roots macOS ships could not be read ({s}){s}: hosts are checked against {s}, which may lack some and may hold one marked as never trusted", .{ why, passed, r.opts.roots });
     }
 
     /// Keeps `pem`, a list just read, for later starts and points the boundary at it: at the file, or,
@@ -411,7 +417,7 @@ pub const Runner = struct {
             in_memory = true;
             r.roots_held = pem;
             r.net.roots = r.roots_memory.path();
-            r.sayRoots("the roots macOS ships could not be kept in {s} ({t}): this run checks hosts against them, and a later one that cannot read them has an older list or none", .{ path, err });
+            r.sayLine("the roots macOS ships could not be kept in {s} ({t}): this run checks hosts against them, and a later one that cannot read them has an older list or none", .{ path, err });
         }
     }
 
@@ -423,7 +429,8 @@ pub const Runner = struct {
         r.roots_held = null;
     }
 
-    fn sayRoots(r: *Runner, comptime fmt: []const u8, args: anytype) void {
+    /// One line of the helper's log.
+    fn sayLine(r: *Runner, comptime fmt: []const u8, args: anytype) void {
         const say = r.opts.say orelse return;
         var buf: [512 + 2 * sys.path_max]u8 = undefined;
         say(std.fmt.bufPrint(&buf, fmt, args) catch return);
@@ -902,6 +909,7 @@ pub const Runner = struct {
                     return;
                 };
                 r.phase = .paused;
+                r.unsure = false;
                 // Its held requests end as at any pause, saying so. An answer keeps no lock of the
                 // runner's: one that came before this let its request go, and one that comes after
                 // finds no request, as with any hold that ended (`hold-sentence`).
@@ -1432,6 +1440,7 @@ pub const Runner = struct {
             return failed;
         };
         r.phase = .paused;
+        r.unsure = false;
         // A paused computer's held requests end, saying so; their asks stay open.
         r.net.endHolds();
         r.drain();
@@ -1441,7 +1450,8 @@ pub const Runner = struct {
     fn unpause(r: *Runner) control.Reply {
         const h = r.handle orelse return failed;
         switch (r.phase) {
-            .booted => return .ok,
+            // Not known to run, it is asked again: an answer never rests on what is supposed.
+            .booted => if (!r.unsure) return .ok,
             .paused => {},
             .waiting, .holding, .exited => return refused,
         }
@@ -1455,21 +1465,49 @@ pub const Runner = struct {
             r.hook.mutex.unlock();
             if (faults != r.faults_told) r.tellFault(faults);
         }
-        const reply: control.Reply = if (h.resumeWait(pause_timeout_ms, null)) .ok else |err| switch (err) {
-            // Some vCPUs run, and the others as each answers: the computer runs, though not all of
-            // it within the time given.
-            error.ResumeLate => failed,
-            // None runs, and none will.
-            else => {
+        const began = sys.tryAwakeNs() catch 0;
+        var diag: krun.Diag = .{};
+        const how: Resumed = if (h.resumeWait(pause_timeout_ms, &diag)) .done else |err| switch (err) {
+            error.ResumeLate => .late,
+            error.Withdrawn, error.FeatureDisabled => .refused,
+            error.Failed, error.LeftRunning => if (r.opts.resume_failure_is_refusal) .refused else .unknown,
+        };
+        const took_ms = ((sys.tryAwakeNs() catch began) -| began) / std.time.ns_per_ms;
+        switch (how) {
+            .refused => {
                 if (r.hook_ready) r.hook.stayPaused();
+                r.phase = .paused;
+                r.unsure = false;
+                r.reached.setPaused(true);
                 return failed;
             },
-        };
+            .done, .late => {},
+            .unknown => r.sayLine("the resume failed after {d} ms, and nothing says whether the computer runs: it counts as running ({s})", .{ took_ms, diag.message() }),
+        }
         if (r.hook_ready) r.hook.unpause();
         r.phase = .booted;
+        r.unsure = switch (how) {
+            .unknown => true,
+            .done, .late, .refused => false,
+        };
         r.reached.setPaused(false);
-        return reply;
+        return switch (how) {
+            .done => .ok,
+            .late, .unknown, .refused => failed,
+        };
     }
+
+    /// How a resume ended.
+    const Resumed = enum {
+        /// Every vCPU runs.
+        done,
+        /// Some run, and the others as each answers.
+        late,
+        /// None runs, and none will.
+        refused,
+        /// It failed, and some may run.
+        unknown,
+    };
 
     fn checkpoint(r: *Runner, id: u64) control.Reply {
         if (!r.hook_ready or !r.bridge_ready) return failed;

@@ -2627,6 +2627,8 @@ fn caseResumeRefusedAfterFault(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     copyFailed(run.r);
+    // As on macOS, where a failure that does not say otherwise is one before any vCPU was asked.
+    run.r.opts.resume_failure_is_refusal = true;
     // Withdrawn, or refused, whether or not the disk's worker still had a change of the guest's to
     // make: libkrun does not stop it with the vCPUs.
     for ([_][:0]const u8{ "resume: timed out and withdrawn; it will not happen", "resume: the event loop stopped while carrying it out" }) |says| {
@@ -2657,7 +2659,7 @@ fn caseResumeLateAfterFault(slot: usize) !void {
     defer run.end();
     copyFailed(run.r);
     // Some vCPUs run, and the others as each answers.
-    fake.resume_says = "resume: 1 of 4 vCPUs did not answer; the VM runs again as each vCPU asked to resume answers";
+    fake.resume_says = "resume: vcpu 1 did not resume within 1s; the VM runs again as each vCPU asked to resume answers";
     fake.write_on_resume = 301;
     try expectErr(.failed, try ask(run.r, .@"resume"));
     try (fake.resume_write orelse return error.TestUnexpectedResult);
@@ -2666,6 +2668,49 @@ fn caseResumeLateAfterFault(slot: usize) !void {
     try testing.expect(!run.r.hook.paused_by_fault and !run.r.reached.paused.load(.acquire));
     try expectOk(try ask(run.r, .@"resume"));
     copyFailed(run.r);
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try run.stop();
+}
+
+fn caseResumeFailedNobodyKnows(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    var opts = options(&w, 1);
+    // As on Linux, where libkrun says the same of a resume no vCPU heard and of one that came late.
+    opts.resume_failure_is_refusal = false;
+    try run.startSlot(slot, &w, opts);
+    defer run.end();
+    copyFailed(run.r);
+    fake.resume_says = "resume: vcpu response: Timeout";
+    fake.write_on_resume = 301;
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    // The guest may run: what it writes lands, and a new fault pauses it.
+    try (fake.resume_write orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+    // It may not: a resume asked for again is asked of libkrun again, never answered from what the
+    // helper supposes.
+    const asked = fake.resumes.load(.acquire);
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    try testing.expectEqual(asked + 1, fake.resumes.load(.acquire));
+    // One that surely runs none puts the pause back; the computer was not paused by a fault now.
+    fake.resume_says = "resume: timed out and withdrawn; it will not happen";
+    fake.write_on_resume = null;
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+    try testing.expect(run.r.reached.paused.load(.acquire) and !run.r.hook.paused_by_fault);
+    // Once done, it is known.
+    fake.resume_says = null;
+    try expectOk(try ask(run.r, .@"resume"));
+    const known = fake.resumes.load(.acquire);
+    try expectOk(try ask(run.r, .@"resume"));
+    try testing.expectEqual(known, fake.resumes.load(.acquire));
+    // A pause of a computer nobody knows of leaves it paused, for sure.
+    fake.resume_says = "resume: vcpu response: Timeout";
+    try expectOk(try ask(run.r, .pause));
+    try expectErr(.failed, try ask(run.r, .@"resume"));
+    try expectOk(try ask(run.r, .pause));
     try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
     try run.stop();
 }
@@ -2894,6 +2939,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseResumeAfterFault,
         caseResumeRefusedAfterFault,
         caseResumeLateAfterFault,
+        caseResumeFailedNobodyKnows,
         caseFaultWhilePausedIsTold,
         caseFaultPauseEndsHolds,
         caseAnswerDuringFaultPause,
