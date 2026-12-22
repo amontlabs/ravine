@@ -441,8 +441,51 @@ fn collect(waiters: []Waiter, waiter_fp: []const usize, live: []bool, carried: [
     };
 }
 
+/// Whether the disk takes, and makes durable, all that is written now.
+fn diskIsCalm(t: *const Table) bool {
+    return t.faults.disk.grows() and t.faults.flush_fails == 0 and !t.faults.cut_fails and !t.faults.folder_flush_fails;
+}
+
+/// The engine's side of an Allow once whose line was taken without being durable: should the
+/// helper's restart find it gone, it is sent again, for its ask line is still answered. No other
+/// answer may be missing after a restart.
+const Engine = struct {
+    /// The rule version each was given under, while its line is not known to be durable.
+    in_doubt: ?Sent = null,
+    /// Found missing after a restart.
+    missing: ?Sent = null,
+
+    const Sent = struct { fi: usize, gen: u32, version: u64 };
+
+    /// Allow once `gen` of fingerprint `fi` was taken. Its line is written only after every line
+    /// before it is durable, so at most one is in doubt.
+    fn taken(e: *Engine, t: *const Table, fi: usize, gen: u32, version: u64) void {
+        e.in_doubt = if (t.unsure) .{ .fi = fi, .gen = gen, .version = version } else null;
+    }
+
+    fn restarted(e: *Engine, t: *Table) void {
+        const d = e.in_doubt orelse return;
+        e.in_doubt = null;
+        const key = modelFp(d.fi).key;
+        if (t.spentYes(key, d.gen) or t.findLate(key, d.gen) != null) return;
+        for (t.pending.items) |p| if (p.gen == d.gen and std.mem.eql(u8, &p.key, &key)) return;
+        e.missing = d;
+    }
+
+    fn sendAgain(e: *Engine, t: *Table) void {
+        // Written again whole, the log holds every answer.
+        if (!t.unsure) e.in_doubt = null;
+        const m = e.missing orelse return;
+        _ = t.answer(.{ .key = modelFp(m.fi).key, .gen = m.gen, .answer = .once, .version = m.version }) catch |err| switch (err) {
+            error.Full, error.LogFailed => return,
+        };
+        e.missing = null;
+        e.taken(t, m.fi, m.gen, m.version);
+    }
+};
+
 /// What happens at one step of a random history; arriving and answering come twice as often.
-const Step = enum { arrive, arrive_too, answer, answer_too, version, rule, end, forward, crash, disk };
+const Step = enum { arrive, arrive_too, answer, answer_too, version, rule, end, forward, crash, disk, flush, cut, folder };
 
 /// One random history from `seed`, with `planted` faults: the laws it broke.
 fn history(dir: *TmpDir, seed: u64, planted: Planted) !Laws {
@@ -471,6 +514,7 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
     // Allow once answers given, per (fingerprint, generation), and the next generation.
     var onces: [4][8]bool = @splat(@splat(false));
     var gens: [4]u32 = @splat(1);
+    var engine: Engine = .{};
     // Released requests still carrying their yes, as the relay would hold them.
     var carried: [6]?hold.Yes = @splat(null);
     var carried_fp: [6]usize = @splat(0);
@@ -520,14 +564,18 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                 }
                 const va = issued;
                 laws.failed[fi][g] = false;
+                const calm = diskIsCalm(&t);
                 if (t.answer(.{ .key = modelFp(fi).key, .gen = g, .answer = a, .version = va })) |_| {
                     switch (a) {
-                        .once => onces[fi][g] = true,
+                        .once => {
+                            onces[fi][g] = true;
+                            engine.taken(&t, fi, g, va);
+                        },
                         .add, .deny, .always => {},
                     }
                 } else |err| {
                     // The engine opens the line again: the next answer is one to the same line.
-                    if (t.faults.disk.grows()) return err;
+                    if (calm) return err;
                     laws.failed[fi][g] = true;
                     gens[fi] = g;
                 }
@@ -566,6 +614,7 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                     .deny => !planted.relay.skip_deny_check,
                     .allow, .hold => false,
                 };
+                const calm = diskIsCalm(&t);
                 if (r.boolean()) {
                     if (denied) {
                         // A deny before forwarding uses the yes up.
@@ -573,7 +622,7 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
                         laws.used_up[fi][@min(y.gen, 7)] = true;
                     } else if (t.spend(y) catch no: {
                         // Not written spent: nothing goes on, and the yes goes back.
-                        if (t.faults.disk.grows()) return error.SpendFailed;
+                        if (calm) return error.SpendFailed;
                         t.giveBack(y, &modelFp(fi));
                         break :no false;
                     } or planted.relay.forward_twice) {
@@ -591,26 +640,40 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
             // The helper crashes and starts again: parked requests end, released ones end
             // without their yes being spent, and the table is read back from its log.
             .crash => if (r.uintLessThan(u8, 6) == 0) {
-                // What a disk that takes no write at all could not be told, a crash forgets.
+                // What a disk that takes no write at all, or makes none durable, could not be told, a
+                // crash forgets.
                 for (t.owed.items) |sp| for (0..4) |fi| {
                     if (std.mem.eql(u8, &sp.key, &modelFp(fi).key)) laws.used_up[fi][@min(sp.gen, 7)] = false;
                 };
-                const disk = t.faults.disk;
+                const trouble = t.faults;
                 t.endAll();
                 live = @splat(false);
                 carried = @splat(null);
                 const v = t.version;
                 t.deinit();
                 t = try Table.init(gpa, rules.hooks(), v, dir.path);
-                t.faults = faults;
-                t.faults.disk = disk;
+                t.faults = trouble;
+                engine.restarted(&t);
             },
             // The disk is full, or takes nothing at all, and then takes writes again.
             .disk => t.faults.disk = if (!t.faults.disk.grows()) .ok else r.enumValue(hold.Disk),
+            // What is written is not made durable, a few times or until this step comes again.
+            .flush => t.faults.flush_fails = if (t.faults.flush_fails > 0) 0 else if (r.boolean()) r.intRangeAtMost(usize, 1, 4) else std.math.maxInt(usize),
+            // What is past the durable lines cannot be cut off, until this step comes again.
+            .cut => t.faults.cut_fails = !t.faults.cut_fails,
+            // A log written again is in place, and its folder's entry never durable, until this step
+            // comes again.
+            .folder => t.faults.folder_flush_fails = !t.faults.folder_flush_fails,
         }
+        engine.sendAgain(&t);
         collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
     }
-    // The newest version reaches the helper and every hold ends.
+    // The disk is well again, the newest version reaches the helper and every hold ends.
+    t.faults.disk = .ok;
+    t.faults.flush_fails = 0;
+    t.faults.cut_fails = false;
+    t.faults.folder_flush_fails = false;
+    engine.sendAgain(&t);
     while (version < issued) {
         version += 1;
         t.applyVersion(version);
@@ -636,7 +699,7 @@ fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted
 
 test "random histories keep every law of the protocol model, through crashes, limits and late versions" {
     const parallel = @import("parallel_test.zig");
-    const rounds: usize = 12;
+    const rounds: usize = 48;
     var next: std.atomic.Value(usize) = .init(0);
     const Runner = struct {
         fn run(_: usize, _: usize, gpa: std.mem.Allocator, next_p: *std.atomic.Value(usize)) anyerror!void {
@@ -766,7 +829,7 @@ test "each law reports a history whose table or relay was planted with a fault t
                     const case = ctx.cases[idx];
                     var found = false;
                     // Some laws break only when several rare steps meet.
-                    for (0..400) |round| {
+                    for (0..4000) |round| {
                         const laws = try historyWith(gpa, &dir, 0x20261208 + round, case.planted);
                         if (laws.broken.contains(case.law)) {
                             found = true;

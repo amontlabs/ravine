@@ -1354,9 +1354,11 @@ pub const Table = struct {
             if (!decided) return error.Full;
         }
         t.append("A {x} {d} {s} {d}", .{ g.key, g.gen, g.answer.name(), g.version }) catch |err| {
-            if (builtin.is_test and t.faults.keep_failed) t.pending.appendAssumeCapacity(g);
             switch (err) {
-                error.LogFailed => return error.LogFailed,
+                error.LogFailed => {
+                    if (builtin.is_test and t.faults.keep_failed) t.pending.appendAssumeCapacity(g);
+                    return error.LogFailed;
+                },
                 // A start may read it: said failed, it could take effect after you were asked
                 // again. It is taken. Should a crash lose the line, the engine's line is still
                 // answered, and it sends the answer again.
