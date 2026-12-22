@@ -1,0 +1,34 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+/// What the workspace says of a span it does not hold whole.
+@MainActor
+@Suite struct WorkspaceStateTests {
+    // MARK: Gaps
+
+    /// A receipt names the gaps of its own span: those whose lines the app holds are listed once,
+    /// and one whose line is past what the app holds is still listed.
+    @Test func aGapOfAReceiptIsListedOnce() {
+        func gap(_ seq: UInt64) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000,
+                kind: "gap", fields: ["count": ["id": 5], "first": 3, "missing": Int(seq)], outside: "recorder")
+        }
+        func fact(_ text: String) -> PresentedFact { PresentedFact(kind: .gap, factKind: .gap, text: text) }
+        let both = DiffGapItem.of(lines: [gap(4), gap(9)], receiptGaps: [fact("a"), fact("b")], computer: 1, pin: nil)
+        #expect(both.map(\.seq) == [9, 4])
+        let cut = DiffGapItem.of(lines: [gap(9)], receiptGaps: [fact("a"), fact("b")], computer: 1, pin: nil)
+        #expect(cut.map(\.seq) == [9, nil])
+        #expect(cut.last?.text == "a", "the older one, whose line is no longer held")
+        // A gap a program inside reports is not one Ravine found.
+        let said = Wire.recordLine(
+            seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "gap", is: "report",
+            fields: ["missing": 3], outside: "agent")
+        #expect(DiffGapItem.of(lines: [said], receiptGaps: [], computer: 1, pin: nil).isEmpty)
+        #expect(DiffGapItem.of(lines: [], receiptGaps: [fact("a")], computer: 1, pin: nil).map(\.text) == ["a"])
+    }
+}

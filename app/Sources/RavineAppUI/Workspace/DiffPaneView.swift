@@ -467,10 +467,11 @@ struct DiffGapItem: Identifiable, Equatable {
     var why: String? = nil
     var tampered = false
 
-    /// The record's gap lines, newest first, then the gaps the receipt names.
+    /// The record's gap lines, newest first, then the gaps the receipt names whose lines are past what
+    /// the app holds: its oldest, since both hold the gaps of one span.
     @MainActor
     static func of(lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?) -> [DiffGapItem] {
-        let recorded = lines.filter { EpistemicClassifier.isGapKind($0.kind) }.reversed().map { line in
+        let recorded = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.reversed().map { line in
             DiffGapItem(
                 id: "line:\(line.computer):\(line.seq)",
                 text: WorkspaceRecordText.summary(line),
@@ -481,7 +482,7 @@ struct DiffGapItem: Identifiable, Equatable {
                 why: line.fields["why"]?.stringValue,
                 tampered: LensVerifyMark.isTampered(line, computer: computer, pin: pin))
         }
-        let named = receiptGaps.enumerated().map { index, fact in
+        let named = receiptGaps.prefix(max(0, receiptGaps.count - recorded.count)).enumerated().map { index, fact in
             DiffGapItem(id: "receipt:\(index)", text: fact.text, time: nil, line: nil)
         }
         return Array(recorded) + named
