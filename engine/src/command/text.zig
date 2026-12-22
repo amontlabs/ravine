@@ -241,13 +241,68 @@ pub fn writeFields(gpa: std.mem.Allocator, w: *Writer, comptime T: type, v: *con
     }
 }
 
+/// The bytes a cell is made of, and the columns a terminal shows it in.
+const Cell = struct { len: usize, shown: usize };
+
+/// The characters a terminal shows in two columns (`East_Asian_Width` wide and full width, the
+/// emoji among them), by their ranges.
+const wide = [_][2]u21{
+    .{ 0x1100, 0x115f },   .{ 0x231a, 0x231b },   .{ 0x2329, 0x232a },   .{ 0x23e9, 0x23ec },   .{ 0x23f0, 0x23f0 },
+    .{ 0x23f3, 0x23f3 },   .{ 0x25fd, 0x25fe },   .{ 0x2614, 0x2615 },   .{ 0x2648, 0x2653 },   .{ 0x267f, 0x267f },
+    .{ 0x2693, 0x2693 },   .{ 0x26a1, 0x26a1 },   .{ 0x26aa, 0x26ab },   .{ 0x26bd, 0x26be },   .{ 0x26c4, 0x26c5 },
+    .{ 0x26ce, 0x26ce },   .{ 0x26d4, 0x26d4 },   .{ 0x26ea, 0x26ea },   .{ 0x26f2, 0x26f3 },   .{ 0x26f5, 0x26f5 },
+    .{ 0x26fa, 0x26fa },   .{ 0x26fd, 0x26fd },   .{ 0x2705, 0x2705 },   .{ 0x270a, 0x270b },   .{ 0x2728, 0x2728 },
+    .{ 0x274c, 0x274c },   .{ 0x274e, 0x274e },   .{ 0x2753, 0x2755 },   .{ 0x2757, 0x2757 },   .{ 0x2795, 0x2797 },
+    .{ 0x27b0, 0x27b0 },   .{ 0x27bf, 0x27bf },   .{ 0x2b1b, 0x2b1c },   .{ 0x2b50, 0x2b50 },   .{ 0x2b55, 0x2b55 },
+    .{ 0x2e80, 0x303e },   .{ 0x3041, 0xa4cf },   .{ 0xa960, 0xa97f },   .{ 0xac00, 0xd7a3 },   .{ 0xf900, 0xfaff },
+    .{ 0xfe30, 0xfe6f },   .{ 0xff00, 0xff60 },   .{ 0xffe0, 0xffe6 },   .{ 0x1f004, 0x1f004 }, .{ 0x1f0cf, 0x1f0cf },
+    .{ 0x1f18e, 0x1f18e }, .{ 0x1f191, 0x1f19a }, .{ 0x1f200, 0x1f320 }, .{ 0x1f32d, 0x1f335 }, .{ 0x1f337, 0x1f37c },
+    .{ 0x1f37e, 0x1f393 }, .{ 0x1f3a0, 0x1f3ca }, .{ 0x1f3cf, 0x1f3d3 }, .{ 0x1f3e0, 0x1f3f0 }, .{ 0x1f3f4, 0x1f3f4 },
+    .{ 0x1f3f8, 0x1f43e }, .{ 0x1f440, 0x1f440 }, .{ 0x1f442, 0x1f4fc }, .{ 0x1f4ff, 0x1f53d }, .{ 0x1f54b, 0x1f54e },
+    .{ 0x1f550, 0x1f567 }, .{ 0x1f57a, 0x1f57a }, .{ 0x1f595, 0x1f596 }, .{ 0x1f5a4, 0x1f5a4 }, .{ 0x1f5fb, 0x1f64f },
+    .{ 0x1f680, 0x1f6c5 }, .{ 0x1f6cc, 0x1f6cc }, .{ 0x1f6d0, 0x1f6d2 }, .{ 0x1f6d5, 0x1f6d7 }, .{ 0x1f6dc, 0x1f6df },
+    .{ 0x1f6eb, 0x1f6ec }, .{ 0x1f6f4, 0x1f6fc }, .{ 0x1f7e0, 0x1f7eb }, .{ 0x1f7f0, 0x1f7f0 }, .{ 0x1f90c, 0x1f93a },
+    .{ 0x1f93c, 0x1f945 }, .{ 0x1f947, 0x1f9ff }, .{ 0x1fa70, 0x1faff }, .{ 0x20000, 0x3fffd },
+};
+
+/// The marks a terminal shows on the character before them, in no column of their own: those of
+/// the scripts most used, by their ranges.
+const marks = [_][2]u21{
+    .{ 0x0300, 0x036f }, .{ 0x0483, 0x0489 }, .{ 0x0591, 0x05bd }, .{ 0x05bf, 0x05bf }, .{ 0x05c1, 0x05c2 }, .{ 0x05c4, 0x05c5 },
+    .{ 0x0610, 0x061a }, .{ 0x064b, 0x065f }, .{ 0x0670, 0x0670 }, .{ 0x06d6, 0x06dc }, .{ 0x06df, 0x06e4 }, .{ 0x0900, 0x0902 },
+    .{ 0x093c, 0x093c }, .{ 0x0941, 0x0948 }, .{ 0x094d, 0x094d }, .{ 0x0e31, 0x0e31 }, .{ 0x0e34, 0x0e3a }, .{ 0x0e47, 0x0e4e },
+    .{ 0x1ab0, 0x1aff }, .{ 0x1dc0, 0x1dff }, .{ 0x20d0, 0x20ff }, .{ 0x302a, 0x302d }, .{ 0x3099, 0x309a }, .{ 0xfe20, 0xfe2f },
+};
+
+fn among(cp: u21, ranges: []const [2]u21) bool {
+    for (ranges) |r| {
+        if (cp >= r[0] and cp <= r[1]) return true;
+    }
+    return false;
+}
+
+/// The columns a terminal shows `bytes` in, once escaped. Unlike `printable.columnsOf`, which is
+/// the most a character may take, so that no row is too long, this is what it takes: the cells
+/// of a table line up by it.
+fn shownColumns(bytes: []const u8) usize {
+    var cols: usize = 0;
+    var it: printable.Iterator = .{ .bytes = bytes };
+    while (true) {
+        cols += it.plain(.{}).len;
+        cols += switch (it.next() orelse return cols) {
+            .byte => 1,
+            .char => |c| if (among(c.cp, &marks)) 0 else if (among(c.cp, &wide)) 2 else 1,
+        };
+    }
+}
+
 /// Flat byte-buffer column layout shared by `Table` and panel `Grid`: every cell is rendered
 /// into one contiguous byte buffer, with its byte length kept in `lens`, avoiding per-cell heap
 /// allocations.
 const CellGrid = struct {
     gpa: std.mem.Allocator,
     bytes: Writer.Allocating,
-    lens: std.ArrayList(usize) = .empty,
+    cells: std.ArrayList(Cell) = .empty,
     cols: usize,
 
     fn init(gpa: std.mem.Allocator, cols: usize) CellGrid {
@@ -256,11 +311,11 @@ const CellGrid = struct {
 
     fn deinit(self: *CellGrid) void {
         self.bytes.deinit();
-        self.lens.deinit(self.gpa);
+        self.cells.deinit(self.gpa);
     }
 
     fn rows(self: *const CellGrid) usize {
-        return self.lens.items.len / self.cols;
+        return self.cells.items.len / self.cols;
     }
 
     fn beginCell(self: *CellGrid) usize {
@@ -268,7 +323,8 @@ const CellGrid = struct {
     }
 
     fn endCell(self: *CellGrid, start: usize) error{OutOfMemory}!void {
-        try self.lens.append(self.gpa, self.bytes.written().len - start);
+        const cell = self.bytes.written()[start..];
+        try self.cells.append(self.gpa, .{ .len = cell.len, .shown = shownColumns(cell) });
     }
 
     fn printWithWidths(self: *const CellGrid, w: *Writer, widths: []usize, headers: ?[]const []const u8, indent: []const u8) Error!void {
@@ -276,14 +332,14 @@ const CellGrid = struct {
         if (headers) |hs| for (hs, 0..) |h, j| {
             widths[j] = h.len;
         };
-        for (self.lens.items, 0..) |len, k| widths[k % self.cols] = @max(widths[k % self.cols], len);
-        if (headers) |hs| for (hs, 0..) |h, j| try cellOut(w, h, widths[j], j == 0, j + 1 == self.cols, indent);
+        for (self.cells.items, 0..) |cell, k| widths[k % self.cols] = @max(widths[k % self.cols], cell.shown);
+        if (headers) |hs| for (hs, 0..) |h, j| try cellOut(w, h, widths[j] - h.len, j == 0, j + 1 == self.cols, indent);
         const raw = self.bytes.writer.buffer[0..self.bytes.writer.end];
         var off: usize = 0;
-        for (self.lens.items, 0..) |len, k| {
+        for (self.cells.items, 0..) |cell, k| {
             const j = k % self.cols;
-            try cellOut(w, raw[off .. off + len], widths[j], j == 0, j + 1 == self.cols, indent);
-            off += len;
+            try cellOut(w, raw[off .. off + cell.len], widths[j] - cell.shown, j == 0, j + 1 == self.cols, indent);
+            off += cell.len;
         }
     }
 
@@ -318,11 +374,11 @@ const CellGrid = struct {
         try self.endCell(start);
     }
 
-    fn cellOut(w: *Writer, cell: []const u8, width: usize, first: bool, last: bool, indent: []const u8) Error!void {
+    fn cellOut(w: *Writer, cell: []const u8, pad: usize, first: bool, last: bool, indent: []const u8) Error!void {
         if (first and indent.len > 0) try w.writeAll(indent);
         try w.writeAll(cell);
         if (last) return w.writeAll("\n");
-        try w.splatByteAll(' ', width - cell.len + 2);
+        try w.splatByteAll(' ', pad + 2);
     }
 };
 
@@ -1473,4 +1529,33 @@ test "a port of `ports list` is written with what reaches it: an address only fo
         \\Computer 2: ports 5000-5999 pre-granted.
         \\
     , aw.written());
+}
+
+/// The columns `line` takes up to `part`, a wide character counted by hand as two.
+fn columnBefore(line: []const u8, part: []const u8, doubled: usize, unseen: usize) !usize {
+    const at = std.mem.indexOf(u8, line, part) orelse return error.TestUnexpectedResult;
+    return try std.unicode.utf8CountCodepoints(line[0..at]) + doubled - unseen;
+}
+
+test "the columns of a table line up under their names whatever the width of a character" {
+    const Row = struct { reason: []const u8, last: []const u8 };
+    var t: Table(Row) = .init(testing.allocator);
+    defer t.deinit();
+    const rows = [_]struct { text: []const u8, wide: usize, unseen: usize }{
+        .{ .text = "plain, and the longest", .wide = 0, .unseen = 0 },
+        .{ .text = "pourquoi é", .wide = 0, .unseen = 0 },
+        // Two columns each.
+        .{ .text = "\u{6f22}\u{5b57} \u{d55c}", .wide = 3, .unseen = 0 },
+        .{ .text = "\u{1f600}!", .wide = 1, .unseen = 0 },
+        // An accent of its own is shown on the letter before it.
+        .{ .text = "e\u{301}te\u{301}", .wide = 0, .unseen = 2 },
+        .{ .text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", .wide = 0, .unseen = 0 },
+    };
+    for (rows) |r| try t.add(&.{ .reason = r.text, .last = "END" });
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try t.print(&aw.writer, "none");
+    var lines = std.mem.splitScalar(u8, aw.written(), '\n');
+    const want = std.mem.indexOf(u8, lines.next().?, "last").?;
+    for (rows) |r| try testing.expectEqual(want, try columnBefore(lines.next().?, "END", r.wide, r.unseen));
 }
