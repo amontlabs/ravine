@@ -676,6 +676,9 @@ pub const Link = struct {
     /// `-1` when nothing is timed.
     fn waitMs(l: *Link, t: u64) i32 {
         if (l.fd < 0) return @intCast(@min((l.next_try_ns -| t) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
+        // The socket is full: a heartbeat due could not leave either, and `wait` ends once there
+        // is room.
+        if (l.out.pos < l.out.len) return -1;
         const hb_ns = @as(u64, l.opts.heartbeat_ms) * std.time.ns_per_ms;
         var earliest: ?u64 = null;
         l.mutex.lock();
@@ -1457,6 +1460,31 @@ const testing = std.testing;
 fn mapped(text: []const u8, out: []u8, kind_buf: *[64]u8) !Mapped {
     var scratch: [16 * 1024]u8 = undefined;
     return boundaryLine(&scratch, out, kind_buf, text) orelse error.TestUnexpectedResult;
+}
+
+test "a link whose socket is full waits for room, never for a heartbeat it could not send" {
+    const l = try Link.create(testing.allocator, "/nowhere", 7, .{ .heartbeat_ms = 1000 });
+    defer l.destroy();
+    var ends: [2]Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
+    defer sys.close(ends[1]);
+    try socket.setNonBlocking(ends[0]);
+    l.fd = ends[0];
+    for (&l.streams) |*s| {
+        s.welcomed = true;
+        s.count = 1;
+        s.hello_owed = false;
+    }
+    const second = 1000 * std.time.ns_per_ms;
+    try testing.expectEqual(@as(i32, 1001), l.waitMs(0));
+    // The recorder reads nothing: lines go out until the socket takes no more.
+    const line = "{\"x\":\"" ++ @as([8000]u8, @splat('y')) ++ "\"}";
+    while (l.out.pos == l.out.len) {
+        l.put(.boundary, "request", line);
+        l.pump(0, false);
+    }
+    // Its heartbeats are long due, and still nothing can leave: only the socket ends the wait.
+    try testing.expectEqual(@as(i32, -1), l.waitMs(60 * second));
 }
 
 test "the boundary's lines read as the record's kinds, with no field every line carries" {
