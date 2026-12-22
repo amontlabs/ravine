@@ -450,7 +450,7 @@ const Prep = struct {
 
     /// Makes the folder of prep boot `instance`'s sockets, whose name nobody knew before, where no
     /// other user can make one of the same name first: in `prep.tmp/` when a socket's path fits
-    /// there, else in this user's own temporary folder, and in `/tmp` only without one. One outside
+    /// there, else in a folder of this user's alone, and in `/tmp` only without one. One outside
     /// `prep.tmp/` is noted there before anything runs from it, so that the next preparation finds
     /// it should this process be killed (`endLeftBoot`).
     fn makeSocketsFolder(p: *const Prep, buf: *sys.PathBuf, instance: *const Instance) Error![:0]const u8 {
@@ -459,13 +459,7 @@ const Prep = struct {
             sys.mkdirExclusive(inside) catch return error.IoFailed;
             return inside;
         }
-        var dir: [:0]const u8 = undefined;
-        for ([_]?[]const u8{ sys.getenv("TMPDIR"), sys.getenv("XDG_RUNTIME_DIR"), shared_tmp }) |given| {
-            const parent = std.mem.trimEnd(u8, given orelse continue, "/");
-            if (!mayHoldSockets(parent)) continue;
-            dir = sys.pathZ(buf, "{s}/" ++ sockets_prefix ++ "{s}", .{ parent, instance }) catch continue;
-            if (dir.len + socket_room <= socket.helper_path_max) break;
-        } else return error.IoFailed;
+        const dir = socketsOutside(buf, instance, sys.getenv("TMPDIR"), sys.getenv("XDG_RUNTIME_DIR")) orelse return error.IoFailed;
         sys.mkdirExclusive(dir) catch return error.IoFailed;
         errdefer sys.removeTreeQuiet(p.gpa, dir, 2);
         sys.writeFileAtomic(p.tmp, sockets_name, dir) catch return error.IoFailed;
@@ -599,10 +593,27 @@ fn ownFolder(path: [:0]const u8) bool {
     };
 }
 
+/// Where the sockets of prep boot `instance` go outside `prep.tmp/`: the first of `tmpdir` and
+/// `runtime_dir` that is this user's alone and leaves room for a socket's path, else the shared one.
+fn socketsOutside(buf: *sys.PathBuf, instance: *const Prep.Instance, tmpdir: ?[]const u8, runtime_dir: ?[]const u8) ?[:0]const u8 {
+    for ([_]?[]const u8{ tmpdir, runtime_dir, shared_tmp }, 0..) |given, i| {
+        const parent = std.mem.trimEnd(u8, given orelse continue, "/");
+        const is_last = i == 2;
+        if (!is_last and !isPrivate(parent)) continue;
+        const dir = sys.pathZ(buf, "{s}/" ++ sockets_prefix ++ "{s}", .{ parent, instance }) catch continue;
+        if (dir.len + socket_room <= socket.helper_path_max) return dir;
+    }
+    return null;
+}
+
 /// Whether the folder of a prep boot's sockets may be in `parent`: one only this user can write, or
 /// the shared one.
 fn mayHoldSockets(parent: []const u8) bool {
-    if (std.mem.eql(u8, parent, shared_tmp)) return true;
+    return std.mem.eql(u8, parent, shared_tmp) or isPrivate(parent);
+}
+
+/// Whether `parent` is the path of a folder of this user's alone.
+fn isPrivate(parent: []const u8) bool {
     var buf: sys.PathBuf = undefined;
     return std.mem.startsWith(u8, parent, "/") and ownFolder(sys.pathZ(&buf, "{s}", .{parent}) catch return false);
 }
@@ -1952,6 +1963,31 @@ test "the computer of a preparation whose engine was killed is ended by the next
         }
         try testing.expect(reaped);
         try testing.expectError(error.NotFound, sys.stat(socks));
+    }
+}
+
+test "a preparation's sockets go to a folder of this user's alone before the one all share" {
+    var tmp: [32]u8 = undefined;
+    var raw: [8]u8 = undefined;
+    try sys.randomBytes(&raw);
+    const own = try std.fmt.bufPrintSentinel(&tmp, "/tmp/rv-{s}", .{&std.fmt.bytesToHex(raw, .lower)}, 0);
+    try sys.mkdirExclusive(own);
+    defer sys.removeTreeQuiet(testing.allocator, own, 1);
+    const instance: Prep.Instance = @splat('a');
+    const Row = struct { tmpdir: ?[]const u8, runtime_dir: ?[]const u8, in: []const u8 };
+    const rows = [_]Row{
+        .{ .tmpdir = "/tmp", .runtime_dir = own, .in = own },
+        .{ .tmpdir = "/tmp/", .runtime_dir = own, .in = own },
+        .{ .tmpdir = own, .runtime_dir = "/tmp", .in = own },
+        .{ .tmpdir = null, .runtime_dir = own, .in = own },
+        .{ .tmpdir = "/tmp", .runtime_dir = null, .in = "/tmp" },
+        .{ .tmpdir = null, .runtime_dir = "/nowhere/of/ours", .in = "/tmp" },
+    };
+    for (rows, 0..) |row, i| {
+        errdefer std.debug.print("row {d}\n", .{i});
+        var buf: sys.PathBuf = undefined;
+        const dir = socketsOutside(&buf, &instance, row.tmpdir, row.runtime_dir) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(row.in, dir[0 .. dir.len - sockets_prefix.len - 1 - instance.len]);
     }
 }
 
