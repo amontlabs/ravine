@@ -15,7 +15,7 @@ enum OnboardingCopy {
     static func reachabilityColor(_ reachability: HostReachability, palette: Palette) -> Color {
         switch reachability {
         case .live, .connecting: palette.ink3
-        case .updating, .updateMacApp: palette.amberText
+        case .updating, .updateMacApp, .noSharedProtocol: palette.amberText
         case .offline, .updateFailed: palette.crimsonText
         }
     }
@@ -50,6 +50,11 @@ enum OnboardingCopy {
         return "Update Ravine on this Mac (\(localVersion) → newer). ssh still works."
     }
 
+    static func noSharedProtocolNote(hostName: String, localVersion: String) -> String {
+        "The Ravine on \(hostName) and the one on this Mac (\(localVersion)) share no protocol, "
+            + "and which release runs there could not be read. ssh still works."
+    }
+
     static func updateFailedNote(hostName: String, from: String?, to: String, needs: ServerNeed? = nil) -> String {
         if let needs {
             let versions = "Ravine on \(hostName) needs an update (\(from ?? "older") → \(to))."
@@ -67,6 +72,7 @@ enum OnboardingCopy {
             return (from.map { "\($0) → \(to)" } ?? to, true)
         case .updateFailed(let from, let to, _):
             return (from.map { "\($0) → \(to)" } ?? to, true)
+        case .noSharedProtocol: return nil
         case .updateMacApp(let local, let remote):
             if let text = remote, !text.isEmpty, text != local {
                 return (text, true)
@@ -678,6 +684,9 @@ struct ServerDetailView: View {
                                     hostName: host.name,
                                     localVersion: local,
                                     remoteVersion: remote))
+                        } else if case .noSharedProtocol(let local) = reach {
+                            OnboardingNoteBox(
+                                tone: .amber, text: OnboardingCopy.noSharedProtocolNote(hostName: host.name, localVersion: local))
                         } else if case .updateFailed(let from, let to, let needs) = reach {
                             OnboardingNoteBox(
                                 tone: .amber,

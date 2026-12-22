@@ -1602,14 +1602,14 @@ final class FleetHarness {
                 ctrl.throwVersionUnsupported = true
             }
             remoteEngine.crash()
-            try await waitUntil("devbox prompts Update Mac app (unknown remote version)") {
-                fleet.reachability(of: devbox) == .updateMacApp(localVersion: "0.2.0", remoteVersion: nil)
+            try await waitUntil("devbox shares no protocol, its release unknown") {
+                fleet.reachability(of: devbox) == .noSharedProtocol(localVersion: "0.2.0")
             }
-            #expect(fleet.reachability(of: devbox) == .updateMacApp(localVersion: "0.2.0", remoteVersion: nil))
-            #expect(fleet.reachability(of: devbox).badge() == "Update Mac app")
+            #expect(fleet.reachability(of: devbox).badge() == "Different version")
             #expect(
-                OnboardingCopy.updateMacAppNote(hostName: "devbox", localVersion: "0.2.0", remoteVersion: nil)
-                    == "Update Ravine on this Mac (0.2.0 → newer). ssh still works.")
+                OnboardingCopy.noSharedProtocolNote(hostName: "devbox", localVersion: "0.2.0")
+                    == "The Ravine on devbox and the one on this Mac (0.2.0) share no protocol, "
+                    + "and which release runs there could not be read. ssh still works.")
             #expect(!fleet.canAct(on: devbox))
             #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "never downgrades server")
             #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api")?.contains("api.devbox") == true)
@@ -1651,9 +1651,10 @@ final class FleetHarness {
 
     /// A fleet of one server whose checks answer `checks` in turn, the last one again and again, and
     /// whose connections fail with `unsupported` until an install succeeded. Each install ends as
-    /// `ends` says in turn, the last again and again, `sending` files first.
+    /// `ends` says in turn, the last again and again, `sending` files first. When it `stays`, the engine from before
+    /// runs on after one that succeeded.
     private func updating(
-        _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false,
+        _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false, stays: Bool = false,
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-older-\(UUID().uuidString)")
@@ -1688,7 +1689,7 @@ final class FleetHarness {
                 let end = count.withLock { c in
                     c.installs += 1
                     let end = ends[min(c.installs, ends.count) - 1]
-                    if end == .ok { c.installed = true }
+                    if end == .ok, !stays { c.installed = true }
                     return end
                 }
                 return ServerInstallResult(outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil)
@@ -1842,6 +1843,35 @@ final class FleetHarness {
             #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .target)
             #expect(checks() == 1 && installs() == 0)
             #expect(try registry.load().count == 64)
+        }
+    }
+
+    /// "Update Mac app" is said of a server known to be newer, and of no other, at no moment: what a
+    /// row reads is taken at every change of the fleet.
+    @Test func onlyAServerKnownNewerAsksForThisMacsUpdate() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
+        let untold = ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9, tellsRunningEngine: false)
+        @MainActor final class Badges {
+            var seen: [String] = []
+            func follow(_ fleet: FleetStore, _ host: HostID) {
+                let badge = withObservationTracking { fleet.reachability(of: host).badge() } onChange: {
+                    Task { @MainActor in self.follow(fleet, host) }
+                }
+                if seen.last != badge { seen.append(badge) }
+            }
+        }
+        // Nothing tells the release; then an install that ends well while the engine from before runs on.
+        for (checks, ends, last) in [
+            ([untold], [ServerInstallOutcome.ok], "Different version"), ([older], [.ok], "Update failed"),
+        ] {
+            try await updating(checks, unsupported: true, ends: ends, stays: true) { fleet, _, _, _ in
+                let badges = Badges()
+                badges.follow(fleet, devbox)
+                try await waitUntil("the row reads \(last)") { badges.seen.last == last }
+                #expect(!badges.seen.contains("Update Mac app"), "\(badges.seen)")
+                // Once known to be older, it stays so: through the update, and until it connects.
+                #expect(badges.seen.count { $0 == "Different version" } <= 1, "\(badges.seen)")
+            }
         }
     }
 

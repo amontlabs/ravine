@@ -136,7 +136,7 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
         case (_, .orderedDescending): .newerInstalled
         case (.olderInstalled, .orderedSame), (.ready, .orderedSame): .installed
         case (.rootNeeded, .orderedSame) where serviceActive: .installed
-        case (.installed, .orderedAscending) where ready: .olderInstalled
+        case (.installed, .orderedAscending): ready ? .olderInstalled : .rootNeeded
         case (.ready, .orderedAscending): .olderInstalled
         default: outcome
         }
@@ -144,15 +144,20 @@ public struct ServerCheckResult: Equatable, Sendable, Decodable {
             shown, engine.version, engine.protocolVersion, installedRavinePath ?? engine.ravinePath, tellsRunningEngine: true)
     }
 
+    func with(rootCommand: String?) -> ServerCheckResult {
+        with(outcome, installedVersion, installedProtocol, installedRavinePath, tellsRunningEngine: tellsRunningEngine, rootCommand)
+    }
+
     private func with(
-        _ outcome: ServerCheckOutcome, _ version: String?, _ spoken: UInt16?, _ ravinePath: String?, tellsRunningEngine: Bool
+        _ outcome: ServerCheckOutcome, _ version: String?, _ spoken: UInt16?, _ ravinePath: String?, tellsRunningEngine: Bool,
+        _ command: String? = nil
     ) -> ServerCheckResult {
         ServerCheckResult(
             outcome: outcome, platform: platform, os: os, arch: arch, distro: distro, homeDir: homeDir, dataDir: dataDir,
             kvmOk: kvmOk, kvmDetail: kvmDetail, cowOk: cowOk, cowDetail: cowDetail, lingerOk: lingerOk,
             lingerDetail: lingerDetail, installedVersion: version, installedProtocol: spoken,
             installedRavinePath: ravinePath, serviceActive: serviceActive, libDirExists: libDirExists,
-            rootCommand: rootCommand, installPaths: installPaths, tellsRunningEngine: tellsRunningEngine)
+            rootCommand: command ?? rootCommand, installPaths: installPaths, tellsRunningEngine: tellsRunningEngine)
     }
 }
 
@@ -200,19 +205,27 @@ public struct ServerUninstallResult: Equatable, Sendable, Decodable {
 /// a Linux server which release its service starts, also when the service is stopped or waits for its
 /// restart, or no `ravine` is in the path.
 public func checkServer(sshTarget: String, remoteDataDir: String? = nil, localVersion: String? = nil, sshPath: String? = nil) throws(RavineError) -> ServerCheckResult {
-    var out = emptyBuf
-    let status = withRavineStr(sshTarget) { t in
-        withOptionalRavineStr(remoteDataDir) { d in
-            withOptionalRavineStr(localVersion) { v in withOptionalRavineStr(sshPath) { ravine_server_check(t, d, v, $0, &out) } }
+    func ask(_ version: String?) throws(RavineError) -> ServerCheckResult {
+        var out = emptyBuf
+        let status = withRavineStr(sshTarget) { t in
+            withOptionalRavineStr(remoteDataDir) { d in
+                withOptionalRavineStr(version) { v in withOptionalRavineStr(sshPath) { ravine_server_check(t, d, v, $0, &out) } }
+            }
         }
+        return try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
     }
-    let check = try decodeLooseJSON(ServerCheckResult.self, status: status, out: &out, failureMessage: "unreadable server check answer")
+    let check = try ask(localVersion)
     guard check.platform == .linux, check.outcome != .unsupportedPlatform, check.outcome != .unreachable else { return check }
     let built = try readRavineVersionInfo()
     let mine = RavineVersionInfo(
         version: localVersion ?? built.version, protocolVersion: built.protocolVersion,
         minProtocol: built.minProtocol, versions: built.versions)
-    return check.served(by: try ServedEngine.read(sshTarget: sshTarget, sshPath: sshPath), mine: mine)
+    let served = check.served(by: try ServedEngine.read(sshTarget: sshTarget, sshPath: sshPath), mine: mine)
+    guard served.outcome == .rootNeeded, check.outcome == .installed else { return served }
+    // Of a server that has this release in its path no root command is given, though the engine it runs
+    // is older. It is the one given to a Mac with a release above any.
+    let above = try ask("999999.0.0")
+    return above.outcome == .rootNeeded ? served.with(rootCommand: above.rootCommand) : served
 }
 
 private final class ServerInstallProgressBox: @unchecked Sendable {

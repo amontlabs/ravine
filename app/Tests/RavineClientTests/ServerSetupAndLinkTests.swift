@@ -273,11 +273,12 @@ import Testing
             esac
             printf 'RAVINE_CHECK_BEGIN\\n'
             printf 'os=Linux\\narch=x86_64\\ndistro=Ubuntu 26.04\\nhome=/home/me\\ndata_dir=/d\\n'
-            printf 'kvm_state=ok\\ncow_state=ok\\ncow_detail=XFS\\nlinger_state=on\\n'
+            printf 'kvm_state=ok\\ncow_state=ok\\ncow_detail=XFS\\nlinger_state=%s\\n' "$(cat '\(root.path)/linger')"
             printf 'ravine_path=/home/me/.local/bin/ravine\\nravine_version=%s\\nservice_active=%s\\nlib_exists=yes\\n' "$(cat '\(root.path)/in-path')" "$(cat '\(root.path)/active')"
             printf 'RAVINE_CHECK_END\\n'
             """)
-        func check(inPath: String, service: String?, active: Bool = true) throws -> ServerCheckResult {
+        func check(inPath: String, service: String?, active: Bool = true, linger: Bool = true) throws -> ServerCheckResult {
+            try Data((linger ? "on" : "off").utf8).write(to: root.appendingPathComponent("linger"))
             try Data((active ? "yes" : "no").utf8).write(to: root.appendingPathComponent("active"))
             try Data(inPath.utf8).write(to: root.appendingPathComponent("in-path"))
             try Self.writeExecutable(release.appendingPathComponent("ravine"), contents: "#!/bin/sh\necho '\(service ?? "")'\n")
@@ -321,6 +322,11 @@ import Testing
         // The release in the path is replaced as well: none of the two is ever set back.
         #expect(try check(inPath: "ravine 0.3.0, protocol 10", service: older).outcome == .newerInstalled)
         #expect(try check(inPath: same, service: older).outcome == .olderInstalled)
+        // An older engine that needs root first is said to, with the command, though this Mac's release
+        // is the one in the path.
+        let rootless = try check(inPath: same, service: older, linger: false)
+        #expect(rootless.outcome == .rootNeeded && rootless.installedVersion == "0.1.4" && rootless.runsOlder(than: "0.2.0"))
+        #expect(rootless.rootCommand?.contains("loginctl enable-linger") == true)
         // No service, or one whose program says no version.
         for service in [nil, "", "ravine $(evil), protocol 9", "gibberish"] {
             let found = try check(inPath: older, service: service)
