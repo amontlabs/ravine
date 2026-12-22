@@ -316,11 +316,23 @@ pub const Hook = struct {
     /// done. libkrun's worker makes the change it let through in one call to the disk and then
     /// says so, so the wait lasts that call, landed or failed.
     pub fn takeMoment(self: *Hook, id: u64) delta.Error!void {
+        _ = try self.takeMomentIf(id, {}, struct {
+            fn yes(_: void) bool {
+                return true;
+            }
+        }.yes);
+    }
+
+    /// As `takeMoment`, unless `wanted` says otherwise once the change in flight is done, however
+    /// long that took: false then, and nothing is made.
+    pub fn takeMomentIf(self: *Hook, id: u64, ctx: anytype, comptime wanted: fn (@TypeOf(ctx)) bool) delta.Error!bool {
         self.enter();
         defer self.leave();
         if (self.in_flight) self.stats.moments_waited += 1;
         while (self.in_flight) self.settled.wait(&self.mutex);
+        if (!wanted(ctx)) return false;
         try self.store.moment(id);
+        return true;
     }
 
     /// `F_FULLFSYNC` of `disk.raw`: the moments it takes, copied into `out`. A flush that fails

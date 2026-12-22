@@ -1003,7 +1003,7 @@ pub const Runner = struct {
                 defer r.disk_mutex.unlock();
                 if (r.givenUp(conn, cmd)) return refused;
                 return switch (cmd.*) {
-                    .checkpoint => |k| r.checkpoint(k.id),
+                    .checkpoint => |k| r.checkpoint(k.id, conn.fd),
                     .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
                     else => refused,
                 };
@@ -1025,7 +1025,7 @@ pub const Runner = struct {
     /// when it is an old one; a secret deleted, for good; the stop of this helper; and a detach,
     /// unless the secret was attached at a later epoch.
     fn givenUp(r: *Runner, conn: *const serve.Conn, cmd: *const control.Command) bool {
-        if (!peerClosed(conn.fd)) return false;
+        if (peerThere(conn.fd)) return false;
         return switch (cmd.*) {
             .pause, .@"resume", .attach_secret, .checkpoint, .fork => true,
             .apply_policy => |a| !a.narrowing,
@@ -1036,16 +1036,16 @@ pub const Runner = struct {
         };
     }
 
-    /// Whether the other end of `fd` closed it. Bytes it sent before are left where they are.
-    fn peerClosed(fd: Fd) bool {
+    /// Whether the other end of `fd` is still open. Bytes it sent are left where they are.
+    fn peerThere(fd: Fd) bool {
         var b: [1]u8 = undefined;
         while (true) {
             const n = c.recv(fd, &b, 1, c.MSG.PEEK | c.MSG.DONTWAIT);
-            if (n >= 0) return n == 0;
+            if (n >= 0) return n > 0;
             switch (c.errno(n)) {
                 .INTR => continue,
-                .AGAIN => return false,
-                else => return true,
+                .AGAIN => return true,
+                else => return false,
             }
         }
     }
@@ -1355,9 +1355,13 @@ pub const Runner = struct {
         return .ok;
     }
 
-    fn checkpoint(r: *Runner, id: u64) control.Reply {
+    /// Checkpoint `id`, asked for on connection `asker`. The guest's change in flight is waited for,
+    /// and the engine may give the checkpoint up meanwhile: it is in no list of its own then, and
+    /// is not made.
+    fn checkpoint(r: *Runner, id: u64, asker: Fd) control.Reply {
         if (!r.hook_ready or !r.bridge_ready) return failed;
-        r.hook.takeMoment(id) catch return failed;
+        const made = r.hook.takeMomentIf(id, asker, peerThere) catch return failed;
+        if (!made) return refused;
         var out: [storage.delta.moments_max]u64 = undefined;
         const taken = r.hook.flushDisk(&out) catch return failed;
         if (std.mem.indexOfScalar(u64, taken, id) == null) return failed;

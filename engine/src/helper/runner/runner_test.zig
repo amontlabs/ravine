@@ -2712,3 +2712,26 @@ test "a command the engine gave up on is not carried out after a newer one, and 
     try testing.expectError(error.NotFound, sys.stat(dest));
     try run.stop();
 }
+
+test "a checkpoint given up while it waits for the guest's change is never made" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const hook = &run.r.block;
+    const done = hook.done orelse return error.TestUnexpectedResult;
+    // The guest's change is let through, and takes longer to land than the engine waits.
+    try testing.expect(hook.before(hook.ctx, .discard, 0, storage.ext4.block_size) != .fail);
+    const checkpoint = try send(run.r, .{ .checkpoint = .{ .id = 1 } });
+    try awaitHookCallers(run.r, 1);
+    closeClient(checkpoint);
+    done(hook.ctx, .discard, 0, storage.ext4.block_size, true);
+    try awaitHookCallers(run.r, 0);
+    const st = if (run.r.store) |*s| s else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?u64, null), st.openId());
+    // The next one, waited for, is made.
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+    try testing.expectEqual(@as(?u64, 2), st.openId());
+    try run.stop();
+}
