@@ -24,6 +24,7 @@
 const std = @import("std");
 const forms = @import("forms.zig");
 const match = @import("match.zig");
+const scan = @import("scan.zig");
 const wide_options = @import("escaped.zig").wide_options;
 const unescape = @import("unescape.zig");
 const wide = @import("wide.zig");
@@ -257,7 +258,8 @@ pub const Redactor = struct {
 
     /// One reader's view of the content and its search.
     const View = struct {
-        const batch_len = 4096;
+        /// With what the search looks back at, no more than 1,024 bytes of the view are mapped.
+        const batch_len = 1024 - map_spare - scan.window_max;
         const map_spare = 64;
 
         un: unescape.Unescaper,
@@ -1077,6 +1079,19 @@ test "data with zero bytes is read as text in UTF-16 only where it holds some" {
     for (value, 0..) |ch, i| text[2 * i] = ch;
     try r.content(&text);
     try testing.expect(r.removals.count() > 0);
+}
+
+test "the search of a reply keeps no more than a few times what it holds back, however many readers it has" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask_: [value.len]u8 = @splat('*');
+    var set = try Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{});
+    defer set.deinit(gpa);
+    var r = try Redactor.init(gpa, &set, 64 * 1024);
+    defer r.deinit(gpa);
+    // Each connection to a host that gets a secret has one.
+    const views = @sizeOf(@TypeOf(r.views)) + r.views.len * std.mem.sliceAsBytes(r.views[0].map).len;
+    try testing.expect(views <= 128 * 1024);
 }
 
 test "framing made to hold content back without end is refused" {
