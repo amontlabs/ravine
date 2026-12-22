@@ -944,6 +944,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.files.forgotten_to = hi;
         }
 
+        /// How many facts wait for the commit that applies them.
+        pub fn waiting(self: *const Self) u32 {
+            return self.pending - self.pending_closed;
+        }
+
         /// The commits applied since the last flush can be held against every report numbered
         /// below `mark_n`, the kernel's next number once the ring was read dry after they were
         /// seen. `time` is the time then, on a clock that never goes back.

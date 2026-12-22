@@ -623,21 +623,21 @@ test "the observer's facts go in by commit, with the mark after the drain, data 
     r.b.onDiskEvent(.{ .commit = 5 });
     r.b.onDiskEvent(ev(6, fileFact(.change, 12, 4)));
     r.b.onDiskEvent(.{ .commit = 6 });
-    // A fact of a commit not applied yet stays held.
+    // A fact of a commit not applied yet waits.
     r.b.onDiskEvent(ev(7, fileFact(.change, 13, 4)));
-    // Nothing reaches the matcher before the helper drained.
+    // None is one to decide before the helper drained.
     try testing.expectEqual(@as(usize, 0), r.m.factsSlice().len);
     r.drain();
     r.b.flushFacts();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 4), facts.len);
-    // Each fact keeps the line it was given as it came: the one written in place came first.
-    for (facts, [_]u64{ 101, 102, 100, 103 }) |f, line| {
+    // In the order of their lines, the one written in place first.
+    for (facts, [_]u64{ 100, 101, 102, 103 }) |f, line| {
         try testing.expectEqual(line, f.line);
         try testing.expectEqual(@as(types.Number, 1), f.mark);
     }
-    try testing.expectEqual(@as(types.Tid, 5), facts[2].commit);
-    try testing.expectEqual(types.FileOp.write, facts[2].body.file.op);
+    try testing.expectEqual(@as(types.Tid, 5), facts[0].commit);
+    try testing.expectEqual(types.FileOp.write, facts[0].body.file.op);
     try testing.expectEqual(@as(types.Tid, 6), facts[3].commit);
     try testing.expectEqual(@as(types.Tid, 6), (try r.m.counts.infoConst(0)).delivered);
     try testing.expectEqual(@as(u64, 1), r.b.stats.disk_unchecked);
@@ -647,7 +647,7 @@ test "the observer's facts go in by commit, with the mark after the drain, data 
     try testing.expectEqual(@as(usize, 5), r.m.factsSlice().len);
     try testing.expectEqual(@as(types.Tid, 7), r.m.factsSlice()[4].commit);
     try testing.expectEqual(@as(types.Tid, 7), (try r.m.counts.infoConst(0)).delivered);
-    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits);
+    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits_seen);
 }
 
 test "data in place joins the next commit even when that commit gives no fact" {
@@ -669,7 +669,7 @@ test "data in place joins the next commit even when that commit gives no fact" {
     r.b.onDiskEvent(.{ .commit = 10 });
     r.b.flushFacts();
     try testing.expectEqual(@as(types.Tid, 10), (try r.m.counts.infoConst(0)).delivered);
-    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits);
+    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits_seen);
 }
 
 test "a gap of the disk source is a disk gap of its commit, and the boundary's facts stay matched" {
@@ -693,36 +693,25 @@ test "a gap of the disk source is a disk gap of its commit, and the boundary's f
     try testing.expect(!other.m.counts.diskGapUpTo(0, 3));
 }
 
-test "a commit the bridge cannot hold is a disk gap, and delivered goes on" {
+test "facts past what the matcher holds are a gap at their lines, and delivered goes on" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
-    var i: u32 = 0;
-    while (i < rm.facts_held + 3) : (i += 1) r.b.onDiskEvent(ev(9, fileFact(.unowned, 0, i)));
+    const many = types.limits.facts + 100;
+    for (0..many) |i| r.b.onDiskEvent(ev(if (i % 2 == 0) 9 else 0, fileFact(.unowned, 0, i)));
     r.b.onDiskEvent(.{ .commit = 9 });
-    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_dropped);
-    try testing.expect(r.m.counts.diskGapUpTo(0, 9));
     r.b.flushFacts();
-    try testing.expectEqual(@as(usize, rm.facts_held), r.m.factsSlice().len);
-    // The matcher told of the hole, delivered goes on: its facts are a gap, not a match.
     try testing.expectEqual(@as(types.Tid, 9), (try r.m.counts.infoConst(0)).delivered);
-
-    // A disk gap already covers every later commit of the count.
-    try testing.expect(r.m.counts.diskGapUpTo(0, 50));
-}
-
-test "data in place past what the bridge holds is a hole in the next commit" {
-    var r: Rig = undefined;
-    try r.init();
-    defer r.deinit();
-    var i: u32 = 0;
-    while (i < rm.in_place_held + 1) : (i += 1) r.b.onDiskEvent(ev(0, fileFact(.unowned, 0, i)));
-    try testing.expect(!r.m.counts.diskGapUpTo(0, 1000));
-    r.b.onDiskEvent(.{ .commit = 20 });
-    try testing.expect(r.m.counts.diskGapUpTo(0, 20));
-    try testing.expect(!r.m.counts.diskGapUpTo(0, 19));
-    r.b.flushFacts();
-    try testing.expectEqual(@as(usize, rm.in_place_held), r.m.factsSlice().len);
+    // The disk source lost nothing: the commits after it are not in doubt for good.
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 9));
+    _ = try r.m.decide();
+    var at = r.m.untaken();
+    var line: u64 = 100;
+    while (r.m.next(&at)) |said| : (line += 1) {
+        try testing.expectEqual(line, said.fact.line);
+        try testing.expect(said.fact.opinion.eql(.{ .unattributed = .gap }));
+    }
+    try testing.expectEqual(@as(u64, 100 + many), line);
 }
 
 test "a bridge needs the root disk's size" {
@@ -884,20 +873,20 @@ test "a restore refused leaves the old guest's reserved slots pinned before the 
     try testing.expectEqual(gen, r.reader.generation);
 }
 
-test "a restore at a commit the bridge could not hold is not refused for it" {
+test "a restore after any number of quiet commits is not refused for them" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
     const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
     try r.m.checkpoint(moment);
-    // 64 quiet commits fill what the bridge holds before a flush; the 65th is lost.
+    // More than the matcher keeps between two flushes.
+    const many = types.limits.commits + 1;
     var t: types.Tid = 1;
-    while (t <= rm.commits_held + 1) : (t += 1) r.b.onDiskEvent(.{ .commit = t });
-    try testing.expect(r.m.counts.diskGapUpTo(0, rm.commits_held + 1));
-    try testing.expect(!r.m.counts.diskGapUpTo(0, rm.commits_held));
+    while (t <= many) : (t += 1) r.b.onDiskEvent(.{ .commit = t });
+    try testing.expect(!r.m.counts.diskGapUpTo(0, many));
     r.b.flushFacts();
-    try testing.expectEqual(@as(types.Tid, rm.commits_held + 1), (try r.m.counts.infoConst(0)).delivered);
-    const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, rm.commits_held + 1);
+    try testing.expectEqual(@as(types.Tid, many), (try r.m.counts.infoConst(0)).delivered);
+    const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, many);
     try testing.expectEqual(@as(types.Count, 1), c);
 }
 
@@ -940,11 +929,10 @@ test "a gap of no commit applied never makes a commit delivered" {
     r.b.flushFacts();
     try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
     try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4));
-    // A fact dropped for a commit not applied yet waits for that commit's event too.
-    r.m.counts.infos[0].disk_gap = null;
-    var i: u32 = 0;
-    while (i < rm.facts_held + 1) : (i += 1) r.b.onDiskEvent(ev(6, fileFact(.unowned, 0, i)));
+    // A fact of a commit not applied yet waits for that commit's event.
+    r.b.onDiskEvent(ev(6, fileFact(.unowned, 0, 1)));
     r.b.flushFacts();
+    try testing.expectEqual(@as(usize, 0), r.m.factsSlice().len);
     try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
     r.b.onDiskEvent(.{ .commit = 6 });
     r.b.flushFacts();
@@ -991,7 +979,7 @@ test "a file report under the root disk's other device number is held against th
     try testing.expectEqual(@as(u32, 99), reps[1].body.write.file.dev);
 }
 
-test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without poisoning the commit with a disk gap" {
+test "B1: adjacent and overlapping in-place writes beyond 1 MiB poison no commit with a disk gap" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
@@ -1001,8 +989,8 @@ test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without
     r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
     r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
 
-    // Feed 512 4 KiB blocks (2 MiB, twice in_place_held) out-of-order and overlapping, then commit 5
-    // and a follow-on commit 6 to verify next_line stays aligned with emitted events.
+    // Feed 512 4 KiB blocks (2 MiB) out-of-order and overlapping, then commit 5 and a follow-on
+    // commit 6 to verify next_line stays aligned with emitted events.
     var blk: u64 = 1000;
     while (blk < 1512) : (blk += 2) r.b.onDiskEvent(ev(0, fileFact(.write, 11, blk)));
     blk = 1001;
@@ -1019,17 +1007,15 @@ test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without
     r.b.flushFacts();
 
     try testing.expect(!r.m.counts.diskGapUpTo(0, 5));
-    try testing.expectEqual(@as(u64, 0), r.b.stats.disk_dropped);
     const facts = r.m.factsSlice();
-    try testing.expectEqual(@as(usize, 2), facts.len);
-    try testing.expectEqual(@as(u8, 1), facts[0].body.file.range_count);
-    try testing.expectEqual(@as(u64, 1000), facts[0].body.file.ranges[0].start);
-    try testing.expectEqual(@as(u64, 512), facts[0].body.file.ranges[0].len);
-    try testing.expectEqual(@as(u64, 100 + 513), facts[1].line);
+    try testing.expectEqual(@as(usize, 514), facts.len);
+    for (facts, 100..) |*f, line| try testing.expectEqual(line, f.line);
 
     _ = try r.m.decide();
-    const opinion = r.m.ofFact(0) orelse return error.TestUnexpectedResult;
-    try testing.expect(opinion.eql(.{ .matched = 1 }));
+    for (0..513) |i| {
+        const opinion = r.m.ofFact(@intCast(i)) orelse return error.TestUnexpectedResult;
+        try testing.expect(opinion.eql(.{ .matched = 1 }));
+    }
 }
 
 test "a drain and a flush with nothing new never make the matcher look at its open reports again" {
@@ -1064,25 +1050,89 @@ test "a fact's line is the one it took on the disk tap, whatever took lines befo
     defer r.deinit();
     // Line 100: a gap, which is a line of the tap like a fact.
     r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 3, .ino = 9 } });
-    // Line 101 is written in place and joins commit 5 after line 102.
+    // Line 101 is written in place and joins commit 5 with line 102.
     r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
     r.b.onDiskEvent(ev(5, fileFact(.change, 11, 4)));
     r.b.onDiskEvent(.{ .commit = 5 });
     r.drain();
     r.b.flushFacts();
-    // Lines 103 to 1127 are facts of one commit, one more than the bridge holds.
-    for (0..rm.facts_held + 1) |i| r.b.onDiskEvent(ev(6, fileFact(.change, 20 + i, 1000 + i)));
+    // Lines 103 to 1127 are facts of one commit, and 1128 a gap.
+    for (0..1025) |i| r.b.onDiskEvent(ev(6, fileFact(.change, 20 + i, 1000 + i)));
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 6, .ino = 9 } });
     r.b.onDiskEvent(.{ .commit = 6 });
     r.b.flushFacts();
     r.b.onDiskEvent(ev(7, fileFact(.change, 12, 4)));
     r.b.onDiskEvent(.{ .commit = 7 });
     r.b.flushFacts();
     const facts = r.m.factsSlice();
-    try testing.expectEqual(@as(usize, 2 + rm.facts_held + 1), facts.len);
-    try testing.expectEqual(types.FileOp.change, facts[0].body.file.op);
-    try testing.expectEqual(@as(u64, 102), facts[0].line);
-    try testing.expectEqual(types.FileOp.write, facts[1].body.file.op);
-    try testing.expectEqual(@as(u64, 101), facts[1].line);
-    try testing.expectEqual(@as(u64, 103), facts[2].line);
-    try testing.expectEqual(@as(u64, 103 + rm.facts_held + 1), facts[facts.len - 1].line);
+    try testing.expectEqual(@as(usize, 2 + 1025 + 1), facts.len);
+    try testing.expectEqual(types.FileOp.write, facts[0].body.file.op);
+    try testing.expectEqual(@as(types.Tid, 5), facts[0].commit);
+    for (facts[0 .. facts.len - 1], 101..) |*f, line| try testing.expectEqual(line, f.line);
+    try testing.expectEqual(types.FileOp.change, facts[1].body.file.op);
+    try testing.expectEqual(@as(u64, 1129), facts[facts.len - 1].line);
+}
+
+/// Run A, whose process is serial 100, in a rig with its launch given.
+fn launchA(r: *Rig) !void {
+    const value = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+    try r.m.procs.launch(1, "A", value);
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
+    r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+    r.drain();
+}
+
+test "a transaction that names thousands of files gives each fact its opinion, and hides none after it" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // What one commit of an `npm ci` holds: run A writes each file, and each is a line of the tap.
+    const files = 5000;
+    for (0..files) |i| {
+        r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 1000 + i, .gen = 1, .dev = 7, .tid = 5 });
+        if (i % 64 == 63) r.drain();
+    }
+    for (0..files) |i| r.b.onDiskEvent(ev(5, fileFact(.write, 1000 + i, 9000 + i)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 6 });
+    r.b.onDiskEvent(ev(6, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try expectEachMatched(r.m, 100, files + 1);
+}
+
+/// Each of `n` lines of the disk tap from `line` on has one opinion, that it is run A's.
+fn expectEachMatched(m: *matcher.Matcher, line: u64, n: u64) !void {
+    var at = m.untaken();
+    var next = line;
+    while (m.next(&at)) |said| switch (said) {
+        .fact => |f| {
+            try testing.expectEqual(next, f.line);
+            next += 1;
+            try testing.expectEqual(types.FactOpinion{ .matched = 1 }, f.opinion);
+        },
+        .report => {},
+    };
+    try testing.expectEqual(line + n, next);
+}
+
+test "each block written in place has its own line's opinion, however many the next commit holds" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // A database's pages: every other block, out of order, then those between, then some again.
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    for (0..1000) |i| r.b.onDiskEvent(ev(0, fileFact(.write, 11, 4000 - 2 * i)));
+    for (0..1000) |i| r.b.onDiskEvent(ev(0, fileFact(.write, 11, 2001 + 2 * i)));
+    for (0..10) |i| r.b.onDiskEvent(ev(0, fileFact(.write, 11, 3000 + i)));
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 9)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try expectEachMatched(r.m, 100, 2011);
 }
