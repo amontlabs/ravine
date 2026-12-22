@@ -2129,7 +2129,6 @@ fn parseWsExtensions(head: []const u8, headers: []const http1.Header) ws.Extensi
     return out;
 }
 
-/// Gives decoded bytes to a model call's parser, when there is one.
 /// Gives a reply's decoded content to its parser only once every value of a secret in it is
 /// replaced, as the program receives it: a reading map never reads a value a host sent back
 /// (`reading-maps-and-provider-extensions`). With no search, nothing is read. Content the
