@@ -7,8 +7,9 @@
 //! committed copy of each:
 //!
 //! - an inode table block gives, for each inode that changed, a `create` (an inode taken into
-//!   use and named in the same transaction) or a `change` of its mode, size, time or blocks; a
-//!   change of blocks also names the data blocks it holds, as file data, four runs a fact;
+//!   use, by the name the same transaction gives it) or a `change` of its mode, size, time or
+//!   blocks; a change of blocks also names the data blocks it holds, as file data, four runs a
+//!   fact. A file only read is no change: a block where nothing else changed is `unowned`;
 //! - a directory block gives a `link`, an `unlink` or a `rename` for each name added or removed;
 //! - any other block of the filesystem's own is `unowned`.
 //!
@@ -396,6 +397,8 @@ const Logged = struct {
 /// What a transaction does to the inodes of a block of an inode table, a bit each.
 const Marks = struct {
     changed: u32 = 0,
+    /// The block changes, and no file does.
+    no_file: bool = false,
     /// Lost its last name.
     removed: u32 = 0,
     /// Taken into use, and of those: another file's inode until now, and named already.
@@ -1279,6 +1282,8 @@ pub const Observer = struct {
         for (tags, marks) |tag, m| {
             if (!self.geo.within(tag.fs_block, 1)) {
                 self.gap(.{ .reason = .structure, .block = tag.fs_block, .commit = seq });
+            } else if (m.no_file) {
+                self.fact(seq, ofBlock(tag.fs_block, .{ .op = .unowned, .metadata = true }));
             } else if (self.firstInodeOf(tag.fs_block) != null) self.inodeBlock(seq, tag.fs_block, ~m.removed, m.made);
         }
         // Each name that goes before any that comes: a file saved over another has its name last.
@@ -1330,12 +1335,16 @@ pub const Observer = struct {
         return ext4.readInode(&self.geo, self.layered(), ino);
     }
 
-    /// The inodes a block of an inode table changes, one at a time.
+    /// The inodes a block of an inode table changes, one at a time: those of a file, before or
+    /// after. One that was only read changes nothing of its file, and one made and removed within
+    /// the transaction was never on the disk.
     const Changed = struct {
         size: u32,
         old: *const Block,
         new: *const Block,
         at: u32 = 0,
+        /// Some inode differs that is of no file, or was only read.
+        passed: bool = false,
 
         const Change = struct { index: u5, o: ext4.Inode, n: ext4.Inode };
 
@@ -1347,9 +1356,30 @@ pub const Observer = struct {
                 if (std.mem.eql(u8, ob, nb)) continue;
                 const o = ext4.Inode.parse(ob) catch continue;
                 const n = ext4.Inode.parse(nb) catch continue;
+                if ((!o.inUse() and !n.inUse()) or onlyRead(ob, nb)) {
+                    c.passed = true;
+                    continue;
+                }
                 return .{ .index = @intCast(i), .o = o, .n = n };
             }
             return null;
+        }
+
+        /// Whether two copies of an inode differ in the time it was last read, and the checksum
+        /// over it, and in nothing else.
+        fn onlyRead(a: []const u8, b: []const u8) bool {
+            const extra: usize = if (a.len > 130) ext4.le16(a, 128) else 0;
+            for (a, b, 0..) |x, y, i| {
+                if (x == y) continue;
+                switch (i) {
+                    // i_atime, and the low half of i_checksum
+                    8...11, 0x7C...0x7D => {},
+                    // The high half of i_checksum, and i_atime_extra
+                    0x82...0x83, 0x8C...0x8F => if (i >= 128 + extra) return false,
+                    else => return false,
+                }
+            }
+            return true;
         }
     };
 
@@ -1397,6 +1427,7 @@ pub const Observer = struct {
             }
             if (was_named and isDirectory(&c.o) and (other or c.n.links == 0 or !isDirectory(&c.n))) m.dirs_gone |= bit;
         }
+        m.no_file = it.passed and m.changed == 0;
     }
 
     /// Whether an inode's bytes before and after are of one file. ext4 draws a new generation each
@@ -2944,6 +2975,46 @@ test "a file that is made is told as made before what it holds" {
         .gap, .commit => {},
     };
     try testing.expect(made.? < held.?);
+}
+
+test "a file only read is told as a block of the filesystem, and as no change" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    try image.makeFile(r.disk, 12, 41, image.root_block, "b", "two");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    const at = image.inodeBlock(11) * block_size + 10 * image.inode_size;
+    // The time it was read, in seconds and in the part below, and the checksums over it.
+    for ([_]usize{ 8, 0x8C, 0x7C, 0x82 }) |field| r.logical[at + field] ^= 1;
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.facts(.change));
+    try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
+    // Read again and given to another owner: that is a change.
+    for ([_]usize{ 8, 2 }) |field| r.logical[at + field] ^= 1;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.facts(.change));
+    try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
+}
+
+test "a file made and removed in one commit is not told" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    image.writeInode(r.logical, 11, 0x8180, 0, 0, 0, 0, 5);
+    std.mem.writeInt(u32, r.logical[image.inodeBlock(11) * block_size + 10 * image.inode_size + 20 ..][0..4], 77, .little);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 0), r.facts(.change) + r.facts(.create));
+    try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
 }
 
 test "a file saved over another is told after the one it replaced is gone" {
