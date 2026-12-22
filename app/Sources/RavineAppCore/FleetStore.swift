@@ -78,23 +78,36 @@ public enum ServerVersionState: Equatable, Sendable {
 
 /// What an older server needs, there, before Ravine can update it.
 public struct ServerNeed: Equatable, Sendable {
-    /// What is missing, as the check says it.
+    /// What is missing, in whole sentences.
     public let missing: String
-    /// The command that gives it, run in this Mac's terminal; nil when none does.
+    /// The command, run in this Mac's terminal, after which Ravine can update the server; nil when
+    /// none does all that is missing.
     public let command: String?
 
     /// Nil for a server that needs nothing.
     init?(_ check: ServerCheckResult, version: String, hasServerFiles: Bool) {
         if check.platform == .mac {
-            missing = "Ravine updates no Mac over ssh. Install Ravine \(version) there"
+            missing = "Ravine updates no Mac over ssh. Install Ravine \(version) there."
+            command = nil
+        } else if !hasServerFiles {
+            missing = "This build of Ravine does not hold the files of a Linux server."
             command = nil
         } else if check.outcome == .rootNeeded {
-            missing = [(check.kvmOk, check.kvmDetail), (check.cowOk, check.cowDetail), (check.lingerOk, check.lingerDetail)]
-                .filter { !$0.0 && !$0.1.isEmpty }.map(\.1).joined(separator: ". ")
-            command = check.rootCommand.flatMap { $0.isEmpty ? nil : $0 }
-        } else if !hasServerFiles {
-            missing = "This build of Ravine does not hold the files of a Linux server"
-            command = nil
+            let noVirtualization = !check.kvmOk && check.kvmDetail.hasPrefix("/dev/kvm not found")
+            var said: [String] = []
+            if noVirtualization {
+                said.append("Virtualization must be turned on for this server: it has no /dev/kvm.")
+            } else if !check.kvmOk {
+                said.append("Your user there may not use /dev/kvm.")
+            }
+            if !check.cowOk {
+                said.append("The data directory must be on an XFS or Btrfs disk. "
+                    + "The script that makes one is engine/scripts/linux-setup-xfs-store.sh, at github.com/amontlabs/ravine.")
+            }
+            if !check.lingerOk { said.append("Ravine would stop there as you log out: lingering is off for your user.") }
+            missing = said.joined(separator: " ")
+            // The script is not on the server, so a command that runs it does nothing there.
+            command = noVirtualization || !check.cowOk ? nil : check.rootCommand.flatMap { $0.isEmpty ? nil : $0 }
         } else {
             return nil
         }

@@ -1952,21 +1952,28 @@ final class FleetHarness {
     /// when there is one, and promises no retry that cannot help. It is updated once that is done.
     @Test func anOlderServerSaysWhatItNeedsBeforeItIsUpdated() async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.0", installedProtocol: 7)
-        func rootless(kvm: String, command: String?) -> ServerCheckResult {
+        func rootless(kvm: String?, cow: String? = nil, command: String?) -> ServerCheckResult {
             ServerCheckResult(
-                outcome: .rootNeeded, kvmOk: false, kvmDetail: kvm, lingerOk: false, lingerDetail: "User linger off",
+                outcome: .rootNeeded, kvmOk: kvm == nil, kvmDetail: kvm ?? "kvm group", cowOk: cow == nil, cowDetail: cow ?? "XFS",
+                lingerOk: false, lingerDetail: "User linger off",
                 installedVersion: "0.1.0", installedProtocol: 7, rootCommand: command)
         }
         let command = "ssh -t me@devbox 'sudo loginctl enable-linger $USER'"
         let denied = rootless(kvm: "/dev/kvm permission denied", command: command)
-        let missing = rootless(kvm: "/dev/kvm not found", command: nil)
+        let missing = rootless(kvm: "/dev/kvm not found", command: command)
+        let ext4 = rootless(
+            kvm: nil, cow: "ext4 (no reflink); mount an XFS/Btrfs store or run linux-setup-xfs-store.sh init",
+            command: "ssh -t me@devbox 'sudo loginctl enable-linger $USER && sudo linux-setup-xfs-store.sh init /d 64G'")
+        let lingering = "Ravine would stop there as you log out: lingering is off for your user."
+        let promised = "Your user there may not use /dev/kvm. \(lingering) Run this in a terminal, and Ravine updates it."
         let mac = ServerCheckResult(
             outcome: .olderInstalled, platform: .mac, os: "Darwin", arch: "arm64", installedVersion: "0.1.0", installedProtocol: 7)
         let begins = "Ravine on devbox needs an update (0.1.0 → 0.2.0). "
         for (checked, note, shownCommand) in [
-            ([denied], "/dev/kvm permission denied. User linger off. Run this in a terminal, and Ravine updates it.", command),
-            ([older, denied], "/dev/kvm permission denied. User linger off. Run this in a terminal, and Ravine updates it.", command),
-            ([missing], "/dev/kvm not found. User linger off.", nil),
+            ([denied], promised, command), ([older, denied], promised, command),
+            ([missing], "Virtualization must be turned on for this server: it has no /dev/kvm. \(lingering)", nil),
+            ([ext4], "The data directory must be on an XFS or Btrfs disk. The script that makes one is "
+                + "engine/scripts/linux-setup-xfs-store.sh, at github.com/amontlabs/ravine. \(lingering)", nil),
             ([mac], "Ravine updates no Mac over ssh. Install Ravine 0.2.0 there.", nil),
         ] as [([ServerCheckResult], String, String?)] {
             try await updating(checked, unsupported: true) { fleet, _, checks, installs in
@@ -1982,6 +1989,8 @@ final class FleetHarness {
                     == begins + note + " ssh still works.")
             }
         }
+        // Without the server files there is no update to promise, whatever root does.
+        #expect(ServerNeed(denied, version: "0.2.0", hasServerFiles: false)?.command == nil)
         try await updating([older, denied, denied, older], unsupported: true) { fleet, _, _, installs in
             try await waitUntil("devbox updated once root did its part") { fleet.reachability(of: devbox) == .live }
             #expect(installs() == 1)

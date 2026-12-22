@@ -58,7 +58,7 @@ enum OnboardingCopy {
     static func updateFailedNote(hostName: String, from: String?, to: String, needs: ServerNeed? = nil) -> String {
         if let needs {
             let versions = "Ravine on \(hostName) needs an update (\(from ?? "older") → \(to))."
-            let missing = needs.missing.isEmpty ? "" : " \(needs.missing)."
+            let missing = needs.missing.isEmpty ? "" : " \(needs.missing)"
             let next = needs.command == nil ? "" : " Run this in a terminal, and Ravine updates it."
             return versions + missing + next + " ssh still works."
         }
