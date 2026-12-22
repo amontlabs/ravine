@@ -5,12 +5,6 @@ import SwiftUI
 // MARK: - Formatting & shared onboarding helpers
 
 enum OnboardingCopy {
-    static func format(_ template: String, _ values: [String: String]) -> String {
-        values.reduce(template) { result, pair in
-            result.replacingOccurrences(of: "{\(pair.key)}", with: pair.value)
-        }
-    }
-
     static func cliText(_ template: String, linkPath: String) -> String {
         template.replacingOccurrences(of: "/opt/homebrew/bin/ravine", with: linkPath)
     }
@@ -46,7 +40,7 @@ enum OnboardingCopy {
 
     static func updateMacAppNote(hostName: String, localVersion: String, remoteVersion: String?) -> String {
         if let remoteVersion, !remoteVersion.isEmpty, remoteVersion != localVersion {
-            return format(
+            return CopyTemplate.fill(
                 DesignCopy.Onboarding.hostNewer,
                 ["host": hostName, "remoteVersion": remoteVersion, "localVersion": localVersion])
         }
@@ -589,7 +583,7 @@ struct ServerDetailView: View {
                                 }
                             }
                             kvRow(DesignCopy.Onboarding.rowSecrets) {
-                                Text(verbatim: OnboardingCopy.format(
+                                Text(verbatim: CopyTemplate.fill(
                                     isLinux ? DesignCopy.Onboarding.secretsRoot : DesignCopy.Onboarding.secretsKeychain,
                                     ["host": host.name]))
                                     .font(.ravine(.small))
@@ -597,7 +591,7 @@ struct ServerDetailView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             kvRow(DesignCopy.Onboarding.rowAccess) {
-                                Text(verbatim: OnboardingCopy.format(
+                                Text(verbatim: CopyTemplate.fill(
                                     DesignCopy.Onboarding.accessNote,
                                     ["target": host.sshTarget]))
                                     .font(.ravine(.small))
@@ -607,7 +601,7 @@ struct ServerDetailView: View {
                         }
 
                         if case .offline = reach {
-                            Text(verbatim: OnboardingCopy.format(
+                            Text(verbatim: CopyTemplate.fill(
                                 DesignCopy.Onboarding.outsideRavineHint,
                                 ["target": host.sshTarget]))
                                 .font(.ravine(.small))
@@ -618,7 +612,7 @@ struct ServerDetailView: View {
                         if case .updating(_, let targetVersion) = reach {
                             OnboardingNoteBox(
                                 tone: .busy,
-                                text: OnboardingCopy.format(
+                                text: CopyTemplate.fill(
                                     DesignCopy.Onboarding.updatingNote,
                                     ["host": host.name, "version": targetVersion]))
                         } else if case .updateMacApp(let local, let remote) = reach {
@@ -656,19 +650,19 @@ struct ServerDetailView: View {
                             if uninstalling {
                                 HStack(spacing: 10) {
                                     BusySpinner(size: 13, color: palette.ink2)
-                                    Text(verbatim: OnboardingCopy.format(
+                                    Text(verbatim: CopyTemplate.fill(
                                         DesignCopy.Onboarding.uninstalling,
                                         ["host": host.name]))
                                         .font(.ravine(.body, weight: .semibold))
                                         .foregroundStyle(palette.ink)
                                 }
                             } else {
-                                Text(verbatim: OnboardingCopy.format(
+                                Text(verbatim: CopyTemplate.fill(
                                     DesignCopy.Onboarding.removeHostAsk,
                                     ["host": host.name]))
                                     .font(.ravine(.body, weight: .semibold))
                                     .foregroundStyle(palette.ink)
-                                Text(verbatim: OnboardingCopy.format(
+                                Text(verbatim: CopyTemplate.fill(
                                     DesignCopy.Onboarding.removeHostWhy,
                                     ["host": host.name]))
                                     .font(.ravine(.small))
@@ -789,7 +783,7 @@ struct ServerDetailView: View {
                     onRemoved(note)
                 case .unreachable:
                     if removeAsk == hostName {
-                        removeError = OnboardingCopy.format(
+                        removeError = CopyTemplate.fill(
                             DesignCopy.Onboarding.hostUnreachable,
                             ["target": sshTarget])
                     }
@@ -996,14 +990,14 @@ struct AddServerView: View {
         case .checking(let checkingTarget):
             planHead(
                 tone: .busy,
-                title: OnboardingCopy.format(DesignCopy.Onboarding.checkingHost, ["target": checkingTarget]))
+                title: CopyTemplate.fill(DesignCopy.Onboarding.checkingHost, ["target": checkingTarget]))
 
         case .planReady(let check):
             planHead(
                 tone: .ok,
-                title: OnboardingCopy.format(DesignCopy.Onboarding.planReadyTitle, ["host": resolvedName]),
+                title: CopyTemplate.fill(DesignCopy.Onboarding.planReadyTitle, ["host": resolvedName]),
                 lines: [
-                    OnboardingCopy.format(
+                    CopyTemplate.fill(
                         DesignCopy.Onboarding.planReadyDetail,
                         ["host": resolvedName, "version": fleet.localVersion])
                 ])
@@ -1015,9 +1009,9 @@ struct AddServerView: View {
         case .planRoot(let check):
             planHead(
                 tone: .amber,
-                title: OnboardingCopy.format(DesignCopy.Onboarding.rootStepTitle, ["host": resolvedName]),
+                title: CopyTemplate.fill(DesignCopy.Onboarding.rootStepTitle, ["host": resolvedName]),
                 lines: [
-                    OnboardingCopy.format(DesignCopy.Onboarding.rootStepWhy, ["host": resolvedName])
+                    CopyTemplate.fill(DesignCopy.Onboarding.rootStepWhy, ["host": resolvedName])
                 ])
             if let cmd = check.rootCommand, !cmd.isEmpty {
                 OnboardingCmdBox(command: cmd, wrap: true)
@@ -1027,7 +1021,7 @@ struct AddServerView: View {
         case .planInstalled(let check):
             planHead(
                 tone: .ok,
-                title: OnboardingCopy.format(
+                title: CopyTemplate.fill(
                     DesignCopy.Onboarding.planInstalledTitle,
                     ["host": resolvedName, "version": check.installedVersion ?? fleet.localVersion]),
                 lines: [DesignCopy.Onboarding.planInstalledDetail])
@@ -1035,11 +1029,11 @@ struct AddServerView: View {
         case .versionMismatch(let check):
             planHead(
                 tone: .amber,
-                title: OnboardingCopy.format(
+                title: CopyTemplate.fill(
                     DesignCopy.Onboarding.planOtherVersionTitle,
                     ["host": resolvedName, "remoteVersion": check.installedVersion ?? "?"]),
                 lines: [
-                    OnboardingCopy.format(
+                    CopyTemplate.fill(
                         DesignCopy.Onboarding.planOtherVersionDetail,
                         ["host": resolvedName, "localVersion": fleet.localVersion])
                 ])
@@ -1048,11 +1042,11 @@ struct AddServerView: View {
             let remoteVer = check.installedVersion ?? "?"
             planHead(
                 tone: .amber,
-                title: OnboardingCopy.format(
+                title: CopyTemplate.fill(
                     DesignCopy.Onboarding.planNewerTitle,
                     ["host": resolvedName, "remoteVersion": remoteVer]),
                 lines: [
-                    OnboardingCopy.format(
+                    CopyTemplate.fill(
                         DesignCopy.Onboarding.hostNewer,
                         ["host": resolvedName, "remoteVersion": remoteVer, "localVersion": fleet.localVersion])
                 ])
@@ -1071,9 +1065,9 @@ struct AddServerView: View {
         case .unreachable(let failedTarget):
             planHead(
                 tone: .bad,
-                title: OnboardingCopy.format(DesignCopy.Onboarding.hostUnreachable, ["target": failedTarget]),
+                title: CopyTemplate.fill(DesignCopy.Onboarding.hostUnreachable, ["target": failedTarget]),
                 lines: [
-                    OnboardingCopy.format(DesignCopy.Onboarding.outsideRavineHint, ["target": failedTarget]),
+                    CopyTemplate.fill(DesignCopy.Onboarding.outsideRavineHint, ["target": failedTarget]),
                     fleet.addServerError,
                 ].compactMap { $0 })
 
@@ -1085,7 +1079,7 @@ struct AddServerView: View {
                 tone: .bad,
                 title: DesignCopy.Onboarding.failHashTitle,
                 lines: [
-                    OnboardingCopy.format(
+                    CopyTemplate.fill(
                         DesignCopy.Onboarding.failHashDetail,
                         ["file": file, "host": resolvedName])
                 ])
@@ -1093,9 +1087,9 @@ struct AddServerView: View {
         case .failStart(let journalCmd):
             planHead(
                 tone: .bad,
-                title: OnboardingCopy.format(DesignCopy.Onboarding.failStartTitle, ["host": resolvedName]),
+                title: CopyTemplate.fill(DesignCopy.Onboarding.failStartTitle, ["host": resolvedName]),
                 lines: [
-                    OnboardingCopy.format(DesignCopy.Onboarding.failStartDetail, ["host": resolvedName]),
+                    CopyTemplate.fill(DesignCopy.Onboarding.failStartDetail, ["host": resolvedName]),
                     journalCmd.isEmpty ? fleet.addServerError : nil,
                 ].compactMap { $0 })
             if !journalCmd.isEmpty {
@@ -1116,9 +1110,9 @@ struct AddServerView: View {
                 : DesignCopy.Onboarding.hostLiveDetail
             planHead(
                 tone: .ok,
-                title: OnboardingCopy.format(DesignCopy.Onboarding.hostLiveTitle, ["host": serverName]),
+                title: CopyTemplate.fill(DesignCopy.Onboarding.hostLiveTitle, ["host": serverName]),
                 lines: [
-                    OnboardingCopy.format(detailTemplate, ["host": serverName])
+                    CopyTemplate.fill(detailTemplate, ["host": serverName])
                 ])
         }
     }
@@ -1221,7 +1215,7 @@ struct AddServerView: View {
                     onDone()
                 }
                 ActionButton(
-                    title: OnboardingCopy.format(DesignCopy.Onboarding.openHost, ["host": serverName]),
+                    title: CopyTemplate.fill(DesignCopy.Onboarding.openHost, ["host": serverName]),
                     role: .primary,
                     size: .compact
                 ) {
@@ -1410,7 +1404,7 @@ struct AddServerView: View {
         HStack(alignment: .top, spacing: 10) {
             BusySpinner(size: 13, color: palette.ink2)
                 .frame(width: 20, height: 20)
-            Text(verbatim: OnboardingCopy.format(DesignCopy.Onboarding.sendingTitle, ["host": resolvedName]))
+            Text(verbatim: CopyTemplate.fill(DesignCopy.Onboarding.sendingTitle, ["host": resolvedName]))
                 .font(.ravine(.body, weight: .semibold))
                 .foregroundStyle(palette.ink)
                 .padding(.top, 1)

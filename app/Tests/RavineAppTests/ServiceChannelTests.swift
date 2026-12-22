@@ -456,7 +456,7 @@ import Testing
         #expect(g.servicePresets == [ExtensionServicePreset(id: "ollama", name: "Ollama", port: 11434)])
         #expect(g.rules.list.map(\.service) == [11434, 11434] && g.rules.list.map(\.host) == ["", ""])
         #expect(g.rules.list[1].field == FieldMatch(key: "model", op: .suffix, values: ["-cloud"]))
-        #expect(ServiceCopy.fill(DesignCopy.Extensions.servicePreset, ["port": "11434", "name": "Ollama"]) == "Asks to reach port 11434 on your Mac (Ollama)")
+        #expect(CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": "11434", "name": "Ollama"]) == "Asks to reach port 11434 on your Mac (Ollama)")
     }
 
     /// Contrast: an extension of none (the shipped ones) has no service line and no step.
@@ -471,8 +471,8 @@ import Testing
     }
 
     @Test func theWordsOfTheStepNameTheComputerAndThePort() {
-        #expect(ServiceCopy.fill(DesignCopy.Extensions.serviceGrantStep, ["computer": "dev-box", "port": "11434"]) == "Let dev-box reach port 11434 on this Mac")
-        #expect(ServiceCopy.fill(DesignCopy.Hosts.serviceConfirm, ["computer": "dev-box", "port": "11434"]) == "Let dev-box reach port 11434 on this Mac")
+        #expect(CopyTemplate.fill(DesignCopy.Extensions.serviceGrantStep, ["computer": "dev-box", "port": "11434"]) == "Let dev-box reach port 11434 on this Mac")
+        #expect(CopyTemplate.fill(DesignCopy.Hosts.serviceConfirm, ["computer": "dev-box", "port": "11434"]) == "Let dev-box reach port 11434 on this Mac")
         #expect(DesignCopy.Extensions.serviceGrantStepWhy.contains("Enabling does not give this access"))
         #expect(DesignCopy.Hosts.serviceAllCallsWarning == "The computer can ask this service to do anything it supports, including sending your data on, for example through a model that runs in the cloud.")
         #expect(ServiceCopy.rulesCount(1) == "1 rule" && ServiceCopy.rulesCount(0) == "0 rules" && ServiceCopy.rulesCount(3) == "3 rules")

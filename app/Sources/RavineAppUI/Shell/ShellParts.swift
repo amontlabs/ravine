@@ -17,6 +17,17 @@ extension EnvironmentValues {
     }
 }
 
+// MARK: - Copy with places in it
+
+enum CopyTemplate {
+    /// `fill("Let {computer} reach port {port}", ["computer": "dev-box", "port": "1"])`.
+    static func fill(_ template: String, _ values: [String: String]) -> String {
+        values.reduce(template) { text, value in
+            text.replacingOccurrences(of: "{\(value.key)}", with: value.value)
+        }
+    }
+}
+
 // MARK: - Rows and floating panels
 
 /// A row that is a button: a hover fill, a stronger fill while pressed or picked by the arrow

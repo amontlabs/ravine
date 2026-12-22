@@ -127,7 +127,7 @@ struct BoundaryServicesSection: View {
 
     /// `Let dev-box reach port 11434 on this Mac (ollama)`.
     private func confirmation(_ draft: ServiceGrantDraft) -> String {
-        ServiceCopy.fill(DesignCopy.Hosts.serviceConfirm, ["computer": computer.name, "port": String(draft.port)])
+        CopyTemplate.fill(DesignCopy.Hosts.serviceConfirm, ["computer": computer.name, "port": String(draft.port)])
             + " (\(draft.name))"
     }
 
@@ -175,20 +175,13 @@ struct ServiceGrantDraft: Equatable {
     let name: String
 }
 
-/// Words with a place in them, filled in.
+/// How a service of your Mac and its rules are said.
 enum ServiceCopy {
     static let servicesMax = 8
 
-    /// `fill("Let {computer} reach port {port}", ["computer": "dev-box", "port": "1"])`.
-    static func fill(_ template: String, _ values: [String: String]) -> String {
-        var out = template
-        for (key, value) in values { out = out.replacingOccurrences(of: "{\(key)}", with: value) }
-        return out
-    }
-
     /// `1 rule`, `3 rules`.
     static func rulesCount(_ n: Int) -> String {
-        n == 1 ? DesignCopy.Hosts.serviceRulesOne : fill(DesignCopy.Hosts.serviceRulesMany, ["n": String(n)])
+        n == 1 ? DesignCopy.Hosts.serviceRulesOne : CopyTemplate.fill(DesignCopy.Hosts.serviceRulesMany, ["n": String(n)])
     }
 
     static func actionWord(_ action: RuleAction) -> String {
@@ -478,21 +471,21 @@ private struct ServiceDetail: View {
     }
 
     private var ruleBusy: Bool {
-        guard let rule = pending?.rule else { return false }
+        guard let rule = filledDraft.rule(port: view.grant.port) else { return false }
         return store.actions[.serviceRule(computer: computer.id, id: rule.id)] != nil
     }
 
-    private var pending: (rule: Rule, text: String)? {
-        var d = draft
-        d.fieldValues = valuesText.split(separator: ",").map(String.init)
-        return d.rule(port: view.grant.port).map { ($0, "") }
+    /// The form as typed, with the values its one field lists.
+    private var filledDraft: ServiceRuleDraft {
+        var filled = draft
+        filled.fieldValues = valuesText.split(separator: ",").map(String.init)
+        return filled
     }
 
     private func add(port: UInt16, history: String?) {
-        var d = draft
-        d.fieldValues = valuesText.split(separator: ",").map(String.init)
-        guard let rule = d.rule(port: port) else {
-            problem = d.problem.map { "Refused: " + $0.prefix(1).lowercased() + String($0.dropFirst()) }
+        let filled = filledDraft
+        guard let rule = filled.rule(port: port) else {
+            problem = filled.problem.map { "Refused: " + $0.prefix(1).lowercased() + String($0.dropFirst()) }
             return
         }
         problem = nil
@@ -529,7 +522,7 @@ struct ServicePresetLines: View {
                 let have = computer.services.contains { $0.port == preset.port }
                 let key = ActionKey.service(computer: computer.id, port: preset.port)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(ServiceCopy.fill(DesignCopy.Extensions.servicePreset, ["port": String(preset.port), "name": preset.name]))
+                    Text(CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String(preset.port), "name": preset.name]))
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink)
                         .fixedSize(horizontal: false, vertical: true)
@@ -561,7 +554,7 @@ struct ServicePresetLines: View {
                             }
                         } else {
                             ActionButton(
-                                title: ServiceCopy.fill(
+                                title: CopyTemplate.fill(
                                     DesignCopy.Extensions.serviceGrantStep, ["computer": computer.name, "port": String(preset.port)]) + "\u{2026}",
                                 role: .secondary, size: .compact, isBusy: store.actions[key] != nil
                             ) {

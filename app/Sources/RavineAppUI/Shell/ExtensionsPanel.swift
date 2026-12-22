@@ -513,7 +513,7 @@ private struct ExtensionDetail: View {
 enum ExtensionPlanLines {
     static func lines(_ plan: ExtensionPlan) -> [String] {
         plan.hostsToAllow.map { "+ allow \($0)" } + plan.hostsToRead.map { "+ read \($0)" }
-            + plan.servicesToReach.map { ServiceCopy.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name]) }
+            + plan.servicesToReach.map { CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name]) }
             + plan.rulesToAdd.map { "+ \($0.action.rawValue) \($0.id) \($0.service != 0 ? "on port \($0.service)" : "on \($0.host)")" }
             + plan.rulesReplaced.map { "~ \($0.id) \(DesignCopy.Extensions.replaces) its \($0.action.rawValue)" }
     }
@@ -572,7 +572,7 @@ struct ExtensionGrantsView: View {
                 }
                 row(DesignCopy.Extensions.services) {
                     list(grants.servicePresets.map {
-                        ServiceCopy.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name])
+                        CopyTemplate.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name])
                     })
                 }
                 row(DesignCopy.Extensions.decoders) { list(grants.decoders) }

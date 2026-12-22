@@ -132,9 +132,9 @@ import Testing
     }
 
     @Test func onboardingCopyFormatsAndSubstitutesCliLinkPath() {
-        #expect(OnboardingCopy.format(DesignCopy.Onboarding.planReadyTitle, ["host": "gpu-box"]) == "gpu-box is ready")
+        #expect(CopyTemplate.fill(DesignCopy.Onboarding.planReadyTitle, ["host": "gpu-box"]) == "gpu-box is ready")
         #expect(
-            OnboardingCopy.format(
+            CopyTemplate.fill(
                 DesignCopy.Onboarding.hostNewer,
                 ["localVersion": "0.2.0", "remoteVersion": "0.3.0"])
                 == "Update Ravine on this Mac (0.2.0 → 0.3.0). ssh still works.")
