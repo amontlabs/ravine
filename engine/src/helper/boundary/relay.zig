@@ -3017,7 +3017,13 @@ const Exchange = struct {
         if (early_reply) self.request_body.release();
 
         const keep = try self.relayReplies(is_head, early_reply, route, &upgrade);
-        if (self.upload) |*u| if (!u.was_held) self.noteBody(u);
+        if (early_reply) {
+            // Never used again: a host that answers a request it has not read may take the rest
+            // of it for another one.
+            if (keep) try self.sendRest(request.fields.expect_continue);
+            if (self.upload) |*u| if (!u.was_held) self.noteBody(u);
+            return false;
+        }
         return keep and !request.fields.connection_close;
     }
 
@@ -3162,8 +3168,8 @@ const Exchange = struct {
     }
 
     /// Reads the host's reply and those before it (`1xx`), and forwards them. Returns whether the
-    /// connection can carry another request. After `early_reply`, a reply that came before the
-    /// request's body ended, it cannot.
+    /// host goes on reading after it. `early_reply`: the reply came before the request's body
+    /// ended.
     fn relayReplies(self: *Exchange, is_head: bool, early_reply: bool, route: ?model.Route, upgrade: *Upgrade) OneError!bool {
         // The reply: one monotonic `response_header_ms` limit across interim 1xx and final head.
         const reply_deadline = net.deadlineIn(self.conn.shared.timeouts.response_header_ms);
@@ -3220,7 +3226,7 @@ const Exchange = struct {
                 // Begun and not ended: the program must not take it for whole.
                 error.Closed, error.TimedOut, error.Cut => return error.Cut,
             };
-            return keep and !early_reply;
+            return keep;
         }
     }
 
@@ -3432,6 +3438,24 @@ const Exchange = struct {
             try self.waitWith(&self.conn.upstream, c.POLL.IN, &limit);
         }
         return false;
+    }
+
+    /// Sends what is left of the body once the host's reply ended, for as long as the host takes
+    /// it: it said nothing of closing, and may still read what it was told it would get. With
+    /// `waits_to_send`, a program that has sent none of it was told by the reply not to.
+    fn sendRest(self: *Exchange, waits_to_send: bool) OneError!void {
+        var limit: Limit = .idle(self);
+        while (self.upload) |*u| {
+            if (u.refused or self.ulen > 0) return;
+            if (waits_to_send and !u.was_held and u.content == 0 and u.rest.len == 0) return;
+            if (u.isDone()) return self.endUpload(u);
+            switch (try self.conn.upstream.tryRead(self.ubuf)) {
+                // A second reply answers nothing.
+                .moved, .ended => return,
+                .want_read, .want_write => {},
+            }
+            try self.waitWith(&self.conn.upstream, c.POLL.IN, &limit);
+        }
     }
 
     /// Sends what can be of the body without waiting, one piece at most. Returns whether anything
@@ -8149,4 +8173,78 @@ test "a WebSocket's messages are each read apart, whatever came between them cou
     // Frames that break the format stop the reading, which is said once.
     for (0..5) |_| tap.bytes("\xf3\x00");
     try testing.expectEqual(@as(u64, 2), tap.unread);
+}
+
+test "a host whose whole reply came before the upload ended still gets the rest of the upload" {
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        h.shared.timeouts.idle_ms = 2000;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var buf: [64 * 1024]u8 = undefined;
+        const head = uploadHead(both_ways_total);
+        try t.program.write(head);
+        try expectNext(t.host, head);
+        const reply = "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\nok";
+        try t.host.write(reply);
+        try expectNext(t.program, reply);
+        const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = both_ways_total }});
+        defer sender.join();
+        defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+        var got: usize = 0;
+        while (true) {
+            const n = try t.host.readSome(&buf);
+            if (n == 0) break;
+            got += n;
+        }
+        try testing.expectEqual(@as(usize, both_ways_total), got);
+    }
+}
+
+test "an upload ends when its host closes or its program leaves in the middle, and the other side is told" {
+    for ([_]bool{ true, false }) |host_leaves| {
+        const h = try Harness.create(reads_with_secret, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(uploadHead(both_ways_total));
+        var buf: [4096]u8 = undefined;
+        if (host_leaves) {
+            const sender = try std.Thread.spawn(.{}, Sender.run, .{Sender{ .peer = t.program, .total = both_ways_total }});
+            defer sender.join();
+            defer _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+            var got: usize = 0;
+            while (got < read_max) got += try t.host.readSome(&buf);
+            _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+            try testing.expect(try t.program.ended());
+            try waitRecorded(h, "\"why\":\"host-closed-before-reply\"");
+        } else {
+            // The host has begun to answer, and reads on.
+            try t.program.write("some of it");
+            try t.host.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nmore\r\n");
+            const begun = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n";
+            try expectNext(t.program, begun);
+            _ = c.shutdown(t.program.fd, c.SHUT.RDWR);
+            while (true) {
+                if (try t.host.readSome(&buf) == 0) break;
+            }
+        }
+    }
+}
+
+test "a reply to a request that waits to send its body ends the connection, and no request is taken for the body" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var buf: [4096]u8 = undefined;
+    const head = "PUT /upload HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: 40\r\n\r\n";
+    try t.program.write(head);
+    try expectNext(t.host, head);
+    const no = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\nno";
+    try t.host.write(no);
+    try expectNext(t.program, no);
+    try testing.expect(try t.program.ended());
+    try testing.expectEqual(@as(usize, 0), try t.host.readSome(&buf));
 }
