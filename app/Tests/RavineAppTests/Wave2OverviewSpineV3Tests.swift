@@ -254,7 +254,7 @@ import Testing
         #expect(receipt.isReceipt)
         #expect(receipt.receiptSpanText == "#2 → #4")
         #expect(receipt.modelCount == 1 && receipt.toolCount == 1)
-        let live = ApertureModel(computer: computer, profile: .empty, waitingLinkCount: 0)
+        let live = ApertureModel(computer: computer, profile: .empty, waiting: 0)
         #expect(!live.isReceipt)
 
         // The receipt's aperture carries Clay at its corners; the live one has none.

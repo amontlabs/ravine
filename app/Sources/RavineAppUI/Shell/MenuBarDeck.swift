@@ -283,13 +283,13 @@ private struct DeckComputerRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) {
                 HStack(spacing: 8) {
-                    ShellAperture(store: store, computer: computer)
+                    ShellAperture(store: store, computer: computer, waiting: held + links)
                     Text(computer.name)
                         .font(.ravine(.body, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    ShellComputerAlerts(computer: computer, held: held, links: links)
+                    ComputerAlertChips(alerts: OverviewLaneAlerts(summary: computer, held: held, links: links).alerts)
                 }
                 Spacer(minLength: 8)
                 if busy {

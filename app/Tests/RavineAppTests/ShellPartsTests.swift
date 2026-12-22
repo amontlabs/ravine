@@ -98,6 +98,24 @@ import Testing
             == "web · \(WorkbenchFormat.date(ns: row.createdAtNs, nowNs: row.createdAtNs)) \(WorkbenchFormat.hourMinute(ns: row.createdAtNs))")
     }
 
+    /// The title bar, the switcher and Jump to show that a computer holds a request, as its lane and
+    /// its spine do; the menu bar panel, only what can be answered now.
+    @Test func everyApertureShowsAHeldRequest() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        func summary() throws -> FleetComputerSummary { try #require(h.store.fleetSummary.computers.first { $0.id == c }) }
+        #expect(try !ShellAperture.model(summary(), waiting: nil, in: h.store).isWaiting)
+        _ = h.engine.holdRequest(c, host: "api.github.com")
+        try await h.converge("held")
+        let row = try #require(h.store.projection?.computer(c))
+        #expect(try ShellAperture.model(summary(), waiting: nil, in: h.store).isWaiting)
+        #expect(SpineAperture.model(store: h.store, computer: row, scope: .live).isWaiting)
+        #expect(try !ShellAperture.model(summary(), waiting: 0, in: h.store).isWaiting, "the engine is gone")
+        #expect(h.store.waitingByComputer == [c: 1])
+        await h.stop()
+    }
+
     /// Every place that offers a checkpoint offers it in the same states: the engine takes none of a
     /// computer it lost sight of.
     @Test func aCheckpointIsOfferedOnlyWhereOneCanBeTaken() {

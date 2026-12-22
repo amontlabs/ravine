@@ -1709,7 +1709,7 @@ private struct SpineApertureCapView: View {
     var body: some View {
         let feed = store.feed(computer.id)
         let key = receiptKey()
-        let model = currentModel(feed: feed, receiptKey: key)
+        let model = currentModel(receiptKey: key)
         ContainmentApertureView(
             model: model, size: DesignGeometry.Aperture.spineCapSize,
             pulseToken: feed.pulseToken,
@@ -1738,15 +1738,10 @@ private struct SpineApertureCapView: View {
             versions: versions, checkpoints: checkpoints, receipt: receipt)
     }
 
-    private func currentModel(feed: ComputerFeed, receiptKey: ReceiptApertureKey?) -> ApertureModel {
+    private func currentModel(receiptKey: ReceiptApertureKey?) -> ApertureModel {
         switch scope {
         case .live:
-            let waiting = store.fleetSummary.computers.first { $0.id == computer.id }?.waitingLinkCount
-                ?? (store.projection?.links.filter { $0.computer == computer.id }.count ?? 0)
-            let held = store.heldRequests[computer.id, default: 0]
-            return ApertureModel(
-                computer: computer, profile: feed.aperture, waitingLinkCount: waiting + held,
-                isObserved: computer.state != .notObserved)
+            return SpineAperture.model(store: store, computer: computer, scope: scope)
         case .receipt:
             guard let receiptKey else {
                 return SpineAperture.model(store: store, computer: computer, scope: scope)
@@ -1764,9 +1759,9 @@ enum SpineAperture {
     static func model(store: RavineStore, computer: ComputerRow, scope: ComputerScope) -> ApertureModel {
         switch scope {
         case .live:
-            let waiting = store.projection?.links.filter { $0.computer == computer.id }.count ?? 0
-                + store.heldRequests[computer.id, default: 0]
-            return ApertureModel(computer: computer, profile: store.feed(computer.id).aperture, waitingLinkCount: waiting)
+            return ApertureModel(
+                computer: computer, profile: store.feed(computer.id).aperture,
+                waiting: store.waitingByComputer[computer.id, default: 0])
         case .receipt(let span):
             let segments: [ReceiptCut.Segment]
             if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer.id, store: store) {

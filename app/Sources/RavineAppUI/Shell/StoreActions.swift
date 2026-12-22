@@ -99,6 +99,11 @@ extension RavineStore {
         (projection?.askLines ?? []).heldByComputer
     }
 
+    /// What waits for the owner on each computer: the requests it holds and its links.
+    var waitingByComputer: [UInt64: Int] {
+        (projection?.links ?? []).reduce(into: heldRequests) { $0[$1.computer, default: 0] += 1 }
+    }
+
     /// Why the last action on `key` was not done, while none is under way on it: what a control
     /// says beside itself, so a refusal inside a sheet is never only a notice behind it.
     func lastProblem(_ key: ActionKey) -> String? {

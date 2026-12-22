@@ -73,32 +73,33 @@ extension ApertureParticleItem {
 }
 
 extension ApertureModel {
-    /// Live aperture for a computer from its `ComputerRow`, `StratumProfile`, and waiting asks.
-    init(computer: ComputerRow, profile: StratumProfile, waitingLinkCount: Int, isObserved: Bool = true) {
+    /// The aperture of a computer as it is now. `waiting` counts what waits for the owner: the
+    /// requests it holds and its links.
+    init(computer: ComputerRow, profile: StratumProfile, waiting: Int) {
         self.init(
             live: computer.id, name: computer.name, state: computer.state, mode: computer.networkMode,
-            isWaiting: waitingLinkCount > 0, profile: profile, isObserved: isObserved)
+            isWaiting: waiting > 0, profile: profile)
     }
 
-    /// Live aperture from a `FleetComputerSummary` + `StratumProfile` (e.g. Titlebar / Switcher).
-    init(summary: FleetComputerSummary, profile: StratumProfile, isObserved: Bool = true) {
+    /// The same from the fleet's summary, for the lists of computers.
+    init(summary: FleetComputerSummary, profile: StratumProfile, waiting: Int) {
         self.init(
             live: summary.id, name: summary.name, state: summary.state, mode: summary.networkMode,
-            isWaiting: summary.waitingLinkCount > 0, profile: profile, isObserved: isObserved)
+            isWaiting: waiting > 0, profile: profile)
     }
 
     /// `StratumProfile.liveParticles` is stored newest-first; `ApertureRenderer` fades particles
     /// oldest-first so the newest sits at full contrast, hence the reversal here.
     private init(
         live id: UInt64, name: String, state: ComputerState, mode: NetworkMode, isWaiting: Bool,
-        profile: StratumProfile, isObserved: Bool
+        profile: StratumProfile
     ) {
         self.init(
             computerId: id,
             computerName: name,
-            lifecycle: isObserved ? ApertureLifecycle(state) : .notObserved,
+            lifecycle: ApertureLifecycle(state),
             boundaryMode: ApertureBoundaryMode(mode),
-            stateWord: isObserved ? state.workbenchWord : DesignCopy.StateWord.notObserved,
+            stateWord: state.workbenchWord,
             modelCount: profile.modelCount,
             toolCount: profile.toolCount,
             fileCount: profile.fileCount,

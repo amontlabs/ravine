@@ -546,7 +546,7 @@ struct Wave1IntegrationTests {
             id: 1, name: "fix-auth", state: .running, networkMode: .limited,
             sshAlias: "ravine-fix-auth", waitingLinkCount: 1,
             recentRefusedCount: 1, hasRecentGap: false, hasVerifyFailure: false)
-        let model = ApertureModel(summary: summary, profile: profile)
+        let model = ApertureModel(summary: summary, profile: profile, waiting: 1)
 
         #expect(model.hostCount == 2)
         #expect(model.refusedCount == 1)

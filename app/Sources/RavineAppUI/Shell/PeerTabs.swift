@@ -52,30 +52,31 @@ enum WaitingWords {
 struct ShellAperture: View {
     let store: RavineStore
     let computer: FleetComputerSummary
+    /// How many of its requests and links can be answered now; the store's when nil.
+    var waiting: Int? = nil
+
+    static func model(_ computer: FleetComputerSummary, waiting: Int?, in store: RavineStore) -> ApertureModel {
+        ApertureModel(
+            summary: computer, profile: store.feed(computer.id).aperture,
+            waiting: waiting ?? store.waitingByComputer[computer.id, default: 0])
+    }
 
     var body: some View {
         ContainmentApertureView(
-            model: ApertureModel(summary: computer, profile: store.feed(computer.id).aperture,
-                                 isObserved: computer.state != .notObserved),
+            model: Self.model(computer, waiting: waiting, in: store),
             size: DesignGeometry.Aperture.titlebarSize
         )
         .allowsHitTesting(false)
     }
 }
 
-struct ShellComputerAlerts: View {
-    let computer: FleetComputerSummary
-    /// How many of its requests and links wait for an answer.
-    let held: Int
-    let links: Int
+/// The chips of a computer that needs the owner, in the menu bar panel as on its lane of Overview.
+struct ComputerAlertChips: View {
+    let alerts: [OverviewLaneAlerts.Alert]
 
     var body: some View {
         HStack(spacing: 4) {
-            if held > 0 { AlertChip(tone: .amber, text: "\(held) held") }
-            if links > 0 { AlertChip(tone: .amber, text: links == 1 ? "1 link" : "\(links) links") }
-            if computer.recentRefusedCount > 0 { AlertChip(tone: .carmine, text: "\(computer.recentRefusedCount) refused") }
-            if computer.hasRecentGap { AlertChip(tone: .amber, text: "gap") }
-            if computer.hasVerifyFailure { AlertChip(tone: .carmine, text: "verify") }
+            ForEach(alerts, id: \.self) { AlertChip(tone: $0.tone, text: $0.text) }
         }
     }
 }

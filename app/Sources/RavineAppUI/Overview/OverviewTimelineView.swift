@@ -352,7 +352,7 @@ private struct OverviewLaneRowView: View {
 
     var body: some View {
         let summary = lane.computerId.flatMap { cid in store.fleetSummary.computers.first { $0.id == cid } }
-        let alerts = OverviewLaneAlerts(summary: summary, held: lane.heldRequestCount).alerts
+        let alerts = OverviewLaneAlerts(summary: summary, held: lane.heldRequestCount, links: lane.waitingLinkCount).alerts
         let stopped = lane.state == .stopped
         let subtitle = rowSubtitle
 
@@ -361,7 +361,7 @@ private struct OverviewLaneRowView: View {
                 OverviewLaneApertureCell(
                     feed: store.feed(cid),
                     summary: summary,
-                    heldRequestCount: lane.heldRequestCount,
+                    waiting: lane.heldRequestCount + lane.waitingLinkCount,
                     hovered: apertureHovered,
                     onJumpToLine: { seq in onJumpToLine(cid, seq) },
                     onFilterKind: { kind in onFilterKind(cid, kind) }
@@ -388,11 +388,7 @@ private struct OverviewLaneRowView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else if !alerts.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(alerts, id: \.self) { alert in
-                            AlertChip(tone: alert.tone, text: alert.text)
-                        }
-                    }
+                    ComputerAlertChips(alerts: alerts)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -424,25 +420,19 @@ private struct OverviewLaneRowView: View {
 private struct OverviewLaneApertureCell: View {
     let feed: ComputerFeed
     let summary: FleetComputerSummary
-    let heldRequestCount: Int
+    let waiting: Int
     let hovered: Bool
     let onJumpToLine: @MainActor (UInt64) -> Void
     let onFilterKind: @MainActor (ApertureParticleKind) -> Void
 
     @Environment(\.palette) private var palette
 
-    private var aperture: ApertureModel {
-        var model = ApertureModel(summary: summary, profile: feed.aperture, isObserved: summary.state != .notObserved)
-        if heldRequestCount > 0 { model.isWaiting = true }
-        return model
-    }
-
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: Metrics.Radius.apertureButton, style: .continuous)
                 .fill(hovered ? palette.e4 : .clear)
             ContainmentApertureView(
-                model: aperture,
+                model: ApertureModel(summary: summary, profile: feed.aperture, waiting: waiting),
                 size: DesignGeometry.Aperture.overviewLaneSize,
                 pulseToken: feed.pulseToken,
                 pulseStratum: feed.pulseStratum,
@@ -2224,8 +2214,8 @@ final class OverviewTimelineCanvasNSView: NSView {
 
 // MARK: - Lane Alerts
 
-/// The alerts of a lane, below the computer's name: amber waits for the owner, carmine was
-/// refused or is wrong. Nothing for a computer that needs nothing.
+/// The alerts of a computer, on its lane and in the menu bar panel: amber waits for the owner, carmine
+/// was refused or is wrong. Nothing for a computer that needs nothing.
 struct OverviewLaneAlerts: Equatable {
     struct Alert: Equatable, Hashable {
         let tone: AlertChip.Tone
@@ -2234,16 +2224,17 @@ struct OverviewLaneAlerts: Equatable {
 
     let alerts: [Alert]
 
-    init(summary: FleetComputerSummary?, held: Int = 0) {
+    /// `held` and `links` are the requests and the links that can be answered now: every link of the
+    /// computer when nil.
+    init(summary: FleetComputerSummary?, held: Int = 0, links: Int? = nil) {
         guard let summary else {
             alerts = []
             return
         }
         var list: [Alert] = []
         if held > 0 { list.append(Alert(tone: .amber, text: "\(held) held")) }
-        if summary.waitingLinkCount > 0 {
-            list.append(Alert(tone: .amber, text: summary.waitingLinkCount == 1 ? "1 link" : "\(summary.waitingLinkCount) links"))
-        }
+        let links = links ?? summary.waitingLinkCount
+        if links > 0 { list.append(Alert(tone: .amber, text: links == 1 ? "1 link" : "\(links) links")) }
         if summary.recentRefusedCount > 0 {
             list.append(Alert(tone: .carmine, text: "\(summary.recentRefusedCount) refused"))
         }
