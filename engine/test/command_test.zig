@@ -5432,7 +5432,8 @@ test "a lock from elsewhere whose nixpkgs commits could not be checked registers
     const add = try runProgram(&.{ "recipe", "add", "tools", file, "--lock", lock_file, "--yes", "--data", tmp.path() }, null);
     defer add.deinit();
     try add.expectCode(1);
-    try expectHolds(add.err, "base disk is missing");
+    try expectHolds(add.err, "Ravine's Linux image is not on this machine yet");
+    try expectHolds(add.err, "ravine computers setup <name> limited, then this command again");
     try expectLacks(add.out, "Registered");
     const none = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
     defer none.deinit();
@@ -5463,7 +5464,8 @@ test "a registered lock that nothing vouched for is held to the branch before it
     const unasked = try runIn(tmp.path(), &build, .{});
     defer unasked.deinit();
     try unasked.expectCode(2);
-    try expectHolds(unasked.err, "could not ask GitHub");
+    try expectHolds(unasked.err, "This needs the internet, and GitHub did not answer");
+    try expectHolds(unasked.err, "run the same command again");
     try knowTestCommits(tmp.path());
     const asked = try runIn(tmp.path(), &build, .{});
     defer asked.deinit();
@@ -5577,7 +5579,7 @@ test "ravine recipe build sends TOML and its lock inline over SSH to a registere
     try expectHolds(sent.err, "The host refused the recipe build.");
     const remote_error = try readFile(remote_data.path(), "build.stderr");
     defer gpa.free(remote_error);
-    try expectHolds(remote_error, "The prepared base disk is missing.");
+    try expectHolds(remote_error, "Ravine's Linux image is not on this machine yet");
     var cache_buf: sys.PathBuf = undefined;
     try testing.expectError(error.NotFound, sys.stat(try remote_data.sub(&cache_buf, "recipes/cache")));
     for ([_][]const u8{ "recipe.toml", "lock.json" }) |leaf| {
