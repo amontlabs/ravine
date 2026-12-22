@@ -26,7 +26,8 @@ const recorder = @import("recorder.zig");
 const segment = @import("segment.zig");
 
 const json = io.json;
-const named = @import("named.zig");
+const own_fields = @import("fields.zig");
+const search = @import("search.zig");
 const Source = recorder.Source;
 
 /// A source that numbers its lines: anything but the engine's own events, which the ring numbers.
@@ -244,7 +245,7 @@ pub const Entry = union(enum) {
     /// asked.
     open: struct { count: u64, origin: Origin, process: u64, version: u32 },
     /// A line of the source, its number `n`, its fields read from the frame.
-    line: struct { count: u64, n: u64, origin: Origin, kind: []const u8, fields: *const std.json.ObjectMap, keys_checked: bool = false },
+    line: struct { count: u64, n: u64, origin: Origin, kind: []const u8, fields: *const std.json.ObjectMap },
     /// Numbers `first` to `first + missing - 1` are missing: an exact gap.
     gap: struct { count: u64, first: u64, missing: u64 },
     /// The count ends after number `after` with a gap of unknown size.
@@ -408,10 +409,9 @@ pub fn Counts(comptime Log: type) type {
             const fields = readFields(self.fields_fba.allocator(), fields_text) orelse return self.violate(origin, .bad_frame);
             // A name the filter would change holds a secret's value: written changed, it could be
             // the same as another name, and the line would not read.
-            const keys_checked = comptime @hasDecl(Log, "namesPass");
-            if (keys_checked and !self.log.namesPass(&fields)) return self.violate(origin, .bad_frame);
+            if (comptime @hasDecl(Log, "namesPass")) if (!self.log.namesPass(&fields)) return self.violate(origin, .bad_frame);
             try self.fillTo(o, n - 1);
-            self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields, .keys_checked = keys_checked } }) catch |err| {
+            self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields } }) catch |err| {
                 // A line the filter made longer than a line may be is a gap of one: the source
                 // goes on, and the number is accounted for.
                 if (comptime hasError(Log.Error, "LineTooLong")) switch (err) {
@@ -708,11 +708,11 @@ fn bigUint(s: []const u8) ?u64 {
 // The log of the engine: a scope of the record
 // ---------------------------------------------------------------------------------------------
 
-/// Writes the counts' entries as lines of a scope, each string of a source's fields through
-/// `filter`, which takes out a secret's value.
+/// Writes the counts' entries as lines of a scope, a source's fields with what `guard` finds taken
+/// out of them (`fields`).
 pub const ScopeLog = struct {
     scope: *recorder.Scope,
-    filter: ?json.Filter,
+    guard: ?search.Guard,
     /// While true, no line of a source is written (`VaultGate`): a secret's value is missing, so
     /// the filter does not know all it must take out. The line is refused, never acknowledged,
     /// and the source sends it again.
@@ -735,7 +735,7 @@ pub const ScopeLog = struct {
         // A scope's lines never go back in time, even when the wall clock does.
         const time_ns = @max(now, self.scope.last_time_ns orelse now);
         const recorder_source: Source = .{ .outside_fact = .recorder };
-        const fields: EntryFields = .{ .entry = e, .filter = self.filter };
+        const fields: EntryFields = .{ .entry = e, .guard = self.guard };
         switch (e) {
             .open, .end => try self.scope.append(time_ns, "mark", recorder_source, fields),
             .gap, .lost => try self.scope.append(time_ns, "gap", recorder_source, fields),
@@ -748,10 +748,10 @@ pub const ScopeLog = struct {
         try self.scope.commit();
     }
 
-    /// Whether the filter leaves every name of `fields`, at any depth, as it is.
+    /// Whether the guard leaves every name of `fields`, at any depth, as it is.
     pub fn namesPass(self: *const ScopeLog, fields: *const std.json.ObjectMap) bool {
-        const f = self.filter orelse return true;
-        return namesPassIn(f, .{ .object = fields.* });
+        const g = &(self.guard orelse return true);
+        return namesPassIn(g, .{ .object = fields.* });
     }
 
     /// Reads back what the scope's lines say about counts, for `Counts.recover`.
@@ -855,7 +855,7 @@ fn writeObjectFields(jw: *json.Stringify, fields: anytype) json.Error!void {
 /// The fields of an entry's line, after the ones every line carries.
 const EntryFields = struct {
     entry: Entry,
-    filter: ?json.Filter,
+    guard: ?search.Guard,
 
     pub fn writeFields(self: EntryFields, jw: *json.Stringify) json.Error!void {
         switch (self.entry) {
@@ -887,30 +887,28 @@ const EntryFields = struct {
             },
             .line => |l| {
                 try writeCount(jw, l.count, l.n);
-                const filters: named.Filters = .{ .texts = self.filter, .lists = self.filter, .keys = if (l.keys_checked) null else self.filter };
                 var it = l.fields.iterator();
-                while (it.next()) |kv| try named.writeField(jw, l.fields, kv.key_ptr.*, kv.value_ptr.*, filters);
+                while (it.next()) |kv| try own_fields.writeField(jw, l.fields, kv.key_ptr.*, kv.value_ptr.*, if (self.guard) |*g| g else null);
             },
         }
     }
 };
 
-fn namesPassIn(f: json.Filter, v: std.json.Value) bool {
+fn namesPassIn(g: *const search.Guard, v: std.json.Value) bool {
     switch (v) {
-        .array => |a| for (a.items) |item| if (!namesPassIn(f, item)) return false,
+        .array => |a| for (a.items) |item| if (!namesPassIn(g, item)) return false,
         .object => |o| {
             var it = o.iterator();
             while (it.next()) |kv| {
-                const changed = f.filter_fn(f.ctx, f.gpa, kv.key_ptr.*) catch |err| switch (err) {
+                const changed = g.clean(kv.key_ptr.*, .{}) catch |err| switch (err) {
                     // Not known to pass: refused.
                     error.OutOfMemory => return false,
                 };
                 if (changed) |c| {
-                    std.crypto.secureZero(u8, c);
-                    f.gpa.free(c);
+                    search.wipeFree(g.filter.gpa, c);
                     return false;
                 }
-                if (!namesPassIn(f, kv.value_ptr.*)) return false;
+                if (!namesPassIn(g, kv.value_ptr.*)) return false;
             }
         },
         .null, .bool, .integer, .float, .number_string, .string => {},
@@ -1804,7 +1802,7 @@ const ScopeRun = struct {
     fn run(r: *ScopeRun, ops: *const sys.Sys) !void {
         var scope = try recorder.Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
         defer scope.close();
-        var log: ScopeLog = .{ .scope = &scope, .filter = null };
+        var log: ScopeLog = .{ .scope = &scope, .guard = null };
         var c = Counts(ScopeLog).init(&log, &r.fields, 1000);
         try log.recover(testing.allocator, &c);
         var buf: [replies_max]Reply = undefined;
@@ -1940,7 +1938,7 @@ test "counts on a scope: hostile frames never write a number twice, and every li
     const ops = sim.ops();
     var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
     defer scope.close();
-    var log: ScopeLog = .{ .scope = &scope, .filter = null };
+    var log: ScopeLog = .{ .scope = &scope, .guard = null };
     var fields: [16384]u8 = undefined;
     var c = Counts(ScopeLog).init(&log, &fields, 5);
     var prng: std.Random.DefaultPrng = .init(0x5eed);
@@ -2040,7 +2038,7 @@ test "counts on a scope: a source's text passes through the filter, and a name t
             return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
         }
     };
-    var log: ScopeLog = .{ .scope = &scope, .filter = .{ .ctx = &scope, .filter_fn = Hide.filter, .gpa = testing.allocator } };
+    var log: ScopeLog = .{ .scope = &scope, .guard = .{ .filter = .{ .ctx = &scope, .filter_fn = Hide.filter, .gpa = testing.allocator } } };
     var fields: [4096]u8 = undefined;
     var c = Counts(ScopeLog).init(&log, &fields, 5);
     const origin: Origin = .{ .outside_fact = .boundary };
@@ -2079,7 +2077,7 @@ test "counts on a scope: a secret's value is taken out of a name held as its byt
     var b: Bench = .{ .sim = .init(testing.allocator, .{}) };
     defer b.sim.deinit();
     b.sim.mkdirDurable("/rec");
-    try b.open(.{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator });
+    try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator } });
     defer b.close();
     const origin: Origin = .{ .outside_fact = .disk_tap };
     try b.c.hello(origin, 1, 1, null, 0);
@@ -2117,7 +2115,7 @@ test "counts on a scope: a secret's value is taken out of a name held as its byt
     }
 }
 
-/// A scope of the simulated machine at `/rec/c1`, with its counts, the filter `filter` on every
+/// A scope of the simulated machine at `/rec/c1`, with its counts, the guard `guard` on every
 /// string a source sends.
 const Bench = struct {
     sim: SimSys,
@@ -2127,10 +2125,10 @@ const Bench = struct {
     fields: [8 * frame_size_max]u8 = undefined,
     c: Counts(ScopeLog) = undefined,
 
-    fn open(b: *Bench, filter: ?json.Filter) !void {
+    fn open(b: *Bench, guard: ?search.Guard) !void {
         b.ops = b.sim.ops();
         b.scope = try recorder.Scope.openWithSys(testing.allocator, &b.ops, "/rec/c1", 1);
-        b.log = .{ .scope = &b.scope, .filter = filter };
+        b.log = .{ .scope = &b.scope, .guard = guard };
         b.c = Counts(ScopeLog).init(&b.log, &b.fields, 1000);
         try b.log.recover(testing.allocator, &b.c);
     }
@@ -2209,7 +2207,7 @@ test "counts on a scope: a field whose name holds a secret's value is refused, a
             return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
         }
     };
-    try b.open(.{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator });
+    try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator } });
     defer b.close();
     const origin: Origin = .{ .outside_fact = .boundary };
     try b.c.hello(origin, 1, 1, null, 0);
@@ -2233,7 +2231,7 @@ test "counts on a scope: a number past 2^63 is a number, too many values are ref
             return try std.mem.replaceOwned(u8, gpa, text, "ab", "ravine-secret-9");
         }
     };
-    try b.open(.{ .ctx = &b.scope, .filter_fn = Grow.filter, .gpa = testing.allocator });
+    try b.open(.{ .filter = .{ .ctx = &b.scope, .filter_fn = Grow.filter, .gpa = testing.allocator } });
     defer b.close();
     const origin: Origin = .{ .inside_report = .probe };
     try b.c.hello(origin, 1, 1, null, 0);

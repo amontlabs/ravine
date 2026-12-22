@@ -289,20 +289,34 @@ pub const Recording = struct {
         }
     };
 
-    fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+    fn withoutValues(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
         const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
         if (!vault.appearsIn(text)) return null;
         return try vault.redact(gpa, text);
     }
 
-    /// The filter every string value of a line passes through.
-    pub fn filter(self: *const Recording) json.Filter {
-        return self.filterIn(self.scratch.allocator());
+    fn holdsNone(ctx: *const anyopaque) bool {
+        const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
+        return vault.isEmpty();
     }
 
-    /// The same filter, for a reader of lines: what it changes is made in `gpa`.
-    pub fn filterIn(self: *const Recording, gpa: std.mem.Allocator) json.Filter {
-        return .{ .ctx = self.vault, .filter_fn = filterText, .gpa = gpa };
+    fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+        const self: *const Recording = @ptrCast(@alignCast(ctx));
+        return self.guardIn(gpa).clean(text, .{});
+    }
+
+    /// What takes the secrets' values out of a text in every form it is written in
+    /// (`recorder.search`). What it changes is made in `gpa`.
+    pub fn guardIn(self: *const Recording, gpa: std.mem.Allocator) recorder.search.Guard {
+        return .{
+            .filter = .{ .ctx = self.vault, .filter_fn = withoutValues, .gpa = gpa },
+            .empty_fn = holdsNone,
+        };
+    }
+
+    /// The filter every string value of a line passes through.
+    pub fn filter(self: *const Recording) json.Filter {
+        return .{ .ctx = self, .filter_fn = filterText, .gpa = self.scratch.allocator() };
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
@@ -335,7 +349,7 @@ pub const Recording = struct {
             self.counts_fields = buf;
             break :blk buf;
         };
-        const c = try ScopeCounts.create(self.gpa, scope, self.filter(), &self.gated, shared);
+        const c = try ScopeCounts.create(self.gpa, scope, self.guardIn(self.scratch.allocator()), &self.gated, shared);
         errdefer self.gpa.destroy(c);
         try c.log.recover(self.gpa, &c.counts);
         self.counts.putAssumeCapacity(computer, c);
@@ -650,9 +664,9 @@ pub const ScopeCounts = struct {
 
     /// `fields` is the one buffer all the counts of a recording read a line's fields into, one
     /// line at a time.
-    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool, fields: []u8) error{OutOfMemory}!*ScopeCounts {
+    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, guard: recorder.search.Guard, gate: *const bool, fields: []u8) error{OutOfMemory}!*ScopeCounts {
         const c = try gpa.create(ScopeCounts);
-        c.log = .{ .scope = scope, .filter = filter, .gate = gate };
+        c.log = .{ .scope = scope, .guard = guard, .gate = gate };
         c.counts = .init(&c.log, fields, silence_after_ns);
         return c;
     }

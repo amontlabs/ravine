@@ -3127,6 +3127,9 @@ const ScopeSnap = struct {
     last_time_ns: ?i64,
     last_engine_event: u64,
     dirty: bool,
+    head_file: ?recorder.Head,
+    head_file_unsure: bool,
+    cut_due: bool,
     blocks: []const recorder.Block,
     blocks_unreserved: u64,
 
@@ -3145,6 +3148,9 @@ const ScopeSnap = struct {
             .last_time_ns = s.last_time_ns,
             .last_engine_event = s.last_engine_event,
             .dirty = s.dirty,
+            .head_file = s.head_file,
+            .head_file_unsure = s.head_file_unsure,
+            .cut_due = s.cut_due,
             .blocks = try gpa.dupe(recorder.Block, s.blocks.items),
             .blocks_unreserved = s.blocks_unreserved,
         };
@@ -3178,6 +3184,9 @@ const ScopeSnap = struct {
             .last_time_ns = self.last_time_ns,
             .last_engine_event = self.last_engine_event,
             .dirty = self.dirty,
+            .head_file = self.head_file,
+            .head_file_unsure = self.head_file_unsure,
+            .cut_due = self.cut_due,
             .blocks = blocks,
             .scratch = scratch,
             .blocks_unreserved = self.blocks_unreserved,
@@ -3202,7 +3211,7 @@ const ComputerScopeSnap = struct {
 const CountsSnap = struct {
     computer: u64,
     counts: recorder.counts.Counts(recorder.counts.ScopeLog),
-    has_filter: bool,
+    has_guard: bool,
 };
 
 const RuntimeSnap = struct {
@@ -3295,7 +3304,7 @@ const RuntimeSnap = struct {
             cnt_list[i] = .{
                 .computer = cid,
                 .counts = sc_ptr.counts,
-                .has_filter = sc_ptr.log.filter != null,
+                .has_guard = sc_ptr.log.guard != null,
             };
         }
 
@@ -3510,7 +3519,7 @@ const RuntimeSnap = struct {
             const scope_ptr = rt.recording.computers.get(cs.computer).?;
             sc.log = .{
                 .scope = scope_ptr,
-                .filter = if (cs.has_filter) rt.recording.filter() else null,
+                .guard = if (cs.has_guard) rt.recording.guardIn(rt.recording.scratch.allocator()) else null,
                 .gate = &rt.recording.gated,
             };
             sc.counts = cs.counts;
@@ -3798,6 +3807,9 @@ fn hashScopeCanonical(machine: *const SimSys, canon_map: []const u32, h: *sim_sy
     hashVal(h, s.last_time_ns);
     hashVal(h, s.last_engine_event);
     hashVal(h, s.dirty);
+    hashVal(h, s.head_file);
+    hashVal(h, s.head_file_unsure);
+    hashVal(h, s.cut_due);
     hashVal(h, s.blocks_unreserved);
     hashVal(h, s.blocks.items.len);
     for (s.blocks.items) |*blk| hashVal(h, blk.*);
@@ -4007,7 +4019,7 @@ fn canonicalStateHash(gpa: Allocator, machine: *const SimSys, w: *const World) e
             for (rec.counts.keys(), rec.counts.values()) |cid, sc| {
                 var ch: sim_sys.StateHasher = .{};
                 hashVal(&ch, cid);
-                hashVal(&ch, sc.log.filter != null);
+                hashVal(&ch, sc.log.guard != null);
                 hashVal(&ch, sc.counts.next_count);
                 hashVal(&ch, sc.counts.slots);
                 hashVal(&ch, sc.counts.silence_after_ns);

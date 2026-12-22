@@ -15,7 +15,9 @@
 const std = @import("std");
 const io = @import("io");
 const api = @import("engine").api;
-const named = @import("recorder").named;
+const recorder = @import("recorder");
+const named = recorder.named;
+const search = recorder.search;
 
 const json = io.json;
 const printable = io.printable;
@@ -462,13 +464,14 @@ pub const HostAcc = struct {
         try self.add(arena, host, bo, bi);
     }
 
-    pub fn toSlice(self: *const HostAcc, arena: std.mem.Allocator) error{OutOfMemory}![]HostTotal {
+    /// The totals, each under its host's name as it is shown, with what `guard` finds taken out.
+    pub fn toSlice(self: *const HostAcc, arena: std.mem.Allocator, guard: ?*const search.Guard) error{OutOfMemory}![]HostTotal {
         const keys = self.map.keys();
         const vals = self.map.values();
         const out = try arena.alloc(HostTotal, keys.len);
         for (keys, vals, out) |k, v, *dst| {
-            const name = try named.shown(arena, k, null);
-            dst.* = .{ .host = name.text, .escaped = name.escaped, .bytes_out = v.out, .bytes_in = v.in };
+            const name = try named.shown(arena, k);
+            dst.* = .{ .host = try search.cleaned(arena, guard, name.text, .{ .escaped = name.escaped }), .escaped = name.escaped, .bytes_out = v.out, .bytes_in = v.in };
         }
         return out;
     }
@@ -497,7 +500,7 @@ const BucketSource = struct {
             try bs.buckets[@backingInt(sec)].append(arena, i);
             if (sec == .hosts) try host_acc.addLine(arena, l);
         }
-        bs.sum.hosts = try host_acc.toSlice(arena);
+        bs.sum.hosts = try host_acc.toSlice(arena, null);
         return bs;
     }
 
@@ -528,12 +531,128 @@ const BucketSource = struct {
 /// Writes a line of the record as it is stored, but for what must not reach a terminal.
 fn writeRawLine(jw: *json.Stringify, raw: []const u8) json.Error!void {
     try jw.beginWriteRaw();
-    try printable.writeSafeJson(jw.writer, raw);
+    try writeOfLine(jw.writer, raw, isEngineRaw(raw), printable.writeSafeJson);
     jw.endWriteRaw();
 }
 
+/// The strings of a line of JSON that are text from outside the engine, as `anyString` reads one:
+/// each a part of `line`, between its quotes.
+const OutsideStrings = struct {
+    line: []const u8,
+    /// The line was written of an event of the engine.
+    engine: bool,
+    at: usize = 0,
+    /// The objects and lists open, innermost last.
+    open: [open_max]Open = undefined,
+    depth: usize = 0,
+
+    /// Lines are checked before they are written, and none nests deeper.
+    const open_max = 40;
+    const Open = struct {
+        is_object: bool,
+        /// What is in it is outside text; or is the recorder's own.
+        outside: bool,
+        envelope: bool,
+        /// For an object, that a name comes next, and what the field it is in holds.
+        name_due: bool,
+        field_outside: bool = false,
+        field_envelope: bool = false,
+    };
+
+    fn next(it: *OutsideStrings) ?[]const u8 {
+        while (it.at < it.line.len) {
+            const c = it.line[it.at];
+            it.at += 1;
+            const top: ?*Open = if (it.depth > 0) &it.open[it.depth - 1] else null;
+            switch (c) {
+                '{', '[' => {
+                    if (it.depth == open_max) return null;
+                    const in_object = if (top) |t| t.is_object else false;
+                    it.open[it.depth] = .{
+                        .is_object = c == '{',
+                        .outside = if (top) |t| (if (in_object) t.field_outside else t.outside) else false,
+                        .envelope = if (top) |t| (if (in_object) t.field_envelope else t.envelope) else false,
+                        .name_due = c == '{',
+                    };
+                    it.depth += 1;
+                },
+                '}', ']' => it.depth -|= 1,
+                ',' => if (top) |t| {
+                    t.name_due = t.is_object;
+                },
+                '"' => {
+                    const from = it.at;
+                    while (it.at < it.line.len and it.line[it.at] != '"') it.at += if (it.line[it.at] == '\\') 2 else 1;
+                    const text = it.line[from..@min(it.at, it.line.len)];
+                    it.at += 1;
+                    const t = top orelse continue;
+                    if (t.name_due) {
+                        t.name_due = false;
+                        const own = it.depth == 1 and isEnvelope(text);
+                        t.field_envelope = t.envelope or (own and !std.mem.eql(u8, text, "kind"));
+                        t.field_outside = t.outside or !it.engine or isOutsideText(text);
+                        if (own or t.envelope or !(t.outside or !it.engine)) continue;
+                        return text;
+                    }
+                    const outside = if (t.is_object) t.field_outside and !t.field_envelope else t.outside and !t.envelope;
+                    if (outside) return text;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+};
+
+/// Whether the stored line `raw` is one of an event of the engine (`fromEngine`), from its first
+/// fields, which the recorder writes.
+fn isEngineRaw(raw: []const u8) bool {
+    const source = "\"source\":";
+    const at = std.mem.indexOf(u8, raw, source) orelse return false;
+    const rest = raw[at + source.len ..];
+    return std.mem.startsWith(u8, rest, "{\"engine_event\":") and std.mem.indexOf(u8, rest[0..@min(rest.len, 160)], "},\"is\":\"fact\"") != null;
+}
+
+/// Writes `line`, a line of the record or the fields of one, by `write`, which writes each of its
+/// characters by itself; and marks which of it is text from outside (`search.outside`).
+fn writeOfLine(w: *std.Io.Writer, line: []const u8, engine: bool, comptime write: fn (*std.Io.Writer, []const u8) std.Io.Writer.Error!void) std.Io.Writer.Error!void {
+    if (!search.searchesLast(w)) return write(w, line);
+    var it: OutsideStrings = .{ .line = line, .engine = engine };
+    var written: usize = 0;
+    while (it.next()) |text| {
+        const from = text.ptr - line.ptr;
+        try write(w, line[written..from]);
+        const at = try search.placeIn(w);
+        try write(w, text);
+        try search.outside(w, at, search.placeAt(w));
+        written = from + text.len;
+    }
+    try write(w, line[written..]);
+}
+
+/// Writes `own`, words of the engine, then `text`, from outside it, searched as they are together.
+pub fn writeSearched(w: *std.Io.Writer, guard: *const search.Guard, own: []const u8, text: []const u8) error{OutOfMemory}!void {
+    var last: search.LastSearch = .{ .out = w, .guard = guard };
+    defer last.deinit();
+    const write = struct {
+        fn f(l: *search.LastSearch, a: []const u8, b: []const u8) !void {
+            try l.interface.writeAll(a);
+            const at = try search.placeIn(&l.interface);
+            try l.interface.writeAll(b);
+            try search.outside(&l.interface, at, search.placeAt(&l.interface));
+            try l.finish();
+        }
+    }.f;
+    write(&last, own, text) catch return error.OutOfMemory;
+}
+
 fn writeText(jw: *json.Stringify, text: []const u8) json.Error!void {
-    try json.writeString(jw, text, null);
+    try jw.beginWriteRaw();
+    const at = try search.placeIn(jw.writer);
+    try json.writeStringLiteral(jw.writer, text);
+    // What is between its quotes.
+    try search.outside(jw.writer, at + 1, search.placeAt(jw.writer) -| 1);
+    jw.endWriteRaw();
 }
 
 fn writeOptText(jw: *json.Stringify, text: ?[]const u8) json.Error!void {
@@ -642,12 +761,20 @@ pub fn writeList(jw: *json.Stringify, computer: []const u8, all: []const Mark, s
     try jw.endObject();
 }
 
-/// A fact's own fields, without those every line carries, as one JSON object.
-pub fn factText(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}![]const u8 {
+/// A fact's own fields, without those every line carries, as one JSON object, with what `guard`
+/// finds in it taken out.
+pub fn factText(arena: std.mem.Allocator, l: *const Line, guard: ?*const search.Guard) error{OutOfMemory}![]const u8 {
     var raw: std.Io.Writer.Allocating = .init(arena);
     writeOwnFieldsRaw(&raw.writer, l) catch return error.OutOfMemory;
     var out: std.Io.Writer.Allocating = .init(arena);
-    printable.writeSafeJson(&out.writer, raw.written()) catch return error.OutOfMemory;
+    const g = guard orelse {
+        printable.writeSafeJson(&out.writer, raw.written()) catch return error.OutOfMemory;
+        return out.written();
+    };
+    var last: search.LastSearch = .{ .out = &out.writer, .guard = g };
+    defer last.deinit();
+    writeOfLine(&last.interface, raw.written(), fromEngine(l), printable.writeSafeJson) catch return error.OutOfMemory;
+    last.finish() catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -791,7 +918,7 @@ fn writeFactMdRaw(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, raw
     try w.writeAll("- ");
     try writeProse(w, time_slice);
     try w.writeAll(" ");
-    try writeCode(w, kind_slice, .inline_text);
+    try writeKind(w, kind_slice, isEngineRaw(raw));
     try w.writeAll(" ");
     if (raw[tail_start] == '}') {
         try writeCode(w, "{}", .inline_text);
@@ -799,7 +926,7 @@ fn writeFactMdRaw(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, raw
         scratch_buf.clearRetainingCapacity();
         scratch_buf.writer.writeByte('{') catch return error.OutOfMemory;
         scratch_buf.writer.writeAll(raw[tail_start + 1 ..]) catch return error.OutOfMemory;
-        try writeCode(w, scratch_buf.written(), .inline_text);
+        try writeCodeOf(w, scratch_buf.written(), .inline_text, isEngineRaw(raw));
     }
     try w.writeAll("\n");
     return true;
@@ -825,11 +952,11 @@ fn writeFactMd(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, l: *co
             }
         }
     }
-    try writeCode(w, l.kind, .inline_text);
+    try writeKind(w, l.kind, fromEngine(l));
     try w.writeAll(" ");
     scratch_buf.clearRetainingCapacity();
     writeOwnFieldsRaw(&scratch_buf.writer, l) catch return error.OutOfMemory;
-    try writeCode(w, scratch_buf.written(), .inline_text);
+    try writeCodeOf(w, scratch_buf.written(), .inline_text, fromEngine(l));
     try w.writeAll("\n");
 }
 
@@ -837,7 +964,26 @@ fn writeFactMd(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, l: *co
 /// reads `|` as the end of the cell even inside code.
 const CodePlace = enum { inline_text, cell };
 
+/// The kind of a line: a word of the engine in a line of its own, and text a program chose in
+/// another's.
+fn writeKind(w: *std.Io.Writer, kind: []const u8, engine: bool) std.Io.Writer.Error!void {
+    try writeCodeWith(w, kind, .inline_text, if (engine) .none else .all);
+}
+
+/// Writes a text from outside the engine as code.
 fn writeCode(w: *std.Io.Writer, text: []const u8, place: CodePlace) std.Io.Writer.Error!void {
+    try writeCodeWith(w, text, place, .all);
+}
+
+/// Writes the fields of a line, JSON, as code.
+fn writeCodeOf(w: *std.Io.Writer, fields: []const u8, place: CodePlace, engine: bool) std.Io.Writer.Error!void {
+    try writeCodeWith(w, fields, place, if (engine) .engine_line else .other_line);
+}
+
+/// Which of a code span is text from outside the engine.
+const CodeOf = enum { none, all, engine_line, other_line };
+
+fn writeCodeWith(w: *std.Io.Writer, text: []const u8, place: CodePlace, of: CodeOf) std.Io.Writer.Error!void {
     var longest: usize = 0;
     if (std.mem.indexOfScalar(u8, text, '`') != null) {
         var run: usize = 0;
@@ -851,32 +997,53 @@ fn writeCode(w: *std.Io.Writer, text: []const u8, place: CodePlace) std.Io.Write
     const pad = text.len == 0 or ticked or spaced;
     try w.splatByteAll('`', longest + 1);
     if (pad) try w.writeByte(' ');
-    var it: printable.Iterator = .{ .bytes = text };
-    while (it.at < text.len) {
-        const ascii_len = printable.asciiSafeSpan(text[it.at..], .{});
-        if (ascii_len > 0) {
-            const span = text[it.at .. it.at + ascii_len];
-            const bad = switch (place) {
-                .inline_text => std.mem.indexOfScalar(u8, span, '<'),
-                .cell => std.mem.indexOfAny(u8, span, "<|"),
-            };
-            const safe = bad orelse ascii_len;
-            if (safe > 0) {
-                try w.writeAll(span[0..safe]);
-                it.at += safe;
+    switch (place) {
+        inline else => |p| {
+            const body = InCode(p).write;
+            switch (of) {
+                .none => try body(w, text),
+                .all => {
+                    const at = try search.placeIn(w);
+                    try body(w, text);
+                    try search.outside(w, at, search.placeAt(w));
+                },
+                .engine_line, .other_line => try writeOfLine(w, text, of == .engine_line, body),
             }
-            if (bad == null) continue;
-        }
-        const item = it.next() orelse break;
-        switch (item) {
-            .byte => try w.writeAll("\\ufffd"),
-            .char => |ch| if (!printable.isShown(ch.cp) or ch.cp == '<' or (place == .cell and ch.cp == '|')) {
-                try printable.writeJsonEscape(w, ch.cp);
-            } else try w.writeAll(ch.bytes),
-        }
+        },
     }
     if (pad) try w.writeByte(' ');
     try w.splatByteAll('`', longest + 1);
+}
+
+fn InCode(comptime place: CodePlace) type {
+    return struct {
+        fn write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+            var it: printable.Iterator = .{ .bytes = text };
+            while (it.at < text.len) {
+                const ascii_len = printable.asciiSafeSpan(text[it.at..], .{});
+                if (ascii_len > 0) {
+                    const span = text[it.at .. it.at + ascii_len];
+                    const bad = switch (place) {
+                        .inline_text => std.mem.indexOfScalar(u8, span, '<'),
+                        .cell => std.mem.indexOfAny(u8, span, "<|"),
+                    };
+                    const safe = bad orelse ascii_len;
+                    if (safe > 0) {
+                        try w.writeAll(span[0..safe]);
+                        it.at += safe;
+                    }
+                    if (bad == null) continue;
+                }
+                const item = it.next() orelse break;
+                switch (item) {
+                    .byte => try w.writeAll("\\ufffd"),
+                    .char => |ch| if (!printable.isShown(ch.cp) or ch.cp == '<' or (place == .cell and ch.cp == '|')) {
+                        try printable.writeJsonEscape(w, ch.cp);
+                    } else try w.writeAll(ch.bytes),
+                }
+            }
+        }
+    };
 }
 
 /// Writes text from the record as Markdown that holds no HTML: escaped as `printable.writeEscaped`
@@ -887,6 +1054,12 @@ fn writeCode(w: *std.Io.Writer, text: []const u8, place: CodePlace) std.Io.Write
 /// which some readers would take as escaping the entity and others would show; its `\\` stays an
 /// escaped backslash, which escapes nothing after it.
 fn writeProse(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const at = try search.placeIn(w);
+    try writeProseText(w, text);
+    try search.outside(w, at, search.placeAt(w));
+}
+
+fn writeProseText(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     var start: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
@@ -1024,7 +1197,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
             while (try src.nextRaw()) |raw| {
                 if (!first) try w.writeByte(',');
                 first = false;
-                try writeFencedJson(w, raw);
+                try writeOfLine(w, raw, isEngineRaw(raw), writeFencedJson);
             }
         }
         try w.writeAll("]\n```\n");
@@ -1033,7 +1206,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         try w.writeAll("\n## Record\n\n```jsonl\n");
         src.rewind(null);
         while (try src.nextRaw()) |raw| {
-            try writeFencedJson(w, raw);
+            try writeOfLine(w, raw, isEngineRaw(raw), writeFencedJson);
             try w.writeByte('\n');
         }
         try w.writeAll("```\n");
@@ -1071,7 +1244,7 @@ pub fn writeJsonlFrom(w: *std.Io.Writer, r: *const Receipt, src: anytype, includ
 pub fn writeRecordFrom(w: *std.Io.Writer, src: anytype) !void {
     src.rewind(null);
     while (try src.nextRaw()) |raw| {
-        try printable.writeSafeJson(w, raw);
+        try writeOfLine(w, raw, isEngineRaw(raw), printable.writeSafeJson);
         try w.writeAll("\n");
     }
 }
@@ -1158,30 +1331,20 @@ pub fn fromEngine(l: *const Line) bool {
 /// A line with a field twice is never here: `parseLines` refuses it, so no text hides behind
 /// another of the same name.
 ///
-/// A text is searched as it is and as the bytes it stands for when it is an escaped name, and so
-/// is a list of the bytes of one (`recorder.named`).
+/// A text is searched in every form it is written in (`recorder.search`), and so is a list of the
+/// bytes of a name.
 pub fn anyString(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
-    return anyHeld(lines, true, ctx, holds);
-}
-
-/// `anyString`, for a reader that takes what must not be shown out of the lists of bytes itself:
-/// they are not searched.
-pub fn anyStringButLists(lines: []const Line, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
-    return anyHeld(lines, false, ctx, holds);
-}
-
-fn anyHeld(lines: []const Line, comptime lists: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool) bool {
     for (lines) |*l| {
         const every_field = !fromEngine(l);
         if (every_field and holds(ctx, l.kind)) return true;
-        if (objectHolds(l.object, false, every_field, lists, ctx, holds, 1)) return true;
+        if (objectHolds(l.object, false, every_field, ctx, holds, 1)) return true;
     }
     return false;
 }
 
 /// Whether `o` holds text `holds` finds. `outside` says it is held by a field of outside text,
 /// so all of it is. At the top of a line, `depth` 1, the envelope is skipped.
-fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, comptime lists: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     // Lines the engine wrote are shallow; a deeper one is refused rather than read further.
     if (depth > 32) return true;
     var it = o.iterator();
@@ -1190,25 +1353,25 @@ fn objectHolds(o: std.json.ObjectMap, outside: bool, every_field: bool, comptime
         if (depth == 1 and isEnvelope(key)) continue;
         const read = outside or every_field;
         if (read and holds(ctx, key)) return true;
-        if (valueHolds(e.value_ptr.*, read or isOutsideText(key), every_field, lists, ctx, holds, depth + 1)) return true;
+        if (valueHolds(e.value_ptr.*, read or isOutsideText(key), every_field, ctx, holds, depth + 1)) return true;
     }
     return false;
 }
 
-fn valueHolds(v: Value, outside: bool, every_field: bool, comptime lists: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
+fn valueHolds(v: Value, outside: bool, every_field: bool, ctx: anytype, comptime holds: fn (@TypeOf(ctx), []const u8) bool, depth: usize) bool {
     if (depth > 32) return true;
     return switch (v) {
-        .string => |s| outside and named.textHolds(s, ctx, holds),
+        .string => |s| outside and search.textHolds(s, ctx, holds),
         .number_string => |s| outside and holds(ctx, s),
         .array => |a| blk: {
             // The bytes of a name that is not UTF-8 are a text too (`recorder.named`).
-            if (lists and outside and named.isByteList(a.items) and named.listHolds(a.items, ctx, holds)) break :blk true;
+            if (outside and named.isByteList(a.items) and named.listHolds(a.items, ctx, holds)) break :blk true;
             for (a.items) |item| {
-                if (valueHolds(item, outside, every_field, lists, ctx, holds, depth + 1)) break :blk true;
+                if (valueHolds(item, outside, every_field, ctx, holds, depth + 1)) break :blk true;
             }
             break :blk false;
         },
-        .object => |o| objectHolds(o, outside, every_field, lists, ctx, holds, depth + 1),
+        .object => |o| objectHolds(o, outside, every_field, ctx, holds, depth + 1),
         .null, .bool, .integer, .float => false,
     };
 }
@@ -2141,7 +2304,7 @@ test "the bytes a host was sent are counted whatever its name: by its bytes when
     ;
     var acc: HostAcc = .{};
     for (try parseLines(arena, text)) |*l| try acc.addLine(arena, l);
-    const got = try acc.toSlice(arena);
+    const got = try acc.toSlice(arena, null);
     try std.testing.expectEqual(@as(usize, 3), got.len);
     for ([_]HostTotal{
         .{ .host = "a.example", .bytes_out = 1, .bytes_in = 2 },

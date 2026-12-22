@@ -1914,7 +1914,9 @@ pub const Engine = struct {
                 .calls => .{ .sections = calls_sections, .keep_long_lines = true },
                 .lines => .{},
             };
-            try scope.walk(self.gpa, 1, filter, ev, foldLine);
+            var fold: PanelFold = .{ .ev = ev, .guard = self.guard(), .arena = .init(self.gpa) };
+            defer fold.arena.deinit();
+            try scope.walk(self.gpa, 1, filter, &fold, PanelFold.line);
             switch (panel.rows) {
                 .calls => ev.read = scope.next_seq - 1,
                 .lines => {},
@@ -1930,9 +1932,24 @@ pub const Engine = struct {
         return .{ .chunks = .{ .bytes = try out.toOwnedSlice(), .kind = .panels_show } };
     }
 
-    fn foldLine(ev: *panels.Evaluator, line: *const recorder.Line) recorder.QueryError!bool {
-        ev.lineWithKind(line.bytes, line.kind_name);
-        return true;
+    /// Folds each line of a record into a panel, as it is handed out (`recorder.own_fields`).
+    const PanelFold = struct {
+        ev: *panels.Evaluator,
+        guard: ?recorder.search.Guard,
+        arena: std.heap.ArenaAllocator,
+
+        fn line(f: *PanelFold, l: *const recorder.Line) recorder.QueryError!bool {
+            _ = f.arena.reset(.retain_capacity);
+            const text = if (f.guard) |*g| try recorder.own_fields.handedOut(f.arena.allocator(), l.bytes, g) orelse l.bytes else l.bytes;
+            f.ev.lineWithKind(text, l.kind_name);
+            return true;
+        }
+    };
+
+    /// What takes the secrets' values out of a text in each form it is written in, or null while
+    /// there is none to look for.
+    fn guard(self: *const Engine) ?recorder.search.Guard {
+        return if (self.rt.vault.isEmpty()) null else self.rt.recording.guardIn(self.gpa);
     }
 
     /// Whether a panel's output would hand out a secret's value in a value it took from the
@@ -1950,7 +1967,7 @@ pub const Engine = struct {
 
     /// Whether `text`, or the name it is escaped, holds a secret's value.
     fn vaultHolds(vault: *const secret_vault.Vault, text: []const u8) bool {
-        return recorder.named.textHolds(text, vault, secret_vault.Vault.appearsIn);
+        return recorder.search.textHolds(text, vault, secret_vault.Vault.appearsIn);
     }
 
     /// Lines that leave the engine are checked once more for a secret's value, in the text they
@@ -2166,25 +2183,25 @@ pub const Engine = struct {
         return vault.isEmpty() or (std.mem.indexOfScalar(u8, text, '\\') == null and !recorder.named.hasNumberList(text) and !vault.appearsIn(text));
     }
 
-    /// Takes the secrets' values out of the names that `text`, lines of the record as they are
-    /// stored, holds as the lists of their bytes (`recorder.named`): each such name is then text,
-    /// as the recorder writes one it takes a value from. A program chooses its files' names, and an
-    /// older helper wrote them so: no name of its may refuse every answer that holds its line. A
-    /// value in a text is left, and refuses the answer.
-    fn takeValuesOutOfLists(self: *const Engine, text: *std.ArrayList(u8)) error{OutOfMemory}!void {
-        if (self.rt.vault.isEmpty() or !recorder.named.hasNumberList(text.items)) return;
+    /// Makes `text`, lines of the record as they are stored, what is handed out of them
+    /// (`recorder.own_fields.handedOut`): with the secrets' values taken out of the names in them.
+    /// A program chooses its files' names, and may choose one that spells a value only once it is
+    /// written: no name may refuse every answer that holds its line. A value that is in a text as
+    /// it is stays, and refuses the answer.
+    fn handOut(self: *const Engine, text: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        const g = self.guard() orelse return;
+        if (!recorder.own_fields.mayChange(text.items)) return;
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const filter = self.rt.recording.filterIn(self.gpa);
         // The lines before `kept` are in `out`.
         var kept: usize = 0;
         var at: usize = 0;
         while (at < text.items.len) {
             const end = std.mem.indexOfScalarPos(u8, text.items, at, '\n') orelse text.items.len;
             _ = arena.reset(.retain_capacity);
-            if (try recorder.named.withoutValuesInLists(arena.allocator(), text.items[at..end], filter)) |line| {
+            if (try recorder.own_fields.handedOut(arena.allocator(), text.items[at..end], &g)) |line| {
                 try out.appendSlice(self.gpa, text.items[kept..at]);
                 try out.appendSlice(self.gpa, line);
                 kept = end;
@@ -2371,7 +2388,7 @@ pub const Engine = struct {
             .after_seq = q.after_seq,
             .byte_budget = api.RecordText.capacity,
         }, &self.block_cache, &out);
-        try self.takeValuesOutOfLists(&out);
+        try self.handOut(&out);
         if (out.items.len > api.RecordText.capacity) {
             // A name is longer as text than as its bytes: the last lines go to the next page.
             const end = if (std.mem.lastIndexOfScalar(u8, out.items[0..api.RecordText.capacity], '\n')) |nl| nl + 1 else return self.refuse(.source_full);
@@ -2637,7 +2654,7 @@ pub const Engine = struct {
         var span: SpanText = .{ .gpa = self.gpa, .upto = upto };
         defer span.text.deinit(self.gpa);
         try scope.walk(self.gpa, after + 1, .{}, &span, SpanText.take);
-        try self.takeValuesOutOfLists(&span.text);
+        try self.handOut(&span.text);
         const text = try span.text.toOwnedSlice(self.gpa);
         loaded.texts.appendAssumeCapacity(text);
         return receipts.parseLines(arena, text);
@@ -2754,16 +2771,23 @@ pub const Engine = struct {
         const p = try self.indexed(arena.allocator(), computer);
         self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .read = st.computers.items[i].read_hosts, .seen = .{}, .denied = .{}, .services = st.computers.items[i].services } } };
         const out = &self.reply.read.network_list_hosts;
+        const held = self.guard();
+        const guarded = if (held) |*g| g else null;
         for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
-            for (pair[0].items.items) |key| {
+            // Hosts that are one with the values taken out are listed once.
+            var listed: std.StringHashMapUnmanaged(void) = .empty;
+            for (pair[0].items.items) |*host| {
+                var name = try recorder.named.shown(arena.allocator(), host.key);
                 // A host recorded before a secret whose value it holds was added: refused, as a
-                // page of the record that holds it is.
-                // One that is not text is shown with the value taken out, as that page is.
-                const name = try recorder.named.shown(arena.allocator(), key, self.rt.recording.filterIn(self.gpa));
-                if (!name.escaped and vaultHolds(&self.rt.vault, key)) return self.refuse(.not_allowed);
-                const text = if (name.escaped) try std.mem.concat(arena.allocator(), u8, &.{ name.text, escaped_note }) else name.text;
+                // page of the record that holds it is. One that no line holds as plain text is
+                // shown with the value taken out, as that page shows it.
+                if (host.as_text and !name.escaped) if (guarded) |g| if (try g.finds(name.text)) return self.refuse(.not_allowed);
+                name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
+                const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
+                if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
+                const text = try std.mem.concat(arena.allocator(), u8, &.{ name.text, if (name.escaped) escaped_note else "" });
                 // A name the boundary saw that is no host the API names is left out.
-                const h = api.Host.init(text) catch continue;
+                const h = api.Host.init(try recorder.search.cleaned(arena.allocator(), guarded, text, .{ .escaped = name.escaped })) catch continue;
                 pair[1].append(h) catch |err| switch (err) {
                     error.Full => break,
                 };
@@ -3040,8 +3064,8 @@ pub const Engine = struct {
     /// `rows`, each with its file's name as a person reads it in place of its key, sorted by it. A
     /// name cut in its line, or longer than a row holds, is its start and `…`. Where two rows read
     /// alike, the one whose name is written escaped says so, and one cut in its line gives the
-    /// digest it is known by. What `filter` takes out is taken out of each.
-    fn shownRows(arena: std.mem.Allocator, rows: []const DiffFold, filter: ?json.Filter) error{OutOfMemory}![]const DiffFold {
+    /// digest it is known by. What `guarded` finds is taken out of each, as it is handed out.
+    fn shownRows(arena: std.mem.Allocator, rows: []const DiffFold, guarded: ?*const recorder.search.Guard) error{OutOfMemory}![]const DiffFold {
         const Row = struct {
             fold: DiffFold,
             name: recorder.named.Shown,
@@ -3056,7 +3080,7 @@ pub const Engine = struct {
         };
         const list = try arena.alloc(Row, rows.len);
         for (rows, list) |row, *n| {
-            n.* = .{ .fold = row, .name = try recorder.named.shown(arena, row.path, filter) };
+            n.* = .{ .fold = row, .name = try recorder.named.shown(arena, row.path) };
             n.fold.path = try cutPath(arena, n.name.text, n.name.cut, "");
         }
         std.mem.sort(Row, list, {}, Row.lessThan);
@@ -3069,6 +3093,10 @@ pub const Engine = struct {
             const known_by = if (n.name.digest.len > 0) try std.fmt.allocPrint(arena, " ({s})", .{n.name.digest[0..@min(n.name.digest.len, 64)]}) else "";
             const note = try std.mem.concat(arena, u8, &.{ known_by, if (n.name.escaped) escaped_note else "" });
             if (note.len > 0) row.path = try cutPath(arena, n.name.text, n.name.cut, note);
+        }
+        for (list, out) |n, *row| {
+            const text = try recorder.search.cleaned(arena, guarded, row.path, .{ .escaped = n.name.escaped });
+            row.path = io.printable.cut(text, api.Path.capacity);
         }
         return out;
     }
@@ -3125,7 +3153,8 @@ pub const Engine = struct {
         };
 
         // Copied out of the arena the lines were folded in, which holds far more than the rows.
-        const kept = try out.dupe(DiffFold, try shownRows(arena, rows, self.rt.recording.filterIn(self.gpa)));
+        const held = self.guard();
+        const kept = try out.dupe(DiffFold, try shownRows(arena, rows, if (held) |*g| g else null));
         for (kept) |*row| row.path = try out.dupe(u8, row.path);
         return kept;
     }
@@ -3133,15 +3162,14 @@ pub const Engine = struct {
     /// Folds the `file_change` facts of `pieces`, before the span a diff is of or in it. False
     /// when a text of the span holds a secret's value.
     fn foldChanges(self: *Engine, pieces: []const Piece, folder: *DiffFolder, place: enum { before, in_span }) RecordError!bool {
-        // A name is known by its bytes: a value in them is taken out where they are shown.
-        var src: PieceSource = .{ .engine = self, .pieces = pieces, .section_mask = receipts.sectionBit(.file_diffs), .lists = .as_stored };
+        var src: PieceSource = .{ .engine = self, .pieces = pieces, .section_mask = receipts.sectionBit(.file_diffs) };
         defer src.deinit();
         while (try src.next()) |l| {
             if (!isFileChange(l)) continue;
             switch (place) {
                 .before => try folder.before(l),
                 .in_span => {
-                    if (receipts.anyStringButLists(l[0..1], &self.rt.vault, secret_vault.Vault.appearsIn)) return false;
+                    if (self.linesLeak(l[0..1])) return false;
                     try folder.inSpan(l);
                 },
             }
@@ -3181,7 +3209,7 @@ pub const Engine = struct {
             // The title holds the label: refused as `checkpointList` refuses it, and as the
             // receipt that ends at this checkpoint is.
             if (self.linesLeak(line[0..1])) return self.refuse(.not_allowed);
-            out.rows.append(summaryOfSpan(.{
+            out.rows.append(try self.titled(summaryOfSpan(.{
                 .id = to.checkpoint,
                 .computer = l.computer,
                 .from = if (from) |f| f.checkpoint else null,
@@ -3189,7 +3217,7 @@ pub const Engine = struct {
                 .started_ns = if (from) |f| f.time_ns else p.index.first_time_ns.?,
                 .ended_ns = to.time_ns,
                 .label = labelOf(line),
-            })) catch |err| switch (err) {
+            }))) catch |err| switch (err) {
                 error.Full => break,
             };
         }
@@ -3503,6 +3531,23 @@ pub const Engine = struct {
         return self.putReceipt(arena, &found.receipt, found.computer);
     }
 
+    /// `summary` with its title searched last, as it is handed out: the label in it was searched
+    /// by itself.
+    fn titled(self: *const Engine, summary: api.ReceiptSummary) error{OutOfMemory}!api.ReceiptSummary {
+        const g = self.guard() orelse return summary;
+        const title = summary.title.slice();
+        const label_at = std.mem.indexOf(u8, title, ", ") orelse return summary;
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        try receipts.writeSearched(&out.writer, &g, title[0 .. label_at + 2], title[label_at + 2 ..]);
+        var with = summary;
+        with.title = api.ReceiptTitle.init(io.printable.cut(out.written(), api.ReceiptTitle.capacity)) catch |err| switch (err) {
+            // `cut` gives at most the bound.
+            error.TooLong => unreachable,
+        };
+        return with;
+    }
+
     /// A receipt as the protocol carries it: its first facts, each as one line of text cut to fit
     /// where a character ends, and how many facts come after them. A gap is a fact of the record,
     /// so nothing but the count says that facts were left out.
@@ -3510,7 +3555,9 @@ pub const Engine = struct {
         // Checked before any fact is copied: a refused receipt leaves no text of it in the
         // answer, nor in `arena`.
         if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
-        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = summaryOfReceipt(r, computer), .facts = .{} } } };
+        self.reply.* = .{ .read = .{ .receipts_get = .{ .summary = try self.titled(summaryOfReceipt(r, computer)), .facts = .{} } } };
+        const held = self.guard();
+        const guarded = if (held) |*g| g else null;
         const out = &self.reply.read.receipts_get;
         for (r.lines) |*l| {
             const kind = factKind(l) orelse continue;
@@ -3518,7 +3565,7 @@ pub const Engine = struct {
                 out.omitted_facts +|= 1;
                 continue;
             }
-            const text = try receipts.factText(arena, l);
+            const text = try receipts.factText(arena, l, guarded);
             out.facts.appendAssumeCapacity(.{
                 .kind = kind,
                 .text = api.FactText.init(io.printable.cut(text, api.FactText.capacity)) catch |err| switch (err) {
@@ -3546,6 +3593,8 @@ pub const Engine = struct {
         // part of what it writes, and holds a part of its span, never all of it.
         const found = try self.resolveReceipt(arena, &loaded, e.target, .left);
         var src: PieceSource = .{ .engine = self, .pieces = found.pieces };
+        const held = self.guard();
+        const guarded = if (held) |*g| g else null;
         defer src.deinit();
         // Every line is checked whole before a byte is written. The same pass finds which sections
         // have lines and what each host was sent, so the writers never read for either.
@@ -3575,9 +3624,9 @@ pub const Engine = struct {
         }
         src.sum = .{
             .sections_present = sections_present,
-            .hosts = try host_acc.toSlice(arena),
+            .hosts = try host_acc.toSlice(arena, guarded),
         };
-        const job: ExportJob = .{ .arena = arena, .r = &found.receipt, .src = &src, .format = e.format, .include_record = e.include_record, .include_diffs = e.include_diffs };
+        const job: ExportJob = .{ .arena = arena, .r = &found.receipt, .src = &src, .format = e.format, .include_record = e.include_record, .include_diffs = e.include_diffs, .guard = guarded };
         switch (e.format) {
             .markdown, .jsonl => {
                 const path = dest orelse {
@@ -4252,12 +4301,26 @@ const ExportJob = struct {
     format: api.ExportFormat,
     include_record: bool,
     include_diffs: bool,
+    /// What is searched for in the text of the export as it leaves, whatever made it.
+    guard: ?*const recorder.search.Guard,
 
     fn text(job: *const ExportJob, w: *std.Io.Writer) !void {
-        switch (job.format) {
-            .markdown => try receipts.writeMarkdownFrom(w, job.arena, job.r, job.src, job.include_record, job.include_diffs),
-            .jsonl, .bundle => try receipts.writeJsonlFrom(w, job.r, job.src, job.include_record, job.include_diffs),
-        }
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                switch (j.format) {
+                    .markdown => try receipts.writeMarkdownFrom(out, j.arena, j.r, j.src, j.include_record, j.include_diffs),
+                    .jsonl, .bundle => try receipts.writeJsonlFrom(out, j.r, j.src, j.include_record, j.include_diffs),
+                }
+            }
+        }.write);
+    }
+
+    fn searched(job: *const ExportJob, w: *std.Io.Writer, comptime write: anytype) !void {
+        const g = job.guard orelse return write(job, w);
+        var last: recorder.search.LastSearch = .{ .out = w, .guard = g };
+        defer last.deinit();
+        write(job, &last.interface) catch |err| return if (last.out_of_memory) error.OutOfMemory else err;
+        try last.finish();
     }
 
     pub fn hasRecord(job: *const ExportJob) bool {
@@ -4267,13 +4330,25 @@ const ExportJob = struct {
         return job.include_diffs;
     }
     pub fn receiptMd(job: *const ExportJob, w: *std.Io.Writer) !void {
-        try receipts.writeMarkdownFrom(w, job.arena, job.r, job.src, false, false);
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                try receipts.writeMarkdownFrom(out, j.arena, j.r, j.src, false, false);
+            }
+        }.write);
     }
     pub fn recordJsonl(job: *const ExportJob, w: *std.Io.Writer) !void {
-        try receipts.writeRecordFrom(w, job.src);
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                try receipts.writeRecordFrom(out, j.src);
+            }
+        }.write);
     }
     pub fn diffsJson(job: *const ExportJob, w: *std.Io.Writer) !void {
-        try receipts.writeDiffsFrom(w, job.src);
+        try job.searched(w, struct {
+            fn write(j: *const ExportJob, out: *std.Io.Writer) !void {
+                try receipts.writeDiffsFrom(out, j.src);
+            }
+        }.write);
     }
 };
 
@@ -4296,9 +4371,6 @@ const PieceSource = struct {
     /// The next line to read of the piece, or null before the piece is begun.
     next_seq: ?u64 = null,
     section_mask: u8 = receipts.all_sections,
-    /// Whether a secret's value is taken out of the names a line holds as the lists of their bytes
-    /// (`Engine.takeValuesOutOfLists`), or is there for the reader to take out.
-    lists: enum { without_values, as_stored } = .without_values,
     sum: receipts.Summary = .{},
     seg_fd: recorder.SegmentFd = .{},
     chunk: std.ArrayList(u8) = .empty,
@@ -4348,10 +4420,7 @@ const PieceSource = struct {
     /// Returns false when all pieces have been exhausted.
     fn refill(src: *PieceSource) Error!bool {
         if (!try src.readChunk()) return false;
-        switch (src.lists) {
-            .without_values => try src.engine.takeValuesOutOfLists(&src.chunk),
-            .as_stored => {},
-        }
+        try src.engine.handOut(&src.chunk);
         return true;
     }
 
@@ -7102,6 +7171,252 @@ test "a secret's value in a name held as its bytes is taken out of every answer,
     }) |*call| {
         try expectReply(try e.answerFor(call, api.version));
         try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+    }
+}
+
+test "a file made by an older helper and removed by a newer one is gone from a diff, though its name holds a secret's value" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    const scope = try e.rt.recording.scopeFor(1);
+    // `/hunter2-x\xff`, stored as its bytes by an engine that left them.
+    try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = "op=\"create\";path=[47,104,117,110,116,101,114,50,45,120,255];size=4" });
+    try e.rt.vault.putSearched(@fromBackingInt(91), "hunter2-x");
+    const cs = Engine.recordCounts(e, 1).?;
+    const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+    try cs.hello(tap, 9, 1, null, 0);
+    try cs.line(tap, 1, 1, "file_change", "{\"op\":\"unlink\",\"path\":\"/hunter2-x\\\\xff\",\"path_escaped\":true,\"size\":0}", 0);
+    e.records.flushCounts(1, 0);
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, api.version));
+    try std.testing.expectEqual(@as(usize, 0), e.reply.read.checkpoints_diff.rows.len);
+}
+
+/// The ways a program may spell a value it knows in the name of a file or a host, as bytes: some
+/// hold it, some only spell it once they are written.
+fn spelled(arena: std.mem.Allocator, r: std.Random, value: []const u8, secret: api.SecretId) ![]const u8 {
+    const hex = "0123456789abcdef";
+    var forms: secret_vault.Forms = undefined;
+    forms.fill(value);
+    defer forms.wipe();
+    // The value, or its base64, or as JSON writes it.
+    const form = try arena.dupe(u8, forms.slices()[r.uintLessThan(usize, 6)]);
+    const bad = "\xc0\xfe\xff\x80\xe9"[r.uintLessThan(usize, 5)];
+    return switch (r.uintLessThan(u8, 13)) {
+        0 => form,
+        1 => std.mem.concat(arena, u8, &.{ form, &.{bad} }),
+        2 => std.mem.concat(arena, u8, &.{ form[0 .. form.len / 2], &.{bad}, form[form.len / 2 ..] }),
+        // The letters an escape ends with begin it: `\xfe`, a line's end, `\u202e`, `\u003c`, `\u007c`.
+        3 => blk: {
+            const digit = std.mem.indexOfScalar(u8, hex, form[0]) orelse break :blk form[1..];
+            break :blk std.mem.concat(arena, u8, &.{ value, &.{0xf0 | @as(u8, @intCast(digit))}, form[1..] });
+        },
+        4 => std.mem.concat(arena, u8, &.{ "\n", form[1..], &.{bad} }),
+        5 => std.mem.concat(arena, u8, &.{ "\u{202e}", form[1..] }),
+        6 => std.mem.concat(arena, u8, &.{ "<", form[1..] }),
+        7 => std.mem.concat(arena, u8, &.{ "|", form[1..], &.{bad} }),
+        // What is left once it is taken out goes on from the placeholder's end.
+        8 => blk: {
+            const placeholder = api.placeholder(secret);
+            const end = placeholder.slice();
+            var n: usize = @min(end.len, value.len - 1);
+            while (n > 0 and !std.mem.endsWith(u8, end, value[0..n])) n -= 1;
+            break :blk std.mem.concat(arena, u8, &.{ value, value[n..], value[n..], value[n..], &.{bad} });
+        },
+        9 => std.mem.concat(arena, u8, &.{ form, form, "\\", form }),
+        10 => std.fmt.allocPrint(arena, "{x}", .{value}),
+        11 => blk: {
+            // As an escaped name writes it.
+            var out: std.ArrayList(u8) = .empty;
+            for (value) |b| if (b == '\\') try out.appendSlice(arena, "\\\\") else if (b >= 0x80) try out.print(arena, "\\x{x:0>2}", .{b}) else try out.append(arena, b);
+            break :blk out.items;
+        },
+        else => blk: {
+            const any = try arena.alloc(u8, r.intRangeAtMost(usize, 1, 40));
+            for (any) |*b| b.* = if (r.boolean()) r.intRangeAtMost(u8, 1, 255) else form[r.uintLessThan(usize, form.len)];
+            break :blk any;
+        },
+    };
+}
+
+/// The fields of a line that holds the name `bytes` as `field`: as the list of its bytes, or as
+/// text, escaped when it is none, as an older helper and a newer one write it.
+fn namedField(arena: std.mem.Allocator, field: []const u8, bytes: []const u8, as_list: bool) ![]const u8 {
+    if (as_list) {
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "\"{s}\":[", .{field});
+        for (bytes, 0..) |b, i| try out.print(arena, "{s}{d}", .{ if (i == 0) "" else ",", b });
+        try out.append(arena, ']');
+        return out.items;
+    }
+    if (std.unicode.utf8ValidateSlice(bytes)) return std.fmt.allocPrint(arena, "\"{s}\":{f}", .{ field, std.json.fmt(bytes, .{}) });
+    var text: std.ArrayList(u8) = .empty;
+    var it: io.printable.Iterator = .{ .bytes = bytes };
+    while (it.next()) |item| switch (item) {
+        .byte => |b| try text.print(arena, "\\x{x:0>2}", .{b}),
+        .char => |c| try text.appendSlice(arena, if (c.cp == '\\') "\\\\" else c.bytes),
+    };
+    return std.fmt.allocPrint(arena, "\"{s}\":{f},\"{s}_escaped\":true", .{ field, std.json.fmt(text.items, .{}), field });
+}
+
+test "no name a program chooses puts a secret's value in the record, a page, a diff, a receipt or an export, in any form it is searched in, and none refuses one" {
+    const gpa = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x5ea4c4);
+    const r = prng.random();
+    // Hex letters and others to begin with, a quote and a backslash, a byte that is no character,
+    // the end of a placeholder, the words an export puts after a name; then random ones.
+    const fixed = [_][]const u8{ "e5tok-secret", "c5tok-secret", "n5tok-secret", "xfe-tok-secret", "u202e-token", "a\"b\\c-token", "tok\xfe\\srv\xff", "\\\\srv-token", "5b-token-of-it", "\\xff (escaped", "\\xff` (escaped)", "hunter2-hunter2" };
+    for (0..30) |round| {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const value = if (round < fixed.len) fixed[round] else blk: {
+            const v = try arena.alloc(u8, r.intRangeAtMost(usize, 8, 24));
+            for (v) |*b| b.* = "0123456789abcdefnrtux\\\"'<|`-_ZQ\xfe\xff"[r.uintLessThan(usize, 34)];
+            break :blk v;
+        };
+        errdefer std.debug.print("round {d}, value {f}\n", .{ round, std.ascii.hexEscape(value, .lower) });
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        e.opts.driver.supports_diff = true;
+        e.opts.out_queue_max = 4 << 20;
+        var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+        e.records = &records;
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        const main: api.ComputerId = @fromBackingInt(1);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        const secret: api.SecretId = @fromBackingInt(91);
+        const scope = try e.rt.recording.scopeFor(1);
+        const before = scope.next_seq - 1;
+        // Lines written before the value is known, whose texts do not hold it; then others through
+        // the recorder, which takes it out.
+        const tap: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+        const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+        const known_from = 12;
+        var forms: secret_vault.Forms = undefined;
+        forms.fill(value);
+        defer forms.wipe();
+        var counted: u64 = 0;
+        for (0..30) |i| {
+            const bytes = try spelled(arena, r, value, secret);
+            const known = i >= known_from;
+            if (i == known_from) {
+                try e.rt.vault.putSearched(secret, value);
+                const cs = Engine.recordCounts(e, 1).?;
+                try cs.hello(tap, 9, 1, null, 0);
+                try cs.hello(boundary, 9, 1, null, 0);
+            }
+            const path = try std.mem.concat(arena, u8, &.{ "/", bytes });
+            const path_field = try namedField(arena, "path", path, !known or r.boolean());
+            const host_field = try namedField(arena, "host", bytes, !known or r.boolean());
+            if (known) {
+                counted += 1;
+                const cs = Engine.recordCounts(e, 1).?;
+                try cs.line(tap, 1, counted, "file_change", try std.fmt.allocPrint(arena, "{{\"op\":\"create\",{s},\"size\":1}}", .{path_field}), 0);
+                try cs.line(boundary, 2, counted, "host_reached", try std.fmt.allocPrint(arena, "{{{s},\"bytes_out\":7,\"bytes_in\":8}}", .{host_field}), 0);
+                try std.testing.expectEqual(@as(u64, 0), cs.violations);
+            } else {
+                const Whole = struct {
+                    text: []const u8,
+                    pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+                        try jw.objectField("op");
+                        try jw.write("create");
+                        try jw.writer.writeByte(',');
+                        try jw.writer.writeAll(f.text);
+                    }
+                };
+                try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Whole{ .text = path_field });
+                try scope.append(1_800_000_000_000_000_000, "host_reached", .{ .outside_fact = .boundary }, Whole{ .text = host_field });
+            }
+        }
+        e.records.flushCounts(1, 0);
+        try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+
+        const Check = struct {
+            fn clean(f: *const secret_vault.Forms, what: []const u8, text: []const u8) !void {
+                if (!f.foundIn(text)) return;
+                std.debug.print("{s} holds it: {s}\n", .{ what, text[0..@min(text.len, 6000)] });
+                return error.TestUnexpectedResult;
+            }
+
+            fn cleanJson(f: *const secret_vault.Forms, a: std.mem.Allocator, what: []const u8, text: []const u8) !void {
+                try clean(f, what, text);
+                var lines = std.mem.tokenizeScalar(u8, text, '\n');
+                while (lines.next()) |line| try cleanValue(f, what, try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}));
+            }
+
+            fn cleanValue(f: *const secret_vault.Forms, what: []const u8, v: std.json.Value) !void {
+                switch (v) {
+                    .string => |s| if (recorder.search.textHolds(s, f, secret_vault.Forms.foundIn)) return clean(f, what, s),
+                    .array => |a| {
+                        for (a.items) |item| try cleanValue(f, what, item);
+                    },
+                    .object => |o| for (o.values()) |item| try cleanValue(f, what, item),
+                    .null, .bool, .integer, .float, .number_string => {},
+                }
+            }
+        };
+        // The record: what the recorder wrote with the value known, then every page.
+        var stored: std.ArrayList(u8) = .empty;
+        _ = try scope.query(arena, .{ .after_seq = before + 2 * known_from }, &stored);
+        try Check.cleanJson(&forms, arena, "the record", stored.items);
+        var after: ?u64 = before;
+        while (true) {
+            try expectReply(try e.answerFor(&.{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = after } } }, api.version));
+            try Check.cleanJson(&forms, arena, "a page", e.reply.read.record_query.lines.slice());
+            after = e.reply.read.record_query.next_seq orelse break;
+        }
+        const by_id: api.ReceiptGet = .{ .by_id = @fromBackingInt(2) };
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .get = by_id } }, api.version));
+        for (e.reply.read.receipts_get.facts.constSlice()) |*fact| try Check.clean(&forms, "a fact", fact.text.slice());
+        for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
+            const bytes = try answerBytes(e, &.{ .receipts = .{ .@"export" = .{ .target = by_id, .format = format, .include_record = true, .include_diffs = true, .dest_path = null } } });
+            defer gpa.free(bytes);
+            switch (format) {
+                .markdown => try Check.clean(&forms, "Markdown", bytes),
+                .jsonl, .bundle => try Check.cleanJson(&forms, arena, "JSON", bytes),
+            }
+        }
+        sim.mkdirDurable("/out");
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = by_id, .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init("/out/b") } } }, api.version));
+        try Check.clean(&forms, "a bundle's Markdown", sim.contents("/out/b/receipt.md").?);
+        try Check.cleanJson(&forms, arena, "a bundle's record", sim.contents("/out/b/record.jsonl").?);
+        try Check.cleanJson(&forms, arena, "a bundle's diffs", sim.contents("/out/b/diffs.json").?);
+        var row: ?u32 = null;
+        while (true) {
+            try expectReply(try e.answerFor(&.{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = row } } }, api.version));
+            for (e.reply.read.checkpoints_diff.rows.constSlice()) |*one| {
+                try Check.clean(&forms, "a row", one.path.slice());
+            }
+            row = e.reply.read.checkpoints_diff.next orelse break;
+        }
+        try expectReply(try e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = main } } }, api.version));
+        for (e.reply.read.network_list_hosts.seen.constSlice()) |*host| try Check.clean(&forms, "a host", host.slice());
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .list = .{ .computer = main, .since_ns = null, .until_ns = null, .after = null } } }, api.version));
     }
 }
 

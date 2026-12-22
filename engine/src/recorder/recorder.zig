@@ -24,6 +24,8 @@ pub const segment = @import("segment.zig");
 pub const parallel_test = @import("parallel_test.zig");
 pub const counts = @import("counts.zig");
 pub const named = @import("named.zig");
+pub const search = @import("search.zig");
+pub const own_fields = @import("fields.zig");
 
 const sys = io.sys;
 const json = io.json;
@@ -1706,6 +1708,8 @@ test {
     _ = segment;
     _ = counts;
     _ = named;
+    _ = search;
+    _ = own_fields;
 }
 
 const t0: i64 = 1_764_288_000_000_000_000;
