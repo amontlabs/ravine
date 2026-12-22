@@ -602,33 +602,25 @@ final class ApertureNSView: NSView {
     private func installDismissMonitor() {
         if let dismissMonitor { NSEvent.removeMonitor(dismissMonitor) }
         dismissMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
-            let isKeyDown = event.type == .keyDown
-            let keyCode = event.keyCode
-            let consumed = MainActor.assumeIsolated { () -> Bool in
-                guard let self, let panel = self.previewPanel, panel.isVisible else { return false }
-                if isKeyDown {
-                    if keyCode == 53 {
-                        self.closePreview()
-                        return true
-                    }
-                    return false
-                }
-                let screenPoint = NSEvent.mouseLocation
-                let cardRect = panel.frame.insetBy(dx: Self.previewShadowBleed, dy: Self.previewShadowBleed)
-                if cardRect.contains(screenPoint) {
-                    return false
-                }
-                if let window = self.window {
-                    let anchorRect = window.convertToScreen(self.convert(self.bounds, to: nil))
-                    if anchorRect.contains(screenPoint) {
-                        return false
-                    }
-                }
-                self.closePreview()
-                return false
-            }
-            return consumed ? nil : event
+            MainActor.assumeIsolated { self?.dismissesPreview(for: event) == true } ? nil : event
         }
+    }
+
+    /// Closes the open preview on Escape or on a press outside both it and the aperture. Returns
+    /// whether the event ends here: Escape does, a press goes on to what it hit.
+    func dismissesPreview(for event: NSEvent) -> Bool {
+        let (type, keyCode) = KeyboardFocusTracker.values(of: event)
+        guard let panel = previewPanel, panel.isVisible else { return false }
+        if type == .keyDown {
+            guard keyCode == 53 else { return false }
+            closePreview()
+            return true
+        }
+        let screenPoint = NSEvent.mouseLocation
+        let cardRect = panel.frame.insetBy(dx: Self.previewShadowBleed, dy: Self.previewShadowBleed)
+        let anchorRect = window.map { $0.convertToScreen(convert(bounds, to: nil)) } ?? .null
+        if !cardRect.contains(screenPoint), !anchorRect.contains(screenPoint) { closePreview() }
+        return false
     }
 }
 

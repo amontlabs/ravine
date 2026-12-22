@@ -101,7 +101,8 @@ final class KeyboardFocusTracker {
         }
     }
 
-    /// The type of an event and, for a key event only, its key.
+    /// The type of an event and, for a key event only, its key. `keyCode` exists only on a key
+    /// event: AppKit raises an exception when it is read on a mouse event.
     nonisolated static func values(of event: NSEvent) -> (NSEvent.EventType, UInt16?) {
         let type = event.type
         return (type, type == .keyDown ? event.keyCode : nil)
