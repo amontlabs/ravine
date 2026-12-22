@@ -385,6 +385,9 @@ pub const Scope = struct {
     /// written after it does not move it.
     last_engine_event: u64 = 0,
     dirty: bool = false,
+    /// A write past `size` failed, and the segment may hold a part of it: it is cut off before
+    /// another line, or another segment, follows.
+    cut_due: bool = false,
     /// Where the scope's lines are, in order: every line is in exactly one block.
     blocks: std.ArrayList(Block) = .empty,
     /// The buffers a line is made in. With them a line's write allocates nothing: the engine
@@ -744,6 +747,7 @@ pub const Scope = struct {
         const bytes = frame[segment.frame_header_size..];
         if (bytes.len > segment.line_size_max) return error.LineTooLong;
         segment.encodeFrameHeader(bytes, frame[0..segment.frame_header_size]);
+        if (self.cut_due) try self.cutTail();
         const room = self.blocks.capacity > self.blocks.items.len;
         const full = self.size > segment.header_size and self.size + frame.len > self.segment_size_max;
         if (self.segment == 0 or (full and room)) {
@@ -755,7 +759,16 @@ pub const Scope = struct {
                 error.WriteFailed, error.NameTooLong => return error.WriteFailed,
             };
         }
-        try self.ops.pwriteAll(self.fd, frame, self.size);
+        self.ops.pwriteAll(self.fd, frame, self.size) catch |err| switch (err) {
+            error.WriteFailed => {
+                self.cut_due = true;
+                self.cutTail() catch |cut_err| switch (cut_err) {
+                    // Cut before the next line instead.
+                    error.WriteFailed => {},
+                };
+                return error.WriteFailed;
+            },
+        };
         const is_report = isReport(source.is());
         const kind = api.StoredKind.of(kind_name);
         const line: Line = .{
@@ -776,6 +789,15 @@ pub const Scope = struct {
         self.next_seq += 1;
         self.dirty = true;
         self.reserveBlocks();
+    }
+
+    /// Cuts the last segment to its lines, after a write that left a part of one more.
+    fn cutTail(self: *Scope) error{WriteFailed}!void {
+        self.openSegment() catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return error.WriteFailed,
+        };
+        try self.ops.truncate(self.fd, self.size);
+        self.cut_due = false;
     }
 
     /// Makes room for the next blocks once the last one is used, growing smoothly up to
@@ -1935,6 +1957,51 @@ test "a scope taken away, whole or file by file, is damaged to every reader" {
     defer out.deinit(testing.allocator);
     try testing.expectError(error.Damaged, queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{}, &out));
     try testing.expectError(error.NotFound, listSegments(testing.allocator, &ops, "/rec/c1"));
+}
+
+/// A line's own field: text of any length.
+const Texted = struct {
+    text: []const u8,
+
+    pub fn writeFields(self: Texted, jw: *json.Stringify) json.Error!void {
+        try jw.objectField("text");
+        try jw.write(self.text);
+    }
+};
+
+test "a line whose write failed part way leaves nothing of it under the lines written after, in its segment or the next" {
+    // The line after the one that failed is shorter, or so long that it begins a segment.
+    for ([_]usize{ 1, 700 }) |next_len| for ([_]u64{ 3, segment.frame_header_size + 10, segment.frame_header_size + 350 }) |cut| {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        const text: [700]u8 = @splat('x');
+        {
+            var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+            defer scope.close();
+            scope.segment_size_max = 1100;
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = "first" });
+            try scope.commit();
+            // The disk fills while a line is written: its source is refused, and the next
+            // source's line comes once there is room.
+            sim.fault = .{ .at = sim.op_calls.get(.pwrite) + 1, .op = .pwrite, .effect = .fail_partial, .cut = cut };
+            try testing.expectError(error.WriteFailed, scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = text[0..200] }));
+            try testing.expect(sim.struck);
+            try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+            try scope.append(t0, "gap", sourceOf(.fact), Texted{ .text = text[0..next_len] });
+            try scope.commit();
+            const report = try scope.verify();
+            try testing.expectEqual(Outcome.intact, report.outcome);
+            try testing.expectEqual(@as(u64, 2), report.lines);
+        }
+        sim.crash();
+        sim.restart();
+        var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try testing.expectEqual(@as(u64, 2), scope.head().?.seq);
+        try testing.expectEqual(Outcome.intact, (try scope.verify()).outcome);
+    };
 }
 
 test "a directory that cannot be read, or a head that cannot, is a failure and not damage" {
