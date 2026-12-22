@@ -434,15 +434,15 @@ test "the script is sent by an ssh that reads no settings, asks and forwards not
         "ravine-42",
         "sudo -n /bin/sh -c 'umask 077; cat > /run/ravine-recipe-build.sh && systemd-run --quiet --unit=ravine-recipe-build --property=StandardOutput=journal+console --property=StandardError=journal+console /bin/sh /run/ravine-recipe-build.sh'",
     };
-    try testing.expectEqual(want.len, args.count);
+    try testing.expectEqual(want.len, args.len);
     for (want, 0..) |word, i| try testing.expectEqualStrings(word, args.get(i));
     // The list ssh is started with ends where the words do.
-    try testing.expectEqual(@as(?[*:0]const u8, null), args.ptrs[args.count]);
+    try testing.expectEqual(@as(?[*:0]const u8, null), args.ptrs[args.len]);
 
     // The same session asks whether the computer answers with another last word, and no other.
     var probe: helper_build.Args = .{};
     try session.arguments(&probe, helper_build.probe_command);
-    try testing.expectEqual(want.len, probe.count);
+    try testing.expectEqual(want.len, probe.len);
     for (want[0 .. want.len - 1], 0..) |word, i| try testing.expectEqualStrings(word, probe.get(i));
     try testing.expectEqualStrings("true", probe.get(want.len - 1));
 }
@@ -669,7 +669,7 @@ test "the script reaches a computer that answers after a while, whole, with the 
         defer gpa.free(words);
         var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, words, "\n"), '\n');
         // The stand-in is not told its own name.
-        for (1..args.count) |i| try testing.expectEqualStrings(args.get(i), it.next().?);
+        for (1..args.len) |i| try testing.expectEqualStrings(args.get(i), it.next().?);
         try testing.expectEqual(@as(?[]const u8, null), it.next());
     }
 

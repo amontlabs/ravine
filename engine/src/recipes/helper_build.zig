@@ -141,7 +141,7 @@ pub const HelperBuildRunner = struct {
     }
 
     /// Starts `ravine-helper run` for computer `id` of the build's data directory.
-    fn start(self: *HelperBuildRunner, id: u64, data: [:0]const u8, launch: *const builder.BuildLaunch) error{StartFailed}!c.pid_t {
+    fn start(self: *HelperBuildRunner, id: u64, data: [:0]const u8, launch: *const builder.BuildLaunch) error{ StartFailed, ArgvFull }!c.pid_t {
         var hex: [16]u8 = undefined;
         lease.hex16(&hex, id);
         var generation_buf: [20]u8 = undefined;
@@ -152,15 +152,15 @@ pub const HelperBuildRunner = struct {
         const mem_text = std.fmt.bufPrint(&mem_buf, "{d}", .{launch.mem_mib}) catch return error.StartFailed;
 
         var args: Args = .{};
-        for ([_][]const u8{ self.cfg.helper_bin, "run", "--computer", &hex, "--data", data, "--generation", generation_text, "--cpus", cpus_text, "--mem", mem_text }) |arg| try args.add(arg);
+        for ([_][]const u8{ self.cfg.helper_bin, "run", "--computer", &hex, "--data", data, "--generation", generation_text, "--cpus", cpus_text, "--mem", mem_text }) |arg| try args.push(arg);
         for ([_][2][]const u8{
             .{ "--libkrun", self.cfg.libkrun_path },
             .{ "--gvproxy", self.cfg.gvproxy_path },
             .{ "--kernel", self.cfg.kernel_path },
         }) |pair| {
             if (pair[1].len == 0) continue;
-            try args.add(pair[0]);
-            try args.add(pair[1]);
+            try args.push(pair[0]);
+            try args.push(pair[1]);
         }
 
         // Appended to, as the delivery's own lines are: neither writes over the other's.
@@ -169,7 +169,7 @@ pub const HelperBuildRunner = struct {
         const prog = std.mem.span(args.ptrs[0] orelse return error.StartFailed);
         return proc.spawn(.{
             .path = prog,
-            .argv = args.list(),
+            .argv = args.ptr(),
             // A fixed `PATH` and a locale: nothing the engine was given reaches the helper.
             .env = &proc.clean_env,
             .stdin = .dev_null,
@@ -259,7 +259,7 @@ pub const SshSession = struct {
     /// The whole command line that runs `command` in the computer. A path an option holds
     /// between quotes is one ssh and a shell read as itself (`ssh.names.validPath`): any other
     /// gives no command line.
-    pub fn arguments(t: *const SshSession, args: *Args, command: []const u8) error{StartFailed}!void {
+    pub fn arguments(t: *const SshSession, args: *Args, command: []const u8) error{ StartFailed, ArgvFull }!void {
         for ([_][]const u8{ t.ssh_path, t.known_hosts, t.identity, t.ravine_bin, t.build_data_dir }) |path| {
             if (!ssh.names.validPath(path)) return error.StartFailed;
         }
@@ -274,7 +274,7 @@ pub const SshSession = struct {
 
         args.* = .{};
         // No settings of the user's or of the machine's, and no terminal.
-        for ([_][]const u8{ t.ssh_path, "-F", "/dev/null", "-T" }) |arg| try args.add(arg);
+        for ([_][]const u8{ t.ssh_path, "-F", "/dev/null", "-T" }) |arg| try args.push(arg);
         for ([_][]const u8{
             // Nothing is asked of a person, and no key is offered but the base system's.
             "BatchMode=yes",
@@ -294,10 +294,10 @@ pub const SshSession = struct {
             // The connection is the one the computer's own helper gives: no port, no network.
             proxy,
         }) |option| {
-            try args.add("-o");
-            try args.add(option);
+            try args.push("-o");
+            try args.push(option);
         }
-        for ([_][]const u8{ "-i", t.identity, "-l", guest_user, alias, command }) |arg| try args.add(arg);
+        for ([_][]const u8{ "-i", t.identity, "-l", guest_user, alias, command }) |arg| try args.push(arg);
     }
 };
 
@@ -433,7 +433,7 @@ pub const SshDeliver = struct {
             const prog = std.mem.span(args.ptrs[0] orelse break :start null);
             break :start proc.spawn(.{
                 .path = prog,
-                .argv = args.list(),
+                .argv = args.ptr(),
                 .env = &proc.clean_env,
                 .stdin = .{ .fd = ends[1] },
                 .stdout = if (out) |fd| .{ .fd = fd } else .dev_null,
@@ -489,33 +489,8 @@ pub const SshDeliver = struct {
     }
 };
 
-/// The arguments of one start, each ended by a zero byte, in one buffer.
-pub const Args = struct {
-    ptrs: [40]?[*:0]const u8 = @splat(null),
-    count: usize = 0,
-    text: [8 * sys.path_max]u8 = undefined,
-    used: usize = 0,
-
-    /// The argument at `i`.
-    pub fn get(a: *const Args, i: usize) []const u8 {
-        return std.mem.span(a.ptrs[i].?);
-    }
-
-    fn list(a: *const Args) [*:null]const ?[*:0]const u8 {
-        return a.ptrs[0..a.count :null].ptr;
-    }
-
-    fn add(a: *Args, arg: []const u8) error{StartFailed}!void {
-        // The last pointer stays null: it ends the list.
-        if (a.count + 1 >= a.ptrs.len or a.used + arg.len + 1 > a.text.len) return error.StartFailed;
-        if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.StartFailed;
-        @memcpy(a.text[a.used..][0..arg.len], arg);
-        a.text[a.used + arg.len] = 0;
-        a.ptrs[a.count] = a.text[a.used .. a.used + arg.len :0].ptr;
-        a.used += arg.len + 1;
-        a.count += 1;
-    }
-};
+/// The arguments of one start.
+pub const Args = proc.Argv(39, 8 * sys.path_max);
 
 /// Removes a build computer's folder and what the helper left in it, one folder deep. What
 /// cannot be removed stays in the build's own data directory, where nothing reads it.
