@@ -569,7 +569,7 @@ fn setupServer(
                 if (check_res.root_command) |cmd| {
                     world.err.print("ravine host: root prerequisites are missing on the server; nothing was installed. Run:\n  {s}\n", .{cmd}) catch break :say;
                 } else {
-                    world.err.writeAll("ravine host: root prerequisites are missing on the server; nothing was installed.\n") catch break :say;
+                    world.err.print("ravine host: {f}; nothing was installed.\n", .{safeText(check_res.kvm_detail)}) catch break :say;
                 }
                 world.err.flush() catch break :say;
             }

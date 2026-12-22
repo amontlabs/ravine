@@ -256,6 +256,7 @@ pub const CheckResult = struct {
     installed_ravine_path: ?[]u8 = null,
     service_active: bool = false,
     lib_dir_exists: bool = false,
+    /// What root runs before an install, for `root_needed`; null when no command would do.
     root_command: ?[]u8 = null,
     install_paths: InstallPaths,
 
@@ -882,6 +883,8 @@ const CheckSaid = struct {
     }
 };
 
+const kvm_missing_detail = "/dev/kvm not found: this server cannot run computers until virtualization is turned on for it";
+
 /// Fills `res` from what the server said. What it holds already is `res.deinit`'s to free, also
 /// when this fails.
 fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: CheckOptions) error{OutOfMemory}!void {
@@ -907,7 +910,7 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
             res.cow_ok = is(u8, said.cow_state, "ok");
             res.linger_ok = is(u8, said.linger_state, "on");
             break :linux .{
-                if (res.kvm_ok) "kvm group" else if (is(u8, said.kvm_state, "missing")) "/dev/kvm not found" else "/dev/kvm permission denied",
+                if (res.kvm_ok) "kvm group" else if (is(u8, said.kvm_state, "missing")) kvm_missing_detail else "/dev/kvm permission denied",
                 if (said.cow_detail.len > 0) said.cow_detail else if (res.cow_ok) "CoW supported" else "unsupported filesystem",
                 if (res.linger_ok) "on" else "User linger off",
             };
@@ -927,7 +930,8 @@ fn fillCheck(gpa: std.mem.Allocator, res: *CheckResult, said: CheckSaid, opts: C
 
     const relation = classifyInstalledVersion(res.installed_version, res.installed_protocol, opts.local_version, opts.local_protocol, opts.min_protocol);
     res.outcome = checkOutcome(res, relation);
-    if (res.outcome == .root_needed) {
+    // Turning virtualization on is done where the server is set up, by no command run on it.
+    if (res.outcome == .root_needed and !is(u8, said.kvm_state, "missing")) {
         res.root_command = try buildRootCommand(gpa, opts.ssh_target, opts.remote_data_dir, !res.kvm_ok, !res.linger_ok, !res.cow_ok);
     }
 }
@@ -1844,7 +1848,7 @@ test "checkServer: missing /dev/kvm and linger yields root_needed with exact sin
         kvm: []const u8 = "kvm group",
         cow: []const u8 = "XFS reflink",
         linger: []const u8 = "on",
-        command: []const u8,
+        command: ?[]const u8,
     };
     const cases = [_]Case{
         .{
@@ -1855,9 +1859,16 @@ test "checkServer: missing /dev/kvm and linger yields root_needed with exact sin
         },
         .{
             .output = prepared_server ++ "kvm_state=missing\ncow_detail=Btrfs\n" ++ check_end,
-            .kvm = "/dev/kvm not found",
+            .kvm = "/dev/kvm not found: this server cannot run computers until virtualization is turned on for it",
             .cow = "Btrfs",
-            .command = "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER'",
+            .command = null,
+        },
+        // No command helps while there is none, whatever else is missing.
+        .{
+            .output = prepared_server ++ "kvm_state=missing\nlinger_state=off\n" ++ check_end,
+            .kvm = "/dev/kvm not found: this server cannot run computers until virtualization is turned on for it",
+            .linger = "User linger off",
+            .command = null,
         },
         .{
             .output = prepared_server ++ "linger_state=off\n" ++ check_end,
@@ -1886,7 +1897,7 @@ test "checkServer: missing /dev/kvm and linger yields root_needed with exact sin
             try testing.expectEqual(std.mem.eql(u8, case.kvm, "kvm group"), res.kvm_ok);
             try testing.expectEqual(!std.mem.startsWith(u8, case.cow, "ext4"), res.cow_ok);
             try testing.expectEqual(std.mem.eql(u8, case.linger, "on"), res.linger_ok);
-            try testing.expectEqualStrings(case.command, res.root_command.?);
+            if (case.command) |want| try testing.expectEqualStrings(want, res.root_command.?) else try testing.expectEqual(null, res.root_command);
         }
     }.run);
 }
