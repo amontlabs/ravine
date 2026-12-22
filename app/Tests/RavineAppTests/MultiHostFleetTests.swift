@@ -507,6 +507,40 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// Quitting ends the relays, then waits for the add and the removal already asked for: both
+    /// reach `hosts.json`, and the server added then is not followed.
+    @Test func stoppingTheRemoteHostsWaitsForChangesOfHostsJsonAndFollowsNoNewHost() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
+        h.fleet.start()
+        let lock = try HostsLock(folder: h.folder)
+        var asked = 0
+        let adding = Task {
+            asked += 1
+            try await h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
+        }
+        let removing = Task {
+            asked += 1
+            try await h.fleet.removeHost("devbox")
+        }
+        try await waitUntil("the add and the removal are asked for") { asked == 2 }
+        var stopped = false
+        let stopping = Task {
+            await h.fleet.stopRemoteHosts()
+            stopped = true
+        }
+        try await waitUntil("devbox's relay ended") { h.transport("devbox")?.shutDownCount == 1 }
+        // Long enough for a stop that did not wait to end.
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(!stopped)
+        lock.release()
+        await stopping.value
+        #expect(try h.registry.load().map(\.name) == ["mini"])
+        try await adding.value
+        try await removing.value
+        #expect(h.fleet.hosts == [.local] && h.transport("mini") == nil)
+        await h.cleanUp()
+    }
+
     // -----------------------------------------------------------------------------------------
     // fleet-reports-unreachable-host-without-failing-local-host
     // -----------------------------------------------------------------------------------------

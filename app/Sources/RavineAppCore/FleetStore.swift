@@ -248,6 +248,9 @@ public final class FleetStore {
     @ObservationIgnored private let hasCustomServerInstaller: Bool
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
     @ObservationIgnored private var started = false
+    @ObservationIgnored private var remoteHostsStopped = false
+    /// Holds each add and removal whose write of `hosts.json` has not ended.
+    @ObservationIgnored private let registryChanges = DispatchGroup()
     @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var syncDirty: Set<String> = []
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
@@ -567,19 +570,21 @@ public final class FleetStore {
         return "ssh -t \(entry.sshTarget) ravine store grow"
     }
 
-    /// Registers a remote host in `hosts.json` and starts following it.
+    /// Registers a remote host in `hosts.json` and starts following it, unless the remote hosts
+    /// were stopped before it was written.
     public func addHost(_ entry: HostEntry) async throws(HostRegistryError) {
         try HostRegistry.validate(entry)
         if remoteHosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
         var stamped = entry
         if let registry {
             let now = nowNs()
-            let saved = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
+            let saved = try await changeRegistry { () throws(HostRegistryError) in try registry.add(entry, nowNs: now) }
             stamped = saved.first { $0.name == entry.name } ?? entry
         } else if stamped.addedAtNs == nil {
             stamped.addedAtNs = nowNs()
         }
         registryError = nil
+        guard !remoteHostsStopped else { return }
         attach(stamped)
         if started { remoteStores[entry.name]?.start() }
     }
@@ -606,7 +611,7 @@ public final class FleetStore {
 
     private func takeOut(_ name: String) async throws(HostRegistryError) {
         if let registry {
-            _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
+            _ = try await changeRegistry { () throws(HostRegistryError) in try registry.remove(name: name) }
         }
         guard let index = remoteHosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
         registryError = nil
@@ -664,6 +669,15 @@ public final class FleetStore {
             }
         }
         return try outcome.get()
+    }
+
+    /// Runs an add's or a removal's write of `hosts.json`, which `stopRemoteHosts` waits for.
+    private func changeRegistry(
+        _ change: @escaping @Sendable () throws(HostRegistryError) -> [HostEntry]
+    ) async throws(HostRegistryError) -> [HostEntry] {
+        registryChanges.enter()
+        defer { registryChanges.leave() }
+        return try await Self.runBlockingIO(change)
     }
 
     private func attach(_ entry: HostEntry) {
@@ -1215,6 +1229,7 @@ public final class FleetStore {
     /// Connects to every host. Each follows its own engine and tries again on its own.
     public func start() {
         started = true
+        remoteHostsStopped = false
         local.start()
         for host in remoteHosts { remoteStores[host.name]?.start() }
     }
@@ -1228,10 +1243,13 @@ public final class FleetStore {
         }
     }
 
-    /// Stops following the remote hosts and ends their relays. This Mac's store is left to its
-    /// owner, which stops it with its own engine.
+    /// Stops following the remote hosts and ends their relays, then waits for the adds and removals
+    /// already asked for to be written. Another process can hold the lock of `hosts.json` for as
+    /// long as it likes, so the caller bounds the wait. This Mac's store is left to its owner, which
+    /// stops it with its own engine.
     public func stopRemoteHosts() async {
         started = false
+        remoteHostsStopped = true
         for (_, task) in syncTasks { task.cancel() }
         syncTasks.removeAll()
         syncDirty.removeAll()
@@ -1244,6 +1262,9 @@ public final class FleetStore {
         for host in remoteHosts {
             await remoteStores[host.name]?.stop()
             transports[host.name]?.shutDown()
+        }
+        await withCheckedContinuation { written in
+            registryChanges.notify(queue: fleetIO) { @Sendable in written.resume() }
         }
     }
 
