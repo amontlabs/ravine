@@ -727,10 +727,11 @@ const script_head: []const u8 =
     \\  is_left() {
     \\    is_named "$1" "$2" && ! on_route "/$1" && ! kill -0 "$OF" 2>/dev/null
     \\  }
-    \\  # Whether it is the staging directory of an install that still runs. A process that has the number
-    \\  # of one that is no more is told from it by the words an install is run with.
+    \\  # Whether it is one of an install that still runs. A process that has the number of one that is no
+    \\  # more is told from it by the words an install is run with. An install's directory is .staging-
+    \\  # until it has all its files and .ready- from then on, when it may end with nobody connected.
     \\  is_under_way() {
-    \\    if ! is_named "$1" .staging- || ! kill -0 "$OF" 2>/dev/null; then return 1; fi
+    \\    if ! is_named "$1" "$2" || ! kill -0 "$OF" 2>/dev/null; then return 1; fi
     \\    if [ ! -r "/proc/$OF/cmdline" ]; then return 0; fi
     \\    case "$(tr '\0' ' ' <"/proc/$OF/cmdline")" in *"-s -- $LEFT "*) return 0 ;; esac
     \\    return 1
@@ -767,20 +768,24 @@ pub const install_script: []const u8 = script_head ++
     \\      mv "$left" "$LIB/$LEFT" || exit 1
     \\    fi
     \\  done
-    \\  clear_left .staging-
+    \\  clear_all_left() { for kind in .staging- .ready- .gone-; do clear_left "$kind"; done; }
+    \\  clear_all_left
     \\  STAGE="$LIB/.staging-$VER-$$"
     \\  # An uninstall that ends now takes the programs' directory with it.
     \\  mkdir -m 0700 "$STAGE" 2>/dev/null || { mkdir -p "$LIB" && mkdir -m 0700 "$STAGE"; } || exit 1
+    \\  # An uninstall takes the directory of an install that waits for its files.
+    \\  TAKEN="an uninstall ran on this server meanwhile, so nothing was installed"
     \\  cleanup_stage() {
-    \\    rm -rf "$STAGE"
+    \\    if [ ! -d "$STAGE" ]; then LIB_EXISTED=0; fi
+    \\    rm -rf "$STAGE" "$LIB/.gone-$VER-$$"
     \\    if [ "$LIB_EXISTED" -eq 0 ]; then
     \\      rmdir "$LIB" 2>/dev/null || true
     \\    fi
     \\  }
     \\  check_bin_target() {
-    \\    if [ -e "$BIN" ] || [ -L "$BIN" ]; then
-    \\      if [ ! -L "$BIN" ] || ! leads_in "$BIN"; then stop file_in_way; fi
-    \\    fi
+    \\    if [ -L "$BIN" ] && leads_in "$BIN"; then return; fi
+    \\    # Looked at last: an uninstall may take the link while it is read.
+    \\    if [ -e "$BIN" ] || [ -L "$BIN" ]; then stop file_in_way; fi
     \\  }
     \\  check_bin_target
     \\  # The directory of this version is replaced whole, as the link to it and the unit are: no data
@@ -796,7 +801,7 @@ pub const install_script: []const u8 = script_head ++
     \\  check_data
     \\  printf 'RAVINE_READY\n'
     \\  MANIFEST="$STAGE/.manifest"
-    \\  : > "$MANIFEST"
+    \\  if ! true 2>/dev/null >"$MANIFEST"; then stop "$TAKEN"; fi
     \\  GOT_END=0
     \\  while IFS=' ' read -r fname fhash; do
     \\    if [ "$fname" = "END" ]; then
@@ -810,7 +815,7 @@ pub const install_script: []const u8 = script_head ++
     \\    if [ -z "$fhash" ]; then
     \\      cleanup_stage; printf 'RAVINE_ERR bad_manifest\n'; exit 1
     \\    fi
-    \\    printf '%s %s\n' "$fname" "$fhash" >> "$MANIFEST"
+    \\    if ! printf '%s %s\n' "$fname" "$fhash" 2>/dev/null >>"$MANIFEST"; then stop "$TAKEN"; fi
     \\  done
     \\  if [ "$GOT_END" -ne 1 ]; then
     \\    cleanup_stage; printf 'RAVINE_ERR truncated_manifest\n'; exit 1
@@ -822,9 +827,16 @@ pub const install_script: []const u8 = script_head ++
     \\  say() { printf '%s\n' "$1" 2>/dev/null || { exec >/dev/null; printf '\n'; }; }
     \\  step() { say RAVINE_STEP; }
     \\  printf 'RAVINE_STREAM\n'
+    \\  if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
     \\  if ! tar -xf - -C "$STAGE"; then
-    \\    cleanup_stage; printf 'RAVINE_ERR tar_failed\n'; exit 1
+    \\    if [ ! -d "$STAGE" ]; then stop "$TAKEN"; fi
+    \\    stop tar_failed
     \\  fi
+    \\  # It has them all. An uninstall takes the directory by a rename too: only one of the two is made.
+    \\  READY="$LIB/.ready-$VER-$$"
+    \\  if [ -e "$READY" ] || ! mv "$STAGE" "$READY" 2>/dev/null; then stop "$TAKEN"; fi
+    \\  STAGE="$READY"
+    \\  MANIFEST="$STAGE/.manifest"
     \\  step
     \\  hash_of() {
     \\    if command -v sha256sum >/dev/null 2>&1; then
@@ -941,12 +953,17 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  REMOVED_SERVICE=0
     \\  REMOVED_BIN=0
     \\  REMOVED_LIB=0
-    \\  # An install that still finishes would put everything back: it has the lock from the moment its
-    \\  # files go in place, and a staging directory until then. None passes this one while it runs.
+    \\  # An install that has all its files would put everything back, nobody connected or not: it has the
+    \\  # lock from the moment they go in place, and a directory .ready- until then. None passes this one
+    \\  # while it runs. One that still waits for its files may wait for hours after its connection was
+    \\  # lost: its directory is taken, and it ends once it goes on. WAITING are those there now, not one
+    \\  # that comes later.
+    \\  WAITING=""
     \\  UNDER_WAY="An install is still finishing on this server, so nothing was removed. Try again in a few minutes."
     \\  NO_FLOCK="flock, of the package util-linux, is missing on this server or does not work, and only it tells whether an engine still uses the data. Nothing was removed. Install it, then run this again."
     \\  # Without that directory nothing is installed, and there is nowhere for the lock: an install that
-    \\  # comes meanwhile makes it, and is looked for before the engine is stopped and before each thing is removed.
+    \\  # comes meanwhile makes it. It is looked for before the engine is stopped, and before each thing
+    \\  # is removed.
     \\  alone() { if [ "$LOCKED" -eq 0 ] && [ -d "$HOME_CLEAN/.local/lib" ]; then stop "$UNDER_WAY"; fi; }
     \\  LOCKED=0
     \\  if [ -d "$HOME_CLEAN/.local/lib" ]; then
@@ -955,7 +972,10 @@ pub const uninstall_script: []const u8 = script_head ++
     \\    take_lock -n 2>/dev/null || HELD=$?
     \\    case "$HELD" in 0) ;; 1) stop "$UNDER_WAY" ;; *) stop "$NO_FLOCK" ;; esac
     \\    for left in "$LIB"/.staging-*; do
-    \\      if is_under_way "${left##*/}"; then stop "$UNDER_WAY"; fi
+    \\      if is_under_way "${left##*/}" .staging-; then WAITING="$WAITING ${left##*/}"; fi
+    \\    done
+    \\    for left in "$LIB"/.ready-*; do
+    \\      if is_under_way "${left##*/}" .ready-; then stop "$UNDER_WAY"; fi
     \\    done
     \\  fi
     \\  # An engine holds a lock on its data directory for as long as it runs, whoever started it. Leaves
@@ -1039,8 +1059,15 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  fi
     \\  alone
     \\  if [ -d "$LIB" ] && [ ! -L "$LIB" ] && [ "$LOCKED" -eq 1 ]; then
-    \\    clear_left .staging-
-    \\    clear_left .old-
+    \\    for name in $WAITING; do
+    \\      if on_route "/$name"; then continue; fi
+    \\      GONE="$LIB/.gone-${name#.staging-}"
+    \\      # One that has its files by now waits for the lock, and is whole once this ends.
+    \\      if [ -e "$GONE" ] || ! mv "$LIB/$name" "$GONE" 2>/dev/null; then continue; fi
+    \\      take_files "$GONE" || true
+    \\      REMOVED_LIB=1
+    \\    done
+    \\    for kind in .staging- .ready- .gone- .old-; do clear_left "$kind"; done
     \\    for entry in "$LIB"/*; do
     \\      if [ ! -d "$entry" ] || [ -L "$entry" ]; then continue; fi
     \\      if on_route "/${entry##*/}"; then continue; fi
@@ -1713,7 +1740,8 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     const keeps_bin = try route.passesFile(arena.allocator(), bin_z);
 
     // As the script does: held until this ends, so that no install puts everything back meanwhile.
-    var lock = try lockInstalls(gpa, home_clean, lib_z);
+    var waiting: std.ArrayList([]const u8) = .empty;
+    var lock = try lockInstalls(arena.allocator(), home_clean, lib_z, &waiting);
     defer lock.release();
 
     // Asked before the engine is stopped too: what cannot be told then stops nothing.
@@ -1756,14 +1784,19 @@ fn uninstallLocalWith(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
         }
     }
     try expectAlone(&lock, home_clean);
-    if (lock.fd >= 0 and try kindAt(lib_z) == .directory) res.removed_lib = try removePrograms(gpa, lib_z, lib_real, &route);
+    for (waiting.items) |name| {
+        if (try takeStage(arena.allocator(), lib_z, lib_real, &route, name)) res.removed_lib = true;
+    }
+    if (lock.fd >= 0 and try kindAt(lib_z) == .directory and try removePrograms(gpa, lib_z, lib_real, &route)) res.removed_lib = true;
     res.kept_data_dir = kept_data;
     return res;
 }
 
-/// Takes the lock of installs and uninstalls, unless an install is still finishing: one has the lock
-/// from the moment its files go in place, and a staging directory in `lib` until then.
-fn lockInstalls(gpa: std.mem.Allocator, home: []const u8, lib: [:0]const u8) UninstallError!sys.FileLock {
+/// Takes the lock of installs and uninstalls, unless an install that has all its files is still
+/// finishing: one has the lock from the moment they go in place, and a directory `.ready-` in `lib`
+/// until then. The directories of those that still wait for their files are added to `waiting`: see
+/// `takeStage`. All of it is `arena`'s.
+fn lockInstalls(arena: std.mem.Allocator, home: []const u8, lib: [:0]const u8, waiting: *std.ArrayList([]const u8)) UninstallError!sys.FileLock {
     var path_buf: sys.PathBuf = undefined;
     const parent = try sys.pathZ(&path_buf, "{s}/.local/lib", .{home});
     // Nothing is installed, and there is nowhere for the lock: see `expectAlone`.
@@ -1774,19 +1807,49 @@ fn lockInstalls(gpa: std.mem.Allocator, home: []const u8, lib: [:0]const u8) Uni
         error.LockFailed => error.WriteFailed,
     };
     errdefer lock.release();
-    const names = sys.listDir(gpa, lib) catch |err| return switch (err) {
+    const names = sys.listDir(arena, lib) catch |err| return switch (err) {
         error.NotFound => lock,
         error.OutOfMemory => error.OutOfMemory,
         error.NameTooLong => error.NameTooLong,
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => error.WriteFailed,
     };
-    defer sys.freeNames(gpa, names);
-    for (names) |name| {
-        if (!std.mem.startsWith(u8, name, ".staging-")) continue;
+    for ([_][]const u8{ ".staging-", ".ready-" }) |prefix| for (names) |name| {
+        if (!std.mem.startsWith(u8, name, prefix)) continue;
         const pid = leftBy(name) orelse continue;
-        if (!isGone(pid) and runsInstall(pid, name[".staging-".len..std.mem.lastIndexOfScalar(u8, name, '-').?])) return error.InstallRunning;
-    }
+        if (isGone(pid) or !runsInstall(pid, name[prefix.len..std.mem.lastIndexOfScalar(u8, name, '-').?])) continue;
+        if (std.mem.eql(u8, prefix, ".ready-")) return error.InstallRunning;
+        try waiting.append(arena, name);
+    };
     return lock;
+}
+
+/// Takes from an install that waits for its files the directory `name` of `lib` it puts them in: it
+/// may wait for hours after its connection was lost, and ends once it goes on and finds it gone. Taken
+/// by a rename, as an install that has its files makes one too: only one of the two is made. False
+/// when it has them by now: it waits for the lock, and is whole once this uninstall ends.
+fn takeStage(arena: std.mem.Allocator, lib: [:0]const u8, lib_real: []const u8, route: *const Route, name: []const u8) UninstallError!bool {
+    if (route.passes(try std.fmt.allocPrint(arena, "{s}/{s}", .{ lib_real, name }))) return false;
+    var from_buf: sys.PathBuf = undefined;
+    const from = try sys.pathZ(&from_buf, "{s}/{s}", .{ lib, name });
+    var to_buf: sys.PathBuf = undefined;
+    const to = try sys.pathZ(&to_buf, "{s}/.gone-{s}", .{ lib, name[".staging-".len..] });
+    if (try kindAt(from) != .directory or try kindAt(to) != null) return false;
+    sys.rename(from, to) catch |err| switch (err) {
+        error.WriteFailed => return false,
+    };
+    try takeFiles(to);
+    return true;
+}
+
+/// Removes from the directory `dir` every file an install puts in one of its own, and `dir` when
+/// nothing else is in it.
+fn takeFiles(dir: [:0]const u8) UninstallError!void {
+    for (install_files) |file| {
+        var file_buf: sys.PathBuf = undefined;
+        const at = try sys.pathZ(&file_buf, "{s}/{s}", .{ dir, file });
+        if (try kindAt(at) != .directory) try sys.unlink(at);
+    }
+    _ = removedEmpty(dir);
 }
 
 /// Fails when an install came since `lockInstalls` found no place for a lock: one makes that place.
@@ -1994,12 +2057,7 @@ fn removePrograms(gpa: std.mem.Allocator, lib: [:0]const u8, lib_real: []const u
                 continue;
             }
         }
-        for (install_files) |file| {
-            var file_buf: sys.PathBuf = undefined;
-            const at = try sys.pathZ(&file_buf, "{s}/{s}", .{ entry, file });
-            if (try kindAt(at) != .directory) try sys.unlink(at);
-        }
-        _ = removedEmpty(entry);
+        try takeFiles(entry);
         removed = true;
     }
     return (!route.passes(lib_real) and removedEmpty(lib)) or removed;
@@ -2013,10 +2071,10 @@ fn removedEmpty(path: [:0]const u8) bool {
     return true;
 }
 
-/// The process that left the directory `name`, when it is one an install names
-/// `.staging-<version>-<process>` or `.old-<version>-<process>`.
+/// The process that left the directory `name`, when it is one an install names with one of these
+/// words, its version and its process.
 fn leftBy(name: []const u8) ?c.pid_t {
-    const rest = for ([_][]const u8{ ".staging-", ".old-" }) |prefix| {
+    const rest = for ([_][]const u8{ ".staging-", ".ready-", ".gone-", ".old-" }) |prefix| {
         if (std.mem.startsWith(u8, name, prefix)) break name[prefix.len..];
     } else return null;
     const dash = std.mem.lastIndexOfScalar(u8, rest, '-') orelse return null;
@@ -3324,6 +3382,8 @@ test "what an install cut short left is removed by the next one and by an uninst
             .{ .name = ".staging-0.1.0-", .pid = gone, .goes = true },
             .{ .name = ".staging-1.0.0-rc.1-", .pid = gone, .file = null, .goes = true },
             .{ .name = ".old-0.2.0-", .pid = gone, .file = "vmlinux", .goes = true },
+            .{ .name = ".ready-0.2.0-", .pid = gone, .goes = true },
+            .{ .name = ".gone-0.2.0-", .pid = gone, .file = "vmlinux", .goes = true },
             // One that runs.
             .{ .name = ".staging-0.3.0-", .pid = c.getpid() },
             // A name of no version, or of no process.
@@ -3527,6 +3587,71 @@ test "an uninstall is refused while an install that was cut off still finishes, 
         try testing.expect(res.removed_service and res.removed_bin and res.removed_lib);
         for ([_][]const u8{ lib_path, bin_path, unit_path }) |path| try rig.expectNone(path);
     };
+}
+
+test "an install that still waits for its files holds no uninstall up, and leaves nothing once it goes on" {
+    // Its files stop before the first one, in the middle of one, or at the last bytes.
+    for ([_]enum { hashes, half, last }{ .hashes, .half, .last }) |stops| for ([_]bool{ true, false }) |over_ssh| {
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        // The stalled one's own upload, by hand: what it is sent waits in a file until `go` is there.
+        const upload =
+            \\cd '{0s}' || exit 1
+            \\(cd bundle && COPYFILE_DISABLE=1 tar -cf ../files.tar ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)
+            \\hash() {{ if [ -x /usr/bin/sha256sum ]; then /usr/bin/sha256sum "$1"; else /usr/bin/shasum -a 256 "$1"; fi | cut -d' ' -f1; }}
+            \\for f in ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux; do echo "$f $(hash bundle/$f)"; done > hashes
+            \\echo END >> hashes
+            \\n=$(wc -c < files.tar); case {1s} in half) n=1700 ;; last) n=$((n - 1)) ;; esac
+            \\hold() {{ echo held > held.log; while [ ! -e go ]; do sleep 0.05; done; }}
+            \\{{ cat script; sleep 0.5
+            \\  if [ {1s} = hashes ]; then hold; fi
+            \\  cat hashes; sleep 0.5
+            \\  if [ {1s} != hashes ]; then head -c $n files.tar; sleep 0.5; hold; tail -c +$((n + 1)) files.tar; else cat files.tar; fi
+            \\}} | HOME='{0s}/home' PATH='{0s}/bin:/usr/bin:/bin:/sbin' /bin/sh -s -- 0.2.0 > said 2>/dev/null
+            \\echo ended > ended.log
+            \\
+        ;
+        try testdir.writeFile(rig.td.path(), "script", install_script);
+        var text_buf: [2048]u8 = undefined;
+        var upload_buf: sys.PathBuf = undefined;
+        const program = try remote.writeTestExecutable(rig.bin, "upload", try std.fmt.bufPrint(&text_buf, "#!/bin/sh\n" ++ upload, .{ rig.td.path(), @tagName(stops) }), 0o755, &upload_buf);
+        const stalled = try proc.spawn(.{ .path = program, .argv = &[_:null]?[*:0]const u8{program.ptr}, .stdin = .dev_null, .stdout = .dev_null, .stderr = .dev_null });
+        defer _ = proc.wait(stalled);
+        defer testdir.writeFile(rig.td.path(), "go", "") catch {};
+        try waitForLog(&rig, "held.log", "held", 1);
+
+        // Another install goes through beside it, and an uninstall takes that one away.
+        var res = try rig.install(testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqual(InstallOutcome.ok, res.outcome);
+        var gone = (try uninstallOf(&rig, over_ssh, null)) orelse return error.TestUnexpectedResult;
+        defer gone.deinit(testing.allocator);
+        try testing.expect(gone.removed_service and gone.removed_bin and gone.removed_lib);
+
+        try testdir.writeFile(rig.td.path(), "go", "");
+        try waitForLog(&rig, "ended.log", "ended", 1);
+        const said = try rig.log("said");
+        defer testing.allocator.free(said);
+        try testing.expect(std.mem.indexOf(u8, said, "RAVINE_OK") == null);
+        try testing.expect(std.mem.indexOf(u8, said, "RAVINE_ERR an uninstall ran") != null);
+        for ([_][]const u8{ lib_path, bin_path, unit_path }) |path| try rig.expectNone(path);
+    };
+}
+
+test "a link an uninstall takes while an install looks at it is no file in its way" {
+    var rig: Rig = undefined;
+    try rig.make();
+    defer rig.remove();
+    var first = try rig.install(testing.allocator);
+    first.deinit(testing.allocator);
+    // The link goes as it is read, the first time.
+    try rig.program("readlink", "if [ \"$1\" = \"$HOME/{s}\" ] && [ ! -L '{s}/went' ]; then mv \"$1\" '{s}/went'; exit 1; fi\nexec /usr/bin/readlink \"$@\"\n", .{ bin_path, rig.td.path(), rig.td.path() });
+    var res = try rig.install(testing.allocator);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(InstallOutcome.ok, res.outcome);
+    var went_buf: sys.PathBuf = undefined;
+    _ = try sys.stat(try sys.pathZ(&went_buf, "{s}/went", .{rig.td.path()}));
 }
 
 test "an install that comes during an uninstall waits for its end, and is whole" {
