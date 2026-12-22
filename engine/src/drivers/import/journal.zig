@@ -163,13 +163,12 @@ fn writeStagedText(w: *std.Io.Writer, d: Digest, s: Staged) std.Io.Writer.Error!
     inline for (summary_fields) |f| try w.print("{s} {d}\n", .{ f, @field(s.summary, f) });
 }
 
-/// The most bytes the words of `writeWhy` take.
-pub const why_max = 8 * 1024;
-
-/// Leaves `text`, what the walk of operation `op` has to say, for whoever waits for the import.
-pub fn writeWhy(dir: [:0]const u8, op: u64, text: []const u8) Error!void {
+/// Leaves what the walk of operation `op` has to say for whoever waits for the import, which reads
+/// it with `import_notes.read`.
+pub fn writeNotes(dir: [:0]const u8, op: u64, notes: io.import_notes.Notes) Error!void {
     var nb: [64]u8 = undefined;
-    try sys.writeFileAtomic(dir, try name(&nb, op, "why"), text[0..@min(text.len, why_max)]);
+    var buf: [io.import_notes.max]u8 = undefined;
+    try sys.writeFileAtomic(dir, try name(&nb, op, "why"), notes.write(&buf));
 }
 
 /// Removes the journal files of every effect but `effect`, and what every walk had to say but that
@@ -229,8 +228,8 @@ test "a journal reads back what was written, and only for its own key and spec" 
     try testing.expect(try readStaged(testing.allocator, dir, key.effect, d) == null);
     // Other effects' files go; this one's stay.
     try writeSending(dir, 0xcd, d, .{ .nonce = 1, .attempts = 1 });
-    try writeWhy(dir, key.op, "said");
-    try writeWhy(dir, key.op + 1, "said");
+    try writeNotes(dir, key.op, .{ .words = "said" });
+    try writeNotes(dir, key.op + 1, .{ .words = "said" });
     try removeOthers(testing.allocator, dir, key.effect, key.op);
     try testing.expect(fixture.lexists(try tmp.path("imports/0000000000000003.why")) and !fixture.lexists(try tmp.path("imports/0000000000000004.why")));
     try removeOthers(testing.allocator, dir, key.effect, null);

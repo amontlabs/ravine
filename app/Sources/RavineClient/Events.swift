@@ -319,11 +319,19 @@ public enum FollowResult: Hashable, Sendable {
 
     private struct Events: Decodable {
         let events: [EventRecord]
+        /// The operations of the imports among them that copied a folder Git ignores.
+        let ignoredFoldersCopied: [UInt64]?
     }
 
-    /// `{"v":9,"events":[...]}`.
+    /// `{"v":9,"events":[...]}`, with `"ignored_folders_copied":[...]` when there is one.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
-        try RavineJSON.decode(Events.self, from: data).events
+        let told = try RavineJSON.decode(Events.self, from: data)
+        guard let ignored = told.ignoredFoldersCopied else { return told.events }
+        return told.events.map { record in
+            guard case .filesImported(var line) = record.event, ignored.contains(line.op) else { return record }
+            line.ignoredFolder = true
+            return EventRecord(seq: record.seq, endsInput: record.endsInput, event: .filesImported(line))
+        }
     }
 }
 

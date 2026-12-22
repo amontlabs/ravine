@@ -132,6 +132,8 @@ pub fn decideIn(patterns: []const Pattern, path: Spelled, spelling: Spelling, is
 
 /// Whether `p`, whose file is in the folder `base`, matches `rel`, whose last name is `name`.
 fn matchesWith(p: Pattern, base: []const u8, rel: []const u8, name: []const u8, is_dir: bool, fold: bool) bool {
+    // Patterns say nothing of their own folder, nor of one above it.
+    if (rel.len <= base.len) return false;
     if (p.dir_only and !is_dir) return false;
     if (p.basename) {
         return switch (p.kind) {
@@ -143,7 +145,7 @@ fn matchesWith(p: Pattern, base: []const u8, rel: []const u8, name: []const u8, 
     var text = p.text;
     if (text.len > 0 and text[0] == '/') text = text[1..];
     const target = if (base.len > 0) blk: {
-        if (rel.len < base.len + 1 or rel[base.len] != '/') return false;
+        if (rel[base.len] != '/') return false;
         if (!samePrefix(rel[0..base.len], base, fold)) return false;
         break :blk rel[base.len + 1 ..];
     } else rel;

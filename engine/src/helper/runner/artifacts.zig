@@ -358,9 +358,9 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/imports/<hex>.why",
         .kind = .internal_state,
-        .writer = "src/drivers/import/journal.zig (writeWhy), when the walk of the Mac stopped over one file, or went on without a folder above it",
-        .consumer = "src/command/calls.zig (importAndWait), which prints it beside what the record holds",
-        .purpose = "Which file of the Mac stopped an import, by its operation, or which folder it could not open, and why, in words",
+        .writer = "src/drivers/import/journal.zig (writeNotes), when the walk of the Mac stopped over one file, went on without a folder above it, or sent a folder Git ignores",
+        .consumer = "src/command/calls.zig (importAndWait), which prints it beside what the record holds, and src/client/c.zig (ravine_engine_follow), for the app",
+        .purpose = "What the walk of an import has to say, by its operation, in words: which file of the Mac stopped it, which folder it could not open, and that Git ignores the folder chosen",
     },
     .{
         .pattern = "computers/<id>/answers.log",

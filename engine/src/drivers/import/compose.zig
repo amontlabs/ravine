@@ -84,6 +84,13 @@ pub const Path = struct {
         try append(gpa, &p.composed, name);
     }
 
+    /// Takes the last name off, with the slash before it.
+    pub fn pop(p: *Path) void {
+        for ([_]*std.ArrayList(u8){ &p.written, &p.composed }) |text| {
+            text.shrinkRetainingCapacity(std.mem.lastIndexOfScalar(u8, text.items, '/') orelse 0);
+        }
+    }
+
     /// Adds the whole of `path`.
     pub fn pushPath(p: *Path, gpa: std.mem.Allocator, path: Spelled) error{OutOfMemory}!void {
         try p.written.appendSlice(gpa, path.written);

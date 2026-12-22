@@ -1466,6 +1466,34 @@ test "computers import and setup --import wait for the copy, and print what your
         try expectHolds(done_json.err, "\"warning\":\"folder_not_opened\",\"message\":\"Ravine could not open ");
         try manifest.expectLinesHold("computers", "import", done_json.out);
         try support.waitIdle(d);
+        // Git ignores the folder that was chosen: said after what was sent, before the rest.
+        for (0..64) |op| {
+            var name_buf: [32]u8 = undefined;
+            var notes_buf: [io.import_notes.max]u8 = undefined;
+            const notes: io.import_notes.Notes = .{ .ignored = true, .words = "Ravine could not open /src." };
+            try sys.writeFileAtomic(imports, try std.fmt.bufPrint(&name_buf, "{x:0>16}.why", .{op}), notes.write(&notes_buf));
+        }
+        const ignored = try runIn(d, &.{ "computers", "import", m, d, "--to", "build" }, .{});
+        defer ignored.deinit();
+        try ignored.expectCode(0);
+        try testing.expect(std.mem.endsWith(u8, ignored.out, "\nGit ignores this folder. It was copied because you chose it.\nRavine could not open /src.\n"));
+        try support.waitIdle(d);
+        const ignored_json = try runIn(d, &.{ "computers", "import", m, d, "--to", "build", "--json" }, .{});
+        defer ignored_json.deinit();
+        try ignored_json.expectCode(0);
+        try expectHolds(ignored_json.err, "\"warning\":\"ignored_folder_copied\",\"message\":\"Git ignores this folder. It was copied because you chose it.\"}\n");
+        try expectHolds(ignored_json.err, "\"warning\":\"folder_not_opened\",\"message\":\"Ravine could not open /src.\"}\n");
+        try manifest.expectLinesHold("computers", "import", ignored_json.out);
+        try support.waitIdle(d);
+        // Nothing was copied: only why is said.
+        mock.import_answer = .{ .failed = .source_unreadable };
+        const nothing = try runIn(d, &.{ "computers", "import", m, d, "--to", "build" }, .{});
+        defer nothing.deinit();
+        try nothing.expectCode(1);
+        try expectHolds(nothing.err, "Ravine could not open /src.\n");
+        try testing.expect(std.mem.indexOf(u8, nothing.err, "Git ignores this folder") == null);
+        mock.import_answer = null;
+        try support.waitIdle(d);
         for (0..64) |op| {
             var name_buf: [32]u8 = undefined;
             var why_buf: sys.PathBuf = undefined;

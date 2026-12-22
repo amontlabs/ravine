@@ -1158,6 +1158,80 @@ test "files imported: a repository's files are where Git takes its configs to sa
     try expectStopped(linked, home, &.{ "main/.git/config says", "start at " });
 }
 
+test "files imported: a chosen folder that Git ignores is sent, and the plan says so" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/mine\n");
+    _ = try tmp.writeFile("home/mine", "global/\n");
+    const T = struct {
+        /// The patterns at the top, in the folder between, and in the one chosen.
+        top: []const u8 = "",
+        between: []const u8 = "",
+        inside: []const u8 = "",
+        info: []const u8 = "",
+        chosen: []const u8 = "between/secrets",
+        ignored: bool,
+        /// Whether the file in it stays on the Mac by the patterns that apply inside.
+        left: bool = false,
+        own: bool = false,
+        include_ignored: bool = false,
+    };
+    const cases = [_]T{
+        .{ .top = "secrets/\n", .ignored = true },
+        .{ .top = "/between/secrets/\n", .inside = "!*\n", .ignored = true },
+        .{ .top = "secrets/\n", .inside = "file\n", .ignored = true, .left = true },
+        .{ .between = "secrets\n", .ignored = true },
+        .{ .info = "/between/secrets\n", .ignored = true },
+        .{ .chosen = "between/global", .ignored = true },
+        // With a folder above it, which no pattern below brings back.
+        .{ .top = "/between/\n", .between = "!secrets/\n", .ignored = true },
+        .{ .top = "secrets/\n", .chosen = "between/SECRETS", .ignored = foldsCase(home) },
+        .{ .top = "other/\n", .ignored = false },
+        .{ .top = "secrets/\n", .between = "!secrets/\n", .ignored = false },
+        .{ .top = "secrets/*\n", .ignored = false },
+        .{ .top = "between/secrets/*\n", .ignored = false, .left = true },
+        // The patterns of a folder say nothing of the folder itself, nor of one above it.
+        .{ .between = "between\n", .inside = "secrets\n", .ignored = false },
+        // A repository of its own is not asked what the one around it ignores.
+        .{ .top = "secrets/\n", .own = true, .ignored = false },
+        // Asked for whole, there is nothing to say.
+        .{ .top = "secrets/\n", .include_ignored = true, .ignored = false },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const rel = try std.fmt.allocPrint(a, "r{d}", .{i});
+        const top = try tmp.mkdir(rel);
+        try fixture.expectRun(&.{ "git", "init", "-q", top });
+        const chosen = try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, case.chosen });
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/between", .{rel}));
+        const source = try tmp.mkdir(chosen);
+        if (case.own) try fixture.expectRun(&.{ "git", "init", "-q", source });
+        for ([_][3][]const u8{
+            .{ rel, ".gitignore", case.top },       .{ try std.fmt.allocPrint(a, "{s}/between", .{rel}), ".gitignore", case.between },
+            .{ chosen, ".gitignore", case.inside }, .{ rel, ".git/info/exclude", case.info },
+            .{ chosen, "file", "ID-1." },
+        }) |file| if (file[2].len > 0) {
+            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ file[0], file[1] }), file[2]);
+        };
+        if (!case.own and !case.include_ignored) try testing.expectEqual(case.ignored, try gitIgnoresFor(home, top, case.chosen));
+        const opts: walk.Options = .{ .home = home, .include_ignored = case.include_ignored };
+        var root = try walk.Root.open(testing.allocator, source, &opts);
+        defer root.close();
+        try testing.expectEqual(case.ignored, (try walk.plan(testing.allocator, &root, &opts)).ignored);
+        var walked = try walkTo(source, &opts);
+        defer walked.deinit();
+        try testing.expectEqual(!case.left, walked.holds("ID-1."));
+    }
+    // In no repository Git ignores nothing, whatever the person's own file says.
+    const alone = try tmp.mkdir("global");
+    const opts: walk.Options = .{ .home = home };
+    var root = try walk.Root.open(testing.allocator, alone, &opts);
+    defer root.close();
+    try testing.expect(!(try walk.plan(testing.allocator, &root, &opts)).ignored);
+}
+
 test "files imported: a condition on where a repository is may hold through a link" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();

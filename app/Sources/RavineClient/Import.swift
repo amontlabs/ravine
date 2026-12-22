@@ -114,12 +114,21 @@ public struct FilesImported: Hashable, Sendable, Decodable {
     public let outcome: OperationOutcome
     /// What your Mac sent and left behind; nil when no walk ran.
     public let summary: ImportSummary?
+    /// Whether Git ignores the folder that was copied: it was sent because it was chosen. The
+    /// library says it beside the events (`FollowResult.decodeEvents`), and only of an engine on
+    /// this Mac.
+    public internal(set) var ignoredFolder = false
 
-    public init(computer: UInt64, op: UInt64, spec: ImportSpec, outcome: OperationOutcome, summary: ImportSummary?) {
+    private enum CodingKeys: String, CodingKey { case computer, op, spec, outcome, summary }
+
+    public init(
+        computer: UInt64, op: UInt64, spec: ImportSpec, outcome: OperationOutcome, summary: ImportSummary?, ignoredFolder: Bool = false
+    ) {
         self.computer = computer
         self.op = op
         self.spec = spec
         self.outcome = outcome
         self.summary = summary
+        self.ignoredFolder = ignoredFolder
     }
 }

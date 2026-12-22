@@ -20,6 +20,7 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const client_mod = @import("client");
+const eventCase = client_mod.eventCase;
 const extensions = @import("extensions");
 const table = @import("table.zig");
 const parse = @import("parse.zig");
@@ -2140,12 +2141,6 @@ fn pollNext(s: *const Session, f: *Follower, wait_ms: u64, tries: *u32) RunError
     return .{ .update = update };
 }
 
-/// Extracts the payload pointer of `event` when its active tag is `name`, or null otherwise.
-fn eventCase(comptime name: []const u8, event: *const api.Event) ?*const @FieldType(api.Event, name) {
-    if (!std.mem.eql(u8, @tagName(api.tagOf(api.Event, event)), name)) return null;
-    return api.constCaseOf(api.Event, name, event);
-}
-
 /// Waits on `f`, opened before the operation `op` was asked, until `op` ends.
 fn operationEnded(s: *Session, f: *Follower, op: api.OperationId) RunError!Ended {
     var tries: u32 = 0;
@@ -2239,11 +2234,11 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
                 switch (line.outcome) {
                     .done => {
                         if (!s.json) try text.writeImported(world.out, line);
-                        try sayWhy(s, line, world.out, "folder_not_opened");
+                        try sayNotes(s, line, world.out, "folder_not_opened");
                         return null;
                     },
                     .failed => |code| {
-                        if (std.mem.eql(u8, @tagName(code), @tagName(api.ErrorCode.source_unreadable))) try sayWhy(s, line, world.err, "import_stopped");
+                        if (std.mem.eql(u8, @tagName(code), @tagName(api.ErrorCode.source_unreadable))) try sayNotes(s, line, world.err, "import_stopped");
                         return .{ .import_failed = line.* };
                     },
                 }
@@ -2258,22 +2253,21 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     }
 }
 
-/// Says on `out` which file of this machine stopped the import `line` tells of, or which folder it
-/// went on without, and why, when the driver left it in the computer's folder
-/// (`drivers/import/journal.zig`): the record holds only how the import ended. An engine that
-/// leaves nothing, as an older one, has nothing said for it. With `--json` it is a notice of the
-/// name `notice`, on standard error.
-fn sayWhy(s: *Session, line: *const api.FilesImported, out: *std.Io.Writer, notice: []const u8) RunError!void {
-    const world = s.world;
-    var buf: sys.PathBuf = undefined;
-    const path = sys.pathZ(&buf, "{s}/computers/c-{x:0>16}/imports/{x:0>16}.why", .{ s.data, @backingInt(line.computer), @backingInt(line.op) }) catch return;
-    const why = sys.readFileAlloc(world.gpa, path, 8 * 1024) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed, error.TooLarge => return,
-    };
-    defer world.gpa.free(why);
-    if (s.json) return jsonl.noticeLine(world.err, notice, why);
-    try io.printable.writeEscaped(out, why);
+/// Says on `out` what the driver left of the import `line` tells of (`io.import_notes`): that Git
+/// ignores the folder that was copied, then which folder it went on without, or which file of this
+/// machine stopped it, and why. The record holds only how the import ended. An engine that leaves
+/// nothing, as an older one, has nothing said for it. With `--json` each is a notice on standard
+/// error, the last of the name `notice`.
+fn sayNotes(s: *Session, line: *const api.FilesImported, out: *std.Io.Writer, notice: []const u8) RunError!void {
+    const kept = (try io.import_notes.read(s.world.gpa, s.data, line)) orelse return;
+    defer kept.deinit(s.world.gpa);
+    if (kept.notes.ignored) try sayNote(s, out, "ignored_folder_copied", io.import_notes.folder_ignored);
+    if (kept.notes.words.len > 0) try sayNote(s, out, notice, kept.notes.words);
+}
+
+fn sayNote(s: *Session, out: *std.Io.Writer, notice: []const u8, words: []const u8) RunError!void {
+    if (s.json) return jsonl.noticeLine(s.world.err, notice, words);
+    try io.printable.writeEscaped(out, words);
     try out.writeByte('\n');
 }
 

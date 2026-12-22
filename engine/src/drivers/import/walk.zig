@@ -1979,8 +1979,9 @@ const Resolver = struct {
 
 const Mode = enum { plan, stream };
 
-/// What the plan found: what the stream will send at most.
-pub const Plan = struct { entries: u64, bytes: u64, summary: Summary };
+/// What the plan found: what the stream will send at most, and whether Git ignores the folder that
+/// was chosen, itself or with one above it: it is sent all the same.
+pub const Plan = struct { entries: u64, bytes: u64, summary: Summary, ignored: bool };
 
 const Walker = struct {
     gpa: std.mem.Allocator,
@@ -1990,6 +1991,8 @@ const Walker = struct {
     out: ?*Writer,
     summary: Summary = .{},
     entries: u64 = 0,
+    /// `Plan.ignored`.
+    chosen_ignored: bool = false,
     /// Where the stream says how far it went.
     progress: ?*Progress = null,
     /// `item/...`: the path in the archive.
@@ -2035,10 +2038,26 @@ const Walker = struct {
     fn ignored(w: *Walker, is_dir: bool) Error!bool {
         var each = w.scope;
         while (each) |scope| : (each = scope.around) {
+            // A repository is asked only of what is in it.
+            if (w.full.length().written <= scope.top.written) continue;
             if (try w.ignoredSpelled(scope, .written, is_dir)) return true;
             if (!w.full.below(scope.top).isOne() and try w.ignoredSpelled(scope, .composed, is_dir)) return true;
         }
         return false;
+    }
+
+    /// Whether Git ignores the folder that was chosen, `full` being its path: itself, or with one
+    /// above it, since Git looks into no folder it ignores. One that is a repository of its own is
+    /// for Git no part of the one around it, and Git's own folder is nothing it ignores.
+    fn isChosenIgnored(w: *Walker) Error!bool {
+        if (w.opts.include_ignored or w.root.place.dot_git or w.full.length().written == 0) return false;
+        if (try topOf(w.gpa, w.root.fd, w.opts)) |plain| if (plain) return false;
+        const answer = while (w.full.length().written > 0) : (w.full.pop()) {
+            if (try w.ignored(true)) break true;
+        } else false;
+        w.full.shrinkTo(.{});
+        try w.full.pushPath(w.gpa, w.root.prefix.below(.{}));
+        return answer;
     }
 
     fn ignoredSpelled(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool) Error!bool {
@@ -2106,6 +2125,10 @@ const Walker = struct {
         defer w.scope = null;
         switch (root.meta.kind) {
             .directory => {
+                switch (w.mode) {
+                    .plan => w.chosen_ignored = try w.isChosenIgnored(),
+                    .stream => {},
+                }
                 try w.count(0);
                 w.summary.dirs += 1;
                 try w.header(.{ .path = "item", .kind = .directory, .mode = root.meta.mode, .mtime = mtimeOf(root.meta) });
@@ -2374,7 +2397,7 @@ pub fn plan(gpa: std.mem.Allocator, root: *const Root, opts: *const Options) Err
     var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .plan, .out = null, .set = ignore.Set.init(gpa) };
     defer w.deinit();
     try w.run();
-    return .{ .entries = w.entries, .bytes = w.summary.bytes, .summary = w.summary };
+    return .{ .entries = w.entries, .bytes = w.summary.bytes, .summary = w.summary, .ignored = w.chosen_ignored };
 }
 
 /// How far a stream went: whether every entry was written, and what they were.
