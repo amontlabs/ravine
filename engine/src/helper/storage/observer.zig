@@ -1900,8 +1900,8 @@ pub const Observer = struct {
             return;
         };
         const size = self.geo.inode_size;
-        // A directory the names hold is looked at whatever the old copy says: after changes
-        // missed, that copy may be older than they are.
+        // A directory the names hold is looked at whatever the old copy says: they may have it from an
+        // entry that calls it one.
         for (0..block_size / size) |i| {
             if (!self.names.isDir(first + @as(u32, @intCast(i)))) continue;
             const n = ext4.Inode.parse(new[i * size ..][0..size]) catch continue;
