@@ -21,9 +21,3 @@ export function entryPath(path) {
   if (!match) return null;
   return { id: match[2], part: match[1] ?? null, kind: decision ? 'decision' : 'feature', notes: match[3] === 'md', dir: path.slice(0, path.lastIndexOf('/') + 1) };
 }
-
-/** The pathspecs (relative to the top of the repository) that hold every path `entryPath` accepts. */
-export const PATHSPECS = Object.freeze([
-  'plan/decisions/*.json', 'plan/*/decisions/*.json', 'plan/*/features/*.json',
-  'plan/decisions/*.md', 'plan/*/decisions/*.md', 'plan/*/features/*.md',
-].map((spec) => `:(top,glob)${spec}`));
