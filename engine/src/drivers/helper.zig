@@ -1733,10 +1733,31 @@ pub const HelperDriver = struct {
         }
     }
 
+    /// Hands the sink the exit of helper `gen` of computer `id`, which the driver ended for an
+    /// effect that then failed. The core puts the computer back where it was before such an
+    /// effect, running, and nothing watches the helper any more to say otherwise.
+    fn sayStopped(self: *HelperDriver, id: u64, gen: u32) void {
+        const sink = self.sink orelse return;
+        sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
+            // An exit always has its place.
+            error.Full => self.dropEvent(),
+        };
+    }
+
     fn stopComputer(self: *HelperDriver, client: *control.Client, id: u64, effect: core.ids.EffectId) Stopping!Outcome {
         const m = self.stripe(id);
         m.lock();
         defer m.unlock();
+        const was = self.watching(id);
+        const outcome = try self.stopLocked(client, id, effect);
+        switch (outcome) {
+            .failed => if (was) |gen| self.sayStopped(id, gen),
+            .ok, .gave_up => {},
+        }
+        return outcome;
+    }
+
+    fn stopLocked(self: *HelperDriver, client: *control.Client, id: u64, effect: core.ids.EffectId) Stopping!Outcome {
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,
@@ -2051,6 +2072,18 @@ pub const HelperDriver = struct {
         const m = self.stripe(id);
         m.lock();
         defer m.unlock();
+        const was = self.watching(id);
+        const outcome = try self.restoreLocked(client, job, e);
+        switch (outcome) {
+            // Its helper was stopped first, whatever failed after.
+            .failed => if (was) |gen| self.sayStopped(id, gen),
+            .ok, .gave_up => {},
+        }
+        return outcome;
+    }
+
+    fn restoreLocked(self: *HelperDriver, client: *control.Client, job: *Job, e: core.effects.RestoreCheckpoint) Stopping!Outcome {
+        const id: u64 = @backingInt(e.computer);
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,

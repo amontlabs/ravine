@@ -3613,3 +3613,44 @@ test "a narrowing that fails ends gvproxy each time, for a helper that outlived 
         try testing.expect(f.isUp());
     }
 }
+
+test "a restore that fails once it stopped the computer says the computer stopped, before it says it failed" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 3, .policy_epoch = 1 } }));
+    b.sink.setLive(&.{cid(1)});
+    b.computerRow(0).state = .restoring;
+    try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
+    var row = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } });
+    row.op = @fromBackingInt(70);
+    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.runRow(&row));
+    try testing.expect(!f.isUp());
+    try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
+}
+
+test "a stop that ended the helper and could not write its lease says the computer stopped" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 3, .policy_epoch = 1 } }));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    try sys.chmod(dir, 0o500);
+    defer sys.chmod(dir, 0o700) catch |err| switch (err) {
+        else => {},
+    };
+    b.sink.setLive(&.{cid(1)});
+    try testing.expectEqual(failed, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
+}
