@@ -477,15 +477,8 @@ public final class FleetStore {
         }
     }
 
-    /// The transport each registered host gets in the app: an SSH relay whose socket is under
-    /// `{data}/r/<host>`, short enough for a Unix socket's path.
-    public static func sshTransports(dataDirectory: String) -> TransportFactory {
-        { entry in
-            SSHRelayTransport(
-                endpoint: entry.endpoint,
-                relayDirectory: (dataDirectory as NSString).appendingPathComponent("r/\(entry.name)"))
-        }
-    }
+    /// The transport each registered host gets in the app: one `ssh` per connection.
+    public static let sshTransports: TransportFactory = { SSHRelayTransport(endpoint: $0.endpoint) }
 
     /// A store of its own for a remote host: no tracer (the trace follows this Mac's store) and no
     /// base image status, which is read from this Mac's data directory.

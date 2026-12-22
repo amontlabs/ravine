@@ -284,32 +284,13 @@ final class FleetHarness {
     // The SSH relay
     // -----------------------------------------------------------------------------------------
 
-    @Test func theRelayForwardsOneSocketAndSshReadsTheTargetAsOneWord() {
-        let args = SSHRelayCommand.relayArguments(
-            target: "me@devbox", localSocket: "/d/r/devbox/run/engine.sock",
-            remoteSocket: "/home/me/.local/share/ravine/run/engine.sock")
-        #expect(Array(args.suffix(2)) == ["--", "me@devbox"])
-        #expect(args.contains("BatchMode=yes"))
-        #expect(args.contains("ExitOnForwardFailure=yes"))
-        #expect(args.contains("-N"))
-        let forward = args.firstIndex(of: "-L").map { args[$0 + 1] }
-        #expect(forward == "/d/r/devbox/run/engine.sock:/home/me/.local/share/ravine/run/engine.sock")
-        // No port is forwarded: only the engine's Unix socket (`reaching-a-host`).
-        #expect(!args.contains("-R") && !args.contains("-D"))
-
-        let probe = SSHRelayCommand.probeArguments(target: "devbox")
-        #expect(probe[probe.count - 3] == "--" && probe[probe.count - 2] == "devbox")
-
-        #expect(SSHRelayCommand.parseProbe("Linux\n/home/me/.local/share/ravine\n")! == (.linux, "/home/me/.local/share/ravine"))
-        #expect(SSHRelayCommand.parseProbe("Darwin\n/Users/me/Library/Application Support/Ravine\n")?.platform == .mac)
-        #expect(SSHRelayCommand.parseProbe("Linux\n~/x\n") == nil)
-        #expect(SSHRelayCommand.parseProbe("Linux\n") == nil)
-    }
-
     @Test func aRelayRefusesATargetSshWouldReadAsAnOption() {
         let transport = SSHRelayTransport(
-            endpoint: SSHEndpoint(sshTarget: "-oProxyCommand=touch /tmp/x"), relayDirectory: "/nonexistent/r/x",
-            sshPath: "/usr/bin/false")
+            endpoint: SSHEndpoint(sshTarget: "-oProxyCommand=touch /tmp/x"),
+            native: { _ throws(RavineError) -> any RavineClientProtocol in
+                Issue.record("ssh was given the target")
+                throw .failed(.engineUnreachable, message: "")
+            })
         #expect(throws: RavineError.failed(.invalidArgument, message: "ssh target")) { _ = try transport.open() }
         #expect(SSHEndpoint.validTarget("user@devbox.tail1234.ts.net"))
         #expect(!SSHEndpoint.validTarget("fe80::1"))
@@ -803,7 +784,6 @@ final class FleetHarness {
         let fakeEngine = FakeEngine()
         let transport = SSHRelayTransport(
             endpoint: SSHEndpoint(sshTarget: "me@mini"),
-            relayDirectory: folder.appendingPathComponent("r/mini").path,
             native: { _ throws(RavineError) -> any RavineClientProtocol in try fakeEngine.connect() },
             sshPath: fakeSsh.path)
         _ = try transport.open()
