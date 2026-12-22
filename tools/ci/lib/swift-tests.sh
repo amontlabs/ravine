@@ -477,10 +477,8 @@ swift_tests() {
         done <<< "$e2e_spec"
         [ "${#shard_exps[@]}" -ge 2 ] || return 1
         e2e_sharded=1
-        e2e_expected_total=0
-        for s_exp in "${shard_exps[@]}"; do
-          e2e_expected_total=$((e2e_expected_total + s_exp))
-        done
+        # Counted from the discovered ids, not the shard counts, so a plan that leaves one out shows.
+        e2e_expected_total=$(printf '%s\n' "$1" | grep -c .)
       }
 
       launch_per_target_job() {
@@ -1154,6 +1152,19 @@ EOF
         echo "swift-tests.sh: Layout A reported total '$v_cnt', expected '10'" >&2
         status=1
       fi
+    fi
+
+    # A shard plan that leaves a discovered test out MUST fail closed. Each shard then runs all it
+    # was given, so only the total over the shards shows it.
+    rm -f "$calls_file" "$verdict_file"
+    if (
+      swift_test_shard_filters() {
+        printf '1\t%s\n' '^(RavineE2ETests\.S/e1\(\))(/|$)' '^(RavineE2ETests\.S/e2\(\))(/|$)'
+      }
+      run_mock_swift_tests 6
+    ) >"$log" 2>&1 || ! grep -q 'shard total mismatch' "$log"; then
+      echo "swift-tests.sh: Layout A did not catch a shard plan that leaves an E2E test out" >&2
+      status=1
     fi
 
     # Layout A boundary (cpus=5): stays single-wave parallel (overlap proved via barrier).
