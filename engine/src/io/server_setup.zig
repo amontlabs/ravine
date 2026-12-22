@@ -387,8 +387,8 @@ pub const InstallOutcome = enum {
     hash_mismatch,
     service_start_failed,
     unreachable_host,
-    /// The server had all the files and did not say how it ended: it may still be finishing, or be
-    /// done.
+    /// The server had all the files, or was putting back what ran before, and did not say how it
+    /// ended: it may still be finishing, or be done.
     unfinished,
     failed,
 };
@@ -420,6 +420,40 @@ pub const Reason = enum {
     still_starting,
     /// See `InstallOutcome.unfinished`.
     unfinished,
+    /// The server stopped answering while what ran before this install, or before one that was cut,
+    /// was put back.
+    putting_back,
+
+    /// What is said of it when nothing more is known. The script says these words too, or a sentence
+    /// of its own that names the releases, and that one can be lost on its way.
+    pub fn sentence(self: Reason) []const u8 {
+        return switch (self) {
+            .newer_installed => "This server runs a newer Ravine than this machine, so nothing was installed. Update Ravine on this Mac.",
+            .engine_unknown => "Which release ravine-engine.service starts on this server could not be read, so nothing was installed.",
+            .changed_meanwhile => "Another Mac changed Ravine on this server while the files were sent, so nothing was installed. Run this again.",
+            .busy => "Another install or uninstall is still finishing on this server. Nothing was changed. Try again in a few minutes.",
+            .no_flock => "The program flock, of the package util-linux, is missing on this server or does not work, and only it keeps two installs apart. Nothing was installed. Install it, then run this again.",
+            .no_systemd => "The systemd of this user (systemctl --user) does not answer on this server, so Ravine could not start its engine. Nothing was installed. Sign in to the server as this user so that systemctl --user status answers, then run this again.",
+            .wrong_files => "The files sent are not those of this release, or do not run on this server. Nothing was installed.",
+            .went_back => "Ravine did not start on this server, so what ran before runs there again.",
+            .none_runs => "Ravine did not start on this server, and no other release runs there now. The computers and their data are kept.",
+            .still_starting => "Ravine is on this server and its engine started, but it does not answer yet. Check again in a few minutes.",
+            .unfinished => unfinished_detail,
+            .putting_back => "The server stopped answering while what ran there before was being put back, after an install that did not start or was cut. This server goes on with it. Check it again in a few minutes.",
+        };
+    }
+
+    /// The branches of a shell's `case` that leave in SAID the sentence of each.
+    const branches: []const u8 = blk: {
+        @setEvalBranchQuota(20_000);
+        var text: []const u8 = "";
+        for (std.enums.values(Reason)) |reason| {
+            // Else the shell would read more in it than words.
+            if (std.mem.indexOfAny(u8, reason.sentence(), "\"$`\\") != null) @compileError(@tagName(reason));
+            text = text ++ "      " ++ @tagName(reason) ++ ") SAID=\"" ++ reason.sentence() ++ "\" ;;\n";
+        }
+        break :blk text;
+    };
 };
 
 pub const InstallError = error{
@@ -866,10 +900,16 @@ const script_head: []const u8 =
     \\  }
     \\  # What it starts does not keep the lock.
     \\  service() { systemctl --user "$@" 9>&-; }
-    \\  # Stops for the reason named $1, which the sentence $2 says.
+    \\  # Stops for the reason named $1, which the sentence $2 says, or without one its own.
     \\  refuse() {
     \\    printf 'RAVINE_WHY %s\n' "$1"
-    \\    stop "$2"
+    \\    SAID="${2:-}"
+    \\    if [ -n "$SAID" ]; then stop "$SAID"; fi
+    \\    case "$1" in
+    \\
+++ Reason.branches ++
+    \\    esac
+    \\    stop "$SAID"
     \\  }
     \\  # Whether the link $1 leads into the programs' directory, with no `..` that leaves it.
     \\  leads_in() {
@@ -1125,6 +1165,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    WENT=none
     \\    if [ ! -e "$KEPT/unit" ] && [ ! -L "$KEPT/unit" ]; then return 0; fi
     \\    WENT=cut
+    \\    say RAVINE_BACK
     \\    place unit link || return 0
     \\    start_engine "$1"
     \\    if [ "$STATE" != ended ]; then
@@ -1167,11 +1208,11 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  if [ -z "$VER" ]; then stop missing_args; fi
     \\  # What an install cannot do without is asked for before it makes anything.
     \\  no_flock() {
-    \\    refuse no_flock "flock, of the package util-linux, is missing on this server or does not work, and only it keeps two installs apart. Nothing was installed. Install it, then run this again."
+    \\    refuse no_flock
     \\  }
     \\  if ! command -v flock >/dev/null 2>&1; then no_flock; fi
     \\  if [ -z "$(service show -p ActiveState ravine-engine.service 2>/dev/null)" ]; then
-    \\    refuse no_systemd "systemctl --user does not answer on this server, so Ravine could not start its engine. Nothing was installed. Sign in to the server as this user so that systemctl --user status answers, then run this again."
+    \\    refuse no_systemd
     \\  fi
     \\  LIB_EXISTED=0
     \\  if [ -d "$LIB" ]; then LIB_EXISTED=1; fi
@@ -1318,7 +1359,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  take_lock -w 240 2>/dev/null || HELD=$?
     \\  case "$HELD" in
     \\    0) ;;
-    \\    1) refuse busy "Another install or uninstall is still finishing on this server. Nothing was changed. Try again in a few minutes." ;;
+    \\    1) refuse busy ;;
     \\    *) no_flock ;;
     \\  esac
     \\  step
@@ -1336,7 +1377,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  if [ "$CHANGED" = yes ]; then
     \\    # An uninstall may have left the programs' directory to this install alone.
     \\    LIB_EXISTED=0
-    \\    refuse changed_meanwhile "Another Mac changed Ravine on this server while the files were sent, so nothing was installed. Run this again."
+    \\    refuse changed_meanwhile
     \\  fi
     \\  step
     \\  check_bin_target
@@ -1505,7 +1546,7 @@ pub const uninstall_script: []const u8 = script_head ++
     \\  # that comes later.
     \\  WAITING=""
     \\  UNDER_WAY="An install is still finishing on this server, so nothing was removed. Try again in a few minutes."
-    \\  NO_FLOCK="flock, of the package util-linux, is missing on this server or does not work, and only it tells whether an engine still uses the data. Nothing was removed. Install it, then run this again."
+    \\  NO_FLOCK="The program flock, of the package util-linux, is missing on this server or does not work, and only it tells whether an engine still uses the data. Nothing was removed. Install it, then run this again."
     \\  # Without that directory nothing is installed, and there is nowhere for the lock: an install that
     \\  # comes meanwhile makes it. It is looked for before the engine is stopped, and before each thing
     \\  # is removed.
@@ -1989,6 +2030,8 @@ const Push = struct {
     /// When the step under way is waited for no longer.
     deadline: socket.Deadline = .{ .end_ns = 0 },
     reader: LineReader = .{},
+    /// The server waits for the files.
+    ready: bool = false,
     /// The files are being sent: each part the server takes renews the time it has.
     sending: bool = false,
     /// The session took no more: nothing else is sent, and what it says is still read.
@@ -1998,6 +2041,8 @@ const Push = struct {
     said_ok: bool = false,
     steps_left: usize = steps_max,
     said_service_failed: bool = false,
+    /// What ran before is being put back, or an install that was cut is settled, which can come to that.
+    putting_back: bool = false,
     /// The server runs this release already, by an engine that answers: nothing was installed.
     there: bool = false,
     reason: ?Reason = null,
@@ -2026,7 +2071,8 @@ const Push = struct {
         const limits = self.opts.limits;
         self.within(limits.ready_ms orelse (@as(u32, self.opts.connect_timeout_s) + 20) * 1000);
         self.send(install_script);
-        if (try self.reaches("RAVINE_READY")) {
+        self.ready = try self.reaches("RAVINE_READY");
+        if (self.ready) {
             if (self.settledBySight()) {
                 // The script ends as nothing comes, and what it says of that is of no use.
                 _ = c.shutdown(self.fd, c.SHUT.WR);
@@ -2151,12 +2197,15 @@ const Push = struct {
         if (std.mem.eql(u8, line, "RAVINE_PHASE service")) return self.report(.service, 0, 1);
         if (std.mem.eql(u8, line, "RAVINE_SERVICE_FAILED")) self.said_service_failed = true;
         if (std.mem.eql(u8, line, "RAVINE_OK")) self.said_ok = true;
+        // The script takes no step before it is ready but to settle an install that was cut.
+        if (std.mem.eql(u8, line, "RAVINE_BACK") or (!self.ready and std.mem.eql(u8, line, "RAVINE_STEP"))) self.putting_back = true;
+        if (std.mem.startsWith(u8, line, "RAVINE_SEEN ")) self.putting_back = false;
         const why_prefix = "RAVINE_WHY ";
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
                 .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting => self.reason = reason,
                 // This machine finds these, and not the script.
-                .newer_installed, .engine_unknown, .unfinished => {},
+                .newer_installed, .engine_unknown, .unfinished, .putting_back => {},
             };
         }
         const mismatch_prefix = "RAVINE_HASH_MISMATCH ";
@@ -2238,7 +2287,7 @@ const Push = struct {
             .hash_mismatch
         else if (self.said_ok)
             .ok
-        else if (self.sent_all and self.detail == null and (code == null or code == 255))
+        else if ((self.sent_all or self.putting_back) and self.detail == null and (code == null or code == 255))
             .unfinished
         else if (code == 255)
             .unreachable_host
@@ -2279,21 +2328,29 @@ const Push = struct {
                         res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
                         return res;
                     },
-                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting, .unfinished => {},
+                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .went_back, .none_runs, .still_starting, .unfinished, .putting_back => {},
                 };
                 res.detail = handOver(&self.detail);
-                if (res.detail == null and self.reader.timed_out) res.detail = try self.gpa.dupe(u8, timed_out_detail);
+                if (res.detail == null) {
+                    if (self.reason) |reason| {
+                        res.detail = try self.gpa.dupe(u8, reason.sentence());
+                    } else if (self.reader.timed_out) res.detail = try self.gpa.dupe(u8, timed_out_detail);
+                }
                 return res;
             },
             .unfinished => {
-                res.reason = .unfinished;
-                res.detail = try self.gpa.dupe(u8, unfinished_detail);
+                const reason: Reason = if (self.putting_back) .putting_back else .unfinished;
+                res.reason = reason;
+                res.detail = try self.gpa.dupe(u8, reason.sentence());
                 return res;
             },
         }
         if (self.home) |home| res.remote_ravine_path = try std.fmt.allocPrint(self.gpa, "{s}/.local/bin/ravine", .{std.mem.trimEnd(u8, home, "/")});
         res.remote_data_dir = handOver(&self.data);
         res.detail = handOver(&self.detail);
+        if (res.detail == null) if (res.reason) |reason| {
+            res.detail = try self.gpa.dupe(u8, reason.sentence());
+        };
         return res;
     }
 };
@@ -4038,9 +4095,9 @@ test "a server that has the release already is reached by the `ravine` of the en
 test "an install refuses before it changes anything" {
     const gpa = testing.allocator;
     for ([_]struct { without: enum { flock, lock, systemd, release, program }, reason: Reason, says: []const u8 }{
-        .{ .without = .flock, .reason = .no_flock, .says = "flock, of the package util-linux, is missing on this server or does not work" },
+        .{ .without = .flock, .reason = .no_flock, .says = "The program flock, of the package util-linux, is missing on this server or does not work" },
         .{ .without = .lock, .reason = .busy, .says = "Another install or uninstall is still finishing on this server. Nothing was changed. Try again in a few minutes." },
-        .{ .without = .systemd, .reason = .no_systemd, .says = "systemctl --user does not answer on this server" },
+        .{ .without = .systemd, .reason = .no_systemd, .says = "The systemd of this user (systemctl --user) does not answer on this server" },
         .{ .without = .release, .reason = .wrong_files, .says = "The files sent are those of Ravine 0.1.0, not 0.2.0. Nothing was installed." },
         .{ .without = .program, .reason = .wrong_files, .says = "The ravine that was sent does not run on this server. Nothing was installed." },
     }) |row| {
@@ -5611,6 +5668,76 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
             try testing.expectEqualStrings(cases[idx].detail, res.detail.?);
         }
     }.run);
+}
+
+test "a reason is told in a sentence though the connection was cut before the server's own" {
+    const seen = "RAVINE_SEEN no|yes|no|yes||\\n";
+    // Up to the files, and from there on.
+    const ready = "printf '" ++ seen ++ "RAVINE_READY\\n'\nwhile IFS= read -r line; do if [ \"$line\" = END ]; then break; fi; done\n";
+    const sent = ready ++ "printf 'RAVINE_STREAM\\n'\ncat >/dev/null\n";
+    const Case = struct { body: []const u8, reason: ?Reason, outcome: InstallOutcome = .failed, says: ?[]const u8 = null };
+    const cases = [_]Case{
+        .{ .body = "printf 'RAVINE_WHY no_flock\\n'", .reason = .no_flock, .says = "The program flock, of the package util-linux, is missing on this server" },
+        .{ .body = "printf 'RAVINE_WHY no_systemd\\n'", .reason = .no_systemd, .says = "The systemd of this user (systemctl --user) does not answer on this server" },
+        .{ .body = sent ++ "printf 'RAVINE_WHY wrong_files\\n'", .reason = .wrong_files, .says = "Nothing was installed." },
+        .{ .body = sent ++ "printf 'RAVINE_WHY busy\\n'", .reason = .busy, .says = "Another install or uninstall is still finishing on this server." },
+        .{ .body = sent ++ "printf '" ++ seen ++ "RAVINE_WHY changed_meanwhile\\n'", .reason = .changed_meanwhile, .says = "Another Mac changed Ravine on this server" },
+        .{ .body = sent ++ "printf 'RAVINE_WHY still_starting\\n'", .reason = .still_starting, .says = "it does not answer yet" },
+        .{ .body = sent ++ "printf 'RAVINE_SERVICE_FAILED\\nRAVINE_WHY went_back\\n'", .reason = .went_back, .outcome = .service_start_failed, .says = "what ran before runs there again" },
+        .{ .body = sent ++ "printf 'RAVINE_SERVICE_FAILED\\nRAVINE_WHY none_runs\\n'", .reason = .none_runs, .outcome = .service_start_failed, .says = "no other release runs there now" },
+        // What ran before is put back: before this install begins, as one was cut, or once it failed.
+        .{ .body = "printf 'RAVINE_STEP\\n'", .reason = .putting_back, .outcome = .unfinished, .says = "being put back" },
+        .{ .body = sent ++ "printf 'RAVINE_PHASE service\\nRAVINE_STEP\\nRAVINE_BACK\\nRAVINE_STEP\\n'", .reason = .putting_back, .outcome = .unfinished, .says = "being put back" },
+        // It was, and something else was cut.
+        .{ .body = "printf 'RAVINE_STEP\\nRAVINE_BACK\\nRAVINE_STEP\\n" ++ seen ++ "'", .reason = null, .outcome = .unreachable_host },
+        .{ .body = sent ++ "printf 'RAVINE_BACK\\nRAVINE_STEP\\n" ++ seen ++ "RAVINE_PHASE service\\n'", .reason = .unfinished, .outcome = .unfinished, .says = unfinished_detail },
+        // A reason this machine does not know keeps the sentence that came with it.
+        .{ .body = sent ++ "printf 'RAVINE_SERVICE_FAILED\\nRAVINE_WHY of_later\\nRAVINE_ERR It is Monday.\\n'", .reason = null, .outcome = .service_start_failed, .says = "It is Monday." },
+    };
+    try testdir.runCasesParallel(cases.len, {}, struct {
+        fn run(idx: usize, gpa: std.mem.Allocator, _: void) !void {
+            const case = cases[idx];
+            errdefer std.debug.print("case {d}: {s}\n", .{ idx, case.body });
+            var rig: Rig = undefined;
+            try rig.make();
+            defer rig.remove();
+            var body_buf: [1024]u8 = undefined;
+            rig.ssh = try remote.writeFakeSsh(rig.td.path(), "ssh-cut", try std.fmt.bufPrint(&body_buf, "{s}\nexit 255", .{case.body}), &rig.ssh_buf);
+            var res = try rig.install(gpa);
+            defer res.deinit(gpa);
+            try testing.expectEqual(case.outcome, res.outcome);
+            try testing.expectEqual(case.reason, res.reason);
+            const says = case.says orelse return testing.expectEqual(null, res.detail);
+            try testing.expect(std.mem.indexOf(u8, res.detail.?, says) != null);
+        }
+    }.run);
+}
+
+test "a server that goes silent while what ran before is put back says so" {
+    const gpa = testing.allocator;
+    // The new engine ends, and the restart of the one before takes longer than is waited for: in this
+    // install, or in the next one, which has it to do when this one was cut there.
+    for ([_]bool{ false, true }) |by_the_next| {
+        errdefer std.debug.print("by the next: {}\n", .{by_the_next});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        try testdir.writeFile(rig.bundle, "ravine-engine", elf ++ "ENDS");
+        const hang = "if [ \"$2\" = restart ] && ! grep -q '/0.2.0/' \"$HOME/" ++ unit_path ++ "\"; then {s}; fi\n";
+        var lines_buf: [512]u8 = undefined;
+        if (by_the_next) {
+            try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, hang, .{"kill -9 \"$(cat \"$T/script\")\"; exit 1"}));
+            var cut = try rig.install(gpa);
+            defer cut.deinit(gpa);
+            try testing.expect(cut.outcome != .ok);
+        }
+        try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, hang, .{"/bin/sleep 6"}));
+        var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .ready_ms = 3000, .finish_ms = 3000 } });
+        defer res.deinit(gpa);
+        try testing.expectEqual(InstallOutcome.unfinished, res.outcome);
+        try testing.expectEqual(Reason.putting_back, res.reason.?);
+    }
 }
 
 test "what a server says of releases that no script says is no reason and no crash" {

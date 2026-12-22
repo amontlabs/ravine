@@ -956,17 +956,22 @@ public final class FleetStore {
         case "tar_failed": ("Could not unpack files on \(hostName)", "Unpacking the server files failed on \(hostName). Check free disk space and permissions in ~/.local.")
         case "bad_manifest", "truncated_manifest": ("Incomplete install manifest", "The server received an incomplete manifest. Try installing again.")
         case "missing_args": ("Install failed on \(hostName)", "Install arguments were missing. Try installing again.")
-        case let reason? where !reason.isEmpty: ("Install failed on \(hostName)", reason)
+        case let said? where !said.isEmpty: ("Install failed on \(hostName)", sentence(said, hostName: hostName))
         default: ("Install failed on \(hostName)", "Install failed on \(hostName).")
         }
     }
 
-    /// The words for an install that did not do what it was asked. The library's sentences are of
-    /// "this server": here there can be several.
+    /// What the library says of "this server", as a sentence of its own that names `hostName`: here
+    /// there can be several.
+    private nonisolated static func sentence(_ said: String, hostName: String) -> String {
+        let named = (said.prefix(1).uppercased() + said.dropFirst()).replacingOccurrences(of: "this server", with: hostName)
+        return named.hasSuffix(".") ? named : named + "."
+    }
+
+    /// The words for an install that did not do what it was asked. The title of a reason says it alone
+    /// when no sentence came with it.
     public nonisolated static func installFailureCopy(hostName: String, result: ServerInstallResult) -> (title: String, detail: String) {
-        guard let reason = result.reason, let said = result.detail, let first = said.first else {
-            return installFailureCopy(hostName: hostName, detail: result.detail)
-        }
+        guard let reason = result.reason else { return installFailureCopy(hostName: hostName, detail: result.detail) }
         let title = switch reason {
         case .newerInstalled: "\(hostName) runs a newer Ravine"
         case .engineUnknown: "Ravine on \(hostName) is left as it is"
@@ -978,9 +983,10 @@ public final class FleetStore {
         case .wentBack, .noneRuns: "Ravine did not start on \(hostName)"
         case .stillStarting: "Ravine on \(hostName) is still starting"
         case .unfinished: "The install on \(hostName) may still be finishing"
+        case .puttingBack: "Ravine on \(hostName) is being put back"
         }
-        let detail = (first.uppercased() + said.dropFirst()).replacingOccurrences(of: "this server", with: hostName)
-        return (title, detail.hasSuffix(".") ? detail : detail + ".")
+        guard let said = result.detail, !said.isEmpty else { return (title, title + ".") }
+        return (title, sentence(said, hostName: hostName))
     }
 
     private func validateAddInputs(target: String, name: String?, remoteDataDir: String?) -> Result<HostEntry, HostRegistryError> {
@@ -1220,7 +1226,8 @@ public final class FleetStore {
         case .serviceStartFailed:
             addServerStage = .failStart(
                 journalCommand: result.journalCommand ?? "journalctl --user -u ravine-engine -n 50 --no-pager",
-                detail: result.reason == nil ? nil : Self.installFailureCopy(hostName: resolvedName, result: result).detail)
+                detail: result.reason == nil && result.detail == nil
+                    ? nil : Self.installFailureCopy(hostName: resolvedName, result: result).detail)
         case .unreachable: addServerError = result.detail; addServerStage = .unreachable(target: trimmedTarget)
         case .failed:
             let (title, detail) = Self.installFailureCopy(hostName: resolvedName, result: result)
@@ -1230,7 +1237,7 @@ public final class FleetStore {
                 let newer = now.newer(result.foundVersion)
                 addServerLastCheck = newer; addServerStage = .serverNewer(newer)
             case .engineUnknown: addServerStage = .leftAsIs(title: title, detail: detail)
-            case .unfinished, .stillStarting: addServerStage = .installUnknown(title: title, detail: detail)
+            case .unfinished, .puttingBack, .stillStarting: addServerStage = .installUnknown(title: title, detail: detail)
             case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .wentBack, .noneRuns, nil:
                 addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
             }
@@ -1474,7 +1481,7 @@ public final class FleetStore {
             serverUpdateState[host] = .same
             showUnupdated(hostName, check.newer(result?.foundVersion))
             return
-        case .unfinished, .stillStarting, .busy, .changedMeanwhile:
+        case .unfinished, .puttingBack, .stillStarting, .busy, .changedMeanwhile:
             // It may be done in a while, and the server is asked then. One that never is, is given up on.
             cutInstalls[hostName, default: 0] += 1
             if cutInstalls[hostName, default: 0] < Self.cutInstallsMax {

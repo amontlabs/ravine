@@ -2051,6 +2051,43 @@ final class FleetHarness {
             == "Ravine 0.2.0 did not start on devbox, so 0.1.4 runs there again.")
     }
 
+    /// A reason this Mac knows is said though the sentence that came with it was lost, and a sentence
+    /// is said though this Mac does not know its reason: in Add server and in the Servers panel.
+    @Test func aReasonAndItsSentenceAreEachSaidWithoutTheOther() async throws {
+        let reasons: [(ServerInstallReason, String)] = [
+            (.newerInstalled, "devbox runs a newer Ravine."), (.engineUnknown, "Ravine on devbox is left as it is."),
+            (.changedMeanwhile, "Ravine on devbox changed meanwhile."), (.busy, "Another install is finishing on devbox."),
+            (.noFlock, "flock is missing on devbox."), (.noSystemd, "systemctl --user does not answer on devbox."),
+            (.wrongFiles, "The server files are not of this release."), (.wentBack, "Ravine did not start on devbox."),
+            (.noneRuns, "Ravine did not start on devbox."), (.stillStarting, "Ravine on devbox is still starting."),
+            (.unfinished, "The install on devbox may still be finishing."), (.puttingBack, "Ravine on devbox is being put back."),
+        ]
+        for (reason, said) in reasons {
+            for outcome in [ServerInstallOutcome.failed, .serviceStartFailed] {
+                let cut = ServerInstallResult(outcome: outcome, reason: reason)
+                let copy = FleetStore.installFailureCopy(hostName: "devbox", result: cut)
+                #expect(copy.title + "." == said && copy.detail == said)
+                #expect(OnboardingCopy.installFailure(cut, hostName: "devbox") == said)
+            }
+        }
+        let later = try JSONDecoder().decode(ServerInstallResult.self, from: Data(
+            #"{"outcome":"service_start_failed","detail":"it is Monday on this server","reason":"of_later"}"#.utf8))
+        #expect(later.reason == nil && OnboardingCopy.installFailure(later, hostName: "devbox") == "It is Monday on devbox.")
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        for (end, reason, detail, stage) in [
+            (.serviceStartFailed, nil, "it is Monday on this server",
+             .failStart(journalCommand: "journalctl --user -u ravine-engine -n 50 --no-pager", detail: "It is Monday on gpu-box.")),
+            (.failed, .stillStarting, nil,
+             .installUnknown(title: "Ravine on gpu-box is still starting", detail: "Ravine on gpu-box is still starting.")),
+            (.failed, .puttingBack, "What ran on this server is being put back.",
+             .installUnknown(title: "Ravine on gpu-box is being put back", detail: "What ran on gpu-box is being put back.")),
+        ] as [(ServerInstallOutcome, ServerInstallReason?, String?, AddServerStage)] {
+            try await updating([older], ends: [end], detail: detail, reason: reason, recheckAfter: .seconds(3600)) { fleet, _, _, _ in
+                #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older) == stage)
+            }
+        }
+    }
+
     /// An update whose end is not known is asked about again without a new connection and without a
     /// refused one: once after each wait, and with three installs at most.
     @Test func anUpdateWhoseEndIsNotKnownIsFollowedUpOnAServerThatStaysConnected() async throws {
@@ -2059,7 +2096,7 @@ final class FleetHarness {
         typealias Case = (
             what: String, checks: [ServerCheckResult?], ends: [ServerInstallOutcome], reason: ServerInstallReason?,
             asked: Int, installed: Int, version: String?)
-        let reasons: [Case] = [ServerInstallReason.unfinished, .stillStarting, .busy, .changedMeanwhile].map {
+        let reasons: [Case] = [ServerInstallReason.unfinished, .puttingBack, .stillStarting, .busy, .changedMeanwhile].map {
             ("\($0), then done", [older], [.failed, .failed, .ok], $0, 4, 3, "0.2.0")
         }
         let others: [Case] = [

@@ -172,7 +172,7 @@ public enum ServerInstallReason: String, Equatable, Sendable {
     case busy, unfinished
     case newerInstalled = "newer_installed", engineUnknown = "engine_unknown", changedMeanwhile = "changed_meanwhile"
     case noFlock = "no_flock", noSystemd = "no_systemd", wrongFiles = "wrong_files"
-    case wentBack = "went_back", noneRuns = "none_runs", stillStarting = "still_starting"
+    case wentBack = "went_back", noneRuns = "none_runs", stillStarting = "still_starting", puttingBack = "putting_back"
 }
 
 public struct ServerInstallResult: Equatable, Sendable, Decodable {

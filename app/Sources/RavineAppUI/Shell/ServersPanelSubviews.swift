@@ -65,13 +65,9 @@ enum OnboardingCopy {
         switch result.outcome {
         case .hashMismatch:
             CopyTemplate.fill(DesignCopy.Onboarding.failHashDetail, ["file": result.failedFile ?? "unknown", "host": hostName])
-        case .serviceStartFailed where result.reason == nil: "\(DesignCopy.Onboarding.failStartTitle)."
-        case .failed, .serviceStartFailed: result.detail.flatMap { _ in
-            // Some reasons are the script's own words, written to follow others.
-            let said = FleetStore.installFailureCopy(hostName: hostName, result: result).detail
-            guard let first = said.first, let last = said.last else { return nil }
-            return first.uppercased() + said.dropFirst() + (last == "." ? "" : ".")
-        }
+        case .failed where result.reason == nil && result.detail == nil: nil
+        case .serviceStartFailed where result.reason == nil && result.detail == nil: "\(DesignCopy.Onboarding.failStartTitle)."
+        case .failed, .serviceStartFailed: FleetStore.installFailureCopy(hostName: hostName, result: result).detail
         case .ok, .unreachable: nil
         }
     }
