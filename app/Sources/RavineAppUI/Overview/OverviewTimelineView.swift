@@ -560,9 +560,10 @@ struct OverviewTimeRange: Equatable, Sendable {
     }
 
     /// The marks of the axis, at least 70pt apart but where the clock is put forward between two, on
-    /// whole steps of `calendar`'s own clock and days. A mark at the start of a day is written as its date (`7 Dec`), one on a month as the
-    /// month, and the first of a year with its year; every other as `HH:MM`.
-    func ticks(width: CGFloat, calendar: Calendar = .current) -> [Tick] {
+    /// whole steps of `calendar`'s own clock and days. A mark at the start of a day is written as its
+    /// date (`7 Dec`), one on a month as the month, and the first of a year with its year; every other
+    /// as `HH:MM`.
+    func ticks(width: CGFloat, calendar: Calendar = WorkbenchFormat.calendar()) -> [Tick] {
         let usable = Double(max(1, width - Self.leftMargin - Self.rightMargin))
         let pointsPerMinute = usable / max(1, spanNs / Double(Self.minuteNs))
         let step = Step.all.first { $0.leastMinutes * pointsPerMinute >= 70 } ?? .years(500)

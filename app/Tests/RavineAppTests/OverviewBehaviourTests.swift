@@ -112,7 +112,30 @@ import Testing
         #expect(night.contains { $0.text == "04:00" } && night.contains { $0.text == "14:00" })
     }
 
+    /// The axis and every date beside it are Gregorian, whatever calendar the Mac is set to: their
+    /// months have Gregorian names.
+    @Test(arguments: [Calendar.Identifier.hebrew, .islamicUmmAlQura, .persian, .japanese, .buddhist])
+    func everyDateIsOfOneCalendar(_ identifier: Calendar.Identifier) {
+        var mac = Calendar(identifier: identifier)
+        mac.timeZone = TimeZone(identifier: "Pacific/Auckland")!
+        let calendar = WorkbenchFormat.calendar(mac)
+        #expect(calendar.identifier == .gregorian && calendar.timeZone == mac.timeZone)
+        let gregorian = Self.calendar("Pacific/Auckland")
+        let range = OverviewTimeRange(t0Ns: Self.ns(2026, 10, 20, in: gregorian), t1Ns: Self.ns(2026, 12, 19, in: gregorian))
+        #expect(range.ticks(width: 1200, calendar: calendar) == range.ticks(width: 1200, calendar: gregorian))
+        #expect(range.ticks(width: 1200, calendar: calendar).first?.text == "26 Oct")
+    }
+
     // MARK: Dates
+
+    @Test func aDaySaysItsYearInAnotherYear() {
+        let calendar = WorkbenchFormat.calendar()
+        let now = Self.ns(2026, 12, 22, 14, 37, in: calendar)
+        let then = Self.ns(2026, 12, 4, 9, 5, in: calendar), before = Self.ns(2025, 12, 4, 9, 5, in: calendar)
+        #expect(WorkbenchFormat.date(ns: then, nowNs: now) == "4 Dec")
+        #expect(WorkbenchFormat.date(ns: before, nowNs: now) == "Dec 2025")
+        #expect(WorkbenchFormat.fullMoment(ns: then) == "4 Dec 2026 09:05:00")
+    }
 
     /// A moment of another day says its day, and one of another year its year.
     @Test func aMomentOfAnotherDaySaysItsDay() {

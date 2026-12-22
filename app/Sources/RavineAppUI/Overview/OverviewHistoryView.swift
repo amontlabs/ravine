@@ -250,7 +250,7 @@ private struct HistoryRow: View {
                     .foregroundStyle(palette.ink2)
                     .lineLimit(1)
                     .frame(width: timeWidth, alignment: .leading)
-                    .help(entry.time.map { $0.formatted(date: .abbreviated, time: .standard) } ?? "Not yet in the record")
+                    .help(entry.time.map { WorkbenchFormat.fullMoment(ns: TimelineTime.ns($0)) } ?? "Not yet in the record")
 
                 computerColumn
                     .frame(width: computerWidth, alignment: .leading)
@@ -391,10 +391,8 @@ private struct HistoryRow: View {
 
     private var timeText: String {
         guard entry.source != .liveEvent, let time = entry.time else { return "Recent" }
-        if Calendar.current.isDateInToday(time) {
-            return WorkbenchFormat.clock(ns: TimelineTime.ns(time))
-        }
-        return time.formatted(.dateTime.month(.abbreviated).day())
+        let ns = TimelineTime.ns(time)
+        return WorkbenchFormat.calendar().isDateInToday(time) ? WorkbenchFormat.clock(ns: ns) : WorkbenchFormat.date(ns: ns)
     }
 
     @ViewBuilder private var computerColumn: some View {

@@ -208,6 +208,31 @@ enum WorkbenchFormat {
         return String(decoding: utf8, as: UTF8.self)
     }
 
+    /// The calendar every date of the app is read in: Gregorian, as its month names are, in the time
+    /// zone of `mac`, the calendar the Mac is set to.
+    static func calendar(_ mac: Calendar = .current) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = mac.timeZone
+        return calendar
+    }
+
+    /// A day as read on the day of `nowNs`, no wider than a clock: `4 Dec`, and in another year its
+    /// month and year, `Dec 2025`.
+    static func date(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs()) -> String {
+        let (then, _) = localParts(ns: ns)
+        if then.tm_year == localParts(ns: nowNs).tm.tm_year { return date(then, withYear: false) }
+        return "\(month(Int(then.tm_mon) + 1)) \(Int(then.tm_year) + 1900)"
+    }
+
+    private static func date(_ day: Darwin.tm, withYear: Bool) -> String {
+        "\(day.tm_mday) \(month(Int(day.tm_mon) + 1))" + (withYear ? " \(Int(day.tm_year) + 1900)" : "")
+    }
+
+    /// A moment with its date and its year: `4 Dec 2026 14:02:11`.
+    static func fullMoment(ns: Int64) -> String {
+        "\(date(localParts(ns: ns).tm, withYear: true)) \(clock(ns: ns))"
+    }
+
     /// A moment as read on the day of `nowNs`: its clock alone that day, with its date before it on
     /// another (`4 Dec 14:02:11`), and with its year too in another year.
     static func moment(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs(), seconds: Bool = true) -> String {
@@ -215,8 +240,7 @@ enum WorkbenchFormat {
         let (then, _) = localParts(ns: ns)
         let (now, _) = localParts(ns: nowNs)
         if then.tm_year == now.tm_year, then.tm_yday == now.tm_yday { return clock }
-        let date = "\(then.tm_mday) \(month(Int(then.tm_mon) + 1))"
-        return then.tm_year == now.tm_year ? "\(date) \(clock)" : "\(date) \(Int(then.tm_year) + 1900) \(clock)"
+        return "\(date(then, withYear: then.tm_year != now.tm_year)) \(clock)"
     }
 
     /// Right-aligned per-line metric matching `lineMetric(l)` in `design/workbench/index.html`.
