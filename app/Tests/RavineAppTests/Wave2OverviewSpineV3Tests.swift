@@ -253,25 +253,29 @@ import Testing
     // MARK: Overview
 
     @Test func theCrosshairFallsWhereTheTimelinePutsItsCheckpoints() {
-        let times: [Int64] = [100 * Self.second, 160 * Self.second, 1_000 * Self.second, 1_030 * Self.second]
-        let timeline = TimelineAxis(times: times, viewportWidth: 900)
-        let knots = zip(times, timeline.positions).map { GrainKnot(timeNs: $0, x: $1) }
-        let endX = timeline.width - TimelineLayout.tailEndPad
-        let now = 1_200 * Self.second
-        let axis = OverviewGrainAxis.make(knots: knots, leadNs: 40 * Self.second, nowNs: now, endX: endX)
-        for (time, x) in zip(times, timeline.positions) {
-            #expect(axis.x(for: time) == x)
+        let rows = [(1, 100), (2, 160), (3, 1_000), (4, 1_030)].map { id, seconds in
+            Wire.decode(CheckpointRow.self, [
+                "id": id, "created_at_ns": seconds * Self.second, "trigger": "asked", "label": NSNull(), "parent": NSNull(),
+            ])
         }
-        // Between two checkpoints, the crosshair and the timeline agree.
+        let range = OverviewTimeRange(t0Ns: 40 * Self.second, t1Ns: 1_200 * Self.second)
+        let lane = OverviewWorkbenchModel.Lane(
+            id: "c-1", computerId: 1, name: "dev-box", state: .running, isGhost: false, ghostSubtitle: nil,
+            startNs: 40 * Self.second, endNs: 1_200 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
+            waitingLinkCount: 0, checkpoints: rows, restoreArcs: [], grainVersion: 0)
+        let model = OverviewWorkbenchModel(lanes: [lane], range: range)
+        for row in rows {
+            let point = CGPoint(x: range.x(for: row.createdAtNs, width: 900), y: TimelineLayout.lineOffset + 4)
+            #expect(OverviewTimelineCanvasNSView.hitTest(point: point, model: model, width: 900)?.checkpoint?.id == row.id)
+        }
+        // Between two checkpoints, the moment under the crosshair is the moment it was put at.
         for ns in [130 * Self.second, 500 * Self.second, 1_010 * Self.second] {
-            let a = axis.x(for: ns) ?? -1
-            let b = timeline.x(ns, endX: endX)
-            #expect(abs(a - b) < 0.001, "\(ns): \(a) vs \(b)")
+            #expect(abs(range.timeNs(at: range.x(for: ns, width: 900), width: 900) - ns) < 1_000)
         }
         // The live end is at the end of every lane, and the record before the first checkpoint
         // leads in from the left.
-        #expect(axis.x(for: now) == endX)
-        #expect((axis.x(for: 40 * Self.second) ?? 0) < timeline.positions[0])
+        #expect(range.x(for: 1_200 * Self.second, width: 900) == 900 - OverviewTimeRange.rightMargin)
+        #expect(range.x(for: 40 * Self.second, width: 900) < range.x(for: rows[0].createdAtNs, width: 900))
         // History's moment, as a date, maps to the same nanoseconds.
         let date = Date(timeIntervalSince1970: 500)
         #expect(TimelineTime.ns(date) == 500 * Self.second)
@@ -300,7 +304,7 @@ import Testing
         #expect(TimelineLayout.laneHeight == 48)
         #expect(TimelineLayout.wideRail == 216)
         #expect(TimelineLayout.narrowRail == 188)
-        #expect(TimelineLayout.wideFrom == 1120)
+        #expect(Metrics.narrowBreakpoint == 1120)
         // Baseline leaves ridge room above and checkpoint labels below inside the 48pt lane.
         let rail = DesignGeometry.OverviewTimeline.railOffset
         let topInset = DesignGeometry.OverviewTimeline.ridgeTopInset
@@ -516,22 +520,18 @@ import Testing
         #expect(SpineBench.timeNs(forSeq: 1, in: RecordLog()) == nil)
     }
 
-    @MainActor
     @Test func overviewShiftClickSpanAndHistoryDoubleClickOpenTarget() {
         let a = TimelineNodeKey(lane: 1, checkpoint: 4)
         let b = TimelineNodeKey(lane: 1, checkpoint: 1)
-        let store = RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
-            throw RavineError.failed(.engineUnreachable, message: "unused")
-        })
-        let gaps = OverviewGapIndex()
-        let emptyScene = TimelineScene(
-            store: store, gaps: gaps, heads: TimelineHeadMemory(), onlyFlagged: false,
-            flags: OverviewFlags(store: store, gaps: gaps), viewportWidth: 400)
-        #expect(
-            TimelineGraph.shiftClickSpan(selection: .checkpoint(a), target: b, in: emptyScene)
-                == TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 4)))
-        #expect(TimelineGraph.shiftClickSpan(selection: .checkpoint(a), target: a, in: emptyScene) == nil)
-        #expect(TimelineGraph.shiftClickSpan(selection: nil, target: b, in: emptyScene) == nil)
+        let lane = OverviewWorkbenchModel.Lane(
+            id: "c-1", computerId: 1, name: "dev-box", state: .running, isGhost: false, ghostSubtitle: nil,
+            startNs: 0, endNs: 10_000, parentComputerId: nil, parentCheckpointId: nil, waitingLinkCount: 0,
+            checkpoints: [WorkspaceReviewTests.checkpoint(1, parent: nil), WorkspaceReviewTests.checkpoint(4, parent: 1)],
+            restoreArcs: [], grainVersion: 0)
+        let model = OverviewWorkbenchModel(lanes: [lane], range: OverviewTimeRange(t0Ns: 0, t1Ns: 10_000))
+        #expect(model.causalSpan(between: a, and: b) == TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 4)))
+        #expect(model.causalSpan(between: a, and: a) == nil)
+        #expect(model.causalSpan(between: a, and: TimelineNodeKey(lane: 1, checkpoint: 9)) == nil)
 
         let ckpt = HistoryEntry(
             id: "h1:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint,
@@ -550,14 +550,11 @@ import Testing
     }
 
     @Test func timelineAxisPreservesFractionalViewportWidthAndOffsetsCheckpointLabels() {
-        let axis = TimelineAxis(times: [100 * Self.second], viewportWidth: 883.5)
-        #expect(axis.width == 883.5)
-        let origin = TimelineLayout.nodeLabelOrigin(for: CGPoint(x: 28, y: 16), isRaised: false)
-        #expect(origin.x == 28 + TimelineLayout.nodeLabelOffsetX)
-        #expect(origin.x > 28)
-        let raisedOrigin = TimelineLayout.nodeLabelOrigin(for: CGPoint(x: 28, y: 16), isRaised: true)
-        #expect(raisedOrigin.x == 28 + TimelineLayout.nodeLabelOffsetX)
-        #expect(raisedOrigin.y < origin.y)
+        let range = OverviewTimeRange(t0Ns: 0, t1Ns: 100 * Self.second)
+        #expect(range.x(for: 100 * Self.second, width: 883.5) == 883.5 - OverviewTimeRange.rightMargin)
+        // The number of a checkpoint starts past its 2pt stem, never on it.
+        let label = OverviewTimelineCanvasNSView.numberOffset(of: WorkspaceReviewTests.checkpoint(1, parent: nil))
+        #expect(label > 1)
     }
 
     @Test func spineScaleClampsEdgeTimestampsInsideTheBench() {
@@ -589,17 +586,17 @@ import Testing
         let lane1 = OverviewWorkbenchModel.Lane(
             id: "c-1", computerId: 1, name: "dev-box", state: .running, isGhost: false, ghostSubtitle: nil,
             startNs: 0, endNs: 300 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
-            waitingLinkCount: 1, checkpoints: [cp1, cp2], restoreArcs: [], grainVersion: 0, logVersion: 0
+            waitingLinkCount: 1, checkpoints: [cp1, cp2], restoreArcs: [], grainVersion: 0
         )
         let lane2 = OverviewWorkbenchModel.Lane(
             id: "c-2", computerId: 2, name: "fix-auth", state: .paused, isGhost: false, ghostSubtitle: nil,
             startNs: 100 * Self.second, endNs: 250 * Self.second, parentComputerId: 1, parentCheckpointId: 1,
-            waitingLinkCount: 0, checkpoints: [cp3], restoreArcs: [], grainVersion: 0, logVersion: 0
+            waitingLinkCount: 0, checkpoints: [cp3], restoreArcs: [], grainVersion: 0
         )
         let lane3 = OverviewWorkbenchModel.Lane(
             id: "c-3", computerId: 3, name: "scratch", state: .stopped, isGhost: false, ghostSubtitle: nil,
             startNs: 120 * Self.second, endNs: 200 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
-            waitingLinkCount: 0, checkpoints: [cp4], restoreArcs: [], grainVersion: 0, logVersion: 0
+            waitingLinkCount: 0, checkpoints: [cp4], restoreArcs: [], grainVersion: 0
         )
         let model = OverviewWorkbenchModel(
             lanes: [lane1, lane2, lane3],
@@ -690,7 +687,7 @@ import Testing
         let lane = OverviewWorkbenchModel.Lane(
             id: "c-9", computerId: 9, name: "report-only", state: .running, isGhost: false, ghostSubtitle: nil,
             startNs: 0, endNs: 60 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
-            waitingLinkCount: 0, checkpoints: [], restoreArcs: [], grainVersion: 1, logVersion: 1
+            waitingLinkCount: 0, checkpoints: [], restoreArcs: [], grainVersion: 1
         )
         let model = OverviewWorkbenchModel(lanes: [lane], range: OverviewTimeRange(t0Ns: 0, t1Ns: 60 * Self.second))
         let image = try #require(OverviewTimelineCanvasNSView.renderStaticImage(
@@ -794,12 +791,12 @@ import Testing
         let lane1 = OverviewWorkbenchModel.Lane(
             id: "c-1", computerId: 1, name: "dev-box", state: .running, isGhost: false, ghostSubtitle: nil,
             startNs: 0, endNs: 300 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
-            waitingLinkCount: 0, checkpoints: [cp1, cp2], restoreArcs: [], grainVersion: 1, logVersion: 1
+            waitingLinkCount: 0, checkpoints: [cp1, cp2], restoreArcs: [], grainVersion: 1
         )
         let lane2 = OverviewWorkbenchModel.Lane(
             id: "c-2", computerId: 2, name: "fix-auth", state: .paused, isGhost: false, ghostSubtitle: nil,
             startNs: 120 * Self.second, endNs: 250 * Self.second, parentComputerId: 1, parentCheckpointId: 1,
-            waitingLinkCount: 0, checkpoints: [cp3], restoreArcs: [], grainVersion: 1, logVersion: 1
+            waitingLinkCount: 0, checkpoints: [cp3], restoreArcs: [], grainVersion: 1
         )
         let model = OverviewWorkbenchModel(
             lanes: [lane1, lane2],

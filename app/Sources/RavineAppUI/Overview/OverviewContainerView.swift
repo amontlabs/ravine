@@ -776,45 +776,7 @@ private struct OverviewSplitDivider: View {
     }
 }
 
-// MARK: - Gaps, Flags & Shared Types
-
-@MainActor
-final class OverviewGapIndex {
-    func gaps(_ computer: UInt64, in store: RavineStore) -> [Int64] {
-        let feed = store.feed(computer)
-        if !feed.grain.gapTimes.isEmpty || feed.grainVersion > 0 || feed.log.lines.isEmpty {
-            return feed.grain.gapTimes
-        }
-        return feed.log.lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.timeNs)
-    }
-}
-
-struct OverviewFlags: Equatable {
-    private(set) var reasons: [UInt64: String] = [:]
-
-    @MainActor
-    init(store: RavineStore, gaps: OverviewGapIndex) {
-        guard let p = store.projection else { return }
-        let waiting = Set(p.links.map(\.computer))
-        let unknown = Set(store.actions.underWay.filter(\.isUnknown).compactMap(\.key.computer))
-        for c in p.computers {
-            if waiting.contains(c.id) {
-                reasons[c.id] = "A link waits"
-            } else if store.recordVerifyByComputer[c.id]?.value?.ok == false {
-                reasons[c.id] = "The record did not check"
-            } else if !gaps.gaps(c.id, in: store).isEmpty {
-                reasons[c.id] = "Gap in the record"
-            } else if unknown.contains(c.id) {
-                reasons[c.id] = "An action's outcome is unknown"
-            }
-        }
-    }
-
-    var isEmpty: Bool { reasons.isEmpty }
-    var count: Int { reasons.count }
-
-    func reason(_ computer: UInt64) -> String? { reasons[computer] }
-}
+// MARK: - Shared Types
 
 /// The answer to one link as every view of it shows it, read from the store. Shared by the
 /// window's waiting asks strip and the menu bar panel.

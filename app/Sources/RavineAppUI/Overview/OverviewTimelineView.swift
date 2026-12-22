@@ -7,11 +7,6 @@ import SwiftUI
 
 // MARK: - Overview timeline
 
-/// Every computer on one shared linear time axis (`design/workbench/index.html` 1:1):
-/// 28pt axis bar (`COMPUTERS N` + Retina CoreGraphics `OverviewAxisCanvasNSView`) over a
-/// scrollable split of 48pt left rows (32pt interactive aperture + bold name + inline alert chips)
-/// and a dual-layer `CALayer` CoreGraphics `OverviewTimelineCanvasNSView` (cached static Retina
-/// image + 120fps dynamic hover/NOW/Shift-anchor/Clay-crosshair overlay).
 /// Isolated observable hover & tooltip state so 120fps mouse motion across Overview never
 /// re-runs `OverviewTimelineView.body` or rebuilds `OverviewWorkbenchModel`.
 @MainActor @Observable
@@ -77,12 +72,13 @@ final class OverviewRestoreArcCache {
     }
 }
 
+/// Every computer on one shared linear time axis (`design/workbench/index.html` 1:1):
+/// 28pt axis bar (`COMPUTERS N` + Retina CoreGraphics `OverviewAxisCanvasNSView`) over a
+/// scrollable split of 48pt left rows (32pt interactive aperture + bold name + inline alert chips)
+/// and a dual-layer `CALayer` CoreGraphics `OverviewTimelineCanvasNSView` (cached static Retina
+/// image + 120fps dynamic hover/NOW/Shift-anchor/Clay-crosshair overlay).
 struct OverviewTimelineView: View {
     let store: RavineStore
-    var flags: OverviewFlags? = nil
-    var gaps: OverviewGapIndex? = nil
-    /// Kept for compatibility with callers that narrow to flagged computers.
-    var onlyFlagged: Bool = false
     let onOpenNewComputer: () -> Void
     /// The moment of the History entry selected below the timeline, and its computer: a Clay
     /// crosshair drops across every lane and pins its timestamp pill in the axis bar.
@@ -117,11 +113,8 @@ struct OverviewTimelineView: View {
     }
 
     var body: some View {
-        let resolvedFlags: OverviewFlags? = onlyFlagged
-            ? (flags ?? OverviewFlags(store: store, gaps: gaps ?? OverviewGapIndex()))
-            : nil
         let model = OverviewWorkbenchModel.build(
-            store: store, nowNs: nowNs, onlyFlagged: onlyFlagged, flags: resolvedFlags, restoreArcCache: restoreArcCache)
+            store: store, nowNs: nowNs, restoreArcCache: restoreArcCache)
         let recorderBehind = store.connectionState.isLive && store.fleetSummary.recorderState == .behind
         let lanesHeight = CGFloat(max(model.lanes.count, 1)) * TimelineLayout.laneHeight
 
@@ -588,40 +581,6 @@ struct OverviewWorkbenchModel: Equatable {
         let checkpoints: [CheckpointRow]
         let restoreArcs: [RestoreArc]
         let grainVersion: UInt64
-
-        init(
-            id: String,
-            computerId: UInt64?,
-            name: String,
-            state: ComputerState,
-            isGhost: Bool,
-            ghostSubtitle: String?,
-            startNs: Int64,
-            endNs: Int64,
-            parentComputerId: UInt64?,
-            parentCheckpointId: UInt64?,
-            waitingLinkCount: Int,
-            checkpoints: [CheckpointRow],
-            restoreArcs: [RestoreArc],
-            grainVersion: UInt64,
-            logVersion: UInt64 = 0
-        ) {
-            _ = logVersion
-            self.id = id
-            self.computerId = computerId
-            self.name = name
-            self.state = state
-            self.isGhost = isGhost
-            self.ghostSubtitle = ghostSubtitle
-            self.startNs = startNs
-            self.endNs = endNs
-            self.parentComputerId = parentComputerId
-            self.parentCheckpointId = parentCheckpointId
-            self.waitingLinkCount = waitingLinkCount
-            self.checkpoints = checkpoints
-            self.restoreArcs = restoreArcs
-            self.grainVersion = grainVersion
-        }
     }
 
     let lanes: [Lane]
@@ -631,7 +590,7 @@ struct OverviewWorkbenchModel: Equatable {
     /// forks sorted by start time) and appends any in-flight setup/fork ghost lanes.
     @MainActor
     static func build(
-        store: RavineStore, nowNs: Int64, onlyFlagged: Bool = false, flags: OverviewFlags? = nil,
+        store: RavineStore, nowNs: Int64,
         restoreArcCache: OverviewRestoreArcCache = OverviewRestoreArcCache()
     ) -> OverviewWorkbenchModel {
         guard let projection = store.projection else {
@@ -640,9 +599,7 @@ struct OverviewWorkbenchModel: Equatable {
 
         let byId = Dictionary(projection.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let summaryById = Dictionary(store.fleetSummary.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let orderedRows = store.peerComputers.filter { row in
-            !onlyFlagged || flags?.reason(row.id) != nil
-        }
+        let orderedRows = store.peerComputers
         let presentIds = Set(orderedRows.map(\.id))
         restoreArcCache.keep(only: presentIds)
 
@@ -758,8 +715,7 @@ struct OverviewWorkbenchModel: Equatable {
                 waitingLinkCount: summaryById[id]?.waitingLinkCount ?? 0,
                 checkpoints: ownCps,
                 restoreArcs: arcs,
-                grainVersion: feed.grainVersion,
-                logVersion: feed.logVersion
+                grainVersion: feed.grainVersion
             ))
         }
 
@@ -787,8 +743,7 @@ struct OverviewWorkbenchModel: Equatable {
                     waitingLinkCount: 0,
                     checkpoints: [],
                     restoreArcs: [],
-                    grainVersion: 0,
-                    logVersion: 0
+                    grainVersion: 0
                 ))
             case .forkComputer(let source, let cpId, let name):
                 let sourceName = store.computerName(source) ?? "#\(source)"
@@ -806,8 +761,7 @@ struct OverviewWorkbenchModel: Equatable {
                     waitingLinkCount: 0,
                     checkpoints: [],
                     restoreArcs: [],
-                    grainVersion: 0,
-                    logVersion: 0
+                    grainVersion: 0
                 ))
             default:
                 break
@@ -2029,8 +1983,7 @@ final class OverviewTimelineCanvasNSView: NSView {
         var placed: [(CGFloat, CGFloat)] = []
         for mk in orderedForNumbers {
             let sx = range.x(for: mk.createdAtNs, width: W).rounded()
-            let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
-            let offset: CGFloat = isRing ? 5 : 3
+            let offset = numberOffset(of: mk)
             let label = OverviewLabel("#\(mk.id)", font: monoFont)
             let tw = label.width
             let candidates = forkSources.contains(mk.id) ? [sx - offset - tw, sx + offset] : [sx + offset, sx - offset - tw]
@@ -2045,6 +1998,12 @@ final class OverviewTimelineCanvasNSView: NSView {
             let color = mk.trigger == .asked ? ink2.cgColor : palette.swatch(.ink3).cgColor
             label.draw(x: r0, centerY: labelY, color: color, in: ctx)
         }
+    }
+
+    /// How far from the middle of a checkpoint's mark its number starts: past the ring of one taken
+    /// before a restore or a drop, or past the stem of the others.
+    static func numberOffset(of checkpoint: CheckpointRow) -> CGFloat {
+        checkpoint.trigger == .beforeRestore || checkpoint.trigger == .beforeDrop ? 5 : 3
     }
 
     // MARK: - 120fps Dynamic Overlays (0 static re-raster!)
@@ -2262,33 +2221,14 @@ struct OverviewLaneAlerts: Equatable {
     }
 }
 
-// MARK: - Shared Timeline Layout & Scene Helpers (retained for tests & cross-view geometry)
+// MARK: - Shared Timeline Layout & Time
 
 enum TimelineLayout {
-    static let wideFrom: CGFloat = DesignTokens.Layout.narrowBreakpoint
     static let narrowRail: CGFloat = DesignTokens.Layout.overviewLabelNarrowWidth
     static let wideRail: CGFloat = DesignTokens.Layout.overviewLabelWidth
     static let axisBarHeight: CGFloat = 28
     static let laneHeight: CGFloat = DesignTokens.Layout.overviewLaneHeight
     static let lineOffset: CGFloat = DesignGeometry.OverviewTimeline.railOffset
-    static let bottomPad: CGFloat = 16
-    static let leftPad: CGFloat = 28
-    static let tailRoom: CGFloat = 84
-    static let tailEndPad: CGFloat = 18
-    static let minStep: CGFloat = 32
-    static let longestCountedStretch: Double = 40 * 60
-    static let minTickSpacing: CGFloat = 70
-    static let lineWidth: CGFloat = 1.5
-    static let nodeLabelOffsetX: CGFloat = 8
-
-    static func nodeLabelOrigin(for point: CGPoint, isRaised: Bool) -> CGPoint {
-        CGPoint(x: point.x + nodeLabelOffsetX, y: point.y - (isRaised ? 13 : 11))
-    }
-
-    static func crisp(_ center: CGFloat, width: CGFloat, scale: CGFloat) -> CGFloat {
-        let scale = max(scale, 1)
-        return ((center - width / 2) * scale).rounded() / scale + width / 2
-    }
 }
 
 struct TimelineNodeKey: Hashable, Sendable {
@@ -2301,288 +2241,20 @@ enum TimelineSelection: Equatable, Sendable {
     case lane(UInt64)
 }
 
-struct TimelineCompare: Equatable, Sendable {
-    let anchor: TimelineNodeKey
-    var target: TimelineNodeKey?
-}
-
 struct TimelineSpan: Equatable, Sendable {
     let computer: UInt64
     let span: ReceiptSpan
 }
 
-@MainActor
-final class TimelineHeadMemory {
-    private var history: String?
-    var heads: [UInt64: UInt64] = [:]
-
-    func keep(history: String) {
-        guard history != self.history else { return }
-        self.history = history
-        heads = [:]
-    }
-}
-
-struct TimelineScene: Equatable, Sendable {
-    struct Node: Equatable, Sendable, Identifiable {
-        let key: TimelineNodeKey
-        let point: CGPoint
-        let trigger: CheckpointTrigger
-        let name: String?
-        let createdAtNs: Int64
-        let isHead: Bool
-        let isRaised: Bool
-
-        var id: TimelineNodeKey { key }
-        var checkpoint: UInt64 { key.checkpoint }
-    }
-
-    struct Lane: Equatable, Sendable, Identifiable {
-        let id: UInt64
-        let index: Int
-        let name: String
-        let state: ComputerState
-        let top: CGFloat
-        let height: CGFloat
-        let lineY: CGFloat
-        let nodes: [Node]
-        let parents: [UInt64: UInt64]
-        let parentCheckpoint: UInt64?
-        let parentLane: UInt64?
-    }
-
-    struct Tick: Equatable, Sendable {
-        let x: CGFloat
-        let text: String
-    }
-
-    private(set) var lanes: [Lane] = []
-    private(set) var ticks: [Tick] = []
-    private(set) var axisKnots: [GrainKnot] = []
-    private(set) var width: CGFloat = 0
-    private(set) var height: CGFloat = 0
-    private var nodesByKey: [TimelineNodeKey: Node] = [:]
-    private var laneIndex: [UInt64: Int] = [:]
-
-    @MainActor
-    init(
-        store: RavineStore, gaps: OverviewGapIndex, heads: TimelineHeadMemory, onlyFlagged: Bool, flags: OverviewFlags,
-        viewportWidth: CGFloat
-    ) {
-        guard let p = store.projection else { return }
-        heads.keep(history: p.history)
-        let byId = Dictionary(p.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let rows = store.peerTabOrder.compactMap { byId[$0] }
-            .filter { !onlyFlagged || flags.reason($0.id) != nil }
-        let shown = Set(rows.map(\.id))
-
-        struct Item {
-            let row: ComputerRow
-            let parentLane: UInt64?
-            let checkpoints: [CheckpointRow]
-        }
-        var items: [Item] = []
-        for row in rows {
-            let state = store.checkpointsByComputer[row.id]
-            let parentLane = ForkSource.lane(
-                parentComputer: row.parentComputer, parentCheckpoint: row.parentCheckpoint, of: row.id, shown: shown,
-                parentOf: { byId[$0]?.parentComputer },
-                holds: { lane, cp in store.checkpointsByComputer[lane]?.value?.contains { $0.id == cp } == true })
-            var seen = Set<UInt64>()
-            let list = (state?.value ?? [])
-                .filter { seen.insert($0.id).inserted }
-                .filter { parentLane == nil || $0.id != row.parentCheckpoint }
-                .sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
-            items.append(Item(row: row, parentLane: parentLane, checkpoints: list))
-        }
-
-        struct Column: Hashable, Comparable {
-            let ns: Int64
-            let rank: Int
-            static func < (a: Column, b: Column) -> Bool { (a.ns, a.rank) < (b.ns, b.rank) }
-        }
-        var columnOf: [TimelineNodeKey: Column] = [:]
-        var columns = Set<Column>()
-        for item in items {
-            var lastNs: Int64?
-            var rank = 0
-            for cp in item.checkpoints {
-                rank = cp.createdAtNs == lastNs ? rank + 1 : 0
-                lastNs = cp.createdAtNs
-                let column = Column(ns: cp.createdAtNs, rank: rank)
-                columnOf[TimelineNodeKey(lane: item.row.id, checkpoint: cp.id)] = column
-                columns.insert(column)
-            }
-        }
-        let sorted = columns.sorted()
-        let axis = TimelineAxis(times: sorted.map(\.ns), viewportWidth: viewportWidth)
-        var xOf: [Column: CGFloat] = [:]
-        for (column, x) in zip(sorted, axis.positions) { xOf[column] = x }
-        width = axis.width
-        ticks = axis.ticks
-        axisKnots = zip(sorted.map(\.ns), axis.positions).map { GrainKnot(timeNs: $0, x: $1) }
-
-        var top: CGFloat = 0
-        for (index, item) in items.enumerated() {
-            let row = item.row
-            var parents: [UInt64: UInt64] = [:]
-            for cp in item.checkpoints { if let parent = cp.parent { parents[cp.id] = parent } }
-            let height = TimelineLayout.laneHeight
-            let lineY = top + TimelineLayout.lineOffset
-            let nodes = item.checkpoints.map { cp -> Node in
-                let key = TimelineNodeKey(lane: row.id, checkpoint: cp.id)
-                let x = columnOf[key].flatMap { xOf[$0] } ?? TimelineLayout.leftPad
-                return Node(
-                    key: key, point: CGPoint(x: x, y: lineY), trigger: cp.trigger,
-                    name: cp.label.flatMap { $0.isEmpty ? nil : $0 }, createdAtNs: cp.createdAtNs,
-                    isHead: row.lastCheckpoint == cp.id, isRaised: false)
-            }
-            for node in nodes { nodesByKey[node.key] = node }
-            laneIndex[row.id] = index
-            lanes.append(Lane(
-                id: row.id, index: index, name: row.name, state: row.state,
-                top: top, height: height, lineY: lineY, nodes: nodes, parents: parents,
-                parentCheckpoint: row.parentCheckpoint, parentLane: item.parentLane))
-            top += height
-        }
-        height = top + TimelineLayout.bottomPad
-    }
-
-    func node(_ key: TimelineNodeKey) -> Node? { nodesByKey[key] }
-    func lane(_ id: UInt64) -> Lane? { laneIndex[id].map { lanes[$0] } }
-
-    func isAncestor(_ ancestor: UInt64, of checkpoint: UInt64, on lane: UInt64) -> Bool {
-        guard let parents = self.lane(lane)?.parents else { return false }
-        var current: UInt64? = checkpoint
-        var steps = 0
-        while let c = current, steps <= parents.count {
-            if c == ancestor { return true }
-            current = parents[c]
-            steps += 1
-        }
-        return false
-    }
-
-    func span(_ a: TimelineNodeKey, _ b: TimelineNodeKey) -> TimelineSpan? {
-        guard a != b, a.checkpoint != b.checkpoint, let na = node(a), let nb = node(b) else { return nil }
-        if a.lane == b.lane {
-            let (from, to) = (na.createdAtNs, a.checkpoint) <= (nb.createdAtNs, b.checkpoint) ? (a, b) : (b, a)
-            return TimelineSpan(computer: a.lane, span: ReceiptSpan(from: from.checkpoint, to: to.checkpoint))
-        }
-        if forkSpanHolds(from: a, to: b) {
-            return TimelineSpan(computer: b.lane, span: ReceiptSpan(from: a.checkpoint, to: b.checkpoint))
-        }
-        if forkSpanHolds(from: b, to: a) {
-            return TimelineSpan(computer: a.lane, span: ReceiptSpan(from: b.checkpoint, to: a.checkpoint))
-        }
-        return nil
-    }
-
-    private func forkSpanHolds(from ancestor: TimelineNodeKey, to fork: TimelineNodeKey) -> Bool {
-        var current = fork.lane
-        var seen = Set<UInt64>()
-        while seen.insert(current).inserted, let lane = self.lane(current),
-              let parentLane = lane.parentLane, let forkPoint = lane.parentCheckpoint {
-            if parentLane == ancestor.lane {
-                return isAncestor(ancestor.checkpoint, of: forkPoint, on: parentLane)
-            }
-            current = parentLane
-        }
-        return false
-    }
-}
-
-struct TimelineAxis {
-    let times: [Int64]
-    let positions: [CGFloat]
-    let width: CGFloat
-    let ticks: [TimelineScene.Tick]
-
-    init(times: [Int64], viewportWidth: CGFloat) {
-        self.times = times
-        let left = TimelineLayout.leftPad
-        let steps = max(times.count - 1, 0)
-        let needed = (left + TimelineLayout.minStep * CGFloat(steps) + TimelineLayout.tailRoom).rounded(.up)
-        width = max(viewportWidth, needed)
-        let right = width - TimelineLayout.tailRoom
-
-        guard times.count > 1 else {
-            positions = times.isEmpty ? [] : [left]
-            ticks = times.first.map { [TimelineScene.Tick(x: left, text: Self.text(for: $0, after: nil))] } ?? []
-            return
-        }
-        let stretches = zip(times, times.dropFirst()).map { Self.span($0, $1) / 1_000_000_000 }
-        let counted = stretches.map { CGFloat(min(max($0, 0), TimelineLayout.longestCountedStretch)) }
-        let total = counted.reduce(0, +)
-        let spare = max(right - left - TimelineLayout.minStep * CGFloat(steps), 0)
-        var x = left
-        var placed = [left]
-        for c in counted {
-            x += TimelineLayout.minStep + (total > 0 ? spare * c / total : spare / CGFloat(steps))
-            placed.append(x.rounded())
-        }
-        positions = placed
-
-        var ticks: [TimelineScene.Tick] = []
-        var lastX = -CGFloat.infinity
-        var lastTime: Int64?
-        for (time, x) in zip(times, placed) where x - lastX >= TimelineLayout.minTickSpacing {
-            ticks.append(TimelineScene.Tick(x: x, text: Self.text(for: time, after: lastTime)))
-            lastX = x
-            lastTime = time
-        }
-        self.ticks = ticks
-    }
-
-    func x(_ ns: Int64, endX: CGFloat) -> CGFloat {
-        guard let first = times.first, let last = times.last, let firstX = positions.first,
-              let lastX = positions.last
-        else { return TimelineLayout.leftPad }
-        if ns < first { return max(firstX - 10, 4) }
-        if ns > last { return min(lastX + 16, endX - 10) }
-        var low = 0, high = times.count - 1
-        while high - low > 1 {
-            let mid = (low + high) / 2
-            if times[mid] <= ns { low = mid } else { high = mid }
-        }
-        guard times[high] > times[low] else { return positions[low] }
-        let part = CGFloat(Self.span(times[low], ns) / Self.span(times[low], times[high]))
-        return positions[low] + (positions[high] - positions[low]) * part
-    }
-
+enum TimelineAxis {
+    /// The nanoseconds between two times, which can be more than an `Int64` holds.
     static func span(_ from: Int64, _ to: Int64) -> Double {
         let (difference, overflow) = to.subtractingReportingOverflow(from)
         return overflow ? Double(to) - Double(from) : Double(difference)
     }
-
-    static func text(for ns: Int64, after previous: Int64?) -> String {
-        let date = TimelineTime.date(ns)
-        let calendar = Calendar.current
-        let sameDay = previous.map { calendar.isDate(TimelineTime.date($0), inSameDayAs: date) }
-            ?? calendar.isDateInToday(date)
-        return sameDay
-            ? date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-            : date.formatted(.dateTime.month(.abbreviated).day())
-    }
-}
-
-enum OverviewGrainAxis {
-    static func make(knots: [GrainKnot], leadNs: Int64?, nowNs: Int64, endX: CGFloat) -> GrainAxis {
-        var list: [GrainKnot] = []
-        let firstX = knots.first?.x ?? TimelineLayout.leftPad
-        if let leadNs, leadNs < knots.first?.timeNs ?? nowNs {
-            list.append(GrainKnot(timeNs: leadNs, x: max(4, min(firstX - TimelineLayout.minStep / 2, firstX))))
-        }
-        list += knots
-        return GrainAxis(knots: list).withLiveEnd(nowNs: nowNs, x: endX)
-    }
 }
 
 enum TimelineTime {
-    static func date(_ ns: Int64) -> Date {
-        Date(timeIntervalSince1970: Double(ns) / 1_000_000_000)
-    }
-
     static func ns(_ date: Date) -> Int64 {
         let value = date.timeIntervalSince1970 * 1_000_000_000
         guard value.isFinite else { return 0 }
@@ -2598,21 +2270,6 @@ extension CheckpointTrigger {
         case .beforeRestore: "Before restore"
         case .beforeDrop: "Before drop"
         }
-    }
-}
-
-/// Kept for `Wave2OverviewSpineV3Tests.overviewShiftClickSpanAndHistoryDoubleClickOpenTarget`.
-enum TimelineGraph {
-    static func shiftClickSpan(
-        selection: TimelineSelection?, target: TimelineNodeKey, in scene: TimelineScene
-    ) -> TimelineSpan? {
-        guard case .checkpoint(let first)? = selection, first != target else { return nil }
-        if first.lane == target.lane, first.checkpoint != target.checkpoint {
-            let from = min(first.checkpoint, target.checkpoint)
-            let to = max(first.checkpoint, target.checkpoint)
-            return TimelineSpan(computer: target.lane, span: ReceiptSpan(from: from, to: to))
-        }
-        return scene.span(first, target)
     }
 }
 

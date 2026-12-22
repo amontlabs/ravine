@@ -90,13 +90,10 @@ import Testing
     }
 
     @Test func aTimelinePickOfTheHistoryBeforeIsNoPick() {
-        var picked = HistoryPick<TimelineSelection>()
-        picked.set(.checkpoint(TimelineNodeKey(lane: 1, checkpoint: 3)), in: "a")
-        #expect(picked.value(in: "a") == .checkpoint(TimelineNodeKey(lane: 1, checkpoint: 3)))
-        #expect(picked.value(in: "b") == nil)
-        var comparing = HistoryPick<TimelineCompare>()
-        comparing.set(TimelineCompare(anchor: TimelineNodeKey(lane: 1, checkpoint: 1)), in: "a")
-        #expect(comparing.value(in: "b") == nil)
+        var anchor = HistoryPick<TimelineNodeKey>()
+        anchor.set(TimelineNodeKey(lane: 1, checkpoint: 3), in: "a")
+        #expect(anchor.value(in: "a") == TimelineNodeKey(lane: 1, checkpoint: 3))
+        #expect(anchor.value(in: "b") == nil)
     }
 
     // -----------------------------------------------------------------------------------------
