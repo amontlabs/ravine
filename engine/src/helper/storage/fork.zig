@@ -344,6 +344,21 @@ test "a fork that is not made says at which login and inode and why, and nothing
     try testing.expectEqualStrings("fork 9: a private key with one end missing was in inode 13: what was found of it is erased, and a part of it may be left\n", try forkLine(big, true, &out));
 }
 
+test "a fork says that a key was cut only when a line of one went and an end of it was not found" {
+    const disk = try testing.allocator.alloc(u8, 64 * image.block_size);
+    defer testing.allocator.free(disk);
+    var out: [log_line_max]u8 = undefined;
+    const line = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
+    // As Go's own tests hold a key: its header says it is one for tests.
+    const whole = "-----BEGIN RSA TESTING KEY-----\n" ++ line ++ line ++ "TUlJRQ==\n-----END RSA PRIVATE KEY-----\n";
+    const none = "It starts with -----BEGIN PRIVATE KEY-----\nssh-rsa " ++ line[0..64] ++ line[0..64] ++ " ana@example.org\n";
+    for ([_][]const u8{ whole, none }) |text| {
+        try image.format(disk, true);
+        try image.makeFile(disk, 13, 40, image.root_block, "a.txt", text);
+        try testing.expectEqualStrings("", try forkLine(disk, true, &out));
+    }
+}
+
 test "a fork refused before it starts says why" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();

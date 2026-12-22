@@ -75,7 +75,8 @@ pub fn keyAt(b: []const u8, at: usize) bool {
 /// `first` is the first of them, and marks the blocks it changed in `dirty`.
 pub fn erase(window: []u8, first: usize, starts: usize, dirty: []bool) Found {
     var found: Found = .{};
-    // A key without a header does not reach before the last marker.
+    // A key without a header does not reach before the last marker, which may be the header of a key
+    // for tests.
     var floor = first -| span_max;
     var at = first;
     // Each turn goes past a marker.
@@ -91,7 +92,7 @@ pub fn erase(window: []u8, first: usize, starts: usize, dirty: []bool) Found {
             const text = textBefore(window, @max(floor, (m + 1) -| span_max), m);
             floor = to;
             if (text) |t| found = found.with(eraseLines(window, t, null, .{ .from = m, .to = to }, dirty));
-        } else floor = at;
+        } else floor = m;
     }
     return found;
 }
