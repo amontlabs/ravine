@@ -139,8 +139,7 @@ pub fn connectWithin(path: []const u8, wait_ms: u32) ConnectError!Fd {
 pub const Started = struct { fd: Fd, pending: bool };
 
 /// Starts a connection to `path` on a socket that never waits, from before its `connect`: a
-/// listener whose queue is full leaves it `pending`, and the caller waits for it to be writable
-/// within its own time and reads how it ended with `connectEnded`.
+/// listener whose queue is full leaves it `pending`, not connected. `connectWithin` waits for one.
 pub fn connectStarted(path: []const u8) ConnectError!Started {
     const addr = try sockaddrOf(path);
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
@@ -160,14 +159,6 @@ pub fn connectStarted(path: []const u8) ConnectError!Started {
             else => return error.EngineUnreachable,
         }
     }
-}
-
-/// Whether a pending connection of `connectStarted`, now writable, was made.
-pub fn connectEnded(fd: Fd) bool {
-    var err: c_int = 0;
-    var len: c.socklen_t = @sizeOf(c_int);
-    if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&err), &len) != 0) return false;
-    return err == 0;
 }
 
 pub const AcceptError = error{
