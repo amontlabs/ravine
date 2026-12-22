@@ -400,11 +400,11 @@ pub const Engine = struct {
         var it = self.rt.recording.counts.iterator();
         while (it.next()) |kv| {
             const comp_id: core.ids.ComputerId = @fromBackingInt(kv.key_ptr.*);
-            if (indexOf(&st.computers, comp_id)) |idx| {
-                switch (st.computers.items[idx].state) {
-                    .paused => continue,
-                    .setting_up, .stopped, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
-                }
+            // A dropped computer's record ended with it, and `recordCounts` no longer gives it.
+            const idx = indexOf(&st.computers, comp_id) orelse continue;
+            switch (st.computers.items[idx].state) {
+                .paused => continue,
+                .setting_up, .stopped, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
             }
             kv.value_ptr.*.counts.tick(now) catch |err| switch (err) {
                 // The silence is written at the next tick.
@@ -6438,7 +6438,7 @@ test "the engine's record verifies whole while the line of who calls waits for a
     try std.testing.expect(e.reply.read.record_verify.ok);
 }
 
-test "a source is called silent once its interval passed since the engine began to listen to it, never before" {
+test "a source is called silent once its interval passed since the engine began to listen to it, never before, and never after its computer is dropped" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
     defer sim.deinit();
@@ -6486,6 +6486,19 @@ test "a source is called silent once its interval passed since the engine began 
         e.tickCounts(e.now_ns);
         try std.testing.expectEqual(@as(usize, 1), try silences(e));
     }
+
+    // The computer is dropped while the engine holds a source's count open: its record ends.
+    const st = e.rt.state();
+    var sink: TestSink = .{};
+    try e.rt.call(.host, HostCalls.header(.register, 0, 0, ""), "", &sink);
+    h.session = @backingInt(sink.answered.?.registered);
+    h.number = 1;
+    try h.run(.{ .computers = .{ .drop = .{ .computer = @fromBackingInt(1) } } });
+    try std.testing.expectEqual(@as(usize, 0), st.computers.constSlice().len);
+    const last = e.rt.recording.existingScope(1).?.head().?.seq;
+    e.now_ns += 10 * interval;
+    e.tickCounts(e.now_ns);
+    try std.testing.expectEqual(last, e.rt.recording.existingScope(1).?.head().?.seq);
 }
 
 /// How many silences the record of computer 1 holds.
