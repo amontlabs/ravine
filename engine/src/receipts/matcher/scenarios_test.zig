@@ -1922,6 +1922,34 @@ test "a file whose removal there was no room for is not taken to have its name s
     try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(freed).?);
 }
 
+test "a raw write whose fact there was no room for does not account for the next write of its block" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    try m.report(.{ .count = 0, .n = 0, .pser = 100, .body = raw(5000) });
+    // The transaction that brings it fills the table first.
+    for (0..8) |i| try m.fact(0, 21, 1 + i, &.{ .op = .change, .file = .{ .dev = root_dev, .ino = 50 + i, .gen = 1 }, .what = .{ .mode = true }, .mode = 0o600 });
+    try m.fact(0, 21, 9, &wfact(notes, 5000));
+    try m.applied(0, 21);
+    try m.flush(0, 1, null, 21);
+    try m.drained(0, 1);
+    try m.delivered(0, 21);
+    for (0..2) |_| {
+        _ = try m.decide();
+        var at = m.untaken();
+        while (m.next(&at)) |_| {}
+        m.took(at);
+        try m.letGo();
+    }
+    // The block is written again with no report.
+    const hidden = m.nextFact();
+    try m.commit(0, 22, 1, 10, &.{wfact(notes, 5000)});
+    try m.delivered(0, 22);
+    _ = try m.decide();
+    try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(hidden).?);
+}
+
 test "a report whose fellow the ring lost before it is not called a lie" {
     for ([_]bool{ false, true }) |before_a_checkpoint| {
         var w = try W.init();

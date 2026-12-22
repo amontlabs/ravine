@@ -510,8 +510,9 @@ const Forgotten = struct {
     blocks: bool = false,
     /// There was no room for something of the count, whatever it was.
     room: bool = false,
-    /// The commits a fact was left out of, the first not settled and the last.
-    left_out: ?struct { lo: Tid, hi: Tid } = null,
+    /// The commits a fact was left out of, the first not settled and the last, and the mark of the last
+    /// once it has one.
+    left_out: ?struct { lo: Tid, hi: Tid, mark: Number = unmarked } = null,
 
     fn noteSocket(self: *Forgotten, proto: types.Proto, n: Number) void {
         const x = &self.sockets[@backingInt(proto)];
@@ -1150,6 +1151,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .blkwrite => |b| {
                     k.body = .{ .blkwrite = .{ .offset = b.offset, .len = b.len } };
                     class = .raw;
+                    self.doubtRaw(&k);
                 },
                 .tcp_syn => |*s| {
                     k.body = .{ .tcp_syn = .{ .dst = s.flow.dst, .isn = s.isn, .dport = s.flow.dport } };
@@ -1412,7 +1414,18 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 for (0..n) |_| self.join(mark_n);
             }
             self.joinLeftOut();
+            if (self.forgotten[c].left_out) |*x| if (x.mark == unmarked and x.hi <= through) {
+                x.mark = mark_n;
+                for (self.raws[0..self.raw_len]) |j| self.doubtRaw(&self.kept[j]);
+            };
             self.unsettled = true;
+        }
+
+        /// A fact left out can have been the first to touch the blocks of a raw write from before its
+        /// mark, which is spent on it: whether the next is still its own is not known.
+        fn doubtRaw(self: *const Self, r: *Kept) void {
+            const x = self.forgotten[r.count].left_out orelse return;
+            if (r.n < x.mark) r.author.of = .{ .none = .gap };
         }
 
         /// The rows of facts left out join those to decide, after the facts given before them, as

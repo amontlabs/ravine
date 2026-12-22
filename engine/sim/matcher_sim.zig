@@ -308,8 +308,9 @@ const Act = struct {
     step: Step = .last,
     /// Its name is in a directory whose names the disk source does not see: the inode alone shows it.
     unseen: bool = false,
-    /// A name of the file it frees could have gone unseen.
+    /// A name of the file it frees could have gone unseen; and the freeing began with the removal.
     doubt: bool = false,
+    with_removal: bool = false,
     fact: ?u32 = null,
 };
 
@@ -1066,7 +1067,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             // the removal.
             const whole = self.acts[n.made.?].count == self.m.count();
             const first = if (n.freed_by) |x| &self.acts[x] else act;
-            act.doubt = self.couldGoUnseen(key) and (whole or first.tid != bare.tid);
+            act.with_removal = first.tid == bare.tid;
+            act.doubt = self.couldGoUnseen(key) and (whole or !act.with_removal);
             self.cov.freeings += 1;
             if (n.steps == 1) self.cov.long_freeings += 1;
             if (act.doubt) self.cov.freeings_in_doubt += 1;
@@ -1480,7 +1482,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 const o = self.opinionOfAct(a) orelse continue;
                 if (act.kind == .free) {
                     const gap: T.FactOpinion = .{ .unattributed = .gap };
-                    if (act.doubt and !o.eql(gap))
+                    // With no room for a fact, the names are not known either, but its freeing with the removal
+                    // says enough.
+                    const with = act.with_removal and !self.m.hadRoom(self.given[act.fact.?].count);
+                    if (act.doubt and !with and !o.eql(gap))
                         if (seen(fail(.freeing_follows, step, "act {d}, a freeing with a name that could have gone unseen, shown as {any}, not a gap", .{ a, o }))) |v| return v;
                     if (self.opinionOfAct(act.of.?)) |was| {
                         const of = &self.acts[act.of.?];
