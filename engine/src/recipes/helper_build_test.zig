@@ -877,6 +877,14 @@ test "the folder and disk of a build whose process was killed are removed by the
         if (dir.ptr == old.ptr) try fixtures.changedAgo(disk, 2 * std.time.s_per_day);
         if (dir.ptr == old.ptr or dir.ptr == recent.ptr) try fixtures.changedAgo(dir, 2 * std.time.s_per_day);
     }
+    // A folder of a name no build gives, though it says that its owner is gone.
+    var other_buf: sys.PathBuf = undefined;
+    const not_a_build = try sys.pathZ(&other_buf, "{s}/computers/c-00000000000000aa-mine", .{setup.dataDir()});
+    try sys.mkdirPrivate(not_a_build);
+    {
+        var buf: sys.PathBuf = undefined;
+        try fixtures.writeFile(try sys.pathZ(&buf, "{s}/owner", .{not_a_build}), "");
+    }
     // A link of such a name, to a folder that is not a build's.
     var link_buf: sys.PathBuf = undefined;
     var target_buf: sys.PathBuf = undefined;
@@ -898,9 +906,10 @@ test "the folder and disk of a build whose process was killed are removed by the
     try testing.expect(fixtures.exists(runs_on));
     try testing.expect(!fixtures.exists(old));
     try testing.expect(fixtures.exists(recent));
+    try testing.expect(fixtures.exists(not_a_build));
     try testing.expect(fixtures.exists(try sys.pathZ(&file_buf, "{s}/precious", .{target})));
-    try testing.expectEqual(@as(usize, 5), try setup.folders());
+    try testing.expectEqual(@as(usize, 6), try setup.folders());
     try testing.expectEqual(builder.ChildStatus.running, under_way.poll());
     child.killAndWait();
-    try testing.expectEqual(@as(usize, 4), try setup.folders());
+    try testing.expectEqual(@as(usize, 5), try setup.folders());
 }
