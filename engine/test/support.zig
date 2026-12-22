@@ -476,6 +476,12 @@ pub const FakeEngine = struct {
             .message => |m| m,
             .closed, .bad, .refuse => return error.Closed,
         };
+        switch (msg.header.kind) {
+            // Sent with `mutex` free: a client that stops reading holds the send, and a test asks
+            // `followsSeen` meanwhile.
+            .follow => return self.sendFollow(fd),
+            .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .events, .resync, .error_msg, .stop_engine => {},
+        }
         self.mutex.lock();
         defer self.mutex.unlock();
         switch (msg.header.kind) {
@@ -495,22 +501,6 @@ pub const FakeEngine = struct {
                 try socket.sendMessage(fd, self.buf, .registered, self.registers_seen, 0, &socket.no_nonce, &registered);
             },
             .read => try self.sendState(fd),
-            .follow => {
-                const nth = self.follows_seen;
-                self.follows_seen += 1;
-                if (nth >= self.follows.len) return;
-                var at: usize = 0;
-                const records = self.follows[nth];
-                while (at < records.len) {
-                    const take = @min(records.len - at, api.events_per_message_max);
-                    const events = try self.gpa.create(api.Events);
-                    defer self.gpa.destroy(events);
-                    events.* = .{ .history = self.projection.history, .records = .{} };
-                    for (records[at..][0..take]) |r| try events.records.append(r);
-                    try socket.sendMessage(fd, self.buf, .events, 0, 0, &socket.no_nonce, events);
-                    at += take;
-                }
-            },
             .request => {
                 const nth = self.requests_seen;
                 self.requests_seen += 1;
@@ -531,7 +521,28 @@ pub const FakeEngine = struct {
                     },
                 }
             },
-            .welcome, .registered, .reply, .state, .events, .resync, .error_msg, .stop_engine => return error.Closed,
+            .follow, .welcome, .registered, .reply, .state, .events, .resync, .error_msg, .stop_engine => return error.Closed,
+        }
+    }
+
+    /// The batch of events this `follow` gets, if there is one.
+    fn sendFollow(self: *FakeEngine, fd: sys.Fd) !void {
+        const nth = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            defer self.follows_seen += 1;
+            break :blk self.follows_seen;
+        };
+        if (nth >= self.follows.len) return;
+        const events = try self.gpa.create(api.Events);
+        defer self.gpa.destroy(events);
+        var left = self.follows[nth];
+        while (left.len > 0) {
+            const take = @min(left.len, api.events_per_message_max);
+            events.* = .{ .history = self.projection.history, .records = .{} };
+            for (left[0..take]) |r| try events.records.append(r);
+            try socket.sendMessage(fd, self.buf, .events, 0, 0, &socket.no_nonce, events);
+            left = left[take..];
         }
     }
 
