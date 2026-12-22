@@ -7,7 +7,6 @@ const std = @import("std");
 const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const image = @import("image.zig");
-const meta_csum = @import("csum.zig");
 const scrub = @import("scrub.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -319,24 +318,13 @@ test "one file reached by two paths is removed once, and every checksum holds" {
     try image.makeDir(d, 23, 48, 17, 44, ".gemini");
     try image.makeFile(d, 24, 49, 48, "oauth_creds.json", "geminisecret");
     try image.makeLink(d, 25, 44, ".claude.json", ".gemini/oauth_creds.json", 0);
-    image.sealChecksums(d);
-    const seed = meta_csum.seed(d[1024..2048]);
-    const dirs = [_]struct { b: u64, ino: u32 }{ .{ .b = 40, .ino = 13 }, .{ .b = 48, .ino = 23 } };
-    for (dirs) |x| {
-        const blk = d[@intCast(x.b * block_size)..][0..block_size];
-        addDirTail(blk);
-        meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, x.ino, 1), blk);
-    }
-    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
-    meta_csum.sealSuper(d[1024..2048]);
+    image.sealAll(d);
     var made = try Scrubbed.run(d);
     defer made.sim.deinit();
     try testing.expect(!made.holds("codexsecret") and !made.holds("geminisecret"));
     const out = try gpa.dupe(u8, made.sim.contents("fork.tmp") orelse return error.TestUnexpectedResult);
     defer gpa.free(out);
-    try testing.expect(meta_csum.superOk(out[1024..2048]));
-    for (dirs) |x| try testing.expect(meta_csum.dirBlockOk(meta_csum.inodeSeed(seed, x.ino, 1), out[@intCast(x.b * block_size)..][0..block_size]));
-    for (1..30) |i| try testing.expect(meta_csum.inodeOk(seed, @intCast(i), inodeBytes(out, @intCast(i))));
+    try image.expectSealed(out);
     // Both files are on the orphan list, each once, with no link left; the links are as they were.
     const first = ext4.le32(out[1024..2048], 0xE8);
     const second = ext4.le32(inodeBytes(out, first), 20);
@@ -344,23 +332,6 @@ test "one file reached by two paths is removed once, and every checksum holds" {
     try testing.expectEqual(@as(u32, 0), ext4.le32(inodeBytes(out, second), 20));
     for ([_]u32{ 15, 24 }) |ino| try testing.expectEqual(@as(u16, 0), ext4.le16(inodeBytes(out, ino), 26));
     for ([_]u32{ 19, 22, 25 }) |ino| try testing.expectEqualSlices(u8, inodeBytes(d, ino), inodeBytes(out, ino));
-}
-
-/// Gives a directory block the tail that holds its checksum: its last record gives up 12 bytes.
-fn addDirTail(blk: []u8) void {
-    var at: usize = 0;
-    for (0..block_size / 8) |_| {
-        const rec = ext4.le16(blk, at + 4);
-        if (at + rec == block_size) {
-            std.mem.writeInt(u16, blk[at + 4 ..][0..2], rec - 12, .little);
-            break;
-        }
-        at += rec;
-    }
-    const t = blk[block_size - 12 ..];
-    @memset(t, 0);
-    std.mem.writeInt(u16, t[4..6], 12, .little);
-    t[7] = 0xDE;
 }
 
 /// A tree of folders, files and links as the kernel sees it, by whole paths, and its lookup written
@@ -536,4 +507,45 @@ test "the scrub removes the files a plain lookup of each login path finds, whate
     errdefer std.debug.print("{d} files went, {d} past links\n", .{ gone, through_links });
     try testing.expect(gone > 300);
     try testing.expect(through_links > 50);
+}
+
+test "a folder's block with a wrong checksum on the way to a login refuses the fork" {
+    // `/root/.codex` is a link to `/srv/.codex`, and `/srv` has an index in its first block, its
+    // names in the second.
+    const d = try testImage(64);
+    defer gpa.free(d);
+    try makeSrv(d);
+    try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
+    try image.makeLink(d, 18, 44, ".codex", "/srv/.codex", 0);
+    const index = d[40 * block_size ..][0..block_size];
+    const names = d[46 * block_size ..][0..block_size];
+    names.* = index.*;
+    // The second block has no "." and "..": their entries name nothing.
+    @memset(names[0..4], 0);
+    @memset(names[12..16], 0);
+    @memset(index[12..], 0);
+    std.mem.writeInt(u32, index[12..16], image.root_ino, .little);
+    std.mem.writeInt(u16, index[16..18], block_size - 12, .little);
+    @memcpy(index[18..22], "\x02\x02..");
+    index[29] = 8;
+    std.mem.writeInt(u16, index[32..34], (block_size - 32 - 8) / 8, .little);
+    std.mem.writeInt(u16, index[34..36], 1, .little);
+    std.mem.writeInt(u32, index[36..40], 1, .little);
+    image.writeInodeExtents(d, 13, 0x41ED, 2 * block_size, 2, &.{ .{ 40, 1 }, .{ 46, 1 } }, 1);
+    image.setBlockUsed(d, 46, true);
+    std.mem.writeInt(u32, inodeBytes(d, 13)[32..36], ext4.extents_flag | 0x1000, .little);
+    image.sealAll(d);
+    var made = try Scrubbed.run(d);
+    try testing.expect(!made.holds("codexsecret"));
+    made.sim.deinit();
+    for ([_]u64{ image.root_block, 44, 40, 46, 41 }) |b| {
+        const bad = try gpa.dupe(u8, d);
+        defer gpa.free(bad);
+        // A bit of the first entry's kind, which no lookup reads.
+        bad[b * block_size + 7] ^= 0x40;
+        refused(error.Checksum, bad) catch |err| {
+            std.debug.print("not refused: block {d}\n", .{b});
+            return err;
+        };
+    }
 }

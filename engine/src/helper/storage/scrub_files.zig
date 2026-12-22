@@ -253,7 +253,9 @@ pub const Fs = struct {
     }
 
     /// Calls `visit` with each live entry of directory `dir`, and the block that holds it, until
-    /// it returns true.
+    /// it returns true. On a filesystem that keeps metadata checksums a block must hold its own,
+    /// made from the directory's number, as the kernel asks: an entry of a damaged block, or of
+    /// another directory's, could lead a login's path to a file that is no login.
     fn entries(self: *Fs, dir: u32, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, ext4.Dirent) Error!bool) Error!void {
         var raw: Block = undefined;
         const d = try self.load(dir, &raw);
@@ -264,6 +266,8 @@ pub const Fs = struct {
         var tree: [ext4.extents_max]u64 = undefined;
         var exts: [ext4.extents_max]ext4.Extent = undefined;
         const got = try ext4.extents(self.geo, &d.inode, self.reader, &exts, &tree);
+        const dir_seed = meta_csum.inodeSeed(self.seed, dir, d.inode.generation);
+        const indexed = d.inode.flags & index_flag != 0;
         var seen: usize = 0;
         var block: Block = undefined;
         for (exts[0..got.extents]) |e| {
@@ -272,6 +276,13 @@ pub const Fs = struct {
                 if (seen > dir_blocks_max) return error.TooMany;
                 self.dir_blocks += 1;
                 try self.reader.get(e.pblk + k, &block);
+                if (self.sums) {
+                    // An index's blocks are the first, and those with one unused entry as long as
+                    // the block.
+                    const index = indexed and (e.lblk + k == 0 or ext4.le16(&block, 4) == block_size);
+                    const whole = if (index) meta_csum.indexBlockOk(dir_seed, &block) else meta_csum.hasDirTail(&block) and meta_csum.dirBlockOk(dir_seed, &block);
+                    if (!whole) return error.Checksum;
+                }
                 var it: ext4.Dirents = .{ .block = &block };
                 while (try it.next()) |entry| {
                     if (try visit(ctx, e.pblk + k, entry)) return;

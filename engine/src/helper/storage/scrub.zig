@@ -535,7 +535,7 @@ test "the scrub keeps the superblocks' checksums whole" {
     defer sim.deinit();
     const disk = try testImage();
     defer testing.allocator.free(disk);
-    image.sealChecksums(disk);
+    image.sealAll(disk);
     const logical = try testing.allocator.dupe(u8, disk);
     defer testing.allocator.free(logical);
     image.setBlockUsed(logical, 40, true);
@@ -764,7 +764,7 @@ fn orphanFileDiskWith(d: []u8, slots: []const u32, magic: u32, csum: bool, bad_s
     for (slots, 0..) |ino, i| std.mem.writeInt(u32, ob[i * 4 ..][0..4], ino, .little);
     std.mem.writeInt(u32, ob[ext4.orphan_block_magic_at..][0..4], magic, .little);
     if (csum) {
-        image.sealChecksums(d);
+        image.sealAll(d);
         meta_csum.sealOrphanBlock(meta_csum.seed(sb), orphan_ino, orphan_gen, orphan_block, ob);
         if (bad_sum) ob[block_size - 1] ^= 1;
         meta_csum.sealSuper(sb);
@@ -904,25 +904,6 @@ test "a private key across a file's blocks goes, and the text after it stays" {
     try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
 }
 
-/// Gives directory block `b` of directory `dir` the tail that holds its checksum.
-fn addDirTail(d: []u8, b: u64) void {
-    const blk = d[b * block_size ..][0..block_size];
-    var at: usize = 0;
-    // The last record gives up the block's last 12 bytes.
-    for (0..block_size / 8) |_| {
-        const rec = std.mem.readInt(u16, blk[at + 4 ..][0..2], .little);
-        if (at + rec == block_size) {
-            std.mem.writeInt(u16, blk[at + 4 ..][0..2], rec - 12, .little);
-            break;
-        }
-        at += rec;
-    }
-    const t = blk[block_size - 12 ..];
-    @memset(t, 0);
-    std.mem.writeInt(u16, t[4..6], 12, .little);
-    t[7] = 0xDE;
-}
-
 fn inodeBytes(d: []u8, ino: u32) []u8 {
     return d[image.itable_block * block_size + (ino - 1) * image.inode_size ..][0..image.inode_size];
 }
@@ -943,24 +924,14 @@ test "secrets are removed as ext4 removes files, and every checksum holds" {
     // A second name of the same file, which stays as an empty file.
     try image.addEntry(d, root, 20, "backup.json", 1);
     std.mem.writeInt(u16, inodeBytes(d, 20)[26..28], 2, .little);
-    image.sealChecksums(d);
-    const sb = d[1024..2048];
-    const seed = meta_csum.seed(sb);
-    for ([_]u64{ 41, 44, 45 }) |b| addDirTail(d, b);
-    const dirs = [_]struct { b: u64, ino: u32 }{ .{ .b = 41, .ino = 14 }, .{ .b = 44, .ino = 17 }, .{ .b = 45, .ino = 18 } };
-    for (dirs) |x| meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, x.ino, 1), d[x.b * block_size ..][0..block_size]);
-    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
-    meta_csum.sealSuper(sb);
-
+    image.sealAll(d);
     const out = try testing.allocator.dupe(u8, try scrubbed(&sim, d, &.{"RAVINETOK-"}));
     defer testing.allocator.free(out);
     for ([_][]const u8{ "hostkeysecret", "codexsecret", "claudesecret" }) |secret| {
         try testing.expect(std.mem.indexOf(u8, out, secret) == null);
     }
     const osb = out[1024..2048];
-    try testing.expect(meta_csum.superOk(osb));
-    for (dirs) |x| try testing.expect(meta_csum.dirBlockOk(meta_csum.inodeSeed(seed, x.ino, 1), out[x.b * block_size ..][0..block_size]));
-    for (1..30) |i| try testing.expect(meta_csum.inodeOk(seed, @intCast(i), inodeBytes(out, @intCast(i))));
+    try image.expectSealed(out);
     // Each removed file is on the orphan list with no size: the fork's kernel deletes the two
     // with no name left and empties the one that keeps its second name.
     var on_list: [3]u32 = undefined;
@@ -992,22 +963,14 @@ const Tail = enum { none, good, bad };
 fn checksummedLogin(d: []u8, tail: Tail) !void {
     try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
     try image.makeFile(d, 20, 47, 44, ".claude.json", "claudesecret");
-    image.sealChecksums(d);
-    const seed = meta_csum.seed(d[1024..2048]);
     const blk = d[44 * block_size ..][0..block_size];
+    const no_tail = blk.*;
+    image.sealAll(d);
     switch (tail) {
-        .none => {},
-        .good, .bad => {
-            addDirTail(d, 44);
-            meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, 17, 1), blk);
-        },
-    }
-    switch (tail) {
+        .none => blk.* = no_tail,
+        .good => {},
         .bad => blk[block_size - 4] ^= 1,
-        .none, .good => {},
     }
-    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
-    meta_csum.sealSuper(d[1024..2048]);
 }
 
 test "on a checksummed filesystem, a directory block with no checksum tail or a bad one fails the scrub" {
