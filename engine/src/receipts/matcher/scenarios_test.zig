@@ -15,6 +15,7 @@ const FileFact = types.FileFact;
 const FileKey = types.FileKey;
 const Body = types.Body;
 const FactOpinion = types.FactOpinion;
+const ReportOpinion = types.ReportOpinion;
 
 const root_dev: u32 = 0xFD00001;
 const vda_offset: u64 = 1048576;
@@ -635,6 +636,30 @@ test "65 reports of one fact: the 65th, of another run, still makes it several r
     try w.rep(200, write(notes, 10));
     const c10 = try w.commit(10, &.{wfact(notes, 5000)});
     try w.expect(c10, .{ .unattributed = .several_runs });
+}
+
+test "names in a directory the disk source forgot put no name in doubt that it sees" {
+    var w = try W.init();
+    defer w.deinit();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2600, .gen = 1 };
+    const tmp = try entry(700, "tmp");
+    w.m.forgetBlocks(700, 0);
+    // Run B makes and removes a name there; another appears in a directory that is seen.
+    try w.rep(200, .{ .name = .{ .op = .link, .file = key, .tid = 20, .entry = tmp } });
+    try w.rep(200, .{ .name = .{ .op = .unlink, .file = key, .tid = 20, .entry = tmp } });
+    const hidden = try w.commit(20, &.{.{ .op = .link, .file = key, .mode = 0o644, .entry = try entry(800, "z") }});
+    try w.expect(hidden, .{ .unattributed = .no_report });
+    // Run B's name there is not seen; run A's in the other directory is, and is no lie.
+    try w.rep(200, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = tmp } });
+    try w.rep(100, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = try entry(800, "y") } });
+    const at = w.m.nextReport();
+    const open = try w.commit(21, &.{.{ .op = .link, .file = key, .mode = 0o644, .entry = try entry(800, "y") }});
+    try w.expect(open, .{ .matched = run_a });
+    try testing.expectEqual(ReportOpinion{ .none = .disk_gap }, w.m.ofReport(at - 2).?);
+    try testing.expectEqual(ReportOpinion.matched, w.m.ofReport(at - 1).?);
+    // A file no report speaks of.
+    const quiet: FileKey = .{ .dev = root_dev, .ino = 2601, .gen = 1 };
+    try w.expect(try w.commit(22, &.{.{ .op = .link, .file = quiet, .mode = 0o644, .entry = try entry(800, "x") }}), .{ .unattributed = .no_report });
 }
 
 test "a file the disk source forgot and read again is in doubt no longer" {

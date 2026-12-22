@@ -213,7 +213,8 @@ const Parts = packed struct(u8) {
 
 /// What of a report the rules read. A name is kept as what the report does to the file's names.
 const Held = union(enum) {
-    name: struct { file: FileKey, change: Change, parent: u64, old_parent: u64, op: types.NameOp },
+    /// `change` is what it does in `parent`, `old` in `old_parent`, where a rename took it from.
+    name: struct { file: FileKey, change: Change, old: Change, parent: u64, old_parent: u64, op: types.NameOp },
     setattr: struct { file: FileKey, size: ?u64, mode: ?u16, sets: Parts },
     /// `time` is its transaction's, once the matcher let that commit go.
     /// `may`: a mapping it can be written through, not a write.
@@ -410,6 +411,8 @@ const Forgotten = struct {
 /// The outcome of folding a file's name and attribute reports of one transaction.
 const Fold = enum {
     matched,
+    /// So do those of names in directories the disk source sees: of the others it says nothing.
+    matched_seen,
     mismatch,
     cancelled_out,
     kernel_gap,
@@ -859,16 +862,17 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .fork, .exec, .exit, .touch, .connect => opinion = .{ .none = .nothing_to_compare },
                 .name => |*nm| {
                     var change: Change = .{};
+                    var old: Change = .{};
                     switch (nm.op) {
                         .create, .link => change.add(files_mod.nameId(&nm.entry)),
                         .tmpfile => {},
                         .unlink, .rename_over => change.remove(files_mod.nameId(&nm.entry)),
                         .rename => {
-                            if (nm.old) |*o| change.remove(files_mod.nameId(o));
+                            if (nm.old) |*o| old.remove(files_mod.nameId(o));
                             change.add(files_mod.nameId(&nm.entry));
                         },
                     }
-                    k.body = .{ .name = .{ .file = nm.file, .change = change, .parent = nm.entry.parent, .old_parent = if (nm.old) |*o| o.parent else nm.entry.parent, .op = nm.op } };
+                    k.body = .{ .name = .{ .file = nm.file, .change = change, .old = old, .parent = nm.entry.parent, .old_parent = if (nm.old) |*o| o.parent else nm.entry.parent, .op = nm.op } };
                     class = .name;
                     tid = nm.tid;
                 },
@@ -1488,8 +1492,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// The same for a report of a name or an attribute, by what the reports of its file's
         /// transaction come to: not when the disk shows another thing, and a gap when one may be
         /// missing.
-        fn accountFolded(self: *Self, sum: *Summary, j: u32, below: Number, says: Parts, covers: Parts) Error!void {
+        fn accountFolded(self: *Self, sum: *Summary, j: u32, f: *const KeptFact, covers: Parts) Error!void {
+            const says = f.body.file.parts;
             if (!says.meets(covers)) return;
+            const of_name = f.body.file.is.name;
             const r = &self.kept[j];
             const tid = self.tids[j];
             const settled = tid <= self.settled[r.count];
@@ -1507,12 +1513,19 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .nothing_to_compare => .nothing,
                     .cancelled_out, .not_read_from_outside, .not_committed, .count_closed => .cancelled_out,
                 },
-            } else try self.fold(r.count, r.body.file().?, tid, below);
+            } else try self.fold(r.count, r.body.file().?, tid, f.mark);
             switch (result) {
                 .matched, .nothing => self.account(sum, j, says, covers),
                 // The report lost could be another run's, of the same act.
                 .kernel_gap => sum.gap = true,
-                .mismatch => if (self.isNameHidden(j)) {
+                .matched_seen => if (!of_name or self.isNameSeen(j)) {
+                    self.account(sum, j, says, covers);
+                } else if (f.body.file.change.isNone()) {
+                    // A file made with no name shown can be the one the report names there.
+                    sum.gap = true;
+                },
+                // A name no report says is no other name's gap.
+                .mismatch => if (self.isNameHidden(j) and (!of_name or self.isNameTold(f))) {
                     sum.gap = true;
                 },
                 .cancelled_out => {},
@@ -1573,12 +1586,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 switch (r.body) {
                     .name => |*nm| {
                         if (tid == c and h.is.name) {
-                            try self.accountFolded(sum, j, f.mark, h.parts, .all);
+                            try self.accountFolded(sum, j, f, .all);
                         } else if (creates(nm.op) and data and tid <= c and c - tid <= create_window) {
-                            if (self.reaches(j, c, ended)) try self.accountFolded(sum, j, f.mark, h.parts, .content);
+                            if (self.reaches(j, c, ended)) try self.accountFolded(sum, j, f, .content);
                         }
                     },
-                    .setattr => |*sa| if (tid == c and h.op == .change) try self.accountFolded(sum, j, f.mark, h.parts, sa.sets),
+                    .setattr => |*sa| if (tid == c and h.op == .change) try self.accountFolded(sum, j, f, sa.sets),
                     .write => {
                         if (f.raw_only) continue;
                         // Data lands at a writeback from the write's transaction on, never before,
@@ -1631,7 +1644,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             var it = self.reportsOf(f.count, key);
             while (it.next()) |j| {
                 if (self.classes[j] != .name or self.tids[j] != removed or !inWindow(&self.kept[j], f) or !self.isOf(j, f.count, key)) continue;
-                try self.accountFolded(sum, j, f.mark, f.body.file.parts, .all);
+                try self.accountFolded(sum, j, f, .all);
             }
         }
 
@@ -1661,7 +1674,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (!inWindow(r, f) or !self.isOf(j, f.count, key)) continue;
                 const tid = self.tids[j];
                 switch (r.body) {
-                    .name => if (tid == c) try self.accountFolded(sum, j, f.mark, h.parts, .{ .rest = true }),
+                    .name => if (tid == c) try self.accountFolded(sum, j, f, .{ .rest = true }),
                     .write => if (landing and tid <= c and self.reaches(j, c, ended) and self.landsHere(i, j, c_time)) self.accountWrite(sum, j, h.parts, .{ .rest = true }),
                     .setattr, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
                 }
@@ -1682,6 +1695,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 };
                 switch (try self.fold(f.count, nm.file, c, f.mark)) {
                     .matched, .cancelled_out, .nothing => self.account(sum, j, h.parts, .content),
+                    // Another name could have been made in a directory whose names are not seen.
+                    .matched_seen => if (self.isBlind(f.count, key.ino, c)) {
+                        sum.gap = true;
+                    } else self.account(sum, j, h.parts, .content),
                     .kernel_gap => sum.gap = true,
                     .mismatch => if (self.isNameHidden(j)) {
                         sum.gap = true;
@@ -1945,6 +1962,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         fn foldAnew(self: *Self, c: Count, key: FileKey, tid: Tid, below: Number) Fold {
             var told: Change = .{};
+            // Of the names in directories whose blocks the disk source knows.
+            var told_seen: Change = .{};
             var made = false;
             var names = false;
             var only_removed = true;
@@ -1964,7 +1983,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .name => |*nm| {
                         if (first_n == null) first_n = r.n;
                         names = true;
-                        told.sum +%= nm.change.sum;
+                        told.sum +%= nm.change.sum +% nm.old.sum;
+                        if (!self.isBlind(c, nm.parent, tid)) told_seen.sum +%= nm.change.sum;
+                        if (!self.isBlind(c, nm.old_parent, tid)) told_seen.sum +%= nm.old.sum;
                         if (creates(nm.op)) made = true;
                         switch (nm.op) {
                             .unlink, .rename_over => {},
@@ -2005,7 +2026,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (self.counts.gapIn(c, lo, below)) return .kernel_gap;
             }
             if (made and told.isNone() and shown.isNone()) return .cancelled_out;
-            if (!told.eql(shown)) {
+            const all = told.eql(shown);
+            if (!all and !told_seen.eql(shown)) {
                 // The names of a file from before anything was seen are not known: nor is that the
                 // disk still shows the one said removed.
                 if (only_removed and !seen and self.namesAt(c, key, tid) == null) return .nothing;
@@ -2013,7 +2035,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (attributes and st == null and !names) return .nothing;
             if (mode == .not_shown or (length == .not_shown and !wrote)) return .mismatch;
-            return .matched;
+            return if (all) .matched else .matched_seen;
         }
 
         /// The file's mode and size once commit `tid` was applied, from its facts of the latest
@@ -2102,6 +2124,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (tid > ready) return if (closed) .{ .none = .kernel_gap } else null;
             return switch (try self.fold(r.count, r.body.file().?, tid, seen.mark)) {
                 .matched => .matched,
+                .matched_seen => if (self.isNameSeen(j)) .matched else .{ .none = .disk_gap },
                 .mismatch => if (self.isNameHidden(j)) .{ .none = .disk_gap } else .mismatch,
                 .cancelled_out => .{ .none = .cancelled_out },
                 .kernel_gap => .{ .none = .kernel_gap },
@@ -2117,6 +2140,35 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .name => |*nm| self.isBlind(r.count, nm.parent, self.tids[j]) or self.isBlind(r.count, nm.old_parent, self.tids[j]),
                 .setattr, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => false,
             };
+        }
+
+        /// Whether the disk source could see a name the report made or removed, or it is of none.
+        fn isNameSeen(self: *const Self, j: u32) bool {
+            const r = &self.kept[j];
+            return switch (r.body) {
+                .name => |*nm| !self.isBlind(r.count, nm.parent, self.tids[j]) or (!nm.old.isNone() and !self.isBlind(r.count, nm.old_parent, self.tids[j])),
+                .setattr, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => true,
+            };
+        }
+
+        /// Whether a report of the file says the name fact `f` shows made or removed; so for a file made
+        /// with none shown.
+        fn isNameTold(self: *Self, f: *const KeptFact) bool {
+            const change = f.body.file.change;
+            if (change.isNone()) return true;
+            const key = f.body.file.file.?;
+            var it = self.reportsOf(f.count, key);
+            while (it.next()) |j| {
+                if (self.tids[j] != f.commit or !self.isOf(j, f.count, key)) continue;
+                switch (self.kept[j].body) {
+                    .name => |*nm| {
+                        const both: Change = .{ .sum = nm.change.sum +% nm.old.sum };
+                        if (nm.change.eql(change) or nm.old.eql(change) or both.eql(change)) return true;
+                    },
+                    .setattr, .write, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => {},
+                }
+            }
+            return false;
         }
 
         /// A sync that returned: once every fact that can account for a write it settles is
