@@ -721,7 +721,9 @@ const Channel = struct {
 
     /// Counts `n` more bytes of body this connection may hold against what the computer's
     /// calls may hold at once. Returns false, counting nothing, past `service_bodies_max`.
+    /// No bytes always fit: another call's count may be past the bound until it is refused.
     fn reserve(self: *Channel, n: usize) bool {
+        if (n == 0) return true;
         const total = &self.shared.service_bodies;
         const was = total.fetchAdd(n, .monotonic);
         if (was + n > self.shared.service_bodies_max) {
@@ -2192,4 +2194,18 @@ test "a call whose body stopped coming holds no room another call's body needs, 
         h.shared.timeouts.idle_ms = 5000;
         try testing.expect(try other.read(body.len));
     }
+}
+
+test "a call whose body has not begun to come takes no room, so none is refused it" {
+    const h = try relay.Harness.create("{\"computer\":\"c1\",\"mode\":\"open\",\"roots\":\"r\"}", null);
+    defer h.destroy();
+    var b = try BodyBench.open(h.shared);
+    defer b.close();
+    // Another call asks for more than is left: it counts past the bound until it is refused.
+    const over = h.shared.service_bodies_max + 1;
+    h.shared.service_bodies.store(over, .release);
+    defer h.shared.service_bodies.store(0, .release);
+    try testing.expect(b.ch.reserve(0));
+    try testing.expect(!b.ch.reserve(1));
+    try testing.expectEqual(over, h.shared.service_bodies.load(.acquire));
 }
