@@ -3,6 +3,10 @@
 //! CRC32C of a buffer, inverted at both ends.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Whether the processor built for has CRC32C instructions: every Mac Ravine runs on does.
+const has_crc32cx = builtin.cpu.arch.isAARCH64() and builtin.cpu.has(.aarch64, .crc);
 
 /// Slicing-by-8 CRC32C tables (Castagnoli, reflected polynomial `0x82F6_3B78`). Kept local here
 /// because `storage` intentionally does not import `engine`/`protocol`.
@@ -26,6 +30,22 @@ const tables: [8][256]u32 = blk: {
 
 /// The bare update of `crc` with `bytes`.
 pub fn raw(crc: u32, bytes: []const u8) u32 {
+    if (!has_crc32cx or @inComptime()) return byTables(crc, bytes);
+    var c = crc;
+    var i: usize = 0;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        c = asm ("crc32cx %[out:w], %[c:w], %[v]"
+            : [out] "=r" (-> u32),
+            : [c] "r" (c),
+              [v] "r" (std.mem.readInt(u64, bytes[i..][0..8], .little)),
+        );
+    }
+    return byTables(c, bytes[i..]);
+}
+
+/// `raw` by the tables, where the processor has no instruction for it, and for a value known when
+/// the program is built.
+fn byTables(crc: u32, bytes: []const u8) u32 {
     var c = crc;
     var i: usize = 0;
     while (i + 8 <= bytes.len) : (i += 8) {
@@ -62,5 +82,6 @@ test "matches the usual CRC32C" {
         var slow = seed;
         for (buf[0..len]) |b| slow = tables[0][(slow ^ b) & 0xFF] ^ (slow >> 8);
         try std.testing.expectEqual(slow, raw(seed, buf[0..len]));
+        try std.testing.expectEqual(slow, byTables(seed, buf[0..len]));
     }
 }
