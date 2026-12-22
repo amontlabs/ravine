@@ -86,12 +86,16 @@ const Share = struct {
     fn add(s: *Share, n: usize) bool {
         if (n == 0) return true;
         const shared = s.shared orelse return true;
-        if (shared.kept.fetchAdd(n, .monotonic) + n > shared.kept_max) {
-            _ = shared.kept.fetchSub(n, .monotonic);
-            return false;
+        // Never counted before it is known to fit: another connection would find room taken that
+        // nothing holds.
+        var kept = shared.kept.load(.monotonic);
+        while (n <= shared.kept_max -| kept) {
+            kept = shared.kept.cmpxchgWeak(kept, kept + n, .monotonic, .monotonic) orelse {
+                s.n += n;
+                return true;
+            };
         }
-        s.n += n;
-        return true;
+        return false;
     }
 
     /// Counts `n` bytes in all, whatever was counted before.
@@ -8904,6 +8908,36 @@ fn expectKept(h: *Harness, want: usize) !void {
         var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
         _ = c.nanosleep(&ts, null);
     }
+}
+
+test "what fits the shared bound is counted, whatever does not fit is tried at the same moment" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.kept_max = 2;
+    const TooLarge = struct {
+        shared: *Shared,
+        stop: std.atomic.Value(bool) = .init(false),
+        fitted: bool = false,
+        fn run(t: *@This()) void {
+            var share: Share = .{ .shared = t.shared };
+            defer share.drop();
+            while (!t.stop.load(.acquire)) if (share.add(3)) {
+                t.fitted = true;
+            };
+        }
+    };
+    var other: TooLarge = .{ .shared = h.shared };
+    const thread = try std.Thread.spawn(.{}, TooLarge.run, .{&other});
+    var refused: usize = 0;
+    var share: Share = .{ .shared = h.shared };
+    for (0..200_000) |_| {
+        if (!share.add(2)) refused += 1;
+        share.drop();
+    }
+    other.stop.store(true, .release);
+    thread.join();
+    try testing.expectEqual(@as(usize, 0), refused);
+    try testing.expect(!other.fitted);
 }
 
 test "a request that comes slowly gives its room back once others need it, and not before" {
