@@ -44,7 +44,7 @@ pub const Job = struct {
     source: Source,
     tokens: []const []const u8,
     step: Step = .clone,
-    /// Where the fork says which step failed and why, in a line.
+    /// Where the fork says which step failed and why, and where a private key was cut, in a line.
     log: ?*std.Io.Writer = null,
     where: scrub_mod.Where = .{},
 
@@ -97,6 +97,14 @@ pub const Job = struct {
         }
     }
 
+    /// Says in which file a private key was cut, when one was.
+    fn sayCut(self: *const Job, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.where.cut.places == 0) return;
+        try w.print("fork {d}: a private key with one end missing was in ", .{self.id});
+        try self.where.cut.write(w);
+        try w.writeAll(": what was found of it is erased, and a part of it may be left\n");
+    }
+
     fn runStep(self: *Job, store: *delta.Store) Error!void {
         const s = store.s;
         var tb: [io_mod.name_max]u8 = undefined;
@@ -126,6 +134,10 @@ pub const Job = struct {
                     const h = try s.open(tmp);
                     defer s.close(h);
                     try scrub_mod.scrubSaying(store.gpa, s, h, self.tokens, &self.where);
+                    if (self.log) |w| self.sayCut(w) catch |full| switch (full) {
+                        // The line is cut where the writer's room ends.
+                        error.WriteFailed => {},
+                    };
                 }
                 self.step = if (scrub_first) .apply else .sync;
             },
@@ -183,7 +195,6 @@ fn scrubReason(err: Error) []const u8 {
         error.Checksum => "a wrong checksum",
         error.Overwritten => "a login or a private key written over the filesystem itself",
         error.KeyInName => "a file, a link or an attribute whose name holds a whole key: rename it",
-        error.Pem => "a private key that starts and never ends",
         error.Orphans => "a broken list of deleted files",
         error.Journal => "a journal that cannot be replayed",
         error.Feature => "a feature of ext4 that Ravine does not read",
@@ -222,17 +233,18 @@ fn clone(store: *delta.Store, source: Source, tmp: []const u8) Error!void {
 /// The longest line a fork that is not made says of itself.
 pub const log_line_max = 2048;
 
-/// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once. When it is not made, a
-/// line in `why` says at which step and for what reason, with nothing in it of the disk's text.
-pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, why: *std.Io.Writer) Error!void {
+/// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once. `lines` gets a line when a
+/// private key was cut, and one that says at which step and for what reason when the fork is not
+/// made, with nothing in them of the disk's text.
+pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, lines: *std.Io.Writer) Error!void {
     var job = Job.start(store, source, id, tokens) catch |err| {
-        why.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
+        lines.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
             // The line is cut where the writer's room ends.
             error.WriteFailed => {},
         };
         return err;
     };
-    job.log = why;
+    job.log = lines;
     for (0..std.enums.values(Step).len) |_| {
         if (job.isMade()) return;
         try job.advance(store);
@@ -283,8 +295,8 @@ test "a fork that fails after its rename leaves no made disk" {
     try testing.expect(sim.contents(chain_mod.fork_raw(&rb, 9)) == null);
 }
 
-/// The line a fork of `disk` says of itself, in `out`; empty when it is made.
-fn forkLine(disk: []const u8, out: *[log_line_max]u8) ![]const u8 {
+/// The line a fork of `disk` says of itself, in `out`; `made` says whether it must be made.
+fn forkLine(disk: []const u8, made: bool, out: *[log_line_max]u8) ![]const u8 {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     try sim.writeDurable(chain_mod.disk_name, disk);
@@ -293,8 +305,11 @@ fn forkLine(disk: []const u8, out: *[log_line_max]u8) ![]const u8 {
     try store.moment(1);
     _ = try store.flushDisk();
     var w: std.Io.Writer = .fixed(out);
-    make(&store, .{ .checkpoint = 1 }, 9, &.{"RAVINETOK-"}, &w) catch return w.buffered();
-    try testing.expectEqual(@as(usize, 0), w.buffered().len);
+    make(&store, .{ .checkpoint = 1 }, 9, &.{"RAVINETOK-"}, &w) catch {
+        try testing.expect(!made);
+        return w.buffered();
+    };
+    try testing.expect(made);
     return w.buffered();
 }
 
@@ -303,24 +318,24 @@ test "a fork that is not made says at which login and inode and why, and nothing
     defer testing.allocator.free(disk);
     var out: [log_line_max]u8 = undefined;
     try image.format(disk, true);
-    try testing.expectEqualStrings("", try forkLine(disk, &out));
+    try testing.expectEqualStrings("", try forkLine(disk, true, &out));
     // A home whose name holds a token, and in it a link to a folder that is broken.
     try image.makeDir(disk, 13, 40, image.root_ino, image.root_block, "home");
     try image.makeDir(disk, 14, 41, 13, 40, "ghp_0123456789abcdefghijABCDEFGHIJ012345");
     try image.makeDir(disk, 15, 42, image.root_ino, image.root_block, "secretplace");
     try image.makeLink(disk, 16, 41, ".codex", "/secretplace", 0);
     std.mem.writeInt(u16, disk[image.itable_block * image.block_size + 14 * image.inode_size ..][0..2], 0, .little);
-    try testing.expectEqualStrings("fork 9 was not made: removing the logins: looking for logins and host keys, .codex/auth.json in a home, inode 15: a folder or a link that cannot be read, or something that is neither where a folder should be\n", try forkLine(disk, &out));
-    // A file with a key that starts and never ends.
+    try testing.expectEqualStrings("fork 9 was not made: removing the logins: looking for logins and host keys, .codex/auth.json in a home, inode 15: a folder or a link that cannot be read, or something that is neither where a folder should be\n", try forkLine(disk, false, &out));
+    // A file with a key that starts and never ends: the fork is made.
     const big = try testing.allocator.alloc(u8, 140 * image.block_size);
     defer testing.allocator.free(big);
     try image.format(big, true);
     image.writeInode(big, 13, 0x8180, 100 * image.block_size, 1, 30, 100, 1);
     image.setInodeUsed(big, 13, true);
     @memset(big[30 * image.block_size ..][0 .. 100 * image.block_size], 'Q');
-    const head = "-----BEGIN RSA PRIVATE KEY-----\nabc\n";
+    const head = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
     @memcpy(big[30 * image.block_size ..][0..head.len], head);
-    try testing.expectEqualStrings("fork 9 was not made: removing the logins: reading the files for tokens and keys, inode 13: a private key that starts and never ends\n", try forkLine(big, &out));
+    try testing.expectEqualStrings("fork 9: a private key with one end missing was in inode 13: what was found of it is erased, and a part of it may be left\n", try forkLine(big, true, &out));
 }
 
 test "a fork refused before it starts says why" {

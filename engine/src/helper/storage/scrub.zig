@@ -10,9 +10,9 @@
 //!    files on the orphan list punched (`scrub_files.zig`);
 //! 4. every regular file is read in the order of its own blocks, and every copy of a known
 //!    program's token (its prefix and the token characters after it, `scrub_tokens.zig`) and
-//!    every PEM private key
-//!    (through its `-----END ... PRIVATE KEY-----` line, never past) is overwritten with zeros,
-//!    also when it runs from one block into another that is not next to it on the disk.
+//!    every PEM private key (`scrub_pem.zig`) is overwritten with zeros, also when it runs from one
+//!    block into another that is not next to it on the disk. What is found of a key that is cut
+//!    goes, and `Where` says so;
 //!    The names in folders, the targets of links and extended attributes are scrubbed by their own
 //!    form (`scrub_names.zig`): no name is rewritten, and every checksum that held is written
 //!    again;
@@ -38,7 +38,6 @@ const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
 
 pub const prefix_max = token_forms.prefix_max;
-pub const pem_max = files.pem_max;
 /// The most journal extents followed.
 const journal_extents_max = 64;
 /// The most revoke records a journal replay keeps.
@@ -106,7 +105,7 @@ pub fn scrubSaying(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, token
     where.enter(.free_blocks);
     try punchFree(s, h, &geo, &clean);
     where.enter(.whole_disk);
-    try overwriteTokens(gpa, s, h, size, tokens, &clean, &fs.kept);
+    if (try overwriteTokens(gpa, s, h, size, tokens, &clean, &fs.kept)) where.cut.add(0);
 }
 
 /// The journal's blocks, read when the replay first asks for each and kept in non-moving contiguous
@@ -357,8 +356,8 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, clean: *std.D
 /// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
 /// blocks before their punch, metadata, and blocks no file names. Skips sparse holes (`nextData`)
 /// and interior file/punched blocks already proven clean (`clean`). A block of `kept` holds names
-/// or is the filesystem's own, and is scrubbed or checked already: the pass reads nothing of it, a
-/// token before it ends there, and a private key that has not ended fails the scrub.
+/// or is the filesystem's own, and is scrubbed or checked already: the pass reads nothing of it, and
+/// what lies before it ends there. Returns whether a private key was found that is cut.
 fn overwriteTokens(
     gpa: std.mem.Allocator,
     s: StorageIo,
@@ -367,13 +366,14 @@ fn overwriteTokens(
     tokens: []const []const u8,
     clean: ?*const std.DynamicBitSetUnmanaged,
     kept: *const std.DynamicBitSetUnmanaged,
-) Error!void {
+) Error!bool {
     const chunk_blocks = 256;
     const chunk = chunk_blocks * block_size;
-    const buf = try gpa.alloc(u8, chunk + pem_max);
+    const look = files.look_blocks * block_size;
+    const buf = try gpa.alloc(u8, look + chunk + look);
     defer gpa.free(buf);
-    var dirty: [(chunk + pem_max) / block_size]bool = undefined;
-    var carry: files.Carry = .{};
+    var dirty: [chunk_blocks + 2 * files.look_blocks]bool = undefined;
+    var cut = false;
     var at: u64 = 0;
     while (at < size) {
         // Where the next block of names is, as far as this turn reads.
@@ -385,25 +385,23 @@ fn overwriteTokens(
             at += block_size;
             continue;
         }
-        if (!carry.active) {
-            if (clean) |c| {
-                var b: usize = @intCast(at / block_size);
-                while (b < c.bit_length and c.isSet(b)) b += 1;
-                const skipped = @as(u64, b) * block_size;
-                if (skipped > at) {
-                    at = @min(size, skipped);
-                    continue;
-                }
-            }
-            const next_off = (try s.nextData(h, at)) orelse break;
-            const aligned = (next_off / block_size) * block_size;
-            if (aligned > at) {
-                at = aligned;
+        if (clean) |c| {
+            var b: usize = @intCast(at / block_size);
+            while (b < c.bit_length and c.isSet(b)) b += 1;
+            const skipped = @as(u64, b) * block_size;
+            if (skipped > at) {
+                at = @min(size, skipped);
                 continue;
             }
         }
+        const next_off = (try s.nextData(h, at)) orelse break;
+        const aligned = (next_off / block_size) * block_size;
+        if (aligned > at) {
+            at = aligned;
+            continue;
+        }
         var span: u64 = @min(chunk, stop - at);
-        if (!carry.active) if (clean) |c| {
+        if (clean) |c| {
             const start_b: usize = @intCast(at / block_size);
             const max_b: usize = @intCast(@min(@as(u64, c.bit_length), (at + span) / block_size));
             var b = start_b;
@@ -419,24 +417,27 @@ fn overwriteTokens(
                     clean_run = 0;
                 }
             }
-        };
-        const want_len: usize = @intCast(@min(@as(u64, buf.len), @min(stop - at, span + pem_max)));
-        const got = try s.pread(h, buf[0..want_len], at);
-        if (got == 0) break;
-        const starts: usize = @intCast(@min(@as(u64, got), span));
+        }
+        // What is found here is read whole, with what lies before it and after, up to a block of
+        // names.
+        var first: usize = @intCast(at / block_size);
+        for (0..files.look_blocks) |_| {
+            if (first == 0 or (first <= kept.bit_length and kept.isSet(first - 1))) break;
+            first -= 1;
+        }
+        const base = @as(u64, first) * block_size;
+        const got = try s.pread(h, buf[0..@intCast(@min(stop, at + span + look) - base)], base);
+        const from: usize = @intCast(at - base);
+        if (got <= from) break;
+        const starts = @min(got, from + @as(usize, @intCast(span)));
         const dirty_blocks = (got + block_size - 1) / block_size;
         @memset(dirty[0..dirty_blocks], false);
-        const final = at + got >= stop;
-        // A token or key is found where it starts: in this chunk, read whole with what follows.
-        if (try files.scrubWindow(buf[0..got], starts, tokens, dirty[0..dirty_blocks], &carry, final)) {
-            try writeDirty(s, h, buf[0..got], at, dirty[0..dirty_blocks]);
-        }
-        // A key that runs into a block of names ends in none of what the pass may erase.
-        if (carry.cut and stop < size) return error.Pem;
-        // A key that runs on goes on in the next window, `starts` bytes later.
-        if (carry.active) carry.at -= starts;
-        at += starts;
+        const found = files.scrubWindow(buf[0..got], from, starts, tokens, dirty[0..dirty_blocks]);
+        if (found.changed) try writeDirty(s, h, buf[0..got], base, dirty[0..dirty_blocks]);
+        if (found.cut) cut = true;
+        at += starts - from;
     }
+    return cut;
 }
 
 /// Writes back the blocks of `buf`, read at `at`, that `dirty` marks, each run of them in one
@@ -559,6 +560,9 @@ test "the scrub keeps the superblocks' checksums whole" {
     try testing.expect(meta_csum.journalSuperOk(out[image.journal_block * block_size ..][0..1024]));
 }
 
+/// A made-up line of a key, as long as OpenSSL writes them.
+const rsa_line = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0";
+
 test "the scrub removes main's host keys, its agents' login files and private keys anywhere" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
@@ -567,7 +571,7 @@ test "the scrub removes main's host keys, its agents' login files and private ke
     const root = image.root_block;
     try image.makeDir(d, 13, 40, image.root_ino, root, "etc");
     try image.makeDir(d, 14, 41, 13, 40, "ssh");
-    const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/AAA=\n-----END OPENSSH PRIVATE KEY-----\n";
+    const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nb3BlbnNzaC1rZXk+/AAA=\n-----END OPENSSH PRIVATE KEY-----\n";
     try image.makeFile(d, 15, 42, 41, "ssh_host_ed25519_key", pem);
     try image.makeFile(d, 16, 43, 41, "ssh_host_ed25519_key.pub", "ssh-ed25519 AAAApublic host");
     try image.makeDir(d, 17, 44, image.root_ino, root, "root");
@@ -579,7 +583,7 @@ test "the scrub removes main's host keys, its agents' login files and private ke
     try image.makeDir(d, 23, 50, 22, 49, ".codex");
     try image.makeFile(d, 24, 51, 50, "auth.json", "{\"k\":\"codexsecret\"}");
     // A transcript quoting a private key.
-    try image.makeFile(d, 25, 52, root, "notes.txt", "said: -----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtD+/=\n-----END RSA PRIVATE KEY----- ok");
+    try image.makeFile(d, 25, 52, root, "notes.txt", "said: -----BEGIN RSA PRIVATE KEY-----\n" ++ rsa_line ++ "\nTUlJRXBRSUJBQUtD+/=\n-----END RSA PRIVATE KEY----- ok");
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
     for ([_][]const u8{ "b3BlbnNzaC1rZXk", "credsecret", "claudejsonsecret", "codexsecret", "TUlJRXBRSUJBQUtD", "BEGIN RSA PRIVATE" }) |secret| {
         if (std.mem.indexOf(u8, out, secret) != null) {
@@ -899,7 +903,7 @@ test "a private key across a file's blocks goes, and the text after it stays" {
     const d = try testImage();
     defer testing.allocator.free(d);
     try twoBlockFile(d);
-    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAkeybodyone+/\nAAAAkeybodytwo==\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT";
+    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAkeybodyone1+/" ++ rsa_line ++ "\nAAAAkeybodytwo==\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT";
     const split = 40;
     @memcpy(d[54 * block_size - split ..][0..split], key[0..split]);
     @memcpy(d[55 * block_size ..][0 .. key.len - split], key[split..]);
@@ -1023,7 +1027,7 @@ test "a private key longer than 16 KiB goes whole, and the text after it stays" 
     try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
 }
 
-test "a private key with no end past 256 KiB fails the scrub" {
+test "a private key with no end goes as far as a key can, and refuses no fork" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     const d = try testing.allocator.alloc(u8, 112 * block_size);
@@ -1034,7 +1038,10 @@ test "a private key with no end past 256 KiB fails the scrub" {
     try text.appendSlice(testing.allocator, "-----BEGIN RSA PRIVATE KEY-----\n");
     while (text.items.len < 72 * block_size) try text.appendSlice(testing.allocator, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789+/\n");
     try bigFile(d, text.items[0 .. 72 * block_size]);
-    try testing.expectError(error.Pem, scrubbed(&sim, d, &.{"RAVINETOK-"}));
+    const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
+    const body = out[30 * block_size ..][0..files.pem.span_max];
+    try testing.expect(std.mem.indexOf(u8, body, "QUJDREVG") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "PRIVATE KEY") == null);
 }
 
 test "an orphan list that names a free inode fails the scrub" {
@@ -1061,23 +1068,25 @@ test "a private key with punctuation in its body goes whole, in one block or acr
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(testing.allocator);
         try text.appendNTimes(testing.allocator, 'n', at);
-        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone!bang\n# comment; (x)\nAAAAtwo?\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
+        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone" ++ rsa_line ++ "!\n# comment; (x)\n" ++ rsa_line ++ "?\nAAAAtwo?\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
         try bigFile(d, text.items);
         const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-        for ([_][]const u8{ "AAAAone", "bang", "comment", "AAAAtwo", "PRIVATE KEY" }) |left| {
+        for ([_][]const u8{ "AAAAone", "TUlJ", "AAAAtwo", "PRIVATE KEY" }) |left| {
             if (std.mem.indexOf(u8, out, left) != null) {
                 std.debug.print("still there at {d}: {s}\n", .{ at, left });
                 return error.TestUnexpectedResult;
             }
         }
+        // It is no part of the key.
+        try testing.expect(std.mem.indexOf(u8, out, "# comment; (x)") != null);
         try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
     }
 }
 
 test "a key's end line across the edge of a window is read whole, and the text after it stays" {
-    // The file-order pass reads 64 blocks at a time, and wipes up to 80 bytes short of their end.
-    const cutoff = 64 * block_size - 80;
-    for ([_]usize{ 1, 3, 8, 9 }) |k| {
+    // The file-order pass reads 64 blocks at a time, and scans up to five short of their end.
+    const cutoff = 59 * block_size;
+    for ([_]usize{ 0, 1, 3, 8, 9, 40 }) |k| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
         defer sim.deinit();
         const d = try testing.allocator.alloc(u8, 112 * block_size);
@@ -1085,17 +1094,18 @@ test "a key's end line across the edge of a window is read whole, and the text a
         try image.format(d, true);
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(testing.allocator);
-        try text.appendNTimes(testing.allocator, 'n', 200 * 1024);
+        try text.appendNTimes(testing.allocator, 'n', cutoff - 12 * 1024);
         try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\n");
-        while (text.items.len < cutoff - k - 1) try text.append(testing.allocator, 'Q');
+        // Its last line is as long as the place of its end line asks.
+        while (text.items.len < cutoff - k - 200) try text.appendSlice(testing.allocator, rsa_line ++ "\n");
+        for (text.items.len..cutoff - k - 1) |i| try text.append(testing.allocator, rsa_line[i % rsa_line.len]);
         try text.append(testing.allocator, '\n');
-        text.shrinkRetainingCapacity(cutoff - k);
         try text.appendSlice(testing.allocator, "-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
         // More of the file, so a window ends inside the key.
         try text.appendNTimes(testing.allocator, 't', 2 * block_size);
         try bigFile(d, text.items);
         const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-        try testing.expect(std.mem.indexOf(u8, out, "QQQQ") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "TUlJ") == null);
         try testing.expect(std.mem.indexOf(u8, out, "PRIVATE KEY") == null);
         if (std.mem.indexOf(u8, out, "KEEP THIS TEXT\n") == null) {
             std.debug.print("text after the key lost with its end line {d} bytes before the edge\n", .{k});
@@ -1238,10 +1248,10 @@ test "a private key's markers in a program's bytes, with no key after them, are 
 
 test "a private key goes whole with CR LF, a blank line, a header line, or a NUL on a later line" {
     const keys = [_][]const u8{
-        "-----BEGIN RSA PRIVATE KEY-----\r\nTUlJRXBRSUJBQUtD\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
-        "-----BEGIN PRIVATE KEY-----\n\nTUlJRXBRSUJBQUtD\n-----END PRIVATE KEY-----\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\nTUlJRXBRSUJBQUtD\n-----END RSA PRIVATE KEY-----\n",
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/AAA=\nTUlJ\x00RXBRSUJBQUtD\n-----END OPENSSH PRIVATE KEY-----\n",
+        "-----BEGIN RSA PRIVATE KEY-----\r\n" ++ rsa_line ++ "\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
+        "-----BEGIN PRIVATE KEY-----\n\n" ++ rsa_line ++ "\n-----END PRIVATE KEY-----\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n" ++ rsa_line ++ "\n-----END RSA PRIVATE KEY-----\n",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n" ++ rsa_line ++ "\nTUlJ\x00" ++ rsa_line ++ "\nZm9vYmFy\n-----END OPENSSH PRIVATE KEY-----\n",
     };
     for (keys) |key| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
@@ -1252,7 +1262,7 @@ test "a private key goes whole with CR LF, a blank line, a header line, or a NUL
         const body = try std.fmt.bufPrint(&text, "before {s}after", .{key});
         try image.makeFile(d, 26, 30, image.root_block, "key.pem", body);
         const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-        for ([_][]const u8{ "BEGIN", "TUlJ", "PRIVATE KEY", "Proc-Type" }) |gone| {
+        for ([_][]const u8{ "BEGIN", "TUlJ", "Zm9v", "PRIVATE KEY" }) |gone| {
             if (std.mem.indexOf(u8, out, gone) != null) {
                 std.debug.print("still there: {s} of {s}\n", .{ gone, key[0..20] });
                 return error.TestUnexpectedResult;
@@ -1279,7 +1289,7 @@ test "the pass over the disk writes back only the blocks it changed" {
     @memcpy(bytes[size - 30 ..][0..21], "ghp_fedcba9876543210 ");
     try s.pwrite(h, bytes, 0);
     try s.fullsync(h);
-    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"}, null, &.{});
+    _ = try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"}, null, &.{});
     var written: usize = 0;
     for (sim.pending.items) |ch| switch (ch) {
         .write => |w| {

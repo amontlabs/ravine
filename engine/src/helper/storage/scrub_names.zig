@@ -9,6 +9,7 @@ const std = @import("std");
 const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const files = @import("scrub_files.zig");
+const pem = @import("scrub_pem.zig");
 const token_forms = @import("scrub_tokens.zig");
 
 const block_size = ext4.block_size;
@@ -21,8 +22,6 @@ const attribute_head = 16;
 const attributes_max = block_size / attribute_head;
 
 pub const Error = error{
-    /// A private key that no line ends.
-    Pem,
     /// A name, a link's target or an attribute's name holds a whole key.
     KeyInName,
     /// A token or a private key lies over what the kernel reads of the filesystem itself.
@@ -33,16 +32,15 @@ pub const Error = error{
 pub fn holdsKey(text: []const u8, tokens: []const []const u8) bool {
     if (token_forms.holdsKey(text, tokens)) return true;
     const begin = std.mem.indexOf(u8, text, "-----BEGIN ") orelse return false;
-    if (!files.pemStart(text, begin)) return false;
+    if (!pem.keyAt(text, begin)) return false;
     const end = std.mem.indexOfPos(u8, text, begin, "-----END ") orelse return false;
     return std.mem.indexOfPos(u8, text, end, "PRIVATE KEY-----") != null;
 }
 
 /// Erases every token and private key in `bytes`, which are in use by nothing or are a value of
 /// their own; returns whether there was one. What lies past their end is not looked at.
-pub fn erase(bytes: []u8, tokens: []const []const u8) error{Pem}!bool {
-    var carry: files.Carry = .{};
-    return files.scrubWindow(bytes, bytes.len, tokens, &.{}, &carry, true);
+pub fn erase(bytes: []u8, tokens: []const []const u8) bool {
+    return files.scrubWindow(bytes, 0, bytes.len, tokens, &.{}).changed;
 }
 
 /// Refuses a token or a private key that starts in `bytes[0..starts]`, which the kernel reads as
@@ -55,7 +53,7 @@ pub fn refuseOver(bytes: []const u8, starts: usize, tokens: []const []const u8) 
     // Each turn looks at one header, past the last.
     while (std.mem.indexOfPos(u8, bytes, at, "-----BEGIN ")) |i| : (at = i + 1) {
         if (i >= starts) return;
-        if (files.pemStart(bytes, i)) return error.Overwritten;
+        if (pem.keyAt(bytes, i)) return error.Overwritten;
     }
 }
 
@@ -64,7 +62,7 @@ pub fn refuseOver(bytes: []const u8, starts: usize, tokens: []const []const u8) 
 /// it names.
 pub fn scrubFolder(block: *ext4.Block, index: bool, tokens: []const []const u8, ino: *u32) Error!bool {
     // Most blocks hold the start of no key, and a disk may hold a million names.
-    const any = files.scanFirst(block, block_size, 0, tokens);
+    const any = files.scanFirst(block, 0, block_size, tokens);
     if (any.tok == null and any.pem == null) return false;
     if (index) if (meta_csum.indexOf(block)) |x| return erase(block[x.used..x.end], tokens);
     var changed = false;
@@ -77,13 +75,13 @@ pub fn scrubFolder(block: *ext4.Block, index: bool, tokens: []const []const u8, 
         const len: usize = if (named == 0) 0 else block[at + 6];
         // No name can be read from here on, by the kernel either.
         if (rec < 8 or rec % 4 != 0 or at + rec > block_size or 8 + len > rec) {
-            return try erase(block[at..], tokens) or changed;
+            return erase(block[at..], tokens) or changed;
         }
         if (holdsKey(block[at + 8 ..][0..len], tokens)) {
             ino.* = named;
             return error.KeyInName;
         }
-        if (try erase(block[at + 8 + len .. at + rec], tokens)) changed = true;
+        if (erase(block[at + 8 + len .. at + rec], tokens)) changed = true;
         at += rec;
     }
     return changed;
@@ -151,7 +149,7 @@ pub fn scrubAttributes(bytes: []u8, list: Attributes, tokens: []const []const u8
     for (found.list) |a| {
         if (holdsKey(bytes[a.at + attribute_head ..][0..a.name], tokens)) return error.KeyInName;
         used.setRangeValue(.{ .start = a.value, .end = a.value + std.mem.alignForward(usize, a.size, 4) }, true);
-        if (try erase(bytes[a.value..][0..a.size], tokens)) changed = true;
+        if (erase(bytes[a.value..][0..a.size], tokens)) changed = true;
     }
     if (changed) {
         for (found.list) |a| switch (a.hash) {
@@ -166,7 +164,7 @@ pub fn scrubAttributes(bytes: []u8, list: Attributes, tokens: []const []const u8
         while (from < bytes.len and used.isSet(from)) from += 1;
         var to = from;
         while (to < bytes.len and !used.isSet(to)) to += 1;
-        if (try erase(bytes[from..to], tokens)) changed = true;
+        if (erase(bytes[from..to], tokens)) changed = true;
         from = to;
     }
     return changed;

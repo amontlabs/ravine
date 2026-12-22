@@ -25,7 +25,7 @@ const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const names = @import("scrub_names.zig");
-const pem = @import("scrub_pem.zig");
+pub const pem = @import("scrub_pem.zig");
 const tokenEnd = @import("scrub_tokens.zig").tokenEnd;
 
 const StorageIo = io_mod.StorageIo;
@@ -94,6 +94,28 @@ pub const Where = struct {
     look: ?Look = null,
     /// The inode read last on the way: of the image, 0 for none.
     ino: u32 = 0,
+    /// Where private keys were found of which one end is missing.
+    cut: CutKeys = .{},
+
+    /// What was found of a cut key is erased. The rest may lie anywhere in its file, and nothing
+    /// says what it is: whoever keeps the fork is told.
+    pub const CutKeys = struct {
+        /// The first file, 0 for blocks that no file names.
+        ino: u32 = 0,
+        places: u32 = 0,
+
+        pub fn add(c: *CutKeys, ino: u32) void {
+            if (c.places == 0) c.ino = ino;
+            c.places +|= 1;
+        }
+
+        /// Says where they are; nothing when there is none.
+        pub fn write(c: *const CutKeys, out: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (c.places == 0) return;
+            if (c.ino == 0) try out.writeAll("blocks that no file names") else try out.print("inode {d}", .{c.ino});
+            if (c.places > 1) try out.print(" and in {d} more", .{c.places - 1});
+        }
+    };
 
     fn at(w: *Where, look: Look) void {
         w.look = look;
@@ -101,7 +123,7 @@ pub const Where = struct {
     }
 
     pub fn enter(w: *Where, step: Step) void {
-        w.* = .{ .step = step };
+        w.* = .{ .step = step, .cut = w.cut };
     }
 
     /// Says where the scrub was.
@@ -822,7 +844,10 @@ pub const Fs = struct {
                     self.where.ino = ino;
                     const inode = try ext4.Inode.parse(raw[i * self.geo.inode_size ..][0..self.geo.inode_size]);
                     switch (inode.kind()) {
-                        .file => try self.scrubFile(stream, &inode, tokens, clean),
+                        .file => {
+                            try self.scrubFile(stream, &inode, tokens, clean);
+                            if (stream.cut) self.where.cut.add(ino);
+                        },
                         .dir => try self.scrubFolder(ino, &inode, tokens),
                         .link, .other => {},
                     }
@@ -859,9 +884,7 @@ pub const Fs = struct {
 
     /// Overwrites the tokens and keys in the data of regular file `inode`.
     fn scrubFile(self: *Fs, stream: *Stream, inode: *const ext4.Inode, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
-        stream.n = 0;
-        stream.carry = .{};
-        stream.next = 0;
+        stream.start();
         if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
             try self.blockMapPass(.{ .file = stream }, tokens, &inode.iblock);
             return self.flush(stream, tokens, true);
@@ -896,7 +919,7 @@ pub const Fs = struct {
                 if (try self.scrubInode(raw[i * size ..][0..size], tokens)) changed = true;
             } else {
                 while (end < per and !live.isSet(end)) end += 1;
-                if (try names.erase(raw[i * size .. end * size], tokens)) changed = true;
+                if (names.erase(raw[i * size .. end * size], tokens)) changed = true;
             }
             i = end;
         }
@@ -938,7 +961,7 @@ pub const Fs = struct {
             changed = try names.scrubTarget(bytes[40..100], target, tokens);
             try names.refuseOver(bytes[100..], extra - 100, tokens);
         }
-        const rest = if (listed) try names.scrubAttributes(bytes[extra..], .in_inode, tokens) else try names.erase(bytes[extra..], tokens);
+        const rest = if (listed) try names.scrubAttributes(bytes[extra..], .in_inode, tokens) else names.erase(bytes[extra..], tokens);
         return changed or rest;
     }
 
@@ -1053,39 +1076,29 @@ pub const Fs = struct {
         for (1..4) |depth| try map.index(ext4.le32(iblock, 44 + 4 * depth), @intCast(depth), &lblk);
     }
 
-    /// Scans the blocks of `stream` for what starts in them, all of them when `all`, else all but
-    /// the last few, which a key that starts earlier can still run into; writes those it changed
-    /// and keeps the rest at the front.
+    /// Scans the blocks of `stream` not scanned yet for what starts in them, all of them when `all`,
+    /// else all but the last few, which a key that starts earlier can still run into; writes those
+    /// it changed and keeps the last at the front, with those a key can come from.
     fn flush(self: *Fs, stream: *Stream, tokens: []const []const u8, all: bool) Error!void {
-        const keep: usize = if (all) 0 else @min(stream.n, look_blocks);
-        const done = stream.n - keep;
+        const done = if (all) stream.n else stream.n -| look_blocks;
         var dirty: [stream_blocks]bool = @splat(false);
-        _ = try scrubWindow(stream.bytes[0 .. stream.n * block_size], done * block_size, tokens, dirty[0..stream.n], &stream.carry, all);
-        // A key that runs on goes on in the next window, which starts `done` blocks later; a
-        // hole or the file's end ends it.
-        if (all) {
-            stream.carry = .{};
-        } else if (stream.carry.active) {
-            stream.carry.at -= done * block_size;
-        }
-        for (0..done) |b| {
+        const found = scrubWindow(stream.bytes[0 .. stream.n * block_size], stream.scanned * block_size, done * block_size, tokens, dirty[0..stream.n]);
+        if (found.cut) stream.cut = true;
+        for (0..stream.n) |b| {
             if (dirty[b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
         }
-        for (0..keep) |b| {
-            stream.block(b).* = stream.block(done + b).*;
-            stream.pblk[b] = stream.pblk[done + b];
-            // A block kept and changed is written now: the next window finds nothing in it to
-            // change again, and would not mark it.
-            if (dirty[done + b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
+        const from = if (all) stream.n else done -| look_blocks;
+        for (from..stream.n, 0..) |b, to| {
+            stream.block(to).* = stream.block(b).*;
+            stream.pblk[to] = stream.pblk[b];
         }
-        stream.n = keep;
+        stream.n -= from;
+        stream.scanned = done - from;
     }
 };
 
-/// How far past a block a key that starts in it is read before the window moves on.
-pub const pem_max = 16384;
-/// The blocks a key that starts in a block can run into.
-const look_blocks = pem_max / block_size + 1;
+/// The blocks a key can run through on each side of a block it has an end in.
+pub const look_blocks = (pem.look + block_size - 1) / block_size;
 /// The blocks of a file read at once in its own order.
 const stream_blocks = 64;
 
@@ -1093,9 +1106,19 @@ const Stream = struct {
     bytes: [stream_blocks * block_size]u8,
     pblk: [stream_blocks]u64,
     n: usize,
-    carry: Carry,
+    /// How many of them were scanned already: they stay for a key whose end line is in the next.
+    scanned: usize,
+    /// A private key of the file is cut.
+    cut: bool,
     /// The logical block that follows the last one put in.
     next: u64,
+
+    fn start(self: *Stream) void {
+        self.n = 0;
+        self.scanned = 0;
+        self.cut = false;
+        self.next = 0;
+    }
 
     fn block(self: *Stream, i: usize) *Block {
         return self.bytes[i * block_size ..][0..block_size];
@@ -1248,139 +1271,9 @@ const BlockMap = struct {
     }
 };
 
-/// Zeros `window[i..end]` and marks the 4 KiB blocks it touches in `dirty`.
-fn wipe(window: []u8, i: usize, end: usize, dirty: []bool) void {
-    @memset(window[i..end], 0);
-    if (end == i) return;
-    for (i / block_size..(end - 1) / block_size + 1) |b| {
-        if (b < dirty.len) dirty[b] = true;
-    }
-}
-
-/// The longest private key wiped with no `-----END` line: past it the scrub fails.
-pub const pem_cap = 256 * 1024;
-/// The bytes a window keeps unwiped at its end while a key runs on, so the next window reads
-/// an end line split across the two whole.
-const pem_line = 80;
-
-/// A private key that runs past the end of a window into the next.
-pub const Carry = struct {
-    active: bool = false,
-    /// Where the wipe stopped, in the window it stopped in; the caller moves it into the next.
-    at: usize = 0,
-    /// The bytes of the key wiped so far.
-    wiped: usize = 0,
-    /// The last window ended before the key did.
-    cut: bool = false,
-};
-
-/// Wipes the private key from `from` through its `-----END ... PRIVATE KEY-----` line, whatever
-/// lies between: base64, header lines, comments, punctuation. With no end line in the window's
-/// usable part, it wipes that part and `carry` says where to go on; in the last window, it wipes
-/// to the end. Returns where the wipe ended. A key wiped past `pem_cap` with no end fails.
-fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry) error{Pem}!usize {
-    const end_marker = "-----END ";
-    const tail = "PRIVATE KEY-----";
-    const limit = if (final or window.len < pem_line) window.len else window.len - pem_line;
-    carry.active = false;
-    carry.cut = false;
-    var found: ?usize = null;
-    var search = from;
-    // Each turn looks at one "-----END " past the last: at most one per byte of the window.
-    while (search < limit) {
-        // Searched in the whole window: an end line that starts before the cut and runs across it
-        // is read whole here. One that starts after the cut is left, unwiped, to the next window.
-        const e = std.mem.indexOfPos(u8, window, search, end_marker) orelse break;
-        if (e >= limit) break;
-        const line = window[e..@min(window.len, e + pem_line)];
-        const line_end = std.mem.indexOfScalar(u8, line, '\n') orelse line.len;
-        if (std.mem.indexOf(u8, line[0..line_end], tail)) |t| {
-            found = e + t + tail.len;
-            break;
-        }
-        search = e + end_marker.len;
-    }
-    const end = found orelse limit;
-    if (found == null and !final) {
-        carry.active = true;
-        carry.at = limit;
-    }
-    carry.cut = found == null and final;
-    if (end > from) {
-        carry.wiped += end - from;
-        wipe(window, from, end, dirty);
-    }
-    if (carry.wiped > pem_cap) return error.Pem;
-    return end;
-}
-
-/// The most bytes of blank lines read between a key's first line and its body, and of the
-/// body's first line.
-const pem_body_look = 128;
-
-/// Whether the `-----BEGIN ` at `i` starts a private key, of a file whose lines end or on one line.
-pub fn pemStart(window: []const u8, i: usize) bool {
-    const at = headerEnd(window, i) orelse return false;
-    return linesAfter(window, at) or pem.bodyAfter(window, at) != null;
-}
-
-/// The end of the header at `i`, `-----BEGIN <label>PRIVATE KEY-----` with a label of capitals,
-/// digits, spaces and dashes, or null when it is another.
-fn headerEnd(window: []const u8, i: usize) ?usize {
-    const tail = "PRIVATE KEY-----";
-    const label = i + "-----BEGIN ".len;
-    const t = std.mem.indexOfPos(u8, window[0..@min(window.len, i + pem_line)], label, tail) orelse return null;
-    for (window[label..t]) |ch| {
-        if (!std.ascii.isUpper(ch) and !std.ascii.isDigit(ch) and ch != ' ' and ch != '-') return null;
-    }
-    return t + tail.len;
-}
-
-/// Whether the body of a private key follows the header that ends at `header_end`, as a PEM file
-/// writes one: the header has a line of its own; after any lines of spaces only, a first line of printable ASCII and
-/// spaces with something printed, ended by LF or CR LF: no tab, no lone CR, no other control.
-/// Programs and Python's compiled files hold the markers with no key after them: a NUL or a quote
-/// after the header, or binary bytes where the body would be. A key once started is wiped through
-/// its end line whatever its later lines hold.
-fn linesAfter(window: []const u8, header_end: usize) bool {
-    var at = header_end;
-    if (at < window.len and window[at] == '\r') at += 1;
-    if (at >= window.len or window[at] != '\n') return false;
-    at += 1;
-    // Blank lines, spaces and an end of line each, within `pem_body_look` bytes.
-    const blank_end = @min(window.len, at + pem_body_look);
-    while (true) {
-        var j = at;
-        while (j < blank_end and window[j] == ' ') j += 1;
-        if (j < blank_end and window[j] == '\n') {
-            at = j + 1;
-        } else if (j + 1 < blank_end and window[j] == '\r' and window[j + 1] == '\n') {
-            at = j + 2;
-        } else break;
-    }
-    // The first line of the body: spaces and printable ASCII, ended by LF or CR LF.
-    const line_end = @min(window.len, at + pem_body_look);
-    var printed = false;
-    var k = at;
-    while (k < line_end) : (k += 1) {
-        switch (window[k]) {
-            '\n' => break,
-            '\r' => {
-                if (k + 1 < window.len and window[k + 1] == '\n') break;
-                return false;
-            },
-            ' ' => {},
-            0x21...0x7E => printed = true,
-            else => return false,
-        }
-    }
-    return printed;
-}
-
-/// Single-pass 2-byte SIMD scan over `window[0..starts]`, returning the earliest position where
-/// any of `tokens` matches and the earliest position `>= pem_from` where `"-----BEGIN "` matches.
-pub fn scanFirst(window: []const u8, starts: usize, pem_from: usize, tokens: []const []const u8) struct { tok: ?usize, pem: ?usize } {
-    const begin = "-----BEGIN ";
+/// Single-pass 2-byte SIMD scan over `window[from..starts]`, returning the earliest position where
+/// any of `tokens` matches and the earliest one of a header or an end line.
+pub fn scanFirst(window: []const u8, from: usize, starts: usize, tokens: []const []const u8) struct { tok: ?usize, pem: ?usize } {
     var pairs: [8][2]u8 = undefined;
     var npairs: usize = 0;
     var can_pair_simd = true;
@@ -1403,26 +1296,22 @@ pub fn scanFirst(window: []const u8, starts: usize, pem_from: usize, tokens: []c
         npairs += 1;
     }
     if (!can_pair_simd) {
-        return .{
-            .tok = if (tokens.len > 0 and starts > 0) 0 else null,
-            .pem = if (pem_from < starts) pem_from else null,
-        };
+        const any = if (from < starts) from else null;
+        return .{ .tok = if (tokens.len > 0) any else null, .pem = any };
     }
 
     var first_tok: ?usize = null;
     var first_pem: ?usize = null;
     const want_tok = npairs > 0;
-    const want_pem = pem_from < starts;
-    if (!want_tok and !want_pem) return .{ .tok = null, .pem = null };
 
     const lanes = 16;
     const V = @Vector(lanes, u8);
     const VB = @Vector(lanes, bool);
     const dash_v: V = @splat('-');
-    var i: usize = if (want_tok) 0 else pem_from;
+    var i: usize = from;
     while (i + lanes <= starts and i + lanes + 1 <= window.len) : (i += lanes) {
         const need_tok = want_tok and first_tok == null;
-        const need_pem = want_pem and first_pem == null and i + lanes > pem_from;
+        const need_pem = first_pem == null;
         if (!need_tok and !need_pem) break;
         const v0: V = window[i..][0..lanes].*;
         const v1: V = window[i + 1 ..][0..lanes].*;
@@ -1445,7 +1334,7 @@ pub fn scanFirst(window: []const u8, starts: usize, pem_from: usize, tokens: []c
             var pbits: u16 = @bitCast(phit);
             while (pbits != 0) : (pbits &= pbits - 1) {
                 const k = i + @ctz(pbits);
-                if (k >= pem_from and std.mem.startsWith(u8, window[k..], begin)) {
+                if (pem.isMarker(window[k..])) {
                     first_pem = k;
                     break;
                 }
@@ -1454,7 +1343,7 @@ pub fn scanFirst(window: []const u8, starts: usize, pem_from: usize, tokens: []c
     }
     while (i < starts) : (i += 1) {
         if (want_tok and first_tok == null and tokenAt(window, i, tokens)) first_tok = i;
-        if (want_pem and first_pem == null and i >= pem_from and std.mem.startsWith(u8, window[i..], begin)) first_pem = i;
+        if (first_pem == null and pem.isMarker(window[i..])) first_pem = i;
     }
     return .{ .tok = first_tok, .pem = first_pem };
 }
@@ -1477,7 +1366,7 @@ fn wipeTokensFrom(window: []u8, starts: usize, from: usize, tokens: []const []co
                 at = i + 1;
                 continue;
             };
-            wipe(window, i, end, dirty);
+            pem.wipe(window, .{ .from = i, .to = end }, dirty);
             any = true;
             at = end;
         }
@@ -1485,74 +1374,24 @@ fn wipeTokensFrom(window: []u8, starts: usize, from: usize, tokens: []const []co
     return any;
 }
 
-fn wipePemsFrom(window: []u8, starts: usize, pem_at: usize, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
-    const begin = "-----BEGIN ";
-    var any = false;
-    var from = pem_at;
-    while (from < starts and !carry.active) {
-        const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
-        if (i >= starts) break;
-        const at = headerEnd(window, i) orelse {
-            from = i + begin.len;
-            continue;
-        };
-        carry.wiped = 0;
-        if (!linesAfter(window, at)) {
-            const body = pem.bodyAfter(window, at) orelse {
-                from = i + begin.len;
-                continue;
-            };
-            switch (pem.endOf(window, body)) {
-                .at => |end| {
-                    wipe(window, i, end, dirty);
-                    any = true;
-                    from = end;
-                    continue;
-                },
-                .past_window => {},
-                .lost => return error.Pem,
-            }
-        }
-        from = try wipePem(window, i, final, dirty, carry);
-        any = true;
-    }
-    return any;
-}
-
-/// Overwrites every token and private key that starts in `window[0..starts]`, reading what
-/// follows up to the window's end, and first the rest of a key `carry` says runs on into it.
-/// `final` says no window follows. Marks the blocks it changed in `dirty`; returns whether any.
-pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
-    var any = false;
-    var from: usize = 0;
-    if (carry.active) {
-        from = try wipePem(window, carry.at, final, dirty, carry);
-        any = true;
-    }
-    const first = scanFirst(window, starts, if (carry.active) starts else from, tokens);
-    if (first.tok) |tok_from| {
-        if (wipeTokensFrom(window, starts, tok_from, tokens, dirty)) any = true;
-    }
-    if (first.pem) |pem_at| {
-        if (try wipePemsFrom(window, starts, pem_at, dirty, carry, final)) any = true;
-    }
-    return any;
+/// Overwrites every token and private key that starts, or whose end line starts, in
+/// `window[from..starts]`, reading what lies around it in the window: `pem.look` bytes on each side
+/// where there are as many. Marks the blocks it changed in `dirty`.
+pub fn scrubWindow(window: []u8, from: usize, starts: usize, tokens: []const []const u8, dirty: []bool) pem.Found {
+    const first = scanFirst(window, from, starts, tokens);
+    var found: pem.Found = .{};
+    if (first.tok) |at| found.changed = wipeTokensFrom(window, starts, at, tokens, dirty);
+    if (first.pem) |at| found = found.with(pem.erase(window, at, starts, dirty));
+    return found;
 }
 
 const testing = std.testing;
 
 /// `scrubWindow` as it was before its fast paths: a scan of the window per token and per key
 /// header. The fast one must do the same on every window.
-fn scrubWindowRef(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
-    var any = false;
-    var from: usize = 0;
-    if (carry.active) {
-        from = try wipePem(window, carry.at, final, dirty, carry);
-        any = true;
-    }
-    if (wipeTokensFrom(window, starts, 0, tokens, dirty)) any = true;
-    if (try wipePemsFrom(window, starts, from, dirty, carry, final)) any = true;
-    return any;
+fn scrubWindowRef(window: []u8, from: usize, starts: usize, tokens: []const []const u8, dirty: []bool) pem.Found {
+    const tokens_gone: pem.Found = .{ .changed = wipeTokensFrom(window, starts, from, tokens, dirty) };
+    return tokens_gone.with(pem.erase(window, from, starts, dirty));
 }
 
 test "the scrub's fast window scan does what the scan of each token in turn does" {
@@ -1591,47 +1430,13 @@ test "the scrub's fast window scan does what the scan of each token in turn does
         }
         b = a;
         const starts = r.uintLessThan(usize, window_len + 1);
-        const final = r.boolean();
+        const from = r.uintAtMost(usize, starts);
         var da: [3]bool = @splat(false);
         var db: [3]bool = @splat(false);
-        var ca: Carry = .{};
-        var cb: Carry = .{};
-        if (r.uintLessThan(u8, 8) == 0) {
-            ca = .{ .active = true, .at = r.uintLessThan(usize, window_len), .wiped = 0 };
-            cb = ca;
-        }
-        const ra = scrubWindow(&a, starts, &tokens, &da, &ca, final);
-        const rb = scrubWindowRef(&b, starts, &tokens, &db, &cb, final);
-        if (ra) |x| try testing.expectEqual(try rb, x) else |err| try testing.expectError(err, rb);
+        const fa = scrubWindow(&a, from, starts, &tokens, &da);
+        const fb = scrubWindowRef(&b, from, starts, &tokens, &db);
+        try testing.expectEqual(fb, fa);
         try testing.expectEqualSlices(u8, &b, &a);
         try testing.expectEqualSlices(bool, &db, &da);
-        try testing.expectEqual(cb, ca);
-    }
-}
-
-test "a key's body starts with a line of printable text and spaces, after blank lines only" {
-    const keys = [_][]const u8{
-        "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtD\n",
-        "-----BEGIN RSA PRIVATE KEY-----\r\nTUlJRXBRSUJBQUtD\r\n",
-        "-----BEGIN PRIVATE KEY-----\n\n\r\n  \nTUlJRXBRSUJBQUtD\n",
-        "-----BEGIN RSA PRIVATE KEY-----\n  Proc-Type: 4,ENCRYPTED\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ",
-    };
-    for (keys) |k| try testing.expect(pemStart(k, 0));
-    const not_keys = [_][]const u8{
-        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\tRXBR\n",
-        "-----BEGIN RSA PRIVATE KEY-----\n\tTUlJRXBR\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\rRXBR\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\x0bRXBR\n",
-        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\x0cRXBR\n",
-        "-----BEGIN RSA PRIVATE KEY-----\n\x0b\nTUlJRXBR\n",
-        "-----BEGIN RSA PRIVATE KEY-----\n\x0cTUlJRXBR\n",
-        "-----BEGIN RSA PRIVATE KEY-----\n   \n",
-    };
-    for (not_keys) |k| {
-        if (pemStart(k, 0)) {
-            std.debug.print("taken for a key: {any}\n", .{k[32..]});
-            return error.TestUnexpectedResult;
-        }
     }
 }

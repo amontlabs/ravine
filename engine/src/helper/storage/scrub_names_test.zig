@@ -137,7 +137,7 @@ test "a disk whose names only start like keys is left as it is, byte for byte" {
 
 test "a name that holds a whole key refuses the fork" {
     const Case = enum { file, folder, target_in_inode, target_in_block, attribute, attribute_in_inode, private_key };
-    const private = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAAA\n-----END PRIVATE KEY-----\n";
+    const private = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAAAMC4CAQAwBQYDK2VwBCIEIAAAMC4CAQAwBQYDK2Vw\n-----END PRIVATE KEY-----\n";
     for (std.enums.values(Case)) |case| {
         const d = try testImage();
         defer gpa.free(d);
@@ -262,7 +262,7 @@ test "a token in an inode no file uses goes, and in one that is no longer whole"
 
 test "a token or a key over what the kernel reads of the filesystem refuses the fork" {
     const Case = enum { map, times, link_past_target, free_inode, list_of_groups, inode_bitmap, tree_block, key_in_list_of_groups, key_in_fields };
-    const pem = "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n";
+    const pem = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
     for (std.enums.values(Case)) |case| {
         const d = try testImage();
         defer gpa.free(d);
@@ -313,14 +313,18 @@ test "four bytes of a prefix among the filesystem's own numbers are left as they
     try expectKept(d);
 }
 
-test "a private key that runs into a block of names refuses the fork" {
+test "a private key that runs into a block of names is erased up to it" {
     const d = try testImage();
     defer gpa.free(d);
     // In a block in use that no file names, before the folder's.
-    @memcpy(blockOf(d, 39)[4000..][0..37], "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n");
+    const cut = "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0";
+    @memcpy(blockOf(d, 39)[block_size - cut.len ..], cut);
     image.setBlockUsed(d, 39, true);
     image.sealAll(d);
-    try testing.expectError(error.Pem, scrubbed(d));
+    const out = try scrubbed(d);
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "TUlJ") == null);
+    try testing.expectEqualSlices(u8, blockOf(d, 40), blockOf(out, 40));
 }
 
 test "what lies before a block of names on the disk is erased up to it" {
