@@ -4,10 +4,11 @@
 //! Each file of `fixtures/log-preview-1/` is a data directory as the engine of v0.1.0-preview.1
 //! left it: the state, the log and the record its runtime wrote on the simulated machine
 //! (`io.sim_sys`), which then stopped with no save. The first file in it, `held`, is not of the
-//! directory: it is the state that engine held when it stopped, as its own codec writes it.
-//! They were made by tests added to `src/loop/runtime.zig` in a copy of the tag, which drove its
-//! `Caller` through the steps named below, called `SimSys.crash`, then wrote `SimSys.files`. They
-//! are frozen: no build but that one can write them again.
+//! directory: it is the state that engine held when it stopped, as its own codec writes it, read
+//! and written again in today's format to be compared. The directories were made by tests added to
+//! `src/loop/runtime.zig` in a copy of the tag, which drove its `Caller` through the steps named
+//! below, called `SimSys.crash`, then wrote `SimSys.files`. They are frozen: no build but that one
+//! can write them again.
 //!
 //! A file: `RVNDIR1\n`, then for each file its path (a length, then the bytes), its size, and each
 //! run of bytes that is not all zeros: its offset, its length and its bytes, up to a length of 0.
@@ -78,14 +79,27 @@ const Reader = struct {
     }
 };
 
+/// The state `written` holds, as this build writes it: the files stay as they are when the state
+/// takes a new format, for as long as the one they were written in is read.
+fn inTodaysFormat(written: []const u8) ![]u8 {
+    const st = try gpa.create(core.State);
+    defer gpa.destroy(st);
+    const saved = try core.codec.decodeState(written, st);
+    const buf = try gpa.alloc(u8, core.codec.state_size_max);
+    defer gpa.free(buf);
+    return gpa.dupe(u8, try core.codec.encodeState(st, saved.save, buf));
+}
+
 /// Starts this engine on the directory of `c`, and holds it to what the older one held.
 fn replays(c: Case) !void {
     const magic = "RVNDIR1\n";
     try testing.expectEqualStrings(magic, c.bytes[0..magic.len]);
     var r: Reader = .{ .bytes = c.bytes, .at = magic.len };
-    const held = (try r.file()).?;
-    defer gpa.free(held.bytes);
-    try testing.expectEqualStrings("held", held.path);
+    const written = (try r.file()).?;
+    defer gpa.free(written.bytes);
+    try testing.expectEqualStrings("held", written.path);
+    const held = try inTodaysFormat(written.bytes);
+    defer gpa.free(held);
 
     var sim: SimSys = .init(gpa, .{});
     defer sim.deinit();
@@ -112,7 +126,7 @@ fn replays(c: Case) !void {
         try testing.expectEqual(c.next_operation, st.next.operation);
         try testing.expectEqual(c.next_effect, st.next.effect);
         try testing.expectEqual(c.rules, st.rules.len);
-        try testing.expectEqualSlices(u8, held.bytes, try core.codec.encodeState(st, 1, buf));
+        try testing.expectEqualSlices(u8, held, try core.codec.encodeState(st, 1, buf));
         // The record beside it ends at the same event, whole.
         try testing.expectEqual(c.last_event, rt.recording.engine_scope.last_engine_event);
         try testing.expectEqual(.intact, (try rt.recording.engine_scope.verify()).outcome);
