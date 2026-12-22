@@ -253,9 +253,12 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     r = try support.Running.start(gpa, crash_opts);
     var opening: Unanswered = .{ .data = tmp.path() };
     try opening.start();
-    const crashed = r.waitCrash(gpa);
+    // An engine that goes on answering is ended, so that the test fails and does not wait for it.
+    const returned = r.returnedWithin(5000);
+    const crashed = if (returned) r.waitCrash(gpa) else r.kill(gpa);
     try testing.expectError(error.EngineUnreachable, opening.finish());
     try crashed;
+    try testing.expect(returned);
     {
         const fd = try sys.open(log_path, .read_write_create);
         defer sys.close(fd);
