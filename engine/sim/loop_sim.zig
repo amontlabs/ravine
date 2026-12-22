@@ -5430,7 +5430,7 @@ pub fn main(init: std.process.Init) !void {
     const seeds = number(args, 2, 4);
     const steps = number(args, 3, 2000);
     const stride = number(args, 4, 1);
-    if (seeds == 0 or steps == 0 or stride == 0 or !sim_args.seedsFit(first, seeds)) usage();
+    if (seeds == 0 or steps == 0 or stride == 0 or !sim_args.seedsFit(first, seeds, 4)) usage();
     const gpa = init.gpa;
     var stats: Stats = .{};
     var failed = false;

@@ -18,10 +18,10 @@ pub fn merged(arena: std.mem.Allocator, args: []const [:0]const u8, max: usize) 
     return out;
 }
 
-/// Whether every seed a run reaches from `first` is a `u64`: `count` seeds, and at most as many
-/// again three times, for the search of a planted fault.
-pub fn seedsFit(first: u64, count: u64) bool {
-    return (std.math.maxInt(u64) - first) / 4 >= count;
+/// Whether every seed a run reaches from `first` is a `u64`: `count` seeds, and `times` as many for
+/// the search of a planted fault.
+pub fn seedsFit(first: u64, count: u64, times: u64) bool {
+    return (std.math.maxInt(u64) - first) / times >= count;
 }
 
 fn expectMerged(want: []const [:0]const u8, args: []const [:0]const u8) !void {
@@ -45,6 +45,7 @@ test "what is given after -- takes the place of the options' values, and the res
 
 test "a range of seeds past the last one is told apart before it is run" {
     const last = std.math.maxInt(u64);
-    try std.testing.expect(seedsFit(1, 64) and seedsFit(last - 8, 2) and seedsFit(last, 0));
-    try std.testing.expect(!seedsFit(last, 1) and !seedsFit(last - 7, 2) and !seedsFit(1, last));
+    try std.testing.expect(seedsFit(1, 64, 4) and seedsFit(last - 8, 2, 4) and seedsFit(last, 0, 4));
+    try std.testing.expect(!seedsFit(last, 1, 1) and !seedsFit(last - 7, 2, 4) and !seedsFit(1, last, 4));
+    try std.testing.expect(seedsFit(last - 16, 2, 8) and !seedsFit(last - 15, 2, 8));
 }
