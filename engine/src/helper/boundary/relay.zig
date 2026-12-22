@@ -1820,7 +1820,7 @@ const Flow = struct {
     }
 
     fn took(w: *Flow, n: usize) HostFrames.FeedError!void {
-        if (w.frames) |f| return f.feed(w.buf[0..n]);
+        if (w.frames) |f| return f.feed(w.buf[0..n], net.monotonicMs());
         if (w.tap) |t| t.bytes(w.buf[0..n]);
         w.start = 0;
         w.end = n;
@@ -1944,6 +1944,8 @@ const Tunnel = struct {
             }
             if (t.up.isDone() and t.down.isDone()) return null;
             if (moved) deadline = net.deadlineIn(t.idle_ms);
+            // After what came was read: what waits of a message is searched with it first.
+            if (t.down.frames) |f| if (f.letGo(net.monotonicMs())) continue;
             t.wait(deadline) catch return null;
         }
     }
@@ -1977,17 +1979,20 @@ const Tunnel = struct {
             p.fd = s.fd;
             p.events |= if (writes != w.crossed) c.POLL.OUT else c.POLL.IN;
         }
-        net.pollUntil(&fds, if (now) net.monotonicMs() else deadline) catch |err| switch (err) {
-            error.TimedOut => if (!now) return err,
+        const due = if (t.down.frames) |f| f.due() orelse deadline else deadline;
+        net.pollUntil(&fds, if (now) net.monotonicMs() else @min(due, deadline)) catch |err| switch (err) {
+            error.TimedOut => if (!now and due >= deadline) return err,
             error.Closed => return err,
         };
     }
 };
 
 /// The frames a host sends after `101`, inspected frame by frame (`ending-the-encrypted-connection-v2`):
-/// uncompressed payloads are searched/redacted in place when secrets are attached, control frames
-/// are searched whole, and `permessage-deflate` compressed messages are held, decoded in place
-/// (bounded against decompression bombs) and searched for secrets before a single byte is forwarded.
+/// the text of all messages is one text to the search when secrets are attached, however each came,
+/// as a value may be cut over several. What came as it is is changed in place. A
+/// `permessage-deflate` message is held whole, decoded (bounded against decompression bombs) and
+/// searched before a single byte is forwarded, and one with a value in it is refused: it cannot be
+/// changed. Control frames are searched whole.
 const HostFrames = struct {
     r: ?*redact.Redactor,
     set: ?*const match.Set,
@@ -1997,35 +2002,37 @@ const HostFrames = struct {
     control: [14 + 125]u8 = undefined,
     control_len: usize = 0,
     control_removals: redact.Removals = .{},
-    saved_removals: redact.Removals = .{},
-    /// Cleared outbound bytes preceding any bytes still buffered in `r` (strict FIFO order).
-    plain_out: std.ArrayList(u8) = .empty,
-    /// How many of those were sent.
-    plain_sent: usize = 0,
-    /// Raw wire bytes held for the compressed message currently being decoded and searched.
-    comp_held: std.ArrayList(u8) = .empty,
-    comp_share: Share = .{ .shared = null },
+    /// With no search: the bytes to forward, how many were, and how many may be. A compressed
+    /// message goes on once the whole of it was decoded.
+    out: std.ArrayList(u8) = .empty,
+    out_sent: usize = 0,
+    out_ready: usize = 0,
+    /// With a search, the redactor holds them, in a buffer that grows: what it takes past its first
+    /// size, `buf_first`.
+    share: Share = .{ .shared = null },
+    buf_first: usize = 0,
     comp_active: bool = false,
+    /// How many bytes the compressed message under way took so far.
+    comp_len: usize = 0,
     comp_dec: ?decode.Decoder = null,
     comp_scratch: ?[]u8 = null,
-    comp_detectors: ?guard.SecretDetectors = null,
-    /// `comp_held` holds whole messages, whose end could be the start of a value: they go on once
-    /// what comes next shows that it is none.
-    comp_waits: bool = false,
-    /// How the last message came. A value may be cut over messages of which only some are
-    /// compressed: the search of each kind is given what the other kind's messages held before it
-    /// goes on. `missed` is the end of that, of `missed_total` bytes.
-    last_kind: enum { none, as_it_is, compressed } = .none,
-    missed: [512]u8 = undefined,
-    missed_total: usize = 0,
+    /// The search of compressed messages as they came: what the decoder steps over reaches the
+    /// program too.
+    raw: ?redact.Detector = null,
+    /// When the bytes being read came.
+    now: i64 = 0,
 
     const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || decode.Error || error{ OutOfMemory, ValueInCompressedFrame };
 
     const CompSink = struct {
         f: *HostFrames,
+        failed: ?FeedError = null,
         pub fn plain(s: *CompSink, bytes: []const u8) void {
-            if (s.f.comp_detectors) |*d| d.feedPlain(bytes);
-            s.f.noteText(bytes);
+            if (s.failed != null) return;
+            const r = s.f.r orelse return;
+            r.coded(bytes) catch |err| {
+                s.failed = err;
+            };
         }
     };
 
@@ -2035,139 +2042,71 @@ const HostFrames = struct {
             f.gpa.free(sc);
             f.comp_scratch = null;
         }
-        std.crypto.secureZero(u8, f.comp_held.items);
-        f.comp_held.deinit(f.gpa);
-        f.comp_share.drop();
-        std.crypto.secureZero(u8, f.plain_out.items);
-        f.plain_out.deinit(f.gpa);
+        f.out.deinit(f.gpa);
+        f.share.drop();
         if (f.comp_dec) |*d| d.deinit();
         f.comp_dec = null;
-        if (f.comp_detectors) |*d| d.deinit(f.gpa);
-        f.comp_detectors = null;
-        std.crypto.secureZero(u8, &f.missed);
+        if (f.raw) |*d| d.deinit(f.gpa);
+        f.raw = null;
     }
-
-    /// Keeps what a message of the last kind held for the search of the other kind.
-    fn noteText(f: *HostFrames, bytes: []const u8) void {
-        if (f.set == null) return;
-        const room = &f.missed;
-        const take = @min(bytes.len, room.len);
-        const had = f.missedText().len;
-        const keep = @min(had, room.len - take);
-        std.mem.copyForwards(u8, room[0..keep], room[had - keep .. had]);
-        @memcpy(room[keep..][0..take], bytes[bytes.len - take ..]);
-        f.missed_total += bytes.len;
-    }
-
-    fn missedText(f: *const HostFrames) []const u8 {
-        return f.missed[0..@min(f.missed_total, f.missed.len)];
-    }
-
-    /// A message starts that is compressed.
-    fn turnToCompressed(f: *HostFrames) FeedError!void {
-        try f.ensureComp();
-        switch (f.last_kind) {
-            .compressed => return,
-            .none, .as_it_is => {},
-        }
-        f.last_kind = .compressed;
-        defer f.missed_total = 0;
-        const d = if (f.comp_detectors) |*d| d else return;
-        if (f.missed_total > f.missed.len) d.reset();
-        d.feedPlain(f.missedText());
-        // What those messages held was replaced in them.
-        d.forgetFound();
-    }
-
-    /// A message starts that came as it is.
-    fn turnToPlain(f: *HostFrames) FeedError!void {
-        switch (f.last_kind) {
-            .as_it_is => return,
-            .none, .compressed => {},
-        }
-        f.last_kind = .as_it_is;
-        defer f.missed_total = 0;
-        const r = f.r orelse return;
-        const text = f.missedText();
-        const wire = f.comp_held.items;
-        const waits = f.comp_waits;
-        if (waits) {
-            // It goes before what comes now, once that shows it holds no value. One larger than
-            // what is held here, or a value longer than what is kept of its text, is not.
-            if (f.comp_detectors) |*d| if (f.missed_total > text.len and d.waiting() > text.len) return error.HeldTooMuch;
-            if (r.buf.len - r.len < wire.len + after_apart) try f.drainIntoPlain(r);
-            if (r.buf.len - r.len < wire.len + after_apart) return error.HeldTooMuch;
-        }
-        if (f.missed_total > f.missed.len) r.restart();
-        if (waits) try r.framing(wire);
-        try r.apart(text, wire.len, waits);
-        if (waits) f.dropHeld();
-    }
-
-    /// How much of what follows a compressed message that waits is given to the search at first:
-    /// more than shows whether it holds a value. What waits is then sent, which makes room.
-    const after_apart = 2048;
 
     fn ensureComp(f: *HostFrames) (decode.Error || error{OutOfMemory})!void {
         if (f.comp_scratch == null) f.comp_scratch = try f.gpa.alloc(u8, 16 * 1024);
         if (f.comp_dec == null) f.comp_dec = try decode.Decoder.initRaw(ws_decode_max);
         if (f.set) |set| {
-            if (f.comp_detectors == null) f.comp_detectors = try guard.SecretDetectors.init(f.gpa, set);
+            if (f.raw == null) f.raw = try redact.Detector.init(f.gpa, set);
         }
     }
 
-    /// Refuses the compressed message under way once a value was found in it: none of the bytes
-    /// held for it go on.
-    fn refuseFound(f: *HostFrames) error{ValueInCompressedFrame}!void {
-        const d = if (f.comp_detectors) |*d| d else return;
-        if (!d.found()) return;
-        f.dropHeld();
-        return error.ValueInCompressedFrame;
+    /// Ends the connection once a value was found in a compressed message that waits: none of the
+    /// bytes held for it go on.
+    fn refuseFound(f: *const HostFrames) error{ValueInCompressedFrame}!void {
+        const in_text = if (f.r) |r| r.in_coded else false;
+        const as_sent = if (f.raw) |*d| d.found.count() > 0 else false;
+        if (in_text or as_sent) return error.ValueInCompressedFrame;
     }
 
-    fn dropHeld(f: *HostFrames) void {
-        std.crypto.secureZero(u8, f.comp_held.items);
-        // What a large message took is given back.
-        if (f.comp_held.capacity > read_max) f.comp_held.clearAndFree(f.gpa) else f.comp_held.clearRetainingCapacity();
-        f.comp_share.drop();
-        f.comp_active = false;
-        f.comp_waits = false;
+    /// Makes room in the redactor for `n` more bytes.
+    fn makeRoom(f: *HostFrames, r: *redact.Redactor, n: usize) FeedError!void {
+        if (n <= r.buf.len - r.len) return;
+        if (f.buf_first == 0) f.buf_first = r.buf.len;
+        const needed = r.len + n;
+        // Twice as large, so that a large message is not moved each time more of it comes.
+        const size = if (f.share.set(@max(2 * r.buf.len, needed) - f.buf_first)) @max(2 * r.buf.len, needed) else size: {
+            if (!f.share.set(needed - f.buf_first)) return error.HeldTooMuch;
+            break :size needed;
+        };
+        try r.grow(f.gpa, size);
     }
 
+    /// Gives back what a large message took.
+    fn giveBack(f: *HostFrames, r: *redact.Redactor) void {
+        if (f.buf_first == 0 or r.buf.len == f.buf_first or r.len > f.buf_first / 2) return;
+        // With no memory for the smaller one, the larger one stays, and is still counted.
+        r.grow(f.gpa, f.buf_first) catch return;
+        f.share.drop();
+    }
+
+    /// Takes bytes that go on as they are, once those before them do.
     fn emitFraming(f: *HostFrames, bytes: []const u8) FeedError!void {
+        if (f.comp_active) {
+            if (f.comp_len + bytes.len > ws_hold_max) return error.HeldTooMuch;
+            f.comp_len += bytes.len;
+        }
         if (f.r) |r| {
-            try r.framing(bytes);
-        } else {
-            try f.plain_out.appendSlice(f.gpa, bytes);
+            try f.makeRoom(r, bytes.len);
+            return r.framing(bytes);
         }
+        if (f.comp_active and !f.share.add(bytes.len)) return error.HeldTooMuch;
+        try f.out.appendSlice(f.gpa, bytes);
+        if (!f.comp_active) f.out_ready = f.out.items.len;
     }
 
-    fn holdBytes(f: *HostFrames, bytes: []const u8) FeedError!void {
-        if (f.comp_held.items.len + bytes.len > ws_hold_max or !f.comp_share.add(bytes.len)) return error.HeldTooMuch;
-        try f.comp_held.appendSlice(f.gpa, bytes);
-    }
-
-    fn drainIntoPlain(f: *HostFrames, r: *redact.Redactor) error{OutOfMemory}!void {
-        const ready = r.ready();
-        if (ready.len == 0) return;
-        try f.plain_out.appendSlice(f.gpa, ready);
-        r.consume(ready.len);
-    }
-
-    fn emitCompressed(f: *HostFrames, bytes: []const u8) FeedError!void {
-        const r = f.r orelse return f.plain_out.appendSlice(f.gpa, bytes);
-        if (r.len > 0) {
-            if (bytes.len <= r.buf.len - r.len) return r.framing(bytes);
-            try f.drainIntoPlain(r);
-            if (r.len > 0) {
-                if (bytes.len <= r.buf.len - r.len) return r.framing(bytes);
-                r.finish();
-                try f.drainIntoPlain(r);
-                f.saved_removals.merge(&r.removals);
-                r.reset();
-            }
-        }
-        try f.plain_out.appendSlice(f.gpa, bytes);
+    fn startCompressed(f: *HostFrames) FeedError!void {
+        try f.ensureComp();
+        f.comp_active = true;
+        f.comp_len = 0;
+        if (f.r) |r| try r.startCoded();
     }
 
     fn finishCompressed(f: *HostFrames) FeedError!void {
@@ -2177,23 +2116,24 @@ const HostFrames = struct {
             try d.endMessage(sc, &sink);
         }
         try f.refuseFound();
+        if (sink.failed) |err| return err;
         f.comp_active = false;
-        f.comp_waits = true;
-        if ((if (f.comp_detectors) |*d| d.waiting() else 0) <= redact.let_go_max) try f.passCompressed();
+        if (f.r) |r| {
+            r.endCoded();
+        } else {
+            f.out_ready = f.out.items.len;
+            f.share.drop();
+        }
+        f.endMessage();
         if (f.server_no_context_takeover) {
             if (f.comp_dec) |*d| d.deinit();
             f.comp_dec = null;
         }
     }
 
-    /// The whole compressed messages held go on, after what was held before them.
-    fn passCompressed(f: *HostFrames) FeedError!void {
-        if (f.r) |r| r.passOn();
-        try f.emitCompressed(f.comp_held.items);
-        f.dropHeld();
-    }
-
-    fn feed(f: *HostFrames, bytes: []const u8) FeedError!void {
+    /// Takes the next bytes the host sent, which came at `now`.
+    fn feed(f: *HostFrames, bytes: []const u8, now: i64) FeedError!void {
+        f.now = now;
         var rest = bytes;
         while (rest.len > 0) {
             const seg = try f.split.next(rest);
@@ -2207,44 +2147,30 @@ const HostFrames = struct {
                         @memcpy(f.control[0..h.len], h);
                         f.control_len = h.len;
                         if (seg.end) try f.controlDone();
-                    } else if (seg.compressed) {
-                        if (!f.comp_active) {
-                            try f.turnToCompressed();
-                            f.comp_active = true;
-                        }
-                        try f.holdBytes(h);
-                        if (seg.message_end) try f.finishCompressed();
                     } else {
-                        try f.turnToPlain();
+                        if (seg.compressed and !f.comp_active) try f.startCompressed();
                         try f.emitFraming(h);
-                        if (seg.message_end) f.messageDone();
+                        if (seg.message_end) try f.messageDone(seg.compressed);
                     }
                 },
                 .data => {
                     if (seg.compressed) {
-                        try f.holdBytes(b);
-                        if (f.comp_detectors) |*d| d.feedRaw(b);
+                        try f.emitFraming(b);
+                        if (f.raw) |*d| d.feed(b);
                         const sc = f.comp_scratch orelse return error.BadCoding;
                         var sink: CompSink = .{ .f = f };
                         if (f.comp_dec) |*d| try d.feed(b, sc, &sink);
                         try f.refuseFound();
-                        if (seg.message_end) try f.finishCompressed();
+                        if (sink.failed) |err| return err;
                     } else if (f.r) |r| {
-                        f.noteText(b);
-                        var left = b;
-                        if (r.holdsApart()) {
-                            const n = @min(b.len, after_apart / 2);
-                            try r.content(b[0..n]);
-                            left = b[n..];
-                            // The value starts in a compressed message that waits: neither goes on.
-                            if (r.crossed) return error.ValueInCompressedFrame;
-                            if (left.len > 0) try f.drainIntoPlain(r);
-                        }
-                        try r.content(left);
-                        if (seg.message_end) f.messageDone();
+                        try f.makeRoom(r, b.len);
+                        try r.content(b);
+                        // The value starts in a compressed message that waits: neither goes on.
+                        try f.refuseFound();
                     } else {
-                        try f.plain_out.appendSlice(f.gpa, b);
+                        try f.emitFraming(b);
                     }
+                    if (seg.message_end) try f.messageDone(seg.compressed);
                 },
                 .control => {
                     @memcpy(f.control[f.control_len..][0..b.len], b);
@@ -2255,9 +2181,14 @@ const HostFrames = struct {
         }
     }
 
-    /// A message that came as it is ended: the program gets the whole of it now.
-    fn messageDone(f: *HostFrames) void {
-        if (f.r) |r| r.letGo();
+    fn messageDone(f: *HostFrames, compressed: bool) FeedError!void {
+        if (compressed) try f.finishCompressed() else f.endMessage();
+    }
+
+    /// The program may have to answer what came before its host says more: what waits of it goes on
+    /// at `letGo` at the latest.
+    fn endMessage(f: *HostFrames) void {
+        if (f.r) |r| r.endMessage(f.now + redact.end_wait_ms);
     }
 
     /// A control frame is whole: its payload is searched whole, then the frame goes on.
@@ -2266,19 +2197,29 @@ const HostFrames = struct {
         if (f.set) |set| {
             try escaped.redactAll(f.gpa, set, payload, &f.control_removals, .{});
         }
-        if (f.comp_active or f.comp_waits) {
-            try f.holdBytes(f.control[0..f.control_len]);
-        } else {
-            try f.emitFraming(f.control[0..f.control_len]);
-        }
+        try f.emitFraming(f.control[0..f.control_len]);
         f.control_len = 0;
+        // A ping between two frames of a message is answered too.
+        f.endMessage();
+    }
+
+    /// When `letGo` has something to let go of.
+    fn due(f: *const HostFrames) ?i64 {
+        return if (f.r) |r| r.due() else null;
+    }
+
+    /// Lets go of what waited long enough. Returns whether anything did.
+    fn letGo(f: *HostFrames, now: i64) bool {
+        const at = f.due() orelse return false;
+        if (at > now) return false;
+        if (f.r) |r| r.letGo(now);
+        return true;
     }
 
     /// What may go to the program now, or its first part. The same bytes until `wrote`, as long
     /// as nothing is fed.
     fn outgoing(f: *const HostFrames) []const u8 {
-        if (f.plain_sent < f.plain_out.items.len) return f.plain_out.items[f.plain_sent..];
-        return if (f.r) |r| r.ready() else &.{};
+        return if (f.r) |r| r.ready() else f.out.items[f.out_sent..f.out_ready];
     }
 
     /// The first `n` bytes of `outgoing` were sent. `tap` is handed them: a reply's reading map reads
@@ -2286,26 +2227,24 @@ const HostFrames = struct {
     /// (`reading-maps-and-provider-extensions`).
     fn wrote(f: *HostFrames, n: usize, tap: ?*Tap) void {
         if (tap) |t| t.bytes(f.outgoing()[0..n]);
-        if (f.plain_sent == f.plain_out.items.len) {
-            if (f.r) |r| r.consume(n);
-            return;
+        if (f.r) |r| {
+            r.consume(n);
+            return f.giveBack(r);
         }
-        f.plain_sent += n;
-        if (f.plain_sent < f.plain_out.items.len) return;
-        f.plain_sent = 0;
-        if (f.plain_out.capacity > 256 * 1024) {
-            f.plain_out.clearAndFree(f.gpa);
-        } else f.plain_out.clearRetainingCapacity();
+        f.out_sent += n;
+        if (f.out_sent < f.out_ready) return;
+        f.out.replaceRangeAssumeCapacity(0, f.out_ready, &.{});
+        f.out_sent = 0;
+        f.out_ready = 0;
+        if (f.out.items.len == 0 and f.out.capacity > 256 * 1024) f.out.clearAndFree(f.gpa);
     }
 
-    /// Nothing more comes from the host: what the search held back goes too.
+    /// Nothing more comes from the host: what the search held back goes too, but for a message in a
+    /// coding that did not end.
     fn finish(f: *HostFrames) FeedError!void {
-        if (f.comp_waits) {
-            if (f.comp_detectors) |*d| d.finish();
-            try f.refuseFound();
-            try f.passCompressed();
-        }
-        if (f.r) |r| r.finish();
+        const r = f.r orelse return;
+        r.finish();
+        try f.refuseFound();
     }
 };
 
@@ -4212,11 +4151,41 @@ const Exchange = struct {
         };
     }
 
+    /// Whether more of a reply is in `rest`: none in time while the search holds something that is
+    /// to go on by then (`redact.end_wait_ms`), and none at the end of one that lasts until its host
+    /// closes.
+    const More = enum { more, not_in_time, ended };
+
+    /// `moreOfReply`, waiting until `due` at most when there is one.
+    fn moreOfReplyBy(self: *Exchange, kind: http1.BodyKind, rest: *[]u8, due: ?i64) OneError!More {
+        const at = due orelse return if (try self.moreOfReply(kind, rest)) .more else .ended;
+        if (rest.len > 0) return .more;
+        const buf = self.ubuf[0..read_max];
+        var limit: Limit = .{ .at = at };
+        const n = n: {
+            // What came already is read first, however late it is.
+            switch (self.conn.upstream.tryRead(buf) catch return error.Cut) {
+                .moved => |n| break :n n,
+                .ended => break :n 0,
+                .want_read, .want_write => {},
+            }
+            break :n self.readHost(buf, &limit) catch |err| return switch (err) {
+                error.TimedOut => .not_in_time,
+                error.Closed, error.Cut => error.Cut,
+            };
+        };
+        return if (try self.tookOfReply(kind, rest, n)) .more else .ended;
+    }
+
     /// Reads more of a reply into `rest` once nothing is left in it. False at the end of a reply
     /// that lasts until its host closes.
     fn moreOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8) OneError!bool {
         if (rest.len > 0) return true;
-        const n = try self.readReply(self.ubuf[0..read_max]);
+        return self.tookOfReply(kind, rest, try self.readReply(self.ubuf[0..read_max]));
+    }
+
+    /// `n` bytes of a reply were read into `ubuf`, 0 at the end of what its host sends.
+    fn tookOfReply(self: *Exchange, kind: http1.BodyKind, rest: *[]u8, n: usize) OneError!bool {
         if (n == 0) {
             if (!kind.isUntilClose()) return self.cut("host-closed-before-the-end");
             // As much as Ravine knows: the program is told the same.
@@ -4281,7 +4250,8 @@ const Exchange = struct {
     }
 
     /// Forwards the body of a reply in no coding, every value of a secret in it replaced.
-    /// `events`: it is a stream of events, each of which goes on once it is whole.
+    /// `events`: it is a stream of events, the end of each of which waits for the next one no longer
+    /// than `redact.end_wait_ms`.
     fn relayIdentity(self: *Exchange, kind: http1.BodyKind, events: bool, rest: *[]u8, reader: *model.MaybeReader) OneError!void {
         const r = if (self.redactor) |*red| red else return self.cut("not-searched");
         r.reset();
@@ -4292,15 +4262,20 @@ const Exchange = struct {
         const as_sent = if (chunked) null else reader;
         var red_body: RedactedBody = .of(if (chunked) self.readerRedactor() else null, reader);
         while (!body.done()) {
-            if (!try self.moreOfReply(kind, rest)) break;
+            switch (try self.moreOfReplyBy(kind, rest, r.due())) {
+                .more => {},
+                .ended => break,
+                .not_in_time => r.letGo(net.monotonicMs()),
+            }
+            const now = net.monotonicMs();
             // What this piece lets go goes on in one write, unless the search has no room left.
             while (rest.len > 0 and !body.done()) {
                 const seg = body.next(rest.*) catch |err| return self.cut(http1.refusalName(err));
                 const bytes = rest.*[0..seg.len];
-                if (r.buf.len - r.len < bytes.len or r.n_ext + 1 >= r.extents.len) try self.sendReady(r, as_sent);
+                if (r.buf.len - r.len < bytes.len or r.n_ext + 2 >= r.extents.len) try self.sendReady(r, as_sent);
                 switch (seg.kind) {
                     .content, .trailer => {
-                        r.content(bytes) catch return self.cut("held-too-much");
+                        (if (events) r.events(bytes, now) else r.content(bytes)) catch return self.cut("held-too-much");
                         if (chunked and seg.kind.isContent()) red_body.plain(bytes);
                     },
                     .framing => r.framing(bytes) catch return self.cut("held-too-much"),
@@ -4308,8 +4283,8 @@ const Exchange = struct {
                 }
                 rest.* = rest.*[seg.len..];
             }
-            if (events and r.endsEvent()) r.letGo();
-            try self.sendReady(r, as_sent);
+            // At its end all of it goes, in one write.
+            if (!body.done()) try self.sendReady(r, as_sent);
         }
         r.finish();
         red_body.finish();
@@ -4345,7 +4320,12 @@ const Exchange = struct {
         var body = http1.Body.init(kind);
         var ended = false;
         while (!ended) {
-            ended = body.done() or !try self.moreOfReply(kind, rest);
+            if (!body.done()) switch (try self.moreOfReplyBy(kind, rest, relay.g.due())) {
+                .more => {},
+                .ended => ended = true,
+                .not_in_time => relay.g.letGo(net.monotonicMs()),
+            };
+            const now = net.monotonicMs();
             // One piece as it came from the host, framing and content.
             while (rest.len > 0 and !body.done()) {
                 const seg = body.next(rest.*) catch |err| return self.cut(http1.refusalName(err));
@@ -4356,7 +4336,7 @@ const Exchange = struct {
                 if (is_trailer or tail.items.len > 0) {
                     tail.appendSlice(self.gpa, rest.*[0..seg.len]) catch return self.cut("out-of-memory");
                 } else {
-                    relay.take(self.gpa, rest.*[0..seg.len], seg.kind.isContent(), &red_body) catch return self.cut("out-of-memory");
+                    relay.take(self.gpa, rest.*[0..seg.len], seg.kind.isContent(), now, &red_body) catch return self.cut("out-of-memory");
                 }
                 rest.* = rest.*[seg.len..];
             }
@@ -4523,12 +4503,8 @@ const Exchange = struct {
     }
 
     fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
-        self.noteRemovals(&f.saved_removals, "websocket");
         if (f.r) |r| self.noteRemovals(&r.removals, "websocket");
-        if (f.comp_detectors) |*d| {
-            self.noteRemovals(&d.det.found, "websocket");
-            self.noteRemovals(&d.raw.found, "websocket-as-sent");
-        }
+        if (f.raw) |*d| self.noteRemovals(&d.found, "websocket-as-sent");
         self.noteRemovals(&f.control_removals, "websocket-control");
         return self.cut(switch (err) {
             error.MaskedByHost => "websocket-frame-masked-by-host",
@@ -4585,12 +4561,12 @@ const Exchange = struct {
             .gpa = self.gpa,
             .split = .{ .allow_deflate = ws_ext.permessage_deflate },
             .server_no_context_takeover = ws_ext.server_no_context_takeover,
-            .comp_share = .{ .shared = shared },
+            .share = .{ .shared = shared },
         };
         defer frames.deinit();
         // What already came after the two heads goes first.
         if (self.ulen > head_len) {
-            frames.feed(self.ubuf[head_len..self.ulen]) catch |err| return self.cutFrames(&frames, err);
+            frames.feed(self.ubuf[head_len..self.ulen], net.monotonicMs()) catch |err| return self.cutFrames(&frames, err);
         }
         self.ulen = 0;
         if (up_tap) |*t| t.bytes(self.cbuf[0..self.clen]);
@@ -4603,7 +4579,6 @@ const Exchange = struct {
         self.clen = 0;
         if (t.run()) |err| return self.cutFrames(&frames, err);
         self.cut_short = t.wasCut();
-        self.noteRemovals(&frames.saved_removals, "websocket");
         if (frames.r) |r| self.noteRemovals(&r.removals, "websocket");
         self.noteRemovals(&frames.control_removals, "websocket-control");
         if (up_tap) |up| if (down_tap) |down| {
@@ -7710,7 +7685,7 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
         client: *net.Stream,
         err: ?anyerror = null,
         fn run(w: *@This()) void {
-            w.frames.feed(w.wire) catch |e| {
+            w.frames.feed(w.wire, 0) catch |e| {
                 w.err = e;
                 return;
             };
@@ -8103,7 +8078,7 @@ test "both sides sending a lot at once never stand still on a WebSocket" {
     }
 }
 
-test "a WebSocket message and an event of a stream reach the program whole at once, whatever comes next" {
+test "a WebSocket message and an event of a stream reach the program whole, though nothing comes next" {
     const h = try Harness.create(reads_with_secret, null);
     defer h.destroy();
     var buf: [4096]u8 = undefined;
@@ -8120,7 +8095,8 @@ test "a WebSocket message and an event of a stream reach the program whole at on
             try t.host.write(frame.items);
             try expectNext(t.program, frame.items);
         }
-        // The value cut over two messages: what is left of it in the second is replaced.
+        // The value cut over two messages, more than the wait apart: what is left of it in the
+        // second is replaced.
         try t.host.write("\x81\x05VAL-k");
         try expectNext(t.program, "\x81\x05VAL-k");
         try t.host.write("\x81\x12-0123456789abcdef.");
@@ -8143,82 +8119,159 @@ test "a WebSocket message and an event of a stream reach the program whole at on
     }
 }
 
-/// `reads_with_secret`, only a whole value being removed.
-const reads_with_secret_whole =
-    \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","removal":"whole","secrets":[
-++ secret_k ++ "]}";
-
-test "more than a few characters of a value wait at the end of a message for what comes next" {
-    const Case = struct { first: []const u8, second: []const u8, both: []const u8 };
-    for ([_][]const u8{ reads_with_secret, reads_with_secret_whole }) |policy_text| for ([_]Case{
-        .{ .first = "VAL-k-01234", .second = "56789abcdef.", .both = "\x81\x0b***********" ++ "\x81\x0c***********." },
-        .{ .first = "VAL-k-0123456789abcde", .second = "f.", .both = "\x81\x15*********************" ++ "\x81\x02*." },
-        .{ .first = "see VAL-k-0", .second = "thing else", .both = "\x81\x0bsee VAL-k-0" ++ "\x81\x0athing else" },
-    }) |case| {
-        const h = try Harness.create(policy_text, null);
-        defer h.destroy();
-        const t = try TestConn.open(h, "api.example.com");
-        defer t.close();
-        try openWebSocket(t, "");
-        var frame: std.ArrayList(u8) = .empty;
-        defer frame.deinit(testing.allocator);
-        try ws.writeFrame(&frame, testing.allocator, .text, true, false, null, case.first);
-        try t.host.write(frame.items);
-        // Its head, and what comes before the value, may be there already.
-        var buf: [256]u8 = undefined;
-        const before = std.mem.find(u8, case.both, "VAL") orelse 2;
-        try expectNext(t.program, case.both[0..before]);
-        var pfd = [1]c.pollfd{.{ .fd = t.program.fd, .events = c.POLL.IN, .revents = 0 }};
-        // What comes of the value meanwhile was replaced.
-        var n: usize = if (c.poll(&pfd, 1, 50) > 0) try t.program.readSome(&buf) else 0;
-        try testing.expect(std.mem.allEqual(u8, buf[0..n], '*'));
-        frame.clearRetainingCapacity();
-        try ws.writeFrame(&frame, testing.allocator, .text, true, false, null, case.second);
-        try t.host.write(frame.items);
-        while (n < case.both.len - before) {
-            const k = try t.program.readSome(buf[n .. case.both.len - before]);
-            if (k == 0) break;
-            n += k;
+/// How what a host sends in pieces goes on: how many bytes after each piece, just before what
+/// waits of it is due, and when it is.
+fn heldCuts(red: *redact.Redactor, set: *const match.Set, kind: CutKind, texts: []const []const u8, out: *std.ArrayList(usize)) !void {
+    const gpa = testing.allocator;
+    red.reset();
+    var now: i64 = 1000;
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    if (kind.isSocket()) {
+        var frames: HostFrames = .{ .r = red, .set = set, .gpa = gpa, .split = .{ .allow_deflate = true } };
+        defer frames.deinit();
+        for (texts, 0..) |text, i| {
+            wire.clearRetainingCapacity();
+            switch (kind) {
+                .compressed_messages => try compressedMessage(&wire, text, .text, true, null),
+                .fragments => try ws.writeFrame(&wire, gpa, if (i == 0) .text else .continuation, i + 1 == texts.len, false, null, text),
+                else => try ws.writeFrame(&wire, gpa, .text, true, false, null, text),
+            }
+            try frames.feed(wire.items, now);
+            for ([_]i64{ 0, redact.end_wait_ms - 1, redact.end_wait_ms }) |after| {
+                _ = frames.letGo(now + after);
+                const n = frames.outgoing().len;
+                try out.append(gpa, n);
+                frames.wrote(n, null);
+            }
+            now += redact.end_wait_ms;
         }
-        try testing.expectEqualStrings(case.both[before..], buf[0..n]);
+        return;
+    }
+    if (kind.isCoded()) {
+        var g = try guard.Guard.init(gpa, set, .deflate, 1 << 20);
+        defer g.deinit(gpa);
+        g.events = kind.endsText();
+        var sink: struct {
+            pub fn plain(_: *@This(), _: []const u8) void {}
+        } = .{};
+        g.content("\x78\x01", now, &sink);
+        for (texts) |text| {
+            wire.clearRetainingCapacity();
+            var block: [5]u8 = @splat(0);
+            std.mem.writeInt(u16, block[1..3], @intCast(text.len), .little);
+            std.mem.writeInt(u16, block[3..5], ~@as(u16, @intCast(text.len)), .little);
+            try wire.appendSlice(gpa, &block);
+            try wire.appendSlice(gpa, text);
+            g.content(wire.items, now, &sink);
+            for ([_]i64{ 0, redact.end_wait_ms - 1, redact.end_wait_ms }) |after| {
+                g.letGo(now + after);
+                try out.append(gpa, @intCast(g.cleared));
+            }
+            now += redact.end_wait_ms;
+        }
+        return;
+    }
+    for (texts) |text| {
+        if (!kind.isEvents()) try red.framing("10\r\n");
+        if (kind.isEvents()) try red.events(text, now) else try red.content(text);
+        for ([_]i64{ 0, redact.end_wait_ms - 1, redact.end_wait_ms }) |after| {
+            red.letGo(now + after);
+            const n = red.ready().len;
+            try out.append(gpa, n);
+            red.consume(n);
+        }
+        now += redact.end_wait_ms;
+    }
+}
+
+test "what waits is the same for every start of a value, and for a host that gets another" {
+    const gpa = testing.allocator;
+    const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/-_";
+    const value_len = 20;
+    const mask: [value_len]u8 = @splat('*');
+    var prng = std.Random.DefaultPrng.init(0x10053);
+    const rnd = prng.random();
+    var values: [2][value_len]u8 = undefined;
+    for (&values) |*v| for (v) |*b| {
+        b.* = letters[rnd.uintLessThan(usize, letters.len)];
+    };
+    var sets: [2]match.Set = undefined;
+    var reds: [2]redact.Redactor = undefined;
+    for (&sets, &reds, &values) |*set, *red, *v| {
+        set.* = try match.Set.init(gpa, &.{.{ .value = v, .mask = &mask }}, .{ .mode = .runs });
+        red.* = try redact.Redactor.init(gpa, set, 4096);
+    }
+    defer for (&sets, &reds) |*set, *red| {
+        red.deinit(gpa);
+        set.deinit(gpa);
+    };
+    var cuts: [2]std.ArrayList(usize) = @splat(.empty);
+    defer for (&cuts) |*list| list.deinit(gpa);
+    for (std.enums.values(CutKind)) |kind| for (0..11) |known| for (letters) |next| for ([_]enum { as_is, percent, hex }{ .as_is, .percent, .hex }) |form| {
+        // What the program knows of the value, and a guess of its next character.
+        var guess: [value_len]u8 = values[0];
+        guess[known] = next;
+        var buf: [128]u8 = undefined;
+        var text: std.ArrayList(u8) = .initBuffer(&buf);
+        text.appendSliceAssumeCapacity("given back: ");
+        for (guess[0 .. known + 1]) |b| switch (form) {
+            .as_is => text.appendAssumeCapacity(b),
+            .percent => text.printAssumeCapacity("%{X:0>2}", .{b}),
+            .hex => text.printAssumeCapacity("{x:0>2}", .{b}),
+        };
+        if (kind.isEvents()) text.appendSliceAssumeCapacity("\n\n");
+        for (&cuts, &reds, &sets) |*list, *red, *set| {
+            list.clearRetainingCapacity();
+            try heldCuts(red, set, kind, &.{ text.items, "ok\n\n", " and no more of it at all, as it is.\n\n" }, list);
+        }
+        testing.expectEqualSlices(usize, cuts[1].items, cuts[0].items) catch |err| {
+            std.debug.print("{t}, {t}, {d} characters known\n", .{ kind, form, known });
+            return err;
+        };
     };
 }
 
-test "more than a few characters of a value wait at the end of an event for what comes next" {
-    for ([_][]const u8{ "identity", "gzip" }) |coding| {
-        const h = try Harness.create(reads_with_secret, null);
-        defer h.destroy();
-        const t = try TestConn.open(h, "api.example.com");
-        defer t.close();
-        var buf: [4096]u8 = undefined;
-        try t.program.write(request_k);
-        _ = try t.host.message(&buf);
-        const coded = std.mem.eql(u8, coding, "gzip");
-        const head = try std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: {s}\r\nTransfer-Encoding: chunked\r\n\r\n{s}", .{ coding, if (coded) "a\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n" else "" });
-        try t.host.write(head);
-        try expectNext(t.program, head);
-        const texts = [_][]const u8{ "data: VAL-k-01234\n\n", "data: 56789abcdef\n\n" };
-        for (texts, 0..) |event, i| {
-            const chunk = if (coded)
-                try std.fmt.bufPrint(&buf, "{x}\r\n\x00{c}\x00{c}\xff{s}\r\n", .{ event.len + 5, @as(u8, @intCast(event.len)), ~@as(u8, @intCast(event.len)), event })
-            else
-                try std.fmt.bufPrint(&buf, "{x}\r\n{s}\r\n", .{ event.len, event });
-            try t.host.write(chunk);
-            if (i == 1) break;
-            var got: [256]u8 = undefined;
-            var pfd = [1]c.pollfd{.{ .fd = t.program.fd, .events = c.POLL.IN, .revents = 0 }};
-            const n = if (c.poll(&pfd, 1, 50) > 0) try t.program.readSome(&got) else 0;
-            try testing.expect(std.mem.find(u8, got[0..n], "V") == null);
+test "the start of a value waits at the end of a message or an event for what comes next" {
+    const gpa = testing.allocator;
+    const value = "VAL-k-0123456789abcdef";
+    const mask: [value.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .runs });
+    defer set.deinit(gpa);
+    var red = try redact.Redactor.init(gpa, &set, 4096);
+    defer red.deinit(gpa);
+    for (1..value.len) |n| for ([_]i64{ redact.end_wait_ms - 1, redact.end_wait_ms }) |apart| {
+        red.reset();
+        var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa };
+        defer frames.deinit();
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        for ([_][]const u8{ value[0..n], value[n..] }, 0..) |part, i| {
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(gpa);
+            try ws.writeFrame(&wire, gpa, .text, true, false, null, part);
+            try frames.feed(wire.items, 1000);
+            _ = frames.letGo(1000 + if (i == 0) apart else redact.end_wait_ms);
+            try got.appendSlice(gpa, frames.outgoing()[0..]);
+            frames.wrote(frames.outgoing().len, null);
         }
-        if (coded) {
-            // It cannot be changed: the reply ends.
-            try testing.expect(try t.program.ended());
-        } else {
-            const rest = "***********\n\n\r\n13\r\n*****************\n\n\r\n";
-            var got: [256]u8 = undefined;
-            var n: usize = 0;
-            while (!std.mem.endsWith(u8, got[0..n], rest)) n += try t.program.readSome(got[n..]);
+        const let_go: usize = if (apart < redact.end_wait_ms or n > 11) 0 else n;
+        // Two heads of two bytes each, and the value in the two messages.
+        try testing.expectEqual(value.len + 4, got.items.len);
+        try testing.expectEqualStrings(value[0..let_go], got.items[2..][0..let_go]);
+        for (got.items[2..], 0..) |b, k| {
+            if (k < let_go or k == n or k == n + 1) continue;
+            try testing.expectEqual('*', b);
         }
+    };
+}
+
+/// Takes all that may go on now.
+fn takeOutgoing(frames: *HostFrames, got: *std.ArrayList(u8)) !void {
+    while (frames.outgoing().len > 0) {
+        const out = frames.outgoing();
+        try got.appendSlice(testing.allocator, out);
+        frames.wrote(out.len, null);
     }
 }
 
@@ -8235,6 +8288,12 @@ test "a value cut over messages, compressed and not, never reaches the program" 
         defer set.deinit(gpa);
         var red = try redact.Redactor.init(gpa, &set, read_max);
         defer red.deinit(gpa);
+        // A value whose start went on is replaced from its 12th character on, or from where it
+        // went on when only whole values count.
+        const most: usize = switch (mode) {
+            .runs => 11,
+            .whole => value.len - 1,
+        };
         for (0..3000) |_| {
             red.reset();
             var frames: HostFrames = .{ .r = &red, .set = &set, .gpa = gpa, .split = .{ .allow_deflate = true } };
@@ -8258,6 +8317,9 @@ test "a value cut over messages, compressed and not, never reaches the program" 
             defer got.deinit(gpa);
             var from: usize = 0;
             var failed = false;
+            var now: i64 = 1000;
+            // Whether something of the value went on before the rest of it came.
+            var let_go = false;
             while (from < text.items.len) {
                 const n = @min(text.items.len - from, if (rnd.uintLessThan(u8, 9) == 0) 1 + rnd.uintLessThan(usize, 60) else 1 + rnd.uintLessThan(usize, 14));
                 const start = wire.items.len;
@@ -8267,23 +8329,23 @@ test "a value cut over messages, compressed and not, never reaches the program" 
                 for (0..n) |i| places[from + i] = first + i;
                 from += n;
                 if (rnd.uintLessThan(u8, 6) == 0) try ws.writeFrame(&wire, gpa, .ping, true, false, null, "p");
-                frames.feed(wire.items[start..]) catch |err| {
+                now += if (rnd.uintLessThan(u8, 6) == 0) 30 else rnd.uintLessThan(u8, 5);
+                if (frames.letGo(now) and from > at) let_go = true;
+                try takeOutgoing(&frames, &got);
+                frames.feed(wire.items[start..], now) catch |err| {
                     try testing.expectEqual(error.ValueInCompressedFrame, err);
                     failed = true;
                     break;
                 };
-                while (frames.outgoing().len > 0) {
-                    const out = frames.outgoing();
-                    try got.appendSlice(gpa, out);
-                    frames.wrote(out.len, null);
-                }
-                // What the program has of the value at any moment: a few characters at most.
+                try takeOutgoing(&frames, &got);
+                // What the program has of the value at any moment: nothing, or what a pause of its
+                // host longer than the wait gave.
                 if (!planted) continue;
                 var known: usize = 0;
                 for (places[at..@max(at, @min(from, at + value.len))], 0..) |p, i| {
                     if (p < got.items.len and got.items[p] == value[i]) known += 1;
                 }
-                try testing.expect(known <= 5);
+                try testing.expect(known <= if (let_go) most else 0);
             }
             if (!failed) {
                 frames.finish() catch |err| {
@@ -8296,15 +8358,11 @@ test "a value cut over messages, compressed and not, never reaches the program" 
                 cut_short += 1;
                 continue;
             }
-            while (frames.outgoing().len > 0) {
-                const out = frames.outgoing();
-                try got.appendSlice(gpa, out);
-                frames.wrote(out.len, null);
-            }
+            try takeOutgoing(&frames, &got);
             try testing.expectEqual(wire.items.len, got.items.len);
             if (planted) {
                 replaced += 1;
-                for (places[at..][0..value.len], value, 0..) |p, ch, i| try testing.expect(i < 5 or got.items[p] != ch);
+                for (places[at..][0..value.len], value, 0..) |p, ch, i| try testing.expect((let_go and i < most) or got.items[p] != ch);
             } else {
                 try testing.expectEqualStrings(wire.items, got.items);
             }
@@ -8571,6 +8629,164 @@ const TlsConn = struct {
     }
 };
 
+/// `reads_with_secret`, with another value of the same length.
+const reads_with_other_secret =
+    \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
+    \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"QZW.y.GHIJKLMNOPQRSTUV","hosts":["api.example.com"],"places":["header:x-api-key"]}
+    \\]}
+;
+
+/// The sizes of the program's reads, in order: each is a record of TLS as Ravine wrote it, so a
+/// program sees exactly these cuts, however late it reads.
+const Cuts = struct {
+    sizes: [64]usize = undefined,
+    n: usize = 0,
+
+    fn take(cuts: *Cuts, from: *net.Stream, want: usize) !void {
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        while (got < want) : (cuts.n += 1) {
+            const k = try from.read(&buf, 5000);
+            if (k == 0) return error.Ended;
+            cuts.sizes[cuts.n] = k;
+            got += k;
+        }
+        try testing.expectEqual(want, got);
+    }
+
+    fn slice(cuts: *const Cuts) []const usize {
+        return cuts.sizes[0..cuts.n];
+    }
+};
+
+const CutKind = enum {
+    length,
+    chunks,
+    events,
+    gzip,
+    gzip_events,
+    messages,
+    fragments,
+    compressed_messages,
+
+    fn isSocket(kind: CutKind) bool {
+        return switch (kind) {
+            .messages, .fragments, .compressed_messages => true,
+            .length, .chunks, .events, .gzip, .gzip_events => false,
+        };
+    }
+
+    /// Whether it is a reply in a coding, and one that is a stream of events.
+    fn isCoded(kind: CutKind) bool {
+        return switch (kind) {
+            .gzip, .gzip_events => true,
+            else => false,
+        };
+    }
+
+    fn isEvents(kind: CutKind) bool {
+        return switch (kind) {
+            .events, .gzip_events => true,
+            else => false,
+        };
+    }
+
+    /// Whether the program is given the whole of `text` before its host sends more.
+    fn endsText(kind: CutKind) bool {
+        return switch (kind) {
+            .events, .gzip_events, .messages, .compressed_messages => true,
+            .length, .chunks, .gzip, .fragments => false,
+        };
+    }
+};
+
+/// How a reply of `kind` that says `text`, and then more, is cut on its way to the program.
+fn cutsOf(h: *Harness, kind: CutKind, text: []const u8) !Cuts {
+    const gpa = testing.allocator;
+    const b = try TlsConn.open(h, "api.example.com");
+    defer b.close();
+    const more = "and the rest of what it says, which is no part of a value.";
+    var parts: [3]std.ArrayList(u8) = @splat(.empty);
+    defer for (&parts) |*p| p.deinit(gpa);
+    const head = &parts[0];
+    switch (kind) {
+        .length => try head.print(gpa, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n", .{text.len + more.len}),
+        .chunks => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        .events => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        .gzip => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\na\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n"),
+        .gzip_events => try head.appendSlice(gpa, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\na\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n"),
+        .messages, .fragments, .compressed_messages => try head.appendSlice(gpa, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_accept_line ++ deflate_line ++ "\r\n"),
+    }
+    var crc: std.hash.crc.@"CRC-32/ISO-HDLC" = .init();
+    var said: u32 = 0;
+    for (parts[1..], [_][]const u8{ text, more }, 0..) |*out, words, i| switch (kind) {
+        .length => try out.appendSlice(gpa, words),
+        .chunks => try out.print(gpa, "{x}\r\n{s}\r\n{s}", .{ words.len, words, if (i == 1) "0\r\n\r\n" else "" }),
+        .events => try out.print(gpa, "{x}\r\n{s}\n\n\r\n{s}", .{ words.len + 2, words, if (i == 1) "0\r\n\r\n" else "" }),
+        .gzip, .gzip_events => {
+            // A block as it is, the last one marked so and followed by what ends the stream.
+            const end = if (kind.endsText()) "\n\n" else "";
+            const n: u16 = @intCast(words.len + end.len);
+            crc.update(words);
+            crc.update(end);
+            said += n;
+            var block: [5]u8 = undefined;
+            block[0] = @intCast(i);
+            std.mem.writeInt(u16, block[1..3], n, .little);
+            std.mem.writeInt(u16, block[3..5], ~n, .little);
+            var sums: [8]u8 = undefined;
+            std.mem.writeInt(u32, sums[0..4], crc.final(), .little);
+            std.mem.writeInt(u32, sums[4..8], said, .little);
+            const last: []const u8 = if (i == 1) &sums else "";
+            try out.print(gpa, "{x}\r\n{s}{s}{s}{s}\r\n{s}", .{ block.len + n + last.len, &block, words, end, last, if (i == 1) "0\r\n\r\n" else "" });
+        },
+        .messages => try ws.writeFrame(out, gpa, .text, true, false, null, words),
+        .fragments => try ws.writeFrame(out, gpa, if (i == 0) .text else .continuation, i == 1, false, null, words),
+        .compressed_messages => try compressedMessage(out, words, .text, true, null),
+    };
+    const request = if (kind.isSocket()) "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++ ws_key_line ++ deflate_line ++ "\r\n" else request_k;
+    try b.program.writeAll(request, 5000);
+    var asked: [1024]u8 = undefined;
+    _ = try TlsConn.read(&b.host, &asked, request.len);
+    var cuts: Cuts = .{};
+    var owed: usize = 0;
+    for (&parts, 0..) |*p, i| {
+        try b.host.writeAll(p.items, 5000);
+        owed += p.items.len;
+        if (i == 0 or (i == 1 and !kind.endsText())) continue;
+        try cuts.take(&b.program, owed);
+        owed = 0;
+    }
+    return cuts;
+}
+
+test "a program sees the same cuts whether what it guesses starts a value or not" {
+    const h = try Harness.create(reads_with_secret, null);
+    defer h.destroy();
+    const other = try Harness.create(reads_with_other_secret, null);
+    defer other.destroy();
+    const before = "what the program sent, given back: ";
+    // The start of the value, and the same with its last character another of the same sort.
+    const right = "VAL-k-01234";
+    const wrong = "WBM_m.12345";
+    for (std.enums.values(CutKind)) |kind| for ([_]usize{ 1, 3, 8, 11 }) |known| {
+        var text: [before.len + right.len]u8 = undefined;
+        const n = before.len + known;
+        @memcpy(text[0..before.len], before);
+        @memcpy(text[before.len..n], right[0..known]);
+        const seen = try cutsOf(h, kind, text[0..n]);
+        const elsewhere = try cutsOf(other, kind, text[0..n]);
+        text[n - 1] = wrong[known - 1];
+        const guessed = try cutsOf(h, kind, text[0..n]);
+        for ([_]*const Cuts{ &elsewhere, &guessed }) |same| {
+            testing.expectEqualSlices(usize, same.slice(), seen.slice()) catch |err| {
+                std.debug.print("{t}, {d} characters right\n", .{ kind, known });
+                return err;
+            };
+        }
+    };
+}
+
 test "a reset by either side of a WebSocket in TLS is told to the other at once, and is no goodbye" {
     for ([_]bool{ true, false }) |by_host| {
         const h = try Harness.create(reads_with_secret, null);
@@ -8659,8 +8875,9 @@ test "a reply that lasts until its host closes ends for the program as the host 
                 .falls_silent => {},
             }
             const got = try TlsConn.read(&b.program, &buf, buf.len);
-            // What could be the start of a value is not sent when nothing shows it is none.
-            const whole = if (way == .falls_silent) reply.len - "half".len else reply.len;
+            // The last bytes of a text wait for more, whatever they say, and are not sent when it
+            // never comes.
+            const whole = if (way == .falls_silent) reply.len - "the first half".len else reply.len;
             try testing.expect(got.len >= whole and std.mem.startsWith(u8, reply, got));
             // Only an end the host said is one for the program: a cut reply reads as cut.
             try testing.expectEqual(way != .says_so, b.program.cut_short);
@@ -9488,7 +9705,7 @@ test "a compressed reply held whole takes no more memory than a few reads, howev
     try expectKept(h, 0);
 }
 
-test "an event of a compressed stream reaches the program at once, whatever comes next" {
+test "an event of a compressed stream reaches the program, though nothing comes next" {
     const h = try Harness.create(reads_with_secret, null);
     defer h.destroy();
     const t = try TestConn.open(h, "api.example.com");
@@ -9501,7 +9718,7 @@ test "an event of a compressed stream reaches the program at once, whatever come
     try expectNext(t.program, head);
     const gzip_head = "a\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\r\n";
     try t.host.write(gzip_head);
-    try expectNext(t.program, gzip_head);
+    var owed: []const u8 = gzip_head;
     // Each ends with letters of the value, which could be its start.
     for ([_][]const u8{ "data: all good so far VAL-\n\n", "data: 0123\r\n\r\n" }) |event| {
         var chunk_buf: [128]u8 = undefined;
@@ -9511,6 +9728,9 @@ test "an event of a compressed stream reaches the program at once, whatever come
         std.mem.writeInt(u16, &not, ~@as(u16, @intCast(event.len)), .little);
         const chunk = try std.fmt.bufPrint(&chunk_buf, "{x}\r\n\x00{s}{s}{s}\r\n", .{ event.len + 5, &len, &not, event });
         try t.host.write(chunk);
+        // What the gzip stream starts with waits for its first text.
+        try expectNext(t.program, owed);
+        owed = "";
         try expectNext(t.program, chunk);
     }
     // A value still ends the reply.

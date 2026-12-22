@@ -3,8 +3,8 @@
 //! The reply's bytes go on as the host sent them. The guard decodes a copy and searches it. A
 //! compressed stream cannot be changed in the middle, so a value found in it is not replaced:
 //! the reply is cut before the bytes that would give the value, and the record says so. To be
-//! able to cut in time, the bytes of a piece are held while what they decode to ends with what
-//! could be the start of a value. When the next piece shows it is not one, they go on.
+//! able to cut in time, the bytes of a piece are held until what they decode to is so far back
+//! that no match can cover it: until enough came after it, whatever it says (`redact.zig`).
 //!
 //! A reply that cannot be searched is cut too: a coding that does not decode, or one that
 //! unpacks past the limit.
@@ -17,11 +17,9 @@ const escaped = @import("escaped.zig");
 const unescape = @import("unescape.zig");
 
 pub const Verdict = enum {
-    /// Everything given so far may be forwarded.
+    /// The reply goes on: its first `Guard.cleared` bytes of content may be forwarded.
     forward,
-    /// What was given since the last `forward` must wait for more.
-    hold,
-    /// The reply must end here. Nothing given since the last `forward` is sent.
+    /// The reply must end here. Nothing past `Guard.cleared` is sent.
     cut,
 };
 
@@ -131,32 +129,43 @@ pub const SecretDetectors = struct {
             d.esc.foundAny() or d.esc2.foundAny() or d.hex.foundAny() or d.hex_odd.foundAny();
     }
 
-    /// Forgets what was found, and goes on.
-    pub fn forgetFound(d: *SecretDetectors) void {
-        d.det.found = .{};
-        d.raw.found = .{};
-        for ([_]*escaped.Detector{ &d.esc, &d.esc2, &d.hex, &d.hex_odd, &d.wide[0], &d.wide[1], &d.left }) |e| {
-            e.found_any = false;
-            e.found_escaped = false;
-        }
+    /// A place in what was given: how much came before it, and how long each view was then.
+    pub const Place = struct { plain: u64, raw: u64, views: [view_count]u64 };
+    const view_count = 7;
+
+    /// The detectors of views, in the order of `Place.views`. One that found nothing of its own so
+    /// far goes on from where the one named for it is.
+    fn viewed(d: *const SecretDetectors) [view_count]*const escaped.Detector {
+        return .{ &d.esc, &d.esc2, &d.hex, &d.hex_odd, &d.wide[0], &d.wide[1], &d.left };
     }
 
-    /// How many characters at the end of what was read could be the start of a value, as the
-    /// search that finds the most of them reads it.
-    pub fn waiting(d: *const SecretDetectors) u64 {
-        var most = @max(d.det.waiting(), d.raw.waiting());
-        for ([_]*const escaped.Detector{ &d.esc, &d.esc2, &d.hex, &d.hex_odd }) |e| most = @max(most, e.waiting());
-        if (d.wide_active) for (&d.wide) |*w| {
-            most = @max(most, w.waiting());
+    fn isActive(d: *const SecretDetectors, view: usize) bool {
+        return switch (view) {
+            4, 5 => d.wide_active,
+            6 => d.left_active,
+            else => true,
         };
-        return if (d.left_active) @max(most, d.left.waiting()) else most;
     }
 
-    pub fn pending(d: *const SecretDetectors) bool {
-        if (d.wide_active) for (&d.wide) |*w| if (w.pending()) return true;
-        if (d.left_active and d.left.pending()) return true;
-        return d.det.pending() or d.raw.pending() or
-            d.esc.pending() or d.esc2.pending() or d.hex.pending() or d.hex_odd.pending();
+    /// Where what was given so far ends.
+    pub fn place(d: *const SecretDetectors) Place {
+        var p: Place = .{ .plain = d.det.m.total, .raw = d.raw.m.total, .views = undefined };
+        for (&p.views, d.viewed(), 0..) |*at, v, i| at.* = if (d.isActive(i)) v.det.m.total else switch (i) {
+            4 => d.esc.det.m.total,
+            5 => d.det.m.total,
+            else => d.esc2.det.m.total,
+        };
+        return p;
+    }
+
+    /// Whether no match that is not found yet covers a byte before `p`. It depends on how much
+    /// came since and never on what: whatever a value starts with looks as anything else.
+    pub fn isPast(d: *const SecretDetectors, p: *const Place) bool {
+        if (d.det.m.holdFrom() < p.plain or d.raw.m.holdFrom() < p.raw) return false;
+        for (d.viewed(), p.views, 0..) |v, at, i| {
+            if (d.isActive(i) and !v.isPast(p.plain, at)) return false;
+        }
+        return true;
     }
 };
 
@@ -165,13 +174,25 @@ pub const Guard = struct {
     detectors: SecretDetectors,
     scratch: []u8,
     cut: Cut = .none,
-    /// Whether the reply is a stream of events. One that ended goes on at once, unless more than
-    /// `redact.let_go_max` characters at its end could be the start of a value: its program would
-    /// wait for the rest of it for as long as the host sends nothing more. The search goes on over
-    /// it: a value that ends in what comes next still cuts the reply.
+    /// How many bytes of content came, and how many of them may be forwarded.
+    total: u64 = 0,
+    cleared: u64 = 0,
+    /// The pieces that wait, in order.
+    pieces: [pieces_max]Piece = undefined,
+    n_pieces: usize = 0,
+    /// Whether the reply is a stream of events: where one ends, what waits goes on after
+    /// `redact.end_wait_ms` when nothing follows it.
     events: bool = false,
-    /// The last bytes decoded.
+    /// Whether an event ended in the piece being decoded, and the last bytes before it.
+    event_ended: bool = false,
     end: [4]u8 = @splat(0),
+
+    /// A piece of the content that waits: where it ends, there and in what it decodes to, and when
+    /// it goes on whatever comes.
+    const Piece = struct { end: u64, place: SecretDetectors.Place, due: ?i64 };
+
+    /// Past so many, a piece waits as one with the piece before it.
+    const pieces_max = 32;
 
     pub const scratch_len = 64 * 1024;
 
@@ -201,10 +222,11 @@ pub const Guard = struct {
         };
     }
 
-    /// Takes the next bytes of the reply's content, as the host sent them. What they decode to
-    /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
-    pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
+    /// Takes the next bytes of the reply's content, as the host sent them at `now`. What they
+    /// decode to goes to `sink.plain(bytes)`, for whoever reads the reply's content.
+    pub fn content(g: *Guard, bytes: []const u8, now: i64, sink: anytype) void {
         if (g.isCut()) return;
+        g.event_ended = false;
         var tee: Tee(@TypeOf(sink)) = .{ .g = g, .sink = sink };
         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
             g.cut = switch (err) {
@@ -214,7 +236,45 @@ pub const Guard = struct {
             return;
         };
         g.detectors.feedRaw(bytes);
-        if (g.detectors.found()) g.cut = .value_found;
+        if (g.detectors.found()) {
+            g.cut = .value_found;
+            return;
+        }
+        g.total += bytes.len;
+        var goes_on: ?i64 = if (g.event_ended) now + redact.end_wait_ms else null;
+        if (g.n_pieces == pieces_max) {
+            g.n_pieces -= 1;
+            goes_on = goes_on orelse g.pieces[g.n_pieces].due;
+        }
+        g.pieces[g.n_pieces] = .{ .end = g.total, .place = g.detectors.place(), .due = goes_on };
+        g.n_pieces += 1;
+        var n: usize = 0;
+        while (n < g.n_pieces and g.detectors.isPast(&g.pieces[n].place)) n += 1;
+        g.clear(n);
+    }
+
+    /// The first `n` pieces that wait go on.
+    fn clear(g: *Guard, n: usize) void {
+        if (n == 0) return;
+        g.cleared = g.pieces[n - 1].end;
+        std.mem.copyForwards(Piece, g.pieces[0 .. g.n_pieces - n], g.pieces[n..g.n_pieces]);
+        g.n_pieces -= n;
+    }
+
+    /// When `letGo` has something to let go of.
+    pub fn due(g: *const Guard) ?i64 {
+        return for (g.pieces[0..g.n_pieces]) |p| {
+            if (p.due) |at| break at;
+        } else null;
+    }
+
+    /// Lets go of what waits to the end of the last event that is due at `now`. The search goes on
+    /// over it: a value that ends in what comes next still cuts the reply.
+    pub fn letGo(g: *Guard, now: i64) void {
+        var n = g.n_pieces;
+        while (n > 0) : (n -= 1) {
+            if (g.pieces[n - 1].due) |at| if (at <= now) return g.clear(n);
+        }
     }
 
     fn Tee(comptime Sink: type) type {
@@ -223,6 +283,7 @@ pub const Guard = struct {
             sink: Sink,
             pub fn plain(t: *@This(), bytes: []const u8) void {
                 t.g.detectors.feedPlain(bytes);
+                if (t.g.events and redact.eventEnd(&t.g.end, bytes) != null) t.g.event_ended = true;
                 const end = &t.g.end;
                 const n = @min(bytes.len, end.len);
                 std.mem.copyForwards(u8, end[0 .. end.len - n], end[n..]);
@@ -233,9 +294,7 @@ pub const Guard = struct {
     }
 
     pub fn verdict(g: *const Guard) Verdict {
-        if (g.isCut()) return .cut;
-        if (g.events and redact.endsEventText(&g.end) and g.detectors.waiting() <= redact.let_go_max) return .forward;
-        return if (g.detectors.pending()) .hold else .forward;
+        return if (g.isCut()) .cut else .forward;
     }
 
     /// The reply's content ended. What was held goes on, unless the reply is cut. A coded stream
@@ -248,7 +307,8 @@ pub const Guard = struct {
             if (g.detectors.found()) g.cut = .value_found;
         }
         if (!g.isCut() and !g.dec.atEnd()) g.cut = .not_decodable;
-        return if (g.isCut()) .cut else .forward;
+        if (!g.isCut()) g.clear(g.n_pieces);
+        return g.verdict();
     }
 };
 
@@ -292,12 +352,12 @@ pub const Relay = struct {
         r.g.deinit(gpa);
     }
 
-    /// Takes the next bytes of the body as the host sent them. Content goes to the guard, and
+    /// Takes the next bytes of the body as the host sent them at `now`. Content goes to the guard, and
     /// what it decodes to to `sink.plain`.
-    pub fn take(r: *Relay, gpa: std.mem.Allocator, bytes: []const u8, is_content: bool, sink: anytype) error{OutOfMemory}!void {
+    pub fn take(r: *Relay, gpa: std.mem.Allocator, bytes: []const u8, is_content: bool, now: i64, sink: anytype) error{OutOfMemory}!void {
         if (bytes.len == 0) return;
         if (is_content) {
-            r.g.content(bytes, sink);
+            r.g.content(bytes, now, sink);
             if (r.walker) |*w| w.feed(bytes);
             const wire_at = r.wire_base + r.held.items.len;
             const last: ?*Mark = if (r.marks.items.len > 0) &r.marks.items[r.marks.items.len - 1] else null;
@@ -316,10 +376,9 @@ pub const Relay = struct {
         const v = if (body_done) r.g.finish() else r.g.verdict();
         switch (v) {
             .cut => return .{ .cut = r.g.cut },
-            .hold => return if (r.held.items.len > r.held_max) .held_too_much else .{ .send = 0 },
             .forward => {},
         }
-        var upto = r.content_total;
+        var upto = r.g.cleared;
         if (r.walker) |w| {
             if (body_done) {
                 // The decoder said the stream ended; the frame's own framing must say the same.
@@ -390,17 +449,16 @@ fn through(set: *const redact.Set, coding: decode.Coding, coded: []const u8, rnd
     var at: usize = 0;
     while (at < coded.len) {
         const n = @min(coded.len - at, 1 + rnd.uintLessThan(usize, max_piece));
-        g.content(coded[at..][0..n], &sink);
+        g.content(coded[at..][0..n], 0, &sink);
         at += n;
         switch (g.verdict()) {
-            .forward => forwarded = at,
-            .hold => {},
+            .forward => forwarded = @intCast(g.cleared),
             .cut => return .{ .forwarded = forwarded, .cut = g.cut },
         }
     }
     switch (g.finish()) {
-        .forward => forwarded = coded.len,
-        .hold, .cut => {},
+        .forward => forwarded = @intCast(g.cleared),
+        .cut => {},
     }
     return .{ .forwarded = forwarded, .cut = g.cut };
 }
@@ -449,7 +507,7 @@ test "a reply that is not what its coding says, or unpacks past the limit, is cu
     var sink: Null = .{};
 
     var g = try Guard.init(gpa, &set, .gzip, 1 << 20);
-    g.content("this is not gzip", &sink);
+    g.content("this is not gzip", 0, &sink);
     try testing.expectEqual(Verdict.cut, g.verdict());
     try testing.expectEqual(Cut.not_decodable, g.cut);
     g.deinit(gpa);
@@ -460,7 +518,7 @@ test "a reply that is not what its coding says, or unpacks past the limit, is cu
     const coded = try stored.encode(gpa, .zstd, big);
     defer gpa.free(coded);
     g = try Guard.init(gpa, &set, .zstd, 100_000);
-    g.content(coded, &sink);
+    g.content(coded, 0, &sink);
     try testing.expectEqual(Cut.too_large, g.cut);
     g.deinit(gpa);
 }

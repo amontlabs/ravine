@@ -124,15 +124,11 @@ pub const Detector = struct {
         d.flush();
     }
 
-    /// Whether the end of what was given could be the start of a match, in the view or in an
-    /// escape not yet whole.
-    pub fn pending(d: *const Detector) bool {
-        return d.un.pending() or d.det.pending();
-    }
-
-    /// How many bytes of the view at its end could be.
-    pub fn waiting(d: *const Detector) u64 {
-        return d.det.waiting() + @intFromBool(d.un.pending());
+    /// Whether no match that is not known yet covers what the detector was given up to `at`, when
+    /// the view was `view_at` bytes long.
+    pub fn isPast(d: *const Detector, at: u64, view_at: u64) bool {
+        if (d.un.pending() and d.un.start < at) return false;
+        return d.det.m.holdFrom() >= view_at;
     }
 
     /// Whether anything was found in the view. A detector of hex passes over what no pair of digits
@@ -527,7 +523,7 @@ test "text with no escape is left to the plain search, and a head keeps its line
     try testing.expectEqual(@as(u64, 0), clean.count);
 }
 
-test "the streaming view finds an escaped value in pieces of any size, and holds while it could" {
+test "the streaming view finds an escaped value in pieces of any size, and holds all of it" {
     const mask: [b64_value.len]u8 = @splat('*');
     var set = try match.Set.init(testing.allocator, &.{.{ .value = b64_value, .mask = &mask }}, .{ .mode = .whole });
     defer set.deinit(testing.allocator);
@@ -541,7 +537,8 @@ test "the streaming view finds an escaped value in pieces of any size, and holds
             const n = @min(text.len - at, 1 + prng.random().uintLessThan(usize, 9));
             d.feed(text[at..][0..n]);
             at += n;
-            if (at > 7 and at < 60 and !d.found_escaped) try testing.expect(d.pending());
+            // What stands before the value is past once enough of it came, and it never is.
+            if (at > 7 and at < 60 and !d.found_escaped) try testing.expect(!d.isPast(7, 7));
         }
         d.finish();
         try testing.expect(d.found_escaped);
@@ -577,6 +574,8 @@ test "the hex detectors find what they find when every byte is read" {
             defer all.deinit(testing.allocator);
             all.hex.un.opts.near = null;
             all.hex_odd.un.opts.near = null;
+            // Where the last pieces ended, in each.
+            var places: [4][2]SecretDetectors.Place = @splat(.{ all.place(), near.place() });
             var at: usize = 0;
             while (at < text.len) {
                 const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 2500));
@@ -584,6 +583,12 @@ test "the hex detectors find what they find when every byte is read" {
                 all.feedPlain(text[at..][0..n]);
                 at += n;
                 try same(&all, &near);
+                // What waits is the same, whether the text is near a pair of the value or not.
+                for (&places, 0..) |*p, k| {
+                    if (k > 0) try testing.expectEqual(all.isPast(&p[0]), near.isPast(&p[1]));
+                }
+                std.mem.copyBackwards([2]SecretDetectors.Place, places[1..], places[0..3]);
+                places[0] = .{ all.place(), near.place() };
             }
             near.finish();
             all.finish();
@@ -592,11 +597,9 @@ test "the hex detectors find what they find when every byte is read" {
 
         fn same(all: *const SecretDetectors, near: *const SecretDetectors) !void {
             for ([_]*const Detector{ &all.hex, &all.hex_odd }, [_]*const Detector{ &near.hex, &near.hex_odd }) |a, n| {
-                try testing.expectEqual(a.pending(), n.pending());
                 try testing.expectEqual(a.found_escaped, n.found_escaped);
             }
             try testing.expectEqual(all.found(), near.found());
-            try testing.expectEqual(all.pending(), near.pending());
         }
     }.check);
 }
