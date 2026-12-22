@@ -2378,125 +2378,106 @@ pub const Engine = struct {
             .directory, .socket, .symlink, .other => return self.refuse(.log_damaged),
         }
 
-        const after: u64 = q.after_line orelse 0;
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.gpa);
-        var pending: std.ArrayList(u8) = .empty;
-        defer pending.deinit(self.gpa);
-        var opinion_arena: std.heap.ArenaAllocator = .init(self.gpa);
-        defer opinion_arena.deinit();
-
-        var line_no: u64 = 0;
-        var emitted: u32 = 0;
-        var last_emitted: u64 = 0;
-        var more_lines = false;
-        var pending_oversized = false;
+        var page: OpinionPage = .{ .eng = self, .limit = q.limit, .after = q.after_line orelse 0, .arena = .init(self.gpa) };
+        defer page.deinit();
         var chunk: [8192]u8 = undefined;
-
-        const LineStep = union(enum) { keep, stop_more, refused: api.ErrorCode };
-        const handleLine = struct {
-            fn f(
-                eng: *const Engine,
-                arena: *std.heap.ArenaAllocator,
-                out_buf: *std.ArrayList(u8),
-                lim_opt: ?u32,
-                after_line: u64,
-                lno: *u64,
-                em: *u32,
-                last_em: *u64,
-                raw_line: []const u8,
-                oversized: bool,
-            ) error{OutOfMemory}!LineStep {
-                lno.* += 1;
-                if (lno.* <= after_line) return .keep;
-                if (oversized) {
-                    if (lim_opt) |lim| if (em.* >= lim) return .stop_more;
-                    if (em.* == 0) return .{ .refused = .source_full };
-                    return .stop_more;
-                }
-                if (raw_line.len == 0) return .keep;
-                if (lim_opt) |lim| if (em.* >= lim) return .stop_more;
-                if (out_buf.items.len + raw_line.len + 1 > api.RecordText.capacity) {
-                    if (em.* == 0) return .{ .refused = .source_full };
-                    return .stop_more;
-                }
-                eng.opinionLineCheck(arena, raw_line) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.Damaged => return .{ .refused = .log_damaged },
-                    error.Leaked => return .{ .refused = .not_allowed },
-                };
-                try out_buf.appendSlice(eng.gpa, raw_line);
-                try out_buf.append(eng.gpa, '\n');
-                em.* += 1;
-                last_em.* = lno.*;
-                return .keep;
-            }
-        }.f;
-
-        read_loop: while (true) {
+        while (!page.full) {
             const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
                 error.ReadFailed => return self.refuse(.log_damaged),
             };
-            if (n == 0) {
-                if (pending.items.len > 0 or pending_oversized) {
-                    switch (try handleLine(self, &opinion_arena, &out, q.limit, after, &line_no, &emitted, &last_emitted, pending.items, pending_oversized)) {
-                        .keep => {},
-                        .stop_more => more_lines = true,
-                        .refused => |code| return self.refuse(code),
-                    }
-                }
-                break;
-            }
-            var pos: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, chunk[0..n], pos, '\n')) |nl| {
-                const seg = chunk[pos..nl];
-                pos = nl + 1;
-                const oversized = pending_oversized or (pending.items.len + seg.len > api.RecordText.capacity);
-                const line_bytes: []const u8 = if (oversized)
-                    ""
-                else if (pending.items.len == 0)
-                    seg
-                else blk: {
-                    try pending.appendSlice(self.gpa, seg);
-                    break :blk pending.items;
-                };
-                const step = try handleLine(self, &opinion_arena, &out, q.limit, after, &line_no, &emitted, &last_emitted, line_bytes, oversized);
-                pending.clearRetainingCapacity();
-                pending_oversized = false;
-                switch (step) {
-                    .keep => {},
-                    .stop_more => {
-                        more_lines = true;
-                        break :read_loop;
-                    },
-                    .refused => |code| return self.refuse(code),
-                }
-            }
-            if (pos < n) {
-                const rem = chunk[pos..n];
-                if (!pending_oversized) {
-                    if (pending.items.len + rem.len > api.RecordText.capacity) {
-                        pending_oversized = true;
-                        pending.clearRetainingCapacity();
-                    } else {
-                        try pending.appendSlice(self.gpa, rem);
-                    }
-                }
-            }
+            const refused = if (n > 0) try page.read(chunk[0..n]) else if (page.line.items.len > 0 or page.line_long) try page.endLine() else null;
+            if (refused) |code| return self.refuse(code);
+            if (n == 0) break;
         }
 
         self.reply.* = .{
             .read = .{
                 .record_opinions = .{
-                    .lines = api.RecordText.init(out.items) catch |err| switch (err) {
+                    .lines = api.RecordText.init(page.out.items) catch |err| switch (err) {
                         error.TooLong => return self.refuse(.source_full),
                     },
-                    .next_seq = if (more_lines) last_emitted else null,
+                    .next_seq = if (page.full) page.last else null,
                 },
             },
         };
         return .reply;
     }
+
+    /// A page of a computer's opinions, taken from its file as it is read: the lines after line
+    /// `after`, up to `limit` of them and to one answer's text.
+    const OpinionPage = struct {
+        eng: *const Engine,
+        limit: ?u32,
+        after: u64,
+        arena: std.heap.ArenaAllocator,
+        out: std.ArrayList(u8) = .empty,
+        lines: u32 = 0,
+        /// The number of the last line in `out`.
+        last: u64 = 0,
+        /// A line past the page was found: the next page starts after `last`.
+        full: bool = false,
+        /// The line being read, let go once it is longer than an answer's text.
+        line: std.ArrayList(u8) = .empty,
+        line_long: bool = false,
+        number: u64 = 0,
+
+        fn deinit(p: *OpinionPage) void {
+            p.out.deinit(p.eng.gpa);
+            p.line.deinit(p.eng.gpa);
+            p.arena.deinit();
+        }
+
+        /// Takes in the file's next bytes; why the read is refused, or null.
+        fn read(p: *OpinionPage, bytes: []const u8) error{OutOfMemory}!?api.ErrorCode {
+            var rest = bytes;
+            while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+                try p.addToLine(rest[0..nl]);
+                rest = rest[nl + 1 ..];
+                if (try p.endLine()) |code| return code;
+                if (p.full) return null;
+            }
+            try p.addToLine(rest);
+            return null;
+        }
+
+        fn addToLine(p: *OpinionPage, bytes: []const u8) error{OutOfMemory}!void {
+            if (p.line_long) return;
+            if (p.line.items.len + bytes.len > api.RecordText.capacity) {
+                p.line_long = true;
+                p.line.clearRetainingCapacity();
+            } else {
+                try p.line.appendSlice(p.eng.gpa, bytes);
+            }
+        }
+
+        /// Puts the line read in the page, when it is one of the page's.
+        fn endLine(p: *OpinionPage) error{OutOfMemory}!?api.ErrorCode {
+            defer {
+                p.line.clearRetainingCapacity();
+                p.line_long = false;
+            }
+            const text = p.line.items;
+            p.number += 1;
+            if (p.number <= p.after or (text.len == 0 and !p.line_long)) return null;
+            const past_limit = if (p.limit) |lim| p.lines >= lim else false;
+            if (past_limit or p.line_long or p.out.items.len + text.len + 1 > api.RecordText.capacity) {
+                // A line that no page can hold is said so: the next page would start at it again.
+                if (!past_limit and p.lines == 0) return .source_full;
+                p.full = true;
+                return null;
+            }
+            p.eng.opinionLineCheck(&p.arena, text) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Damaged => return .log_damaged,
+                error.Leaked => return .not_allowed,
+            };
+            try p.out.appendSlice(p.eng.gpa, text);
+            try p.out.append(p.eng.gpa, '\n');
+            p.lines += 1;
+            p.last = p.number;
+            return null;
+        }
+    };
 
     /// What the engine knows of one computer's record, to answer reads of its checkpoints and
     /// receipts: its scope, null when the computer has no record yet, and the index of it.
@@ -2606,8 +2587,6 @@ pub const Engine = struct {
         return .reply;
     }
 
-    /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
-    /// reached and was refused.
     /// A computer's rules, in the order they were added, and whether it asks on unlisted hosts.
     fn listRules(self: *Engine, computer: api.ComputerId) Answered {
         const st = self.rt.store.state;
@@ -2650,6 +2629,8 @@ pub const Engine = struct {
         return .reply;
     }
 
+    /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
+    /// reached and was refused.
     fn listHosts(self: *Engine, computer: api.ComputerId) RecordError!Answered {
         const st = self.rt.store.state;
         const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
@@ -2824,18 +2805,8 @@ pub const Engine = struct {
         var out: std.ArrayList(DiffFold) = .empty;
         for (paths.keys()) |path| {
             const base_size = base.sizes.get(path);
-            const present_base = base_size != null;
-
-            const present_from, const size_from = if (from_side.folds.get(path)) |pf|
-                if (pf.gone) .{ false, @as(?u64, null) } else .{ true, pf.size orelse base_size }
-            else
-                .{ present_base, base_size };
-
-            const present_to, const size_to = if (to_side.folds.get(path)) |pf|
-                if (pf.gone) .{ false, @as(?u64, null) } else .{ true, pf.size orelse base_size }
-            else
-                .{ present_base, base_size };
-
+            const present_from, const size_from = sizeOn(from_side, path, base_size);
+            const present_to, const size_to = sizeOn(to_side, path, base_size);
             if (!present_from and !present_to) continue;
             const kind: api.DiffKind = if (!present_from and present_to)
                 .added
@@ -2856,12 +2827,16 @@ pub const Engine = struct {
                 },
             });
         }
-        std.mem.sort(DiffFold, out.items, {}, struct {
-            fn lessThan(_: void, a: DiffFold, b: DiffFold) bool {
-                return std.mem.lessThan(u8, a.path, b.path);
-            }
-        }.lessThan);
+        std.mem.sort(DiffFold, out.items, {}, DiffFold.pathLessThan);
         return out.items;
+    }
+
+    /// Whether the file `path` is there at the end of a branch, and its size then, given its
+    /// size where the branch leaves the other.
+    fn sizeOn(side: *const DiffFolder, path: []const u8, base_size: ?u64) struct { bool, ?u64 } {
+        const fold = side.folds.get(path) orelse return .{ base_size != null, base_size };
+        if (fold.gone) return .{ false, null };
+        return .{ true, fold.size orelse base_size };
     }
 
     /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
@@ -2892,38 +2867,19 @@ pub const Engine = struct {
 
         var base_fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
         defer base_fold.deinit();
-        {
-            var src: PieceSource = .{ .engine = self, .pieces = base_pieces, .section_mask = receipts.sectionBit(.file_diffs) };
-            defer src.deinit();
-            while (try src.next()) |l| {
-                if (!isFileChange(l)) continue;
-                try base_fold.before(l);
-            }
-        }
+        // What came before the span gives no row: no text of it is in the answer.
+        _ = try self.foldChanges(base_pieces, &base_fold, .before);
 
         const rows: []const DiffFold = if (from_pieces.len == 0) blk: {
-            var src: PieceSource = .{ .engine = self, .pieces = to_pieces, .section_mask = receipts.sectionBit(.file_diffs) };
-            defer src.deinit();
-            while (try src.next()) |l| {
-                if (!isFileChange(l)) continue;
-                if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
-                try base_fold.inSpan(l);
-            }
+            if (!try self.foldChanges(to_pieces, &base_fold, .in_span)) return self.refuse(.not_allowed);
             break :blk try base_fold.rows();
         } else blk: {
             var from_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
             defer from_side.deinit();
             var to_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
             defer to_side.deinit();
-            for ([_]struct { []const Piece, *DiffFolder }{ .{ from_pieces, &from_side }, .{ to_pieces, &to_side } }) |branch| {
-                var src: PieceSource = .{ .engine = self, .pieces = branch[0], .section_mask = receipts.sectionBit(.file_diffs) };
-                defer src.deinit();
-                while (try src.next()) |l| {
-                    if (!isFileChange(l)) continue;
-                    if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
-                    try branch[1].inSpan(l);
-                }
-            }
+            if (!try self.foldChanges(from_pieces, &from_side, .in_span)) return self.refuse(.not_allowed);
+            if (!try self.foldChanges(to_pieces, &to_side, .in_span)) return self.refuse(.not_allowed);
             break :blk try branchDiffRows(arena, &base_fold, &from_side, &to_side);
         };
 
@@ -2946,6 +2902,24 @@ pub const Engine = struct {
             };
         }
         return .reply;
+    }
+
+    /// Folds the `file_change` facts of `pieces`, before the span a diff is of or in it. False
+    /// when one of the span holds a secret's value.
+    fn foldChanges(self: *Engine, pieces: []const Piece, folder: *DiffFolder, place: enum { before, in_span }) RecordError!bool {
+        var src: PieceSource = .{ .engine = self, .pieces = pieces, .section_mask = receipts.sectionBit(.file_diffs) };
+        defer src.deinit();
+        while (try src.next()) |l| {
+            if (!isFileChange(l)) continue;
+            switch (place) {
+                .before => try folder.before(l),
+                .in_span => {
+                    if (self.linesLeak(l[0..1])) return false;
+                    try folder.inSpan(l);
+                },
+            }
+        }
+        return true;
     }
 
     fn receiptsList(self: *Engine, l: *const api.ReceiptsList) RecordError!Answered {
@@ -3041,8 +3015,6 @@ pub const Engine = struct {
         return self.receiptOf(arena, loaded, p, from, p, to, computer, pieces, wanted);
     }
 
-    /// Read the record stretches on the path from `from` to `to`. A restore begins a new
-    /// stretch at the restore line, which names both the checkpoint left and the one resumed.
     /// A stretch of one computer's record a receipt holds: the lines after `after` up to `upto`;
     /// with `cut`, for a checkpoint that names cutoffs of its sources' counts, those read from
     /// `cut.look_after`, one stretch further back and never across a restore, that
@@ -3680,7 +3652,6 @@ fn serviceRuleOfManifest(extension_id: []const u8, r: *const extensions.manifest
     };
 }
 
-/// The rows of extension `id`, one per computer it is installed on.
 /// Whether the state holds a row of extension `id` on any computer, enabled or not.
 fn installedAnywhere(st: *const core.State, id: *const api.ExtensionId) bool {
     for (st.extensions.constSlice()) |*row| {
@@ -3689,6 +3660,7 @@ fn installedAnywhere(st: *const core.State, id: *const api.ExtensionId) bool {
     return false;
 }
 
+/// The rows of extension `id`, one per computer it is installed on.
 fn writeInstallations(s: *std.json.Stringify, st: *const core.State, id: []const u8) std.Io.Writer.Error!void {
     try s.beginArray();
     for (st.extensions.constSlice()) |*row| {
@@ -3819,6 +3791,10 @@ const DiffFold = struct {
     kind: api.DiffKind,
     size_before: ?u64,
     size_after: ?u64,
+
+    fn pathLessThan(_: void, a: DiffFold, b: DiffFold) bool {
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
 };
 
 /// What a path did across the span: whether it was made there, whether it is gone at its end,
@@ -3929,11 +3905,7 @@ const DiffFolder = struct {
                 },
             });
         }
-        std.mem.sort(DiffFold, out.items, {}, struct {
-            fn lessThan(_: void, a: DiffFold, b: DiffFold) bool {
-                return std.mem.lessThan(u8, a.path, b.path);
-            }
-        }.lessThan);
+        std.mem.sort(DiffFold, out.items, {}, DiffFold.pathLessThan);
         return out.items;
     }
 };
@@ -4020,7 +3992,6 @@ fn factKind(l: *const receipts.Line) ?api.FactKind {
     };
 }
 
-/// The text of the lines a walk hands out, one a line, up to and with line `upto`.
 /// What an export writes, from a receipt's summary and a source of its lines: its text as
 /// Markdown or JSON lines, or the files of a bundle.
 const ExportJob = struct {
@@ -4286,6 +4257,7 @@ const ChunkText = struct {
     }
 };
 
+/// The text of the lines a walk hands out, one a line, up to and with line `upto`.
 const SpanText = struct {
     gpa: std.mem.Allocator,
     upto: u64,
@@ -6793,5 +6765,69 @@ test "B1 and B2: recordOpinions rejects duplicate fields, deep nesting, number_s
     // Skipping past oversized line 1 returns the unterminated EOF line 2 intact.
     try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = 1, .limit = null } } }, api.version));
     try std.testing.expectEqualStrings("{\"line\":2}\n", e.reply.read.record_opinions.lines.slice());
+    try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
+}
+
+test "a computer's opinions page by page are its file's lines, whatever ends a page" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    // Lines of many lengths, over several of one answer's texts, an empty one among them, then
+    // one longer than an answer's text, and one after it.
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    var n: u64 = 0;
+    while (file.items.len < 3 * @as(usize, api.RecordText.capacity)) : (n += 1) {
+        if (n == 7) {
+            try file.append(gpa, '\n');
+            continue;
+        }
+        try file.print(gpa, "{{\"n\":{d},\"text\":\"", .{n});
+        try file.appendNTimes(gpa, 'x', @intCast(n * 37 % 900));
+        try file.appendSlice(gpa, "\"}\n");
+    }
+    const readable = file.items.len;
+    try file.appendSlice(gpa, "{\"text\":\"");
+    try file.appendNTimes(gpa, 'y', api.RecordText.capacity);
+    try file.appendSlice(gpa, "\"}\n{\"after\":1}\n");
+    sim.writeDurable("/data/computers/c-0000000000000001/opinions.jsonl", file.items);
+
+    for ([_]?u32{ null, 1000, 7 }) |limit| {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        var after: ?u64 = null;
+        while (true) {
+            try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = after, .limit = limit } } }, api.version));
+            switch (e.reply.read) {
+                .record_opinions => |*page| {
+                    try got.appendSlice(gpa, page.lines.slice());
+                    after = page.next_seq.?;
+                },
+                // The long line is the first of a page: no page can hold it.
+                .refused => |code| {
+                    try std.testing.expectEqual(api.ErrorCode.source_full, code);
+                    break;
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expectEqual(@as(?u64, n), after);
+        const want = try std.mem.replaceOwned(u8, gpa, file.items[0..readable], "\n\n", "\n");
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, got.items);
+    }
+    try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = n + 1, .limit = 1 } } }, api.version));
+    try std.testing.expectEqualStrings("{\"after\":1}\n", e.reply.read.record_opinions.lines.slice());
     try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
 }
