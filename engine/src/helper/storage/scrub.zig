@@ -479,6 +479,7 @@ test {
     _ = @import("scrub_links_test.zig");
     _ = @import("scrub_names_test.zig");
     _ = @import("scrub_pem_test.zig");
+    _ = @import("scrub_sqlite_test.zig");
 }
 const image = @import("image.zig");
 

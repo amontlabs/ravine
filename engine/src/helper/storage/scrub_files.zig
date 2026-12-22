@@ -15,7 +15,8 @@
 //!   their blocks punched; a file being truncated has those past its end punched. The list stays:
 //!   the fork's kernel finishes the deletions at mount and frees the blocks;
 //! - every regular file is read in the order of its own blocks, so a token or a private key split
-//!   across blocks that are not next to each other on the disk is overwritten on every side.
+//!   across blocks that are not next to each other on the disk is overwritten on every side. A
+//!   SQLite database is no run of bytes, and is put aside for `scrub_groups.zig`.
 //!
 //! Every directory, inode and extent tree is the guest's: each walk is bounded, a path has a
 //! fixed length, and a structure the reader refuses fails the scrub.
@@ -25,6 +26,7 @@ const io_mod = @import("io.zig");
 const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const names = @import("scrub_names.zig");
+const groups = @import("scrub_groups.zig");
 pub const pem = @import("scrub_pem.zig");
 const tokenEnd = @import("scrub_tokens.zig").tokenEnd;
 
@@ -218,6 +220,8 @@ pub const Fs = struct {
     /// The blocks read past links, and the counter when they were last added.
     linked_blocks: u64 = 0,
     counted: u64 = 0,
+    /// The files put aside, in the order of their inodes.
+    aside: std.ArrayList(groups.Aside) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, counter: *Counter, sb: []const u8, where: *Where) Error!Fs {
         return .{
@@ -238,6 +242,7 @@ pub const Fs = struct {
     pub fn deinit(self: *Fs) void {
         self.kept.deinit(self.gpa);
         self.orphans.deinit(self.gpa);
+        self.aside.deinit(self.gpa);
     }
 
     /// Whether inode `ino` is marked in use in its group's inode bitmap.
@@ -267,7 +272,7 @@ pub const Fs = struct {
 
     const Loaded = struct { inode: ext4.Inode, block: u64, off: usize };
 
-    fn load(self: *Fs, ino: u32, raw: *Block) Error!Loaded {
+    pub fn load(self: *Fs, ino: u32, raw: *Block) Error!Loaded {
         const loc = try self.geo.inodeLoc(ino);
         try self.reader.get(loc.block, raw);
         return .{ .inode = try ext4.Inode.parse(raw[loc.off..][0..self.geo.inode_size]), .block = loc.block, .off = loc.off };
@@ -294,7 +299,7 @@ pub const Fs = struct {
     /// The extents of `inode`, in the order of its blocks, one at a time: a file may be in half as
     /// many pieces as the disk has blocks. As `ext4.extents`, it finds none in a link held in its
     /// inode, a device or inline data.
-    fn piecesOf(self: *Fs, inode: *const ext4.Inode) Error!Pieces {
+    pub fn piecesOf(self: *Fs, inode: *const ext4.Inode) Error!Pieces {
         var p: Pieces = .{ .fs = self };
         if (inode.flags & ext4.inline_flag != 0) return p;
         if (inode.flags & ext4.extents_flag == 0) {
@@ -852,7 +857,7 @@ pub const Fs = struct {
                     const inode = try ext4.Inode.parse(raw[i * self.geo.inode_size ..][0..self.geo.inode_size]);
                     switch (inode.kind()) {
                         .file => {
-                            try self.scrubFile(stream, &inode, tokens, clean);
+                            try self.scrubFile(stream, &inode, tokens, clean, ino);
                             if (stream.cut) self.where.cut.add(ino);
                         },
                         .dir => try self.scrubFolder(ino, &inode, tokens),
@@ -861,6 +866,7 @@ pub const Fs = struct {
                 }
             }
         }
+        try groups.scrubAside(self, stream, tokens, clean);
     }
 
     /// Keeps the superblocks and their lists of groups, the bitmaps in use, and the journal's
@@ -891,8 +897,10 @@ pub const Fs = struct {
         self.kept.set(@intCast(b));
     }
 
-    /// Overwrites the tokens and keys in the data of regular file `inode`.
-    fn scrubFile(self: *Fs, stream: *Stream, inode: *const ext4.Inode, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
+    /// Overwrites the tokens and keys in the data of regular file `inode`. Given its number `ino`, it
+    /// puts the file aside, with nothing of it written, when its first bytes say that it is no run of
+    /// bytes.
+    pub fn scrubFile(self: *Fs, stream: *Stream, inode: *const ext4.Inode, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged, ino: ?u32) Error!void {
         stream.start();
         if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
             try self.blockMapPass(.{ .file = stream }, tokens, &inode.iblock);
@@ -900,8 +908,19 @@ pub const Fs = struct {
         }
         var pieces = try self.piecesOf(inode);
         pieces.kept_from = tokens;
+        // What is read of a file put aside is read again with the rest of it, and counted there.
+        const held = self.held;
+        var new = ino;
         while (try pieces.next()) |e| {
-            try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
+            // As many blocks as the stream holds: none is written before the first is looked at.
+            const n = if (new == null) 0 else @min(e.len, stream_blocks);
+            try self.feedRun(stream, tokens, e.lblk, e.pblk, n);
+            if (new) |i| if (e.lblk == 0) if (groups.kindOf(stream.block(0))) |kind| {
+                self.held = held;
+                return self.aside.append(self.gpa, .{ .ino = i, .kind = kind });
+            };
+            new = null;
+            try self.feedRun(stream, tokens, e.lblk + n, e.pblk + n, e.len - n);
             // Scanned by the flush below at the latest: one that fails ends the scrub.
             const c = clean orelse continue;
             if (e.len <= look_blocks or e.pblk >= c.bit_length) continue;
@@ -1121,7 +1140,7 @@ pub const look_blocks = (pem.look + block_size - 1) / block_size;
 /// The blocks of a file read at once in its own order.
 const stream_blocks = 64;
 
-const Stream = struct {
+pub const Stream = struct {
     bytes: [stream_blocks * block_size]u8,
     pblk: [stream_blocks]u64,
     n: usize,
@@ -1196,7 +1215,7 @@ const Pieces = struct {
         p.depth = below;
     }
 
-    fn next(p: *Pieces) Error!?ext4.Extent {
+    pub fn next(p: *Pieces) Error!?ext4.Extent {
         // Each turn takes an entry of a node, or leaves one.
         while (p.used > 0) {
             const node = &p.nodes[p.used - 1];

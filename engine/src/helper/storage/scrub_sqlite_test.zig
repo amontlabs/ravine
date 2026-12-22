@@ -1,0 +1,799 @@
+//! The fork's scrub over SQLite databases (`scrub_sqlite.zig`). The databases are made here, byte
+//! for byte as SQLite writes them, and read back by a reader that shares nothing with the scrub's.
+//! The law: every value read in the fork is what the rule for a token and a key makes of that value
+//! alone.
+
+const std = @import("std");
+const io_mod = @import("io.zig");
+const image = @import("image.zig");
+const scrub = @import("scrub.zig");
+const files = @import("scrub_files.zig");
+const sqlite = @import("scrub_sqlite.zig");
+const prefixes = scrub.login_token_prefixes;
+const testing = std.testing;
+const gpa = testing.allocator;
+const block_size = @import("ext4.zig").block_size;
+
+const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+fn put32(b: []u8, at: usize, v: u32) void {
+    std.mem.writeInt(u32, b[at..][0..4], v, .big);
+}
+
+fn put16(b: []u8, at: usize, v: usize) void {
+    std.mem.writeInt(u16, b[at..][0..2], @truncate(v), .big);
+}
+
+fn get32(b: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, b[at..][0..4], .big);
+}
+
+fn get16(b: []const u8, at: usize) u16 {
+    return std.mem.readInt(u16, b[at..][0..2], .big);
+}
+
+fn addVarint(out: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
+    var n: u6 = 1;
+    while (n < 8 and v >> (7 * n) != 0) n += 1;
+    while (n > 0) {
+        n -= 1;
+        try out.append(a, @as(u8, @truncate(v >> (7 * n) & 0x7F)) | @as(u8, if (n > 0) 0x80 else 0));
+    }
+}
+
+/// The bytes that a number goes on after.
+const high_bytes = blk: {
+    var out: [128]u8 = undefined;
+    for (&out, 128..) |*c, v| c.* = v;
+    break :blk out;
+};
+
+fn readVarint(b: []const u8, at: *usize) error{Malformed}!u64 {
+    if (at.* + 9 > b.len and std.mem.indexOfNone(u8, b[@min(at.*, b.len)..], &high_bytes) == null) return error.Malformed;
+    var v: u64 = 0;
+    for (0..8) |_| {
+        const c = b[at.*];
+        at.* += 1;
+        v = v << 7 | (c & 0x7F);
+        if (c < 0x80) return v;
+    }
+    at.* += 1;
+    return v << 8 | b[at.* - 1];
+}
+
+const Column = struct { text: bool, bytes: []const u8 };
+
+const Value = union(enum) { text: []const u8, number: u32, nothing };
+
+/// The bytes of a row of `values`.
+fn record(a: std.mem.Allocator, values: []const Value) ![]u8 {
+    var types: std.ArrayList(u8) = .empty;
+    for (values) |v| try addVarint(&types, a, switch (v) {
+        .text => |t| 13 + 2 * t.len,
+        .number => 4,
+        .nothing => 0,
+    });
+    var out: std.ArrayList(u8) = .empty;
+    // The length counts itself.
+    try addVarint(&out, a, types.items.len + @as(usize, if (types.items.len < 127) 1 else 2));
+    try out.appendSlice(a, types.items);
+    for (values) |v| switch (v) {
+        .text => |t| try out.appendSlice(a, t),
+        .number => |n| {
+            var b: [4]u8 = undefined;
+            put32(&b, 0, n);
+            try out.appendSlice(a, &b);
+        },
+        .nothing => {},
+    };
+    return out.items;
+}
+
+const Shape = struct {
+    page: u32 = 4096,
+    keep: u8 = 0,
+    maps: bool = false,
+    /// The rows are an index's, or those of a table without row numbers.
+    index: bool = false,
+    /// How many of a page's rows there are for each that was deleted, after they were all written.
+    deleted: usize = 0,
+    /// Pages that no row took.
+    spare: usize = 0,
+    seed: u64 = 1,
+};
+
+/// A database as it is written: its rows in a tree of one page or two levels, whose long rows go on
+/// in pages anywhere in the file.
+const Db = struct {
+    a: std.mem.Allocator,
+    shape: Shape,
+    usable: usize,
+    pages: std.ArrayList([]u8) = .empty,
+    /// The pages not in use yet, in no order; those left at the end are free.
+    pool: std.ArrayList(u32) = .empty,
+    kinds: std.ArrayList([5]u8) = .empty,
+    /// The free pages, but for the first two.
+    pool_was: []const u32 = &.{},
+    /// The first of the pages that a cell's row goes on in.
+    goes_on: std.AutoHashMapUnmanaged([*]const u8, u32) = .empty,
+
+    const root = 3;
+
+    fn at(db: *const Db, p: u32) []u8 {
+        return db.pages.items[p - 1];
+    }
+
+    fn isMap(db: *const Db, p: u32) bool {
+        return db.shape.maps and p >= 2 and (p - 2) % (db.usable / 5 + 1) == 0;
+    }
+
+    fn take(db: *Db, kind: u8, parent: u32) !u32 {
+        if (db.pool.items.len == 0) {
+            // Some more, in another order.
+            var prng = std.Random.DefaultPrng.init(db.shape.seed +% db.pages.items.len);
+            for (0..64) |_| {
+                try db.grow();
+                const p: u32 = @intCast(db.pages.items.len);
+                if (!db.isMap(p)) try db.pool.append(db.a, p);
+            }
+            prng.random().shuffle(u32, db.pool.items);
+        }
+        const p = db.pool.pop() orelse return error.TestUnexpectedResult;
+        db.setKind(p, kind, parent);
+        return p;
+    }
+
+    fn setKind(db: *Db, p: u32, kind: u8, parent: u32) void {
+        db.kinds.items[p - 1][0] = kind;
+        put32(&db.kinds.items[p - 1], 1, parent);
+    }
+
+    fn grow(db: *Db) !void {
+        const page = try db.a.alloc(u8, db.shape.page);
+        @memset(page, 0);
+        try db.pages.append(db.a, page);
+        try db.kinds.append(db.a, @splat(0));
+    }
+
+    /// What a page keeps of a row of `size` bytes.
+    fn local(db: *const Db, size: usize) usize {
+        const u = db.usable;
+        const x = if (db.shape.index) (u - 12) * 64 / 255 - 23 else u - 35;
+        if (size <= x) return size;
+        const m = (u - 12) * 32 / 255 - 23;
+        const k = m + (size - m) % (u - 4);
+        return if (k <= x) k else m;
+    }
+
+    /// The cell of a row, whose rest is written in pages of its own; `stale` is what those held.
+    fn cell(db: *Db, payload: []const u8, number: usize, stale: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try addVarint(&out, db.a, payload.len);
+        if (!db.shape.index) try addVarint(&out, db.a, number);
+        const here = db.local(payload.len);
+        try out.appendSlice(db.a, payload[0..here]);
+        if (here < payload.len) {
+            var left = payload[here..];
+            const start = try db.take(3, 0);
+            var p = start;
+            var first: [4]u8 = undefined;
+            put32(&first, 0, p);
+            try out.appendSlice(db.a, &first);
+            while (true) {
+                const page = db.at(p);
+                const n = @min(left.len, db.usable - 4);
+                for (page, 0..) |*c, i| c.* = if (stale.len > 0) stale[i % stale.len] else 0;
+                @memcpy(page[4..][0..n], left[0..n]);
+                left = left[n..];
+                if (left.len == 0) {
+                    put32(page, 0, 0);
+                    break;
+                }
+                const next = try db.take(4, p);
+                put32(page, 0, next);
+                p = next;
+            }
+            try db.goes_on.put(db.a, out.items.ptr, start);
+        }
+        while (out.items.len < 4) try out.append(db.a, 0);
+        return out.items;
+    }
+
+    /// The page of a tree that holds `cells`, of which those `gone` were deleted.
+    fn fill(db: *Db, p: u32, kind: u8, cells: []const []const u8, gone: []const bool, right: u32, stale: []const u8) void {
+        const b = db.at(p);
+        const head: usize = if (p == 1) 100 else 0;
+        const list = head + @as(usize, if (kind == 2 or kind == 5) 12 else 8);
+        for (b[head..], head..) |*c, i| c.* = if (stale.len > 0) stale[i % stale.len] else 0;
+        b[head] = kind;
+        put16(b, head + 1, 0);
+        b[head + 7] = 0;
+        if (kind == 2 or kind == 5) put32(b, head + 8, right);
+        var end = db.usable;
+        var n: usize = 0;
+        for (cells, gone) |c, g| {
+            end -= c.len;
+            @memcpy(b[end..][0..c.len], c);
+            if (g) {
+                // A freed block starts with the place of the next in the page and its own length.
+                put16(b, end, get16(b, head + 1));
+                put16(b, end + 2, c.len);
+                put16(b, head + 1, end);
+            } else {
+                put16(b, list + 2 * n, end);
+                n += 1;
+                // The cell itself, or in a page above others the row behind the number of one.
+                if (db.goes_on.get(c.ptr)) |q| db.setKind(q, 3, p);
+            }
+        }
+        put16(b, head + 3, n);
+        put16(b, head + 5, end);
+        std.debug.assert(list + 2 * n <= end);
+    }
+
+    /// Writes `rows` in the tree of page `root`, and what `stale` holds wherever nothing is.
+    fn make(a: std.mem.Allocator, shape: Shape, rows: []const []const u8, stale: []const u8) !Db {
+        var db: Db = .{ .a = a, .shape = shape, .usable = shape.page - shape.keep };
+        for (0..root) |_| try db.grow();
+        db.setKind(root, 1, 0);
+        const Leaf = struct { p: u32, last: usize };
+        var leaves: std.ArrayList(Leaf) = .empty;
+        var between: std.ArrayList([]const u8) = .empty;
+        var cells: std.ArrayList([]const u8) = .empty;
+        var gone: std.ArrayList(bool) = .empty;
+        const kind: u8 = if (shape.index) 10 else 13;
+        var p = try db.take(5, root);
+        var room = db.usable - 8;
+        for (rows, 1..) |payload, number| {
+            const c = try db.cell(payload, number, stale);
+            if (c.len + 2 > room) {
+                db.fill(p, kind, cells.items, gone.items, 0, stale);
+                try leaves.append(a, .{ .p = p, .last = number - 1 });
+                cells.clearRetainingCapacity();
+                gone.clearRetainingCapacity();
+                p = try db.take(5, root);
+                room = db.usable - 8;
+                if (shape.index) {
+                    // The row between two leaves is on the page above them.
+                    var under: std.ArrayList(u8) = .empty;
+                    try under.appendNTimes(a, 0, 4);
+                    try under.appendSlice(a, c);
+                    if (db.goes_on.get(c.ptr)) |q| try db.goes_on.put(a, under.items.ptr, q);
+                    try between.append(a, under.items);
+                    continue;
+                }
+            }
+            room -= c.len + 2;
+            // A page of a tree holds a row at least.
+            const drop = cells.items.len > 0 and shape.deleted > 0 and number % shape.deleted == 0;
+            try cells.append(a, c);
+            try gone.append(a, drop);
+            if (drop) try db.release(c, payload.len);
+        }
+        if (leaves.items.len == 0) {
+            // One page is the whole tree.
+            db.fill(root, kind, cells.items, gone.items, 0, stale);
+            try db.pool.insert(a, 0, p);
+            return db.finish(shape.spare, stale);
+        }
+        db.fill(p, kind, cells.items, gone.items, 0, stale);
+        if (!shape.index) for (leaves.items) |leaf| {
+            var under: std.ArrayList(u8) = .empty;
+            try under.appendNTimes(a, 0, 4);
+            try addVarint(&under, a, leaf.last);
+            try between.append(a, under.items);
+        };
+        for (between.items, leaves.items) |c, leaf| put32(@constCast(c), 0, leaf.p);
+        const none = try a.alloc(bool, between.items.len);
+        @memset(none, false);
+        db.fill(root, if (shape.index) 2 else 5, between.items, none, p, stale);
+        return db.finish(shape.spare, stale);
+    }
+
+    /// Frees the pages that a deleted row went on in, as they are.
+    fn release(db: *Db, c: []const u8, size: usize) !void {
+        const here = db.local(size);
+        if (here == size) return;
+        var p = get32(c, c.len - 4);
+        while (p != 0) {
+            const next = get32(db.at(p), 0);
+            try db.pool.insert(db.a, 0, p);
+            p = next;
+        }
+    }
+
+    fn finish(db: *Db, spare: usize, stale: []const u8) !Db {
+        for (0..spare) |_| {
+            const q = try db.take(2, 0);
+            for (db.at(q), 0..) |*c, i| c.* = if (stale.len > 0) stale[(i + q) % stale.len] else 0;
+            try db.pool.insert(db.a, 0, q);
+        }
+        const one = db.at(1);
+        const sql = if (db.shape.index) "CREATE TABLE m(a,b,c,PRIMARY KEY(a,b)) WITHOUT ROWID" else "CREATE TABLE m(a,b,c)";
+        const schema = try record(db.a, &.{ .{ .text = "table" }, .{ .text = "m" }, .{ .text = "m" }, .{ .number = root }, .{ .text = sql } });
+        const index = db.shape.index;
+        db.shape.index = false;
+        db.fill(1, 13, &.{try db.cell(schema, 1, "")}, &.{false}, 0, stale);
+        db.shape.index = index;
+        @memcpy(one[0..16], sqlite.magic);
+        put16(one, 16, if (db.shape.page == 65536) 1 else db.shape.page);
+        @memcpy(one[18..24], &[_]u8{ 1, 1, db.shape.keep, 64, 32, 32 });
+        put32(one, 24, 7);
+        put32(one, 28, @intCast(db.pages.items.len));
+        put32(one, 36, @intCast(db.pool.items.len));
+        put32(one, 44, 4);
+        put32(one, 52, if (db.shape.maps) root else 0);
+        put32(one, 56, 1);
+        put32(one, 92, 7);
+        put32(one, 96, 3046000);
+        // With no page maps, the second page is free.
+        if (!db.shape.maps) {
+            try db.pool.append(db.a, 2);
+            put32(one, 36, @intCast(db.pool.items.len));
+        }
+        db.pool_was = try db.a.dupe(u32, db.pool.items[0..db.pool.items.len -| 2]);
+        var from: usize = 32;
+        var in: u32 = 1;
+        while (db.pool.pop()) |trunk| {
+            put32(db.at(in), from, trunk);
+            const b = db.at(trunk);
+            db.setKind(trunk, 2, 0);
+            const n = @min(db.pool.items.len, db.usable / 4 - 8);
+            put32(b, 0, 0);
+            put32(b, 4, @intCast(n));
+            for (0..n) |i| {
+                const leaf = db.pool.pop() orelse break;
+                put32(b, 8 + 4 * i, leaf);
+                db.setKind(leaf, 2, 0);
+            }
+            in = trunk;
+            from = 0;
+        }
+        for (1..db.pages.items.len + 1) |n| {
+            const p: u32 = @intCast(n);
+            if (!db.isMap(p)) continue;
+            const b = db.at(p);
+            @memset(b, 0);
+            for (0..db.usable / 5) |i| {
+                if (p + i >= db.pages.items.len) break;
+                @memcpy(b[5 * i ..][0..5], &db.kinds.items[p + i]);
+            }
+        }
+        return db.*;
+    }
+
+    fn bytes(db: *const Db) ![]u8 {
+        return std.mem.concat(db.a, u8, db.pages.items);
+    }
+};
+
+/// Reads a database as SQLite does, for what a row holds.
+const Reader = struct {
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    page: usize,
+    usable: usize,
+    rows: std.ArrayList([]const u8) = .empty,
+
+    fn image(r: *const Reader, p: usize) ![]const u8 {
+        if (p == 0 or p * r.page > r.bytes.len) return error.Malformed;
+        return r.bytes[(p - 1) * r.page ..][0..r.page];
+    }
+
+    fn read(a: std.mem.Allocator, file: []const u8) !Reader {
+        const size: usize = get16(file, 16);
+        var r: Reader = .{ .a = a, .bytes = file, .page = if (size == 1) 65536 else size, .usable = 0 };
+        r.usable = r.page - file[20];
+        try r.tree(Db.root, 0);
+        // The list of free pages holds as many as it says.
+        var p = get32(file, 32);
+        var n: usize = 0;
+        while (p != 0) {
+            const b = try r.image(p);
+            if (get32(b, 4) > r.usable / 4 - 2) return error.Malformed;
+            for (0..get32(b, 4)) |i| _ = try r.image(get32(b, 8 + 4 * i));
+            n += 1 + get32(b, 4);
+            p = get32(b, 0);
+            if (n > file.len / r.page) return error.Malformed;
+        }
+        if (n != get32(file, 36)) return error.Malformed;
+        return r;
+    }
+
+    fn tree(r: *Reader, p: usize, depth: usize) !void {
+        if (depth > 8) return error.Malformed;
+        const b = (try r.image(p))[0..r.usable];
+        const inner = b[0] == 2 or b[0] == 5;
+        if (!inner and b[0] != 10 and b[0] != 13) return error.Malformed;
+        const list: usize = if (inner) 12 else 8;
+        var free: usize = get16(b, 1);
+        while (free != 0) {
+            const next: usize = get16(b, free);
+            const len: usize = get16(b, free + 2);
+            if (free + len > r.usable or (next != 0 and next < free + len)) return error.Malformed;
+            free = next;
+        }
+        for (0..get16(b, 3)) |i| {
+            var at: usize = get16(b, list + 2 * i);
+            if (at < list or at + 4 > r.usable) return error.Malformed;
+            if (inner) {
+                try r.tree(get32(b, at), depth + 1);
+                at += 4;
+            }
+            if (b[0] == 5) continue;
+            const size: usize = @intCast(try readVarint(b, &at));
+            if (b[0] == 13) _ = try readVarint(b, &at);
+            const m = (r.usable - 12) * 32 / 255 - 23;
+            const x = if (b[0] == 13) r.usable - 35 else (r.usable - 12) * 64 / 255 - 23;
+            const k = if (size > m) m + (size - m) % (r.usable - 4) else 0;
+            const here = if (size <= x) size else if (k <= x) k else m;
+            if (at + here > r.usable) return error.Malformed;
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(r.a, b[at..][0..here]);
+            var next: usize = if (here < size) get32(b, at + here) else 0;
+            while (out.items.len < size) {
+                const o = try r.image(next);
+                try out.appendSlice(r.a, o[4..][0..@min(size - out.items.len, r.usable - 4)]);
+                next = get32(o, 0);
+            }
+            if (next != 0) return error.Malformed;
+            try r.rows.append(r.a, out.items);
+        }
+        if (inner) try r.tree(get32(b, 8), depth + 1);
+    }
+};
+
+/// The values of a row's bytes: the bytes of a text, and those of anything else.
+fn split(a: std.mem.Allocator, payload: []const u8) ![]const Column {
+    var out: std.ArrayList(Column) = .empty;
+    var h: usize = 0;
+    const head: usize = @intCast(try readVarint(payload, &h));
+    var at = head;
+    while (h < head) {
+        const t = try readVarint(payload, &h);
+        const n: usize = @intCast(if (t >= 12) (t - 12) / 2 else ([_]u64{ 0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0 })[@intCast(t)]);
+        try out.append(a, .{ .text = t >= 12, .bytes = payload[at..][0..n] });
+        at += n;
+    }
+    if (at != payload.len) return error.Malformed;
+    return out.items;
+}
+
+/// That the rows of `is` are those of `was`, each text as the rule makes it alone.
+fn expectLaw(a: std.mem.Allocator, was: []const []const u8, is: []const []const u8) !void {
+    try testing.expectEqual(was.len, is.len);
+    for (was, is) |w, i| {
+        const before = try split(a, w);
+        const after = try split(a, i);
+        try testing.expectEqual(before.len, after.len);
+        for (before, after) |b, c| {
+            const want = try a.dupe(u8, b.bytes);
+            if (b.text) _ = files.scrubWindow(want, 0, want.len, &prefixes, &.{});
+            try testing.expect(std.mem.eql(u8, want, c.bytes));
+        }
+    }
+}
+
+/// The parts of the secrets that a database was made of: any eight characters in a row.
+const Secrets = struct {
+    a: std.mem.Allocator,
+    r: std.Random,
+    parts: std.AutoHashMapUnmanaged([8]u8, void) = .empty,
+
+    fn letter(s: *Secrets) u8 {
+        return letters[s.r.uintLessThan(usize, letters.len)];
+    }
+
+    fn know(s: *Secrets, text: []const u8) !void {
+        for (0..text.len - 7) |i| try s.parts.put(s.a, text[i..][0..8].*, {});
+    }
+
+    fn token(s: *Secrets, prefix: []const u8) ![]const u8 {
+        const t = try s.a.alloc(u8, prefix.len + 36);
+        @memcpy(t[0..prefix.len], prefix);
+        for (t[prefix.len..]) |*c| c.* = s.letter();
+        try s.know(t[prefix.len..]);
+        return t;
+    }
+
+    /// A made-up private key of `lines` lines, which end in `end`.
+    fn key(s: *Secrets, lines: usize, end: []const u8) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(s.a, "-----BEGIN " ++ "PRIVATE KEY-----");
+        try out.appendSlice(s.a, end);
+        for (0..lines) |i| {
+            const from = out.items.len;
+            for (0..if (i + 1 == lines) 24 else 64) |_| try out.append(s.a, s.letter());
+            try s.know(out.items[from..]);
+            try out.appendSlice(s.a, end);
+        }
+        try out.appendSlice(s.a, "-----END " ++ "PRIVATE KEY-----");
+        try out.appendSlice(s.a, end);
+        return out.items;
+    }
+
+    fn expectGone(s: *const Secrets, file: []const u8) !void {
+        if (file.len < 8) return;
+        for (0..file.len - 7) |i| try testing.expect(!s.parts.contains(file[i..][0..8].*));
+    }
+};
+
+/// A disk whose root folder holds files, each in many pieces that lie in no order.
+const Disk = struct {
+    a: std.mem.Allocator,
+    bytes: []u8,
+    /// The next block and the next inode.
+    block: u64 = image.first_data,
+    ino: u32 = image.first_ino,
+    piece: u16 = 1,
+
+    fn make(a: std.mem.Allocator, room: usize) !Disk {
+        const d: Disk = .{ .a = a, .bytes = try a.alloc(u8, (@divFloor(room, block_size) + 60) * block_size) };
+        try image.format(d.bytes, true);
+        return d;
+    }
+
+    /// The runs a file of `blocks` blocks is in: the file goes on in the run before.
+    fn runs(d: *Disk, blocks: usize) ![]const image.Run {
+        var out: std.ArrayList(image.Run) = .empty;
+        var left = blocks;
+        while (left > 0) {
+            // A leaf of the tree has room for 340.
+            const most: u16 = @intCast(@max(d.piece, blocks / 300 + 1));
+            const n: u16 = @intCast(@min(left, most));
+            d.piece = d.piece % 7 + 1;
+            left -= n;
+            try out.append(d.a, .{ .start = d.block + left, .len = n });
+        }
+        for (0..blocks) |k| image.setBlockUsed(d.bytes, d.block + k, true);
+        d.block += blocks;
+        return out.items;
+    }
+
+    fn add(d: *Disk, name: []const u8, file: []const u8) ![]const image.Run {
+        const at = try d.runs((file.len + block_size - 1) / block_size);
+        const leaf = d.block;
+        image.setBlockUsed(d.bytes, leaf, true);
+        d.block += 1;
+        image.writeInodeTree(d.bytes, d.ino, 0x8180, file.len, 1, leaf, at, 1);
+        image.setInodeUsed(d.bytes, d.ino, true);
+        try image.addEntry(d.bytes, image.root_block, d.ino, name, 1);
+        d.ino += 1;
+        var from: usize = 0;
+        for (at) |r| {
+            const n = @min(file.len - from, @as(usize, r.len) * block_size);
+            @memcpy(d.bytes[@intCast(r.start * block_size)..][0..n], file[from..][0..n]);
+            from += n;
+        }
+        return at;
+    }
+
+    fn get(d: *const Disk, at: []const image.Run, file: []u8) void {
+        var from: usize = 0;
+        for (at) |r| {
+            const n = @min(file.len - from, @as(usize, r.len) * block_size);
+            @memcpy(file[from..][0..n], d.bytes[@intCast(r.start * block_size)..][0..n]);
+            from += n;
+        }
+    }
+
+    /// Scrubs the disk as a fork's; how many of its blocks changed.
+    fn fork(d: *Disk) !usize {
+        var sim = io_mod.SimStorageIo.init(gpa, 1);
+        defer sim.deinit();
+        image.sealAll(d.bytes);
+        const s = sim.storage();
+        const h = try s.create("fork.tmp", true);
+        defer s.close(h);
+        try s.pwrite(h, d.bytes, 0);
+        try scrub.scrub(gpa, s, h, &prefixes);
+        const out = sim.contents("fork.tmp") orelse return error.TestUnexpectedResult;
+        var changed: usize = 0;
+        for (0..d.bytes.len / block_size) |b| {
+            const to = d.bytes[b * block_size ..][0..block_size];
+            const from = out[b * block_size ..][0..block_size];
+            if (std.mem.eql(u8, to, from)) continue;
+            changed += 1;
+            @memcpy(to, from);
+        }
+        return changed;
+    }
+};
+
+/// Forks a computer that holds the database `db`, and reads the fork's back in its place; how many
+/// blocks changed.
+fn fork(db: []u8) !usize {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var disk = try Disk.make(arena.allocator(), db.len);
+    const at = try disk.add("state.db", db);
+    const changed = try disk.fork();
+    disk.get(at, db);
+    return changed;
+}
+
+/// `len` characters of words.
+fn words(a: std.mem.Allocator, r: std.Random, len: usize) ![]u8 {
+    const out = try a.alloc(u8, len);
+    for (out) |*c| c.* = if (r.uintLessThan(u8, 6) == 0) ' ' else 'a' + r.uintLessThan(u8, 26);
+    return out;
+}
+
+fn join(a: std.mem.Allocator, parts: []const []const u8) ![]u8 {
+    return std.mem.concat(a, u8, parts);
+}
+
+/// Writes `rows` in a database, forks the computer that holds it, and reads them back: the law holds,
+/// and no part of a secret is anywhere in the file.
+fn expectFork(a: std.mem.Allocator, shape: Shape, rows: []const []const u8, stale: []const u8, secrets: *const Secrets) !void {
+    const db = try (try Db.make(a, shape, rows, stale)).bytes();
+    const was = try Reader.read(a, db);
+    if (shape.deleted == 0) {
+        try testing.expectEqual(rows.len, was.rows.items.len);
+        for (rows, was.rows.items) |w, r| try testing.expect(std.mem.eql(u8, w, r));
+    }
+    _ = try fork(db);
+    const is = try Reader.read(a, db);
+    try expectLaw(a, was.rows.items, is.rows.items);
+    try secrets.expectGone(db);
+}
+
+test "a table of keys reads in the fork, row for row" {
+    for ([_][]const u8{ "ghp_", "sk-proj-", "sk-ant-api03-", "xoxb-", "ya29." }) |prefix| for ([_]usize{ 200, 3 }) |count| {
+        errdefer std.debug.print("{d} rows of {s}\n", .{ count, prefix });
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(count);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        var rows: std.ArrayList([]const u8) = .empty;
+        for (0..count) |i| try rows.append(a, try record(a, &.{ .nothing, .{ .text = try words(a, r, 3 + i % 9) }, .{ .text = try secrets.token(prefix) } }));
+        try expectFork(a, .{}, rows.items, "", &secrets);
+    };
+}
+
+test "what stands beside a token in a row stays" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(2);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    var rows: std.ArrayList([]const u8) = .empty;
+    // The mail address of a table of accounts, and the time of a message that ends in a token: from
+    // 2021 to 2034 its first byte is a letter.
+    for (0..200) |_| try rows.append(a, try record(a, &.{ .nothing, .{ .text = try secrets.token("ghp_") }, .{ .text = try join(a, &.{ try words(a, r, 8), "@mail.example" }) } }));
+    for (0..200) |i| try rows.append(a, try record(a, &.{ .nothing, .{ .text = try join(a, &.{ try words(a, r, 20 + i * 13), " ", try secrets.token("ghp_") }) }, .{ .number = @intCast(1797900000 + i) } }));
+    try expectFork(a, .{}, rows.items, "", &secrets);
+}
+
+test "a text is one text wherever a page cuts it" {
+    const Kept = struct { page: u32, keep: u8 };
+    for ([_]Kept{ .{ .page = 512, .keep = 0 }, .{ .page = 512, .keep = 8 }, .{ .page = 512, .keep = 32 }, .{ .page = 1024, .keep = 0 }, .{ .page = 4096, .keep = 0 }, .{ .page = 4096, .keep = 32 }, .{ .page = 65536, .keep = 8 } }) |k| {
+        for ([_]Shape{ .{}, .{ .index = true }, .{ .maps = true } }) |form| for (0..4) |kind| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var prng = std.Random.DefaultPrng.init(k.page + kind);
+            var secrets: Secrets = .{ .a = a, .r = prng.random() };
+            var shape = form;
+            shape.page = k.page;
+            shape.keep = k.keep;
+            const db: Db = .{ .a = a, .shape = shape, .usable = k.page - k.keep };
+            // The end of what the row's own page keeps, and the end of the next page of the row.
+            for (0..2) |cut_page| {
+                var rows: std.ArrayList([]const u8) = .empty;
+                const first = try secretOf(&secrets, kind);
+                const step: usize = if (kind == 0) 1 else if (k.page < 65536) 7 else 97;
+                var cut: usize = 1;
+                while (cut < first.len) : (cut += step) {
+                    const secret = if (cut == 1) first else try secretOf(&secrets, kind);
+                    // Its length says how much the first page keeps, so it stays the same as the
+                    // secret moves.
+                    const len = 2 * db.usable + 2 * first.len + 40;
+                    const text = try words(a, prng.random(), len);
+                    const row = try record(a, &.{ .nothing, .{ .text = text }, .{ .number = 1797900000 } });
+                    const from = row.len - 4 - len;
+                    const edge = db.local(row.len) + cut_page * (db.usable - 4);
+                    if (edge < from + cut + 1) continue;
+                    const at = edge - cut;
+                    @memcpy(row[at..][0..secret.len], secret);
+                    row[at - 1] = ' ';
+                    row[at + secret.len] = ' ';
+                    try rows.append(a, row);
+                }
+                // An index of no more rows than one page above its leaves holds.
+                while (rows.items.len > 40) {
+                    const last = rows.items[rows.items.len - 40 ..];
+                    try expectFork(a, shape, last, "", &secrets);
+                    rows.items.len -= 40;
+                }
+                try expectFork(a, shape, rows.items, "", &secrets);
+            }
+        };
+    }
+}
+
+/// A token, or a key of the size of one of RSA's, of ECDSA's or of Ed25519's.
+fn secretOf(secrets: *Secrets, kind: usize) ![]const u8 {
+    return switch (kind) {
+        0 => secrets.token("github_pat_"),
+        1 => secrets.key(26, "\n"),
+        2 => secrets.key(3, "\\n"),
+        else => secrets.key(2, "\n"),
+    };
+}
+
+test "what a database does not use is emptied when it held a secret, and one with no sign of a secret is not written" {
+    for ([_]u32{ 512, 4096 }) |page| for ([_]bool{ false, true }) |holds| for ([_]bool{ false, true }) |maps| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(page);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        var rows: std.ArrayList([]const u8) = .empty;
+        // Rows that go on in other pages: those deleted leave theirs free, with all they held.
+        for (0..40) |i| {
+            const secret = if (!holds) "nothing" else if (i % 2 == 0) try secrets.key(26, "\n") else try secrets.token("gho_");
+            try rows.append(a, try record(a, &.{ .nothing, .{ .text = try join(a, &.{ try words(a, r, r.uintLessThan(usize, 3 * page)), " ", secret, " ", try words(a, r, 30) }) } }));
+        }
+        // What the pages held before: the middle of a key.
+        const stale = if (holds) (try secrets.key(8, "\n"))[60..400] else "a row of before! ";
+        const shape: Shape = .{ .page = page, .maps = maps, .deleted = 3, .spare = 30 };
+        try expectFork(a, shape, rows.items, stale, &secrets);
+        const db = try (try Db.make(a, shape, rows.items, stale)).bytes();
+        const wrote = try fork(db);
+        if (!holds) try testing.expectEqual(0, wrote);
+        // A second fork finds nothing.
+        try testing.expectEqual(0, try fork(db));
+    };
+}
+
+test "a token cut inside its prefix in a page that nothing uses goes" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (1..4) |cut| {
+        var prng = std.Random.DefaultPrng.init(cut);
+        var secrets: Secrets = .{ .a = a, .r = prng.random() };
+        const token = try secrets.token("ghp_");
+        const rows = [_][]const u8{try record(a, &.{ .nothing, .{ .text = "hello" } })};
+        const made = try Db.make(a, .{ .spare = 4 }, &rows, "");
+        const db = try made.bytes();
+        // Two pages that a deleted row went on in.
+        const one = made.pool_was[0];
+        const two = made.pool_was[1];
+        const p = db[(one - 1) * 4096 ..][0..4096];
+        const q = db[(two - 1) * 4096 ..][0..4096];
+        put32(p, 0, two);
+        @memcpy(p[4096 - cut ..], token[0..cut]);
+        put32(q, 0, 0);
+        @memcpy(q[4..][0 .. token.len - cut], token[cut..]);
+        _ = try fork(db);
+        try secrets.expectGone(db);
+        try testing.expect(std.mem.allEqual(u8, p[4096 - cut ..], 0));
+        try testing.expectEqual(1, (try Reader.read(a, db)).rows.items.len);
+    }
+}
+
+test "a row whose header is wrong hides nothing on its further pages" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var secrets: Secrets = .{ .a = a, .r = r };
+    const row = try record(a, &.{ .nothing, .{ .text = try join(a, &.{ try words(a, r, 6000), " ", try secrets.token("ghp_"), " ", try words(a, r, 3000) }) } });
+    // It says that its header is longer than itself, that a value goes past its end, and that its
+    // header goes on over two pages, where its text is.
+    for ([_][3]u8{ .{ 0xFF, 0xFF, 0x7F }, .{ 0x04, 0x00, 0xFF }, .{ 0xA7, 0x08, 0x00 } }) |wrong| {
+        const bad = try a.dupe(u8, row);
+        @memcpy(bad[0..3], &wrong);
+        const db = try (try Db.make(a, .{}, &.{bad}, "")).bytes();
+        _ = try fork(db);
+        try secrets.expectGone(db);
+        try testing.expectEqual(1, (try Reader.read(a, db)).rows.items.len);
+    }
+}

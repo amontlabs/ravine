@@ -48,6 +48,17 @@ pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
     return null;
 }
 
+/// Whether the rest of a token starts at `at`, where a page of a database goes on with one that was
+/// cut inside its prefix: the prefix's own end, and enough characters after it to make a token.
+pub fn restAt(bytes: []const u8, at: usize, tokens: []const []const u8) bool {
+    if (at >= bytes.len or !tokenChar(bytes[at])) return false;
+    for (tokens) |t| for (1..t.len) |cut| {
+        if (!std.mem.startsWith(u8, bytes[at..], t[cut..])) continue;
+        if (runEnd(bytes, at, token_span_max) - at + cut >= token_min) return true;
+    };
+    return false;
+}
+
 /// Where the token characters from `at` stop, `most` of them at most.
 fn runEnd(bytes: []const u8, at: usize, most: usize) usize {
     var end = at;
