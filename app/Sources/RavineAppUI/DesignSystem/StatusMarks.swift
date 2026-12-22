@@ -20,14 +20,6 @@ extension ComputerState {
         case .notObserved: "Not observed"
         }
     }
-
-    /// True while the computer is moving from one state to another.
-    var isTransitional: Bool {
-        switch self {
-        case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
-        case .running, .paused, .stopped, .notObserved: false
-        }
-    }
 }
 
 /// A mark that tells the state by shape as well as by color: a filled dot runs, two bars are

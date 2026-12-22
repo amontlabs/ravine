@@ -788,15 +788,7 @@ public final class RavineStore {
     public func computerIsHeld(_ id: UInt64) -> Bool {
         if actions[.computer(id)] != nil { return true }
         guard let computer = projection?.computer(id) else { return false }
-        return computer.op != nil || Self.isBetweenStates(computer.state)
-    }
-
-    private static func isBetweenStates(_ state: ComputerState) -> Bool {
-        switch state {
-        case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
-        // Not observed stays so until something is seen: a stop may be asked of it.
-        case .running, .paused, .stopped, .notObserved: false
-        }
+        return computer.op != nil || computer.state.isTransitional
     }
 
     /// Sends `action` to the engine, or says why it sends nothing. In one main-actor turn, with

@@ -45,6 +45,19 @@ extension ComputerState {
         case .settingUp, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: false
         }
     }
+
+    /// Whether a checkpoint may be asked for: of a computer that runs or is paused. The engine takes
+    /// none of one it lost sight of. Every place that offers one asks this.
+    public var canCheckpoint: Bool { self == .running || self == .paused }
+
+    /// Whether the computer is moving from one state to another. Not observed is not: it stays so
+    /// until something is seen, and a stop may be asked of it.
+    public var isTransitional: Bool {
+        switch self {
+        case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
+        case .running, .paused, .stopped, .notObserved: false
+        }
+    }
 }
 
 public enum PortKind: String, Codable, Sendable, CaseIterable {

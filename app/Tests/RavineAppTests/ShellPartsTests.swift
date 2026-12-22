@@ -48,6 +48,19 @@ import Testing
         await h.stop()
     }
 
+    /// Every place that offers a checkpoint offers it in the same states: the engine takes none of a
+    /// computer it lost sight of.
+    @Test func aCheckpointIsOfferedOnlyWhereOneCanBeTaken() {
+        #expect(ComputerState.allCases.filter(\.canCheckpoint) == [.running, .paused])
+        #expect(ComputerState.allCases.filter(\.isTransitional) == [.settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring])
+        for state in ComputerState.allCases {
+            let offers = SpineLiveOffer(state: state, isLive: true, held: false)
+            #expect(offers.checkpoint == state.canCheckpoint && offers.pause == (state == .running), "\(state)")
+        }
+        #expect(!SpineLiveOffer(state: .running, isLive: true, held: true).pause)
+        #expect(!SpineLiveOffer(state: .running, isLive: false, held: false).checkpoint)
+    }
+
     @Test func aNewComputerGoesToTheServerShownOnceTheOnePickedIsGone() async throws {
         let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac])
         h.fleet.select(host: devbox)

@@ -688,7 +688,7 @@ struct JumpToPalette: View {
             })
         }
 
-        let canCheckpoint = (computer.state == .running || computer.state == .paused) && live && !held
+        let canCheckpoint = computer.state.canCheckpoint && live && !held
         add(
             "Take checkpoint",
             .createCheckpoint(computer: id),

@@ -157,9 +157,7 @@ struct CheckpointSpineView: View {
 
     private func takeCheckpointImmediately(history: String?) {
         let pinnedHistory = history
-        guard store.connectionState.isLive,
-              computer.state == .running || computer.state == .paused,
-              !store.computerIsHeld(computer.id),
+        guard SpineLiveOffer(state: computer.state, isLive: store.connectionState.isLive, held: store.computerIsHeld(computer.id)).checkpoint,
               store.underWay(.computer(computer.id), kind: .createCheckpoint) == nil
         else { return }
         _ = store.submit(.createCheckpoint(computer: computer.id, name: nil), history: pinnedHistory)
@@ -464,7 +462,7 @@ struct CheckpointSpineView: View {
         } else {
             SpineMachinedButton(
                 minWidth: 116,
-                disabled: offline || held,
+                disabled: !SpineLiveOffer(state: computer.state, isLive: !offline, held: held).checkpoint,
                 help: "Take checkpoint (T)"
             ) {
                 takeCheckpointImmediately(history: history)
@@ -512,7 +510,7 @@ struct CheckpointSpineView: View {
             SpineMachinedButton(
                 minWidth: minW,
                 iconOnly: narrow,
-                disabled: offline || held,
+                disabled: !SpineLiveOffer(state: computer.state, isLive: !offline, held: held).pause,
                 help: "Pause"
             ) {
                 _ = store.submit(.pause(computer: computer.id), history: pinnedHistory)
@@ -1330,6 +1328,18 @@ private struct SpineMorePopover: View {
                 onVerify()
             }
         }
+    }
+}
+
+/// What the right cap offers of a computer shown live: nothing the engine would refuse in its state.
+struct SpineLiveOffer {
+    let checkpoint: Bool
+    let pause: Bool
+
+    init(state: ComputerState, isLive: Bool, held: Bool) {
+        let free = isLive && !held
+        checkpoint = free && state.canCheckpoint
+        pause = free && state == .running
     }
 }
 
