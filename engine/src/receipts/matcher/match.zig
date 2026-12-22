@@ -393,17 +393,46 @@ pub const KeptFact = struct {
 /// have a line of one. A line the record dropped has none.
 const Row = struct {
     disk: bool,
-    /// Every place from the first on, with no room left for another row.
-    whole: bool = false,
+    /// No row is left after it for its source: every fact of the source from the first on is left out
+    /// in it, until it is said.
+    last: bool = false,
+    /// A bit of `kept` is for as many places as this power of two: one, but in a last row that ran past
+    /// its places. Of those places together, one dropped line beside a line kept is then said too.
+    shift: u6 = 0,
+    /// How far past the first place the last line is.
+    reach: u64 = 0,
     kept: [words]u64 = @splat(0),
 
     const words = 14;
     const places = 64 * words;
 
+    /// The line `far` past the first one is of a fact left out. Not less far than one before it.
+    fn add(self: *Row, far: u64) void {
+        while (far >> self.shift >= places) {
+            var half: [words]u64 = @splat(0);
+            for (0..places) |i| {
+                if (self.kept[i / 64] >> @intCast(i % 64) & 1 != 0) half[i / 128] |= @as(u64, 1) << @intCast(i / 2 % 64);
+            }
+            self.kept = half;
+            self.shift += 1;
+        }
+        const at = far >> self.shift;
+        self.kept[@intCast(at / 64)] |= @as(u64, 1) << @intCast(at % 64);
+        self.reach = @max(self.reach, far);
+    }
+
+    /// How many lines the row says.
+    fn lines(self: *const Row) u32 {
+        var bits: u64 = 0;
+        for (self.kept) |word| bits += @popCount(word);
+        // Those of the last bit end at the last line.
+        const n = ((bits - 1) << self.shift) + (self.reach - (self.reach >> self.shift << self.shift)) + 1;
+        return @intCast(@min(n, std.math.maxInt(u32)));
+    }
+
     /// How far past the first place the line `nth` of the row is.
     fn offset(self: *const Row, nth: u32) u64 {
-        if (self.whole) return nth;
-        var left = nth;
+        var left = nth >> @intCast(@min(self.shift, 31));
         for (self.kept, 0..) |word, i| {
             const n = @popCount(word);
             if (left >= n) {
@@ -412,14 +441,14 @@ const Row = struct {
             }
             var w = word;
             for (0..left) |_| w &= w - 1;
-            return i * 64 + @ctz(w);
+            return ((i * 64 + @ctz(w)) << self.shift) + (nth & ((@as(u64, 1) << self.shift) - 1));
         }
-        return 0;
+        return self.reach;
     }
 };
 
 /// A row, until its commit is applied.
-const Skip = struct { line: u64, lines: u32, closed: bool, row: Row };
+const Skip = struct { line: u64, closed: bool, row: Row };
 
 /// What of a count the matcher let go of for want of room, that a fact to come could have been
 /// matched with, or the disk source of its own.
@@ -661,6 +690,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fact_tails: [fact_buckets]u32,
         skips: [size.skips]Skip,
         skip_len: u32,
+        /// The last row of the boundary's, and of the disk's, is among them.
+        past_rows: [2]bool,
         /// Data written in place was left out, with no line in the record: the next commit misses it.
         skipped_loose: bool,
         /// The line of the last fact kept, of the boundary's lines and of the disk's.
@@ -700,8 +731,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// matcher: it is what no guest can know of where its tables put a key.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64, secret: u128) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 53);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 54);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
+            // A last row for each source.
+            comptime std.debug.assert(size.skips >= 2);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
             self.counts.len = 0;
@@ -730,6 +763,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             @memset(&self.fact_heads, nil);
             @memset(&self.fact_tails, nil);
             self.skip_len = 0;
+            self.past_rows = @splat(false);
             self.skipped_loose = false;
             self.last_line = @splat(0);
             self.commit_len = 0;
@@ -1213,14 +1247,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .write, .unowned, .link, .unlink, .rename => {},
             };
             // The end of the table is kept for the rows of facts left out.
-            if (self.fact_len + self.pending >= size.facts - size.skips) return self.leaveOut(c, line, tid, true);
+            if (self.fact_len + self.pending >= size.facts - size.skips or self.past_rows[1]) return self.leaveOut(c, line, tid, true);
             self.facts[size.facts - 1 - self.pending] = .{ .line = line, .count = c, .commit = tid, .body = .{ .file = .of(f) } };
             if (line > 0) self.last_line[1] = line;
             self.pending += 1;
         }
 
         /// Notes the line of a fact there is no room for. It joins the last row of the same source
-        /// while no fact was kept between them.
+        /// while no fact was kept between them. The last two rows of the table are one for each source:
+        /// what comes after the first line of such a row is all left out in it.
         fn leaveOut(self: *Self, c: Count, line: u64, tid: Tid, disk: bool) void {
             self.forgotten[c].room = true;
             if (tid > 0) self.leftOut(c, tid);
@@ -1229,29 +1264,23 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (disk and tid == 0) self.skipped_loose = true;
                 return;
             }
+            const which = @intFromBool(disk);
             var i = self.skip_len;
             while (i > 0) {
                 i -= 1;
                 const s = &self.skips[i];
                 if (s.row.disk != disk) continue;
                 const far = line -| s.line;
-                const room = self.skip_len < size.skips;
-                if (far == 0 or far >= std.math.maxInt(u32) or (self.last_line[@intFromBool(disk)] > s.line and room)) break;
-                if (!s.row.whole and far < Row.places) {
-                    s.row.kept[@intCast(far / 64)] |= @as(u64, 1) << @intCast(far % 64);
-                    s.lines += 1;
-                } else {
-                    if (room) break;
-                    s.row.whole = true;
-                    s.lines = @intCast(far + 1);
-                }
+                if (!s.row.last and (far == 0 or far >= Row.places or self.last_line[which] > s.line)) break;
+                s.row.add(far);
                 s.closed = !disk;
                 return;
             }
-            const at: u32 = @min(self.skip_len, size.skips - 1);
-            self.skips[at] = .{ .line = line, .lines = 1, .closed = !disk, .row = .{ .disk = disk } };
-            self.skips[at].row.kept[0] = 1;
-            self.skip_len = at + 1;
+            const last = self.skip_len + 2 - @intFromBool(self.past_rows[1 - which]) >= size.skips;
+            self.skips[self.skip_len] = .{ .line = line, .closed = !disk, .row = .{ .disk = disk, .last = last } };
+            self.skips[self.skip_len].row.add(0);
+            self.skip_len += 1;
+            self.past_rows[which] = last;
         }
 
         /// Transaction `tid` was applied, with every fact given of it: the data written in place
@@ -1344,8 +1373,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     kept += 1;
                     continue;
                 }
-                self.facts[self.fact_len] = .{ .line = s.line, .lines = s.lines, .count = self.current, .body = .{ .left_out = s.row } };
+                self.facts[self.fact_len] = .{ .line = s.line, .lines = s.row.lines(), .count = self.current, .body = .{ .left_out = s.row } };
                 self.join(0);
+                if (s.row.last) self.past_rows[@intFromBool(s.row.disk)] = false;
             }
             self.skip_len = kept;
         }
@@ -1445,7 +1475,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const info = try self.counts.info(c);
             if (conn.boundary_n > info.boundary) info.boundary = conn.boundary_n;
             self.unsettled = true;
-            if (self.fact_len + self.pending >= size.facts - size.skips) {
+            if (self.fact_len + self.pending >= size.facts - size.skips or self.past_rows[0]) {
                 self.leaveOut(c, line, 0, false);
                 return;
             }
@@ -1555,7 +1585,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (f.opinion != null) return error.AlreadyDecided;
                 f.opinion = try self.decideFact(i);
                 self.decided += 1;
-                n += f.lines;
+                n +|= f.lines;
             }
             if (n > 0) self.unsettled = true;
             var low = (try self.readyUpTo(self.current)) +| 1;

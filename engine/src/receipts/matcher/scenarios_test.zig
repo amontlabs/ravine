@@ -1486,6 +1486,84 @@ test "facts left out past the last row are said in it" {
     for (seen) |x| try testing.expect(x);
 }
 
+test "each line the record kept has one opinion, however many were left out and dropped" {
+    // The rows of facts left out run out in most of these, with the lines of two sources mixed.
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 24, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    const State = enum(u8) { none, dropped, kept, said };
+    const lines = try testing.allocator.alloc([2]State, 60_000);
+    defer testing.allocator.free(lines);
+    var past: u64 = 0;
+    for (0..60) |seed| {
+        try m.init(root_dev, vda_offset, seed);
+        @memset(lines, @splat(.none));
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var at: [2]u32 = @splat(1);
+        var tid: types.Tid = 5;
+        const far = seed % 2 == 0;
+        for (0..12) |_| {
+            for (0..r.uintLessThan(u32, 120)) |i| {
+                const disk = r.uintLessThan(u8, 5) > 0;
+                const which = @intFromBool(disk);
+                const kept = r.uintLessThan(u8, 4) > 0;
+                const line = at[which];
+                lines[line][which] = if (kept) .kept else .dropped;
+                const n = if (kept) line else 0;
+                if (disk) {
+                    try m.fact(0, tid, n, &.{ .op = .change, .file = notes, .what = .{ .mode = true }, .mode = 0o600 });
+                } else try m.connection(0, 0, n, .{ .proto = .tcp, .flow = .{ .dst = 9, .dport = 443 }, .isn = @intCast(i), .boundary_n = line });
+                at[which] += 1;
+                // The record is full for a while.
+                if (r.uintLessThan(u8, 40) == 0) for (0..r.uintLessThan(u32, if (far) 1500 else 50)) |_| {
+                    if (at[which] + 200 == lines.len) break;
+                    lines[at[which]][which] = .dropped;
+                    at[which] += 1;
+                };
+            }
+            try m.applied(0, tid);
+            tid += 1;
+            if (r.uintLessThan(u8, 4) > 0) continue;
+            try m.flush(0, 0, null, tid);
+            try m.delivered(0, tid);
+            _ = try m.decide();
+            if (r.uintLessThan(u8, 3) > 0) try sayAll(m, lines, &past);
+        }
+        try m.flush(0, 0, null, tid);
+        try m.delivered(0, tid);
+        // What had no room to be said is said once what was said before it is taken.
+        for (0..8) |_| {
+            _ = try m.decide();
+            try sayAll(m, lines, &past);
+        }
+        for (lines, 0..) |x, line| for (x) |y| {
+            errdefer std.debug.print("history {d}: line {d} has no opinion\n", .{ seed, line });
+            try testing.expect(y != .kept);
+        };
+    }
+    // A dropped line gets one only past the last row, close to a line that was kept.
+    try testing.expect(past < 60 * 100);
+}
+
+/// Takes the opinions, each of a line that has none yet. `past`: how many are of a line the record
+/// dropped.
+fn sayAll(m: anytype, lines: anytype, past: *u64) !void {
+    var at = m.untaken();
+    while (m.next(&at)) |s| switch (s) {
+        .fact => |f| if (f.line > 0) {
+            const x = &lines[@intCast(f.line)][@intFromBool(f.disk)];
+            errdefer std.debug.print("line {d} of the disk's {any} is {t}\n", .{ f.line, f.disk, x.* });
+            try testing.expect(x.* == .kept or x.* == .dropped);
+            if (x.* == .dropped) past.* += 1;
+            x.* = .said;
+        },
+        .report => {},
+    };
+    m.took(at);
+    try m.letGo();
+}
+
 /// What a guest can make one file or one commit ask of the matcher.
 const Load = enum {
     /// Syncs of one file with nothing to bring, then a commit.
@@ -1979,7 +2057,9 @@ test "no value a guest can give stops the matcher, with its tables full or not" 
                 18 => m.drained(c, n) catch {},
                 19 => m.lost(c, if (r.boolean()) .act else .lifecycle, n, edge(r, u64)) catch {},
                 20 => {
-                    m.connection(c, n, edge(r, u64), .{ .proto = r.enumValue(types.Proto), .flow = flow, .isn = edge(r, u32), .boundary_n = edge(r, u64) }) catch {};
+                    // A line's place is the helper's own number: it only grows, by the lines dropped too.
+                    line += r.uintLessThan(u64, 1000);
+                    m.connection(c, n, line, .{ .proto = r.enumValue(types.Proto), .flow = flow, .isn = edge(r, u32), .boundary_n = edge(r, u64) }) catch {};
                     m.mark(.{ .count = c, .drained = n, .boundary = edge(r, u64) }) catch {};
                 },
                 21 => {
