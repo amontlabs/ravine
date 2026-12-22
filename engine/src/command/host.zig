@@ -23,6 +23,7 @@ const calls = @import("calls.zig");
 const host_ssh = @import("host_ssh.zig");
 const parse = @import("parse.zig");
 const table = @import("table.zig");
+const text = @import("text.zig");
 
 const api = engine.api;
 const sys = io.sys;
@@ -45,71 +46,7 @@ pub const secrets_disclosure =
 
 /// Carries out `ravine server ...` (alias `ravine host ...`), and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 {
-    switch (args) {
-        .check => |c| {
-            const code = checkServerCmd(world, c.ssh_target, c.remote_data, c.ssh_path) catch |err| switch (err) {
-                error.WriteFailed => @backingInt(Exit.failed),
-                error.OutOfMemory => fail(world, "out of memory.", .failed),
-            };
-            world.out.flush() catch |err| switch (err) {
-                error.WriteFailed => return @backingInt(Exit.failed),
-            };
-            return code;
-        },
-        .uninstall => |u| switch (u) {
-            .local => |l| {
-                const code = uninstallLocalCmd(world, l.remote_data) catch |err| switch (err) {
-                    error.WriteFailed => @backingInt(Exit.failed),
-                    error.OutOfMemory => fail(world, "out of memory.", .failed),
-                };
-                world.out.flush() catch |err| switch (err) {
-                    error.WriteFailed => return @backingInt(Exit.failed),
-                };
-                return code;
-            },
-            .remote => {},
-        },
-        .add, .list, .remove, .status, .authorize_key, .sync_ssh, .sign_key, .setup, .update => {},
-    }
-
-    var data_buf: sys.PathBuf = undefined;
-    const data = calls.resolveDataDir(world, data_arg, &data_buf, "ravine host") orelse return @backingInt(Exit.failed);
-
-    switch (args) {
-        .authorize_key => {
-            const code = host_ssh.authorizeKey(world, data) catch |err| switch (err) {
-                error.WriteFailed => @backingInt(Exit.failed),
-            };
-            world.out.flush() catch |err| switch (err) {
-                error.WriteFailed => return @backingInt(Exit.failed),
-            };
-            return code;
-        },
-        .sign_key => {
-            const code = host_ssh.signKey(world, data) catch |err| switch (err) {
-                error.WriteFailed => @backingInt(Exit.failed),
-            };
-            world.out.flush() catch |err| switch (err) {
-                error.WriteFailed => return @backingInt(Exit.failed),
-            };
-            return code;
-        },
-        .add, .list, .remove, .status, .sync_ssh, .check, .setup, .update, .uninstall => {},
-    }
-
-    const needs_lock = switch (args) {
-        .add, .remove => true,
-        .list, .status, .sync_ssh, .setup, .update, .uninstall => false,
-        .authorize_key, .sign_key, .check => false,
-    };
-    var locked = switch (LockedRegistry.open(world, data, needs_lock) catch |err| switch (err) {
-        error.OutOfMemory => return fail(world, "out of memory.", .failed),
-    }) {
-        .ok => |lr| lr,
-        .failed => |code| return code,
-    };
-    defer locked.deinit();
-    const code = act(world, data, &locked.reg, args) catch |err| switch (err) {
+    const code = carryOut(world, data_arg, args) catch |err| switch (err) {
         error.WriteFailed => @backingInt(Exit.failed),
         error.OutOfMemory => fail(world, "out of memory.", .failed),
     };
@@ -117,6 +54,37 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
         error.WriteFailed => return @backingInt(Exit.failed),
     };
     return code;
+}
+
+fn carryOut(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) (Writer.Error || error{OutOfMemory})!u8 {
+    // These two touch nothing of this machine's data directory, and work without one.
+    switch (args) {
+        .check => |c| return checkServerCmd(world, c.ssh_target, c.remote_data, c.ssh_path),
+        .uninstall => |u| switch (u) {
+            .local => |l| return uninstallLocalCmd(world, l.remote_data),
+            .remote => {},
+        },
+        .add, .list, .remove, .status, .authorize_key, .sync_ssh, .sign_key, .setup, .update => {},
+    }
+    var data_buf: sys.PathBuf = undefined;
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, "ravine host") orelse return @backingInt(Exit.failed);
+    // These two are about this machine's own computers, and read no list of hosts.
+    switch (args) {
+        .authorize_key => return host_ssh.authorizeKey(world, data),
+        .sign_key => return host_ssh.signKey(world, data),
+        .check, .add, .list, .remove, .status, .sync_ssh, .setup, .update, .uninstall => {},
+    }
+    // The commands that wait on a host take the lock only once it has answered.
+    const needs_lock = switch (args) {
+        .add, .remove => true,
+        .list, .status, .sync_ssh, .setup, .update, .uninstall, .authorize_key, .sign_key, .check => false,
+    };
+    var locked = switch (try LockedRegistry.open(world, data, needs_lock)) {
+        .ok => |lr| lr,
+        .failed => |code| return code,
+    };
+    defer locked.deinit();
+    return act(world, data, &locked.reg, args);
 }
 
 /// Acquires `hosts.Lock` (when `take_lock`) and loads `hosts.json`, reporting errors on stderr.
@@ -164,7 +132,7 @@ fn act(world: *const World, data: []const u8, registry: *hosts.Registry, args: p
             .remote => |r| uninstallRemoteServer(world, data, registry, r.name, r.ssh_path),
             .local => |l| uninstallLocalCmd(world, l.remote_data),
         },
-        // `run` carries these out before hosts.json is read.
+        // `carryOut` does these before hosts.json is read.
         .authorize_key => host_ssh.authorizeKey(world, data),
         .sign_key => host_ssh.signKey(world, data),
         .check => |c| checkServerCmd(world, c.ssh_target, c.remote_data, c.ssh_path),
@@ -221,43 +189,31 @@ fn save(world: *const World, data: []const u8, registry: *const hosts.Registry) 
     return null;
 }
 
-/// A cell of a row of `list`.
-fn cellOut(w: *Writer, cell: []const u8, width: usize, last: bool) Writer.Error!void {
-    try w.writeAll(cell);
-    if (last) return w.writeAll("\n");
-    try w.splatByteAll(' ', width - cell.len + 2);
-}
+/// A row of `list`.
+const HostRow = struct {
+    host: []const u8,
+    ssh_target: []const u8,
+    remote_data_dir: []const u8,
+    os: []const u8,
+    arch: []const u8,
+    last_seen: []const u8,
+};
 
-const columns = [_][]const u8{ "host", "ssh_target", "remote_data_dir", "os", "arch", "last_seen" };
-
-fn cellsOf(h: *const hosts.Host, time_buf: *[30]u8) [columns.len][]const u8 {
-    return .{
-        h.name,
-        h.ssh_target,
-        h.remote_data_dir orelse "default",
-        h.os orelse "-",
-        h.arch orelse "-",
-        if (h.last_seen_ns) |t| io.json.rfc3339(time_buf, t) else "never",
-    };
-}
-
-fn list(world: *const World, registry: *const hosts.Registry) Writer.Error!u8 {
-    const w = world.out;
-    if (registry.hosts.items.len == 0) {
-        try w.writeAll("No host is registered: every computer is this machine's. ravine host add <name> <ssh-target> registers one.\n");
-        return 0;
-    }
-    var widths: [columns.len]usize = undefined;
-    for (columns, 0..) |name, j| widths[j] = name.len;
+fn list(world: *const World, registry: *const hosts.Registry) (Writer.Error || error{OutOfMemory})!u8 {
+    var t: text.Table(HostRow) = .init(world.gpa);
+    defer t.deinit();
     for (registry.hosts.items) |*h| {
         var time_buf: [30]u8 = undefined;
-        for (cellsOf(h, &time_buf), 0..) |cell, j| widths[j] = @max(widths[j], cell.len);
+        try t.add(&.{
+            .host = h.name,
+            .ssh_target = h.ssh_target,
+            .remote_data_dir = h.remote_data_dir orelse "default",
+            .os = h.os orelse "-",
+            .arch = h.arch orelse "-",
+            .last_seen = if (h.last_seen_ns) |ns| io.json.rfc3339(&time_buf, ns) else "never",
+        });
     }
-    for (columns, 0..) |name, j| try cellOut(w, name, widths[j], j + 1 == columns.len);
-    for (registry.hosts.items) |*h| {
-        var time_buf: [30]u8 = undefined;
-        for (cellsOf(h, &time_buf), 0..) |cell, j| try cellOut(w, cell, widths[j], j + 1 == columns.len);
-    }
+    try t.print(world.out, "No host is registered: every computer is this machine's. ravine host add <name> <ssh-target> registers one.");
     return 0;
 }
 
@@ -298,87 +254,65 @@ fn probeEngine(gpa: std.mem.Allocator, opts: client_mod.Options, h: *const hosts
 /// so by name, and the others are still asked.
 fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only: ?[]const u8) (Writer.Error || error{OutOfMemory})!u8 {
     const w = world.out;
-    if (only) |name| {
-        if (registry.find(name) == null) return fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused);
-    } else if (registry.hosts.items.len == 0) {
+    const asked: []const hosts.Host = if (only) |name|
+        (registry.find(name) orelse return fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused))[0..1]
+    else
+        registry.hosts.items;
+    if (asked.len == 0) {
         try w.writeAll("No host is registered: every computer is this machine's.\n");
         return 0;
     }
-    var targets: [hosts.hosts_max]*const hosts.Host = undefined;
-    var target_len: usize = 0;
-    for (registry.hosts.items) |*h| {
-        if (only) |name| {
-            if (!std.mem.eql(u8, h.name, name)) continue;
-        }
-        if (target_len < targets.len) {
-            targets[target_len] = h;
-            target_len += 1;
-        }
-    }
-    const ProbeResult = struct {
+    const Probed = struct {
+        /// Null when ssh did not reach the host: its engine is not asked then.
         uname: ?ssh_sync.Uname = null,
-        engine: ?EngineSeen = null,
-        now_ns: ?i64 = null,
-        oom: bool = false,
+        engine: error{OutOfMemory}!EngineSeen = .{ .failed = error.EngineUnreachable },
+        /// When its engine answered.
+        seen_ns: ?i64 = null,
     };
-    var probed: [hosts.hosts_max]ProbeResult = @splat(.{});
+    var probed_buf: [hosts.hosts_max]Probed = @splat(.{});
+    const probed = probed_buf[0..asked.len];
     var locked_alloc: calls.LockedAllocator = .{ .child = world.gpa };
-    const ProbeCtx = struct {
+    const Probing = struct {
         world: *const World,
         gpa: std.mem.Allocator,
         opts: client_mod.Options,
-        hosts: []const *const hosts.Host,
-        out: []ProbeResult,
+        hosts: []const hosts.Host,
+        out: []Probed,
 
-        fn run(ctx: *const @This(), idx: usize) void {
-            const h = ctx.hosts[idx];
-            const uname = probeSsh(ctx.world, h) orelse return;
-            ctx.out[idx].uname = uname;
-            const eng = probeEngine(ctx.gpa, ctx.opts, h) catch {
-                ctx.out[idx].oom = true;
-                return;
-            };
-            ctx.out[idx].engine = eng;
-            switch (eng) {
-                .ok => ctx.out[idx].now_ns = sys.tryWallNs() catch null,
+        fn run(p: *const @This(), i: usize) void {
+            const h = &p.hosts[i];
+            const out = &p.out[i];
+            out.uname = probeSsh(p.world, h) orelse return;
+            out.engine = probeEngine(p.gpa, p.opts, h);
+            const seen = out.engine catch return;
+            switch (seen) {
+                .ok => out.seen_ns = sys.tryWallNs() catch null,
                 .failed, .refused => {},
             }
         }
     };
-    const pctx: ProbeCtx = .{
+    const probing: Probing = .{
         .world = world,
-        .gpa = if (target_len > 1) locked_alloc.allocator() else world.gpa,
+        .gpa = locked_alloc.allocator(),
         .opts = calls.optionsFor(world, true),
-        .hosts = targets[0..target_len],
-        .out = probed[0..target_len],
+        .hosts = asked,
+        .out = probed,
     };
-    calls.fanOut(target_len, &pctx, ProbeCtx.run);
+    calls.fanOut(asked.len, &probing, Probing.run);
 
-    const SeenUpdate = struct {
-        name: []const u8,
-        now_ns: i64,
-        uname: ssh_sync.Uname,
-    };
-    var updates: [hosts.hosts_max]SeenUpdate = undefined;
-    var update_len: usize = 0;
+    var answered: usize = 0;
     var down: usize = 0;
-    for (targets[0..target_len], probed[0..target_len]) |h, res| {
-        if (res.oom) return error.OutOfMemory;
+    for (asked, probed) |*h, *res| {
         const uname = res.uname orelse {
             down += 1;
             try w.print("{s}: unreachable. ssh {s} did not answer, or refused your key.\n", .{ h.name, h.ssh_target });
             continue;
         };
         try w.print("{s}: ssh answers ({f} {f}). ", .{ h.name, safeText(uname.os() orelse "unknown"), safeText(uname.arch() orelse "unknown") });
-        switch (res.engine orelse EngineSeen{ .failed = error.EngineUnreachable }) {
+        switch (try res.engine) {
             .ok => |e| {
                 try w.print("Its engine answers: protocol {d}, {d} computer{s}.\n", .{ e.version, e.computers, if (e.computers == 1) "" else "s" });
-                if (res.now_ns) |now| {
-                    if (update_len < updates.len) {
-                        updates[update_len] = .{ .name = h.name, .now_ns = now, .uname = uname };
-                        update_len += 1;
-                    }
-                }
+                if (res.seen_ns != null) answered += 1;
             },
             .failed => |err| {
                 down += 1;
@@ -398,14 +332,15 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
     try w.flush();
     // What the hosts said is kept under the hosts lock by reloading and merging, so a concurrent
     // add or remove during the SSH probes is never overwritten.
-    if (update_len > 0) {
+    if (answered > 0) {
         var fresh = switch (try LockedRegistry.open(world, data, true)) {
             .ok => |lr| lr,
             .failed => |code| return code,
         };
         defer fresh.deinit();
-        for (updates[0..update_len]) |*u| {
-            try fresh.reg.seen(u.name, u.now_ns, u.uname.os(), u.uname.arch());
+        for (asked, probed) |*h, *res| {
+            const seen_ns = res.seen_ns orelse continue;
+            try fresh.reg.seen(h.name, seen_ns, res.uname.?.os(), res.uname.?.arch());
         }
         if (save(world, data, &fresh.reg)) |code| return code;
     }
@@ -440,8 +375,8 @@ const SafeText = struct {
     }
 };
 
-fn safeText(text: []const u8) SafeText {
-    return .{ .text = text };
+fn safeText(raw: []const u8) SafeText {
+    return .{ .text = raw };
 }
 
 fn lowerMetaBuf(buf: *[hosts.meta_max]u8, raw: []const u8) ?[]const u8 {
