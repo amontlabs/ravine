@@ -2266,6 +2266,17 @@ const tap_cases = [_]TapCase{
         .{ .open = .{ .count = 2 } },               .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1 } }, .{ .ask = create },
         .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
     }, .want = &.{ "a", "-" } },
+    .{ .what = "a count lost and taken up again before the next checkpoint is asked for: what it lost is of that one alone", .rows = &.{
+        .{ .state = "running" },                               .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } },                        .{ .ask = create },                      .{ .moment = .{ .since = 1 } },             .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .gap = .{ .missing = null } },                      .{ .open = .{ .count = 2 } }, .{ .file = .{ .count = 2, .name = 'a', .since = 1 } }, .{ .ask = create },                      .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
+        .{ .file = .{ .count = 2, .name = 'b', .since = 2 } }, .{ .ask = create },           .{ .moment = .{ .count = 2, .since = 3 } },            .{ .taken = .{ .id = 3, .parent = 2 } }, .{ .ask = create },                         .{ .moment = .{ .count = 2, .since = 4 } },
+        .{ .taken = .{ .id = 4, .parent = 3 } },
+    }, .want = &.{ "", "a-", "b", "" } },
+    .{ .what = "the same, the checkpoint asked for before the count was lost: its moment may have come first, and both say so", .rows = &.{
+        .{ .state = "running" }, .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },          .{ .ask = create },                         .{ .moment = .{ .since = 1 } },             .{ .taken = .{ .id = 1, .parent = null } },
+        .{ .ask = create },      .{ .gap = .{ .missing = null } },           .{ .open = .{ .count = 2 } },            .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },    .{ .file = .{ .count = 2, .name = 'b', .since = 2 } },
+        .{ .ask = create },      .{ .moment = .{ .count = 2, .since = 3 } }, .{ .taken = .{ .id = 3, .parent = 2 } }, .{ .ask = create },                         .{ .moment = .{ .count = 2, .since = 4 } }, .{ .taken = .{ .id = 4, .parent = 3 } },
+    }, .want = &.{ "", "-", "b-", "" } },
     .{ .what = "a helper from before its lines named checkpoints: by their places, as they always were", .rows = &.{
         .{ .state = "running" },                      .{ .open = .{ .count = 1, .version = 1 } }, .{ .ask = create }, .{ .taken = .{ .id = 1, .parent = null } },
         .{ .file = .{ .name = 'a', .since = null } }, .{ .gap = .{ .missing = 2 } },              .{ .ask = create }, .{ .taken = .{ .id = 2, .parent = 1 } },

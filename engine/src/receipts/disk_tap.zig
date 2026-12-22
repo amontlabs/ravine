@@ -136,6 +136,12 @@ pub const DiskTap = struct {
         /// not say whose time it was.
         wide: bool = false,
 
+        /// Where it ends once the checkpoint `id` is known taken: at it, when that was asked for
+        /// after the gap was read, else past it. One read after a mark that names it comes after it.
+        fn endOf(g: *const Gap, id: u64) u64 {
+            return if (g.asked and g.lo < id) id else id +| 1;
+        }
+
         fn endAt(g: *Gap, at: u64) void {
             g.hi = @min(g.hi, at);
             g.open = false;
@@ -290,8 +296,7 @@ pub const DiskTap = struct {
         if (id <= t.lastTaken()) return;
         for ([_][]Gap{ t.gaps.items, t.unsaid.items }) |list| for (list) |*g| {
             if (!g.open or g.end != null) continue;
-            // A mark that names it was read before it was asked for: the gap comes after it.
-            const at = if (g.asked and g.lo < id) id else id +| 1;
+            const at = g.endOf(id);
             if (g.sure) g.endAt(at) else g.end = at;
         };
         t.taken.appendAssumeCapacity(.{ .id = id, .seq = seq, .before = t.lastTaken(), .restored = t.went_back });
@@ -507,7 +512,8 @@ pub const DiskTap = struct {
             // What a helper gone had on the wire may be read after the next one's lines: a mark
             // ends the gaps of helpers that began no later than its own.
             if (!g.open or g.from > helper.from) continue;
-            g.endAt(if (g.count == count and !late) since else since +| 1);
+            // The mark of a checkpoint under way is a new one; another may be one sent again.
+            g.endAt(if (g.count == count and !late) since else if (since > t.lastTaken()) g.endOf(since) else since +| 1);
         };
         helper.newest = @max(helper.newest, since);
         t.newest_mark = @max(t.newest_mark orelse 0, since);
