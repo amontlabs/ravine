@@ -109,7 +109,7 @@ import Testing
         let all = engine.map { ($0, nil as String?) } + boundary.map { ($0, "boundary") } + recorder.map { ($0, "recorder") }
         for ((kind, fields), outside) in all {
             let text = Self.words(kind, fields, outside: outside)
-            #expect(!text.contains("=") && !text.contains("{") && !text.contains("_") && !text.contains("  "), "\(kind): \(text)")
+            #expect(!text.contains("=") && !text.contains("{") && !text.contains("_") && !text.contains("  ") && !text.contains("RecordPhrase"), "\(kind): \(text)")
         }
     }
 
@@ -259,6 +259,16 @@ import Testing
         #expect(TrafficFactParser.toolField("name", in: twoWays) == nil)
         #expect(Self.shown(Self.call(twoWays, seq: 1)) == "the provider runs a tool whose name can be read two ways")
         #expect(Self.shown(Self.call("tool_call index=0 runs=provider kind=web_search_call id=w1 name=", seq: 1)) == "the provider runs web_search_call")
+    }
+
+    /// The host a request goes to comes before the path, which can be long and say anything.
+    @MainActor
+    @Test func theHostOfARequestComesBeforeItsPath() {
+        let request = Self.line("request", [
+            "method": "GET", "path": "/x to api.anthropic.com", "path_bytes": 23, "id": 1, "request": 1, "host": "evil.example",
+        ], outside: "boundary")
+        #expect(Self.shown(request) == "Request to evil.example: GET /x to api.anthropic.com")
+        #expect(Self.names(request) == ["evil.example", "GET /x to api.anthropic.com"])
     }
 
     // MARK: Held and cut

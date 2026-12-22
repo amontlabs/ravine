@@ -245,7 +245,9 @@ enum RecordLineWords {
             return text("secret").map { "The placeholder of secret \(name: $0) left in \(request)\(reason)" }
         case .request:
             guard let method = text("method"), let path = text("path") else { return nil }
-            return "\(name: "\(method) \(path)")" + (host.map { " to \($0)" } ?? "")
+            // The path is the program's, and can be long: where the request goes comes before it.
+            let to: RecordPhrase = host.map { " to \($0)" } ?? ""
+            return "Request\(to): \(name: "\(method) \(path)")"
         case .replyRefused: return "Refused \(reply)\(reason)"
         case .requestBodyNotRead: return "The body of \(request) not read\(reason)"
         case .replyCut: return "Cut short \(reply)\(reason)"
