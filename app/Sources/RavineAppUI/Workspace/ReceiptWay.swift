@@ -12,6 +12,8 @@ struct ReceiptWay {
         /// The checkpoint it was forked at; nil for one set up from nothing.
         let forkedAt: UInt64?
         let checkpoints: [CheckpointRow]
+        /// The checkpoint its disk came from last: the one saved last, or the one restored since.
+        var at: UInt64? = nil
     }
 
     private struct Mark {
@@ -23,11 +25,15 @@ struct ReceiptWay {
 
     /// The computer's own checkpoints, oldest first.
     private let own: [UInt64]
+    private let at: UInt64?
+    private let forkedAt: UInt64?
     private var marks: [UInt64: Mark] = [:]
     private var children: [UInt64: [UInt64]] = [:]
 
     init(_ computer: Computer, ancestors: [Computer]) {
         own = computer.checkpoints.sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }.map(\.id)
+        at = computer.at
+        forkedAt = computer.forkedAt
         for c in [computer] + ancestors {
             for row in c.checkpoints where marks[row.id] == nil {
                 let parent = row.parent ?? c.forkedAt
@@ -40,9 +46,10 @@ struct ReceiptWay {
     @MainActor
     init(store: RavineStore, computer: UInt64) {
         func read(_ id: UInt64) -> Computer {
-            Computer(
-                id: id, forkedAt: store.projection?.computer(id)?.parentCheckpoint,
-                checkpoints: store.checkpointsByComputer[id]?.value ?? [])
+            let row = store.projection?.computer(id)
+            return Computer(
+                id: id, forkedAt: row?.parentCheckpoint, checkpoints: store.checkpointsByComputer[id]?.value ?? [],
+                at: row?.lastCheckpoint)
         }
         self.init(read(computer), ancestors: ReceiptCut.ancestors(of: computer, store: store).map(read))
     }
@@ -76,12 +83,21 @@ struct ReceiptWay {
     }
 
     /// The two checkpoints the Diff lens compares: the ends of the receipt shown, or, live, the
-    /// newest checkpoint and the one it came from.
+    /// newest checkpoint and the one it came from, when the computer went on from it.
     func compared(_ scope: ComputerScope) -> (from: UInt64, to: UInt64)? {
         switch scope {
         case .receipt(let span): (span.from ?? start(of: span.to)).map { ($0, span.to) }
-        case .live: own.last.flatMap { newest in start(of: newest).map { ($0, newest) } }
+        case .live: nothingSince == nil ? own.last.flatMap { newest in start(of: newest).map { ($0, newest) } } : nil
         }
+    }
+
+    /// The checkpoint the computer went back to or was forked at, when none was saved since: live,
+    /// there is nothing to compare it with.
+    var nothingSince: UInt64? {
+        // Checkpoints are numbered in the order they are saved, whatever the Mac's clock did. One in
+        // neither list is newer than the lists read.
+        guard let at, marks[at] != nil || at == forkedAt, at != own.max() else { return nil }
+        return at
     }
 
     /// `span` as the engine can make it: a start that is not on the way to its end moves back to the

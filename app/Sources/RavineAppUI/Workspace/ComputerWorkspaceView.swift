@@ -567,7 +567,9 @@ final class WorkspaceLensCountCache {
 
     func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope, span: WorkspaceSpan) -> LensCounts {
         let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
-        let diffRowCount = pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
+        // Live with no two checkpoints to compare, the Diff lens lists nothing.
+        let diffRowCount = pair == nil && scope.isLive
+            ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
         let key = Key(
             window: span.window,
             recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),

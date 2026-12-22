@@ -353,6 +353,8 @@ struct DiffPaneView: View {
             WorkspaceLoadingLine(text: "Reading the checkpoints of this computer")
         } else if case .receipt(let span) = scope {
             WorkspaceNotice(symbol: "info.circle", text: "#\(span.to) is the first checkpoint of this computer, so there is none before it to compare.")
+        } else if let at = ReceiptWay(store: store, computer: computerId).nothingSince {
+            WorkspaceNotice(symbol: "info.circle", text: "This computer went on from #\(at), and no checkpoint was saved since to compare with it.")
         } else {
             WorkspaceNotice(symbol: "info.circle", text: "Save two checkpoints to compare their files.")
         }

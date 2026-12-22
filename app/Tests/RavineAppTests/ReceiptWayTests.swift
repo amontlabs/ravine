@@ -80,6 +80,27 @@ import Testing
         #expect(compared(fork, .live) == [2, 4])
     }
 
+    /// A restore saves the disk first, as #3, which is on the branch left behind: until the next
+    /// checkpoint the computer is at the one restored, and nothing comes after it.
+    @Test func rightAfterARestoreThereIsNothingToCompare() {
+        func way(at: UInt64?, _ parents: KeyValuePairs<UInt64, UInt64?>, forkedAt: UInt64? = nil) -> ReceiptWay {
+            ReceiptWay(.init(id: 1, forkedAt: forkedAt, checkpoints: Self.rows(parents), at: at), ancestors: [])
+        }
+        let restored = way(at: 1, [1: nil, 2: 1, 3: 2])
+        #expect(restored.compared(.live) == nil)
+        #expect(restored.nothingSince == 1)
+        #expect(restored.compared(.receipt(ReceiptSpan(endingAt: 3))).map { [$0.from, $0.to] } == [2, 3], "a receipt picked stays")
+        let saved = way(at: 4, [1: nil, 2: 1, 3: 2, 4: 1])
+        #expect(saved.compared(.live).map { [$0.from, $0.to] } == [1, 4])
+        #expect(saved.nothingSince == nil)
+        let forked = way(at: 2, [:], forkedAt: 2)
+        #expect(forked.compared(.live) == nil && forked.nothingSince == 2)
+        let first = way(at: 1, [1: nil])
+        #expect(first.compared(.live) == nil && first.nothingSince == nil, "its first checkpoint: there is none before it")
+        #expect(way(at: 5, [1: nil, 2: 1]).nothingSince == nil, "saved, and not in the list read yet")
+        #expect(way(at: nil, [1: nil, 2: 1]).compared(.live).map { [$0.from, $0.to] } == [1, 2])
+    }
+
     /// Parents that go round, as a damaged list can hold, end the walk.
     @Test func parentsThatGoRoundEndTheWalk() {
         let round = ReceiptWay(.init(id: 1, forkedAt: nil, checkpoints: Self.rows([1: 2, 2: 1])), ancestors: [])
