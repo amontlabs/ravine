@@ -107,9 +107,10 @@ const Der = struct {
         return d.tlv(Tag.octet_string, &.{bytes});
     }
 
-    /// A time, as X.509 writes it: two digits of year up to 2049, four after.
+    /// A time, as X.509 writes it: two digits of year up to 2049, four after. One before 1970,
+    /// as the day before now is while the clock was never set, is 1970.
     fn time(d: Der, unix: i64) ![]u8 {
-        const secs: u64 = @intCast(unix);
+        const secs: u64 = @intCast(@max(unix, 0));
         const epoch: std.time.epoch.EpochSeconds = .{ .secs = secs };
         const ymd = epoch.getEpochDay().calculateYearDay();
         const md = ymd.calculateMonthDay();
@@ -395,4 +396,15 @@ test "PEM and the private key's form" {
     defer gpa.free(text);
     try testing.expect(std.mem.startsWith(u8, text, "-----BEGIN PRIVATE KEY-----\n"));
     try testing.expect(std.mem.endsWith(u8, text, "-----END PRIVATE KEY-----\n"));
+}
+
+test "an authority and its certificates are made while the Mac's clock is at 1970" {
+    const gpa = std.testing.allocator;
+    for ([_]i64{ 0, 60, -60 }) |now| {
+        var authority = try Authority.create(gpa, @splat(7), "Ravine", now, 30);
+        defer authority.deinit(gpa);
+        const cert = try leafCertificate(gpa, &authority, authority.key.public_key, "a.example", @splat(1), now, 30);
+        defer gpa.free(cert);
+        try std.testing.expect(std.mem.find(u8, cert, "700101000000Z") != null);
+    }
 }
