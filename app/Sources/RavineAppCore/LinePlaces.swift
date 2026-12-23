@@ -120,12 +120,11 @@ struct LinePlaces: Sendable {
 private struct LineTap: Sendable {
     typealias Stretch = LinePlaces.Stretch
 
-    /// The time of one helper: whether it may still run, the line it began at, the newest checkpoint
-    /// before it, and the helper once it is heard.
+    /// The time of one helper: whether it may still run, the line it began at, and the helper once it
+    /// is heard.
     private struct Time {
         var on = false
         var from: UInt64 = 0
-        var floor: UInt64 = 0
         var helper: Int?
         var heard = false
         /// The computer, which ran, went back from the checkpoint `id`: whether this helper is the one
@@ -138,20 +137,33 @@ private struct LineTap: Sendable {
         let seq: UInt64
     }
 
-    /// A helper heard: its process, the checkpoint its first mark named, the line its first count
-    /// opened at, and the newest mark read of it.
+    /// A helper heard: its process, the line its first count opened at, the checkpoint its first mark
+    /// named, and its marks read.
     private struct Helper {
         let process: UInt64
         let at: UInt64
-        var newest: UInt64
         var born: UInt64?
+        var marks = Marks()
     }
 
-    /// A count of the source; its helper, nil when its lines name no checkpoint; and the newest mark
-    /// read of the helper before the count opened: an older line in it is one sent again.
+    /// The newest mark read of a helper, and the newest that says no line from before it is to come.
+    private struct Marks {
+        var any: UInt64?
+        var whole: UInt64?
+    }
+
+    /// A count of the source; its helper, nil when its lines name no checkpoint; the marks read of the
+    /// helper before the count opened; and the last line of the count that is one of those again.
     private struct Count {
         let helper: Int?
-        let held: UInt64?
+        var held = Marks()
+        var again: UInt64 = 0
+
+        /// Whether the line numbered `seq`, which names the checkpoint `since`, is one the record held in
+        /// an earlier count, as the engine tells it (`sentAgain` in `engine/src/receipts/tap.zig`).
+        func sentAgain(_ seq: UInt64, since: UInt64) -> Bool {
+            seq < again || held.whole.map { since < $0 } ?? false
+        }
     }
 
     /// The first and the last line that name a checkpoint.
@@ -176,7 +188,11 @@ private struct LineTap: Sendable {
     /// Takes in a line of the source.
     mutating func ownLine(_ line: RecordLine) {
         guard let count = Self.count(of: line), let since = line.fields["since"]?.uint64Value else { return }
-        if line.isMomentMark { mark(count: count, since: since) } else { fact(seq: line.seq, since: since) }
+        if line.isMomentMark {
+            mark(count: count, seq: line.seq, since: since, unread: line.fields["unread"]?.boolValue == true)
+        } else {
+            fact(seq: line.seq, since: since)
+        }
     }
 
     private static func count(of line: RecordLine) -> UInt64? {
@@ -205,7 +221,7 @@ private struct LineTap: Sendable {
                 time.on = false
             default:
                 runs = true
-                if !time.on { time = Time(on: true, from: line.seq, floor: lastTaken) }
+                if !time.on { time = Time(on: true, from: line.seq) }
             }
         case .event(.operationStarted):
             guard ["create_checkpoint", "restore_checkpoint", "drop"].contains(line.fields["operation_kind"]?.stringValue) else { return }
@@ -244,15 +260,15 @@ private struct LineTap: Sendable {
 
     /// The helper that ran is gone, and one started from the save runs, or ran.
     private mutating func restarted(_ save: Save) {
-        time = Time(on: runs, from: save.seq, floor: save.id)
+        time = Time(on: runs, from: save.seq)
     }
 
     // MARK: What the recorder says of the source's counts
 
     mutating func opened(_ id: UInt64, seq: UInt64, process: UInt64?, tagged: Bool) {
         guard tagged else {
-            counts[id] = Count(helper: nil, held: nil)
-            time = Time(on: true, from: time.on ? time.from : seq, floor: lastTaken, heard: true)
+            counts[id] = Count(helper: nil)
+            time = Time(on: true, from: time.on ? time.from : seq, heard: true)
             return
         }
         let known = process.flatMap { process in helpers.firstIndex { $0.process == process } }
@@ -261,10 +277,10 @@ private struct LineTap: Sendable {
         let mine = time.on && (time.helper == nil ? !time.heard : time.helper == known)
         let helper = known ?? helpers.count
         if known == nil {
-            helpers.append(Helper(process: process ?? 0, at: seq, newest: mine ? time.floor : lastTaken))
+            helpers.append(Helper(process: process ?? 0, at: seq))
         }
-        counts[id] = Count(helper: helper, held: helpers[helper].born == nil ? nil : helpers[helper].newest)
-        if !mine { time = Time(on: true, from: seq, floor: lastTaken) }
+        counts[id] = Count(helper: helper, held: helpers[helper].marks)
+        if !mine { time = Time(on: true, from: seq) }
         time.helper = helper
         time.heard = true
     }
@@ -276,10 +292,13 @@ private struct LineTap: Sendable {
 
     // MARK: What the source says
 
-    private mutating func mark(count: UInt64, since: UInt64) {
+    /// `unread`: the mark says that some lines from before it may still come.
+    private mutating func mark(count: UInt64, seq: UInt64, since: UInt64, unread: Bool) {
         guard let helper = counts[count]?.helper else { return }
         if helpers[helper].born == nil { firstMark(helper, since) }
-        helpers[helper].newest = max(helpers[helper].newest, since)
+        if let any = counts[count]?.held.any, since <= any { counts[count]?.again = seq }
+        helpers[helper].marks.any = max(helpers[helper].marks.any ?? 0, since)
+        if !unread { helpers[helper].marks.whole = max(helpers[helper].marks.whole ?? 0, since) }
     }
 
     /// A helper's first mark says where its disk was as it started. Checkpoints taken in its time and
@@ -292,7 +311,6 @@ private struct LineTap: Sendable {
         time.swap = nil
         if let older = taken.last(where: { $0.seq <= time.from || $0.id <= since }), older.seq > time.from {
             time.from = older.seq
-            time.floor = since
         } else if let swap, swap.id > since, time.on {
             restarted(swap)
         }
@@ -315,9 +333,7 @@ private struct LineTap: Sendable {
         guard since >= s.before, since < s.id else { return false }
         // A count that opened before the lines the app holds is taken at its word.
         guard let count = Self.count(of: line).flatMap({ counts[$0] }) else { return true }
-        // One sent again in a new count names an older checkpoint than a mark the record held of an
-        // earlier one, and so held the line before it.
-        if let held = count.held, since < held { return false }
+        if count.sentAgain(line.seq, since: since) { return false }
         // What a helper from before the save did after it was put away.
         if s.restored, let helper = count.helper, let born = helpers[helper].born, born < s.before { return false }
         return true

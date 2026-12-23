@@ -42,6 +42,7 @@
 //! where the rings stand, a report belongs before the moment when its place in its ring does, and
 //! the kernel's mark waits until the rings were read up to there (`Link.ringsRead`), or until
 //! `Options.moment_wait_ms` has passed: a guest that never finishes a report holds up no receipt.
+//! Such a mark says that reports from before the moment may still come (`unread`).
 //!
 //! What the matcher decides of each fact is an opinion, kept apart from the record
 //! (`opinion-stored-apart`): `Opinions` appends it to `{computer}/opinions.jsonl`, outside
@@ -822,7 +823,7 @@ pub const Link = struct {
             .late => true,
         };
         const since = l.disk_at orelse return;
-        if (!l.putMark(s, since, late)) {
+        if (!l.putMark(s, since, late, false)) {
             state.* = .late;
             return;
         }
@@ -834,10 +835,11 @@ pub const Link = struct {
     }
 
     /// The mark of checkpoint `since` among the lines of source `s`; false with no room for it.
-    fn putMark(l: *Link, s: Stream, since: u64, late: bool) bool {
+    /// `unread`: lines from before the moment may still come after it.
+    fn putMark(l: *Link, s: Stream, since: u64, late: bool, unread: bool) bool {
         var buf: [96]u8 = undefined;
         const says = late and !l.opts.planted.late_unsaid;
-        const fields = std.fmt.bufPrint(&buf, "{{\"control\":\"" ++ moment_control ++ "\",\"since\":{d}{s}}}", .{ since, if (says) ",\"late\":true" else "" }) catch |err| switch (err) {
+        const fields = std.fmt.bufPrint(&buf, "{{\"control\":\"" ++ moment_control ++ "\",\"since\":{d}{s}{s}}}", .{ since, if (says) ",\"late\":true" else "", if (unread) ",\"unread\":true" else "" }) catch |err| switch (err) {
             // A number of 64 bits fits: with none that did, the mark would stay owed.
             error.NoSpaceLeft => return false,
         };
@@ -1031,7 +1033,7 @@ pub const Link = struct {
     }
 
     fn putOwed(l: *Link, m: *Moment) void {
-        if (l.putMark(.kernel_ring, m.id, m.late)) m.in = true else m.late = true;
+        if (l.putMark(.kernel_ring, m.id, m.late, !m.passed)) m.in = true else m.late = true;
     }
 
     /// Puts in the mark there was no room for, and lets go of the moments that are over: under the
@@ -2895,8 +2897,8 @@ const TestRings = struct {
     }
 };
 
-/// The kernel's lines `link` holds: `m` and the checkpoint of a mark, `late` after it, or the pid of
-/// a report and the checkpoint it names; and for each gap, how many numbers it takes.
+/// The kernel's lines `link` holds: `m` and the checkpoint of a mark, `late` and `unread` after it, or
+/// the pid of a report and the checkpoint it names; and for each gap, how many numbers it takes.
 fn kernelSays(link: *Link, out: *std.ArrayList(u8)) ![]const u8 {
     out.clearRetainingCapacity();
     const s = &link.streams[indexOf(.kernel_ring)];
@@ -2912,7 +2914,7 @@ fn kernelSays(link: *Link, out: *std.ArrayList(u8)) ![]const u8 {
         const o = parsed.value.object;
         const since = if (o.get("since")) |v| v.integer else -1;
         if (o.get("control") != null) {
-            try out.print(testing.allocator, "m{d}{s}, ", .{ since, if (o.get("late") != null) " late" else "" });
+            try out.print(testing.allocator, "m{d}{s}{s}, ", .{ since, if (o.get("late") != null) " late" else "", if (o.get("unread") != null) " unread" else "" });
         } else try out.print(testing.allocator, "{d}@{d}, ", .{ if (o.get("pid")) |v| v.integer else -1, since });
     }
     if (s.next_n > n) try out.print(testing.allocator, "gap {d}, ", .{s.next_n - n});
@@ -3026,13 +3028,13 @@ test "a guest that never writes a report it reserved, says its ring is further o
         // Its time is up.
         link.opts.moment_wait_ms = 0;
         if (reader) |*r| t.read(r, link) else link.ringsRead(null);
-        try testing.expectEqualStrings("m0, gap 1, m1 late, ", try kernelSays(link, &out));
+        try testing.expectEqualStrings("m0, gap 1, m1 late unread, ", try kernelSays(link, &out));
         // Once written it still came before the checkpoint, and one after it did not.
         if (how == .unwritten) {
             t.write(0, held, 10);
             t.write(0, t.reserve(0), 11);
             t.read(&reader.?, link);
-            try testing.expectEqualStrings("m0, gap 1, m1 late, 10@0, 11@1, ", try kernelSays(link, &out));
+            try testing.expectEqualStrings("m0, gap 1, m1 late unread, 10@0, 11@1, ", try kernelSays(link, &out));
         }
         link.readsRings(null);
         try testing.expectEqual(@as(usize, 0), link.moments_len);
