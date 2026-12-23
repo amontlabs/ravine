@@ -590,7 +590,7 @@ fn floorOf(comptime T: type, comptime key: []const u8, items: []const T, b: u64)
 
 /// The bytes of the ext4 superblock (`struct ext4_super_block`) a running kernel rewrites in place
 /// (`ext4_setup_super()`, `ext4_update_super()`, `ext4_commit_super()`), as byte ranges.
-const super_runtime = [_][2]usize{
+pub const super_runtime = [_][2]usize{
     // s_free_blocks_count_lo, s_free_inodes_count
     .{ 0x0C, 0x14 },
     // s_mtime, s_wtime, s_mnt_count, s_max_mnt_count (set at mount when 0)
@@ -622,7 +622,7 @@ pub const Observer = struct {
     sink: Sink,
     dev: u32,
     geo: ext4.Geo,
-    /// Block 0 as it was at the start: what the kernel's own writes of the superblock are held to.
+    /// Block 0 as it is in its place: what a write of the superblock is held to.
     block_0: Block,
     /// Whether block 0 on the disk says that the log is to be written back; null once it was written and
     /// not read.
@@ -1097,6 +1097,7 @@ pub const Observer = struct {
         self.owners.forgetListed(range);
         self.forgetFilesOf(range);
         if (within(range, 0)) self.recovers = null;
+        if (within(range, 0)) self.reader.get(0, &self.block_0) catch @memset(&self.block_0, 0);
         self.lookAtLayout(range);
         for (self.jruns) |r| {
             if (!overlap(range, r.pblk, r.len)) continue;
@@ -1825,6 +1826,9 @@ pub const Observer = struct {
     }
 
     fn inPlace(self: *Observer, b: u64, data: *const Block, pending: *?FileFact) void {
+        defer if (b == 0) {
+            self.block_0 = data.*;
+        };
         if (b == 0) {
             // A kernel says that the disk needs recovery before it starts a log, and empties the log before
             // it says otherwise. The one that starts on a disk that needs none wipes the log, and writes
@@ -1854,7 +1858,7 @@ pub const Observer = struct {
             if (same or self.superWrite(b, if (read) &held else &self.block_0, data)) {
                 self.settle(b);
                 // A log that gives a transaction early may give the block other bytes than these.
-                if (!self.early and (!crossed or !same)) return;
+                if (!self.early and !crossed) return;
             } else switch (n) {
                 // The committed copy stays, for every later read of the block.
                 .kept => |s| s.crossed = true,
@@ -1905,11 +1909,12 @@ pub const Observer = struct {
     }
 
     /// Whether `data`, written in place at `b`, is the kernel's own write of the primary
-    /// superblock over what `was` says: `ext4_commit_super()` writes it outside the journal at mount, at
-    /// unmount and on errors. It is taken when block 0 holds the superblock, the boot sector before it
-    /// and the rest of the block after it are as they were, its checksum holds when the filesystem keeps
-    /// checksums, and every byte of the superblock that differs is one of `super_runtime`, or the
-    /// recovery or orphan file's bit of the features. Anything else is a gap.
+    /// superblock over `was`, what is in its place or what the log has for it: `ext4_commit_super()`
+    /// writes it outside the journal at mount, at unmount and on errors. It is taken when block 0 holds
+    /// the superblock, the boot sector before it and the rest of the block after it are as they were,
+    /// its checksum holds when the filesystem keeps checksums, and every byte of the superblock that
+    /// differs is one of `super_runtime`, or the recovery or orphan file's bit of the features. Anything
+    /// else is a gap.
     fn superWrite(self: *const Observer, b: u64, was: *const Block, data: *const Block) bool {
         if (b != 0 or self.geo.first_data != 0) return false;
         if (!std.mem.eql(u8, data[0..1024], was[0..1024])) return false;
@@ -7214,4 +7219,52 @@ test "once the block of a file's inode is written in place, no block is told as 
         r.write(&obs, 31, &@as(Block, @splat(2)));
         try testing.expectEqual(@as(u64, 11), r.rec.find(.write).?.file.?.ino);
     }
+}
+
+test "a write of the superblock is held to what is in its place: one that changes it back is said, and what the log set is no change" {
+    const r = try ubuntuRig();
+    defer r.deinit();
+    std.mem.writeInt(u32, r.disk[1024 + 0x60 ..][0..4], ext4.le32(r.disk, 1024 + 0x60) | ext4.incompat_recover, .little);
+    meta_csum.sealSuper(r.disk[1024..2048]);
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    const at = struct {
+        /// Block 0 of `img`, written at `time`.
+        fn time(img: []const u8, t: u32) Block {
+            var b = img[0..block_size].*;
+            std.mem.writeInt(u32, b[1024 + 0x30 ..][0..4], t, .little);
+            meta_csum.sealSuper(b[1024..2048]);
+            return b;
+        }
+    };
+    // Root changes the first inode, and the kernel writes its own over it, twice; then the same with the
+    // bytes root wrote not read.
+    const own = r.logical;
+    var forged = at.time(own, 1);
+    std.mem.writeInt(u32, forged[1024 + 0x54 ..][0..4], 99, .little);
+    meta_csum.sealSuper(forged[1024..2048]);
+    for ([_]bool{ true, false }) |read| {
+        r.rec.events.clearRetainingCapacity();
+        if (read) r.write(&obs, 0, &forged) else {
+            r.seen[0..block_size].* = forged;
+            obs.unread(.zeroes_unread, 0, 1);
+        }
+        try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+        for ([_]usize{ 2, 2 }, 0..) |want, i| {
+            r.write(&obs, 0, &at.time(own, @intCast(2 + i)));
+            try testing.expectEqual(want, r.rec.gaps());
+        }
+    }
+    // The kernel sets a feature by a transaction, as it does for the first file of more than 2 GiB, and
+    // writes it in place: what it writes there from then on has it too.
+    r.rec.events.clearRetainingCapacity();
+    r.logical[1024 + 0x64] |= 0x02;
+    meta_csum.sealSuper(r.logical[1024..2048]);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{0}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    for (0..2) |i| r.write(&obs, 0, &at.time(r.logical, @intCast(10 + i)));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
