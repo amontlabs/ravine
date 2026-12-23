@@ -33,10 +33,11 @@ public enum HostReachability: Equatable, Sendable {
     public var isLive: Bool { self == .live }
 
     private static let gregorianCalendar = Calendar(identifier: .gregorian)
+    private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
     /// The host's badge: `Live`, `Connecting`, `Updating…`, `Update Mac app`, `Different version`, `Other engine`, `Update failed`, `Needs an update`,
-    /// or `Offline · last seen 14:32`.
-    public func badge(timeZone: TimeZone = .current) -> String {
+    /// or `Offline · last seen 14:32`, and `4 Dec` for another day than that of `now`.
+    public func badge(timeZone: TimeZone = .current, now: Date = Date()) -> String {
         switch self {
         case .live: return "Live"
         case .connecting: return "Connecting"
@@ -51,8 +52,14 @@ public enum HostReachability: Equatable, Sendable {
             var calendar = Self.gregorianCalendar
             if calendar.timeZone != timeZone { calendar.timeZone = timeZone }
             let date = Date(timeIntervalSince1970: TimeInterval(ns) / 1_000_000_000)
-            let parts = calendar.dateComponents([.hour, .minute], from: date)
-            return String(format: "Offline · last seen %02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+            let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+            if calendar.isDate(date, inSameDayAs: now) {
+                return String(format: "Offline · last seen %02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+            }
+            // A day is no wider than a clock, as in the timeline.
+            let month = Self.months[(parts.month ?? 1) - 1]
+            let thisYear = parts.year == calendar.component(.year, from: now)
+            return "Offline · last seen " + (thisYear ? "\(parts.day ?? 0) \(month)" : "\(month) \(parts.year ?? 0)")
         }
     }
 

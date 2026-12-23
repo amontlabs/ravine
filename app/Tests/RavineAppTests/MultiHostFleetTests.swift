@@ -944,7 +944,17 @@ final class FleetHarness {
         // 2026-12-10 14:32:05 UTC.
         let ns: Int64 = 1_796_913_125 * 1_000_000_000
         let utc = TimeZone(identifier: "UTC")!
-        #expect(HostReachability.offline(lastSeenNs: ns).badge(timeZone: utc) == "Offline · last seen 14:32")
+        func badge(daysAfter days: Double, in zone: TimeZone = utc) -> String {
+            HostReachability.offline(lastSeenNs: ns).badge(timeZone: zone, now: Date(timeIntervalSince1970: 1_796_913_125 + days * 86_400))
+        }
+        #expect(badge(daysAfter: 0) == "Offline · last seen 14:32")
+        // An hour alone would be read as one of today.
+        #expect(badge(daysAfter: 1) == "Offline · last seen 10 Dec")
+        #expect(badge(daysAfter: 7) == "Offline · last seen 10 Dec")
+        #expect(badge(daysAfter: 365) == "Offline · last seen Dec 2026")
+        // Ten hours later it is still that day in New York, and no longer in UTC.
+        #expect(badge(daysAfter: 10 / 24, in: TimeZone(identifier: "America/New_York")!) == "Offline · last seen 09:32")
+        #expect(badge(daysAfter: 10 / 24) == "Offline · last seen 10 Dec")
         #expect(HostReachability.offline(lastSeenNs: nil).badge() == "Offline")
         #expect(HostReachability.live.badge() == "Live")
         #expect(HostReachability.connecting.badge() == "Connecting")
@@ -968,7 +978,8 @@ final class FleetHarness {
             case "connecting": .connecting
             default: .offline(lastSeenNs: r.lastSeenNs)
             }
-            #expect(reach.badge(timeZone: utc) == r.badge, "\(r.id)")
+            let sameDay = Date(timeIntervalSince1970: TimeInterval(r.lastSeenNs ?? 0) / 1_000_000_000)
+            #expect(reach.badge(timeZone: utc, now: sameDay) == r.badge, "\(r.id)")
         }
         let ssh = try #require(scenario.sshCopy)
         #expect("ssh \(host.qualifiedName(ssh.computer))" == ssh.command)
