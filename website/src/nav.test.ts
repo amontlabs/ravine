@@ -513,6 +513,29 @@ describe('persistent shell router (nav.ts)', () => {
     expect(assign).toHaveBeenCalledTimes(1);
   });
 
+  it('knows the Workshop in any case, as the site serves it', async () => {
+    expect(routeForPath('/Workshop')).toBe('workshop');
+    expect(routeForPath('/WORKSHOP/')).toBe('workshop');
+    // Files are served by their exact name.
+    expect(routeForPath('/INDEX.HTML')).toBeNull();
+
+    const dom = mountShell('workshop');
+    window.history.replaceState(null, '', '/Workshop');
+    const workshop = makeController('workshop', dom.main);
+    const home = makeController('home');
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    activeNav = installNavigation({
+      initial: workshop.controller,
+      loaders: { home: async () => home.controller, workshop: async () => workshop.controller },
+      prewarmOnIdle: false,
+    });
+    await activeNav.navigate('/');
+    expect(activeNav.current()).toBe('home');
+    window.history.back();
+    await vi.waitFor(() => expect(window.location.pathname).toBe('/Workshop'));
+    await vi.waitFor(() => expect(activeNav?.current()).toBe('workshop'));
+  });
+
   it('tells Home the address of a back step between two of its own entries', async () => {
     const dom = mountShell('home');
     window.history.replaceState(null, '', '/?watch=architecture');

@@ -48,7 +48,8 @@ type NetworkInfo = { saveData?: boolean };
 
 export function routeForPath(pathname: string): SitePage | null {
   if (pathname === '/' || pathname === '/index.html') return 'home';
-  if (pathname === '/workshop' || pathname === '/workshop/' || pathname === '/workshop/index.html') return 'workshop';
+  // The site's route to the Workshop takes any case (scripts/prepare-vercel.mjs); a file only its own name.
+  if (/^\/workshop\/?$/i.test(pathname) || pathname === '/workshop/index.html') return 'workshop';
   return null;
 }
 
