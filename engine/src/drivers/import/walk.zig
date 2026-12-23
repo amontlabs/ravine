@@ -188,6 +188,9 @@ pub const Options = struct {
     /// `$XDG_CONFIG_HOME`, when it is set: where Git's global `config` and `ignore` are, in
     /// `git/`, in place of `~/.config/git/`.
     xdg_config_home: ?[]const u8 = null,
+    /// The configs of the whole machine that a Git installed on it may read: that of the system's
+    /// Git, on Linux and on a Mac, then those of Homebrew's and of one built there.
+    system_configs: []const []const u8 = &.{ "/etc/gitconfig", "/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig" },
     hooks: Hooks = .{},
     /// Where a walk that ends over one file says which, and why.
     why: ?*Why = null,
@@ -345,6 +348,7 @@ fn openThrough(path: []const u8) OpenError!Fd {
     return openPassing(c.AT.FDCWD, sys.pathZ(&buf, "{s}", .{path}) catch return error.Failed);
 }
 
+/// Fails with `AccessDenied` for a folder one may not pass through.
 fn openPassing(dir: Fd, name: [*:0]const u8) OpenError!Fd {
     const flags: c.O = if (is_darwin)
         // `O_SEARCH`, which is `O_EXEC` for a folder.
@@ -353,7 +357,18 @@ fn openPassing(dir: Fd, name: [*:0]const u8) OpenError!Fd {
         .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true };
     while (true) {
         const fd = c.openat(dir, name, flags);
-        if (fd >= 0) return fd;
+        if (fd >= 0) {
+            // Linux opens any folder so, and refuses only what is then looked for in it.
+            if (is_darwin) return fd;
+            _ = statAt(fd, ".") catch |err| switch (err) {
+                error.AccessDenied => {
+                    sys.close(fd);
+                    return error.AccessDenied;
+                },
+                error.NotFound, error.Failed => {},
+            };
+            return fd;
+        }
         switch (c.errno(fd)) {
             .INTR => continue,
             .ACCES, .PERM => return error.AccessDenied,
@@ -955,8 +970,9 @@ fn readExcludesFile(gpa: std.mem.Allocator, path: []const u8, opts: *const Optio
     return stopOver(opts, path, asked, too_complex);
 }
 
-/// What Git's configs say of a repository, or of a folder in none: the user's (`$XDG_CONFIG_HOME`
-/// or `~/.config`, `git/config`, then `~/.gitconfig`) and the repository's own.
+/// What Git's configs say of a repository, or of a folder in none: the machine's
+/// (`Options.system_configs`), the user's (`$XDG_CONFIG_HOME` or `~/.config`, `git/config`, then
+/// `~/.gitconfig`) and the repository's own.
 const Settings = struct {
     /// The excludes files in force. Git reads one; where Ravine cannot tell which, or where the
     /// repository's stands in place of the user's, each is read, and what any of them ignores
@@ -976,12 +992,15 @@ const Settings = struct {
     const Patterns = struct {
         bytes: []u8,
         list: std.ArrayList(ignore.Pattern) = .empty,
+        /// Whether one of them is read otherwise by some Gits (`ignore.Git`).
+        cuts: bool = false,
 
         /// Those of `bytes`, which it owns from here on.
         fn of(gpa: std.mem.Allocator, bytes: []u8) ignore.ParseError!Patterns {
             var p: Patterns = .{ .bytes = bytes };
             errdefer p.deinit(gpa);
             try ignore.parse(gpa, &p.list, .top, bytes);
+            p.cuts = ignore.cutsIn(p.list.items) > 0;
             return p;
         }
 
@@ -1017,6 +1036,11 @@ const Settings = struct {
         var buf: sys.PathBuf = undefined;
         var user: Config = .{ .gpa = gpa, .opts = opts, .where = &where, .to_default = true };
         defer user.deinit();
+        // Git reads its machine's config before the person's, whose settings take the place of its
+        // own. Which of these is that of the Git in use is not known.
+        user.doubted = true;
+        for (opts.system_configs) |path| try user.read(path, null);
+        user.doubted = false;
         if (xdg_git) |d| try user.read(sys.pathZ(&buf, "{s}/config", .{d}) catch return error.SourceUnreadable, null);
         if (opts.home) |home| try user.read(sys.pathZ(&buf, "{s}/.gitconfig", .{home}) catch return error.SourceUnreadable, null);
 
@@ -1252,7 +1276,8 @@ const Config = struct {
     /// The files being read, outermost first, by device and inode: one named again is a cycle.
     open: [include_depth_max + 1][2]u64 = undefined,
     depth: usize = 0,
-    /// Below an include whose condition Ravine cannot tell: what is read there may hold for Git.
+    /// In a config of the machine, below an include whose condition Ravine cannot tell, or at a value
+    /// that some Gits read otherwise: what is read there may hold for Git.
     doubted: bool = false,
     /// What `core.excludesFile` names. Git reads the last one set, and in the person's own configs
     /// each takes the place of those before it, but where `doubted`. A config that came with the
@@ -1378,23 +1403,23 @@ const Config = struct {
                         defer g.gpa.free(named);
                         try g.know(named, .config);
                     },
-                    .yes => try g.include(e.value orelse continue, by),
+                    .yes => try g.takeBoth(include, e, by),
                     .unknown => {
                         const before = g.doubted;
                         g.doubted = true;
                         defer g.doubted = before;
-                        try g.include(e.value orelse continue, by);
+                        try g.takeBoth(include, e, by);
                     },
                 }
                 since = g.excludes.items.len;
             } else if (is(section, "include") and is(e.key, "path")) {
-                try g.include(e.value orelse continue, by);
+                try g.takeBoth(include, e, by);
             } else if (is(section, "core") and is(e.key, "excludesfile")) {
-                const value = e.value orelse continue;
+                if (e.value == null) continue;
                 if (g.reach != null) for (g.excludes.items[since..]) |*before| {
                     before.replaced = true;
                 };
-                try g.setExcludes(value, by);
+                try g.takeBoth(setExcludes, e, by);
             } else if (is(section, "core") and is(e.key, "ignorecase")) {
                 const says = boolean(e.value);
                 if (g.doubted or says != true) g.exact = true;
@@ -1454,6 +1479,15 @@ const Config = struct {
         return if (std.fmt.parseInt(i64, v, 10)) |n| n != 0 else |_| null;
     }
 
+    /// Has `take` read the path the entry `e` gives, and the one a Git before 2.45 has for it: which
+    /// Git the config is for is not known.
+    fn takeBoth(g: *Config, comptime take: fn (*Config, []const u8, Asked) Error!void, e: remotes.Entry, by: Asked) Error!void {
+        const before = g.doubted;
+        defer g.doubted = before;
+        if (e.value_before_2_45 != null) g.doubted = true;
+        for ([_]?[]const u8{ e.value, e.value_before_2_45 }) |value| if (value) |path| try take(g, path, by);
+    }
+
     fn include(g: *Config, value: []const u8, by: Asked) Error!void {
         const included = (try g.resolve(value, std.fs.path.dirnamePosix(by.config) orelse "/", by)) orelse return;
         defer g.gpa.free(included);
@@ -1508,7 +1542,7 @@ const Config = struct {
             const slash = std.mem.indexOfScalar(u8, value, '/') orelse value.len;
             var user_buf: [4096]u8 = undefined;
             const home = if (slash == 1) g.opts.home orelse return null else homeOf(value[1..slash], &user_buf) orelse
-                return stop(g.opts, "Line {d} of {s} names {s}, and this Mac has no user of that name.", .{ by.line, by.config, value });
+                return stop(g.opts, "Line {d} of {s} names {s}, and this machine has no user of that name.", .{ by.line, by.config, value });
             return try std.fmt.allocPrint(g.gpa, "{s}{s}", .{ home, value[slash..] });
         }
         return try std.fmt.allocPrint(g.gpa, "{s}/{s}", .{ dir orelse return null, value });
@@ -2171,13 +2205,16 @@ const Walker = struct {
 
     /// Whether Git ignores the folder `full` is at by what it goes by at `scope`, where `ignored`
     /// asks all that it may go by. Both spellings of the name have to be ignored: which one Git reads
-    /// is a setting of its own.
+    /// is a setting of its own. So has it to be for the Gits before 2.52 and since.
     fn gitIgnores(w: *Walker, scope: *const Scope) Error!bool {
         const by = scope.settings.git;
         const excludes = if (by.excludes) |i| scope.settings.excludes.items[i..][0..1] else &.{};
         for ([_]compose.Spelling{ .written, .composed }) |spelling| {
             for ([_]bool{ by.exact, by.folded }, [_]bool{ false, true }) |asked, fold| {
-                if (asked and !try w.ignoredAs(scope, excludes, spelling, true, fold)) return false;
+                if (!asked) continue;
+                for ([_]ignore.Git{ .since_2_52, .before_2_52 }) |git| {
+                    if (!try w.ignoredAs(scope, excludes, spelling, true, fold, git)) return false;
+                }
             }
         }
         return true;
@@ -2185,19 +2222,32 @@ const Walker = struct {
 
     fn ignoredSpelled(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool) Error!bool {
         const excludes = scope.settings.excludes.items;
-        if (scope.settings.exact and try w.ignoredAs(scope, excludes, spelling, is_dir, false)) return true;
-        return scope.settings.folded and try w.ignoredAs(scope, excludes, spelling, is_dir, true);
+        // Which Git the repository is for is not known: what one of them ignores stays behind.
+        const gits: []const ignore.Git = if (w.gitsDiffer(scope)) &.{ .since_2_52, .before_2_52 } else &.{.since_2_52};
+        for ([_]bool{ scope.settings.exact, scope.settings.folded }, [_]bool{ false, true }) |asked, fold| {
+            if (!asked) continue;
+            for (gits) |git| if (try w.ignoredAs(scope, excludes, spelling, is_dir, fold, git)) return true;
+        }
+        return false;
     }
 
-    fn ignoredAs(w: *Walker, scope: *const Scope, excludes: []const Settings.Patterns, spelling: compose.Spelling, is_dir: bool, fold: bool) Error!bool {
+    /// Whether some Gits read a pattern in force otherwise than others.
+    fn gitsDiffer(w: *const Walker, scope: *const Scope) bool {
+        if (w.set.cuts > 0) return true;
+        if (scope.settings.info) |*info| if (info.cuts) return true;
+        for (scope.settings.excludes.items) |*e| if (e.cuts) return true;
+        return false;
+    }
+
+    fn ignoredAs(w: *Walker, scope: *const Scope, excludes: []const Settings.Patterns, spelling: compose.Spelling, is_dir: bool, fold: bool, git: ignore.Git) Error!bool {
         const stopping = w.opts.stopping;
-        if (try w.set.decide(scope.first, w.full.below(.{}), spelling, is_dir, fold, stopping)) |says| return says;
+        if (try w.set.decide(scope.first, w.full.below(.{}), spelling, is_dir, fold, git, stopping)) |says| return says;
         const rel = w.full.below(scope.top);
         if (scope.settings.info) |*info| {
-            if (try ignore.decideIn(info.list.items, rel, spelling, is_dir, fold, stopping)) |says| return says;
+            if (try ignore.decideIn(info.list.items, rel, spelling, is_dir, fold, git, stopping)) |says| return says;
         }
         for (excludes) |*e| {
-            if (try ignore.decideIn(e.list.items, rel, spelling, is_dir, fold, stopping) orelse false) return true;
+            if (try ignore.decideIn(e.list.items, rel, spelling, is_dir, fold, git, stopping) orelse false) return true;
         }
         return false;
     }

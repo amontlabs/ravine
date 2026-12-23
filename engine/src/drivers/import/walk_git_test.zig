@@ -385,6 +385,13 @@ fn gitIgnoresFor(home: []const u8, top: []const u8, rel: []const u8) !bool {
     return saysIgnored(&.{ "git", "-C", top, "check-ignore", "-q", rel }, home);
 }
 
+/// Whether the Git of this machine reads all of `config`: one before 2.52 takes `:(optional)` for a
+/// part of the path, and one before 2.36 takes `hasconfig` for no condition.
+fn knows(config: []const u8) !bool {
+    if (std.mem.indexOf(u8, config, ":(optional)") != null and !try fixture.gitSince(2, 52)) return false;
+    return std.mem.indexOf(u8, config, "hasconfig:") == null or try fixture.gitSince(2, 36);
+}
+
 fn saysIgnored(argv: []const []const u8, home: ?[]const u8) !bool {
     const ran = try fixture.run(testing.allocator, argv, "", home);
     defer testing.allocator.free(ran.out);
@@ -921,11 +928,40 @@ test "files imported: the excludes files a config names in every way Git reads a
             _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file }), try std.fmt.allocPrint(a, "ID-{d}.", .{n}));
         }
         errdefer std.debug.print("case {d}\n", .{i});
-        try testing.expectEqual(case.secret, try gitIgnoresFor(home, repo, "secret.txt"));
+        if (try knows(case.own)) try testing.expectEqual(case.secret, try gitIgnoresFor(home, repo, "secret.txt"));
         try expectNoneIgnoredSent(&tmp, rel, home);
         var walked = try walkTo(repo, &.{ .home = home });
         defer walked.deinit();
         try testing.expect(walked.holds("ID-3."));
+    }
+}
+
+test "files imported: the excludes file that the config of the whole machine names is read" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    const rules = try tmp.writeFile("rules", "secret.txt\n");
+    const system = try tmp.writeFile("gitconfig", try std.fmt.allocPrint(a, "[core]\n\texcludesFile = {s}\n", .{rules}));
+    _ = try tmp.writeFile("home/mine", "other\n");
+    for ([_][]const u8{ "secret.txt", "keep.txt", "default.txt" }, [_][]const u8{ "ID-1.", "ID-2.", "ID-3." }) |name, id| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/{s}", .{name}), id);
+    for ([_][]const u8{ "home/.config", "home/.config/git" }) |dir| _ = try tmp.mkdir(dir);
+    const home_env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    const system_env = try std.fmt.allocPrint(a, "GIT_CONFIG_SYSTEM={s}", .{system});
+    // The person's own config comes after it, and what it names takes its place.
+    for ([_][]const u8{ "", "[core]\n\texcludesFile = ~/mine\n" }, [_]bool{ true, false }) |own, ignored| {
+        _ = try tmp.writeFile("home/.gitconfig", own);
+        const said = try fixture.runEnv(a, "/usr/bin/git", &.{ "git", "-C", repo, "check-ignore", "-q", "secret.txt" }, "", &.{ "PATH=/usr/bin:/bin", home_env, system_env });
+        try testing.expectEqual(@as(u8, if (ignored) 0 else 1), said.code);
+        // Another Git of the machine may read another config, and then the default file.
+        _ = try tmp.writeFile("home/.config/git/ignore", if (ignored) "default.txt\n" else "");
+        var walked = try walkTo(repo, &.{ .home = home, .system_configs = &.{ try tmp.path("none"), system } });
+        defer walked.deinit();
+        try testing.expectEqual(!ignored, walked.holds("ID-1."));
+        try testing.expect(walked.holds("ID-2."));
+        try testing.expectEqual(!ignored, walked.holds("ID-3."));
     }
 }
 
@@ -1333,7 +1369,7 @@ test "files imported: a chosen folder is said to be ignored only when Git itself
         }
         _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/chosen", .{rel}));
         _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/chosen/keep.txt", .{rel}), "ID-1.");
-        try testing.expectEqual(case.ignored, try gitIgnoresFor(home, repo, "chosen"));
+        if (try knows(case.config)) try testing.expectEqual(case.ignored, try gitIgnoresFor(home, repo, "chosen"));
         try expectSaid(try std.fmt.allocPrint(a, "{s}/chosen", .{repo}), home, case.ignored and !case.unsure);
     }
 
@@ -1364,12 +1400,18 @@ test "files imported: a chosen folder is said to be ignored only when Git itself
     try expectSaid(try tmp.path("top/inner/chosen"), home, false);
 }
 
-/// The folder `chosen` is sent, and said to be one Git ignores as `said` has it.
-fn expectSaid(chosen: []const u8, home: []const u8, said: bool) !void {
+/// The plan of the folder `chosen` says that Git ignores it as `said` has it.
+fn expectSaidOf(chosen: []const u8, home: []const u8, said: bool) !void {
     const opts: walk.Options = .{ .home = home };
     var root = try walk.Root.open(testing.allocator, chosen, &opts);
     defer root.close();
     try testing.expectEqual(said, (try walk.plan(testing.allocator, &root, &opts)).ignored);
+}
+
+/// The folder `chosen` is sent, and said to be one Git ignores as `said` has it.
+fn expectSaid(chosen: []const u8, home: []const u8, said: bool) !void {
+    const opts: walk.Options = .{ .home = home };
+    try expectSaidOf(chosen, home, said);
     var walked = try walkTo(chosen, &opts);
     defer walked.deinit();
     try testing.expect(walked.holds("ID-1."));
@@ -1541,8 +1583,10 @@ test "files imported: a config that came with the folder is read whole, or the i
         /// The lines after what `git init` wrote, and which of them the import ends at.
         config: []const u8,
         line: ?usize,
-        /// What it names as an excludes file, for Git.
+        /// What it names as an excludes file, for Git, and for one before 2.45, which makes a space
+        /// of each white space inside a value.
         names: []const u8 = "hidden",
+        before: ?[]const u8 = null,
         /// Git takes the config for none.
         refused: bool = false,
     };
@@ -1551,14 +1595,16 @@ test "files imported: a config that came with the folder is read whole, or the i
         .{ .config = "[core]\n\rexcludesFile = hidden\n", .line = 2 },
         .{ .config = "[core]\rexcludesFile = hidden\n", .line = 1 },
         .{ .config = "[core]\n\texcludesFile = hidden\r\r\n", .line = 2 },
-        .{ .config = "[core]\n\texcludesFile = hid\rden\n", .line = 2, .names = "hid\rden" },
+        .{ .config = "[core]\n\texcludesFile = hid\rden\n", .line = 2, .names = "hid\rden", .before = "hid den" },
         .{ .config = "[core]\n\texcludesFile = hidden\n[foo\r\"x\"]\n\texcludesFile = decoy\n", .line = 3 },
         .{ .config = "[core]\n\texcludesFile = hidden\n[core][x]\n\texcludesFile = decoy\n", .line = 3 },
         .{ .config = "[core]\n\texcludesFile = hidden\n[]\n\texcludesFile = decoy\n", .line = 3, .refused = true },
         .{ .config = "[core] excludesFile = hidden\n[x] # [core]\n", .line = null },
-        .{ .config = "[core]\n\texcludesFile = ign\tore\n", .line = null, .names = "ign\tore" },
-        .{ .config = "[core]\n\texcludesFile = ign \t ore\t \n", .line = null, .names = "ign \t ore" },
+        .{ .config = "[core]\n\texcludesFile = ign\tore\n", .line = null, .names = "ign\tore", .before = "ign ore" },
+        .{ .config = "[core]\n\texcludesFile = ign \t ore\t \n", .line = null, .names = "ign \t ore", .before = "ign   ore" },
         .{ .config = "[core]\n\texcludesFile = \"hid\rden\"\n", .line = null, .names = "hid\rden" },
+        .{ .config = "[core]\n\texcludesFile = \"hid\tde\"n\n", .line = null, .names = "hid\tden" },
+        .{ .config = "[include]\n\tpath = m\tore\n", .line = null, .names = "included", .before = "included-before" },
         .{ .config = "[core]\r\n\texcludesFile = hidden\r\n\r\n[x \"y\"]\r\n\tkey\r\n", .line = null },
         .{ .config = "# a\rb\n; c\r\n[core] ; d\n\texcludesFile = hid\\\n\\\r\nden # e\n", .line = null },
         // What Git itself does not read.
@@ -1576,7 +1622,7 @@ test "files imported: a config that came with the folder is read whole, or the i
         .{ .config = "[core]\n\texcludesFile = hid\\\r\nd\\\nen\\q\n", .line = 4, .refused = true },
         .{ .config = "[core]\n\texcludesFile = \"hid\\\nden\n[x]\n\ty = z\n", .line = 3, .refused = true },
         .{ .config = "[core]\n\texcludesFile = \"hid\\\n", .line = 3, .refused = true },
-        .{ .config = "[core]\n\texcludesFile = hid\\\nd\ren\n", .line = 3, .names = "hidd\ren" },
+        .{ .config = "[core]\n\texcludesFile = hid\\\nd\ren\n", .line = 3, .names = "hidd\ren", .before = "hidd en" },
         .{ .config = "[core]\n\texcludesFile = hidden ; a\\\n\tb c\n", .line = 3, .refused = true },
     };
     for (cases, 0..) |case, i| {
@@ -1587,9 +1633,14 @@ test "files imported: a config that came with the folder is read whole, or the i
         const had = try tmp.readFile(a, rel, ".git/config");
         const config = try std.fmt.allocPrint(a, "{s}/.git/config", .{rel});
         _ = try tmp.writeFile(config, try std.mem.concat(a, u8, &.{ had, case.config }));
-        for ([_][2][]const u8{ .{ case.names, "secret.txt\n" }, .{ "decoy", "" }, .{ "secret.txt", "ID-1." }, .{ "keep.txt", "ID-2." } }) |file| {
-            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
-        }
+        for ([_][2][]const u8{
+            .{ case.names, "secret.txt\n" },
+            .{ "decoy", "" },
+            .{ "secret.txt", "ID-1." },
+            .{ "keep.txt", "ID-2." },
+            .{ ".git/m\tore", "[core]\n\texcludesFile = included\n" },
+            .{ ".git/m ore", "[core]\n\texcludesFile = included-before\n" },
+        }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
         if (case.refused) {
             const said = try fixture.run(a, &.{ "/bin/sh", "-c", "exec git -C \"$1\" config --list 2>&1", "sh", repo }, "", home);
             try testing.expect(said.code != 0);
@@ -1599,15 +1650,22 @@ test "files imported: a config that came with the folder is read whole, or the i
                 std.debug.print("\"{s}\" is not in: {s}\n", .{ named, said.out });
                 return error.TestUnexpectedResult;
             }
-        } else try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
+        } else if (case.before == null or try fixture.gitSince(2, 45)) try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
         if (case.line) |line| {
             const at = std.mem.count(u8, had, "\n") + line;
             try expectStopped(repo, home, &.{ try std.fmt.allocPrint(a, "Line {d} of ", .{at}), config });
-        } else {
-            try expectNoneIgnoredSent(&tmp, rel, home);
+            continue;
+        }
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        for ([_]?[]const u8{ case.names, case.before }) |named| {
+            const rules = named orelse continue;
+            if (case.before) |before| for ([_][]const u8{ case.names, before }) |name| {
+                _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name }), if (std.mem.eql(u8, name, rules)) "secret.txt\n" else "");
+            };
+            if (case.before == null or try fixture.gitSince(2, 45) == std.mem.eql(u8, rules, case.names)) try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
             var walked = try walkTo(repo, &.{ .home = home });
             defer walked.deinit();
-            try testing.expect(walked.holds("ID-2."));
+            try testing.expect(!walked.holds("ID-1.") and walked.holds("ID-2."));
         }
     }
     // A person's own config is read as far as it can be: Git says what is wrong with it.
@@ -1639,6 +1697,11 @@ test "files imported: what Git and the tools around it write in a config never e
         .{ "x.odd", "a\x0b\x0c" }, .{ "x.more", acute },
     }) |pair| try fixture.expectRun(&.{ "git", "-C", repo, "config", pair[0], pair[1] });
     try fixture.expectRun(&.{ "git", "-C", repo, "config", "--unset", "x.trail" });
+    // A Git before 2.43.7 that was not mended (CVE-2025-48384) puts no quotes around the return,
+    // and an import ends at such a line: another reader may end the value there.
+    if (std.mem.indexOf(u8, try tmp.readFile(a, "repo", ".git/config"), "= a\rb\n") != null) {
+        try fixture.expectRun(&.{ "git", "-C", repo, "config", "--unset", "x.return" });
+    }
     try fixture.expectRun(&.{ "git", "-C", repo, "remote", "add", "o", "https://h/x.git" });
     // A worktree with a config of its own, and a submodule.
     const wt = try tmp.path("wt");
@@ -1699,10 +1762,47 @@ test "files imported: a pattern's case counts as the repository's config says, w
         try expectNoneIgnoredSent(&tmp, rel, home);
         var walked = try walkTo(repo, &.{ .home = home });
         defer walked.deinit();
-        // The disk's own way to match stays whatever the config says, which only adds the other.
-        const by_disk = disk_folds and std.mem.eql(u8, case.patterns, "KEY.txt\n");
+        // The disk's own way to match stays whatever the config says, which only adds the other:
+        // one that folds case ignores by the second list, one that does not by the first.
+        const by_disk = disk_folds == std.mem.eql(u8, case.patterns, "KEY.txt\n");
         if (case.setting != null) try testing.expectEqual(!case.ignored and !by_disk, walked.holds("ID-1."));
     }
+}
+
+test "files imported: what a Git before 2.52 ignores by stars after a name's start stays, and what a later one does" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const home = try tmp.mkdir("home");
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    for ([_][]const u8{ "keys", "keys/prod", "chosen-1", "chosen-1/in", "logs", "logs/a", "logs/a/b" }) |dir| _ = try tmp.mkdir(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{dir}));
+    for ([_][2][]const u8{
+        .{ "keys/prod/key.pem", "ID-1." },
+        .{ "keyskey.pem", "ID-2." },
+        .{ "keys/readme", "ID-3." },
+        // Taken back in by the older Gits alone.
+        .{ "logs/a/kept", "ID-4." },
+        .{ "chosen-1/in/f", "ID-5." },
+    }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{file[0]}), file[1]);
+    // In each of the places Git reads patterns from.
+    for ([_][]const u8{ "repo/.gitignore", "repo/.git/info/exclude", "home/rules" }, 0..) |rel, i| {
+        errdefer std.debug.print("in {s}\n", .{rel});
+        _ = try tmp.writeFile("home/.gitconfig", if (i == 2) "[core]\n\texcludesFile = ~/rules\n" else "");
+        _ = try tmp.writeFile(rel, "/keys**/key.pem\nkept\n!logs**/kept\n/chosen**/in\n");
+        try expectNoneIgnoredSent(&tmp, "repo", home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        for ([_][]const u8{ "ID-1.", "ID-2.", "ID-3.", "ID-4.", "ID-5." }, [_]bool{ false, false, true, false, false }) |id, sent| {
+            errdefer std.debug.print("{s}\n", .{id});
+            try testing.expectEqual(sent, walked.holds(id));
+        }
+        _ = try tmp.writeFile(rel, "");
+    }
+    // Said to be ignored only when every Git ignores it.
+    _ = try tmp.writeFile("repo/.gitignore", "/logs**/b\n");
+    try expectSaidOf(try tmp.path("repo/logs/a/b"), home, false);
+    _ = try tmp.writeFile("repo/.gitignore", "/chosen**/in\n");
+    try expectSaidOf(try tmp.path("repo/chosen-1/in"), home, true);
 }
 
 test "files imported: no config that came with a folder makes a pattern's case count for more than the disk does" {
@@ -2208,6 +2308,7 @@ const hand_made = [_]struct { patterns: []const u8, names: []const []const u8 }{
     .{ .patterns = "*.txt\n!KEY.txt\n", .names = &.{ "key.txt", "a.txt" } },
     .{ .patterns = "KEY.txt\nBuild/\n", .names = &.{ "key.txt", "build/x" } },
     .{ .patterns = "/**\n!/a/\n!/a/k*\n/a/key\n", .names = &.{ "a/key", "a/kept", "b/kept" } },
+    .{ .patterns = "x**/key\na/x**\n!a/x**/kept\n", .names = &.{ "x/key", "x/a/key", "xkey", "a/kept", "a/x1/kept", "a/x1/b/kept" } },
     .{ .patterns = "a\\\n\\!x\n\\#y\nz\\ \nw  \n", .names = &.{ "a", "!x", "#y", "z ", "w" } },
 };
 
@@ -2349,7 +2450,10 @@ const World = struct {
             "[includeIf \"gitdir/i:**/KEY/**\"]\n\tpath = work.cfg\n[core]\n\tprecomposeunicode = true\n",
             "[include]\n\tpath = work.cfg\n[core]\n\tignorecase = true\n",
         };
-        _ = try w.tmp.writeFile("home/.gitconfig", configs[w.r.uintLessThan(usize, configs.len)]);
+        const config = configs[w.r.uintLessThan(usize, configs.len)];
+        // The way to match case it asks for is not the disk's everywhere.
+        const asks_other = !w.disk_folds and std.mem.indexOf(u8, config, "ignorecase") != null;
+        _ = try w.tmp.writeFile("home/.gitconfig", if (w.exact and asks_other) "[include]\n\tpath = work.cfg\n" else config);
     }
 
     /// Every file below `dir`, by what is in it.

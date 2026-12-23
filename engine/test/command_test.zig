@@ -3789,8 +3789,12 @@ test "what ssh says as a server's command ends is printed whole before the comma
         defer got.deinit();
         try got.expectCode(3);
         try testing.expectEqualStrings("Permission denied\\xc3", std.mem.trimEnd(u8, said, "\n"));
-        // Nothing of the session is left open.
-        try testing.expectEqual(before, openFds());
+        // Nothing of the session is left open, once the thread that printed its words lets go too.
+        support.waitFor(10_000, before, struct {
+            fn closed(want: usize) bool {
+                return openFds() == want;
+            }
+        }.closed) catch try testing.expectEqual(before, openFds());
     }
 }
 

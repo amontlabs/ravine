@@ -9,6 +9,8 @@
 //!   `/` matches the whole path below the folder of its file.
 //! - `*` and `?` never match `/`; `**` does when it stands between slashes or at an end; `[...]`
 //!   is a set with ranges, `!`/`^` negation and `[:class:]`; `\` makes the next byte literal.
+//! - Two stars right after the plain start of a pattern with a slash in it, as in `keys**/x`, are
+//!   one star to Git from 2.52 on, and `**` to the ones before (`Git`).
 //! - The last pattern that matches decides, across every list in force: the global excludes
 //!   first, then `info/exclude`, then each `.gitignore` from the top of the repository down.
 //!
@@ -46,9 +48,17 @@ pub const Pattern = struct {
     basename: bool,
     /// Pre-classified fast-path match kind computed once at parse time.
     kind: MatchKind = .glob,
+    /// How long the plain start is that a Git before 2.52 takes off before it matches the rest, when
+    /// that makes it read the rest otherwise than a later one does; else 0.
+    cut: usize = 0,
     /// The folder of the pattern's file, relative to the top of its repository.
     base: Spelled,
 };
+
+/// The two ways the Gits in use read a pattern. One before 2.52 compares what stands before the first
+/// wildcard by itself, and matches the rest as a pattern of its own: stars that start that rest are
+/// `**` to it, so that `keys**/x` matches `keys/a/x` and `keysx`. A later one sees what they follow.
+pub const Git = enum { before_2_52, since_2_52 };
 
 pub const ParseError = error{ TooComplex, OutOfMemory };
 
@@ -59,6 +69,8 @@ pub const Set = struct {
     patterns: std.ArrayList(Pattern) = .empty,
     /// What each pushed file owns: its bytes and its base, freed when it is popped.
     owned: std.ArrayList(Owned) = .empty,
+    /// How many of `patterns` have a `cut`.
+    cuts: usize = 0,
 
     const Owned = struct { bytes: []u8, base: Spelled, first: usize };
 
@@ -81,6 +93,7 @@ pub const Set = struct {
     pub fn popTo(s: *Set, m: usize) void {
         while (s.owned.items.len > m) {
             const o = s.owned.pop().?;
+            s.cuts -= cutsIn(s.patterns.items[o.first..]);
             s.patterns.shrinkRetainingCapacity(o.first);
             s.gpa.free(o.bytes);
             o.base.free(s.gpa);
@@ -102,21 +115,29 @@ pub const Set = struct {
         errdefer s.patterns.shrinkRetainingCapacity(first);
         try parse(s.gpa, &s.patterns, own_base, own_bytes);
         try s.owned.append(s.gpa, .{ .bytes = own_bytes, .base = own_base, .first = first });
+        s.cuts += cutsIn(s.patterns.items[first..]);
     }
 
     /// What the patterns from index `from` on say of `rel` (relative to the top of their
     /// repository), read one way: `true` ignored, `false` re-included, null when none matches.
-    pub fn decide(s: *const Set, from: usize, rel: Spelled, spelling: Spelling, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
-        return decideIn(s.patterns.items[from..], rel, spelling, is_dir, fold, stopping);
+    pub fn decide(s: *const Set, from: usize, rel: Spelled, spelling: Spelling, is_dir: bool, fold: bool, git: Git, stopping: Stop) error{Stopping}!?bool {
+        return decideIn(s.patterns.items[from..], rel, spelling, is_dir, fold, git, stopping);
     }
 };
+
+/// How many of `patterns` one Git reads otherwise than another.
+pub fn cutsIn(patterns: []const Pattern) usize {
+    var n: usize = 0;
+    for (patterns) |p| n += @intFromBool(p.cut > 0);
+    return n;
+}
 
 /// Raised by the teardown: what waits on it is not kept.
 pub const Stop = ?*const std.atomic.Value(bool);
 
 /// What `patterns` say of `rel`: the last that matches decides. `stopping` is looked at before
 /// each pattern: one is decided in milliseconds at most, but a project may bring any number.
-pub fn decideIn(patterns: []const Pattern, path: Spelled, spelling: Spelling, is_dir: bool, fold: bool, stopping: Stop) error{Stopping}!?bool {
+pub fn decideIn(patterns: []const Pattern, path: Spelled, spelling: Spelling, is_dir: bool, fold: bool, git: Git, stopping: Stop) error{Stopping}!?bool {
     const rel = path.of(spelling);
     const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
     const name = if (slash) |at| rel[at + 1 ..] else rel;
@@ -125,13 +146,13 @@ pub fn decideIn(patterns: []const Pattern, path: Spelled, spelling: Spelling, is
         i -= 1;
         if (stopping) |s| if (s.load(.acquire)) return error.Stopping;
         const p = patterns[i];
-        if (matchesWith(p, p.base.of(spelling), rel, name, is_dir, fold)) return !p.negate;
+        if (matchesWith(p, p.base.of(spelling), rel, name, is_dir, fold, git)) return !p.negate;
     }
     return null;
 }
 
 /// Whether `p`, whose file is in the folder `base`, matches `rel`, whose last name is `name`.
-fn matchesWith(p: Pattern, base: []const u8, rel: []const u8, name: []const u8, is_dir: bool, fold: bool) bool {
+fn matchesWith(p: Pattern, base: []const u8, rel: []const u8, name: []const u8, is_dir: bool, fold: bool, git: Git) bool {
     // Patterns say nothing of their own folder, nor of one above it.
     if (rel.len <= base.len) return false;
     if (p.dir_only and !is_dir) return false;
@@ -151,7 +172,14 @@ fn matchesWith(p: Pattern, base: []const u8, rel: []const u8, name: []const u8, 
     } else rel;
     return switch (p.kind) {
         .literal => samePrefix(target, text, fold),
-        .suffix, .glob => wildmatch(text, target, true, fold),
+        .suffix, .glob => {
+            const cut = switch (git) {
+                .before_2_52 => p.cut,
+                .since_2_52 => 0,
+            };
+            if (target.len < cut or !samePrefix(target[0..cut], text[0..cut], fold)) return false;
+            return wildmatch(text[cut..], target[cut..], true, fold);
+        },
     };
 }
 
@@ -176,6 +204,20 @@ fn classifyPattern(text: []const u8, is_basename: bool) MatchKind {
     if (!hasGlobMeta(effective)) return .literal;
     if (is_basename and effective.len >= 2 and effective[0] == '*' and !hasGlobMeta(effective[1..])) return .suffix;
     return .glob;
+}
+
+/// `Pattern.cut` of a pattern with a slash in it.
+fn cutOf(text: []const u8) usize {
+    const whole = if (text[0] == '/') text[1..] else text;
+    const start = for (whole, 0..) |ch, i| {
+        if (isGlobSpecial(ch)) break i;
+    } else return 0;
+    // At the start of a name they are `**` to every Git.
+    if (start == 0 or whole[start - 1] == '/') return 0;
+    const after = std.mem.trimStart(u8, whole[start..], "*");
+    if (whole.len - start - after.len < 2) return 0;
+    const ends = after.len == 0 or std.mem.startsWith(u8, after, "/") or std.mem.startsWith(u8, after, "\\/");
+    return if (ends) start else 0;
 }
 
 /// Reads the patterns of `bytes` into `out`, each with `base`. The patterns point into `bytes`.
@@ -237,6 +279,7 @@ fn readLine(raw: []const u8) ?Pattern {
     if (p.text.len == 0) return null;
     p.basename = std.mem.indexOfScalar(u8, p.text, '/') == null;
     p.kind = classifyPattern(p.text, p.basename);
+    if (!p.basename) p.cut = cutOf(p.text);
     return p;
 }
 
@@ -546,6 +589,43 @@ test "parsing: comments, negation, folders only, anchors and trailing spaces" {
     try testing.expectError(error.TooComplex, parse(testing.allocator, &deep, .top, fixture.rep("a*", (stars_max + 1))));
 }
 
+test "stars after the plain start of a pattern are read as the Gits before 2.52 and since do" {
+    // `inside`: every Git ignores the folder it is in, and asks no pattern of it.
+    const T = struct { p: []const u8, t: []const u8, before: bool, since: bool, inside: bool = false };
+    const cases = [_]T{
+        .{ .p = "keys**/x", .t = "keys/a/x", .before = true, .since = false },
+        .{ .p = "keys**/x", .t = "keysx", .before = true, .since = false },
+        .{ .p = "/keys**/x", .t = "keys-2/a/x", .before = true, .since = false },
+        .{ .p = "a/keys***/x", .t = "a/keys/b/c/x", .before = true, .since = false },
+        .{ .p = "a/keys**", .t = "a/keys-2/x", .before = true, .since = false, .inside = true },
+        .{ .p = "KEYS**/x", .t = "keys/a/x", .before = false, .since = false },
+        .{ .p = "keys**/x", .t = "keys-2/x", .before = true, .since = true },
+        .{ .p = "keys**/x", .t = "key", .before = false, .since = false },
+        .{ .p = "keys/**/x", .t = "keys/a/b/x", .before = true, .since = true },
+        .{ .p = "keys**x/y", .t = "keys/ax/y", .before = false, .since = false },
+        .{ .p = "k?ys**/x", .t = "keys/a/x", .before = false, .since = false },
+        .{ .p = "keys*/x", .t = "keys/a/x", .before = false, .since = false },
+    };
+    var git_tpl = try fixture.GitTemplate.init(testing.allocator);
+    defer git_tpl.deinit();
+    for (cases) |case| {
+        errdefer std.debug.print("{s} on {s}\n", .{ case.p, case.t });
+        var list: std.ArrayList(Pattern) = .empty;
+        defer list.deinit(testing.allocator);
+        try parse(testing.allocator, &list, .top, case.p);
+        for ([_]Git{ .before_2_52, .since_2_52 }, [_]bool{ case.before, case.since }) |git, want| {
+            const says = try decideIn(list.items, plain(case.t), .written, false, false, git, null);
+            try testing.expectEqual(want, says orelse false);
+            // What reads both alike says so.
+            if (case.before != case.since) try testing.expectEqual(@as(usize, 1), cutsIn(list.items));
+            if (git != git_tpl.reads or case.inside) continue;
+            const file = try std.fmt.allocPrint(testing.allocator, "{s}\n", .{case.p});
+            defer testing.allocator.free(file);
+            try testing.expectEqual(want, try git_tpl.ignores(file, case.t));
+        }
+    }
+}
+
 test "a pattern of many stars is decided in a bounded number of steps" {
     const rep = fixture.rep;
     const T = struct { p: []const u8, t: []const u8 };
@@ -667,7 +747,7 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
                 const pattern = fields.next().?;
                 const path = fields.next().?;
                 const git_ignored = pattern.len > 0 and pattern[0] != '!';
-                const ours = try modelDecide(w_gpa, files.items, exclude_list.items, path, &tmp, fold);
+                const ours = try modelDecide(w_gpa, files.items, exclude_list.items, path, &tmp, fold, tpl.reads);
                 if (git_ignored != ours) {
                     std.debug.print("disagree on {s}: git {} (pattern {s} from {s}), ours {}\n", .{ path, git_ignored, pattern, source, ours });
                     return error.TestUnexpectedResult;
@@ -739,8 +819,8 @@ test "the matcher agrees with git check-ignore on random lines of many stars and
                 const git_ignored = pattern.len > 0 and pattern[0] != '!';
                 var end: usize = 0;
                 const ours = while (std.mem.indexOfScalarPos(u8, path, end, '/')) |slash| : (end = slash + 1) {
-                    if (try decideIn(patterns.items, plain(path[0..slash]), .written, true, fold, null) orelse false) break true;
-                } else try decideIn(patterns.items, plain(path), .written, false, fold, null) orelse false;
+                    if (try decideIn(patterns.items, plain(path[0..slash]), .written, true, fold, tpl.reads, null) orelse false) break true;
+                } else try decideIn(patterns.items, plain(path), .written, false, fold, tpl.reads, null) orelse false;
                 if (git_ignored != ours) {
                     std.debug.print("disagree on {f}: git {} (pattern {f}), ours {}, of {f}\n", .{ std.zig.fmtString(path), git_ignored, std.zig.fmtString(pattern), ours, std.zig.fmtString(lines.items) });
                     return error.TestUnexpectedResult;
@@ -759,7 +839,7 @@ fn plain(path: []const u8) Spelled {
 
 /// The walk's reading of `path`: ignored when a folder above it is, else what the lists in force
 /// at its folder say.
-fn modelDecide(gpa: std.mem.Allocator, files: anytype, exclude: []const Pattern, path: []const u8, t: *fixture.Tmp, fold: bool) !bool {
+fn modelDecide(gpa: std.mem.Allocator, files: anytype, exclude: []const Pattern, path: []const u8, t: *fixture.Tmp, fold: bool, git: Git) !bool {
     var set = Set.init(gpa);
     defer set.deinit();
     var end: usize = 0;
@@ -777,7 +857,7 @@ fn modelDecide(gpa: std.mem.Allocator, files: anytype, exclude: []const Pattern,
             .directory => true,
             .file, .socket, .symlink, .other => false,
         };
-        const verdict = try set.decide(0, plain(rel), .written, is_dir, fold, null) orelse try decideIn(exclude, plain(rel), .written, is_dir, fold, null) orelse false;
+        const verdict = try set.decide(0, plain(rel), .written, is_dir, fold, git, null) orelse try decideIn(exclude, plain(rel), .written, is_dir, fold, git, null) orelse false;
         if (next == null) return verdict;
         if (verdict) return true;
         end = upto;

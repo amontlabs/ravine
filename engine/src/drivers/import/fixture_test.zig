@@ -4,6 +4,7 @@
 const std = @import("std");
 const io = @import("io");
 const guest = @import("guest.zig");
+const ignore = @import("ignore.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -215,11 +216,24 @@ pub fn expectRunWith(gpa: std.mem.Allocator, argv: []const []const u8) !void {
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
+/// Whether the Git of this machine is `major.minor` or later: a server's is often years older than a
+/// Mac's, and what a test holds against the real Git is what that one does.
+pub fn gitSince(major: u32, minor: u32) !bool {
+    const ran = try run(std.testing.allocator, &.{ "git", "--version" }, "", null);
+    defer std.testing.allocator.free(ran.out);
+    var numbers = std.mem.tokenizeAny(u8, ran.out, "git version.");
+    const got_major = try std.fmt.parseInt(u32, numbers.next() orelse return error.TestUnexpectedResult, 10);
+    const got_minor = try std.fmt.parseInt(u32, numbers.next() orelse return error.TestUnexpectedResult, 10);
+    return got_major > major or (got_major == major and got_minor >= minor);
+}
+
 /// A once-initialized empty `.git` directory cloned into test repositories instead of spawning
 /// `git init -q` for every case.
 pub const GitTemplate = struct {
     tmp: Tmp,
     git_dir: [:0]const u8,
+    /// Which way the Git of this machine reads patterns.
+    reads: ignore.Git,
 
     pub fn init(gpa: std.mem.Allocator) !GitTemplate {
         var tmp = try Tmp.makeWith(gpa);
@@ -227,7 +241,20 @@ pub const GitTemplate = struct {
         const repo = try tmp.mkdir("tpl");
         try expectRunWith(gpa, &.{ "git", "init", "-q", repo });
         const git_dir = try tmp.path("tpl/.git");
-        return .{ .tmp = tmp, .git_dir = git_dir };
+        return .{ .tmp = tmp, .git_dir = git_dir, .reads = if (try gitSince(2, 52)) .since_2_52 else .before_2_52 };
+    }
+
+    /// Whether Git ignores `path`, which is not there, in a repository with `patterns` alone. For
+    /// one thread at a time.
+    pub fn ignores(self: *GitTemplate, patterns: []const u8, path: []const u8) !bool {
+        _ = try self.tmp.writeFile("tpl/.git/info/exclude", patterns);
+        const ran = try run(self.tmp.arena.allocator(), &.{ "git", "-C", try self.tmp.path("tpl"), "-c", "core.excludesFile=/dev/null", "check-ignore", "-q", "--no-index", path }, "", null);
+        _ = try self.tmp.writeFile("tpl/.git/info/exclude", "");
+        return switch (ran.code) {
+            0 => true,
+            1 => false,
+            else => error.TestUnexpectedResult,
+        };
     }
 
     pub fn deinit(self: *GitTemplate) void {
