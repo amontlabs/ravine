@@ -361,6 +361,18 @@ const Known = struct {
         }
     }
 
+    /// Forgets each file whose inode lies in one of the blocks of `r`.
+    fn forgetOf(self: *Known, geo: *const ext4.Geo, r: ext4.Range) void {
+        var fi = self.oldest;
+        for (0..self.files.len) |_| {
+            if (fi == none) return;
+            const f = self.files[fi];
+            fi = f.newer;
+            const at = geo.inodeLoc(f.ino) catch continue;
+            if (at.block >= r.start and at.block - r.start < r.len) self.forget(f.ino);
+        }
+    }
+
     /// Forgets one run, and its file when it was its last.
     fn dropRun(self: *Known, ri: u32) void {
         self.removeOrder(ri);
@@ -1083,6 +1095,7 @@ pub const Observer = struct {
             if (within(range, e.key_ptr.*)) e.value_ptr.at.crossed = true;
         }
         self.owners.forgetListed(range);
+        self.forgetFilesOf(range);
         if (within(range, 0)) self.recovers = null;
         self.lookAtLayout(range);
         for (self.jruns) |r| {
@@ -1877,8 +1890,11 @@ pub const Observer = struct {
         self.say(pending);
         self.gap(.{ .reason = .metadata_outside_journal, .block = b });
         self.endStep(b);
-        // When it holds names or inodes, which are directories and what those name is no longer sure.
-        if (self.firstInodeOf(b) != null or self.names.holds(b)) self.forgetNames();
+        // When it holds names or inodes, which are directories and what those name is no longer sure, nor
+        // which blocks a file of those inodes holds.
+        const inodes = self.firstInodeOf(b) != null;
+        if (inodes) self.forgetFilesOf(.{ .start = b, .len = 1 });
+        if (inodes or self.names.holds(b)) self.forgetNames();
     }
 
     /// Block `b` is written: what the names' reader read of it in this step is old.
@@ -2717,6 +2733,15 @@ pub const Observer = struct {
         self.owners.clear();
         self.dirs.clear();
         self.learnRoot();
+    }
+
+    /// Forgets which blocks each file and directory holds whose inode lies in `range`: what it says is not
+    /// what it was.
+    fn forgetFilesOf(self: *Observer, range: ext4.Range) void {
+        self.owners.forgetOf(&self.geo, range);
+        self.dirs.forgetOf(&self.geo, range);
+        const root = self.geo.inodeLoc(root_ino) catch return;
+        if (within(range, root.block)) self.learnRoot();
     }
 
     /// Brings the names to what the transaction leaves: the blocks of each directory it changes,
@@ -7143,5 +7168,50 @@ test "a log found where the disk's journal was not at first is a gap at its star
         try testing.expect(next.known());
         // It is followed where it is now.
         try testing.expect((next.journalPlace().? == first) != m.moves());
+    }
+}
+
+test "once the block of a file's inode is written in place, no block is told as the file's until its inode changes" {
+    // Whole, a part of it, or with bytes nobody read.
+    for ([_]enum { whole, part, unread }{ .whole, .part, .unread }) |how| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        try r.makeFile(11, "a", 30);
+        try r.makeFile(27, "b", 33);
+        var j: image.Journal = .{};
+        const some = [_]u64{ image.inodeBlock(11), image.inodeBlock(27), image.root_block };
+        try j.commit(r.logical, r.disk, &some, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, &some, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        // Root has file 11 hold block 31, and 30 no more.
+        const b = image.inodeBlock(11);
+        image.writeInode(r.disk, 11, 0x81A4, 10, 1, 31, 1, 11);
+        const at: usize = @intCast(b * block_size);
+        @memcpy(r.seen[at..][0..block_size], r.disk[at..][0..block_size]);
+        switch (how) {
+            .whole => obs.written(b, r.seen[at..][0..block_size]),
+            .part => obs.written(b, r.seen[at..][0..3072]),
+            .unread => obs.unread(.zeroes_unread, b, 1),
+        }
+        try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+        r.rec.events.clearRetainingCapacity();
+        for ([_]u64{ 30, 31, 33 }) |x| r.write(&obs, x, &@as(Block, @splat(1)));
+        // File 27, whose inode lies in another block, is told as before.
+        for (r.rec.events.items, [_]?u64{ null, null, 27 }) |e, want| switch (e) {
+            .fact => |f| try testing.expectEqual(want, if (f.fact.file) |k| k.ino else null),
+            .gap, .commit => return error.TestUnexpectedResult,
+        };
+        // The next change of its inode says which it holds.
+        image.writeInode(r.logical, 11, 0x81A4, 11, 1, 31, 1, 11);
+        try j.commit(r.logical, r.disk, &.{b}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        r.rec.events.clearRetainingCapacity();
+        r.write(&obs, 31, &@as(Block, @splat(2)));
+        try testing.expectEqual(@as(u64, 11), r.rec.find(.write).?.file.?.ino);
     }
 }
