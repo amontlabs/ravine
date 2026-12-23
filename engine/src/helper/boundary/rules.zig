@@ -451,8 +451,8 @@ fn Returned(comptime run: anytype) type {
 /// names the path it says and the paths under it, exactly: `/api/tags` is `/api/tags` and
 /// `/api/tags/...`, never `/api/tagsX`, `/API/tags` or `/api/tags%3Ax`. A hold or a deny may
 /// match whatever a service could take for its prefix (fails closed): its letters in any case,
-/// every escape read as its byte (`/v1/models%3Aload` for `/v1/models:load`), and a path that
-/// only begins with it (`/adminX` for `/admin`).
+/// every escape read as its byte (`/v1/models%3Aload` for `/v1/models:load`), a path that only
+/// begins with it (`/adminX` for `/admin`), and its path without a slash at its end.
 fn prefixMatch(want: []const u8, path: ?[]const u8, allows: bool) Match {
     const got = path orelse return .maybe;
     if (allows) return if (underPrefix(got, want)) .yes else .no;
@@ -466,12 +466,13 @@ fn underPrefix(path: []const u8, prefix: []const u8) bool {
 }
 
 /// Whether `path` starts with `prefix` once each escape of either is read as its byte and their
-/// letters are read without their case.
+/// letters are read without their case. A prefix that ends on a slash covers its path without that
+/// slash too (`/admin` for `/admin/`): Express and Rails serve the two alike.
 fn looselyStartsWith(path: []const u8, prefix: []const u8) bool {
     var i: usize = 0;
     var j: usize = 0;
     while (j < prefix.len) {
-        if (i >= path.len) return false;
+        if (i >= path.len) return j + 1 == prefix.len and prefix[j] == '/';
         const a = decodedAt(path, &i);
         const b = decodedAt(prefix, &j);
         if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
@@ -1098,6 +1099,22 @@ test "a method written in another case is refused or held as the method, and all
     }
     const allow = [_]Rule{.{ .id = "m", .action = .allow, .host = "x.com", .method = "DELETE" }};
     try testing.expect(decide(.limited, &.{}, false, &allow, sent).denies());
+}
+
+test "a refusal or a hold on a path that ends with a slash covers it without the slash, which many hosts serve the same, and an allow does not" {
+    const list = [_][]const u8{"x.com"};
+    for ([_]Action{ .deny, .hold }) |a| {
+        const rules = [_]Rule{.{ .id = "p", .action = a, .host = "x.com", .path_prefix = "/admin/" }};
+        for ([_][]const u8{ "/admin", "/admin/", "/ADMIN", "/%61dmin", "/admin/users" }) |path| {
+            try testing.expectEqual(a, decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = path }).action.?);
+        }
+        for ([_][]const u8{ "/adminX", "/admi", "/" }) |path| {
+            try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = path }).allows());
+        }
+    }
+    const allow = [_]Rule{.{ .id = "p", .action = .allow, .host = "x.com", .path_prefix = "/public/" }};
+    try testing.expect(decide(.limited, &.{}, false, &allow, .{ .host = "x.com", .method = "GET", .path = "/public" }).denies());
+    try testing.expect(decide(.limited, &.{}, false, &allow, .{ .host = "x.com", .method = "GET", .path = "/public/a" }).allows());
 }
 
 test "a request that asks the server to take another method or path is matched as one whose method or path is not known" {
