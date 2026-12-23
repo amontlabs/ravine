@@ -175,6 +175,7 @@ enum WorkspaceRecordText {
                 return true
             }
         }
+        if line.kind == .hostReached, line.hostOutcome != .refused { return false }
         if line.fields["denied"]?.boolValue == true || ModelFactWords.unread(line) != nil { return true }
         if let status = line.fields["status"]?.stringValue?.lowercased(), ["denied", "failed", "refused", "error"].contains(status) {
             return true
@@ -416,7 +417,7 @@ enum WorkbenchRecordFormatter {
             let old: RecordPhrase = (f["old_path"]?.stringValue).map { "\(name: $0) " } ?? ""
             return "\(f["op"]?.stringValue ?? "change") \(old)\(name: f["path"]?.stringValue ?? "")"
         case .hostReached:
-            return "\(name: line.reachedHost ?? "") \(f["denied"]?.boolValue == true ? "refused" : "reached")"
+            return hostPhrase(line)
         // Lines of these kinds read as the record holds them, by their fields.
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
@@ -426,6 +427,17 @@ enum WorkbenchRecordFormatter {
             return text == words.text ? words : "\(text)"
         case .report: return reportPhrase(line, on: host) + " unverified report"
         case .gap: return "record gap \(words)"
+        }
+    }
+
+    /// `api.example.com reached`, `… refused`, or `Did not reach db.example.com: host out of reach`, as the
+    /// boundary's own line says it of a request it let go.
+    private static func hostPhrase(_ line: RecordLine) -> RecordPhrase {
+        let host = line.reachedHost ?? ""
+        return switch line.hostOutcome {
+        case .reached: "\(name: host) reached"
+        case .refused: "\(name: host) refused"
+        case .failed(let why): "Did not reach \(name: host): \(RecordLineWords.plain(why))"
         }
     }
 
@@ -554,8 +566,12 @@ enum WorkbenchRecordFormatter {
                 append(path, font: mono, color: ink)
             }
         case .hostReached:
+            if case .failed = line.hostOutcome {
+                for piece in hostPhrase(line).pieces { append(piece.text, font: piece.isName ? mono : sans, color: ink) }
+                break
+            }
             let host = line.reachedHost ?? ""
-            let denied = f["denied"]?.boolValue == true
+            let denied = line.hostOutcome == .refused
             append(host, font: mono, color: ink)
             if denied {
                 append(" ", font: sans, color: ink)
@@ -650,7 +666,9 @@ enum WorkbenchRecordFormatter {
             if let way = f["way"]?.stringValue { items.append(InspectorField(key: "way", value: way)) }
             if let out = f["bytes_out"]?.uint64Value { items.append(InspectorField(key: "↑ out", value: WorkbenchFormat.bytes(out))) }
             if let inc = f["bytes_in"]?.uint64Value { items.append(InspectorField(key: "↓ in", value: WorkbenchFormat.bytes(inc))) }
-            if f["denied"]?.boolValue == true {
+            if case .failed(let why) = line.hostOutcome {
+                items.append(InspectorField(key: "not reached", value: RecordLineWords.plain(why)))
+            } else if f["denied"]?.boolValue == true {
                 let named = f["rule"]?.stringValue ?? ""
                 let rule = named.isEmpty ? RecordLineWords.plain(f["why"]?.stringValue ?? "") : named
                 items.append(InspectorField(key: "refused", value: rule.isEmpty ? "yes" : "yes · \(rule)", isAlert: true))

@@ -288,8 +288,12 @@ enum WorkbenchFormat {
         switch line.kind {
         case .hostReached:
             let host = line.reachedHost ?? ""
-            let denied = f["denied"]?.boolValue == true
-            return host.isEmpty ? nil : "h|\(host)|\(denied)"
+            let how = switch line.hostOutcome {
+            case .reached: "false"
+            case .refused: "true"
+            case .failed(let why): why
+            }
+            return host.isEmpty ? nil : "h|\(host)|\(how)"
         case .toolCall:
             let tool = f["tool"]?.stringValue ?? ""
             let side = f["side"]?.stringValue ?? ""

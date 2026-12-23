@@ -154,6 +154,8 @@ enum NetworkHostTally {
         let host: String
         var reaches = 0
         var refused = 0
+        /// Connections that neither reached the host nor were refused.
+        var failed = 0
         var bytesOut: UInt64 = 0
         var bytesIn: UInt64 = 0
         /// How many of the connections have no count of their bytes: those Ravine reads say it when they end.
@@ -180,9 +182,10 @@ enum NetworkHostTally {
         for line in lines where line.kind == .hostReached && line.is == .fact {
             guard let host = line.reachedHost else { continue }
             var entry = byHost[host] ?? Entry(host: host)
-            if line.fields["denied"]?.boolValue == true {
-                entry.refused += 1
-            } else {
+            switch line.hostOutcome {
+            case .refused: entry.refused += 1
+            case .failed: entry.failed += 1
+            case .reached:
                 let way = line.fields["way"]?.stringValue
                 if way == "ended" {
                     entry.reaches += 1
@@ -222,8 +225,11 @@ enum NetworkHostTally {
 
     /// What a line says of its connection. One Ravine reads has a line when it begins and one when it ends.
     static func word(_ line: RecordLine) -> String {
-        if line.fields["denied"]?.boolValue == true { return "refused" }
-        return line.fields["way"]?.stringValue == "closed" ? "ended" : "reached"
+        switch line.hostOutcome {
+        case .refused: return "refused"
+        case .failed(let why): return RecordLineWords.plain(why)
+        case .reached: return line.fields["way"]?.stringValue == "closed" ? "ended" : "reached"
+        }
     }
 
     static let inspectorLineLimit = 60
@@ -420,7 +426,7 @@ private struct NetworkHostInspector: View {
     private func inspectorBody(_ entry: NetworkHostTally.Entry) -> some View {
         let columns = NetworkColumns(entry, whole: whole)
         let totalLines = entry.lines.count
-        let connections = entry.reaches + entry.refused
+        let connections = entry.reaches + entry.refused + entry.failed
         let recentLines = NetworkHostTally.recentLines(entry.lines)
 
         VStack(alignment: .leading, spacing: 10) {
@@ -453,7 +459,7 @@ private struct NetworkHostInspector: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(recentLines) { presented in
                     let line = presented.line
-                    let refused = line.fields["denied"]?.boolValue == true
+                    let refused = line.hostOutcome == .refused
                     let out = line.fields["bytes_out"]?.uint64Value ?? 0
                     let inc = line.fields["bytes_in"]?.uint64Value ?? 0
                     let counted = line.fields["bytes_out"] != nil || line.fields["bytes_in"] != nil

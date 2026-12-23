@@ -190,6 +190,23 @@ import Testing
 
     // MARK: Hosts
 
+    /// A host that is down, a name that is nowhere and a program that left are no refusal: the
+    /// computer neither reached the host nor was kept from it.
+    @Test(arguments: ["host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time"])
+    func aConnectionThatFailedIsNotRefused(_ why: String) {
+        func ended(_ seq: UInt64, _ why: String) -> RecordLine {
+            Self.line(seq, ["id": seq, "host": "db.example.com", "address": "203.0.113.9:443", "way": "refused", "why": why, "denied": true])
+        }
+        let entry = NetworkHostTally.of([ended(1, why), ended(2, why), ended(3, "outbound-denied")]).first
+        #expect(entry?.refused == 1 && entry?.reaches == 0 && entry?.lines.count == 3)
+        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(ended(1, why))).hasPrefix("Did not reach db.example.com: "))
+        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(ended(3, "outbound-denied"))) == "db.example.com refused")
+        let profile = StratumProfile(log: RecordLog(lines: [ended(1, why), ended(3, "outbound-denied")]), nowNs: 4_000_000_000)
+        #expect(profile.refusedCount == 1 && profile.hostCount == 0)
+        let seen = BoundarySeenHost.build(lists: nil, lines: [ended(1, why)], allowed: [])
+        #expect(seen.allSatisfy { !$0.summary.contains("refused") && !$0.summary.contains("reached") })
+    }
+
     /// A connection Ravine reads has two lines, which do not both say that a host was reached.
     @Test func theTwoLinesOfAConnectionAreToldApart() {
         func line(_ fields: [String: Any]) -> String { NetworkHostTally.word(Self.line(1, fields.merging(["host": "a.example", "id": 1]) { a, _ in a })) }
