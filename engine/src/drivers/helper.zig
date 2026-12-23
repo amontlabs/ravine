@@ -368,6 +368,8 @@ const SecretCopy = struct {
     len: usize,
     /// The vault held no value of it: it is leased, and not handed to the helper.
     missing: bool,
+    /// Its attach was under way as the job was issued: the lease says whether it was done since.
+    attaching: bool = false,
 };
 
 const NameCopy = struct { id: u64, name: api.ComputerName };
@@ -1220,9 +1222,12 @@ pub const HelperDriver = struct {
         job.snap.names_seq = self.names_seq;
     }
 
+    /// Every secret attached to `computer`, or being attached: an attach issued before this job has its
+    /// turn first, and the engine may not have its result yet.
     fn snapSecrets(self: *HelperDriver, job: *Job, v: EngineView, st: *const core.State, computer: core.ids.ComputerId) SnapError!void {
         var n: usize = 0;
         for (st.attachments.constSlice()) |*a| n += @intFromBool(a.computer == computer);
+        for (st.operations.constSlice()) |*op| n += @intFromBool(attachTo(op, computer) != null);
         const secrets = try self.gpa.alloc(SecretCopy, n);
         job.snap.secrets = secrets;
         var i: usize = 0;
@@ -1230,6 +1235,12 @@ pub const HelperDriver = struct {
             if (a.computer != computer) continue;
             fillSecret(&secrets[i], v, st, a.secret, a.env_var);
             if (secrets[i].missing) _ = self.secrets_missing.fetchAdd(1, .monotonic);
+            i += 1;
+        }
+        for (st.operations.constSlice()) |*op| {
+            const change = attachTo(op, computer) orelse continue;
+            fillSecret(&secrets[i], v, st, change.secret, change.env_var);
+            secrets[i].attaching = true;
             i += 1;
         }
     }
@@ -1601,14 +1612,17 @@ pub const HelperDriver = struct {
         l.policy = policy;
     }
 
-    /// The secrets attached to the computer, as the lease names them.
+    /// The secrets attached to the computer, as the lease names them. One that was being attached is
+    /// attached when the lease of before names it: its attach had its turn, and was not refused. One
+    /// the lease does not name is left to its attach.
     fn leaseSecrets(self: *const HelperDriver, l: *Lease, secrets: []const SecretCopy) error{TooMany}!void {
         _ = self;
-        if (secrets.len > lease_mod.secrets_max) return error.TooMany;
+        const before = l.*;
         l.secrets = @splat(0);
         l.secret_count = 0;
         for (secrets) |*s| {
-            if (l.attaches(s.id)) continue;
+            if (l.attaches(s.id) or (s.attaching and !before.attaches(s.id))) continue;
+            if (l.secret_count == lease_mod.secrets_max) return error.TooMany;
             l.secrets[l.secret_count] = s.id;
             l.secret_count += 1;
         }
@@ -1964,9 +1978,9 @@ pub const HelperDriver = struct {
         // The engine holds the helper's lifeline before the start is done: a narrowing relies on
         // it. A helper that gives none is not started.
         if (!try self.waitLifeline(id, gen)) return self.stopOrGiveUp(client, dir, l, effect, pid);
-        // Every secret attached is handed to it before the start is done.
+        // Every secret the lease attaches is handed to it before the start is done.
         for (job.snap.secrets) |*s| {
-            if (s.missing) continue;
+            if (s.missing or !l.attaches(s.id)) continue;
             switch (try self.askSecret(client, id, s, l.policy.epoch)) {
                 .ok => {},
                 .err, .status, .keyed, .absent, .lost => return self.stopOrGiveUp(client, dir, l, effect, pid),
@@ -4204,13 +4218,18 @@ fn leaseMode(mode: api.NetworkMode) lease_mod.Mode {
 /// Whether `secret` is attached to `computer` in `st`, or being attached to it.
 fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, secret: core.ids.SecretId) bool {
     for (st.attachments.constSlice()) |*a| if (a.computer == computer and a.secret == secret) return true;
-    for (st.operations.constSlice()) |*op| switch (op.work) {
-        .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
-        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
-        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => {},
-        .grant_service, .revoke_service => {},
-    };
+    for (st.operations.constSlice()) |*op| if (attachTo(op, computer)) |change| if (change.secret == secret) return true;
     return false;
+}
+
+/// The attach to `computer` that `op` carries out, or null when it is none.
+fn attachTo(op: *const core.Operation, computer: core.ids.ComputerId) ?*const api.Attach {
+    return switch (op.work) {
+        .attach_secret => |*w| if (w.change.computer == computer) &w.change else null,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => null,
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => null,
+        .grant_service, .revoke_service => null,
+    };
 }
 
 fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.ComputerRow {

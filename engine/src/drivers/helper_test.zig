@@ -5514,3 +5514,77 @@ test "no status is asked while a resume is out, and one is asked once it is answ
     try waitSeen(b.sink, &b.seen, isPaused);
     try testing.expectEqual(api.PauseCause.disk_full, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
 }
+
+/// The outcomes of both rows, whichever comes first.
+fn outcomesOf(b: *Bench, rows: [2]*const EffectRow) ![2]Outcome {
+    var out: [2]?Outcome = @splat(null);
+    const begun = try sys.tryAwakeNs();
+    while (out[0] == null or out[1] == null) {
+        if (try msSince(begun) > patience_ms) return error.TimedOut;
+        while (b.sink.take()) |p| switch (p) {
+            .driver => |d| for (rows, &out) |row, *o| {
+                if (d.effect == row.id) o.* = d.outcome;
+            },
+            .said => {},
+            .observation => |o| b.seen.add(o),
+        };
+        sleepUs(500);
+    }
+    return .{ out[0].?, out[1].? };
+}
+
+test "a secret being attached when a start or a restore is asked is in the computer once both are done, and one that is refused is not" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    const Case = enum { start, start_refused, restore, restore_refused };
+    for (std.enums.values(Case)) |case| {
+        const restores = case == .restore or case == .restore_refused;
+        const refused = case == .start_refused or case == .restore_refused;
+        var b: Bench = undefined;
+        try b.make(.{ .workers = engine_workers });
+        defer b.deinit();
+        var script_buf: sys.PathBuf = undefined;
+        const script = try b.tmp.sub(&script_buf, "ravine-helper");
+        var text_buf: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()});
+        try writeTestFile(b.tmp.path(), "ravine-helper", text, 0o700);
+        b.driver.config.helper_bin = script;
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        // The engine holds no value of it: the attach is refused.
+        if (refused) b.world.n_values = 0;
+        b.sink.setLive(&.{cid(1)});
+        var args_buf: sys.PathBuf = undefined;
+        const args_path = try b.tmp.sub(&args_buf, "args");
+        var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
+        try f.loop();
+        defer f.stop();
+        if (restores) {
+            for ([_]u64{ 4, 5 }) |n| try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(n), .label = null, .trigger = .asked } }));
+            b.computerRow(0).state = .starting;
+            b.computerRow(0).helper_gen = 1;
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        }
+        // `ravine secrets attach` returned, and what comes next is asked at once.
+        const change: api.Attach = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") };
+        const attach: EffectRow = .{ .id = @fromBackingInt(71), .op = @fromBackingInt(71), .effect = .{ .attach_secret = .{ .change = change, .epoch = 2 } } };
+        try b.world.operation(71, .{ .attach_secret = .{ .change = change, .epoch = 2 } });
+        b.driver.driver().issue(&attach, b.sink);
+        const gen: u32 = if (restores) 2 else 1;
+        b.computerRow(0).state = if (restores) .restoring else .starting;
+        b.computerRow(0).helper_gen = gen;
+        if (restores) try b.world.operation(90, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = gen } });
+        const next: EffectRow = .{ .id = @fromBackingInt(90), .op = @fromBackingInt(90), .effect = if (restores)
+            .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = gen } }
+        else
+            .{ .start_computer = .{ .computer = cid(1), .helper_gen = gen, .policy_epoch = 1 } } };
+        b.driver.driver().issue(&next, b.sink);
+        const said = try outcomesOf(&b, .{ &attach, &next });
+        try testing.expectEqual(if (refused) failed else ok, said[0]);
+        try testing.expectEqual(ok, said[1]);
+        try testing.expect(f.isUp());
+        try testing.expectEqual(!refused, (try b.leaseOf(1)).attaches(9));
+        // A restore's was handed to the helper of before too.
+        const handed: usize = if (refused) 0 else if (restores) 2 else 1;
+        try testing.expectEqual(handed, f.asked(.attach_secret));
+    }
+}
