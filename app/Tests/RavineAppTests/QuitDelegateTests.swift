@@ -107,4 +107,21 @@ import Testing
         try await waitUntil("AppKit is answered") { app.appKit.replies.count == 2 }
         #expect(app.appKit.replies == [false, true])
     }
+
+    /// AppKit refuses Stop Computers and Quit while a Save panel is up. A later quit, from the Dock,
+    /// has no override: it does as the person set, here to leave the computers running.
+    @Test func aQuitAppKitRefusedIsForgotten() async throws {
+        let app = App()
+        try await app.start(settingUp: false)
+        let before = QuitBehavior.load()
+        QuitBehavior.keepRunning.save()
+        defer { before.save() }
+        app.appKit.refuses = true
+        app.delegate.requestQuit(override: .stopComputers)
+        app.appKit.refuses = false
+        _ = app.delegate.applicationShouldTerminate(NSApplication.shared)
+        try await waitUntil("AppKit is answered") { !app.appKit.replies.isEmpty }
+        #expect(app.appKit.replies == [true])
+        #expect(app.engine.currentState.computers.map(\.state) == [.running])
+    }
 }

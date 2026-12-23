@@ -100,10 +100,13 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
-    /// Triggers termination with a one-off override (`nil` follows the saved `QuitBehavior`).
+    /// Triggers termination with a one-off override (`nil` follows the saved `QuitBehavior`). AppKit
+    /// may refuse it without asking the delegate, as while a Save panel is up: the override is of this
+    /// quit alone, never of a later one.
     func requestQuit(override behavior: QuitBehavior? = nil) {
         quitOverride = behavior
         quitSurface.terminate()
+        quitOverride = nil
     }
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
