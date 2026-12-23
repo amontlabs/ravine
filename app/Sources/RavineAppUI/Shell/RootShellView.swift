@@ -1613,6 +1613,25 @@ private struct WaitingAsksMoreRow: View {
 
 // MARK: - Engine wait
 
+/// Why there is no state of an engine to show yet.
+enum EngineWait: Equatable {
+    /// This Mac's engine is slow to start.
+    case starting
+    /// This Mac's engine does not run.
+    case notRunning
+    /// The server does not answer. Starting an engine on this Mac would change nothing.
+    case outOfReach(String)
+    case failed(String)
+
+    static func of(_ error: RavineError?, on host: HostID) -> EngineWait {
+        if error == .stillStarting { return .starting }
+        switch error {
+        case nil, .failed(.engineUnreachable, _)?: return host.isRemote ? .outOfReach(host.displayName) : .notRunning
+        case let error?: return .failed(error.userMessage)
+        }
+    }
+}
+
 /// The stage before the engine's first state arrives.
 private struct WaitingForEngineView: View {
     let store: RavineStore
@@ -1625,25 +1644,18 @@ private struct WaitingForEngineView: View {
             switch store.connectionState {
             case .disconnected(let error):
                 VStack(spacing: 6) {
-                    if error == .stillStarting {
-                        Text("Ravine's engine is starting.")
-                            .font(.ravine(.title, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                        Text("The first start after an update can take longer. The app connects once it answers.")
-                            .font(.ravine(.body))
-                            .foregroundStyle(palette.ink2)
-                    } else if Self.engineNotRunning(error) {
-                        Text("Ravine is waiting for the engine.")
-                            .font(.ravine(.title, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                        Text("Start \(Text("ravine-engine").font(.ravineMono(.body))) to connect automatically.")
-                            .font(.ravine(.body))
-                            .foregroundStyle(palette.ink2)
-                    } else if let error {
-                        Text(error.userMessage)
-                            .font(.ravine(.title, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .frame(maxWidth: 460)
+                    switch EngineWait.of(error, on: store.host) {
+                    case .starting:
+                        title("Ravine's engine is starting.")
+                        detail(Text("The first start after an update can take longer. The app connects once it answers."))
+                    case .notRunning:
+                        title("Ravine is waiting for the engine.")
+                        detail(Text("Start \(Text("ravine-engine").font(.ravineMono(.body))) to connect automatically."))
+                    case .outOfReach(let server):
+                        title("\(server) is out of reach.")
+                        detail(Text("Ravine tries again on its own."))
+                    case .failed(let why):
+                        title(why).frame(maxWidth: 460)
                     }
                 }
                 .multilineTextAlignment(.center)
@@ -1664,9 +1676,15 @@ private struct WaitingForEngineView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private static func engineNotRunning(_ error: RavineError?) -> Bool {
-        guard let error else { return true }
-        if case .failed(.engineUnreachable, _) = error { return true }
-        return false
+    private func title(_ words: String) -> some View {
+        Text(verbatim: words)
+            .font(.ravine(.title, weight: .semibold))
+            .foregroundStyle(palette.ink)
+    }
+
+    private func detail(_ words: Text) -> some View {
+        words
+            .font(.ravine(.body))
+            .foregroundStyle(palette.ink2)
     }
 }

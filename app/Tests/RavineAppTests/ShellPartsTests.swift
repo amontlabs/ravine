@@ -48,6 +48,18 @@ import Testing
         await h.stop()
     }
 
+    /// A server that is off is named, and nobody is told to start this Mac's engine for it.
+    @Test func aServerOutOfReachIsNamed() {
+        let unreachable = RavineError.failed(.engineUnreachable, message: "")
+        for error in [nil, unreachable] {
+            #expect(EngineWait.of(error, on: .remote("devbox")) == .outOfReach("devbox"))
+            #expect(EngineWait.of(error, on: .local) == .notRunning)
+        }
+        #expect(EngineWait.of(.stillStarting, on: .local) == .starting)
+        let other = RavineError.failed(.logDamaged, message: "")
+        #expect(EngineWait.of(other, on: .remote("devbox")) == .failed(other.userMessage))
+    }
+
     /// What Jump to lists and picks for what is typed in the live workspace of `web`.
     @Test func jumpToPicksWhatIsTyped() {
         func row(_ title: String, _ section: JumpItem.Section, _ detail: String? = nil) -> JumpItem {
