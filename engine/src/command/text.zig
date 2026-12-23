@@ -640,15 +640,12 @@ pub fn nestsTooDeep(raw: []const u8) bool {
             if (escaped) escaped = false else if (b == '\\') escaped = true else if (b == '"') in_string = false;
             continue;
         }
-        switch (b) {
-            '"' => in_string = true,
-            '[', '{' => {
-                depth += 1;
-                if (depth > nesting_max) return true;
-            },
-            ']', '}' => depth -|= 1,
-            else => {},
-        }
+        if (b == '"') {
+            in_string = true;
+        } else if (b == '[' or b == '{') {
+            depth += 1;
+            if (depth > nesting_max) return true;
+        } else if (b == ']' or b == '}') depth -|= 1;
     }
     return false;
 }

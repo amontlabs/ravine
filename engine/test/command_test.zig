@@ -7160,7 +7160,11 @@ test "every held request is answered with the line and the revision list-asks pr
         defer gpa.destroy(view);
         break :gen view.computers.items[0].helper_gen;
     };
-    for ([_]u8{ 0xab, 0xcd, 0xef }, [_][]const u8{ "a.example", "b.example", "c.example" }) |byte, host| {
+    // As many as one computer shows at once, of three.
+    const held = @min(3, engine.core.limits.ask_lines_per_computer);
+    const bytes = [_]u8{ 0xab, 0xcd, 0xef };
+    const hosts = [_][]const u8{ "a.example", "b.example", "c.example" };
+    for (bytes[0..held], hosts[0..held]) |byte, host| {
         const asked: [32]u8 = @splat(byte);
         try e.mock.observe(.{ .held = .{
             .computer = @fromBackingInt(1),
@@ -7182,7 +7186,7 @@ test "every held request is answered with the line and the revision list-asks pr
         const ran = try runIn(data, &.{ "network", "list-asks", "--json" }, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        if ((try jsonLines(arena, try arena.dupe(u8, ran.out)))[0].get("rows").?.array.items.len == 3) break;
+        if ((try jsonLines(arena, try arena.dupe(u8, ran.out)))[0].get("rows").?.array.items.len == held) break;
         if ((try sys.tryAwakeNs()) - t0 > 10 * std.time.ns_per_s) return error.Timeout;
         sys.sleepMs(5);
     }
