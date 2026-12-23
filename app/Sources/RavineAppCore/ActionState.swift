@@ -123,7 +123,8 @@ public enum GhostIntent: Equatable, Sendable {
     case grantService(port: UInt16, name: String)
     case revokeService(port: UInt16)
     case addServiceRule(Rule)
-    case removeServiceRule(id: String)
+    /// `host` is the host the rule let through whole, when it did: the engine drops such a rule at the call.
+    case removeServiceRule(id: String, host: String? = nil)
 }
 
 /// An action the store sent and that has not ended. The state shown never changes for it: only

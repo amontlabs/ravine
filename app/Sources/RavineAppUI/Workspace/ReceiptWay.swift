@@ -70,6 +70,14 @@ struct ReceiptWay {
         return way
     }
 
+    /// Whether `start` is on the way to `checkpoint`; nil when the way goes on through a computer that is
+    /// not among those read, one dropped since: only the engine then knows.
+    func isOnTheWay(_ start: UInt64, to checkpoint: UInt64) -> Bool? {
+        let way = way(to: checkpoint)
+        if way.contains(start) { return true }
+        return marks[way.last ?? checkpoint] == nil ? nil : false
+    }
+
     /// The computer's checkpoints a receipt that begins at `start` can end at, oldest first: every
     /// one when it begins with the computer.
     func ends(from start: UInt64?) -> [UInt64] {

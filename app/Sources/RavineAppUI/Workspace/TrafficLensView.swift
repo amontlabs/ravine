@@ -24,6 +24,7 @@ struct TrafficLensView: View {
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectionId: String?
+    @State private var reveal: RowReveal<String>?
     @State private var cache = LastValueCache<SpanLinesKey, TrafficCalls>()
     @Environment(\.palette) private var palette
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
@@ -47,7 +48,7 @@ struct TrafficLensView: View {
 
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)
+                WorkspaceSpanNotices(store: store, span: span, failure: pin, computerId: computerId)
                 // A panel folds the whole record as it is now: shown on the live computer only.
                 if scope.isLive {
                     ExtensionPanelsStrip(store: store, computerId: computerId)
@@ -58,7 +59,7 @@ struct TrafficLensView: View {
                     } else if !cached.hasCalls {
                         if !whole.mayLackLines {
                             centered(
-                                Text("No calls recorded")
+                                Text(LensEmptyText.traffic(filtered: false))
                                     .font(.ravine(.body, weight: .medium))
                                     .foregroundStyle(palette.ink2)
                             )
@@ -72,7 +73,7 @@ struct TrafficLensView: View {
                     } else if filteredConversations.isEmpty {
                         centered(
                             VStack(spacing: 8) {
-                                Text("No calls recorded")
+                                Text(LensEmptyText.traffic(filtered: true))
                                     .font(.ravine(.body, weight: .medium))
                                     .foregroundStyle(palette.ink2)
                                 if !effectiveFilter.isEmpty {
@@ -87,6 +88,7 @@ struct TrafficLensView: View {
                             store: store,
                             conversations: filteredConversations,
                             selectionId: selectedRequest?.id,
+                            reveal: reveal,
                             whole: whole,
                             onSelect: { selectionId = $0 },
                             onDoubleClick: { id in
@@ -125,7 +127,7 @@ struct TrafficLensView: View {
         }
         .onChange(of: selectedLineRequest, initial: true) { _, line in
             guard let line, let request = TrafficConversation.request(holding: line, in: allConversations) else { return }
-            selectionId = request.id
+            show(request.id, among: filteredConversations)
         }
         .onChange(of: stepEvent) { _, event in
             guard let event else { return }
@@ -133,16 +135,22 @@ struct TrafficLensView: View {
             guard !flat.isEmpty else { return }
             switch event.action {
             case .newest:
-                selectionId = flat[0].id
+                show(flat[0].id, among: filteredConversations)
             case .step(let delta):
                 let cur = selectedRequest.flatMap { sel in flat.firstIndex { $0.id == sel.id } } ?? 0
                 let next = min(max(cur + delta, 0), flat.count - 1)
-                selectionId = flat[next].id
+                show(flat[next].id, among: filteredConversations)
             }
         }
         .onChange(of: selectionSpan, initial: true) { _, nextSpan in
             onSelectionSpanChange?(nextSpan)
         }
+    }
+
+    /// Selects a request and brings its row into view.
+    private func show(_ id: String, among conversations: [TrafficConversation]) {
+        selectionId = id
+        reveal = RowReveal(id, among: conversations.flatMap { [$0.id] + $0.requests.map(\.id) })
     }
 
     private func resolveSelected(in conversations: [TrafficConversation]) -> TrafficRequestEntry? {
@@ -422,11 +430,31 @@ struct TrafficCallKey: Hashable {
     var text: String { connection.map { "\($0.number)·\(request)" } ?? request }
 }
 
+/// Tells apart the calls one request carries: a WebSocket is one request, and its program sends call after
+/// call over it. What it asks once the reply before told its counts, its end or its failure begins the
+/// next, as the engine's panels count them (`engine/src/panels/eval.zig`).
+struct TrafficCallTurns {
+    private var replied: Set<TrafficCallKey> = []
+
+    /// Whether `line` of the call `key`, which comes after the others read, begins another.
+    mutating func begins(_ line: RecordLine, _ key: TrafficCallKey) -> Bool {
+        guard let fact = line.fields["fact"]?.stringValue else { return false }
+        switch line.fields["side"]?.stringValue {
+        case "request": return replied.remove(key) != nil
+        case "reply":
+            if ["tokens.", "stop=", "failure="].contains(where: fact.hasPrefix) { replied.insert(key) }
+            return false
+        default: return false
+        }
+    }
+}
+
 /// One request within a conversation (`model_call` request/reply pair + its `tool_call` lines).
 struct TrafficRequestEntry: Identifiable {
     let id: String
     let computerScope: RecordScope
     let conversation: String
+    /// `7·2`, and `7·2·3` for the third call of a request that carries several.
     let requestText: String
     var reqLine: PresentedRecordLine?
     var repLine: PresentedRecordLine?
@@ -443,6 +471,27 @@ struct TrafficRequestEntry: Identifiable {
     /// What stands out of how the request or the reply was read, in the words of the Record lens: that
     /// Ravine could not read all of it, before that two readers can read it differently.
     var unread: String? = nil
+
+    /// `reply 200`, `reply` of one whose status is not known, or that no line of it is there.
+    var replyText: String { repLine == nil ? "no reply line" : status.map { "reply \($0)" } ?? "reply" }
+
+    var toolCallsText: String { "\(toolRequestCount) tool call\(toolRequestCount == 1 ? "" : "s")" }
+
+    /// Its tokens and how long it took, as far as they are known.
+    var metric: String {
+        [
+            tokensIn.map { "\(WorkbenchFormat.tokens($0)) in" }, tokensOut.map { "\(WorkbenchFormat.tokens($0)) out" },
+            repLine.flatMap { $0.line.fields["ms"]?.uint64Value ?? $0.line.fields["duration_ms"]?.uint64Value }.map(WorkbenchFormat.durationMs),
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Its row as VoiceOver reads it: all the row shows.
+    var spokenText: String {
+        [
+            "Request \(requestText)", reqLine.map { WorkbenchFormat.clock(ns: $0.line.timeNs) }, replyText, unread, toolCallsText,
+            metric.isEmpty ? nil : metric,
+        ].compactMap { $0 }.joined(separator: ", ")
+    }
 }
 
 /// One conversation segment in the Traffic lens, holding its requests newest-first.
@@ -485,6 +534,7 @@ struct TrafficConversation: Identifiable {
         let lines = lines.filter { $0.is == .fact }
         var conversations: [TrafficCallKey: String] = [:]
         var statuses: [TrafficCallKey: String] = [:]
+        var replies: [TrafficCallKey: RecordLine] = [:]
         var hosts: [TrafficCallKey.Connection: String] = [:]
         for line in lines {
             switch line.kind {
@@ -495,6 +545,8 @@ struct TrafficConversation: Identifiable {
             case .reply:
                 if let key = TrafficCallKey(line, in: runs), let status = line.fields["status"] {
                     statuses[key] = WorkspaceRecordText.scalar(status)
+                    // The reply to a request for a WebSocket opens it, and answers none of its calls.
+                    if statuses[key] != "101" { replies[key] = line }
                 }
                 fallthrough
             case .hostReached, .request:
@@ -507,9 +559,16 @@ struct TrafficConversation: Identifiable {
 
         var requests: [TrafficRequestEntry] = []
         var indexByCall: [TrafficCallKey: Int] = [:]
+        var turns = TrafficCallTurns()
+        var turnsOfCall: [TrafficCallKey: Int] = [:]
         for (order, line) in lines.enumerated() where line.kind == .modelCall || line.kind == .toolCall {
             let f = line.fields
             let key = TrafficCallKey(line, in: runs)
+            if let key, turns.begins(line, key) {
+                indexByCall[key] = nil
+                turnsOfCall[key, default: 1] += 1
+            }
+            let turn = key.flatMap { turnsOfCall[$0] }
             let at: Int
             if let known = key.flatMap({ indexByCall[$0] }) {
                 at = known
@@ -519,7 +578,7 @@ struct TrafficConversation: Identifiable {
                 requests.append(TrafficRequestEntry(
                     // Its first line names it: no other call holds that one.
                     id: "\(line.computer)|\(line.seq)",
-                    computerScope: line.computer, conversation: name ?? "—", requestText: key?.text ?? "\(line.seq)",
+                    computerScope: line.computer, conversation: name ?? "—", requestText: (key?.text ?? "\(line.seq)") + (turn.map { "·\($0)" } ?? ""),
                     reqLine: nil, repLine: nil, toolLines: [], toolRequestCount: 0, lines: [], newestOrder: order,
                     provider: key?.connection.flatMap { hosts[$0] },
                     status: key.flatMap { statuses[$0] }))
@@ -554,6 +613,10 @@ struct TrafficConversation: Identifiable {
                 requests[at].repLine = presented
             }
         }
+        // A reply with nothing in it to note has its own line and no other.
+        for (key, at) in indexByCall where requests[at].repLine == nil {
+            requests[at].repLine = replies[key].map(PresentedRecordLine.init)
+        }
 
         var groups: [String: Group] = [:]
         for request in requests.sorted(by: { $0.newestOrder > $1.newestOrder }) {
@@ -579,6 +642,20 @@ struct TrafficConversation: Identifiable {
                 requests: group.requests)
         }
         .sorted { ($0.requests.first?.newestOrder ?? 0) > ($1.requests.first?.newestOrder ?? 0) }
+    }
+
+    /// How many calls `build` makes of `lines`.
+    static func callCount(_ lines: [RecordLine]) -> Int {
+        let runs = HelperRuns(lines)
+        var calls: Set<TrafficCallKey> = []
+        var turns = TrafficCallTurns()
+        var count = 0
+        for line in lines where line.is == .fact && (line.kind == .modelCall || line.kind == .toolCall) {
+            guard let key = TrafficCallKey(line, in: runs) else { count += 1; continue }
+            if calls.insert(key).inserted { count += 1 }
+            if turns.begins(line, key) { count += 1 }
+        }
+        return count
     }
 
     /// The request that holds `line`.
@@ -615,6 +692,7 @@ private struct TrafficConversationList: View {
     let store: RavineStore
     let conversations: [TrafficConversation]
     let selectionId: String?
+    let reveal: RowReveal<String>?
     let whole: SpanWholeness
     let onSelect: (String) -> Void
     let onDoubleClick: (String) -> Void
@@ -622,7 +700,7 @@ private struct TrafficConversationList: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        ScrollView {
+        RevealingList(reveal: reveal) { ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 ForEach(conversations) { conv in
                     Section {
@@ -641,7 +719,7 @@ private struct TrafficConversationList: View {
             }
         }
         .defaultScrollAnchor(.top)
-        .workspaceHardScrollTop()
+        .workspaceHardScrollTop() }
     }
 
     private func conversationHeader(_ conv: TrafficConversation) -> some View {
@@ -679,11 +757,7 @@ private struct TrafficRequestRowView: View {
 
     var body: some View {
         let rq = request.reqLine
-        let rp = request.repLine
-        let metric = [
-            request.tokensIn.map { "\(WorkbenchFormat.tokens($0)) in" }, request.tokensOut.map { "\(WorkbenchFormat.tokens($0)) out" },
-            rp.flatMap { $0.line.fields["ms"]?.uint64Value ?? $0.line.fields["duration_ms"]?.uint64Value }.map(WorkbenchFormat.durationMs),
-        ].compactMap { $0 }.joined(separator: " · ")
+        let metric = request.metric
         HStack(spacing: 0) {
             Color.clear.frame(width: 12)
             HStack(spacing: 4) {
@@ -710,21 +784,15 @@ private struct TrafficRequestRowView: View {
             }
 
             HStack(spacing: 0) {
-                if rp != nil {
-                    Text(verbatim: request.status.map { "reply \($0)" } ?? "reply")
-                        .font(RavineFonts.font(size: 12.5))
-                        .foregroundStyle(palette.ink)
-                } else {
-                    Text("no reply line")
-                        .font(RavineFonts.font(size: 12.5))
-                        .foregroundStyle(palette.ink3)
-                }
+                Text(verbatim: request.replyText)
+                    .font(RavineFonts.font(size: 12.5))
+                    .foregroundStyle(request.repLine == nil ? palette.ink3 : palette.ink)
                 if let unread = request.unread {
                     Text(verbatim: " · \(unread)")
                         .font(RavineFonts.font(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.carmine)
                 }
-                Text(verbatim: " · \(request.toolRequestCount) tool call\(request.toolRequestCount == 1 ? "" : "s")")
+                Text(verbatim: " · \(request.toolCallsText)")
                     .font(RavineFonts.font(size: 12.5))
                     .foregroundStyle(palette.ink3)
             }
@@ -749,7 +817,7 @@ private struct TrafficRequestRowView: View {
         .onTapGesture(count: 1) { onSelect() }
         .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Request \(request.requestText), \(request.toolRequestCount) tool calls\(request.unread.map { ", \($0)" } ?? "")")
+        .accessibilityLabel(request.spokenText)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

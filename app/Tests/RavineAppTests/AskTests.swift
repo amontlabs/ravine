@@ -298,6 +298,26 @@ import Testing
         await h.stop()
     }
 
+    /// A sign-in that comes back to a port is approved once the port is open; the browser is asked after
+    /// that, by an operation no action of the app waits for. That it did not open is said.
+    @Test func aBrowserThatDidNotOpenIsSaid() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        func opens(_ outcome: OperationOutcome) async throws -> [String] {
+            let op = h.engine.locked { h.engine.start(.openLink, computer: c, holds: false) { _, _ in [] } }
+            try await h.converge("asked the browser")
+            h.engine.finish(op, outcome: outcome)
+            try await h.converge("the browser answered")
+            return h.store.toasts.items.map(\.message)
+        }
+        #expect(try await opens(.done).isEmpty)
+        #expect(try await opens(.failed(.outcomeUnknown)).isEmpty)
+        #expect(try await opens(.failed(.driverFailed))
+            == ["The sign-in page did not open in your browser. Start the sign-in again in web."])
+        await h.stop()
+    }
+
     /// History says when a request was held and how it was answered, once each: the copies of a
     /// burst and the line's close are not told.
     @Test func historyTellsAHeldRequestAndItsAnswerOnce() async throws {

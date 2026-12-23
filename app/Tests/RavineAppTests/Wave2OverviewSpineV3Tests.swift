@@ -669,7 +669,6 @@ import Testing
         let filtered = HistoryQueryFilter.filter(
             entries: entries,
             displayKinds: [.network, .secret],
-            categories: [],
             computers: [2],
             query: "github",
             computerName: { names[$0] ?? "" }

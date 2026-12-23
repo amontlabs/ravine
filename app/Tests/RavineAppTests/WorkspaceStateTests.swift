@@ -104,6 +104,55 @@ import Testing
         #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
     }
 
+    /// Two files of a disk can have names that differ only in how an accent is written: each has its own
+    /// row, its own lines, and is selected alone.
+    @Test func filesWhoseNamesReadAlikeAreToldApart() throws {
+        let composed = "/work/caf\u{E9}", decomposed = "/work/cafe\u{301}"
+        #expect(composed == decomposed, "Swift's text calls them equal")
+        let rows = [Self.row(composed), Self.row(decomposed)]
+        #expect(Set(rows.map(\.file)).count == 2)
+        #expect(DiffPaneView.Selection.path(rows[0].file) != .path(rows[1].file))
+        func change(_ seq: UInt64, _ path: String, from old: String? = nil) -> PresentedRecordLine {
+            var fields: [String: Any] = ["op": old == nil ? "write" : "rename", "path": path]
+            fields["old_path"] = old
+            return PresentedRecordLine(Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
+                fields: fields, outside: "disk_tap"))
+        }
+        let byPath = DiffPaneView.byPath([change(1, composed), change(2, decomposed), change(3, decomposed, from: composed)])
+        #expect(byPath[FilePath(composed)]?.map(\.line.seq) == [3, 1])
+        #expect(byPath[FilePath(decomposed)]?.map(\.line.seq) == [3, 2])
+    }
+
+    private static func row(_ path: String) -> DiffRow {
+        Wire.decode(DiffRow.self, ["path": path, "kind": "added", "size_after": 1])
+    }
+
+    /// A filter that hides every row does not make the lens say that there is nothing.
+    @Test func aFilterThatHidesAllSaysSo() {
+        #expect(LensEmptyText.diff(filtered: true) == "No files match" && LensEmptyText.diff(filtered: false) == "No changes on disk")
+        #expect(LensEmptyText.network(filtered: true) == "No hosts match" && LensEmptyText.network(filtered: false) == "No host reached")
+        #expect(LensEmptyText.traffic(filtered: true) == "No calls match" && LensEmptyText.traffic(filtered: false) == "No calls recorded")
+    }
+
+    /// Show in Diff of a file that is not in the diff shows no other in its place.
+    @Test func aFileThatIsNotInTheDiffSelectsNothing() {
+        let rows = [Self.row("/a"), Self.row("/b")]
+        let gap = DiffGapItem(id: "g", text: "1 line missing from the record", time: nil, line: nil)
+        func resolved(_ asked: String, shown: [DiffRow]? = nil, gaps: [DiffGapItem] = []) -> DiffPaneView.Selection? {
+            DiffPaneView.resolve(.path(FilePath(asked)), shown: shown ?? rows, all: rows, gaps: gaps)
+        }
+        #expect(resolved("/new") == nil && resolved("/new", gaps: [gap]) == nil)
+        #expect(resolved("/b", gaps: [gap]) == .path(FilePath("/b")))
+        // One the filter hides is in the diff: the first row shown is selected, as before.
+        #expect(resolved("/b", shown: [rows[0]]) == .path(FilePath("/a")))
+        #expect(DiffPaneView.resolve(nil, shown: rows, all: rows, gaps: [gap]) == .gap("g"))
+        #expect(DiffPaneView.resolve(.gap("gone"), shown: rows, all: rows, gaps: []) == .path(FilePath("/a")))
+        let alike = [Self.row("/caf\u{E9}"), Self.row("/cafe\u{301}")]
+        #expect(DiffPaneView.resolve(.path(alike[1].file), shown: alike, all: alike, gaps: []) == .path(alike[1].file))
+        #expect(DiffRowText.notListed(from: 3, to: 4) == "Not among the changes from #3 to #4.")
+    }
+
     // MARK: Lines on their way
 
     /// Lines can come to the record between its read and the receipt's: the receipt then waits for

@@ -336,9 +336,9 @@ struct MachinedMenuList<Value: Hashable>: View {
 // MARK: - Segmented control with a pending choice
 
 /// A recessed segmented control, such as `closed | limited | open`. The knob sits on what the
-/// engine says (`active`), never on what was asked: a choice that was sent and is not done yet
-/// (`pending`) shows as a dashed ghost knob with a spinner, and the real knob moves only when
-/// the engine confirms it.
+/// engine says (`active`), never on what was asked. A choice that was sent and is not done yet
+/// (`pending`) shows as a dashed ghost knob with a spinner, also on the knob itself: the engine
+/// says a narrower choice at once, before it is in force.
 struct SegmentedGhostControl<Option: Hashable>: View {
     let options: [Option]
     /// What the engine says now.
@@ -356,10 +356,14 @@ struct SegmentedGhostControl<Option: Hashable>: View {
 
     private let padding: CGFloat = 2
 
+    /// Where the knob is, and the dashes and the spinner of a choice under way.
+    var places: (active: Int?, pending: Int?) {
+        (options.firstIndex(of: active), pending.flatMap { options.firstIndex(of: $0) })
+    }
+
     var body: some View {
         let height: CGFloat = compact ? 26 : 30
-        let activeIndex = options.firstIndex(of: active)
-        let pendingIndex = pending.flatMap { p in p == active ? nil : options.firstIndex(of: p) }
+        let (activeIndex, pendingIndex) = places
         HStack(spacing: 0) {
             ForEach(Array(options.enumerated()), id: \.offset) { index, option in
                 segment(option, isActive: index == activeIndex, isPending: index == pendingIndex)

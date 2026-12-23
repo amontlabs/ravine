@@ -2079,13 +2079,14 @@ final class FleetHarness {
         _ checks: [ServerCheckResult?], unsupported: Bool = false, ends: [ServerInstallOutcome] = [.ok], sending: Bool = false, stays: Bool = false,
         detail: String? = nil, reason: ServerInstallReason? = nil, foundVersion: String? = nil,
         recheckAfter: Duration = .milliseconds(10), onTry: @escaping @Sendable () -> Void = {},
+        registered: String? = nil, keeps: String? = nil, onInstall: @escaping @Sendable (_ dataDir: String?) -> Void = { _ in },
         _ body: @MainActor (FleetStore, FakeEngine, _ checks: @Sendable () -> Int, _ installs: @Sendable () -> Int) async throws -> Void
     ) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-older-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let registry = HostRegistry(dataDirectory: folder.path)
-        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux"), nowNs: 1)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", remoteDataDir: registered, arch: "x86_64", os: "Linux"), nowNs: 1)
         let engine = FakeEngine()
         let count = Mutex((checks: 0, installs: 0, installed: false))
         let fleet = FleetStore(
@@ -2109,7 +2110,8 @@ final class FleetHarness {
                 guard let check = checks[min(n, checks.count) - 1] else { throw .failed(.engineUnreachable, message: "") }
                 return check
             },
-            serverInstaller: { _, _, _, _, onProgress throws(RavineError) in
+            serverInstaller: { _, dataDir, _, _, onProgress throws(RavineError) in
+                onInstall(dataDir)
                 onProgress(ServerInstallProgress(phase: .programs, bytesSent: sending ? 1 : 0, bytesTotal: 9))
                 let end = count.withLock { c in
                     c.installs += 1
@@ -2119,7 +2121,7 @@ final class FleetHarness {
                 }
                 return ServerInstallResult(
                     outcome: end, remoteRavinePath: end == .ok ? "/home/me/.local/bin/ravine" : nil, detail: end == .ok ? nil : detail,
-                    reason: end == .ok ? nil : reason, foundVersion: end == .ok ? nil : foundVersion)
+                    reason: end == .ok ? nil : reason, foundVersion: end == .ok ? nil : foundVersion, keptDataDir: keeps)
             },
             localVersion: "0.2.0", recheckAfter: recheckAfter)
         fleet.start()
@@ -2206,14 +2208,21 @@ final class FleetHarness {
         // One that runs this release with another data folder than the one asked for does not run what is
         // asked for: it is installed, and the plan says what changes.
         let elsewhere = ServerCheckResult(
-            outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", serviceActive: true, servesDataDir: false, relation: .same)
+            outcome: .installed, dataDir: "/srv/b", installedVersion: "0.2.0", serviceActive: true, servesDataDir: false,
+            leftDataDir: "/srv/ravine", relation: .same)
         try await updating([elsewhere], ends: [.ok]) { fleet, _, _, installs in
             let before = installs()
             let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: "/srv/b", check: elsewhere)
             #expect(stage == .live(serverName: "gpu-box") && installs() == before + 1)
         }
-        #expect(OnboardingCopy.otherDataFolder(elsewhere, hostName: "gpu-box")?.contains("After this it uses /srv/b") == true)
-        #expect(OnboardingCopy.otherDataFolder(older, hostName: "gpu-box") == nil)
+        // It is not said to be updated in place, as its computers are then no longer listed.
+        #expect(OnboardingCopy.updatePlan(elsewhere, hostName: "gpu-box", version: "0.2.0") == [
+            "The engine on gpu-box uses /srv/ravine. After this it uses /srv/b, "
+                + "and the computers in /srv/ravine stay on disk but are no longer listed."
+        ])
+        #expect(OnboardingCopy.updatePlan(older, hostName: "gpu-box", version: "0.2.0") == [
+            "Updates gpu-box to 0.2.0 in place. Running computers stay up."
+        ])
 
         // A server whose `ravine` no connection can start is not added: it could never connect.
         let spaced = ServerCheckResult(
@@ -2245,6 +2254,51 @@ final class FleetHarness {
             #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
                 == .serverNewer(newer))
             #expect(installs() == 0 && fleet.remoteHosts.map(\.name) == ["devbox"])
+        }
+    }
+
+    /// A server whose engine has a data folder of its own keeps it unless another is asked for: it is
+    /// installed for, registered and said.
+    @Test func aServerKeepsTheDataFolderItsServiceHas() async throws {
+        let asked = Mutex<[String?]>([])
+        let note: @Sendable (String?) -> Void = { dir in asked.withLock { $0.append(dir) } }
+        func folder(of name: String, in fleet: FleetStore) -> String? { fleet.remoteHosts.first { $0.name == name }?.remoteDataDir }
+        let older = ServerCheckResult(
+            outcome: .olderInstalled, dataDir: "/srv/ravine", installedVersion: "0.1.4", serviceActive: true, keptDataDir: "/srv/ravine", relation: .older)
+        let same = ServerCheckResult(
+            outcome: .installed, dataDir: "/srv/ravine", installedVersion: "0.2.0", serviceActive: true, keptDataDir: "/srv/ravine", relation: .same)
+
+        // Added as it is, by each of the ways that install nothing.
+        try await updating([same], keeps: "/srv/ravine", onInstall: note) { fleet, _, _, installs in
+            #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .planInstalled(same))
+            #expect(await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: same) == .live(serverName: "gpu-box"))
+            #expect(await fleet.installAndAddServer(name: "gpu-two", target: "me@gpu-two", remoteDataDir: nil, check: older) == .live(serverName: "gpu-two"))
+            try await fleet.addAlreadyInstalledServer(name: "gpu-three", target: "me@gpu-three", remoteDataDir: nil, check: same)
+            for name in ["gpu-box", "gpu-two", "gpu-three"] { #expect(folder(of: name, in: fleet) == "/srv/ravine", "\(name)") }
+            #expect(installs() == 0)
+        }
+        // Updated, for the folder it keeps. The default one stays unnamed.
+        for (kept, registered) in [("/srv/ravine", "/srv/ravine"), ("", nil)] as [(String, String?)] {
+            asked.withLock { $0 = [] }
+            try await updating([older], recheckAfter: .seconds(60), keeps: kept, onInstall: note) { fleet, _, _, _ in
+                let stage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: older)
+                #expect(stage == .live(serverName: "gpu-box") && folder(of: "gpu-box", in: fleet) == registered)
+            }
+            #expect(asked.withLock { !$0.isEmpty && $0.allSatisfy { $0 == nil } })
+        }
+        #expect(OnboardingCopy.dataFolder(same, hostName: "gpu-box") == "Its data is in /srv/ravine, as before.")
+        #expect(OnboardingCopy.updatePlan(older, hostName: "gpu-box", version: "0.2.0").last == "Its data is in /srv/ravine, as before.")
+
+        // An update nobody asked for moves nothing: another Mac gave the service another folder since.
+        for (serves, given) in [(false, nil), (true, "/srv/old")] as [(Bool, String?)] {
+            asked.withLock { $0 = [] }
+            let found = ServerCheckResult(
+                outcome: .olderInstalled, dataDir: "/srv/old", installedVersion: "0.1.4", serviceActive: true, servesDataDir: serves,
+                leftDataDir: serves ? nil : "/srv/ravine", relation: .older)
+            try await updating([found], registered: "/srv/old", onInstall: note) { fleet, _, _, installs in
+                try await waitUntil("devbox is updated") { installs() == 1 && fleet.serverUpdateState[devbox] == .same }
+            }
+            #expect(asked.withLock { $0 } == [given])
         }
     }
 

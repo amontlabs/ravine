@@ -215,7 +215,19 @@ public enum HistoryBuilder {
         var secretNames: [UInt64: String] = [:]
         var modes: [UInt64: NetworkMode] = [:]
         var states: [UInt64: ComputerState] = [:]
-        var portComputers: [UInt64: (computer: UInt64, guestPort: UInt16)] = [:]
+        var ports: [UInt64: Port] = [:]
+
+        /// The yes each line of an ask was given last, until a request is held on it again or it ends.
+        var yeses: [UInt32: (computer: UInt64, answer: AskAction)] = [:]
+        /// The lines of asks told held: no other line gets the number of one, on any computer.
+        var heldLines: Set<UInt32> = []
+
+        /// A port asked for. `isOpen` is nil when events are missing since.
+        struct Port {
+            let computer: UInt64
+            let guestPort: UInt16
+            var isOpen: Bool?
+        }
 
         init(projection: RavineProjection?, names: [UInt64: String], host: HostID) {
             self.projection = projection
@@ -228,6 +240,19 @@ public enum HistoryBuilder {
         mutating func forget(except keep: Set<UInt64>) {
             states = states.filter { keep.contains($0.key) }
             modes = modes.filter { keep.contains($0.key) }
+            // A request may have been held in between.
+            yeses = yeses.filter { keep.contains($0.value.computer) }
+            for (id, port) in ports where port.isOpen == false && !keep.contains(port.computer) { ports[id]!.isOpen = nil }
+        }
+
+        /// The yes the Deny of `row` takes back, noting what `row` says of its line. To use up a yes that no
+        /// request came for, the engine puts a Deny in the line of its own; it takes no second answer of
+        /// yours on one line unless a request was held on it in between.
+        private mutating func takenBack(by row: AskLineRow) -> AskAction? {
+            let yes = yeses.removeValue(forKey: row.line)?.answer
+            guard row.status == .answered, let answer = row.answer else { return nil }
+            if answer == .allowOnce || answer == .allowAndAdd { yeses[row.line] = (row.computer, answer) }
+            return answer == .deny ? yes : nil
         }
 
         func name(_ c: UInt64) -> String { names[c] ?? "computer #\(c)" }
@@ -343,13 +368,22 @@ public enum HistoryBuilder {
                 case .expired, .cancelled: return nil
                 }
             case .portOpening(let row):
-                portComputers[row.id] = (row.computer, row.guestPort)
-                if row.kind == .preview { return make(.boundary, row.computer, "Opened the preview of \(name(row.computer))") }
-                return make(.boundary, row.computer, "Opened port \(row.guestPort) of \(name(row.computer))")
+                // Only asked for: another program can hold the port.
+                ports[row.id] = Port(computer: row.computer, guestPort: row.guestPort, isOpen: false)
+                return nil
+            case .portState(let p, let state, _):
+                guard state == .open, let port = ports[p], port.isOpen != true else { return nil }
+                ports[p]!.isOpen = true
+                let what = port.guestPort == 0 ? "the preview" : "port \(port.guestPort)"
+                return make(.boundary, port.computer, "Opened \(what) of \(name(port.computer))")
             case .portClosed(let p, let computer):
-                guard let port = portComputers[p] else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
-                if port.guestPort == 0 { return make(.boundary, port.computer, "Closed the preview of \(name(port.computer))") }
-                return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
+                guard let port = ports.removeValue(forKey: p) else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
+                if port.isOpen == false {
+                    let what = port.guestPort == 0 ? "The preview" : "Port \(port.guestPort)"
+                    return make(.boundary, port.computer, "\(what) of \(name(port.computer)) did not open")
+                }
+                let what = port.guestPort == 0 ? "the preview" : "port \(port.guestPort)"
+                return make(.boundary, port.computer, "Closed \(what) of \(name(port.computer))")
             case .serviceGranted(let c, let grant):
                 let still = projection?.computer(c)?.services.contains(grant) ?? false
                 return make(
@@ -370,33 +404,35 @@ public enum HistoryBuilder {
             case .askUnlisted(let c, let on):
                 return make(.boundary, c, on ? "Turned asking on unlisted hosts on for \(name(c))" : "Turned asking on unlisted hosts off for \(name(c))")
             case .askLine(let row) where row.isServiceCall:
+                let takenBack = takenBack(by: row)
                 switch row.status {
-                case .held where row.copies == 1:
+                case .held where heldLines.insert(row.line).inserted:
                     return make(.boundary, row.computer, "Held a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
-                    return make(.boundary, row.computer, "\(answer.title) for a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer))")
+                    return make(.boundary, row.computer, "\(takenBack.map { "Took back \($0.title)" } ?? answer.title) for a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }
             case .askLine(let row):
-                // A line is told once when it is first held and once when it is answered; the
-                // copies a burst adds and the steps between are not.
+                let takenBack = takenBack(by: row)
+                // A line is told once when it is first held, with all the copies that came by then, and
+                // once when it is answered; the copies that come later and the steps between are not.
                 switch row.status {
-                case .held where row.copies == 1:
+                case .held where heldLines.insert(row.line).inserted:
                     return make(.boundary, row.computer, "Held a request to \(row.destination) on \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
                     // An answer that adds a rule is about the host, whatever port was asked for.
-                    let place = switch answer {
+                    let place = switch takenBack ?? answer {
                     case .allowAndAdd, .alwaysDeny: row.host
                     case .allowOnce, .deny: row.destination
                     }
-                    return make(.boundary, row.computer, "\(answer.title) for \(place) on \(name(row.computer))")
+                    return make(.boundary, row.computer, "\(takenBack.map { "Took back \($0.title)" } ?? answer.title) for \(place) on \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }
-            case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
+            case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested,
                  .operationStarted, .operationFinished, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
                  .listenersChanged:
                 return nil
@@ -426,10 +462,12 @@ extension RavineEvent {
             true
         case .linkResolved(_, let outcome, _):
             outcome == .approved || outcome == .denied
+        case .portState(_, let state, _):
+            state == .open
         case .askLine(let row):
-            (row.status == .held && row.copies == 1) || (row.status == .answered && row.answer != nil)
+            row.status == .held || (row.status == .answered && row.answer != nil)
         case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested,
-             .portState, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
+             .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
              .listenersChanged:
             false
         }
