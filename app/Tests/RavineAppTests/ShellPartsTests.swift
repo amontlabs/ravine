@@ -1,4 +1,6 @@
+import AppKit
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -43,6 +45,38 @@ import Testing
         // While it moves without a stop, it takes none.
         for step in 0..<20 { link.drawn(at: step.isMultiple(of: 2) ? 144 : 148, now: at(2_000 + step * 100)) }
         #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
+    }
+
+    /// A recipe that allows ten hosts shows the ten, as the computer made from it allows them all.
+    @Test func newComputerShowsEveryHostARecipeAllows() {
+        func height(_ hosts: Int) -> CGFloat {
+            let names = (0..<hosts).map { "packages-\($0).example.com" }
+            let rows = [RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: names)]
+            return NSHostingView(rootView: RecipeSummaryList(rows: rows).frame(width: 372)).fittingSize.height
+        }
+        #expect(height(5) < height(10) && height(10) < height(12))
+        #expect(height(64) > height(12))
+    }
+
+    /// In a panel no higher than three quarters of the window, a form too tall for it scrolls, and what
+    /// stands under it stays inside the panel. One that fits is as high as it is.
+    @Test func aFormTooTallLeavesItsButtonsInThePanel() async {
+        func footer(form: CGFloat) async -> CGRect {
+            var place = CGRect.zero
+            let panel = HeightCap(cap: 300) {
+                VStack(spacing: 0) {
+                    ScrollsWhenTall { ScrollView { Color.red.frame(height: form) } }
+                    Color.blue.frame(height: 46)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place = $0 }
+                }
+            }
+            let hosted = HostedView(VStack(spacing: 0) { panel; Spacer(minLength: 0) }, width: 400, height: 620)
+            await hosted.settle { place != .zero }
+            hosted.close()
+            return place
+        }
+        #expect(await footer(form: 100) == CGRect(x: 0, y: 100, width: 400, height: 46))
+        #expect(await footer(form: 1_200) == CGRect(x: 0, y: 254, width: 400, height: 46))
     }
 
     /// The name and the mode were sent with the setup: neither can be changed while a recipe is built or

@@ -99,6 +99,20 @@ extension View {
 
 // MARK: - Texts of any length
 
+/// Its one view, a scroll view, as high as what it scrolls and never higher than it is offered: what
+/// stands above and under it in a panel stays in view.
+struct ScrollsWhenTall: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let whole = view.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: proposal.width ?? whole.width, height: min(whole.height, proposal.height ?? .infinity))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 /// A text whose length a program or a file chose: as high as it is up to `maxHeight`, and scrolled
 /// past that, so that all of it can be read and what stands under it stays in reach.
 struct CappedScroll<Content: View>: View {
