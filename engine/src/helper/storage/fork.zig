@@ -241,6 +241,16 @@ pub const log_line_max = 2048;
 /// private key was cut, one when some databases were read as other files are, and one that says at
 /// which step and for what reason when the fork is not made, with nothing in them of the disk's text.
 pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, lines: *std.Io.Writer) Error!void {
+    var job = try begin(store, source, id, tokens, lines);
+    while (!job.isMade()) try job.advance(store);
+}
+
+/// Starts fork `id` as `make` does and clones the disk it comes from. The steps left may run beside the
+/// guest's writes, but beside no other checkpoint or fork: they change the fork's own file alone, and
+/// read of the source only its deltas. A change is copied into the open delta before it lands, so every
+/// entry that reads whole gives its block as it was at the checkpoint, whenever it was added; one that
+/// is being written, or whose batch failed, does not read whole and is passed over.
+pub fn begin(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, lines: *std.Io.Writer) Error!Job {
     var job = Job.start(store, source, id, tokens) catch |err| {
         lines.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
             // The line is cut where the writer's room ends.
@@ -249,10 +259,8 @@ pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []cons
         return err;
     };
     job.log = lines;
-    for (0..std.enums.values(Step).len) |_| {
-        if (job.isMade()) return;
-        try job.advance(store);
-    }
+    try job.advance(store);
+    return job;
 }
 
 /// Removes the forks a crash left half made, and the disks of forks the engine never recorded
@@ -374,6 +382,98 @@ test "a fork of a disk with too many databases says from which file on they were
     job.where.enter(.whole_disk);
     try job.sayFound(&w);
     try testing.expectEqualStrings("fork 9: more than 65536 files start as a SQLite database, its log or its journal does: from inode 70000 on each was read as any other file, and one that held a login or a private key may not open\n", w.buffered());
+}
+
+/// A guest that writes at each read of the storage while it is let: a change that fails now and then
+/// among them, as one on a full volume does.
+const BusyGuest = struct {
+    vtable: StorageIo.VTable,
+    real: *const StorageIo.VTable,
+    sim: *io_mod.SimStorageIo,
+    store: *delta.Store,
+    prng: std.Random.DefaultPrng,
+    writing: bool = false,
+    next_id: u64 = 1,
+    landed: usize = 0,
+    failed: usize = 0,
+
+    /// The storage's calls carry its own state alone.
+    var the: *BusyGuest = undefined;
+
+    fn pread(p: *anyopaque, h: io_mod.Handle, buf: []u8, off: u64) io_mod.Error!usize {
+        const g = the;
+        if (g.writing) {
+            g.writing = false;
+            defer g.writing = true;
+            for (0..3) |_| g.write();
+        }
+        return g.real.pread(p, h, buf, off);
+    }
+
+    fn write(g: *BusyGuest) void {
+        const random = g.prng.random();
+        const blocks = 1 + random.uintLessThan(u64, 24);
+        const first = random.uintLessThan(u64, g.store.disk_blocks - blocks);
+        const id = g.next_id;
+        g.next_id += 1;
+        const fails = random.uintLessThan(u32, 4) == 0;
+        if (fails) g.sim.fault = .{ .at = g.sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .no_space };
+        defer {
+            g.sim.fault = null;
+            g.store.unpause();
+            g.store.forget(id);
+        }
+        g.change(id, first * image.block_size, blocks * image.block_size) catch {
+            g.failed += 1;
+            return;
+        };
+        g.landed += 1;
+    }
+
+    fn change(g: *BusyGuest, id: u64, offset: u64, len: u64) !void {
+        switch (try g.store.submit(id, .write, offset, len)) {
+            .waiting => try g.store.flushBatch(),
+            .released => {},
+            .failed => return error.NotReleased,
+        }
+        const bytes: [24 * image.block_size]u8 = @splat('g');
+        try g.store.land(id, bytes[0..@intCast(len)]);
+    }
+};
+
+test "a fork holds its checkpoint though the guest writes at every read of its deltas" {
+    const blocks = 1024;
+    const disk = try testing.allocator.alloc(u8, blocks * image.block_size);
+    defer testing.allocator.free(disk);
+    for (0..blocks) |b| @memset(disk[b * image.block_size ..][0..image.block_size], @truncate(b % 7 * 31 + b / 256));
+    for (1..9) |seed| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, seed);
+        defer sim.deinit();
+        try sim.writeDurable(chain_mod.disk_name, disk);
+        var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        var guest: BusyGuest = .{ .vtable = store.s.vtable.*, .real = store.s.vtable, .sim = &sim, .store = &store, .prng = .init(seed) };
+        guest.vtable.pread = BusyGuest.pread;
+        BusyGuest.the = &guest;
+        store.s.vtable = &guest.vtable;
+        try store.moment(1);
+        _ = try store.flushDisk();
+        for (0..20) |_| guest.write();
+        // A second delta over the first, still open.
+        try store.moment(2);
+        _ = try store.flushDisk();
+        for (0..20) |_| guest.write();
+        var job = try Job.start(&store, .{ .checkpoint = 1 }, 9, &.{"RAVINETOK-"});
+        try job.advance(&store);
+        const before = guest.landed;
+        guest.writing = true;
+        try job.advance(&store);
+        guest.writing = false;
+        try testing.expect(guest.landed > before + 5 and guest.failed > 0);
+        var tb: [io_mod.name_max]u8 = undefined;
+        try testing.expectEqualSlices(u8, disk, sim.contents(chain_mod.fork_tmp(&tb, 9)).?);
+        try job.abandon(&store);
+    }
 }
 
 test "a fork refused before it starts says why" {
