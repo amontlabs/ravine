@@ -227,6 +227,9 @@
   font: italic 400 24px/1.2 var(--serif);
   letter-spacing: -0.016em;
   color: var(--ink);
+  /* The title of a search holds what was typed, which may be one long word. */
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ws-band-title:focus { outline: none; }
 .ws-band-sub {
@@ -593,6 +596,7 @@
   font-size: 14px;
   color: var(--muted);
 }
+.ws-empty-bar > span { min-width: 0; overflow-wrap: anywhere; }
 
 /* ---- The proposals band's one row: a link to the open proposals on GitHub, drawn as a feature row ---- */
 .ws-prop-row {
