@@ -98,6 +98,22 @@ import Testing
         await h.stop()
     }
 
+    /// A record that cannot be read again goes on: every total over it is then a lower bound, in each lens.
+    @Test func aRecordThatCannotBeReadAgainIsNotWhole() throws {
+        func span(_ window: WorkspaceWindow, error: RavineError?) -> WorkspaceSpan {
+            let log = RecordLog(lines: [Self.line(1, 1, "host_reached", ["host": "a.example"], outside: "boundary")])
+            let state = error.map { LoadState(answer: .failed($0, kept: log)) } ?? LoadState(value: log)
+            return WorkspaceSpan(
+                window: window, lines: [], receiptLines: [], state: state, isCut: false, gapCount: 0, receiptLeftOut: nil,
+                isConnected: true, receiptKey: nil, boundsComputers: [1], boundsProblem: nil)
+        }
+        let damaged = RavineError.failed(.logDamaged, message: "log_damaged")
+        #expect(SpanWholeness(span(.live, error: damaged)).count(3) == "≥3")
+        #expect(SpanWholenessBadge.help(for: SpanWholeness(span(.live, error: damaged))) == "Partial total: the record could not be read again")
+        #expect(SpanWholeness(span(.live, error: nil)).count(3) == "3")
+        #expect(SpanWholeness(span(.seq(after: nil, through: 1), error: damaged)).count(3) == "3", "it ends at a line held")
+    }
+
     /// Verify reads the whole record, however little of it the app holds.
     @Test func verifyingCountsTheLinesOfTheRecord() async throws {
         let (h, c) = try await afterARestore()

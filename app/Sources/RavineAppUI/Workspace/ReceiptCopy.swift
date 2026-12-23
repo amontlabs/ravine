@@ -133,22 +133,27 @@ struct SpanWholeness: Equatable {
     var isCut: Bool = false
     var unreadableCount: Int = 0
     var receiptLeftOut: Int?
+    /// The record goes on and could not be read again: newer lines are missing.
+    var isStale = false
 
-    init(gapCount: Int = 0, isCut: Bool = false, unreadableCount: Int = 0, receiptLeftOut: Int? = nil) {
+    init(gapCount: Int = 0, isCut: Bool = false, unreadableCount: Int = 0, receiptLeftOut: Int? = nil, isStale: Bool = false) {
         self.gapCount = gapCount
         self.isCut = isCut
         self.unreadableCount = unreadableCount
         self.receiptLeftOut = receiptLeftOut
+        self.isStale = isStale
     }
 
     init(_ span: WorkspaceSpan) {
         self.init(
             gapCount: span.gapCount, isCut: span.isCut, unreadableCount: span.unreadable.count,
-            receiptLeftOut: span.receiptLeftOut)
+            receiptLeftOut: span.receiptLeftOut,
+            // A receipt cut by line ends at a line held.
+            isStale: span.staleError != nil && !span.window.bySeq)
     }
 
     /// The span may hold lines its totals do not count.
-    var mayLackLines: Bool { gapCount > 0 || isCut || unreadableCount > 0 || receiptLeftOut != nil }
+    var mayLackLines: Bool { gapCount > 0 || isCut || unreadableCount > 0 || receiptLeftOut != nil || isStale }
 
     /// `≥` before a total that may be short, else nothing.
     func prefix(_ isZero: Bool) -> String { mayLackLines && !isZero ? "≥" : "" }

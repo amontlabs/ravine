@@ -398,7 +398,7 @@ struct DiffPaneView: View {
         let pin = store.feed(computerId).verifyFailure
         LazyVStack(alignment: .leading, spacing: 4) {
             if let span = facts.span {
-                WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)
+                WorkspaceSpanNotices(store: store, span: span, failure: pin, computerId: computerId)
                 if WorkspaceRecordState.blocks(span) {
                     WorkspaceRecordState(store: store, computerId: computerId, span: span)
                         .padding(.horizontal, WorkspaceMetrics.gutter)

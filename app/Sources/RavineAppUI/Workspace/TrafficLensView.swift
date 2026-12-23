@@ -48,7 +48,7 @@ struct TrafficLensView: View {
 
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)
+                WorkspaceSpanNotices(store: store, span: span, failure: pin, computerId: computerId)
                 // A panel folds the whole record as it is now: shown on the live computer only.
                 if scope.isLive {
                     ExtensionPanelsStrip(store: store, computerId: computerId)

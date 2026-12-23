@@ -45,7 +45,7 @@ struct NetworkLensView: View {
             if store.projection?.computer(computerId) != nil {
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        WorkspaceSpanNotices(span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)
+                        WorkspaceSpanNotices(store: store, span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)
                         if WorkspaceRecordState.blocks(span) {
                             WorkspaceRecordState(store: store, computerId: computerId, span: span)
                                 .padding(WorkspaceMetrics.gutter)

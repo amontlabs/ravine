@@ -1098,6 +1098,8 @@ struct WorkspaceSpan {
     let boundsProblem: String?
 
     var isRead: Bool { state?.value != nil }
+    /// Why the record could not be read again: its lines are those of the last read that worked.
+    var staleError: RavineError? { isRead ? state?.error : nil }
     var error: RavineError? { isRead ? nil : state?.error }
     var unsupportedReason: String? { isRead ? nil : state?.unsupportedReason }
 }
@@ -1353,6 +1355,7 @@ enum SpanWholenessBadge: Equatable, Sendable {
                 parts.append(whole.unreadableCount == 1 ? "1 line is unreadable" : "\(whole.unreadableCount) lines are unreadable")
             }
             if whole.receiptLeftOut != nil { parts.append("some receipt facts were left out") }
+            if whole.isStale { parts.append("the record could not be read again") }
             if parts.isEmpty { return "This total may be short" }
             return "Partial total: \(parts.joined(separator: "; "))"
         }
@@ -1380,17 +1383,23 @@ struct SpanWholenessChip: View {
 
 /// Says what may be missing from a span: a gap Ravine recorded, or lines older than those held.
 struct WorkspaceSpanNotices: View {
+    let store: RavineStore
     let span: WorkspaceSpan
     var unreadableReveal: RecordLineID?
     var unreadableAutoExpand: Bool = false
     var failure: VerifyPin?
-    var computerId: UInt64?
+    let computerId: UInt64
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty {
+        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty || span.staleError != nil {
             VStack(spacing: 0) {
+                if let error = span.staleError {
+                    RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
+                        Task { await store.loadRecords(computer: computerId, full: true) }
+                    }
+                }
                 if !span.unreadable.isEmpty {
                     UnreadableLinesNotice(
                         lines: span.unreadable, reveal: unreadableReveal, autoExpand: unreadableAutoExpand,

@@ -898,13 +898,8 @@ struct FlightRecorderView: View {
 
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                if log != nil, let error = span.state?.error {
-                    RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
-                        Task { await store.loadRecords(computer: computerId, full: true) }
-                    }
-                }
                 WorkspaceSpanNotices(
-                    span: span, unreadableReveal: unreadableReveal, unreadableAutoExpand: showingUnreadable,
+                    store: store, span: span, unreadableReveal: unreadableReveal, unreadableAutoExpand: showingUnreadable,
                     failure: failure, computerId: computerId)
                     .frame(maxHeight: showingUnreadable ? .infinity : nil, alignment: .top)
                 ZStack {
@@ -1851,7 +1846,7 @@ struct RecorderModel: Sendable {
 // MARK: Sub-bar
 
 /// The band under the sub-bar when reading the record again failed and the lines kept are from the last read that worked: it says so, gives the error in full, and offers to read again while the engine is connected.
-private struct RecordStaleBand: View {
+struct RecordStaleBand: View {
     let error: RavineError
     /// A read is under way, so Try again waits for it.
     let isReading: Bool
