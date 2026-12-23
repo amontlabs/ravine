@@ -2997,6 +2997,42 @@ const Exchange = struct {
         return out[0..n];
     }
 
+    /// What an ask says of the tools the rules hold a call for: `first`, the one its verdict
+    /// names, then every other kind of `tools` they hold, with commas between, or how many more
+    /// there are when they do not fit. A yes lets all of them go. Two or more are no kind a rule can
+    /// name, so that Always deny denies any tool of the host.
+    fn heldKinds(self: *Exchange, first: []const u8, tools: []const model.DeclaredTool, out: *[rules.tool_kind_max]u8) error{OutOfMemory}![]const u8 {
+        var n = (try self.clearKind(first, out)).len;
+        const first_len = n;
+        var more: usize = 0;
+        var left_out = false;
+        next: for (tools, 0..) |*t, i| {
+            if (std.mem.eql(u8, t.kind(), first)) continue;
+            for (tools[0..i]) |*before| if (std.mem.eql(u8, before.kind(), t.kind())) continue :next;
+            var text: policy.RuleText = undefined;
+            switch (self.toolsNow(tools[i..][0..1], false, &text).v.action) {
+                .hold => {},
+                .allow, .deny => continue,
+            }
+            more += 1;
+            var buf: [rules.tool_kind_max]u8 = undefined;
+            const kind = try self.clearKind(t.kind(), &buf);
+            if (left_out or out.len - n < 2 + kind.len) {
+                left_out = true;
+                continue;
+            }
+            out[n..][0..2].* = ", ".*;
+            @memcpy(out[n + 2 ..][0..kind.len], kind);
+            n += 2 + kind.len;
+        }
+        if (!left_out) return out[0..n];
+        var count_buf: [24]u8 = undefined;
+        const count = std.fmt.bufPrint(&count_buf, " and {d} more", .{more}) catch return out[0..first_len];
+        const at = @min(first_len, out.len - count.len);
+        @memcpy(out[at..][0..count.len], count);
+        return out[0 .. at + count.len];
+    }
+
     /// Marks each tool of `f` whose kind holds a value of a secret of the computer, so that the
     /// answers log keeps it as a tool whose kind could not be read (`Fingerprint.hideTool`).
     fn clearTools(self: *Exchange, f: *hold.Fingerprint) error{OutOfMemory}!void {
@@ -3556,7 +3592,7 @@ const Exchange = struct {
         fp.heldBy(http_rule, null);
         if (tools_hold_now) |*t| {
             var shown_buf: [rules.tool_kind_max]u8 = undefined;
-            const shown = self.clearKind(t.kind orelse "", &shown_buf) catch |err| switch (err) {
+            const shown = self.heldKinds(t.kind orelse "", if (read_tools) |*r| r.tools() else &.{}, &shown_buf) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
             fp.heldBy(t.rule, shown);
@@ -6296,6 +6332,36 @@ test "your yes lets a request with a path longer than is kept go on beside a den
     _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 });
     try testing.expect(std.mem.find(u8, try t.program.message(&pb), "no-later") != null);
     try testing.expect(h.shared.holds.spentYes(seen.key, 1));
+}
+
+test "an ask for a model call names every kind of tool the rules hold it for, since your yes lets them all go" {
+    const hold_any = "{\"id\":\"hold-any\",\"action\":\"hold\",\"host\":\"api.anthropic.com\",\"tool\":\"any\"}";
+    const search = "{\"type\":\"web_search_20250305\",\"name\":\"s\"}";
+    const fetch = "{\"type\":\"web_fetch_20250910\",\"name\":\"f\"}";
+    const third = "{\"type\":\"web_maps_20250522_and_more\",\"name\":\"c\"}";
+    const Case = struct { rules: []const u8, tools: []const u8, want: []const u8 };
+    inline for ([_]Case{
+        .{ .rules = hold_any, .tools = search, .want = "web_search_20250305" },
+        .{ .rules = hold_any, .tools = search ++ "," ++ search, .want = "web_search_20250305" },
+        .{ .rules = hold_any, .tools = search ++ "," ++ fetch, .want = "web_search_20250305, web_fetch_20250910" },
+        .{ .rules = hold_any, .tools = search ++ "," ++ fetch ++ "," ++ third, .want = "web_search_20250305 and 2 more" },
+        // A tool a rule allows is not one it is held for.
+        .{ .rules = allow_search_rule ++ "," ++ hold_fetch_rule, .tools = search ++ "," ++ fetch, .want = "web_fetch_20250910" },
+    }) |k| {
+        const h = try Harness.create(toolPolicy("1", k.rules), FakeDecoders.decoders());
+        defer h.destroy();
+        var seen: HeldSeen = .{};
+        h.shared.hold_events = seen.events();
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(comptime modelCall("{\"model\":\"m\",\"tools\":[" ++ k.tools ++ "],\"messages\":[]}"));
+        try waitParked(h, 1);
+        try testing.expectEqualStrings(k.want, seen.tool_buf[0..seen.tool_len]);
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"tool\":\"" ++ k.want ++ "\"") != null);
+        _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .deny, .version = 1 });
+        _ = try t.program.message(&pb);
+    }
 }
 
 /// The address Ravine's own resolver answers a computer's lookup of `name`, on `port`.
