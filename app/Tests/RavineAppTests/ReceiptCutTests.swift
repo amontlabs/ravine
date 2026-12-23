@@ -3,6 +3,7 @@ import Foundation
 import Testing
 
 @testable import RavineAppCore
+@testable import RavineAppUI
 
 /// The app cuts a receipt from the records it holds as the engine does (`receiptAcross` in
 /// `engine/src/loop/server.zig`): by the lines of the checkpoints taken at its ends, across the
@@ -693,6 +694,31 @@ import Testing
         })
         #expect(Self.cut(ReceiptSpan(from: 2, to: 4), of: 1, logs: [1: unread], origins: [1: .setUp]) == .unknown)
         #expect(Self.cut(ReceiptSpan(from: 2, to: 3), of: 1, logs: [1: unread], origins: [1: .setUp]) != .unknown)
+    }
+
+    /// A report held can be older than the facts let go of: the stretch that stands for them is among
+    /// those left out, so the receipt still says that lines are missing.
+    @MainActor @Test func aReceiptWhoseStartWasLetGoIsCutThoughAnOlderReportIsHeld() throws {
+        var a = Builder(1)
+        a.lines.append(RecordLogBoundsTests.line(1))
+        a.added()
+        a.taken(1)
+        a.taken(2)
+        while a.lines.count < RecordLog.capacity { a.work() }
+        a.taken(3)
+        a.wentBack(2)
+        a.work()
+        a.taken(4)
+        let log = a.log
+        #expect(log.lines.first?.seq == 1 && !log.holds(seq: 3))
+        guard case .cut(let cut) = Self.cut(ReceiptSpan(from: 1, to: 4), of: 1, logs: [1: log], origins: [1: .setUp]) else {
+            Issue.record("not cut")
+            return
+        }
+        let older = try #require(cut.segments.first)
+        #expect(cut.segments.count == 2 && log.lines(in: older).isEmpty)
+        #expect(WorkspaceScoping.isCut(own: nil, window: .seq(after: nil, through: 1), ancestors: [(older, log)]))
+        #expect(log.sinceCheckpoint(forkedAt: nil)?.isCut == false, "every line since #4 is held")
     }
 
     /// The same across a fork: neither the lines held of the computer above nor those that are not are

@@ -31,7 +31,12 @@ struct stls_ctx {
     int server;
     X509 *ca;
     EVP_PKEY *leaf_key;
+    stls_root_finder finder;
 };
+
+// The most certificates of a host given to the finder, and the largest root it can name.
+#define FINDER_CERTS 16
+#define FINDER_ROOT 16384
 
 struct stls_conn {
     SSL *ssl;
@@ -61,7 +66,8 @@ static _Atomic int g_pq_groups = 0;
     SUITES_13_NOTE "; TLS 1.2 suites " SUITES_12 "; groups "
 #define SETTINGS_SUFFIX                                                                                 \
     "; no compression; no renegotiation; no session tickets; no early data; "                           \
-    "the host's certificate checked against one file of roots and for the host's name, partial wildcards refused"
+    "the host's certificate checked against one file of roots, or on a Mac the root of Apple's that macOS "  \
+    "trusts it by, and for the host's name, partial wildcards refused"
 
 const char *stls_library(void) {
 #if defined(OPENSSL_IS_BORINGSSL)
@@ -121,6 +127,75 @@ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *ou
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
+// Whether a check failed only because the host's certificate leads to no root of the file: its issuer is
+// in neither the file nor what the host sent, or the host sent a root the file does not hold.
+static int leads_to_no_root(int why) {
+    return why == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT || why == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
+           why == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN;
+}
+
+// The root the finder names for the certificates under check, or NULL.
+static X509 *find_root(stls_root_finder finder, const char *host, int64_t at, X509 *leaf, STACK_OF(X509) *sent) {
+    unsigned char *certs[FINDER_CERTS];
+    size_t lens[FINDER_CERTS];
+    size_t n = 0;
+    X509 *root = NULL;
+    uint8_t *der = malloc(FINDER_ROOT);
+    int count = sent ? (int)sk_X509_num(sent) : 0;
+    for (int i = -1; i < count && n < FINDER_CERTS; i++) {
+        X509 *cert = i < 0 ? leaf : sk_X509_value(sent, (size_t)i);
+        if (i >= 0 && cert == leaf) continue;
+        certs[n] = NULL;
+        int len = i2d_X509(cert, &certs[n]);
+        if (len <= 0) break;
+        lens[n++] = (size_t)len;
+    }
+    if (der && n > 0) {
+        size_t len = finder(host, at, (const uint8_t *const *)certs, lens, n, der, FINDER_ROOT);
+        const unsigned char *p = der;
+        if (len > 0 && len <= FINDER_ROOT) root = d2i_X509(NULL, &p, (long)len);
+    }
+    for (size_t i = 0; i < n; i++) OPENSSL_free(certs[i]);
+    free(der);
+    return root;
+}
+
+// Checks a host's certificate against the file of roots. When it leads to none of them, the check is
+// made again, with the same parameters, against the one root the finder names.
+static int check_host(stls_ctx *ctx, X509_STORE_CTX *check, const char *host, int64_t at) {
+    if (X509_verify_cert(check) == 1) return 1;
+    if (!ctx->finder || !host || !leads_to_no_root(X509_STORE_CTX_get_error(check))) return 0;
+    X509 *leaf = X509_STORE_CTX_get0_cert(check);
+    STACK_OF(X509) *sent = X509_STORE_CTX_get0_untrusted(check);
+    X509 *root = find_root(ctx->finder, host, at, leaf, sent);
+    if (!root) {
+        ERR_clear_error();
+        return 0;
+    }
+    int passed = 0;
+    X509_STORE *store = X509_STORE_new();
+    X509_STORE_CTX *again = X509_STORE_CTX_new();
+    if (store && again && X509_STORE_add_cert(store, root) == 1 && X509_STORE_CTX_init(again, store, leaf, sent) == 1 &&
+        X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(again), X509_STORE_CTX_get0_param(check)) == 1) {
+        passed = X509_verify_cert(again) == 1;
+        // What is wrong with the certificate once its root is known is the reason to give. A check that
+        // could not be made leaves the first reason.
+        int why = X509_STORE_CTX_get_error(again);
+        if (passed || why != X509_V_OK) X509_STORE_CTX_set_error(check, passed ? X509_V_OK : why);
+    }
+    X509_STORE_CTX_free(again);
+    X509_STORE_free(store);
+    X509_free(root);
+    // The failure of the first check does not stand in for the next one's.
+    if (passed) ERR_clear_error();
+    return passed;
+}
+
+static int check_host_cb(X509_STORE_CTX *check, void *arg) {
+    SSL *ssl = X509_STORE_CTX_get_ex_data(check, SSL_get_ex_data_X509_STORE_CTX_idx());
+    return check_host(arg, check, ssl ? SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) : NULL, 0);
+}
+
 stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *err, size_t err_len) {
     SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
     if (!ctx) {
@@ -178,6 +253,7 @@ stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *e
     }
     out->ctx = ctx;
     out->server = server;
+    if (!server) SSL_CTX_set_cert_verify_callback(ctx, check_host_cb, out);
     return out;
 }
 
@@ -199,6 +275,8 @@ int stls_ctx_set_server_creds(stls_ctx *ctx, const uint8_t *chain, size_t chain_
     ctx->leaf_key = pkey;
     return 1;
 }
+
+void stls_ctx_set_root_finder(stls_ctx *ctx, stls_root_finder finder) { ctx->finder = finder; }
 
 void stls_ctx_free(stls_ctx *ctx) {
     if (!ctx) return;
@@ -248,16 +326,20 @@ stls_conn *stls_server_new(stls_ctx *ctx, int fd, const uint8_t *leaf, size_t le
     return c;
 }
 
-stls_conn *stls_client_new(stls_ctx *ctx, int fd, const char *host, const uint8_t *alpn_wire, size_t alpn_wire_len) {
-    stls_conn *c = conn_new(ctx, fd);
-    if (!c) return NULL;
-    X509_VERIFY_PARAM *param = SSL_get0_param(c->ssl);
+// Makes `param` accept only a certificate for `host`.
+static int hold_to_name(X509_VERIFY_PARAM *param, const char *host) {
     // A certificate with no DNS name is not checked against its common name: the name must be
     // a subject alternative name.
     X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     // The name is checked through the verification parameters, the one call every library of the
     // family has under the same name.
-    int ok = SSL_set_tlsext_host_name(c->ssl, host) == 1 && X509_VERIFY_PARAM_set1_host(param, host, strlen(host)) == 1;
+    return X509_VERIFY_PARAM_set1_host(param, host, strlen(host)) == 1;
+}
+
+stls_conn *stls_client_new(stls_ctx *ctx, int fd, const char *host, const uint8_t *alpn_wire, size_t alpn_wire_len) {
+    stls_conn *c = conn_new(ctx, fd);
+    if (!c) return NULL;
+    int ok = SSL_set_tlsext_host_name(c->ssl, host) == 1 && hold_to_name(SSL_get0_param(c->ssl), host);
     // SSL_set_alpn_protos answers 0 when it worked.
     if (ok && alpn_wire_len > 0) ok = SSL_set_alpn_protos(c->ssl, alpn_wire, (unsigned int)alpn_wire_len) == 0;
     if (!ok) {
@@ -385,3 +467,35 @@ size_t stls_alpn(stls_conn *c, const uint8_t **protocol) {
 const char *stls_server_name(stls_conn *c) { return SSL_get_servername(c->ssl, TLSEXT_NAMETYPE_host_name); }
 
 const char *stls_verify_text(long verify) { return X509_verify_cert_error_string(verify); }
+
+long stls_check_chain(stls_ctx *ctx, const char *host, int64_t at, const uint8_t *const *certs, const size_t *lens, size_t n) {
+    long verdict = -1;
+    X509 *leaf = NULL;
+    STACK_OF(X509) *sent = sk_X509_new_null();
+    X509_STORE_CTX *check = X509_STORE_CTX_new();
+    int ok = sent && check && !ctx->server;
+    for (size_t i = 0; ok && i < n; i++) {
+        const unsigned char *p = certs[i];
+        X509 *cert = d2i_X509(NULL, &p, (long)lens[i]);
+        ok = cert && sk_X509_push(sent, cert) > 0;
+        if (!ok) X509_free(cert);
+        if (ok && i == 0) leaf = cert;
+    }
+    // As the library sets a check up in a handshake.
+    ok = ok && leaf && X509_STORE_CTX_init(check, SSL_CTX_get_cert_store(ctx->ctx), leaf, sent) == 1 &&
+         X509_STORE_CTX_set_default(check, "ssl_server") == 1;
+    if (ok) {
+        X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(check);
+        X509_VERIFY_PARAM_set_auth_level(param, SSL_CTX_get_security_level(ctx->ctx));
+        X509_VERIFY_PARAM_set_time(param, (time_t)at);
+        if (hold_to_name(param, host)) {
+            int passed = check_host(ctx, check, host, at);
+            verdict = X509_STORE_CTX_get_error(check);
+            if (passed != 1 && verdict == X509_V_OK) verdict = X509_V_ERR_UNSPECIFIED;
+        }
+    }
+    X509_STORE_CTX_free(check);
+    sk_X509_pop_free(sent, X509_free);
+    ERR_clear_error();
+    return verdict;
+}

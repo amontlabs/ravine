@@ -61,6 +61,9 @@ import Testing
                 RecordLineID(scope: .computer(computer), seq: seq), in: lines, unreadable: unreadable, isCut: isCut).seq
         }
         #expect(held(412) == 500 && held(501) == 501 && held(900) == 900)
+        #expect(RecorderModel.oldestHeld(
+            RecordLineID(scope: .computer(1), seq: 412), in: [Self.line(3)] + lines, unreadable: [], isCut: true).seq == 500,
+            "a fact older than the lines let go is held")
         #expect(held(2, of: 9) == 5 && held(2, of: 7) == 2, "each computer numbers its own")
         #expect(held(412, isCut: false) == 412)
         let bad = PresentedUnreadableLine(UnreadableRecordLine(seq: 499, after: nil, raw: "{", reason: "cut"), scope: .computer(1))

@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import RavineClient
@@ -106,6 +107,8 @@ final class LoopbackStub: @unchecked Sendable {
     private let page: String
     /// Nothing listens on the computer's port: the proxy closes the tunnel with no byte.
     private let noListener: Bool
+    private let connectStatus: String
+    private let status: String
 
     /// The first line of every request head received, `CONNECT` lines included.
     var heads: [String] { lock.withLock { _heads } }
@@ -119,12 +122,17 @@ final class LoopbackStub: @unchecked Sendable {
 
     struct Failed: Error, CustomStringConvertible { let description: String }
 
+    /// `connectStatus` answers a `CONNECT` the rules let through, which opens a tunnel only when it is
+    /// 200; `status` answers a request they let through.
     init(
-        proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>", noListener: Bool = false
+        proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>", noListener: Bool = false,
+        connectStatus: String = "200 Connection established", status: String = "200 OK"
     ) throws {
         self.proxy = proxy
         self.page = page
         self.noListener = noListener
+        self.connectStatus = connectStatus
+        self.status = status
         let v4 = try Self.listen(v6: false, port: 0)
         // Bound on ::1 too, at the same port: macOS answers a `.localhost` name with ::1 first.
         let port = Self.boundPort(v4)
@@ -229,10 +237,11 @@ final class LoopbackStub: @unchecked Sendable {
                 _ = recv(c, &byte, 1, 0)
                 return
             case .tunnel(let guest):
-                guard write(c, Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8)), !noListener else { return }
+                guard connectStatus.hasPrefix("200 ") else { return end(c, status: connectStatus, body: Data()) }
+                guard write(c, Data("HTTP/1.1 \(connectStatus)\r\n\r\n".utf8)), !noListener else { return }
                 tunnel = guest
             case .page:
-                return end(c, status: "200 OK", body: Data(page.utf8))
+                return end(c, status: status, body: Data(page.utf8))
             case .refused(let status):
                 return end(c, status: status, body: Data())
             }
@@ -574,17 +583,19 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
             if compiles == 1 || compiles == 3 { done(nil) } else { PreviewWindowController.webKitCompile(id, rules, done) }
         }
         window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
-        #expect(window.subtitle.hasPrefix("Not loaded: content rules failed") && compiles == 1)
+        #expect(window.subtitle.hasPrefix("Not loaded: content rules failed") && compiles == 1 && window.showsFailure)
         window.load(url, title: "web")
         try await until("the page is asked for") { !proxy.served.isEmpty }
         #expect(compiles == 2 && window.subtitle.hasPrefix("3000.c7.localhost"))
 
-        // The same for a port opened while the page shows: the next change of the ports mends it.
+        // The same for a port opened while the page shows: the next change of the ports mends it, and the
+        // page is there again.
+        try await until("the page shows") { window.showsPage && !window.showsFailure }
         window.allow([.init(guestPort: 3000, hostPort: port)])
-        #expect(compiles == 3 && window.subtitle.hasPrefix("Not loaded: content rules failed"))
+        #expect(compiles == 3 && window.subtitle.hasPrefix("Not loaded: content rules failed") && window.showsFailure)
         window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 9000, hostPort: 49_154)])
         try await until("the rules are in place") { window.subtitle.hasPrefix("3000.c7.localhost") }
-        #expect(compiles == 4)
+        #expect(compiles == 4 && window.showsPage && !window.showsFailure)
         await cleanUp(window, history: history)
     }
 
@@ -610,5 +621,155 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         let refused = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)
         #expect(PreviewWindowController.notLoaded(refused) == "Not loaded: nothing answers")
         #expect(PreviewWindowController.notLoaded(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))?.hasPrefix("Not loaded: ") == true)
+    }
+
+    // MARK: The preview window
+
+    /// A preview window on `proxy`, started; the caller closes it and removes its web data.
+    func openWindow(proxyPort: UInt16, history: String, path: String = "/") throws -> PreviewWindowController {
+        let port = UInt16(49_152)
+        let controller = PreviewWindowController(
+            target: .init(
+                computer: Self.computer, history: history,
+                url: try #require(URL(string: "http://3000.c7.localhost:\(port)\(path)")), proxy: 1, proxyPort: proxyPort,
+                addresses: [.init(guestPort: 3000, hostPort: port)]),
+            key: nil, title: "dev-box", onClose: {})
+        controller.start()
+        return controller
+    }
+
+    func close(_ controller: PreviewWindowController, history: String) async {
+        controller.closeWindow()
+        try? await WKWebsiteDataStore.remove(forIdentifier: PortPreview.dataStoreID(history: history, computer: Self.computer))
+    }
+
+    /// A page the proxy refuses, or that answers an error with nothing in it, is said in the
+    /// window: neither leaves it blank.
+    @Test(arguments: [("403 Forbidden", "200 OK"), ("200 Connection Established", "502 Bad Gateway")])
+    func aPageThatDoesNotLoadIsSaidInTheWindow(connectStatus: String, status: String) async throws {
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: 49_152]), page: "", connectStatus: connectStatus, status: status)
+        defer { proxy.stop() }
+        let history = Self.history()
+        let controller = try openWindow(proxyPort: proxy.port, history: history)
+        defer { controller.closeWindow() }
+        try await until("the failure") { controller.failure != nil }
+        #expect(controller.showsFailure)
+        #expect(controller.failure?.contains(status.hasPrefix("502") ? "502" : "3000.c7.localhost") == true)
+
+        // Asked again, the page is asked of the proxy again.
+        let asked = proxy.heads.count
+        controller.retry()
+        try await until("a second load") { proxy.heads.count > asked && !controller.isRetrying }
+        #expect(controller.showsFailure)
+        await close(controller, history: history)
+    }
+
+    /// A page that loads shows no failure.
+    @Test func aPageThatLoadsShowsNoFailure() async throws {
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: 49_152]), page: "<!doctype html><body>p</body>")
+        defer { proxy.stop() }
+        let history = Self.history()
+        let controller = try openWindow(proxyPort: proxy.port, history: history)
+        try await until("the page") { controller.showsPage }
+        #expect(controller.failure == nil)
+        #expect(!controller.showsFailure)
+        await close(controller, history: history)
+    }
+
+    /// The window opens over Ravine's main window, not in the middle of whichever screen has the
+    /// keyboard.
+    @Test func theWindowOpensOverTheMainWindow() async throws {
+        let screen = try #require(NSScreen.screens.last).visibleFrame
+        let main = NSWindow(
+            contentRect: NSRect(x: screen.minX + 20, y: screen.minY + 20, width: 1120, height: 800),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        main.isReleasedWhenClosed = false
+        main.alphaValue = 0
+        main.orderFrontRegardless()
+        let previous = RavineMainWindow.current
+        RavineMainWindow.current = main
+        defer {
+            RavineMainWindow.current = previous
+            main.close()
+        }
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: 49_152]))
+        defer { proxy.stop() }
+        let history = Self.history()
+        let controller = try openWindow(proxyPort: proxy.port, history: history)
+        let frame = controller.window.frame
+        #expect(frame == RavineMainWindow.frame(of: frame.size, over: main.frame, in: screen))
+        #expect(screen.contains(frame))
+        await close(controller, history: history)
+    }
+}
+
+/// Where a window that opens over the main one goes.
+@MainActor
+@Suite(.serialized) struct WindowPlacementTests {
+    /// The Settings window comes to the main window's screen each time it opens, and stays where
+    /// its owner puts it while it is open. Seen only on a Mac with two screens.
+    @Test(.enabled(if: NSScreen.screens.count > 1)) func settingsOpenOnTheMainWindowsScreen() throws {
+        let screens = NSScreen.screens
+        func window(on screen: NSScreen) -> NSWindow {
+            let visible = screen.visibleFrame
+            let window = NSWindow(
+                contentRect: NSRect(x: visible.midX - 220, y: visible.midY - 180, width: 440, height: 360),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.orderFrontRegardless()
+            return window
+        }
+        let main = window(on: screens[1])
+        let settings = window(on: screens[0])
+        let previous = RavineMainWindow.current
+        RavineMainWindow.current = main
+        defer {
+            RavineMainWindow.current = previous
+            main.close()
+            settings.close()
+        }
+        settings.contentView?.addSubview(OpensOnMainWindowsScreen.AnchorView())
+        let center = NotificationCenter.default
+        center.post(name: NSWindow.didBecomeKeyNotification, object: settings)
+        #expect(settings.screen == screens[1])
+
+        // Moved by its owner while open, it stays when it gets the keyboard again.
+        settings.setFrameOrigin(screens[0].visibleFrame.origin)
+        center.post(name: NSWindow.didBecomeKeyNotification, object: settings)
+        #expect(settings.screen == screens[0])
+
+        // Closed and opened again while another app has the keyboard, it comes back to the main
+        // window's screen.
+        center.post(name: NSWindow.willCloseNotification, object: settings)
+        center.post(name: NSWindow.didChangeOcclusionStateNotification, object: settings)
+        #expect(settings.screen == screens[1])
+    }
+
+    /// Two screens side by side, the second left of the first and without a menu bar.
+    static let primary = NSRect(x: 0, y: 0, width: 1920, height: 1050)
+    static let left = NSRect(x: -1920, y: 37, width: 1920, height: 1050)
+
+    @Test func itIsCenteredOverTheMainWindow() {
+        let main = NSRect(x: 892, y: 100, width: 1000, height: 900)
+        let frame = RavineMainWindow.frame(of: NSSize(width: 440, height: 368), over: main, in: Self.primary)
+        #expect(frame == NSRect(x: 1172, y: 366, width: 440, height: 368))
+    }
+
+    @Test func itStaysWholeOnTheMainWindowsScreen() {
+        for (main, screen) in [
+            (NSRect(x: 1500, y: 0, width: 420, height: 300), Self.primary),
+            (NSRect(x: -1920, y: 900, width: 420, height: 187), Self.left),
+        ] {
+            let frame = RavineMainWindow.frame(of: NSSize(width: 1100, height: 792), over: main, in: screen)
+            #expect(screen.contains(frame), "\(frame)")
+        }
+    }
+
+    /// A window larger than the screen keeps its title bar and its left edge in reach.
+    @Test func oneLargerThanTheScreenKeepsItsTopLeftInReach() {
+        let frame = RavineMainWindow.frame(of: NSSize(width: 2400, height: 1400), over: Self.primary, in: Self.primary)
+        #expect(frame.minX == Self.primary.minX)
+        #expect(frame.maxY == Self.primary.maxY)
     }
 }

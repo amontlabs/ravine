@@ -218,6 +218,10 @@ pub const mtu = "65520";
 /// How long a TCP connection the stack closed first stays in TIME_WAIT: gVisor's 60 s would hold
 /// a computer's relays long after their connections ended.
 pub const tcp_time_wait = "1s";
+/// The range Ravine's resolver gives placeholder addresses from (`boundary.placeholders.cidr`).
+/// gvproxy refuses it, as an address a proxy or VPN on the Mac answers with, unless it is named: it
+/// then hands its TCP connections to the boundary, which knows which names they stand for.
+pub const placeholders = "198.18.0.0/15";
 
 /// The longest argument list `argvFor` writes, without its closing null.
 pub const argv_max = 32;
@@ -246,8 +250,9 @@ fn decimal(buf: *[10:0]u8, v: u32) [*:0]const u8 {
 
 /// The arguments gvproxy runs with for `policy`: `-closed` for a closed computer, `-sealed`
 /// otherwise, the boundary deciding each host at the hand-off. The link is descriptor 3. A sealed
-/// gvproxy asks names of `config.dns_upstream` (`-closed` implies `none`, so it gets none), takes
-/// no SSH forward (`-ssh-port -1`), and holds at most `config.budget`.
+/// gvproxy asks names of `config.dns_upstream` (`-closed` implies `none`, so it gets none) and hands
+/// over connections to `placeholders` (a closed computer is given none), takes no SSH forward
+/// (`-ssh-port -1`), and holds at most `config.budget`.
 pub fn argvFor(policy: *const Policy, config: *const Config, text: *BudgetText, out: *Argv) ArgvError![*:null]const ?[*:0]const u8 {
     out.* = @splat(null);
     var n: usize = 0;
@@ -265,6 +270,8 @@ pub fn argvFor(policy: *const Policy, config: *const Config, text: *BudgetText, 
             push(out, &n, "-sealed");
             push(out, &n, "-dns-upstream");
             push(out, &n, dns);
+            push(out, &n, "-handoff-placeholders");
+            push(out, &n, placeholders);
         },
     }
     push(out, &n, "-listen-vfkit");
@@ -925,6 +932,7 @@ test "gvproxy's arguments follow the policy, with every flag and this computer's
     try testing.expectEqualStrings("-closed", a[1]);
     try testing.expect(flagValue(a, "-sealed") == null);
     try testing.expect(flagValue(a, "-dns-upstream") == null);
+    try testing.expect(flagValue(a, "-handoff-placeholders") == null);
     try testing.expect(flagValue(a, "-log-file") == null);
     try testing.expectEqualStrings("fd://3", flagValue(a, "-listen-vfkit").?);
     try testing.expectEqualStrings("/h.sock", flagValue(a, "-outbound-handoff").?);
@@ -947,9 +955,10 @@ test "gvproxy's arguments follow the policy, with every flag and this computer's
     try testing.expectEqualStrings("-sealed", b[1]);
     try testing.expect(flagValue(b, "-closed") == null);
     try testing.expectEqualStrings("10.0.0.1:53", flagValue(b, "-dns-upstream").?);
+    try testing.expectEqualStrings(placeholders, flagValue(b, "-handoff-placeholders").?);
     // It is told of no file to log to: its lines go where the helper reads them.
     try testing.expect(flagValue(b, "-log-file") == null);
-    try testing.expectEqual(@as(usize, 24), b.len);
+    try testing.expectEqual(@as(usize, 26), b.len);
     try testing.expect(b.len - 1 <= guard_argv_max);
     // After the mode, every flag is followed by its value.
     try testing.expectEqual(@as(usize, 0), (b.len - 2) % 2);
@@ -1328,7 +1337,7 @@ test "the guard passes gvproxy every argument of the longest list, across real p
     for (want[1..]) |w| try testing.expectEqualStrings(w, lines.next().?);
     try testing.expectEqualStrings("", lines.next().?);
     try testing.expect(lines.next() == null);
-    try testing.expectEqual(@as(usize, 23), want.len - 1);
+    try testing.expectEqual(@as(usize, 25), want.len - 1);
 }
 
 test "hostile: nothing inside reaches a control API or an unopened gateway port under any policy" {

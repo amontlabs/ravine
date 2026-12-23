@@ -49,8 +49,11 @@
 //! bounded by one, and every lookup of a write is a hash or a binary search.
 //!
 //! Paths come from the names of the disk (`names.zig`): read from it once beside the guest's writes
-//! (`NameReader`), then kept up by each transaction before its facts are said. After a transaction
-//! missed every name is let go and read again: until then a path says what it lacks.
+//! (`NameReader`), then kept up by each transaction before its facts are said, so a file made and written
+//! in one is named in both. A name there is no room to keep is looked for on the disk when a path needs it
+//! (`name_search.zig`). After a transaction missed every name is let go and read again: until then a path
+//! says what it lacks. `<orphan INO>` is left then for an inode no directory names, as a file still open
+//! after its last name went.
 //!
 //! The guest's write is held while what it changed is read and said, so each call of the write hook
 //! has a budget of events and one of extent tree blocks (`Limits`), however many transactions the
@@ -63,6 +66,7 @@ const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const jbd2 = @import("jbd2.zig");
 const names_mod = @import("names.zig");
+const name_search = @import("name_search.zig");
 const loose_mod = @import("loose.zig");
 const journal_place = @import("journal_place.zig");
 const io = @import("io.zig");
@@ -747,6 +751,9 @@ pub const Observer = struct {
     /// How long the computer ran since the last commit, or since the first of them landed when that is less.
     loose_age: u64 = 0,
     names: Names = .{},
+    search: name_search.Search = .{},
+    /// The names are still those before the transaction being applied.
+    names_before: bool = false,
     /// Changes with whatever may change what is known of a block.
     version: u64 = 0,
     /// Changes with whatever may change what is read of the log.
@@ -871,6 +878,7 @@ pub const Observer = struct {
         self.owners = try Known.init(gpa, limits.owners);
         self.loose = try loose_mod.Loose.init(gpa, limits.loose);
         self.names = try Names.init(gpa, limits.names, self.geo.inodes_count);
+        self.search = try name_search.Search.init(gpa, self.geo.inodes_count);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
         self.rewritten = try gpa.alloc(?bool, limits.journal_blocks);
         self.txn_inodes = try gpa.alloc(Marks, limits.journal_blocks);
@@ -919,6 +927,7 @@ pub const Observer = struct {
         self.owners.deinit(gpa);
         self.loose.deinit(gpa);
         self.names.deinit(gpa);
+        self.search.deinit(gpa);
         self.logged.deinit(gpa);
         gpa.free(self.meta);
         gpa.free(self.itables);
@@ -1053,6 +1062,7 @@ pub const Observer = struct {
         self.in_call = true;
         self.said = 0;
         self.tree_reads = 0;
+        self.search.left = name_search.reads_max;
     }
 
     pub fn endCall(self: *Observer) void {
@@ -2396,6 +2406,7 @@ pub const Observer = struct {
     /// they are kept up also once the call has said all it may.
     fn tell(self: *Observer, seq: u32, tags: []const jbd2.Tag, marks: []Marks) void {
         self.any_replaced = false;
+        self.names_before = true;
         self.taken_known = false;
         self.grown = .{};
         for (tags, marks) |tag, *m| {
@@ -2409,6 +2420,7 @@ pub const Observer = struct {
         }
         for (tags, marks) |tag, m| self.dirsGone(seq, tag.fs_block, m.dirs_gone);
         self.nameTxn(tags, marks);
+        self.names_before = false;
         // Inodes first: a directory's inode names the blocks its entries are in.
         for (tags, marks) |tag, m| {
             if (!self.geo.within(tag.fs_block, 1)) {
@@ -3035,6 +3047,7 @@ pub const Observer = struct {
     fn forgetNames(self: *Observer) void {
         self.version +%= 1;
         if (!self.names.isEmpty()) self.names.clear();
+        self.search.restart();
         self.names.expect(root_ino);
     }
 
@@ -3106,11 +3119,37 @@ pub const Observer = struct {
         const read = readDir(&self.geo, self.layered(), self.trees(), ino, self.exts, self.tree);
         const refused_now = switch (read) {
             .refused => self.treesSpent(),
-            .blocks, .no_directory => false,
+            .blocks => |b| blk: {
+                self.noteEntries(ino, b.exts);
+                break :blk false;
+            },
+            .no_directory => false,
         };
         if (!refused_now) return self.names.take(ino, read);
         self.names.take(ino, .no_directory);
         self.names.expect(ino);
+    }
+
+    /// Notes where to look for the names of the entries in the blocks the transaction gives directory `dir`,
+    /// for those that have no room.
+    fn noteEntries(self: *Observer, dir: u32, exts: []const ext4.Extent) void {
+        if (!self.names.left_out) return;
+        for (exts) |e| for (0..e.len) |i| {
+            if (self.txn_at.get(e.pblk + i) == null) continue;
+            var data: Block = undefined;
+            self.layered().get(e.pblk + i, &data) catch continue;
+            var it: ext4.Dirents = .{ .block = &data };
+            while (it.next() catch null) |d| self.search.seen(d.ino, dir);
+        };
+    }
+
+    /// What names inode `ino`: the name kept, or, when some had no room, the one the disk holds. It is good
+    /// until the next call.
+    fn nameOf(self: *Observer, ino: u32) ?names_mod.Found {
+        if (self.names.of(ino)) |f| return f;
+        if (!self.names.left_out or !self.known()) return null;
+        if (!self.in_call) self.search.left = name_search.reads_max;
+        return self.search.find(&self.geo, if (self.names_before) .{ .ctx = self, .read = readPrevious } else self.layered(), ino);
     }
 
     /// Directory `ino` as `r` reads its inode, and `trees_of` the blocks that list its own: those
@@ -3137,10 +3176,10 @@ pub const Observer = struct {
     }
 
     /// The path of inode `ino` from the names of the disk as the last transaction left them, built
-    /// from its end in `out` and never longer than it. A name missing on the way to the root gives
-    /// `<orphan INO>` in its place; a path that would not fit, as a loop of directories would
+    /// from its end in `out` and never longer than it. An inode with no name known on the way to the root
+    /// gives `<orphan INO>` in its place; a path that would not fit, as a loop of directories would
     /// not, starts again at the inode it could not name, as `<deep INO>/rest`.
-    pub fn path(self: *const Observer, ino: u32, out: *[path_max]u8) []const u8 {
+    pub fn path(self: *Observer, ino: u32, out: *[path_max]u8) []const u8 {
         // Room kept at the front for the longest mark, `<orphan 4294967295>`.
         const mark_max = 20;
         var at: usize = path_max;
@@ -3154,7 +3193,7 @@ pub const Observer = struct {
                 }
                 return out[at..];
             }
-            const r = self.names.of(cur) orelse return mark(out, at, "orphan", cur);
+            const r = self.nameOf(cur) orelse return mark(out, at, "orphan", cur);
             if (at < mark_max + 1 + r.name.len) return mark(out, at, "deep", cur);
             at -= r.name.len;
             @memcpy(out[at..][0..r.name.len], r.name);
@@ -4275,7 +4314,7 @@ test "a path past 4096 bytes starts again at the inode it cannot name, and a loo
 }
 
 /// What the facts say happened to names, in order: `op path` a line, and `old > new` of a rename.
-fn told(r: *const Rig, obs: *const Observer, out: *std.ArrayList(u8)) ![]const u8 {
+fn told(r: *const Rig, obs: *Observer, out: *std.ArrayList(u8)) ![]const u8 {
     const gpa = testing.allocator;
     out.clearRetainingCapacity();
     var buf: [path_max]u8 = undefined;
@@ -6517,6 +6556,141 @@ test "after a transaction of the log is broken, what the kernel commits next is 
         r.feed(&obs, &.{});
         try r.readNames(&obs);
         r.rec.events.clearRetainingCapacity();
+    }
+}
+
+/// The path said of each fact, as the record says it while the fact is given.
+const PathSink = struct {
+    obs: ?*Observer = null,
+    text: std.ArrayList(u8) = .empty,
+
+    fn emit(ctx: *anyopaque, e: Event) void {
+        const self: *PathSink = @ptrCast(@alignCast(ctx));
+        const obs = self.obs orelse return;
+        switch (e) {
+            .fact => |f| {
+                const file = f.fact.file orelse return;
+                var buf: [path_max]u8 = undefined;
+                self.text.print(testing.allocator, "{s} ", .{@tagName(f.fact.op)}) catch return;
+                if (f.fact.entry) |entry| {
+                    const dir = obs.path(@intCast(entry.parent), &buf);
+                    self.text.print(testing.allocator, "{s}{s}{s}\n", .{ dir, if (std.mem.endsWith(u8, dir, "/")) "" else "/", entry.name.slice() }) catch return;
+                } else self.text.print(testing.allocator, "{s}\n", .{obs.path(@intCast(file.ino), &buf)}) catch return;
+            },
+            .gap, .commit => {},
+        }
+    }
+
+    fn sink(self: *PathSink) Sink {
+        return .{ .ctx = self, .emit = emit };
+    }
+};
+
+test "a file made and written in one transaction is named in every fact of it, whatever the order of its blocks" {
+    const gpa = testing.allocator;
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var said: PathSink = .{};
+    defer said.text.deinit(gpa);
+    var obs = try Observer.init(gpa, r.mr.reader(), said.sink(), 7, .{});
+    defer obs.deinit();
+    said.obs = &obs;
+    try r.readNames(&obs);
+    // /d/e/f: two directories and a file with its data, all made in one transaction whose
+    // directory blocks come deepest first.
+    try image.makeDir(r.logical, 11, 40, image.root_ino, image.root_block, "d");
+    try image.makeDir(r.logical, 12, 41, 11, 40, "e");
+    try image.makeFile(r.logical, 13, 30, 41, "f", "text");
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), 41, 40, image.root_block }, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "create /d/e/f\n") != null);
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "change /d/e/f\n") != null);
+    try testing.expectEqualStrings("", if (std.mem.indexOf(u8, said.text.items, "<orphan")) |i| said.text.items[i..] else "");
+}
+
+test "a directory and a file the disk held before the observer started are named from the disk" {
+    const gpa = testing.allocator;
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeDir(r.disk, 11, 40, image.root_ino, image.root_block, "etc");
+    try image.makeDir(r.disk, 12, 41, 11, 40, "app");
+    try image.makeFile(r.disk, 13, 30, 41, "conf", "one");
+    r.sync();
+    @memcpy(r.seen, r.disk);
+    var said: PathSink = .{};
+    defer said.text.deinit(gpa);
+    var obs = try Observer.init(gpa, r.mr.reader(), said.sink(), 7, .{});
+    defer obs.deinit();
+    said.obs = &obs;
+    try r.readNames(&obs);
+    // The file already there changes, and a new one is made beside it.
+    image.writeInode(r.logical, 13, 0x8180, 9, 1, 30, 1, 1);
+    try image.makeFile(r.logical, 14, 31, 41, "new", "two");
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(13), 41 }, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "change /etc/app/conf\n") != null);
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "create /etc/app/new\n") != null);
+    try testing.expectEqual(null, std.mem.indexOf(u8, said.text.items, "<orphan"));
+}
+
+test "a file past the names kept is still named, and one with no name left is an orphan" {
+    const gpa = testing.allocator;
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{ .names = .{ .names = 2 } });
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    var names: [5][2]u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        n.* = .{ 'f', '0' + @as(u8, @intCast(i)) };
+        try r.makeFile(@intCast(11 + i), n, 30 + i);
+    }
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    var buf: [path_max]u8 = undefined;
+    for (&names, 0..) |n, i| {
+        var want: [3]u8 = .{ '/', n[0], n[1] };
+        try testing.expectEqualStrings(&want, obs.path(@intCast(11 + i), &buf));
+    }
+    // An inode no directory names: open after its last name went.
+    image.writeInode(r.logical, 16, 0x8180, 3, 0, 35, 1, 1);
+    image.setInodeUsed(r.logical, 16, true);
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(16)}, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expectEqualStrings("<orphan 16>", obs.path(16, &buf));
+}
+
+test "a file's name is the one its directory holds now, kept or not: a rename and a removal are never said by the name before" {
+    const gpa = testing.allocator;
+    for ([_]names_mod.Limits{ .{}, .{ .names = 2 } }) |limits| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeDir(r.disk, 11, 40, image.root_ino, image.root_block, "a");
+        try image.makeFile(r.disk, 13, 30, 40, "old", "x");
+        try image.makeFile(r.disk, 14, 31, 40, "beside", "y");
+        r.sync();
+        var obs = try r.observer(.{ .names = limits });
+        defer obs.deinit();
+        try r.readNames(&obs);
+        try testing.expectEqual(limits.names == 2, obs.names.left_out);
+        var buf: [path_max]u8 = undefined;
+        try testing.expectEqualStrings("/a/old", obs.path(13, &buf));
+        var j: image.Journal = .{};
+        // Moved to the root under another name.
+        image.removeEntry(r.logical, 40, "old");
+        try image.addEntry(r.logical, image.root_block, 13, "moved", 1);
+        image.writeInode(r.logical, image.root_ino, 0x41ED, block_size, 3, image.root_block, 1, 9);
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(image.root_ino), 40, image.root_block }, &r.touched, gpa);
+        r.feed(&obs, &.{});
+        try testing.expectEqualStrings("/moved", obs.path(13, &buf));
+        try testing.expectEqualStrings("/a/beside", obs.path(14, &buf));
+        image.removeEntry(r.logical, image.root_block, "moved");
+        try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, gpa);
+        r.feed(&obs, &.{});
+        try testing.expectEqualStrings("<orphan 13>", obs.path(13, &buf));
     }
 }
 

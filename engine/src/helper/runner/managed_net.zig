@@ -877,6 +877,18 @@ test "a configuration holds the policy, its read hosts, subscriptions and each s
     try testing.expectEqual(@as(usize, 0), cfg3.read.len);
 }
 
+test "the range gvproxy hands over is the one Ravine's resolver gives placeholders from" {
+    const p = boundary.placeholders;
+    try testing.expectEqualStrings(p.cidr, gvproxy.placeholders);
+    const slash = std.mem.findScalar(u8, p.cidr, '/').?;
+    var parts = std.mem.splitScalar(u8, p.cidr[0..slash], '.');
+    var base: u32 = 0;
+    while (parts.next()) |part| base = base << 8 | try std.fmt.parseInt(u8, part, 10);
+    try testing.expectEqual(p.base, base);
+    const bits = try std.fmt.parseInt(u6, p.cidr[slash + 1 ..], 10);
+    try testing.expectEqual(@as(u64, p.size), @as(u64, 1) << (32 - bits));
+}
+
 test "a policy's rules and its asking on unlisted hosts reach the boundary, at the engine's rule version" {
     var p: lease.Policy = .{ .epoch = 7, .mode = .limited, .ask_unlisted = true };
     try p.hosts.add("api.example.com");

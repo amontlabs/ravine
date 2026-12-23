@@ -12,8 +12,10 @@ import Testing
         line: "{\"v\":1,\"seq\":1,\"prev\":\"\(zeros64)\",\"time\":\"2026-12-01T00:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\"x\"}")
 
     /// A line of about `bytes` bytes as stored.
-    static func line(_ seq: UInt64, bytes: Int = 0, text: String = "x") -> RecordLine {
-        let head = "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(zeros64)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\""
+    static func line(
+        _ seq: UInt64, bytes: Int = 0, text: String = "x", is means: RecordLineIs = .report, timeNs: Int64? = nil
+    ) -> RecordLine {
+        let head = "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(zeros64)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"\(means.rawValue)\",\"kind\":\"report\",\"text\":\""
         let pad = max(bytes - head.utf8.count - text.utf8.count - 2, 0)
         let payload: String
         let raw: String
@@ -43,8 +45,8 @@ import Testing
         }
         return RecordLine(
             v: 1, seq: seq, prev: zeros64, time: template.time, timeString: template.timeString,
-            timeNs: template.timeNs, computer: template.computer, source: template.source,
-            is: template.is, kind: template.kind,
+            timeNs: timeNs ?? template.timeNs, computer: template.computer, source: template.source,
+            is: means, kind: template.kind,
             fields: ["text": .string(payload)],
             raw: raw)
     }
@@ -69,6 +71,73 @@ import Testing
         log.merge([Self.line(14, bytes: RecordLog.byteCapacity + 1)])
         #expect(log.lines.isEmpty && log.byteCount == 0 && log.isTruncated)
         #expect(log.lastSeq == 14)
+    }
+
+    /// What a computer's kernel reports of one boot is more lines than the app holds. The facts
+    /// Ravine observed before and during it stay, however the lines come.
+    @Test(arguments: [500, 20_000]) func aFloodOfReportsPushesOutNoFact(page: Int) {
+        let facts: Set<UInt64> = [1, 2, 3, 700, 9_000]
+        let all = (1...UInt64(17_400)).map { Self.line($0, is: facts.contains($0) ? .fact : .report) }
+        var log = RecordLog()
+        for start in stride(from: 0, to: all.count, by: page) {
+            log.merge(Array(all[start..<min(start + page, all.count)]))
+        }
+        #expect(log.lines.filter { $0.is == .fact }.map(\.seq) == facts.sorted(), "reports pushed facts out")
+        #expect(log.lines.count == RecordLog.capacity)
+        #expect(log.isTruncated)
+        // The reports held are the newest ones, with none left out between them.
+        let reports = log.lines.filter { $0.is == .report }.map(\.seq)
+        #expect(reports == all.filter { $0.is == .report }.suffix(reports.count).map(\.seq))
+        // A log read whole again holds the same lines as one that grew.
+        #expect(RecordLog(lines: all).sameBytes(as: log))
+        #expect(log.byteCount == log.lines.reduce(0) { $0 + $1.raw.utf8.count })
+    }
+
+    /// Facts past the bound leave room for the newest reports, and the oldest facts go.
+    @Test func aFloodOfFactsLeavesTheNewestReports() {
+        let floor = RecordLog.capacity / 4
+        let reports = (1...UInt64(floor + 100)).map { Self.line($0) }
+        let facts = (UInt64(floor + 101)...UInt64(floor + 12_100)).map { Self.line($0, is: .fact) }
+        var log = RecordLog(lines: reports)
+        log.merge(facts)
+        #expect(log.lines.count == RecordLog.capacity)
+        #expect(log.lines.filter { $0.is == .report }.map(\.seq) == Array(101...UInt64(floor + 100)))
+        #expect(log.lines.last?.seq == UInt64(floor + 12_100))
+        #expect(log.isTruncated)
+    }
+
+    /// Read again whole, a record keeps in History the item of a fact left out though an older report is
+    /// still held, and drops that of a line held which is no event any more.
+    @Test func historyKeepsTheItemOfAFactLeftOutThoughAnOlderReportIsHeld() async throws {
+        let facts = 3...UInt64(RecordLog.capacity + 100)
+        let all = [Self.line(2)] + facts.map { Self.line($0, is: .fact) }
+        let engine = FakeEngine()
+        engine.locked { engine.extraRecordLines[7] = all }
+        let client = try engine.connect()
+        defer { client.close() }
+        var reading = RecordReading(computer: 7, before: RecordLog(lines: Array(all.prefix(9_000))), full: true, nowNs: 0)
+        while !reading.isWhole { try reading.readPiece(from: client) }
+        let items = [UInt64(5), 9_000].map {
+            HistoryBuilder.Item(event: .sessionEvicted(session: 3), eventSeq: $0, history: nil, time: nil, timeNs: nil,
+                                scope: nil, kind: .fact, source: .record(lineSeq: $0, of: 7))
+        }
+        let ended = await reading.ended(items: items, unplacedTime: nil, nowNs: 0)
+        #expect(ended.log.lines.first?.seq == 2)
+        #expect(!ended.log.holds(seq: 5) && ended.log.holds(seq: 9_000))
+        #expect(ended.items?.map(\.recordLineSeq) == [5] && ended.historyDirty)
+    }
+
+    /// A line that cannot be read takes the bytes it has as stored, which may be more than its text's:
+    /// left out, it gives them all back.
+    @Test func anUnreadableLineLeftOutGivesBackItsStoredBytes() {
+        let stored = RecordLog.byteCapacity
+        var log = RecordLog(entries: [
+            .unreadable(UnreadableRecordLine(seq: 1, after: nil, raw: "{", byteCount: stored, reason: "cut")),
+        ])
+        #expect(log.byteCount == stored && !log.isTruncated)
+        log.merge([Self.line(2)])
+        #expect(log.unreadable.isEmpty && log.isTruncated)
+        #expect(log.byteCount == log.lines[0].raw.utf8.count)
     }
 
     @Test func anUnreadableLineIsHeldInItsPlaceAndNeverAsALine() {
@@ -174,12 +243,12 @@ import Testing
     }
 
     /// Random reads against a plain model of the log, checked after every step: both bounds
-    /// hold, the bytes counted are those held, the newest lines are those kept, and a log that
-    /// left a line out says so.
+    /// hold, the bytes counted are those held, the newest lines of each kind are those kept, and a
+    /// log that left a line out says so. A line that cannot be read may be a fact, and stays as one.
     @Test func everyReadKeepsBothBounds() {
         var rng = SplitMix64(seed: 0x5110_2012)
         var log = RecordLog()
-        var model: [RecordPosition: (bytes: Int, raw: String)] = [:]
+        var model: [RecordPosition: (bytes: Int, raw: String, report: Bool)] = [:]
         var modelCut = false
         var next: UInt64 = 1
         let mib = 1024 * 1024
@@ -194,22 +263,27 @@ import Testing
                         named ? seq : nil, after: named ? nil : seq, text: "{\"bad\":\(rng.next() % 1000)}")))
                 } else {
                     let big = rng.next() % 50 == 0
-                    batch.append(.line(Self.line(seq, bytes: big ? Int(rng.next() % 12 + 1) * mib : 300, text: "s\(step)")))
+                    batch.append(.line(Self.line(
+                        seq, bytes: big ? Int(rng.next() % 12 + 1) * mib : 300, text: "s\(step)",
+                        is: rng.next() % 3 == 0 ? .fact : .report)))
                 }
             }
             log.merge(entries: batch)
             for entry in batch {
-                let raw: String
                 switch entry {
-                case .line(let l): raw = l.raw
-                case .unreadable(let u): raw = u.raw
+                case .line(let l): model[entry.position] = (entry.byteCount, l.raw, l.is == .report)
+                case .unreadable(let u): model[entry.position] = (entry.byteCount, u.raw, false)
                 }
-                model[entry.position] = (entry.byteCount, raw)
             }
             var kept = model.keys.sorted()
             var bytes = kept.reduce(0) { $0 + model[$1]!.bytes }
             while kept.count > RecordLog.capacity || bytes > RecordLog.byteCapacity {
-                bytes -= model.removeValue(forKey: kept.removeFirst())!.bytes
+                let reports = kept.filter { model[$0]!.report }
+                let past = bytes > RecordLog.byteCapacity
+                    ? reports.reduce(0) { $0 + model[$1]!.bytes } > RecordLog.byteCapacity / 4
+                    : reports.count > RecordLog.capacity / 4
+                let at = kept.firstIndex { model[$0]!.report == past } ?? 0
+                bytes -= model.removeValue(forKey: kept.remove(at: at))!.bytes
                 modelCut = true
             }
             let held = log.entries

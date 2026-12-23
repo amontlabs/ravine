@@ -16,7 +16,8 @@
 //!
 //! And no connection the boundary opens reaches this Mac or a network inside, whatever a name
 //! resolved to (`device-out-of-reach`): `isDeniedIp` is the network stack's deny list
-//! (`vm/gvproxy/patches/0020`) with this Mac's own addresses.
+//! (`vm/gvproxy/patches/0020`) with this Mac's own addresses. The network stack hands over
+//! connections to the placeholder range (`placeholders.zig`), so for it this check is the only one.
 
 const std = @import("std");
 const builtin = @import("builtin");

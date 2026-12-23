@@ -96,6 +96,8 @@ enum RavineAccessibilityID {
     /// A port the computer reports it listens on.
     static func boundaryListener(_ port: UInt16) -> String { "ravine.dock.boundary.listener.\(port)" }
     static let previewWindow = "ravine.preview.window"
+    static let previewFailure = "ravine.preview.failure"
+    static let previewRetry = "ravine.preview.retry"
 
     // The layers over the window, and the menu bar panel.
     static let switcherList = "ravine.switcher.list"
@@ -125,7 +127,7 @@ enum RavineAccessibilityID {
         panelNewComputerSource, panelNewComputerRecipeSummary, panelNewComputerRecipeFailure,
         secretsRootDisclosure,
         boundaryServicePort, boundaryServiceName, boundaryServiceAdd, boundaryServiceConfirm, boundaryServiceGrant,
-        boundaryPortsGrantField, previewWindow,
+        boundaryPortsGrantField, previewWindow, previewFailure, previewRetry,
         switcherList, toastOverlay, menuBarDeck, settingsWindow,
     ]
 }

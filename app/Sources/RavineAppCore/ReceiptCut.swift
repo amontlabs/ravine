@@ -202,10 +202,15 @@ public struct ReceiptCut: Hashable, Sendable {
     }
 
     /// `segments`, newest first, as the cut of a way that goes on into lines of `computer` older than
-    /// those held: an empty stretch before the first of them says that lines are missing there.
+    /// those held: an empty stretch among the lines left out says that lines are missing there. It is all
+    /// before the first line held, or the first line left out when older reports are held.
     private static func short(_ segments: [Segment], computer: UInt64, log: RecordLog) -> Outcome {
         guard let first = log.lines.first, first.seq > 0 else { return .unknown }
-        let older = Segment(computer: computer, afterSeq: nil, throughSeq: first.seq - 1)
+        let older = if let leftOut = log.leftOut?.seqs.lowerBound, leftOut > first.seq {
+            Segment(computer: computer, afterSeq: leftOut - 1, throughSeq: leftOut)
+        } else {
+            Segment(computer: computer, afterSeq: nil, throughSeq: first.seq - 1)
+        }
         return .cut(ReceiptCut(segments: [older] + segments.reversed()))
     }
 

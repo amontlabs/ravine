@@ -629,7 +629,10 @@ fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.Resolve
     const brotli: []const []const u8 = if (tests) &.{ "brotlidec", "brotlienc", "brotlicommon" } else &.{ "brotlidec", "brotlicommon" };
     if (target.result.os.tag == .macos) {
         const tls = native.tls orelse b.pathJoin(&.{ native.homebrew, "opt", "openssl@3.6" });
-        mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ tls, "include" }) });
+        // Read before every system folder: Zig puts Homebrew's own among those of a build for this
+        // Mac, ahead of the ones named here, and the headers there are of whichever OpenSSL is
+        // linked, not of the archives below.
+        mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ tls, "include" }) });
         mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ native.homebrew, "include" }) });
         for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
         for ([_][]const u8{ "libssl.a", "libcrypto.a" }) |lib| mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ tls, "lib", lib }) });

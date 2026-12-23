@@ -2471,6 +2471,7 @@ const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/io/socket.zig", .reason = "fills a listener's queue for a connect that a signal cuts short, which only Linux waits on: skipped off Linux only" },
     .{ .path = "src/io/server_setup.zig", .reason = "makes a data directory whose real path is longer than a Mac makes, and finds an engine among the processes of /proc: each skipped on a Mac only" },
     .{ .path = "src/io/sys.zig", .reason = "locks a file as the Finder does, which only a Mac has, and resolves a real path longer than a Mac makes, on Linux: each skipped off its own system only" },
+    .{ .path = "src/helper/boundary/test/host_trust_test.zig", .reason = "asks macOS which authorities it trusts, which only a Mac can answer: what the boundary does with the answer runs everywhere" },
     .{ .path = "src/drivers/helper_test.zig", .reason = "launches a helper, which the driver starts itself only on a Mac and on Linux, and launchctl, which only a Mac has: each skipped where it cannot run only" },
     .{ .path = "src/drivers/download.zig", .reason = "takes one port on both loopback addresses: skipped only where the machine has no IPv6" },
     .{ .path = "src/drivers/import/walk_git_test.zig", .reason = "makes a file whose name is over 255 bytes, which only a Mac's disk takes: skipped off a Mac only" },

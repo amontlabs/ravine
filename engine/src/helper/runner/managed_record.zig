@@ -1136,7 +1136,7 @@ pub const Link = struct {
     /// One event of the journal's observer; `obs` names a fact's paths. Returns the place of the
     /// line the event takes among all the disk tap's, or, for a commit, which takes none, the next
     /// one's: its number too, until a count is lost (`diskLine`).
-    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*const observer.Observer) u64 {
+    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*observer.Observer) u64 {
         const line = blk: {
             l.mutex.lock();
             defer l.mutex.unlock();
@@ -1770,7 +1770,7 @@ pub fn kindReads(kind: []const u8) bool {
 
 /// A path of the computer's disk, as the observer names it, in `buf`: the entry's directory and
 /// name when the fact names one, else the inode's own path.
-fn entryPath(buf: *[observer.path_max]u8, out: []u8, obs: ?*const observer.Observer, entry: ?types.Entry, ino: ?u64) ?[]const u8 {
+fn entryPath(buf: *[observer.path_max]u8, out: []u8, obs: ?*observer.Observer, entry: ?types.Entry, ino: ?u64) ?[]const u8 {
     const o = obs orelse return null;
     if (entry) |e| return pathIn(buf, out, o, std.math.cast(u32, e.parent) orelse return null, e.name.slice());
     const i = std.math.cast(u32, ino orelse return null) orelse return null;
@@ -1781,7 +1781,7 @@ fn entryPath(buf: *[observer.path_max]u8, out: []u8, obs: ?*const observer.Obser
 }
 
 /// The path of name `name` of directory `parent`.
-fn pathIn(buf: *[observer.path_max]u8, out: []u8, o: *const observer.Observer, parent: u32, name: []const u8) ?[]const u8 {
+fn pathIn(buf: *[observer.path_max]u8, out: []u8, o: *observer.Observer, parent: u32, name: []const u8) ?[]const u8 {
     const dir = o.path(parent, buf);
     const sep: []const u8 = if (std.mem.endsWith(u8, dir, "/")) "" else "/";
     return std.fmt.bufPrint(out, "{s}{s}{s}", .{ dir, sep, name }) catch null;
@@ -1805,7 +1805,7 @@ fn isShared(fact: *const types.FileFact) bool {
 
 /// Writes `also`: the names file `ino` has beside the one its path is, each a `path` as the line's own is
 /// written. One that does not fit whole ends the list, and `names` says how many there are.
-fn jwAlso(jw: *std.json.Stringify, o: *const observer.Observer, ino: u32) std.Io.Writer.Error!void {
+fn jwAlso(jw: *std.json.Stringify, o: *observer.Observer, ino: u32) std.Io.Writer.Error!void {
     var it = o.names.named(ino);
     // The one the path of the line is.
     _ = it.next();
@@ -1851,7 +1851,7 @@ fn writeAlsoOne(jw: *std.json.Stringify, path: []const u8, max: usize) std.Io.Wr
 }
 
 /// The fields of a `file_change` line for `fact` of commit `commit`, in `out`.
-pub fn fileChange(out: []u8, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, obs: ?*const observer.Observer) ?[]const u8 {
+pub fn fileChange(out: []u8, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, obs: ?*observer.Observer) ?[]const u8 {
     var path_buf: [observer.path_max]u8 = undefined;
     var path_out: [observer.path_max + 256]u8 = undefined;
     var old_buf: [observer.path_max]u8 = undefined;
@@ -1948,7 +1948,7 @@ fn jwText(jw: *std.json.Stringify, value: []const u8, room: *usize) std.Io.Write
 }
 
 /// The file whose other names a line gives, and who knows them; none when either is not there.
-const Also = struct { of: ?*const observer.Observer = null, ino: ?u32 = null };
+const Also = struct { of: ?*observer.Observer = null, ino: ?u32 = null };
 
 fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, path: ?[]const u8, old_path: ?[]const u8, also: Also) std.Io.Writer.Error!void {
     try jw.beginObject();

@@ -266,19 +266,46 @@ public struct RecordLog: Equatable, Sendable {
     /// The bytes of lines held, as stored: a few lines of a megabyte each must not hold the app's
     /// memory where 10,000 short ones would not.
     public static let byteCapacity = 64 * 1024 * 1024
-    /// What the app holds of a record, said to the person: "the newest 10,000 lines, up to 64 MiB".
+    /// The part of each bound that reports keep when facts would fill it. Past it, the oldest
+    /// report goes before any fact does: a kernel reports more of one boot than the app holds,
+    /// and what Ravine observed itself must not go to make room for that.
+    private static let reportShare = 4
+    /// What the app holds of a record, said to the person: "the newest 10,000 lines, up to
+    /// 64 MiB, with older reports left out before facts".
     public static var limitText: String {
-        "the newest \(capacity.formatted()) lines, up to \(byteCapacity / (1024 * 1024)) MiB"
+        "the newest \(capacity.formatted()) lines, up to \(byteCapacity / (1024 * 1024)) MiB, with older reports left out before facts"
+    }
+
+    /// The span the lines left out lie in. Lines held may lie in it too: a fact stays where the
+    /// reports around it went.
+    public struct LeftOut: Equatable, Sendable {
+        public private(set) var seqs: ClosedRange<UInt64>
+        public private(set) var times: ClosedRange<Int64>
+
+        fileprivate mutating func add(seqs s: ClosedRange<UInt64>, times t: ClosedRange<Int64>) {
+            seqs = min(seqs.lowerBound, s.lowerBound)...max(seqs.upperBound, s.upperBound)
+            times = min(times.lowerBound, t.lowerBound)...max(times.upperBound, t.upperBound)
+        }
+
+        fileprivate init(seqs: ClosedRange<UInt64>, times: ClosedRange<Int64>) {
+            self.seqs = seqs
+            self.times = times
+        }
     }
 
     /// The lines read, oldest first.
     public private(set) var lines: [RecordLine] = []
     /// The lines this build cannot read, oldest first. None of them is a fact, a report or a gap.
     public private(set) var unreadable: [UnreadableRecordLine] = []
+    /// Where the lines left out to stay within `capacity` and `byteCapacity` lie; nil when none was.
+    public private(set) var leftOut: LeftOut?
     /// Lines were left out to stay within `capacity` and `byteCapacity`.
-    public private(set) var isTruncated = false
+    public var isTruncated: Bool { leftOut != nil }
     /// The bytes of every line held, as stored, kept as lines come and go.
     public private(set) var byteCount = 0
+    /// How many of `lines` are reports, and their bytes as stored.
+    private var reportCount = 0
+    private var reportBytes = 0
     /// The highest seq read: a read that goes on from here asks for the lines past it. It stays
     /// when the line itself was left out to stay within the bounds.
     public private(set) var lastSeq: UInt64?
@@ -293,7 +320,7 @@ public struct RecordLog: Equatable, Sendable {
     private(set) var places = LinePlaces()
 
     public static func == (lhs: RecordLog, rhs: RecordLog) -> Bool {
-        lhs.lines == rhs.lines && lhs.unreadable == rhs.unreadable && lhs.isTruncated == rhs.isTruncated
+        lhs.lines == rhs.lines && lhs.unreadable == rhs.unreadable && lhs.leftOut == rhs.leftOut
             && lhs.byteCount == rhs.byteCount && lhs.lastSeq == rhs.lastSeq && lhs.added == rhs.added
     }
 
@@ -308,6 +335,12 @@ public struct RecordLog: Equatable, Sendable {
     /// Whether lines of the record may be missing from `lines`: older ones were left out, or a
     /// line held could not be read.
     public var mayLackLines: Bool { isTruncated || !unreadable.isEmpty }
+
+    /// Whether the line numbered `seq` is held and was read.
+    public func holds(seq: UInt64) -> Bool {
+        let at = lines.partitionPoint { $0.seq < seq }
+        return at < lines.count && lines[at].seq == seq
+    }
 
     /// Every line held, read or not, oldest first.
     public var entries: [RecordEntry] {
@@ -403,36 +436,19 @@ public struct RecordLog: Equatable, Sendable {
             for i in 1..<new.count where new[i].position <= new[i - 1].position { strictTail = false; break }
         }
         if strictTail {
-            var bytes = byteCount
             var lastTime = lines.last?.timeNs
             for entry in new {
                 if let seq = entry.seq { lastSeq = max(lastSeq ?? seq, seq) }
-                bytes += entry.byteCount
                 switch entry {
                 case .line(let line):
                     places.take(line)
                     if timestampsMonotonic, let prev = lastTime, line.timeNs < prev { timestampsMonotonic = false }
                     lastTime = line.timeNs
-                    lines.append(line)
-                case .unreadable(let u): unreadable.append(u)
+                case .unreadable: break
                 }
+                append(entry)
             }
-            var total = lines.count + unreadable.count, dropL = 0, dropU = 0
-            while total > 0 && (total > Self.capacity || bytes > Self.byteCapacity) {
-                if dropU < unreadable.count,
-                   dropL == lines.count || unreadable[dropU].position < RecordPosition(seq: lines[dropL].seq, sub: 0) {
-                    bytes -= unreadable[dropU].byteCount; dropU += 1
-                } else {
-                    bytes -= lines[dropL].raw.utf8.count; dropL += 1
-                }
-                total -= 1
-            }
-            if dropL > 0 || dropU > 0 {
-                isTruncated = true
-                if dropL > 0 { lines.removeFirst(dropL) }
-                if dropU > 0 { unreadable.removeFirst(dropU) }
-            }
-            byteCount = bytes
+            leaveOutPastBounds()
             return true
         }
 
@@ -453,7 +469,7 @@ public struct RecordLog: Equatable, Sendable {
 
         var merged: [RecordEntry] = []
         merged.reserveCapacity(lines.count + unreadable.count + dedup.count)
-        var changed = false, bytes = 0, li = 0, ui = 0, ni = 0
+        var changed = false, li = 0, ui = 0, ni = 0
         func nextExistingPos() -> (pos: RecordPosition, isUnreadable: Bool)? {
             if ui < unreadable.count, li == lines.count || unreadable[ui].position < RecordPosition(seq: lines[li].seq, sub: 0) {
                 return (unreadable[ui].position, true)
@@ -467,32 +483,22 @@ public struct RecordLog: Equatable, Sendable {
         while li < lines.count || ui < unreadable.count || ni < dedup.count {
             let ex = nextExistingPos()
             if ni < dedup.count, ex.map({ dedup[ni].pos < $0.pos }) ?? true {
-                let e = dedup[ni].entry; merged.append(e); bytes += e.byteCount; changed = true; ni += 1
+                let e = dedup[ni].entry; merged.append(e); changed = true; ni += 1
             } else if ni < dedup.count, let ex, dedup[ni].pos == ex.pos {
                 let before = takeExisting(ex.isUnreadable), item = dedup[ni]
-                merged.append(item.entry); bytes += item.entry.byteCount
+                merged.append(item.entry)
                 if !changed, item.internalChanged || !Self.sameEntry(before, item.entry) { changed = true }
                 ni += 1
             } else if let ex {
-                let e = takeExisting(ex.isUnreadable); merged.append(e); bytes += e.byteCount
+                merged.append(takeExisting(ex.isUnreadable))
             }
         }
 
-        var drop = max(merged.count - Self.capacity, 0)
-        for entry in merged.prefix(drop) { bytes -= entry.byteCount }
-        while drop < merged.count, bytes > Self.byteCapacity { bytes -= merged[drop].byteCount; drop += 1 }
-        if drop > 0 { merged.removeFirst(drop); isTruncated = true }
-        byteCount = bytes; lines = []; unreadable = []; lines.reserveCapacity(merged.count)
-        var mono = true, prevTime: Int64?
-        for entry in merged {
-            switch entry {
-            case .line(let line):
-                if mono, let prev = prevTime, line.timeNs < prev { mono = false }
-                prevTime = line.timeNs; lines.append(line)
-            case .unreadable(let u): unreadable.append(u)
-            }
-        }
-        timestampsMonotonic = mono
+        lines = []; unreadable = []; byteCount = 0; reportCount = 0; reportBytes = 0
+        lines.reserveCapacity(merged.count)
+        for entry in merged { append(entry) }
+        leaveOutPastBounds()
+        timestampsMonotonic = zip(lines, lines.dropFirst()).allSatisfy { $0.timeNs <= $1.timeNs }
         // A line changed, or one came before others: what the lines held say is read again.
         if changed { places = LinePlaces(lines) }
         // The line that said it is another one now: the first that still does, if any, among those held.
@@ -500,6 +506,76 @@ public struct RecordLog: Equatable, Sendable {
             added = ReceiptCut.AddedLine(line)
         }
         return changed
+    }
+
+    /// Adds `entry`, which lies past every entry of its sort, and counts it.
+    private mutating func append(_ entry: RecordEntry) {
+        byteCount += entry.byteCount
+        switch entry {
+        case .line(let line):
+            if line.is == .report { reportCount += 1; reportBytes += entry.byteCount }
+            lines.append(line)
+        case .unreadable(let u): unreadable.append(u)
+        }
+    }
+
+    /// Leaves lines out until both bounds hold: the oldest reports down to their share of the
+    /// bound passed, then the oldest of the rest. A line that cannot be read may be a fact, so
+    /// it goes as one. What is held of each sort is then always its newest lines, whichever way
+    /// the lines came.
+    private mutating func leaveOutPastBounds() {
+        var count = lines.count + unreadable.count
+        guard count > Self.capacity || byteCount > Self.byteCapacity else { return }
+        // The next of each sort to go: every one of that sort before it is gone.
+        var nextReport = 0, nextFact = 0, nextUnreadable = 0
+        while count > Self.capacity || byteCount > Self.byteCapacity {
+            while nextReport < lines.count, lines[nextReport].is != .report { nextReport += 1 }
+            while nextFact < lines.count, lines[nextFact].is == .report { nextFact += 1 }
+            let reportsPastShare = byteCount > Self.byteCapacity
+                ? reportBytes > Self.byteCapacity / Self.reportShare
+                : reportCount > Self.capacity / Self.reportShare
+            let factsLeft = nextFact < lines.count || nextUnreadable < unreadable.count
+            if nextReport < lines.count, reportsPastShare || !factsLeft {
+                let line = lines[nextReport], bytes = line.raw.utf8.count
+                byteCount -= bytes; reportBytes -= bytes; reportCount -= 1
+                noteLeftOut(line)
+                nextReport += 1
+            } else if nextUnreadable < unreadable.count,
+                      nextFact == lines.count
+                        || unreadable[nextUnreadable].position < RecordPosition(seq: lines[nextFact].seq, sub: 0) {
+                let u = unreadable[nextUnreadable]
+                byteCount -= u.byteCount
+                noteLeftOut(u)
+                nextUnreadable += 1
+            } else {
+                byteCount -= lines[nextFact].raw.utf8.count
+                noteLeftOut(lines[nextFact])
+                nextFact += 1
+            }
+            count -= 1
+        }
+        let reach = max(nextReport, nextFact)
+        let kept = lines[..<reach].enumerated().filter { $0.offset >= ($0.element.is == .report ? nextReport : nextFact) }
+        lines.replaceSubrange(..<reach, with: kept.map(\.element))
+        unreadable.removeFirst(nextUnreadable)
+    }
+
+    private mutating func noteLeftOut(_ line: RecordLine) {
+        noteLeftOut(seqs: line.seq...line.seq, times: line.timeNs...line.timeNs)
+    }
+
+    /// A line that cannot be read has no time: it lies between those of the lines beside it. One
+    /// that names no number lies past the line it follows.
+    private mutating func noteLeftOut(_ u: UnreadableRecordLine) {
+        let at = lines.partitionPoint { RecordPosition(seq: $0.seq, sub: 0) < u.position }
+        let before = at > 0 ? lines[at - 1].timeNs : Int64.min
+        let after = at < lines.count ? lines[at].timeNs : Int64.max
+        let seq = u.seq ?? (u.after ?? 0) &+ 1
+        noteLeftOut(seqs: seq...seq, times: min(before, after)...max(before, after))
+    }
+
+    private mutating func noteLeftOut(seqs: ClosedRange<UInt64>, times: ClosedRange<Int64>) {
+        if leftOut == nil { leftOut = LeftOut(seqs: seqs, times: times) } else { leftOut!.add(seqs: seqs, times: times) }
     }
 
     /// The lines held that the app cannot read and that may lie after line `after` (nil: from

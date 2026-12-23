@@ -160,9 +160,14 @@ struct RecordReading: Sendable {
         if !changed { return (nil, false) }
         if isAnother { return (HistoryBuilder.recordItems(log.lines), true) }
         if full || rewroteExisting {
-            let oldest = log.lines.first?.seq ?? 0
-            let older = held.filter { $0.recordLineSeq.map { $0 < oldest } ?? false }
-            return (Array((older + HistoryBuilder.recordItems(log.lines)).suffix(RecordLog.capacity)), true)
+            // A line still held may be older than one let go of, so each item's own line is looked up.
+            let unread = Set(log.unreadable.compactMap(\.seq))
+            let gone = held.filter { item in
+                guard let seq = item.recordLineSeq, let leftOut = log.leftOut else { return false }
+                return leftOut.seqs.contains(seq) && !log.holds(seq: seq) && !unread.contains(seq)
+            }
+            let items = (gone + HistoryBuilder.recordItems(log.lines)).sorted { ($0.recordLineSeq ?? 0) < ($1.recordLineSeq ?? 0) }
+            return (Array(items.suffix(RecordLog.capacity)), true)
         }
         if newEngineEvents.isEmpty { return (nil, log.mayLackLines != before.mayLackLines) }
         return (Array((held + HistoryBuilder.recordItems(newEngineEvents)).suffix(RecordLog.capacity)), true)

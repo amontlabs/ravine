@@ -1067,12 +1067,13 @@ struct WorkspaceWindow: Hashable, Sendable {
         return true
     }
 
-    /// Whether lines of the window may lie before the oldest line held.
-    func startsBefore(_ first: RecordLine) -> Bool {
+    /// Whether lines left out of a record may lie in the window.
+    func reaches(_ leftOut: RecordLog.LeftOut) -> Bool {
         if isLive { return true }
-        if bySeq { return (afterSeq ?? 0) + 1 < first.seq }
-        guard let fromNs else { return true }
-        return fromNs < first.timeNs
+        if bySeq {
+            return (afterSeq ?? 0) < leftOut.seqs.upperBound && (throughSeq.map { leftOut.seqs.lowerBound <= $0 } ?? true)
+        }
+        return (fromNs.map { $0 < leftOut.times.upperBound } ?? true) && (toNs.map { leftOut.times.lowerBound <= $0 } ?? true)
     }
 }
 
@@ -1084,7 +1085,7 @@ struct WorkspaceSpan {
     /// Every line of the span, oldest first: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way, then this computer's.
     let receiptLines: [RecordLine]
     let state: LoadState<RecordLog>?
-    /// Lines of the span lie before the 10,000 the app holds.
+    /// Lines of the span are among those left out of the 10,000 the app holds.
     let isCut: Bool
     /// Gap lines in the window, and gaps of the receipt read.
     var gapCount: Int
@@ -1252,18 +1253,17 @@ enum WorkspaceScoping {
         return above + shown(mine, computer)
     }
 
-    /// Whether lines of the window may lie before the oldest line held, in this computer's record or in that of a computer on the way.
+    /// Whether lines of the window may be among those left out, of this computer's record or of that of a computer on the way.
     static func isCut(
         own: RecordLog?, window: WorkspaceWindow, ancestors: [(segment: ReceiptCut.Segment, log: RecordLog?)]
     ) -> Bool {
-        if let log = own, log.isTruncated, window.isResolved {
-            guard let first = log.lines.first else { return true }
-            if window.startsBefore(first) { return true }
+        if let log = own, let leftOut = log.leftOut, window.isResolved {
+            if log.lines.isEmpty || window.reaches(leftOut) { return true }
         }
         for (segment, log) in ancestors {
-            guard let log, log.isTruncated else { continue }
-            guard let first = log.lines.first else { return true }
-            if (segment.afterSeq ?? 0) + 1 < first.seq { return true }
+            guard let log, let leftOut = log.leftOut else { continue }
+            if log.lines.isEmpty { return true }
+            if WorkspaceWindow.seq(after: segment.afterSeq, through: segment.throughSeq).reaches(leftOut) { return true }
         }
         return false
     }

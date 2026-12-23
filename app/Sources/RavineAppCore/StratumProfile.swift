@@ -376,7 +376,7 @@ extension RecordLog {
         return SinceCheckpoint(
             checkpoint: checkpoint, fileChanges: changes, fileGapCount: gaps,
             unreadableCount: unreadable.count { $0.position.seq.map { $0 > from } ?? true },
-            isCut: isTruncated && lines.first.map { $0.seq > from + 1 } ?? true)
+            isCut: leftOut.map { lines.isEmpty || $0.seqs.upperBound > from } ?? false)
     }
 
     func timeAnchor(for unreadable: UnreadableRecordLine) -> Int64? {

@@ -10,7 +10,8 @@
 //!
 //! Every table is fixed at the start and takes memory as it fills: 4 to 5 MB for the 108,000
 //! names of Ubuntu's own disk, 8 MB for 200,000. Past their room, the names of plain files are left out
-//! first, then those of directories: a name left out is never given, and never a wrong one.
+//! first, then those of directories: a name left out is never given, and never a wrong one. `left_out`
+//! says that there are some, for `name_search.zig` to find on the disk.
 
 const std = @import("std");
 const ext4 = @import("ext4.zig");
@@ -93,13 +94,13 @@ const Pair = struct {
 
 /// Memory for `n` of `T`, which nothing touches before it is used: `alloc` fills it in a build
 /// with safety checks, and every page of a table would be taken for one that stays near empty.
-fn untouched(gpa: std.mem.Allocator, comptime T: type, n: usize) error{OutOfMemory}![]T {
+pub fn untouched(gpa: std.mem.Allocator, comptime T: type, n: usize) error{OutOfMemory}![]T {
     if (n == 0) return &.{};
     const p = gpa.rawAlloc(n * @sizeOf(T), .of(T), @returnAddress()) orelse return error.OutOfMemory;
     return @as([*]T, @ptrCast(@alignCast(p)))[0..n];
 }
 
-fn release(gpa: std.mem.Allocator, comptime T: type, items: []T) void {
+pub fn release(gpa: std.mem.Allocator, comptime T: type, items: []T) void {
     if (items.len > 0) gpa.rawFree(@ptrCast(items), .of(T), @returnAddress());
 }
 
@@ -244,6 +245,8 @@ pub const Names = struct {
     unread_blks: u32 = 0,
     /// The filesystem's count of inodes: an entry that names one past it names nothing.
     inodes: u32 = std.math.maxInt(u32),
+    /// Some name of the disk had no room since the names were last let go of.
+    left_out: bool = false,
     /// No slot before these is unread.
     dir_from: u32 = 0,
     blk_from: u32 = 0,
@@ -274,6 +277,7 @@ pub const Names = struct {
         self.live = 0;
         self.unread_dirs = 0;
         self.unread_blks = 0;
+        self.left_out = false;
         self.dir_from = 0;
         self.blk_from = 0;
     }
@@ -324,7 +328,10 @@ pub const Names = struct {
     }
 
     fn addDir(self: *Names, ino: u32) ?u32 {
-        const i = self.dirs.add(.{ .ino = ino, .gen = 0, .first = none, .state = .unread, .next = none }) orelse return null;
+        const i = self.dirs.add(.{ .ino = ino, .gen = 0, .first = none, .state = .unread, .next = none }) orelse {
+            self.left_out = true;
+            return null;
+        };
         self.unread_dirs += 1;
         self.dir_from = @min(self.dir_from, i);
         return i;
@@ -365,6 +372,7 @@ pub const Names = struct {
         for (tree[0..@min(tree.len, left)]) |b| last = self.follow(i, last, b, true) orelse return;
         self.dropFrom(i, last);
         d.refused = left == 0;
+        if (d.refused) self.left_out = true;
     }
 
     /// Block `block` comes after block `last` in directory slot `i`; returns its slot, or null when
@@ -419,7 +427,10 @@ pub const Names = struct {
     fn addBlk(self: *Names, i: u32, last: u32, b: u32) ?u32 {
         // Another directory had it: a block is of the directory that took it last.
         if (self.blks.find(b)) |old| self.unlink(old);
-        const at = self.blks.add(.{ .block = b, .dir = i, .at = none, .len = 0, .whole = false, .after = none, .state = .unread, .next = none }) orelse return null;
+        const at = self.blks.add(.{ .block = b, .dir = i, .at = none, .len = 0, .whole = false, .after = none, .state = .unread, .next = none }) orelse {
+            self.left_out = true;
+            return null;
+        };
         if (last == none) self.dirs.items[i].first = at else self.blks.items[last].after = at;
         self.unread_blks += 1;
         self.blk_from = @min(self.blk_from, at);
@@ -494,6 +505,7 @@ pub const Names = struct {
                 blk.whole = false;
                 return self.replace(at, "");
             };
+            if (dirs_only) self.left_out = true;
             const parts: usize = if (dirs_only) @min(share * 2 + 1, 8) else share * 2;
             const more = l.count -| self.countOf(blk);
             if (self.pairs.used + more > self.pairs.items.len / 8 * parts) continue;
@@ -641,7 +653,9 @@ pub const Names = struct {
             if (links == links_max) return false;
             p = self.pairs.items[p].next;
         }
-        return self.pairs.add(.{ .ino = ino, .blk = blk, .next = none }) != null;
+        if (self.pairs.add(.{ .ino = ino, .blk = blk, .next = none }) != null) return true;
+        self.left_out = true;
+        return false;
     }
 
     /// Forgets the entries of block slot `blk` from byte `from` of its list.

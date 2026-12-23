@@ -91,6 +91,10 @@ pub const Options = struct {
     /// The most bytes waiting to be sent to one connection. A peer that lets more pile up is
     /// too slow: it is closed, and the others are never held up by it.
     out_queue_max: usize = 8 << 20,
+    /// The most bytes of exports handed back as text that the engine holds, those still being
+    /// sent to every connection together. It is also the longest answer a client takes
+    /// (`answer_size_max` of `client/client.zig`); a longer export is written to a file.
+    export_text_max: usize = 64 << 20,
     /// For tests: stop as a crash would, right after this many inputs were flushed, before the
     /// last one's answer leaves and before its record lines are written.
     crash_after_flushes: ?u64 = null,
@@ -177,6 +181,8 @@ const Conn = struct {
     /// Bytes waiting to be sent, from `out_pos`.
     out: std.ArrayList(u8) = .empty,
     out_pos: usize = 0,
+    /// The rest of an answer too long to wait in `out` at once.
+    rest: ?Rest = null,
     /// The peer ended its side between two frames while answers were still waiting: nothing more
     /// is read, what is waiting is sent, and then the connection is closed.
     draining: bool = false,
@@ -189,6 +195,10 @@ const Conn = struct {
     /// The protocol version negotiated during `hello`; used to frame all replies/events on this
     /// connection and validated against every subsequent incoming frame.
     negotiated_version: u16 = api.version,
+
+    /// An export's text, whose next chunk joins `out` only once the peer took those before it.
+    /// Nothing more is read of the peer meanwhile, so no other answer comes between two chunks.
+    const Rest = struct { text: []u8, session: u64, number: u64, index: u16, count: u16 };
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
@@ -548,7 +558,8 @@ pub const Engine = struct {
             for (&self.conns, 0..) |*c, i| {
                 if (!c.live()) continue;
                 // A peer that ended its side is readable for ever: only what it is owed is sent.
-                const events: i16 = if (c.draining) socket.poll_out else if (c.pending() > 0) socket.poll_in | socket.poll_out else socket.poll_in;
+                // Nor is a peer read while the rest of an answer waits for it.
+                const events: i16 = if (c.draining or c.rest != null) socket.poll_out else if (c.pending() > 0) socket.poll_in | socket.poll_out else socket.poll_in;
                 fds[n] = .{ .fd = c.fd, .events = events, .revents = 0 };
                 owners[n] = i;
                 n += 1;
@@ -578,7 +589,7 @@ pub const Engine = struct {
                 if (!c.live()) continue;
                 if (pfd.revents & socket.poll_out != 0) self.flushOut(c);
                 if (!c.live()) continue;
-                if (c.draining) {
+                if (c.draining or c.rest != null) {
                     // Nothing more is read of it. A peer gone both ways, or a socket in error,
                     // takes nothing more either.
                     if (pfd.revents & (socket.poll_hup | socket.poll_err) != 0) self.closeConn(c);
@@ -730,12 +741,25 @@ pub const Engine = struct {
         }
         std.crypto.secureZero(u8, c.out.items);
         c.out.deinit(self.gpa);
+        self.dropRest(c);
         c.* = .{};
+    }
+
+    fn dropRest(self: *Engine, c: *Conn) void {
+        const rest = c.rest orelse return;
+        std.crypto.secureZero(u8, rest.text);
+        self.gpa.free(rest.text);
+        c.rest = null;
     }
 
     /// Queues the bytes of one message for `c` and sends what the socket takes now. A peer that
     /// lets too much pile up is closed.
     fn queue(self: *Engine, c: *Conn, bytes: []const u8) void {
+        self.enqueue(c, bytes);
+        if (c.live()) self.flushOut(c);
+    }
+
+    fn enqueue(self: *Engine, c: *Conn, bytes: []const u8) void {
         if (!c.live()) return;
         if (c.pending() + bytes.len > self.opts.out_queue_max) {
             self.stats.add(.closed_slow, 1);
@@ -745,10 +769,33 @@ pub const Engine = struct {
             // Not a slow peer: the engine had no memory for its bytes.
             error.OutOfMemory => return self.closeOutOfMemory(c),
         };
-        self.flushOut(c);
     }
 
+    /// Sends what waits for `c`, and the rest of a long answer as the peer takes it.
     fn flushOut(self: *Engine, c: *Conn) void {
+        while (true) {
+            self.sendWaiting(c);
+            if (!c.live() or c.pending() > 0 or c.rest == null) return;
+            self.enqueueNextChunk(c);
+        }
+    }
+
+    /// Puts the next chunk of the rest of `c`'s answer in its queue, and lets the text go with
+    /// the last one.
+    fn enqueueNextChunk(self: *Engine, c: *Conn) void {
+        const rest = if (c.rest) |*x| x else return;
+        const from = @as(usize, rest.index) * chunk_size;
+        const bytes = api.ChunkBytes.init(rest.text[from..@min(rest.text.len, from + chunk_size)]) catch |err| switch (err) {
+            error.TooLong => return self.closeConn(c),
+        };
+        self.reply.* = .{ .read = .{ .receipts_export = .{ .text = .{ .index = rest.index, .count = rest.count, .bytes = bytes } } } };
+        const message = self.encodeReply(c, rest.session, rest.number) orelse return self.closeConn(c);
+        rest.index += 1;
+        if (rest.index == rest.count) self.dropRest(c);
+        self.enqueue(c, message);
+    }
+
+    fn sendWaiting(self: *Engine, c: *Conn) void {
         while (c.pending() > 0) {
             const sent = socket.sendSome(c.fd, c.out.items[c.out_pos..]) catch |err| switch (err) {
                 error.SendFailed => return self.closeConn(c),
@@ -764,7 +811,7 @@ pub const Engine = struct {
             c.out.clearRetainingCapacity();
             c.out_pos = 0;
             // A peer that ended its side has had all it was owed.
-            if (c.draining) self.closeConn(c);
+            if (c.draining and c.rest == null) self.closeConn(c);
         } else if (c.out_pos >= 4096 or c.out_pos * 2 >= c.out.items.len) {
             // What was sent is dropped from the front, so a follower that always has bytes
             // waiting holds only those, never everything it was ever sent.
@@ -792,7 +839,7 @@ pub const Engine = struct {
     /// frames; the rest waits for the next turn of the loop, still in the socket.
     fn onReadable(self: *Engine, c: *Conn) RunError!void {
         var frames: usize = 0;
-        while (c.live() and frames < per_tick_max and !self.stop_requested.load(.acquire)) {
+        while (c.live() and c.rest == null and frames < per_tick_max and !self.stop_requested.load(.acquire)) {
             const buf = c.in.?;
             const got = socket.recvSome(c.fd, buf[c.in_len..c.need]) catch |err| switch (err) {
                 error.RecvFailed => {
@@ -1711,9 +1758,12 @@ pub const Engine = struct {
                 };
                 self.sendChunked(c, msg, .state, bytes);
             },
-            .chunks => |ch| {
-                defer self.gpa.free(ch.bytes);
-                self.sendChunked(c, msg, ch.kind, ch.bytes);
+            .chunks => |ch| switch (ch.kind) {
+                .export_text => self.sendExport(c, msg, ch.bytes),
+                .state, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {
+                    defer self.gpa.free(ch.bytes);
+                    self.sendChunked(c, msg, ch.kind, ch.bytes);
+                },
             },
         }
     }
@@ -1727,6 +1777,12 @@ pub const Engine = struct {
     }
 
     fn sendReply(self: *Engine, c: *Conn, msg: *const socket.Message) void {
+        self.queue(c, self.encodeReply(c, msg.header.session, msg.header.number) orelse return self.closeConn(c));
+    }
+
+    /// `self.reply` as a message to `c`, in `out_buf`; null when the peer's version of it does
+    /// not fit one.
+    fn encodeReply(self: *Engine, c: *const Conn, session: u64, number: u64) ?[]const u8 {
         const older: ?(api.EncodeError![]u8) = switch (c.negotiated_version) {
             8 => api.encodeReplyBodyV8(self.reply, self.out_buf[api.header_size..]),
             9 => api.encodeReplyBodyV9(self.reply, self.out_buf[api.header_size..]),
@@ -1734,12 +1790,26 @@ pub const Engine = struct {
         };
         if (older) |encoded| {
             const body = encoded catch |err| switch (err) {
-                error.NoSpace => return self.closeConn(c),
+                error.NoSpace => return null,
             };
-            self.queue(c, socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .reply, msg.header.session, msg.header.number, &socket.no_nonce, body.len));
-            return;
+            return socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .reply, session, number, &socket.no_nonce, body.len);
         }
-        self.send(c, .reply, msg.header.session, msg.header.number, self.reply);
+        return socket.encodeMessageVersioned(self.out_buf, c.negotiated_version, .reply, session, number, &socket.no_nonce, self.reply);
+    }
+
+    /// Sends the text of an export, which it takes, a chunk at a time as the peer takes them. A
+    /// follower's events would come between them: it gets only what its queue holds at once.
+    fn sendExport(self: *Engine, c: *Conn, msg: *const socket.Message, text: []u8) void {
+        var held: usize = text.len;
+        for (&self.conns) |*other| held += if (other.rest) |rest| rest.text.len else 0;
+        const most = if (c.follow == null) self.opts.export_text_max else self.opts.out_queue_max / 2;
+        const count = std.math.cast(u16, @max(1, std.math.divCeil(usize, text.len, chunk_size) catch 1));
+        if (held > most or count == null) {
+            self.gpa.free(text);
+            return self.readRefused(c, msg, .source_full);
+        }
+        c.rest = .{ .text = text, .session = msg.header.session, .number = msg.header.number, .index = 0, .count = count.? };
+        self.flushOut(c);
     }
 
     fn readRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
@@ -1771,19 +1841,20 @@ pub const Engine = struct {
                     self.chunk.bytes = chunk_bytes;
                     self.send(c, .state, msg.header.session, msg.header.number, self.chunk);
                 },
-                .export_text, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {
+                // An export goes through `sendExport`.
+                .export_text => return,
+                .extensions_list, .extensions_inspect, .panels_list, .panels_show => {
                     const chunk: api.Chunk = .{
                         .index = @intCast(i),
                         .count = @intCast(count),
                         .bytes = chunk_bytes,
                     };
                     self.reply.* = .{ .read = switch (kind) {
-                        .export_text => .{ .receipts_export = .{ .text = chunk } },
                         .extensions_list => .{ .extensions_list = chunk },
                         .extensions_inspect => .{ .extensions_inspect = chunk },
                         .panels_list => .{ .panels_list = chunk },
                         .panels_show => .{ .panels_show = chunk },
-                        .state => unreachable,
+                        .state, .export_text => unreachable,
                     } };
                     self.sendReply(c, msg);
                 },
@@ -4132,16 +4203,13 @@ pub const Engine = struct {
         switch (e.format) {
             .markdown, .jsonl => {
                 const path = dest orelse {
-                    // Text handed back must fit what one connection may hold: it is written into
-                    // a buffer of that size, and a longer export is written to a file.
-                    const buf = try self.gpa.alloc(u8, self.opts.out_queue_max / 2);
-                    defer self.gpa.free(buf);
-                    var w: std.Io.Writer = .fixed(buf);
-                    job.text(&w) catch |err| switch (err) {
-                        error.WriteFailed => return self.refuse(.source_full),
+                    var text: BoundedText = .init(self.gpa, self.opts.export_text_max);
+                    defer text.deinit();
+                    job.text(&text.w) catch |err| switch (err) {
+                        error.WriteFailed => return if (text.out_of_memory) error.OutOfMemory else self.refuse(.source_full),
                         error.OutOfMemory, error.Damaged => |x| return x,
                     };
-                    return .{ .chunks = .{ .bytes = try self.gpa.dupe(u8, w.buffered()), .kind = .export_text } };
+                    return .{ .chunks = .{ .bytes = try text.toOwnedSlice(), .kind = .export_text } };
                 };
                 var dir_buf: sys.PathBuf = undefined;
                 const dir = sys.pathZ(&dir_buf, "{s}", .{std.fs.path.dirname(path).?}) catch return self.refuse(.write_failed);
@@ -4577,6 +4645,10 @@ const DiffFold = struct {
 /// gave a file, `removed` for one gone at its end, `changed` for any other; one that is there on neither side
 /// has none. A file that no line names before its first change in the span was there all along. A rename is
 /// its old path gone and its new one made, and that of a folder so for each file known in it.
+///
+/// A change of a file the disk tap had no name for is the change of the file another line of the span
+/// names: one still open after its removal, or one whose name came after its data. It is that file's row
+/// then, and it has one of its own, `<orphan INO>`, only when no line of the span names it.
 const DiffFolder = struct {
     /// What the rows are made in: the request's arena.
     gpa: std.mem.Allocator,
@@ -4588,6 +4660,11 @@ const DiffFolder = struct {
     path_buf: std.ArrayList(u8) = .empty,
     old_buf: std.ArrayList(u8) = .empty,
     inode_buf: [32]u8 = undefined,
+    /// Each file a line of the span names.
+    named: std.AutoHashMapUnmanaged(file_tree.Id, void) = .empty,
+    /// Each file the span changed with no name for it, and its size then; null when a line that named it
+    /// said its size since.
+    nameless: std.AutoArrayHashMapUnmanaged(file_tree.Id, ?u64) = .empty,
 
     fn init(gpa: std.mem.Allocator, kept: std.mem.Allocator) DiffFolder {
         return .{ .gpa = gpa, .kept = kept, .files = .init(kept) };
@@ -4652,18 +4729,52 @@ const DiffFolder = struct {
     fn inSpan(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
         const read = try f.lineOf(l) orelse return;
         try f.span();
+        if (read.line.id) |id| {
+            if (isNameless(&read.line, id)) {
+                const size = try f.nameless.getOrPut(f.gpa, id);
+                if (!size.found_existing or read.line.size != null) size.value_ptr.* = read.line.size;
+                return;
+            }
+            try f.named.put(f.gpa, id, {});
+            if (read.line.size != null) if (f.nameless.getPtr(id)) |size| {
+                size.* = null;
+            };
+        }
         try f.files.take(read.line);
     }
 
-    fn rows(f: *DiffFolder) error{OutOfMemory}![]const DiffFold {
+    /// Whether the path of a line says only that the disk tap had no name for file `id`.
+    fn isNameless(line: *const file_tree.Line, id: file_tree.Id) bool {
+        var buf: [40]u8 = undefined;
+        return std.mem.eql(u8, line.path, orphanPath(&buf, id));
+    }
+
+    fn orphanPath(buf: *[40]u8, id: file_tree.Id) []const u8 {
+        return std.fmt.bufPrint(buf, "<orphan {d}>", .{id.ino}) catch |err| switch (err) {
+            error.NoSpaceLeft => unreachable, // the digits of a u64 fit
+        };
+    }
+
+    /// The span ends: each change of a file with no name is the named file's, or a row of its own.
+    fn end(f: *DiffFolder) error{OutOfMemory}!void {
         try f.span();
+        for (f.nameless.keys(), f.nameless.values()) |id, size| {
+            if (f.named.contains(id)) continue;
+            var buf: [40]u8 = undefined;
+            try f.files.take(.{ .op = .change, .path = orphanPath(&buf, id), .size = size, .id = id });
+        }
+        try f.files.resize(&f.nameless);
+    }
+
+    fn rows(f: *DiffFolder) error{OutOfMemory}![]const DiffFold {
+        try f.end();
         return f.rowsOf(&try f.files.changes(f.gpa));
     }
 
     /// The rows of the end of `to` against the end of this one, two branches of one.
     fn rowsAcross(f: *DiffFolder, to: *DiffFolder) error{OutOfMemory}![]const DiffFold {
-        try f.span();
-        try to.span();
+        try f.end();
+        try to.end();
         return f.rowsOf(&try file_tree.Tree.across(f.gpa, &f.files, &to.files));
     }
 
@@ -4769,6 +4880,71 @@ fn factKind(l: *const receipts.Line) ?api.FactKind {
         .control, .report => null,
     };
 }
+
+/// Text written into memory that grows with it, up to `max` bytes: a write past them fails, and
+/// one there was no memory for fails with `out_of_memory` set.
+const BoundedText = struct {
+    gpa: std.mem.Allocator,
+    max: usize,
+    out_of_memory: bool = false,
+    w: std.Io.Writer,
+
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain, .rebase = rebase, .flush = std.Io.Writer.noopFlush };
+
+    fn init(gpa: std.mem.Allocator, max: usize) BoundedText {
+        return .{ .gpa = gpa, .max = max, .w = .{ .buffer = &.{}, .vtable = &vtable } };
+    }
+
+    fn deinit(t: *BoundedText) void {
+        t.gpa.free(t.w.buffer);
+        t.w.buffer = &.{};
+        t.w.end = 0;
+    }
+
+    fn toOwnedSlice(t: *BoundedText) error{OutOfMemory}![]u8 {
+        const text = try t.gpa.realloc(t.w.buffer, t.w.end);
+        t.w.buffer = &.{};
+        t.w.end = 0;
+        return text;
+    }
+
+    fn room(t: *BoundedText, more: usize) std.Io.Writer.Error!void {
+        const need = std.math.add(usize, t.w.end, more) catch return error.WriteFailed;
+        if (need <= t.w.buffer.len) return;
+        if (need > t.max) return error.WriteFailed;
+        const size = @min(t.max, @max(need, 2 * t.w.buffer.len, 64 << 10));
+        t.w.buffer = t.gpa.realloc(t.w.buffer, size) catch |err| switch (err) {
+            error.OutOfMemory => {
+                t.out_of_memory = true;
+                return error.WriteFailed;
+            },
+        };
+    }
+
+    fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
+        // Nothing written ever leaves the buffer.
+        _ = preserve;
+        const t: *BoundedText = @alignCast(@fieldParentPtr("w", w));
+        try t.room(capacity);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const t: *BoundedText = @alignCast(@fieldParentPtr("w", w));
+        const last = data[data.len - 1];
+        var total: usize = last.len * splat;
+        for (data[0 .. data.len - 1]) |bytes| total += bytes.len;
+        try t.room(total);
+        for (data[0 .. data.len - 1]) |bytes| {
+            @memcpy(w.buffer[w.end..][0..bytes.len], bytes);
+            w.end += bytes.len;
+        }
+        for (0..splat) |_| {
+            @memcpy(w.buffer[w.end..][0..last.len], last);
+            w.end += last.len;
+        }
+        return total;
+    }
+};
 
 /// What an export writes, from a receipt's summary and a source of its lines: its text as
 /// Markdown or JSON lines, or the files of a bundle.
@@ -6853,6 +7029,98 @@ test "across a restore: no receipt runs to 4 from 2, which is not on its way" {
     }.run);
 }
 
+/// The boot of a Linux computer as its record holds it, on `computer`: `reports` lines of the
+/// kernel ring's and `facts` of the disk tap's.
+fn writeBoot(e: *Engine, computer: u64, reports: usize, facts: usize) !void {
+    const scope = try e.rt.recording.scopeFor(computer);
+    scope.segment_size_max = recorder.segment_size_max_default;
+    const t: i64 = 1_800_000_000_000_000_000;
+    var buf: [512]u8 = undefined;
+    for (0..reports) |i| {
+        const fields = try std.fmt.bufPrint(&buf, "op=\"create\";pid={d};pser={d};thread=false;dev=26;ino={d};gen=1;sync_tid=0;aux=0;name=\"memory.pressure\"", .{ i, i, i });
+        try scope.append(t, "file", .{ .inside_report = .kernel_ring }, RawFields{ .text = fields });
+    }
+    for (0..facts) |i| {
+        const fields = try std.fmt.bufPrint(&buf, "op=\"change\";path=\"/var/lib/systemd/unit-{d}\";ino={d};gen=1;commit={d};size=1;mode=33188;metadata=true;checksum_unchecked=false", .{ i, i, i });
+        try scope.append(t, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .text = fields });
+    }
+}
+
+test "the receipt of a computer's first boot is handed back whole as text, past what one connection holds at once" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    e.read_request = try gpa.create(api.Read);
+    defer gpa.destroy(e.read_request);
+    defer for (&e.conns) |*c| e.closeConn(c);
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    try writeBoot(e, 1, 12_000, 2_500);
+    try host.run(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = try api.Label.init("booted") } } });
+
+    var fds: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    const c = &e.conns[0];
+    const peer = try connOf(c, fds);
+    defer sys.close(peer);
+    const sent = try readFrom(e, c, peer, .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(1) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } });
+    defer gpa.free(sent);
+    try std.testing.expect(c.live());
+
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var at: usize = 0;
+    var index: u16 = 0;
+    var count: u16 = 1;
+    while (at < sent.len) : (index += 1) {
+        const header = try api.decodeHeader(sent[at..][0..api.header_size]);
+        try api.decodeAll(api.ReplyBody, sent[at + api.header_size ..][0..header.body_size], reply);
+        at += api.header_size + header.body_size;
+        switch (reply.read) {
+            .refused => |code| {
+                std.debug.print("the export was refused: {t}\n", .{code});
+                return error.TestUnexpectedResult;
+            },
+            .receipts_export => |x| {
+                try std.testing.expectEqual(index, x.text.index);
+                count = x.text.count;
+                try text.appendSlice(gpa, x.text.bytes.slice());
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(count, index);
+    // The whole receipt: past the most bytes one connection holds waiting, its last line there.
+    try std.testing.expect(text.items.len > e.opts.out_queue_max);
+    try std.testing.expect(std.mem.startsWith(u8, text.items, "# Receipt 1\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text.items, "```\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text.items, "\"label\":\"booted\"") != null);
+    // Nothing of it is held once it was sent.
+    try std.testing.expect(c.rest == null);
+
+    // Past the most the engine holds, it is refused by name, and the connection answers on.
+    e.opts.export_text_max = text.items.len - 1;
+    const refused = try readFrom(e, c, peer, .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(1) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } });
+    defer gpa.free(refused);
+    try api.decodeAll(api.ReplyBody, refused[api.header_size..], reply);
+    try std.testing.expectEqual(api.ErrorCode.source_full, reply.read.refused);
+    try std.testing.expect(c.live());
+}
+
 test "a half-close during a frame drains replies owed for earlier requests" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
@@ -8677,6 +8945,49 @@ test "the sizes a diff keeps before its span hold only the paths there: a path m
     }
     try std.testing.expectEqual(@as(usize, 0), fold.files.count());
     try std.testing.expectEqual(after_one, counting.allocated_bytes - counting.freed_bytes);
+}
+
+test "a change said of an inode with no name is the change of the file the span names, and one no line names has a row of its own" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var fold: DiffFolder = .init(arena.allocator(), gpa);
+    defer fold.deinit();
+    // The other of two branches compared, on which nothing changed.
+    var none = try fold.branch();
+    defer none.deinit();
+    const lines = try receipts.parseLines(arena.allocator(),
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 13>","ino":13,"gen":5,"size":10}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"create","path":"/work/kept.txt","ino":13,"gen":5,"size":10}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 13>","ino":13,"gen":5,"size":12}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"create","path":"/tmp/gone.tmp","ino":14,"gen":5,"size":1}
+        \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"unlink","path":"/tmp/gone.tmp","ino":14,"gen":5,"size":1}
+        \\{"v":1,"seq":6,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 14>","ino":14,"gen":5,"size":0}
+        \\{"v":1,"seq":7,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 15>","ino":15,"gen":5,"size":7}
+        \\{"v":1,"seq":8,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 16>","ino":16,"gen":5,"size":3}
+        \\{"v":1,"seq":9,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"unlink","path":"/etc/old.conf","ino":16,"gen":5,"size":3}
+        \\
+    );
+    for (lines) |*l| try fold.inSpan(l);
+    const Want = struct { path: []const u8, kind: api.DiffKind, after: ?u64 };
+    const want = [_]Want{
+        .{ .path = "/etc/old.conf", .kind = .removed, .after = null },
+        .{ .path = "/work/kept.txt", .kind = .added, .after = 12 },
+        .{ .path = "<orphan 15>", .kind = .changed, .after = 7 },
+    };
+    const rows = try fold.rows();
+    try std.testing.expectEqual(want.len, rows.len);
+    for (want) |w| {
+        const row = for (rows) |*r| {
+            if (std.mem.eql(u8, r.path, w.path)) break r;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(w.kind, row.kind);
+        try std.testing.expectEqual(w.after, row.size_after);
+    }
+    // Two branches compared leave out the same one.
+    for (try none.rowsAcross(&fold)) |row| {
+        try std.testing.expect(!std.mem.eql(u8, row.path, "<orphan 13>") and !std.mem.eql(u8, row.path, "<orphan 14>") and !std.mem.eql(u8, row.path, "<orphan 16>"));
+    }
 }
 
 /// The lines the boundary writes of model calls on `computer`, as `managed_record.zig` maps

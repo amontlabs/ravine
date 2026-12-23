@@ -184,6 +184,18 @@ pub const Tree = struct {
         }
     }
 
+    /// Gives each file a line of the span named, and that is still there, the size `sizes` has for it: what
+    /// lines that could not name it said last.
+    pub fn resize(t: *Tree, sizes: *const std.AutoArrayHashMapUnmanaged(Id, ?u64)) Error!void {
+        if (sizes.count() == 0) return;
+        try t.settle();
+        for (t.nodes.items) |*n| {
+            if (n.parent == none or !n.touched) continue;
+            const size = sizes.get(n.id orelse continue) orelse continue;
+            if (size) |s| n.size = s;
+        }
+    }
+
     /// The same files in a tree of their own, before the span: another branch goes on from here.
     pub fn branch(t: *Tree, gpa: std.mem.Allocator) Error!Tree {
         try t.settle();

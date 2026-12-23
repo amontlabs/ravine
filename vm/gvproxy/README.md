@@ -9,7 +9,7 @@ computer's virtual network, its DNS server and the connections it opens on the M
 - `gvisor-tap-vsock` at `3711fba6d1383bfb3be5d600ae17ea9cd3ffd31b`,
 - merged with the head of PR 750, `4f8f102b33d7d18cdb713deee3e415e462b65dd7` (an observer of the
   DNS server's upstream answers),
-- then `patches/0001` to `0026` with `git am`, in order.
+- then `patches/0001` to `0027` with `git am`, in order.
 
 `./verify-patches.sh --test` does exactly that in a temporary clone, builds gvproxy for macOS and
 Linux, and runs the tests of every package the series touches and of `egress/`. `--keep DIR`
@@ -45,13 +45,16 @@ leaves the patched tree in `DIR` for a build: `go build ./cmd/gvproxy`.
 | 0024 | Denied UDP and ICMP attempts notify the `-outbound-handoff` socket with a header-only PROXY v2 notice (DGRAM/UNSPEC) so the boundary records them without opening any host socket |
 | 0025 | Denied TCP attempts (including private/LAN/host/link-local metadata refused by `-outbound-deny`) notify `-outbound-handoff` with a header-only PROXY v2 LOCAL notice (`0x20`) without opening any host socket |
 | 0026 | Azure's WireServer, `168.63.129.16`, is refused in every mode |
+| 0027 | `-handoff-placeholders`: TCP connections to the addresses Ravine's resolver makes up go to the hand-off socket, over `0020` and the deny list |
 
 0001 to 0014 are the series of `research/2026-11-30-vsock-soak-and-patches`, unchanged. 0015
 to 0022 fix what `research/2026-12-01-vm-kernel-patches-exploit-audit` and
 `research/2026-12-01-vm-kernel-wave2-counter-audit` found. 0023 fixes a startup panic seen when
 running gvproxy on a real socketpair. 0024 and 0025 feed denied UDP/ICMP and denied TCP attempts
 to `relay.zig` so `denied-attempts-are-recorded` holds end-to-end. 0026 refuses Azure's
-WireServer, which answers for the host from an address in public space.
+WireServer, which answers for the host from an address in public space. 0027 lets a connection to a
+placeholder address (`limited-ask-unlisted-hosts`) reach the boundary that gave it, which 0020
+refused first.
 
 ## What `-sealed` does
 
@@ -80,6 +83,14 @@ In every mode, these are refused before and after NAT: `64:ff9b::/96` and `64:ff
 (NAT64), `2002::/16` (6to4), `198.18.0.0/15` (proxy apps' fake-IP answers, benchmark networks),
 `192.0.0.0/24` (NAT64 discovery at `192.0.0.170` and `.171`, other special uses),
 `168.63.129.16/32` (Azure's WireServer, which answers for the host on an Azure machine).
+
+One exception, only when named: `-handoff-placeholders 198.18.0.0/15`, which Ravine passes with
+`-sealed`, hands TCP connections to that range to the `-outbound-handoff` socket, over the deny list
+too (a proxy app's interface puts the range in `host-networks`). Ravine's resolver gives a limited
+computer addresses from it for names not on its list. gvproxy still dials nothing there, UDP and
+ping to it stay refused, and the boundary never dials it: it looks up the name the address stands
+for once you allow it, and refuses every other connection to the range. gvproxy refuses to start
+with the flag and no hand-off socket, or with `-closed`.
 
 Connection facts belong where packets are whole: the hand-off receives every TCP connection
 after reassembly, with the computer's source address and port.

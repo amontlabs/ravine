@@ -70,6 +70,8 @@ pub const orphan_block_magic = 0x0b10ca04;
 pub const orphan_block_slots = (block_size - 8) / 4;
 pub const orphan_block_magic_at = orphan_block_slots * 4;
 pub const ro_sparse_super = 0x1;
+pub const ro_gdt_csum = 0x10;
+pub const ro_metadata_csum = 0x400;
 pub const incompat_flex_bg = 0x200;
 pub const incompat_csum_seed = 0x2000;
 
@@ -150,7 +152,8 @@ pub const FdBlockReader = struct {
     }
 };
 
-pub const Group = struct { bbitmap: u64, ibitmap: u64, itable: u64, flags: u16 };
+/// `unused` is how many inodes at the end of the group's table were never used, 0 when it does not say.
+pub const Group = struct { bbitmap: u64, ibitmap: u64, itable: u64, flags: u16, unused: u32 };
 
 /// Where everything of one filesystem lies.
 pub const Geo = struct {
@@ -188,8 +191,7 @@ pub const Geo = struct {
         var block: Block = undefined;
         var loaded: ?u64 = null;
         for (geo.groups, 0..) |*g, gi| {
-            const off = @as(u64, gi) * geo.desc_size;
-            const at = geo.first_data + 1 + off / block_size;
+            const at = geo.groupBlock(@intCast(gi));
             if (at >= geo.blocks_count) return error.Descriptor;
             if (loaded != at) {
                 try reader.get(at, &block);
@@ -202,14 +204,17 @@ pub const Geo = struct {
     }
 
     /// Group `gi` as `block`, the block of the descriptors that holds it, says it is.
-    fn group(self: *const Geo, block: *const Block, gi: u32) Group {
+    pub fn group(self: *const Geo, block: *const Block, gi: u32) Group {
         const d = block[@intCast(@as(u64, gi) * self.desc_size % block_size)..][0..self.desc_size];
         const big = self.desc_size >= 64;
+        // A group counts its inodes never used only when its descriptor carries a checksum.
+        const counts_unused = self.feature_ro & (ro_gdt_csum | ro_metadata_csum) != 0;
         return .{
             .bbitmap = @as(u64, le32(d, 0)) | if (big) @as(u64, le32(d, 0x20)) << 32 else 0,
             .ibitmap = @as(u64, le32(d, 4)) | if (big) @as(u64, le32(d, 0x24)) << 32 else 0,
             .itable = @as(u64, le32(d, 8)) | if (big) @as(u64, le32(d, 0x28)) << 32 else 0,
             .flags = le16(d, 0x12),
+            .unused = if (!counts_unused) 0 else @as(u32, le16(d, 0x1C)) | if (big) @as(u32, le16(d, 0x32)) << 16 else 0,
         };
     }
 
@@ -222,6 +227,11 @@ pub const Geo = struct {
             if (@field(self, f) != @field(o, f)) return false;
         }
         return true;
+    }
+
+    /// The block of the descriptors that holds group `gi`'s.
+    pub fn groupBlock(self: *const Geo, gi: u32) u64 {
+        return self.first_data + 1 + @as(u64, gi) * self.desc_size / block_size;
     }
 
     /// Whether block `at` holds group descriptors.

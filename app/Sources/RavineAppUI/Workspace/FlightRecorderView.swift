@@ -1086,9 +1086,13 @@ struct FlightRecorderView: View {
     private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan) {
         switch request.action {
         case .jump(let seq, let computer):
+            let asked = RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines)
+            // A line held that the span does not show was not let go of.
+            let isHeld = if case .computer(let id) = asked.scope {
+                store.recordsByComputer[id]?.value?.holds(seq: asked.seq) == true
+            } else { false }
             let wanted = RecorderModel.oldestHeld(
-                RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines),
-                in: span.receiptLines, unreadable: span.unreadable, isCut: span.isCut)
+                asked, in: span.receiptLines, unreadable: span.unreadable, isCut: span.isCut && !isHeld)
             if let entry = model.entry(for: wanted) {
                 if case .folded(let run) = entry {
                     unfoldedKeys.insert(run.foldKey)
@@ -1569,12 +1573,12 @@ struct RecorderModel: Sendable {
         return RecordLineID(scope: other.computer, seq: seq)
     }
 
-    /// `wanted`, or the oldest line held of its computer when it is older than that and `lines` are what is
-    /// left of a longer record: the list then stands at its end, beside the notice that says so.
+    /// `wanted`, or the oldest line held of its computer after it when it is not among `lines` and they are
+    /// what is left of a longer record. A line held may be older than one let go of.
     static func oldestHeld(
         _ wanted: RecordLineID, in lines: [RecordLine], unreadable: [PresentedUnreadableLine], isCut: Bool
     ) -> RecordLineID {
-        guard isCut, let oldest = lines.first(where: { $0.computer == wanted.scope }), wanted.seq < oldest.seq,
+        guard isCut, let oldest = lines.first(where: { $0.computer == wanted.scope && $0.seq >= wanted.seq }),
               !unreadable.contains(where: { $0.scope == wanted.scope && $0.line.seq == wanted.seq })
         else { return wanted }
         return oldest.lineID

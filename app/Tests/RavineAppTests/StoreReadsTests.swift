@@ -118,13 +118,14 @@ import Testing
         func timed() -> [String] { h.store.historyEntries.filter { $0.time != nil }.map(\.title) }
         let told = timed()
         #expect(told == ["Allowed registry.npmjs.org on web", "Started web", "Set up web"])
-        // An `npm ci`: more lines than the app holds, none of them an event.
+        // An `npm ci`: more facts than the app holds, none of them an event.
         h.engine.locked {
             let first = (h.engine.recordLines(c).last?.seq ?? 0) + 1
-            h.engine.extraRecordLines[c] = (0..<UInt64(RecordLog.capacity + 50)).map { RecordLogBoundsTests.line(first + $0) }
+            h.engine.extraRecordLines[c] = (0..<UInt64(RecordLog.capacity + 50)).map { RecordLogBoundsTests.line(first + $0, is: .fact) }
         }
         #expect(await h.store.loadRecords(computer: c))
         #expect(h.store.recordsByComputer[c]?.value?.isTruncated == true)
+        #expect(h.store.recordsByComputer[c]?.value?.holds(seq: 1) == false)
         #expect(timed() == told)
         #expect(!h.store.historyEntries.contains { $0.source == .liveEvent })
         await h.stop()
