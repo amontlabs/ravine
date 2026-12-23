@@ -575,6 +575,12 @@ pub fn about(f: Failure) []const u8 {
 
 const testing = std.testing;
 
+test "a value of several lines is refused with no way named that refuses it too" {
+    const said = about(.secret_value_lines);
+    try std.testing.expect(std.mem.find(u8, said, "one line") != null);
+    try std.testing.expect(std.mem.find(u8, said, "--value") == null);
+}
+
 test "every refusal of the engine exits with 1, but those that never reached it or whose outcome is unknown" {
     for (std.enums.values(api.ErrorCode)) |code| {
         const want: Exit = switch (code) {
