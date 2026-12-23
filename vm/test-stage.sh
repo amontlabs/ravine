@@ -239,6 +239,12 @@ check_target() {
     exit 1
   fi
   "$stage" --target "$target" --check --allow-local --out "$t/local"
+  # So does a directory that also holds a file staging did not put there, which is kept.
+  cp -R "$out" "$t/local-mine"
+  printf 'keep' > "$t/local-mine/notes.txt"
+  refuse_local "$target" "$t/local-lib" "$t/local-mine" "$lib" "$out/$lib" "a directory that holds other files"
+  [[ "$(cat "$t/local-mine/notes.txt" 2>/dev/null)" == keep ]] ||
+    { echo "--local-libkrun removed a file it did not stage" >&2; exit 1; }
   # A second local library replaces the first.
   printf 'second-local-libkrun-%s' "$target" > "$t/local-lib2"
   "$stage" --target "$target" --local-libkrun "$t/local-lib2" --out "$t/local"

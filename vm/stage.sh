@@ -372,16 +372,16 @@ verify_staged_dir() {
 }
 
 # Staging replaces its directory whole, so one holding anything a staging did not put there is
-# refused: `--out` naming a folder of one's own never empties it.
+# refused: `--out` naming a folder of one's own never empties it. The second argument is what to do.
 refuse_foreign_out() {
-  local dir="$1" foreign
+  local dir="$1" advice="${2:-give a new or empty --out}" foreign
   [[ -e "$dir" ]] || return 0
   foreign="$(find "$dir/" -mindepth 1 -maxdepth 1 ! \( -type f \( \
     -name libkrun.dylib -o -name libkrun.so -o -name gvproxy -o -name Image -o -name vmlinux -o \
     -name config -o -name THIRD_PARTY_NOTICES.txt -o -name MANIFEST.json -o -name SHA256SUMS -o \
     -name .DS_Store \) \) | sed -n 1p)"
   if [[ -n "$foreign" ]]; then
-    echo "vm/stage.sh: $dir holds ${foreign##*/}, which staging did not put there: give a new or empty --out" >&2
+    echo "vm/stage.sh: $dir holds ${foreign##*/}, which staging did not put there: $advice" >&2
     exit 1
   fi
 }
@@ -677,6 +677,7 @@ do_local_libkrun() {
     echo "vm/stage.sh --local-libkrun: $out_dir is damaged or was staged from another vm/ tree than $hash; run vm/stage.sh first" >&2
     exit 1
   fi
+  refuse_foreign_out "$out_dir" "move it out first"
 
   parent="$(dirname "$out_dir")"
   stage_tmp="$(mktemp -d "$parent/.vm-out.stage.XXXXXX")"
