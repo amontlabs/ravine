@@ -1697,6 +1697,11 @@ test "files imported: what Git and the tools around it write in a config never e
         .{ "x.odd", "a\x0b\x0c" }, .{ "x.more", acute },
     }) |pair| try fixture.expectRun(&.{ "git", "-C", repo, "config", pair[0], pair[1] });
     try fixture.expectRun(&.{ "git", "-C", repo, "config", "--unset", "x.trail" });
+    // A Git before 2.43.7 that was not mended (CVE-2025-48384) puts no quotes around the return,
+    // and an import ends at such a line: another reader may end the value there.
+    if (std.mem.indexOf(u8, try tmp.readFile(a, "repo", ".git/config"), "= a\rb\n") != null) {
+        try fixture.expectRun(&.{ "git", "-C", repo, "config", "--unset", "x.return" });
+    }
     try fixture.expectRun(&.{ "git", "-C", repo, "remote", "add", "o", "https://h/x.git" });
     // A worktree with a config of its own, and a submodule.
     const wt = try tmp.path("wt");
