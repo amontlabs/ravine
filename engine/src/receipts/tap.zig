@@ -154,6 +154,14 @@ pub const Taps = struct {
         for (&ts.of.values) |*t| t.deinit(gpa);
     }
 
+    /// Another that says the same, and goes on by itself.
+    pub fn clone(ts: *const Taps, gpa: std.mem.Allocator) error{OutOfMemory}!Taps {
+        var out: Taps = .init(false);
+        errdefer out.deinit(gpa);
+        for (&ts.of.values, &out.of.values) |*t, *o| try t.cloneInto(o, gpa);
+        return out;
+    }
+
     /// Whether a line of this kind says something here beyond what `Tag.of` reads of it: no other
     /// need be read whole.
     pub fn reads(kind: []const u8, is_report: bool) bool {
@@ -404,6 +412,13 @@ pub const Tap = struct {
         t.gaps.deinit(gpa);
         t.unsaid.deinit(gpa);
         t.* = .{ .expected = t.expected };
+    }
+
+    fn cloneInto(t: *const Tap, out: *Tap, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        out.* = t.*;
+        const lists = .{ "taken", "helpers", "counts", "spans", "gaps", "unsaid" };
+        inline for (lists) |name| @field(out, name) = .empty;
+        inline for (lists) |name| @field(out, name) = try @field(t, name).clone(gpa);
     }
 
     // --- The record's lines.
