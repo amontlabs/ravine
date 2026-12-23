@@ -47,6 +47,7 @@ test "a refused manifest says its line and what is wrong there, for every reason
         .{ "{\n  \"v\": 2\n}", error.BadVersion, "acme.json, line 2 (badVersion at v): \"v\" has to be 1, the only version of a manifest this Ravine reads." },
         .{ "{\n  \"v\": 1,\n  \"kind\": \"computer\"\n}", error.UnsupportedKind, "acme.json, line 3 (unsupportedKind at kind): \"kind\" has to be \"declarative\": this Ravine imports no other kind of extension." },
         .{ "{\n  \"v\": 1,\n  \"kind\": \"declarative\",\n  \"id\": \"Acme\"\n}", error.BadId, "acme.json, line 4 (badId at id): this has to be 1 to 64 small letters, digits and dashes, with no dash at either end." },
+        .{ with(hosts ++ ",\n  \"rules\": [\n    { \"id\": \"ask-a\", \"action\": \"deny\", \"when\": { \"host\": \"api.acme.dev\", \"fact\": \"tool_declared\" } } ]"), error.BadId, "acme.json, line 10 (badId at rules[0].id): this has to be 1 to 64 small letters, digits and dashes, with no dash at either end, and can't begin with ask-, which Ravine keeps for the rules your answers add." },
         .{ with(",\n  \"about\": \"\""), error.BadText, "acme.json, line 6 (badText at about): this text is empty, is longer than 200 bytes, or holds a character that can't be seen." },
         .{ with(",\n  \"presets\": {\n    \"hosts\": [\n      \"api.acme.dev\",\n      \"localhost\"\n    ]\n  }"), error.BadHost, "acme.json, line 9 (badHost at presets.hosts[1]): a host is the public name of a server in small letters, such as api.acme.dev: no address, no single word, no * and no port." },
         .{ with(",\n  \"presets\": { \"services\": [\n    { \"id\": \"a\", \"name\": \"A\", \"port\": 80 } ] }"), error.BadPort, "acme.json, line 7 (badPort at presets.services[0].port): a port is a whole number from 1024 to 65535." },
@@ -167,6 +168,13 @@ test "a map or a panel beside a manifest that is refused is named, with its line
     try e.expect(bytes, "p.json: a name is written twice in one object.");
     try e.put("p.json", "{\"id\":\"p\",\"title\":\"P\",\"where\":\"moon\",\"widgets\":[]}");
     try e.expect(bytes, "p.json: \"where\" has to be \"traffic\", \"computer\" or \"overview\".");
+    // A text that reads as another one than it is, in the title and in a label.
+    for ([_][]const u8{ "\"P\"", "\"Calls\"" }) |shown| {
+        const turned = try std.mem.replaceOwned(u8, gpa, good_panel, shown, "\"a\\u202eb\"");
+        defer gpa.free(turned);
+        try e.put("p.json", turned);
+        try e.expect(bytes, "p.json: a title, a label or a value is empty, is longer than 64 bytes, or holds a character that can't be seen.");
+    }
     try e.put("p.json", comptime blanks(panels.spec.spec_max + 1));
     try e.expect(bytes, "p.json: the panel is larger than the 64 KiB one may hold.");
     try e.put("p.json", good_panel);

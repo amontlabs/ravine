@@ -451,6 +451,13 @@ fn diskFact(op: @import("matcher").types.FileOp, ino: u64, size: u64) storage.ob
     return .{ .fact = .{ .commit = 7, .fact = .{ .op = op, .file = .{ .dev = 1, .ino = ino, .gen = 1 }, .size = size }, .checksum_unchecked = false } };
 }
 
+/// `ev`, of the transaction after those `diskFact` is of.
+fn nextCommit(ev: storage.observer.Event) storage.observer.Event {
+    var next = ev;
+    next.fact.commit += 1;
+    return next;
+}
+
 test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints compared by the file changes between them" {
     var b: Bench = .{ .tmp = undefined };
     var d = b.mock.driver();
@@ -489,9 +496,9 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
     _ = link.diskEvent(diskFact(.create, 15, 4), null);
     // Made and gone between the two: no row.
     _ = link.diskEvent(diskFact(.create, 16, 2), null);
-    _ = link.diskEvent(diskFact(.unlink, 16, 0), null);
+    _ = link.diskEvent(nextCommit(diskFact(.unlink, 16, 0)), null);
     // A name linked to a file is a path made.
-    _ = link.diskEvent(diskFact(.link, 18, 6), null);
+    _ = link.diskEvent(nextCommit(diskFact(.link, 18, 6)), null);
     try waitHeld(link, &.{.disk_tap});
     try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
     // After the second: no row either.
