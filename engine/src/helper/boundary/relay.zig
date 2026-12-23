@@ -2799,11 +2799,10 @@ const Exchange = struct {
     /// Holds a request read whole for your answer. It goes on when let go by your yes or by a
     /// newer rule, and not denied when decided again then (`DenyAlwaysWins`): a deny, or no rule
     /// that lets it through any more, uses the yes up.
-    fn holdRequest(self: *Exchange, fp: *const hold.Fingerprint, route: ?model.Route, method: []const u8) OneError!Released {
+    /// `facts` is what the rules decide it by: its whole path, which `fp` keeps only up to
+    /// `hold.rule_path_max`.
+    fn holdRequest(self: *Exchange, fp: *const hold.Fingerprint, route: ?model.Route, facts: rules.Facts) OneError!Released {
         const shared = self.conn.shared;
-        // The rules are asked about the path kept for them: one too long to keep is asked about
-        // with no path, which only a rule that refuses or holds matches.
-        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath(), .overridden = fp.overridden };
         var w: hold.Waiter = .{ .fp = fp.* };
         const outcome = shared.holds.admitAndWait(&w, .hold, net.monotonicMs() + self.conn.registry().limits().hold_ms, self.conn, Connection.requestGone, shared.hold_slice_ms) catch |err| switch (err) {
             error.Full, error.LogFailed => {
@@ -2832,7 +2831,7 @@ const Exchange = struct {
                 return .stop;
             },
             .go => |yes| {
-                const version = self.deniedNow(fp, yes, route, method, .release) orelse return .stop;
+                const version = self.deniedNow(fp, yes, route, facts, .release) orelse return .stop;
                 self.note("\"hold-ended\",\"how\":\"{s}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{ if (yes) |_| "allowed-by-you" else "allowed-by-rule", fp.key, version });
                 return .{ .go = yes };
             },
@@ -2847,8 +2846,7 @@ const Exchange = struct {
     /// version it still goes on under, or null when a deny, or no rule that lets it through any
     /// more, stops it: its yes is then used up, the record says so as `at` names, and the program
     /// is told why (`DenyAlwaysWins`).
-    fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8, at: DeniedAt) ?u64 {
-        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath(), .overridden = fp.overridden };
+    fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, facts: rules.Facts, at: DeniedAt) ?u64 {
         var http_text: policy.RuleText = undefined;
         var tool_text: policy.RuleText = undefined;
         const now = self.decidedNow(fp, facts, &http_text, &tool_text);
@@ -2952,7 +2950,7 @@ const Exchange = struct {
     /// while the request waited: it is opened again first, under the policy in force. Only then
     /// is the yes it carries written spent (`YesSpentOnce`); a request that cannot be sent gives
     /// its yes back for the next exact copy (`YesNeverLost`). Returns whether it is sent.
-    fn readyAfterHold(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8) bool {
+    fn readyAfterHold(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, facts: rules.Facts) bool {
         const shared = self.conn.shared;
         if (!self.upstreamOpen()) {
             if (yes) |y| shared.holds.giveBack(y, fp);
@@ -2962,7 +2960,7 @@ const Exchange = struct {
         }
         // Decided again once the host's side is ready: a deny put in force while it was
         // reached again uses the yes up.
-        _ = self.deniedNow(fp, yes, route, method, .forward) orelse return false;
+        _ = self.deniedNow(fp, yes, route, facts, .forward) orelse return false;
         const y = yes orelse return true;
         // Reaching the host may take seconds. A request nobody waits for any more is not sent, and
         // its yes is there for the copy the program sends next.
@@ -2986,7 +2984,7 @@ const Exchange = struct {
             return false;
         }
         // Writing the yes spent waits on the disk: a deny put in force meanwhile still wins.
-        _ = self.deniedNow(fp, null, route, method, .forward) orelse return false;
+        _ = self.deniedNow(fp, null, route, facts, .forward) orelse return false;
         return true;
     }
 
@@ -3118,9 +3116,6 @@ const Exchange = struct {
             allowed = self.askRules(head, &request, route, &rule_text) orelse return false;
         }
         const held_by_rule = allowed.held;
-        var method_copy: [hold.method_max]u8 = undefined;
-        const method_len = @min(request.method.of(head).len, method_copy.len);
-        @memcpy(method_copy[0..method_len], request.method.of(head)[0..method_len]);
         // What the rules decide it by, kept for as long as it is on its way: the head's bytes make
         // way for its body.
         const method_of = request.method.of(head);
@@ -3315,7 +3310,7 @@ const Exchange = struct {
                     self.refuseRequest(route, .held_not_answered);
                     return false;
                 };
-                switch (try @call(.never_inline, settleHeldRequest, .{ self, b, self.held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) {
+                switch (try @call(.never_inline, settleHeldRequest, .{ self, b, self.held.items, read_tools, allowed.rule, if (tools_hold) tools_now else null, route, on_way.facts })) {
                     .refused => return false,
                     .by_rule => {},
                     .by_you => on_way.by_you = true,
@@ -3588,7 +3583,7 @@ const Exchange = struct {
         http_rule: []const u8,
         tools_hold_now: ?ToolsNow,
         route: ?model.Route,
-        method: []const u8,
+        facts: rules.Facts,
     ) OneError!Settled {
         var fp = b.finish(hold.bodyHash(held_body));
         if (read_tools) |*r| fp.ruleTools(r.tools(), r.toolsOverflow());
@@ -3603,11 +3598,11 @@ const Exchange = struct {
         self.clearTools(&fp) catch |err| switch (err) {
             error.OutOfMemory => return error.Cut,
         };
-        const yes = switch (try self.holdRequest(&fp, route, method)) {
+        const yes = switch (try self.holdRequest(&fp, route, facts)) {
             .stop => return .refused,
             .go => |y| y,
         };
-        if (!self.readyAfterHold(&fp, yes, route, method)) return .refused;
+        if (!self.readyAfterHold(&fp, yes, route, facts)) return .refused;
         return if (yes == null) .by_rule else .by_you;
     }
 
@@ -7061,6 +7056,36 @@ test "a connection a yes let go whose lookup passes Ravine's limit gives the yes
 
 fn chargeWithId(comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("POST /v1/charges HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\namz-sdk-invocation-id: 3f1c2a9e-0d4b-4c55-9a77-1b2c3d4e5f60\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+}
+
+test "a request held with a long path is refused by no rule on another path, and by one on its own" {
+    const long = "/v1/" ++ @as([1100]u8, @splat('a'));
+    const holds = "{\"id\":\"ask-posts\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\"}";
+    const no_admin = "{\"id\":\"no-admin\",\"action\":\"deny\",\"host\":\"api.example.com\",\"path_prefix\":\"/admin\"}";
+    const no_v1 = "{\"id\":\"no-v1\",\"action\":\"deny\",\"host\":\"api.example.com\",\"path_prefix\":\"/v1/aaaa\"}";
+    for ([_]bool{ false, true }) |denied| {
+        const h = try Harness.create(ruledPolicy("1", ",\"rules\":[" ++ holds ++ "," ++ no_admin ++ "]"), null);
+        defer h.destroy();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write("POST " ++ long ++ " HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 2\r\n\r\nhi");
+        try waitParked(h, 1);
+        // A path too long to keep is not decided while the request waits: it is once it is let go.
+        if (denied) try h.apply(ruledPolicy("2", ",\"rule_version\":2,\"rules\":[" ++ holds ++ "," ++ no_v1 ++ "]"), 2000);
+        _ = try h.shared.holds.answer(.{ .key = heldKey(h), .gen = 1, .answer = .once, .version = h.shared.holds.version });
+        if (denied) {
+            const refused = try t.program.message(&pb);
+            try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 403 "));
+            try testing.expect(std.mem.find(u8, refused, "no-v1") != null);
+            try testing.expect(std.mem.find(u8, try h.lines(), "\"kind\":\"secret-swapped\"") == null);
+            continue;
+        }
+        try testing.expect(std.mem.endsWith(u8, try t.host.message(&hb), "\r\n\r\nhi"));
+        try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
+    }
 }
 
 test "two requests with the same amz-sdk-invocation-id and other bodies are two asks: a yes for one never lets the other through" {
