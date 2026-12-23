@@ -164,7 +164,7 @@ import Testing
     ) -> HistoryEntry {
         HistoryEntry(
             id: id, eventSeq: 1, time: nil, computer: computer, category: category, title: title, kind: .fact,
-            source: .record(lineSeq: 1), revert: nil)
+            source: .record(lineSeq: 1, of: nil), revert: nil)
     }
 
     /// A host, a computer or a rule named like a kind of change is not filed under it.
@@ -268,7 +268,7 @@ import Testing
         let revert = HistoryRevertAction(history: "h1", call: .restoreCheckpoint(computer: 1, checkpoint: 5))
         let asked = HistoryEntry(
             id: "h1:7", eventSeq: 7, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #5 of web",
-            kind: .fact, source: .record(lineSeq: 7), revert: revert)
+            kind: .fact, source: .record(lineSeq: 7, of: nil), revert: revert)
         let other = Self.entry("Allowed example.com on web", id: "h1:8")
         let all = [other, asked]
         #expect(OverviewInlineRestore.answer("h1:7", in: all, shown: all, seen: "h1:7") == .restore(computer: 1, checkpoint: 5, revert))
@@ -277,6 +277,31 @@ import Testing
         #expect(OverviewInlineRestore.answer("h1:7", in: [other], shown: [other], seen: nil) == .nothing, "no longer in History")
         #expect(OverviewInlineRestore.answer("h1:8", in: all, shown: all, seen: "h1:8") == .nothing)
         #expect(OverviewInlineRestore.answer(nil, in: all, shown: all, seen: nil) == .nothing)
+    }
+
+    // MARK: Opening
+
+    /// Each record numbers its lines apart: an entry whose line is held of the engine's own record alone opens
+    /// its computer with no line picked, never another line that has its number there.
+    @MainActor @Test func anEntryOpensALineOfItsComputersOwnRecordOnly() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        let history = h.engine.history
+        func entry(in computer: UInt64?) throws -> HistoryEntry {
+            let line = Wire.recordLine(
+                seq: 14_050, history: history, eventSeq: 900, computer: computer, timeNs: 1_764_000_000_000_000_000,
+                kind: "host_allowed", fields: ["computer_id": c, "host": "api.github.com"])
+            return try #require(HistoryBuilder.build(
+                recordItems: HistoryBuilder.recordItems([line]), liveEvents: [], projection: nil, names: [c: "web"]).first)
+        }
+        let shell = ShellState()
+        HistoryRowOpen.open(try entry(in: nil), in: h.store, shell: shell)
+        #expect(h.store.activeView == .computer(c) && h.store.lens(of: c) == .record)
+        #expect(shell.pendingRecordNavigation == nil)
+        HistoryRowOpen.open(try entry(in: c), in: h.store, shell: shell)
+        #expect(shell.pendingRecordNavigation?.action == .jump(14_050))
+        await h.stop()
     }
 
     // MARK: The way

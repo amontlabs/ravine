@@ -82,8 +82,9 @@ public struct HistoryRevertAction: Hashable, Sendable {
 
 /// Where an entry of History comes from.
 public enum HistorySource: Hashable, Sendable {
-    /// A line of the record, which carries the time the recorder wrote it.
-    case record(lineSeq: UInt64)
+    /// A line of the record of computer `of`, or of the engine's own when it is nil, which carries the time
+    /// the recorder wrote it. Each record numbers its lines apart.
+    case record(lineSeq: UInt64, of: UInt64?)
     /// An event `follow` delivered that no record line read yet holds. It has no time.
     case liveEvent
 }
@@ -119,7 +120,7 @@ public enum HistoryBuilder {
         let source: HistorySource
 
         var recordLineSeq: UInt64? {
-            if case .record(let seq) = source { return seq }
+            if case .record(let seq, _) = source { return seq }
             return nil
         }
 
@@ -127,7 +128,7 @@ public enum HistoryBuilder {
             if let history { return "\(history):\(eventSeq)" }
             // A line of the first version names no history; its number counts within its
             // computer's record only.
-            if case .record(let line) = source { return "line:\(scope.map { "c\($0)" } ?? "engine"):\(line)" }
+            if case .record(let line, _) = source { return "line:\(scope.map { "c\($0)" } ?? "engine"):\(line)" }
             return "event:\(eventSeq)"
         }
     }
@@ -147,7 +148,7 @@ public enum HistoryBuilder {
         if case .computer(let id) = line.computer { scope = id }
         return Item(
             event: event, eventSeq: eventSeq, history: history, time: line.time, timeNs: line.timeNs,
-            scope: scope, kind: EpistemicClassifier.classify(recordLine: line), source: .record(lineSeq: line.seq))
+            scope: scope, kind: EpistemicClassifier.classify(recordLine: line), source: .record(lineSeq: line.seq, of: scope))
     }
 
     /// `names` holds the name of every computer seen in this history, dropped ones too.
