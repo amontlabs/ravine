@@ -243,7 +243,7 @@ refused_for 'was not staged from this source tree' 'took a payload staged before
 sed -i.bak 's/^ *\.version = .*/    .version = "3.1.0",/' "$tree/engine/build.zig.zon"
 refused_for 'raise .version' 'took programs of another version than --version' RAVINE_VERSION=3.2.0 release
 refused_for 'raise .version' 'took programs of another version than Info.plist' RAVINE_VERSION= release
-sed -i.bak 's/<string>0\.1\.0</<string>3.1.0</' "$tree/app/Resources/Info.plist"
+sed -i.bak '/<key>CFBundleShortVersionString<\/key>/{n;s/<string>[^<]*</<string>3.1.0</;}' "$tree/app/Resources/Info.plist"
 rm "$tree/engine/build.zig.zon.bak" "$tree/app/Resources/Info.plist.bak"
 for asked in '' 3.1.0; do
   refused_for 'missing Linux x86_64 server bundle directory' "refused its programs' own version" \
