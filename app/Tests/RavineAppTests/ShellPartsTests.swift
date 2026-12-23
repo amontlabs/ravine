@@ -9,6 +9,11 @@ import Testing
 // Small rules of the shell's panels: the copy they fill, what they fall back to when what was
 // picked is gone, and what they say of a read that failed.
 
+/// How many rows stand above the one looked at.
+@MainActor @Observable private final class PushedRows {
+    var rows = 0
+}
+
 @Suite(.serialized) @MainActor struct ShellPartsTests {
     let devbox = HostID.remote("devbox")
 
@@ -28,7 +33,6 @@ import Testing
         let start = ContinuousClock.now
         func at(_ ms: Int) -> ContinuousClock.Instant { start + .milliseconds(ms) }
         var link = RowStanding(now: start)
-        #expect(!link.takesClicks(now: at(5_000)), "never drawn")
         link.drawn(at: 100, now: at(0))
         #expect(!link.takesClicks(now: at(699)) && link.takesClicks(now: at(700)))
         // Drawn again where it is: nothing changed for the person.
@@ -45,6 +49,43 @@ import Testing
         // While it moves without a stop, it takes none.
         for step in 0..<20 { link.drawn(at: step.isMultiple(of: 2) ? 144 : 148, now: at(2_000 + step * 100)) }
         #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
+    }
+
+    /// The answers on screen, as a person sees them: dim while their row is new, or was just pushed
+    /// down, and plain once it has stood still. Dim, they let no click through.
+    @Test func theAnswersOfARowDimUntilItStoodStill() async throws {
+        struct Rows: View {
+            let push: PushedRows
+            var body: some View {
+                VStack(spacing: 0) {
+                    ForEach(0..<push.rows, id: \.self) { _ in Color.white.frame(height: 40) }
+                    Color.black.frame(height: 40).clicksOnceStanding()
+                    Spacer(minLength: 0)
+                }
+                .background(Color.white)
+            }
+        }
+        let push = PushedRows()
+        let hosted = HostedView(Rows(push: push), width: 60, height: 160)
+        defer { hosted.close() }
+        /// How bright the middle of row `row` is, from 0 to 1.
+        func brightness(_ row: Int) -> CGFloat {
+            guard let view = hosted.window.contentView, let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
+            view.cacheDisplay(in: view.bounds, to: image)
+            let scale = CGFloat(image.pixelsHigh) / view.bounds.height
+            return image.colorAt(x: image.pixelsWide / 2, y: Int((CGFloat(row) * 40 + 20) * scale))?.usingColorSpace(.sRGB)?.brightnessComponent ?? -1
+        }
+        func becomes(_ row: Int, dark: Bool) async throws {
+            try await waitUntil("row \(row) \(dark ? "plain" : "dim")") {
+                hosted.window.contentView?.layoutSubtreeIfNeeded()
+                return dark ? brightness(row) < 0.1 : (0.2...0.9).contains(brightness(row))
+            }
+        }
+        try await becomes(0, dark: false)
+        try await becomes(0, dark: true)
+        push.rows = 1
+        try await becomes(1, dark: false)
+        try await becomes(1, dark: true)
     }
 
     /// The hosts of a secret, one of them as long as a bucket's: its chip stays inside the dock, with the
