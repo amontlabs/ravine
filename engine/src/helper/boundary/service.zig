@@ -2153,7 +2153,9 @@ const IdleService = struct {
                 _ = s.calls.fetchAdd(1, .acq_rel);
                 one.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 3000) catch break;
             }
-            one.writeAll(s.says, 3000) catch {};
+            one.writeAll(s.says, 3000) catch |err| switch (err) {
+                error.Closed, error.TimedOut => {},
+            };
             one.end(false);
             _ = s.closed.fetchAdd(1, .acq_rel);
         }

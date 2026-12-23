@@ -2553,15 +2553,15 @@ pub const RecordSink = struct {
     }
 
     fn turn(s: *RecordSink, side: model.Side, text: []const u8) void {
-        const begins = switch (side) {
-            .request => true,
-            .reply => std.mem.startsWith(u8, text, "reply_id="),
+        const begins, const ends = switch (side) {
+            .request => .{ true, false },
+            .reply => .{ std.mem.startsWith(u8, text, "reply_id="), std.mem.startsWith(u8, text, "stop=") or std.mem.startsWith(u8, text, "failure=") },
         };
         if (s.ended and begins) {
             s.request += 1;
             s.ended = false;
         }
-        if (side == .reply and (std.mem.startsWith(u8, text, "stop=") or std.mem.startsWith(u8, text, "failure="))) s.ended = true;
+        if (ends) s.ended = true;
     }
 
     pub fn sink(s: *RecordSink) model.Sink {
@@ -5471,7 +5471,8 @@ fn searchedFor(gpa: std.mem.Allocator, value: []const u8, text: []u8) !u64 {
     const applied = try Applied.create(gpa, try config.parse(gpa, cfg));
     defer applied.release();
     var removals: redact.Removals = .{};
-    try escaped.redactAll(gpa, &applied.setFor("api.example.com").?.set, text, &removals, .{});
+    const attached = applied.setFor("api.example.com") orelse return error.TestUnexpectedResult;
+    try escaped.redactAll(gpa, &attached.set, text, &removals, .{});
     return removals.count();
 }
 
@@ -10437,6 +10438,12 @@ const TlsConn = struct {
         errdefer tls.stls_ctx_free(client_ctx);
 
         const t = try TestConn.make(h, name);
+        // The program's socket holds 8 KiB, as one of macOS does: Linux gives it 200 KiB, and doubles
+        // what is asked for.
+        if (!builtin.os.tag.isDarwin()) {
+            const room: c_int = 4096;
+            try testing.expectEqual(@as(c_int, 0), c.setsockopt(t.program.fd, c.SOL.SOCKET, @intCast(c.SO.SNDBUF), &room, @sizeOf(c_int)));
+        }
         const self = try gpa.create(TlsConn);
         self.* = .{ .server_ctx = server_ctx, .client_ctx = client_ctx, .t = t, .program = .{ .fd = t.program.fd }, .host = .{ .fd = t.host.fd } };
         try net.setNonBlocking(t.program.fd);

@@ -380,8 +380,7 @@ const gemini_tools = [_]Written{
     .{ .text = "\"googleSearch\"", .count = .{ .unknown = 1 } },
 };
 
-/// Where a request writes its tools: in its own `tools`, or inside the conversation, in the
-/// formats that have a place for them there.
+/// Where a request writes its tools: in its own `tools`, or inside the conversation.
 const Place = enum { request, conversation };
 
 fn writtenOf(format: Format) []const Written {
@@ -428,7 +427,7 @@ fn writeRequest(format: Format, list: []const Written, split: usize, out: *std.A
 }
 
 /// `writeRequest`, the tools inside the conversation: in items of the input that list tools, or each
-/// in a block that adds it.
+/// in a block that adds it. A format with no place for them there has them in its `tools`.
 fn writeConversation(format: Format, list: []const Written, split: usize, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
     out.clearRetainingCapacity();
     switch (format) {
@@ -454,7 +453,7 @@ fn writeConversation(format: Format, list: []const Written, split: usize, out: *
             }
             try out.appendSlice(gpa, "]}]}]}");
         },
-        .openai_chat, .gemini => unreachable,
+        .openai_chat, .gemini => try writeRequest(format, list, split, out),
     }
 }
 
@@ -489,14 +488,17 @@ fn checkToolsAt(place: Place, seed: u64, rounds: usize, count: CountTools) anyer
     defer request.deinit(gpa);
     var list: [10]Written = undefined;
     for (0..rounds) |_| {
-        const format: Format = @fromBackingInt(@intCast(switch (place) {
-            .request => rnd.uintLessThan(u8, 4),
-            .conversation => @backingInt(if (rnd.boolean()) Format.openai_responses else Format.anthropic_messages),
-        }));
+        const format: Format = @fromBackingInt(@intCast(rnd.uintLessThan(u8, 4)));
         const written = writtenOf(format);
         const n = rnd.uintAtMost(usize, list.len);
         for (list[0..n]) |*w| {
-            const namespaces: []const Written = if (place == .conversation and format == .openai_responses) &responses_namespaces else &.{};
+            const namespaces: []const Written = switch (place) {
+                .request => &.{},
+                .conversation => switch (format) {
+                    .openai_responses => &responses_namespaces,
+                    .anthropic_messages, .openai_chat, .gemini => &.{},
+                },
+            };
             const at = rnd.uintLessThan(usize, written.len + namespaces.len);
             w.* = if (at < written.len) written[at] else namespaces[at - written.len];
         }

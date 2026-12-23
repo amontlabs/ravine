@@ -1332,10 +1332,11 @@ const ModelSocket = struct {
     fn say(s: *ModelSocket, side: model.Side, text: []const u8) !void {
         var frame: std.ArrayList(u8) = .empty;
         defer frame.deinit(testing.allocator);
-        const mask: ?[4]u8 = if (side == .request) .{ 1, 2, 3, 4 } else null;
+        const mask: ?[4]u8, const from, const to = switch (side) {
+            .request => .{ .{ 1, 2, 3, 4 }, s.t.program, s.t.host },
+            .reply => .{ null, s.t.host, s.t.program },
+        };
         try boundary.ws.writeFrame(&frame, testing.allocator, .text, true, false, mask, text);
-        const from = if (side == .request) s.t.program else s.t.host;
-        const to = if (side == .request) s.t.host else s.t.program;
         try from.write(frame.items);
         var got: usize = 0;
         while (got < frame.items.len) {
