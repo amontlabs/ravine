@@ -324,7 +324,6 @@ const Fetch = struct {
                 flushQuiet(fd);
                 return error.Offline;
             };
-            f.line.heard();
             if (n == 0) break;
             // A server that sends on past the file would fill the disk before its checksum is read.
             if (n > (opts.expected_size orelse opts.size_max) -| f.part.len) {
@@ -393,6 +392,7 @@ const Line = struct {
         l.vtable = l.inner.*;
         l.vtable.netConnectIp = connect;
         l.vtable.netClose = close;
+        l.vtable.operate = operate;
         l.wake = sys.Wake.init() catch return error.SystemResources;
         errdefer l.wake.deinit();
         l.watcher = std.Thread.spawn(.{}, watch, .{l}) catch return error.SystemResources;
@@ -473,6 +473,20 @@ const Line = struct {
         defer l.mutex.unlock();
         l.fd = fd;
         return .{ .handle = fd, .address = address.* };
+    }
+
+    /// Does what Zig's client asks, and notes each read that brought bytes: a server is heard
+    /// however few it sends at a time.
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        const l = of(userdata);
+        const result = try l.inner.operate(userdata, operation);
+        switch (result) {
+            .net_read => |read| if (read) |got| {
+                if (got.data_len > 0) l.heard();
+            } else |_| {},
+            else => {},
+        }
+        return result;
     }
 
     fn close(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
@@ -676,6 +690,8 @@ const TestServerMode = enum {
     silent,
     /// Half of the image, then nothing for `quiet_ms`.
     silent_after_half,
+    /// The whole image, 1 KiB every 20 ms.
+    slow,
     /// A page of its own in place of the image, as a server that lost it.
     page,
     /// More than the image, without saying how much.
@@ -855,6 +871,16 @@ const TestServer = struct {
                     writeQuiet(cfd, h);
                     writeQuiet(cfd, self.payload[0 .. self.payload.len / 2]);
                     self.keepQuiet(cfd);
+                },
+                .slow => {
+                    io.socket.noSigpipe(cfd);
+                    const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch continue;
+                    writeQuiet(cfd, h);
+                    var pieces = std.mem.window(u8, self.payload, 1024, 1024);
+                    while (pieces.next()) |piece| {
+                        sys.writeAll(cfd, piece) catch break;
+                        sys.sleepMs(20);
+                    }
                 },
                 .page => {
                     const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{not_the_image.len}) catch continue;
@@ -1397,4 +1423,17 @@ test "a server that sends without end is left once it sent more than the file ma
         opts.urls = &.{ url, good_url };
         try fetchVerified(gpa, opts);
     }
+}
+
+test "a server that sends little at a time is not taken for a silent one" {
+    const payload = try testing.allocator.alloc(u8, 96 * 1024);
+    defer testing.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = @intCast((i * 31 + 7) & 0xFF);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try makeTestDir(&dir_buf);
+    defer cleanTestDir(dir);
+    const srv = try TestServer.start(payload, .slow, "");
+    defer srv.deinit();
+    // The first 64 KiB take well over the wait for a silent server, and no gap comes near it.
+    try testing.expectEqual(@as(?Error, null), (try fetchFrom(srv, payload, dir, 600, null)).err);
 }
