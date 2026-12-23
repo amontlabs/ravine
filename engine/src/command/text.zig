@@ -949,7 +949,9 @@ pub fn writeImported(w: *Writer, line: *const api.FilesImported) Error!void {
     if (sum.ssh_remotes > sum.remotes_rewritten) {
         const n = sum.ssh_remotes - sum.remotes_rewritten;
         try writeCounted(w, n, "Git remote uses", "Git remotes use");
-        try w.print(" SSH; the computer has no key for {s}. Import again with --https-remotes, or run git remote set-url inside.\n", .{if (n == 1) "it" else "them"});
+        // One with no https address stays as it is, whatever was asked.
+        const how = if (line.spec.https_remotes) "Run" else "Import again with --https-remotes, or run";
+        try w.print(" SSH; the computer has no key for {s}. {s} git remote set-url inside.\n", .{ if (n == 1) "it" else "them", how });
     }
     if (sum.attempts > 1) try w.print("Your Mac sent the copy {d} times: an earlier try was cut.\n", .{sum.attempts});
 }
@@ -1584,6 +1586,32 @@ test "an import's text says Git history comes whole only when a repository was s
         try testing.expect(std.mem.indexOf(u8, aw.written(), "Your Mac sent 5 files and 2 folders") != null);
         try testing.expectEqual(want.text != null, std.mem.indexOf(u8, aw.written(), "history (.git)") != null);
         if (want.text) |t| try testing.expect(std.mem.indexOf(u8, aw.written(), t) != null);
+    }
+}
+
+test "an import given --https-remotes is not told to ask for it, of a remote no https address stands for" {
+    const gpa = testing.allocator;
+    var line: api.FilesImported = .{
+        .computer = @fromBackingInt(1),
+        .op = @fromBackingInt(3),
+        .spec = .{ .source = try api.Path.init("/Users/me/app"), .dest = try api.GuestPath.init("app"), .include_ignored = false, .include_env = false, .https_remotes = false },
+        .outcome = .done,
+        .summary = .{ .files = 5, .dirs = 2, .links = 0, .bytes = 100, .skipped_ignored = 0, .skipped_env = 0, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 1, .ssh_remotes = 2, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 },
+    };
+    const wants = [_]struct { asked: bool, rewritten: u16, text: []const u8 }{
+        .{ .asked = false, .rewritten = 0, .text = "2 Git remotes use SSH; the computer has no key for them. Import again with --https-remotes, or run git remote set-url inside.\n" },
+        .{ .asked = true, .rewritten = 1, .text = "1 Git remote uses SSH; the computer has no key for it. Run git remote set-url inside.\n" },
+    };
+    for (wants) |want| {
+        line.spec.https_remotes = want.asked;
+        line.summary.?.remotes_rewritten = want.rewritten;
+        var aw: Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try writeImported(&aw.writer, &line);
+        if (!std.mem.endsWith(u8, aw.written(), want.text)) {
+            std.debug.print("{s}\n", .{aw.written()});
+            return error.TestUnexpectedResult;
+        }
     }
 }
 
