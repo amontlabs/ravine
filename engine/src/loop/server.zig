@@ -492,7 +492,7 @@ pub const Engine = struct {
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
             self.stats.add(.turns, 1);
-            while (self.sink.take()) |pending| try self.fromDriver(pending);
+            const more = try self.fromDrivers();
             try self.tickClock();
             const now = try self.awake();
             self.expireConns(now);
@@ -523,7 +523,8 @@ pub const Engine = struct {
             const callers_end = n;
             n += self.records.fillPoll(fds[n..]);
             if (self.records.deadline()) |d| wait_ns = @min(wait_ns, d -| now);
-            const timeout: i32 = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
+            // What a turn left of the drivers' has had its wake already.
+            const timeout: i32 = if (more) 0 else @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
             // A wait that fails would fail again at once, for ever: the loop stops with its name
             // instead of turning without waiting. One a signal cut short finds nothing ready.
             _ = socket.pollMany(fds[0..n], timeout) catch |err| switch (err) {
@@ -571,8 +572,9 @@ pub const Engine = struct {
         }
     }
 
-    /// The most connections taken, and frames read from one connection, in one turn of the
-    /// loop: no peer, however busy, keeps the others, the clock or the drivers waiting.
+    /// The most connections taken, frames read from one connection, and results and observations
+    /// of the drivers taken, in one turn of the loop: no peer, and no program in a computer,
+    /// however busy, keeps the others, the clock or a stop waiting.
     const per_tick_max = 16;
 
     /// How long taking connections waits after one could not be taken.
@@ -1428,6 +1430,16 @@ pub const Engine = struct {
             .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
         self.opts.driver.issue(row, &self.sink);
+    }
+
+    /// Takes what the drivers handed in, oldest first and at most `per_tick_max`: a program in a
+    /// computer decides how much there is of it. Whether some may be left for the next turn.
+    fn fromDrivers(self: *Engine) RunError!bool {
+        for (0..per_tick_max) |_| {
+            if (self.stop_requested.load(.acquire)) return false;
+            try self.fromDriver(self.sink.take() orelse return false);
+        }
+        return true;
     }
 
     fn fromDriver(self: *Engine, pending: drivers.Sink.Pending) RunError!void {

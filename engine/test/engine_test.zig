@@ -1141,6 +1141,94 @@ test "a connection that cannot be taken pauses taking them, and the loop waits r
     try r.stop(gpa);
 }
 
+/// A computer whose programs ask for one new link after another: the next one waits as soon as the
+/// engine took one, so that what drivers hand in never ends while `asks`.
+const Asking = struct {
+    mock: drivers.MockDriver = .{},
+    computer: api.ComputerId = @fromBackingInt(1),
+    asks: std.atomic.Value(bool) = .init(false),
+    /// While set, the loop is held at the end of the link it took last.
+    holds: std.atomic.Value(bool) = .init(false),
+    taken: std.atomic.Value(u64) = .init(0),
+    said: std.atomic.Value(u64) = .init(0),
+
+    fn driver(a: *Asking) drivers.Driver {
+        var d = a.mock.driver();
+        d.taken_fn = next;
+        return d;
+    }
+
+    fn next(ctx: *anyopaque, _: core.input.Said) void {
+        const mock: *drivers.MockDriver = @ptrCast(@alignCast(ctx));
+        const a: *Asking = @alignCast(@fieldParentPtr("mock", mock));
+        _ = a.taken.fetchAdd(1, .release);
+        if (a.asks.load(.acquire)) a.ask() catch |err| std.debug.panic("a link was not queued: {t}", .{err});
+        while (a.holds.load(.acquire)) sys.sleepMs(1);
+    }
+
+    fn ask(a: *Asking) !void {
+        const n = a.said.fetchAdd(1, .monotonic) + 1;
+        var buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "https://example.com/?n={d}", .{n});
+        a.mock.mutex.lock();
+        defer a.mock.mutex.unlock();
+        const sink = a.mock.sink orelse return error.NoSink;
+        try sink.observeSaid(.{ .link_requested = .{ .computer = a.computer, .helper_gen = 1, .url = try api.Url.init(url) } }, .{ .computer = a.computer, .helper_gen = 1, .n = n });
+    }
+
+    /// Whether the engine took `n` links in all, before `patience_ms` went by.
+    fn tookWithin(a: *const Asking, n: u64) bool {
+        const from = sys.tryAwakeNs() catch 0;
+        while (a.taken.load(.acquire) < n) {
+            if ((sys.tryAwakeNs() catch 0) -| from > patience_ms * std.time.ns_per_ms) return false;
+            sys.sleepMs(1);
+        }
+        return true;
+    }
+
+    const patience_ms = 20_000;
+};
+
+test "a computer whose programs ask for links without end keeps no caller waiting, nor the engine from its stop" {
+    var a: Asking = .{};
+    var tmp = try support.TmpDir.make("eng-asking");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = a.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+    var stopped = false;
+    defer if (!stopped) r.kill(gpa) catch {};
+    // The links end first, or the engine of a failed test would never stop.
+    defer a.asks.store(false, .release);
+    defer a.holds.store(false, .release);
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = Asking.patience_ms });
+    defer cl.close();
+    a.computer = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }))).computer.computer;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = a.computer } } }));
+    try support.waitIdle(tmp.path());
+
+    // Links that came while the loop was at one of them: those a turn leaves are taken at the next,
+    // without waiting for something else to wake it.
+    a.holds.store(true, .release);
+    try a.ask();
+    try testing.expect(a.tookWithin(1));
+    for (0..3 * 16) |_| try a.ask();
+    a.holds.store(false, .release);
+    try testing.expect(a.tookWithin(1 + 3 * 16));
+
+    a.asks.store(true, .release);
+    try a.ask();
+    try testing.expect(a.tookWithin(1000));
+    // A caller is answered while the links go on, and so is a stop of the engine.
+    _ = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } }));
+    const before = a.taken.load(.acquire);
+    try testing.expect(a.tookWithin(before + 100));
+    r.engine.requestStop();
+    try testing.expect(r.returnedWithin(Asking.patience_ms));
+    a.asks.store(false, .release);
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "engine.stop enforces idle, managed-by-app, force, and pinned-history invariants" {
     // 1. Unmanaged engine refuses app_managed_only, refuses non-force while a computer runs,
     //    and stops cleanly when idle or with force.
