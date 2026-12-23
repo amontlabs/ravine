@@ -3144,7 +3144,8 @@ const Exchange = struct {
         // when it carries a credential that is not this computer's; one that turns on a tool the
         // provider runs goes on only as the computer's tool rules decide it (`rules.decideTools`). In
         // every mode, a request on a matched model route is held and parsed before it goes on,
-        // so an unparseable model request fails closed (`model-calls-in-the-record`, B20h).
+        // so an unparseable model request fails closed (`model-calls-in-the-record`, B20h). One
+        // that opens a WebSocket has no content, and nothing of it is waited for.
         // Other requests on a read host, such as a POST to `api.github.com` with the program's
         // own sign-in, go on as they are read.
         const is_model_host = self.isModelHost();
@@ -3156,7 +3157,7 @@ const Exchange = struct {
             .limited => is_model_host,
             .open, .closed => false,
         };
-        const hold_to_parse = hold_whole_host or (route != null and !request.fields.upgrade_websocket);
+        const hold_to_parse = hold_whole_host or route != null;
         // What the fingerprint of a held request needs of its head, kept before the head's
         // bytes make way for its body: its whole target, query included, for the request it
         // is, and what its ask shows, cleared of secrets. A limited computer's model call may be
@@ -7112,6 +7113,18 @@ test "an open computer's model call with a tool the provider runs goes on, and i
     try testing.expect(std.mem.find(u8, got.host, "web_search_20250305") != null);
     try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
     try testing.expect(std.mem.find(u8, try h.lines(), "\"tools\":\"run-at-the-provider\"") != null);
+}
+
+test "a model call that cannot be read is not sent, though it names a WebSocket" {
+    const h = try Harness.create(modelPolicy("open"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    const got = try t.once("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nUpgrade: websocket\r\nContent-Length: 15\r\n\r\n{not valid json", &hb, &pb);
+    try testing.expectEqual(@as(usize, 0), got.host.len);
+    try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
 }
 
 fn modelGet(comptime headers: []const u8) []const u8 {
