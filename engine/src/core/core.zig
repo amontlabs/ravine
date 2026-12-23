@@ -2780,7 +2780,7 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
                     .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .close_port => {},
                     .import_files, .grant_service, .revoke_service => {},
                 },
-                .failed, .disk_too_small, .unknown_checkpoint, .cannot_save => {},
+                .failed, .disk_too_small, .unknown_checkpoint, .cannot_save, .checkpoints_full => {},
                 .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => {},
             },
             .ok, .gave_up => {},
@@ -3065,7 +3065,7 @@ fn dropUnsaved(ctx: *Ctx, index: usize, outcome: effects.DriverOutcome) Error!bo
     switch (outcome) {
         .failed => |f| switch (f) {
             .cannot_save => {},
-            .failed, .disk_too_small, .unknown_checkpoint, .port_busy => return false,
+            .failed, .disk_too_small, .unknown_checkpoint, .port_busy, .checkpoints_full => return false,
             .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => return false,
         },
         .ok, .gave_up => return false,

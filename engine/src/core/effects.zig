@@ -172,6 +172,8 @@ pub const DriverFailure = enum(u8) {
     /// gone. The drop goes on without it (`State` keeps no save of it any more). A log written
     /// before this failure had its name says `failed` or `disk_too_small`, and there the drop ended.
     cannot_save = 11,
+    /// The computer holds as many checkpoints, or as many disks its restores put away, as one can.
+    checkpoints_full = 12,
 
     pub fn code(f: DriverFailure) api.ErrorCode {
         return switch (f) {
@@ -186,6 +188,7 @@ pub const DriverFailure = enum(u8) {
             .guest_disk_full => .guest_disk_full,
             .nothing_to_import => .nothing_to_import,
             .cannot_save => .driver_failed,
+            .checkpoints_full => .table_full,
         };
     }
 };

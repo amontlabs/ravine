@@ -44,7 +44,7 @@ pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// The newest format of a slot of the log this build writes, and the ones it reads. An input that
 /// needs nothing of version 8 is written in version 7.
 /// Version 8: the observation of a computer its helper holds paused, and a driver that says the
-/// checkpoint of a drop cannot be taken. Version 7: calls that open a
+/// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can. Version 7: calls that open a
 /// forward or a preview and pre-grant or revoke ports, and the observation of a computer's
 /// listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
@@ -546,7 +546,7 @@ fn slotBodyIsV7(body: *const input.Body) bool {
         .driver => |*d| switch (d.outcome) {
             .ok, .gave_up => true,
             .failed => |f| switch (f) {
-                .cannot_save => false,
+                .cannot_save, .checkpoints_full => false,
                 .failed, .disk_too_small, .unknown_checkpoint, .port_busy => true,
                 .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => true,
             },
@@ -1082,13 +1082,13 @@ test "a slot of an older format is read, and never with an observation that form
     try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
 }
 
-test "a driver's word that a drop goes on without its checkpoint is in the newest format, and in no older one" {
+test "a driver's word that a drop goes on without its checkpoint, or that a computer holds all it can, is in the newest format alone" {
     var buf: [limits.log_slot_size]u8 = undefined;
     var body: input.Body = undefined;
     const slot: Slot = .{ .input = 6, .save = 3, .history = ids.make(ids.HistoryId, 7), .wall_ns = 1, .awake_ns = 1 };
     for (std.enums.values(effects.DriverFailure)) |failure| {
         const said: input.Body = .{ .driver = .{ .effect = @fromBackingInt(4), .op = @fromBackingInt(2), .outcome = .{ .failed = failure } } };
-        const newest = failure == .cannot_save;
+        const newest = failure == .cannot_save or failure == .checkpoints_full;
         try testing.expectEqual(if (newest) slot_format_version else slot_format_plain, (try decodeSlot(try encodeSlot(slot, &said, &buf), &body)).format_version);
         for ([_]u16{ 6, 7 }) |format| {
             const read = decodeSlot(try encodeSlotVersion(slot, &said, &buf, format), &body);

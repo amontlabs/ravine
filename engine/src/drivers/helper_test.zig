@@ -3927,7 +3927,11 @@ test "a restore that fails once it stopped the computer says the computer stoppe
     try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
     var row = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } });
     row.op = @fromBackingInt(70);
-    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.runRow(&row));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    try writeCheckpoints(dir, 5);
+    try lockDisk(dir);
+    try testing.expectEqual(failed, try b.runRow(&row));
     try testing.expect(!f.isUp());
     try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
 }
@@ -4017,6 +4021,12 @@ fn writeCheckpoints(dir: [:0]const u8, n: usize) !void {
     }
 }
 
+/// Makes the disk of the computer in `dir` one that nothing opens.
+fn lockDisk(dir: [:0]const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    try sys.chmod(try sys.pathZ(&buf, "{s}/{s}", .{ dir, storage.chain.disk_name }), 0);
+}
+
 test "a computer that cannot be saved any more is dropped all the same" {
     const Case = enum { most_checkpoints, disk_gone, folder_gone, disk_too_large, disk_unreadable };
     for (std.enums.values(Case)) |case| {
@@ -4041,7 +4051,7 @@ test "a computer that cannot be saved any more is dropped all the same" {
                 defer sys.close(fd);
                 try testing.expectEqual(@as(c_int, 0), c.ftruncate(fd, @intCast((storage.chain.disk_blocks_max + 1) * storage.image.block_size)));
             },
-            .disk_unreadable => try sys.chmod(disk, 0),
+            .disk_unreadable => try lockDisk(dir),
         }
         // Another checkpoint says that it failed; the one of a drop, that the drop has to go on
         // without it.
@@ -4051,6 +4061,82 @@ test "a computer that cannot be saved any more is dropped all the same" {
         try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
         try testing.expect(!exists(dir));
     }
+}
+
+/// Computer 1 runs under `f`, as generation 3, and is being restored to checkpoint `target`: its
+/// save, 205, is asked first.
+fn restoringTo(b: *Bench, f: *Fake, target: u64) !EffectRow {
+    try b.fake(f, 1);
+    errdefer f.stop();
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 3, .policy_epoch = 1 } }));
+    b.sink.setLive(&.{cid(1)});
+    b.computerRow(0).state = .restoring;
+    b.computerRow(0).helper_gen = 3;
+    try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(target), .before = .running, .save = .{ .checkpoint = @fromBackingInt(205), .taken = false }, .helper_gen = 3 } });
+    b.driver.driver().setView(b.world.view());
+    return .{ .id = @fromBackingInt(70), .op = @fromBackingInt(70), .effect = checkpointOf(205, .before_restore) };
+}
+
+test "a restore that cannot be is refused at its save, with why, and the computer runs on" {
+    const Case = struct { target: u64, checkpoints: usize = 4, bases: usize = 0, says: core.effects.DriverFailure };
+    for ([_]Case{
+        // One the computer does not hold: another computer's, or the one a fork was made from.
+        .{ .target = 9, .says = .unknown_checkpoint },
+        .{ .target = 4, .bases = storage.chain.bases_max, .says = .checkpoints_full },
+        .{ .target = 4, .checkpoints = storage.chain.deltas_max, .says = .checkpoints_full },
+    }) |case| {
+        errdefer std.debug.print("case: {any}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        if (case.checkpoints == 4) try writeCheckpoints(dir, 4) else try writeCheckpoints(dir, case.checkpoints + 1);
+        if (case.checkpoints != 4) {
+            // 205 is the save's own number, which no checkpoint has yet.
+            var name: [storage.io.name_max]u8 = undefined;
+            var path_buf: sys.PathBuf = undefined;
+            try sys.unlink(try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, storage.chain.idx_name(&name, 205) }));
+        }
+        for (1..case.bases + 1) |id| {
+            var name: [storage.io.name_max]u8 = undefined;
+            try writeTestFile(dir, storage.chain.base_name(&name, id), "", 0o600);
+        }
+        var f: Fake = undefined;
+        const save = try restoringTo(&b, &f, case.target);
+        defer f.stop();
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.runRow(&save));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(u64, 0), f.checkpointed);
+        // One whose save an engine before this one took is refused at its swap, before the
+        // computer is stopped.
+        var swap = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(case.target), .save = @fromBackingInt(205), .helper_gen = 4 } });
+        swap.op = @fromBackingInt(70);
+        if (case.checkpoints == 4) {
+            try testing.expectEqual(Outcome{ .failed = case.says }, try b.runRow(&swap));
+            try testing.expect(f.isUp());
+            try testing.expect(b.seen.exitOf(1) == null);
+        }
+    }
+}
+
+test "a checkpoint past the most a computer holds says so, and one taken already is taken" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    try writeCheckpoints(try computerDir(&dir_buf, b.tmp.path(), 1), storage.chain.deltas_max);
+    try testing.expectEqual(Outcome{ .failed = .checkpoints_full }, try b.run(checkpointOf(storage.chain.deltas_max + 1, .asked)));
+    try testing.expectEqual(ok, try b.run(checkpointOf(storage.chain.deltas_max, .asked)));
+    // The helper of one that runs is not asked for what it would refuse without a reason.
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    try testing.expectEqual(Outcome{ .failed = .checkpoints_full }, try b.run(checkpointOf(storage.chain.deltas_max + 1, .asked)));
+    try testing.expectEqual(ok, try b.run(checkpointOf(storage.chain.deltas_max, .asked)));
 }
 
 test "a drop does not go on without its checkpoint while a helper may hold the disk" {
@@ -4681,6 +4767,8 @@ test "a stop, a restore and a drop asked again by the engine started next, which
                 break :outcome try b.run(if (case == .stop) .{ .stop_computer = .{ .computer = cid(1) } } else .{ .drop_computer = .{ .computer = cid(1) } });
             },
             .restore => outcome: {
+                try writeCheckpoints(dir, 5);
+                try lockDisk(dir);
                 try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
                 var again = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } });
                 again.op = @fromBackingInt(70);

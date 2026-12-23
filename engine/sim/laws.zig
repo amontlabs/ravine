@@ -718,7 +718,7 @@ pub const reach: std.EnumArray(api.ErrorCode, Reach) = .init(.{
     .number_too_low = .{ .reply = true },
     .content_differs = .{ .reply = true },
     .source_full = .{ .outside = "the loop, when an answer is too large to send" },
-    .table_full = .{ .reply = true },
+    .table_full = .{ .reply = true, .operation = true },
     .record_behind = .{ .outside = "the loop, of the record" },
     .outcome_unknown = .{ .operation = true },
     .not_allowed = .{ .reply = true },

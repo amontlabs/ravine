@@ -391,6 +391,8 @@ const Snapshot = struct {
     history: u128 = 0,
     /// The generation of the computer's helper as the engine had it, for an effect that ends it.
     helper_gen: ?u32 = null,
+    /// The checkpoint a restore goes back to, for the one it takes first.
+    restores_to: ?u64 = null,
 };
 
 const Job = struct {
@@ -1145,7 +1147,11 @@ pub const HelperDriver = struct {
             job.snap.helper_gen = c_row.helper_gen;
         };
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
+            .create_checkpoint => {
+                if (self.view) |v| job.snap.restores_to = targetOf(v.state(), row.op);
+                return job;
+            },
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .open_link, .answer_ask => return job,
             else => {},
         }
         const v = self.view orelse return error.NoView;
@@ -1449,7 +1455,7 @@ pub const HelperDriver = struct {
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
             // With no holder there is nothing to wipe it from.
             .delete_secret => |*e| if (turn.holder) |i| self.wipeHolder(client, @backingInt(e.holders.constSlice()[i]), @backingInt(e.secret)) else .ok,
-            .create_checkpoint => |e| forTrigger(e.trigger, try self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint))),
+            .create_checkpoint => |e| forTrigger(e.trigger, try self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint), job.snap.restores_to)),
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
             .fork_computer => |*e| self.forkComputer(client, job, e),
             .open_link => |*e| self.openLink(e),
@@ -2455,9 +2461,17 @@ pub const HelperDriver = struct {
 
     // --- checkpoints, restores and forks
 
-    fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64) Stopping!Outcome {
+    /// Takes checkpoint `checkpoint_id`; `restores_to` is the checkpoint that the restore it is
+    /// taken for goes back to, if it is taken for one. What the computer's folder says cannot be
+    /// is refused before anything is asked of the helper or changed.
+    fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64, restores_to: ?u64) Stopping!Outcome {
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
+        if (self.heldIn(id)) |*held| {
+            if (restores_to) |target| if (cannotRestore(held, target)) |why| return .{ .failed = why };
+            // One taken before a restart is asked for again: the same request, the same answer.
+            if (std.mem.indexOfScalar(u64, held.deltaIds(), checkpoint_id) == null and held.delta_count >= storage.chain.deltas_max) return .{ .failed = .checkpoints_full };
+        }
         switch (try self.ask(client, id, .{ .checkpoint = .{ .id = checkpoint_id } })) {
             .ok => return .ok,
             .err, .status, .keyed => return failed,
@@ -2470,6 +2484,25 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         return self.takeStopped(dir, checkpoint_id);
+    }
+
+    /// The checkpoints and put-away disks the folder of computer `id` holds, read as they are, also
+    /// under a helper that runs: it adds to them and takes none away. Null when they do not read;
+    /// what then opens the disk says why.
+    fn heldIn(self: *const HelperDriver, id: u64) ?storage.chain.Chain {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return null;
+        var posix = storage.io.PosixStorageIo.init(dir) catch return null;
+        defer posix.deinit();
+        return storage.chain.Chain.load(posix.storage()) catch null;
+    }
+
+    /// Why a computer that holds `held` cannot go back to checkpoint `target`, or null when it can.
+    fn cannotRestore(held: *const storage.chain.Chain, target: u64) ?core.effects.DriverFailure {
+        if (std.mem.indexOfScalar(u64, held.deltaIds(), target) == null) return .unknown_checkpoint;
+        // The disk the restore replaces is put away beside the others.
+        if (held.base_count >= storage.chain.bases_max) return .checkpoints_full;
+        return null;
     }
 
     /// What a checkpoint taken for `trigger` that ended as `outcome` answers. The one before a drop
@@ -2505,6 +2538,11 @@ pub const HelperDriver = struct {
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
         const ended = self.helperOf(id, job);
+        // One that cannot be is refused with the computer left as it is, unless this effect began
+        // its swap before a restart.
+        if (!self.beganSwap(id, @backingInt(job.row.id), @backingInt(e.save))) {
+            if (self.heldIn(id)) |*held| if (cannotRestore(held, @backingInt(e.checkpoint))) |why| return .{ .failed = why };
+        }
         const outcome = try self.restoreLocked(client, job, e);
         // Its helper was stopped first, whatever failed after.
         switch (outcome) {
@@ -2512,6 +2550,16 @@ pub const HelperDriver = struct {
             .ok, .gave_up => {},
         }
         return outcome;
+    }
+
+    /// Whether the restore `effect`, whose save is `save`, began to swap the disk of computer `id`,
+    /// as its lease or the mark beside it says.
+    fn beganSwap(self: *const HelperDriver, id: u64, effect: u64, save: u64) bool {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return false;
+        if (readRestoreMark(dir)) |mark| if (mark.effect == effect and mark.save == save) return true;
+        const l = readLease(dir) catch return false;
+        return l.disk == effect;
     }
 
     fn restoreLocked(self: *HelperDriver, client: *control.Client, job: *Job, e: core.effects.RestoreCheckpoint) Stopping!Outcome {
@@ -4232,6 +4280,16 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => .none,
     };
     return .none;
+}
+
+/// The checkpoint the restore `op` goes back to, or null when `op` is none.
+fn targetOf(st: *const core.State, op: core.ids.OperationId) ?u64 {
+    for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
+        .restore => |w| @backingInt(w.checkpoint),
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => null,
+    };
+    return null;
 }
 
 /// The link a sign-in's callback port is bound for.
