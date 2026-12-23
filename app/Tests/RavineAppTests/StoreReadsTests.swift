@@ -109,6 +109,27 @@ import Testing
         await h.stop()
     }
 
+    /// The app holds a record's newest lines alone. An entry read from one that is let go of keeps the time
+    /// it had: the engine's event it was made from has none.
+    @Test func anEntryKeepsItsTimeWhenItsLineIsLetGo() async throws {
+        let (h, c) = try await running()
+        try await go(h, .allowHost(computer: c, host: "registry.npmjs.org"))
+        try await settled(h, c)
+        func timed() -> [String] { h.store.historyEntries.filter { $0.time != nil }.map(\.title) }
+        let told = timed()
+        #expect(told == ["Allowed registry.npmjs.org on web", "Started web", "Set up web"])
+        // An `npm ci`: more lines than the app holds, none of them an event.
+        h.engine.locked {
+            let first = (h.engine.recordLines(c).last?.seq ?? 0) + 1
+            h.engine.extraRecordLines[c] = (0..<UInt64(RecordLog.capacity + 50)).map { RecordLogBoundsTests.line(first + $0) }
+        }
+        #expect(await h.store.loadRecords(computer: c))
+        #expect(h.store.recordsByComputer[c]?.value?.isTruncated == true)
+        #expect(timed() == told)
+        #expect(!h.store.historyEntries.contains { $0.source == .liveEvent })
+        await h.stop()
+    }
+
     // -----------------------------------------------------------------------------------------
     // "May be incomplete"
     // -----------------------------------------------------------------------------------------

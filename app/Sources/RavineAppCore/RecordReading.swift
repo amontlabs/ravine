@@ -107,20 +107,17 @@ struct RecordReading: Sendable {
         return Ended(log: log, items: next, changed: changed, historyDirty: dirty, feed: feed, apertureNowNs: nowNs)
     }
 
+    /// The app holds a record's newest lines alone. An item read from one it let go of stays, with its time:
+    /// nothing else says when it was.
     private func nextItems(after held: [HistoryBuilder.Item], changed: Bool) -> ([HistoryBuilder.Item]?, Bool) {
         guard let before else { return (HistoryBuilder.recordItems(log.lines), true) }
         if !changed { return (nil, false) }
-        if full || rewroteExisting { return (HistoryBuilder.recordItems(log.lines), true) }
-        let oldest = log.lines.first?.seq
-        let evicted = held.first?.recordLineSeq.map { seq in oldest.map { seq < $0 } ?? true } ?? false
-        if newEngineEvents.isEmpty && !evicted { return (nil, log.mayLackLines != before.mayLackLines) }
-        var next = evicted ? held.filter { $0.recordLineSeq.map { s in oldest.map { s >= $0 } ?? false } ?? true } : held
-        if !newEngineEvents.isEmpty {
-            let decoder = RecordEventDecoder()
-            for line in newEngineEvents where oldest.map({ line.seq >= $0 }) ?? false {
-                if let item = HistoryBuilder.recordItem(line, using: decoder) { next.append(item) }
-            }
+        if full || rewroteExisting {
+            let oldest = log.lines.first?.seq ?? 0
+            let older = held.filter { $0.recordLineSeq.map { $0 < oldest } ?? false }
+            return (Array((older + HistoryBuilder.recordItems(log.lines)).suffix(RecordLog.capacity)), true)
         }
-        return (next, true)
+        if newEngineEvents.isEmpty { return (nil, log.mayLackLines != before.mayLackLines) }
+        return (Array((held + HistoryBuilder.recordItems(newEngineEvents)).suffix(RecordLog.capacity)), true)
     }
 }
