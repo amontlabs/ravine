@@ -278,6 +278,11 @@ public enum HistoryBuilder {
                 // its answer.
                 case (.running, .paused): return make(.lifecycle, c, "Paused \(name(c))\(cause.map { ": \(UserText.why($0))" } ?? "")")
                 case (.stopping, .stopped): return make(.lifecycle, c, "Stopped \(name(c))")
+                // Nobody asked for it, and why is not known: a crash, a power-off inside it, the machine
+                // under it restarted.
+                case (.running, .stopped), (.paused, .stopped), (.pausing, .stopped), (.resuming, .stopped),
+                     (.notObserved, .stopped):
+                    return make(.lifecycle, c, "\(name(c)) stopped")
                 case (_, .notObserved): return make(.lifecycle, c, "Lost sight of \(name(c))")
                 default: return nil
                 }

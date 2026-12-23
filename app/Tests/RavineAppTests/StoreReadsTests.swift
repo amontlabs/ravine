@@ -38,6 +38,20 @@ import Testing
     // What nobody asked for
     // -----------------------------------------------------------------------------------------
 
+    /// A computer whose helper is gone is stopped with no operation. History tells it, with its time,
+    /// and the gap the recorder wrote before it marks the computer.
+    @Test func aStopNobodyAskedForIsInHistoryWithItsTimeAndItsGapMarksTheComputer() async throws {
+        let (h, c) = try await running()
+        h.engine.exit(c, gap: true)
+        try await h.converge("its helper is gone")
+        try await settled(h, c)
+        let entry = try #require(h.store.historyEntries.first)
+        #expect(entry.title == "web stopped")
+        #expect(entry.time != nil, "the record holds the line of the stop")
+        #expect(h.store.fleetSummary.computers.first?.hasRecentGap == true)
+        await h.stop()
+    }
+
     /// The same of a pause for the disk.
     @Test func aPauseNobodyAskedForHasItsTimeInHistory() async throws {
         let (h, c) = try await running()
