@@ -68,6 +68,7 @@ pub const Planted = enum {
     loss_ends_at_checkpoint,
     ahead_is_hidden,
     rest_is_hidden,
+    zeroed_is_hidden,
     /// The disk source does not say of a transaction in the middle of a freeing that it is one.
     going_unsaid,
 
@@ -82,6 +83,7 @@ pub const Planted = enum {
             .loss_ends_at_checkpoint => .loss_ends_at_checkpoint,
             .ahead_is_hidden => .ahead_is_hidden,
             .rest_is_hidden => .rest_is_hidden,
+            .zeroed_is_hidden => .zeroed_is_hidden,
             .window_at_line => .window_at_line,
             .one_count_across_restore => .one_count_across_restore,
             .opinion_before_drain => .opinion_before_drain,
@@ -102,7 +104,7 @@ pub const Planted = enum {
         return switch (p) {
             .nothing_is_sure => .attributed_if_no_fault,
             .fact_before_checkpoint_line => .receipts_stable,
-            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .older_is_hidden, .older_is_the_next_ones, .loss_ends_at_checkpoint, .ahead_is_hidden, .rest_is_hidden, .going_unsaid => null,
+            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .older_is_hidden, .older_is_the_next_ones, .loss_ends_at_checkpoint, .ahead_is_hidden, .rest_is_hidden, .zeroed_is_hidden, .going_unsaid => null,
         };
     }
 
@@ -183,6 +185,7 @@ pub fn catchers(p: Planted) []const Law {
         .loss_ends_at_checkpoint => &.{ .epistemic_separation, .hidden_shown },
         .ahead_is_hidden => &.{ .epistemic_separation, .innocent_not_framed },
         .rest_is_hidden => &.{.epistemic_separation},
+        .zeroed_is_hidden => &.{.epistemic_separation},
         .going_unsaid => &.{ .epistemic_separation, .freeing_follows, .attributed_if_no_fault },
     };
 }
@@ -390,6 +393,9 @@ const Act = struct {
     older: bool = false,
     /// Some of the data it lands was, whatever else it lands.
     holds_older: bool = false,
+    /// It set the size of the file, inside a block: its report says the size, and the data that lands is the
+    /// rest of that block, zeroed.
+    trims: bool = false,
     /// The data it lands is of a write some of whose data landed before.
     rest: bool = false,
     /// Its transaction was under way when a restore paused the computer: it never landed.
@@ -484,6 +490,8 @@ pub const Action = union(enum) {
     /// A run writes a page of a file in place and syncs it, while the transaction before that of the write is
     /// being committed: the page lands with that one, and its transaction has begun.
     page: struct { run: T.RunId, target: u8 },
+    /// A run sets the size of a file to a length inside a block, whose rest the kernel zeroes.
+    trim: struct { run: T.RunId, target: u8 },
     /// The data of the target's file that waits lands.
     land: u8,
     /// More data lands of the last write of the target's file, some of which landed before: Linux writes a
@@ -577,6 +585,7 @@ pub const Coverage = struct {
     grown: u64 = 0,
     landings: u64 = 0,
     rests: u64 = 0,
+    trims: u64 = 0,
     /// Data written before a restored checkpoint that landed after it, or whose report was lost.
     older_landings: u64 = 0,
     lost_landings: u64 = 0,
@@ -925,7 +934,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             for (self.acts[0..self.act_len], 0..) |*o, oi| {
                 if (o.key != key or !self.hist.isSet(oi)) continue;
                 switch (o.kind) {
-                    .write, .share, .dirty => last = @intCast(oi),
+                    .write, .share, .dirty => if (!o.trims) {
+                        last = @intCast(oi);
+                    },
                     .tcp, .udp, .create, .chmod, .link, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
                 }
             }
@@ -1006,6 +1017,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .share => |sh| self.guestRuns() and self.act_len < max_acts and self.isFile(sh.target, false) and self.acts[sh.target].run != sh.run and
                     (!sh.hidden or sh.run == run_b) and !self.clashes(.share, self.acts[sh.target].key),
                 .rest => |t| self.guestRuns() and self.act_len < max_acts and !self.goes_on and self.isFile(t, false) and self.restOf(self.acts[t].key) != null,
+                .trim => |x| self.guestRuns() and self.act_len < max_acts and !self.goes_on and self.isFile(x.target, false),
                 .page => |p| self.guestRuns() and self.act_len < max_acts and self.isFile(p.target, false) and !self.goes_on,
                 .dirty => |d| self.guestRuns() and self.act_len < max_acts and self.isFile(d.target, false) and !self.clashes(.dirty, self.acts[d.target].key),
                 // A raw write over a block whose writeback has not landed leaves the write's
@@ -1287,6 +1299,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .grows = o.grows,
                 .ahead = o.ahead,
                 .rest = o.rest,
+                .trims = o.trims,
                 .with_removal = o.with_removal,
             };
             now[i] = n;
@@ -1773,6 +1786,14 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.report(i, .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
                     self.cov.shares += 1;
                     if (sh.hidden) self.cov.hidden_shares += 1;
+                },
+                .trim => |x| {
+                    const i = self.newAct(x.run, .share, self.acts[x.target].key, false, x.target);
+                    const act = &self.acts[i];
+                    act.trims = true;
+                    // The size, which the world does not follow, is one the disk source does not say.
+                    self.report(i, .{ .setattr = .{ .file = fileKey(act.key), .tid = act.tid, .also = .{ .size = true, .time = true } } });
+                    self.cov.trims += 1;
                 },
                 .page => |p| {
                     const i = self.newAct(p.run, .share, self.acts[p.target].key, false, p.target);
@@ -2618,7 +2639,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     4 => .{ .write = .{ .run = run_b, .hidden = !self.opts.no_fault and r.uintLessThan(u8, 3) == 0, .net = true } },
                     24 => .{ .udp = .{ .run = run, .hidden = !self.opts.no_fault and run == run_b and r.uintLessThan(u8, 3) == 0 } },
                     58, 59 => if (r.uintLessThan(u8, 3) == 0) .{ .rest = self.restFrom(target) } else .{ .land = self.landFrom(target) },
-                    60, 61 => .go_on,
+                    60 => .go_on,
+                    61 => .{ .trim = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
                     62 => .{ .page = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
                     25 => .{ .create = run },
                     // With no fault, a run changes only its own files: another run's report about
@@ -2883,6 +2905,8 @@ pub fn script(p: Planted) []const Action {
         .ahead_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .sync = 0 }, .drain, .{ .page = .{ .run = run_a, .target = 0 } }, .drain, .drain, .emit_fact, .decide },
         // A writes a file, and a commit falls between two parts of its data.
         .rest_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .rest = 0 }, .emit_fact, .decide },
+        // A syncs its file, then cuts it inside a block.
+        .zeroed_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .sync = 0 }, .drain, .{ .trim = .{ .run = run_a, .target = 0 } }, .drain, .emit_fact, .decide },
         // A removes a big file, freed over three transactions.
         .going_unsaid => &.{
             .{ .create = run_a },                          .drain,                                         .{ .unlink = .{ .run = run_a, .target = 0, .first = true } }, .drain,

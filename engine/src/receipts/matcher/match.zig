@@ -52,6 +52,9 @@
 //!   write's reach after the commit that ended its account, that no report accounts for, is a gap:
 //!   it can be the rest of it. The making of a file stands for a write there too. Of what was
 //!   written before a cut, or before the last name was removed, nothing is left to land.
+//! - A size set to another length than nothing accounts for one block of data written in place in
+//!   its transaction: the kernel zeroes the rest of the block the file ends in from now on, or the
+//!   one it ended in before it grew, and writes it before the transaction commits.
 //! - A file's creating report accounts for the first landing of its data within
 //!   `create_window` commits, so overlayfs copy-up, which writes a file's data with no write
 //!   report, is its creator's. A hard link creates no data.
@@ -177,6 +180,8 @@ pub const Planted = enum {
     ahead_is_hidden,
     /// What lands of a file after the first part did is of nobody.
     rest_is_hidden,
+    /// The block a file is cut in, whose rest the kernel zeroes, is of nobody.
+    zeroed_is_hidden,
 };
 
 pub const Size = types.Size;
@@ -2231,6 +2236,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (h.op == .change) for (self.within(l.attributes, c, c)) |j| {
                 if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, self.kept[j].body.setattr.sets);
             };
+            const is_block = h.range_count == 1 and h.ranges[0].len == 1;
+            if (h.op == .write and is_block) for (self.within(l.attributes, c, c)) |j| {
+                if (inWindow(&self.kept[j], f) and self.zeroesRest(j)) try self.accountFolded(sum, j, f, .all);
+            };
             if (!f.raw_only) {
                 // Data that lands after its write moves no time: that is a later write's.
                 const landed: Parts = if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
@@ -2260,6 +2269,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (planted != .ahead_is_hidden) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
                         if (inWindow(&self.kept[j], f)) beside.add(self.kept[j].author, self.kept[j].n, .all);
                     };
+                    // The block a size set zeroes the rest of can be one of several, and land as early.
+                    for (self.within(l.attributes, c, c + 1)) |j| {
+                        if (self.tids[j] == c and is_block) continue;
+                        if (inWindow(&self.kept[j], f) and self.zeroesRest(j)) beside.add(self.kept[j].author, self.kept[j].n, .all);
+                    }
                     var both = sum.*;
                     both.addAll(&beside, .all);
                     if (!both.opinion().eql(sum.opinion())) sum.gap = true;
@@ -2267,6 +2281,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (data and !sum.gap and self.couldWait(l, f, key)) sum.gap = true;
             if (!sum.needs.isNone() and !sum.gap and h.op == .change) try self.accountsEffect(i, l, sum, c_time, ended);
+        }
+
+        /// Whether attribute report `j` sets a size inside a block, or can: the kernel zeroes the rest of the
+        /// block the file ends in, or ended in before it grew. Nothing is left to zero of one cut to nothing.
+        fn zeroesRest(self: *const Self, j: u32) bool {
+            const x = &self.kept[j].body.setattr;
+            return planted != .zeroed_is_hidden and x.sets.size and x.size != 0;
         }
 
         /// Whether a report says that the file was made in the fact's transaction.

@@ -3512,6 +3512,38 @@ test "the rest of a write some of whose data landed a commit before is a gap, ne
     };
 }
 
+test "a size set inside a block accounts for the one block the kernel zeroes the rest of" {
+    var w = try W.init();
+    defer w.deinit();
+    const old: FileKey = .{ .dev = root_dev, .ino = 1002, .gen = 1 };
+    // Cut to 1,000 bytes, the rest of its first block is zeroed; made longer from there, that block is zeroed
+    // past its old end. Each is on the disk before the commit.
+    for ([_]u64{ 1000, 1 << 20 }, 0..) |size, i| {
+        const tid: types.Tid = @intCast(20 + 10 * i);
+        try w.rep(100, .{ .setattr = .{ .file = notes, .tid = tid, .size = size } });
+        const at = try w.commitAt(tid, (30 + 200 * i) * second, &.{ wfact(notes, 5000), inodeChange(notes, truncated, size), blocksFact(notes, size, 5000, 1) });
+        for (0..3) |k| try w.expect(at + k, .{ .matched = run_a });
+    }
+    // No more than the one block, nor beside a cut to nothing, a mode, or a size set in another transaction.
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 40, .size = 5000 } });
+    try w.rep(100, .{ .setattr = .{ .file = old, .tid = 40, .size = 0 } });
+    var two = wfact(notes, 5000);
+    two.ranges[0].len = 2;
+    const more = try w.commitAt(40, 600 * second, &.{ two, inodeChange(notes, truncated, 5000), wfact(old, 7000), inodeChange(old, truncated, 0) });
+    try w.expect(more, gap_said);
+    try w.expect(more + 2, hidden_said);
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 41, .mode = 0o600 } });
+    const other = try w.commitAt(41, 605 * second, &.{wfact(notes, 5000)});
+    try w.expect(other, hidden_said);
+    // Another run's data in that block, or beside it, is not told from it.
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 42, .size = 1000 } });
+    try w.rep(200, write(notes, 42));
+    try w.expect(try w.commitAt(42, 610 * second, &.{ wfact(notes, 5000), inodeChange(notes, truncated, 1000) }), .{ .unattributed = .several_runs });
+    try w.rep(100, .{ .setattr = .{ .file = notes, .tid = 43, .size = 900 } });
+    try w.rep(200, write(notes, 43));
+    try w.expect(try w.commitAt(43, 615 * second, &.{ two, inodeChange(notes, truncated, 900) }), gap_said);
+}
+
 const Cut = enum { cut, cut_in_its_transaction, before_it, removed };
 
 test "a cut and a last name removed leave nothing of a write to land, but for one after the cut" {
