@@ -1404,8 +1404,8 @@ test "a link asked for and a request given up are told to each engine that asks 
         const mon = try monitorWith(run.r, true);
         defer closeClient(mon);
         try mon.send(.{ .taken = .{ .n = numbers[0][0] } });
-        // What is said meanwhile on this connection comes before the answers.
-        _ = try askedAgainWith(mon, &buf, &numbers[1]);
+        // Each answer is read: what an `ask_again` left unanswered here says would reach the next monitor.
+        try expectOk(try mon.next());
         const rest = try askedAgainWith(mon, &buf, &numbers[1]);
         try testing.expect(std.mem.startsWith(u8, rest, "ended closed;held "));
         try testing.expectEqual(numbers[0][1], numbers[1][0]);
