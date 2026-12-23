@@ -515,16 +515,16 @@ test "past its budget a write still says each transaction given up and the log f
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     try Guest.log(&out, 1, 2, files);
-    // The second one's last block is no commit: it never comes whole, and a third one does.
+    // The second one's last descriptor is none: its commit block comes, and it is never whole. A third is.
     const second = out.items.len;
-    try Guest.log(&out, 2, 2, files);
-    @memset(out.items[out.items.len - bs ..], 0);
-    try testing.expect(second < out.items.len);
+    try Guest.log(&out, 2, 501, files);
+    @memset(out.items[second + 501 * bs ..][0..bs], 0);
     try Guest.log(&out, 3, 1, files);
     g.write(out.items);
     try testing.expect(g.left_out > 0);
-    // That the second was given up, that the log is looked up from then on, and that the third commits
-    // meanwhile: the matcher waits for no commit that will not come.
-    try testing.expectEqual(@as(u64, 3), g.log_gaps);
+    // That nothing leads to the second one's commit block, that it was given up as the third begins, and
+    // each of the third one's blocks, its commit block with its number: the matcher waits for no commit
+    // that will not come.
+    try testing.expectEqual(@as(u64, 5), g.log_gaps);
     try testing.expectEqual(@as(u32, 4), g.obs.head.seq);
 }

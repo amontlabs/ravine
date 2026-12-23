@@ -145,6 +145,8 @@ pub const path_max = 4096;
 const none = std.math.maxInt(u32);
 /// Resyncs one write may make: each reads the cache once.
 const resyncs_max = 4;
+/// Blocks of the next transaction read past as many as landed for it: those that were there before.
+const links_spare = 3;
 /// The most blocks of an extent tree read for one inode.
 const tree_max = 64;
 
@@ -497,13 +499,25 @@ const Link = packed struct(u32) {
         /// A block of it that takes `n` positions, after which the next one lies.
         leads,
     } = .unseen,
-    n: u30 = 0,
+    /// It landed since, and nothing was said of it: one gap says so once it is written over.
+    owed: bool = false,
+    n: u29 = 0,
 
     fn of(sup: *const jbd2.Super, seq: u32, data: *const Block) Link {
         if (ext4.be32(data, 0) != jbd2.magic or ext4.be32(data, 8) != seq) return .{ .is = .none };
         if (ext4.be32(data, 4) == jbd2.block_commit) return .{ .is = .commit };
         return .{ .is = .leads, .n = @intCast(sup.takes(data) orelse return .{ .is = .none }) };
     }
+};
+/// Where the blocks of the transaction that comes next lead on the disk.
+const Lead = union(enum) {
+    /// To no commit block: the log ends before them.
+    open,
+    /// To the commit block at this position: the log gives what they do.
+    whole: u32,
+    /// To one that cannot be read, or is one more than may be, or over as many positions as the journal
+    /// has.
+    unsure,
 };
 /// How the log is followed. What the observer believes of it, and of a block's place on the disk,
 /// is what it saw written or read itself, and no longer once anything is written over it
@@ -630,11 +644,23 @@ pub const Observer = struct {
     head_known: bool = false,
     kept_len: u32 = 0,
     /// The blocks that landed for the next transaction since it began: the write hook reads no more of it
-    /// than that, and `links_read` of its own blocks were.
+    /// than that and `links_spare`. `links_read` of its own blocks were.
     landed: u32 = 0,
     links_read: u32 = 0,
     /// What each position of the journal holds of the next transaction.
     links: []Link = &.{},
+    /// The log gives the next transaction, or may, by a commit block that was there before the rest of
+    /// it. No kernel wrote that one: each write to the journal is a gap, and the transaction is applied
+    /// once a commit block lands after all else of it.
+    early: bool = false,
+    /// How many blocks of the next transaction's own landed since it began, and whether its commit block
+    /// did after others that do not lead to it. The kernel then holds it for committed, unless somebody
+    /// else wrote them: it goes on with the one after it.
+    own: u32 = 0,
+    broken: bool = false,
+    /// Where the transactions at the end of the log begin that gave nothing. One takes a single block, a
+    /// commit block that anybody can put where the kernel's next transaction goes.
+    bare: Place = .{ .pos = 0, .seq = 0 },
     /// The transaction in flight is larger than is kept: it is dropped.
     skipping: bool = false,
     /// Where the commit block of the next transaction landed in the write being told, and whether
@@ -1059,17 +1085,24 @@ pub const Observer = struct {
 
     // --- The log.
 
-    /// The guest wrote blocks `first..first+n`: lets go of each copy kept of what lay there. Every write
-    /// passes here before anything else is made of it, so that a copy kept is what the disk holds at its
-    /// position, or there is none.
+    /// The guest wrote blocks `first..first+n`: lets go of each copy kept of what lay there, and of what
+    /// it was to the next transaction. Every write passes here before anything else is made of it, so that
+    /// what is kept is what the disk holds at its position, or there is nothing.
+    ///
+    /// A kernel writes each block of a transaction once: one of the journal's own that is written over was
+    /// put there by somebody else, and is one gap.
     fn dropWritten(self: *Observer, first: u64, n: u64) void {
-        if (self.jfree.items.len == self.jcache.len) return;
         for (self.jruns) |r| {
             const from = @max(first, r.pblk);
             const to = @min(first +| n, r.pblk + r.len);
             if (from >= to) continue;
             const at: usize = @intCast(r.pos + (from - r.pblk));
-            for (at..at + @as(usize, @intCast(to - from))) |pos| self.dropCopy(pos);
+            for (at..at + @as(usize, @intCast(to - from))) |pos| {
+                self.dropCopy(pos);
+                const was = self.links[pos];
+                self.links[pos] = .{};
+                if (was.owed) self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(@intCast(pos)) });
+            }
         }
     }
 
@@ -1077,8 +1110,6 @@ pub const Observer = struct {
     fn journalWritten(self: *Observer, pos: u32, data: *const Block) void {
         const sup = self.sup orelse return;
         if (pos == 0) return self.superWritten(data);
-        const was = self.links[pos];
-        self.links[pos] = .{};
         // What the names' reader read there is not what it holds.
         const read = dist(&sup, self.step.from, pos) < self.step.len;
         if (read) self.epoch +%= 1;
@@ -1114,31 +1145,33 @@ pub const Observer = struct {
         } else if (self.isLive(pos)) {
             // No kernel writes over a transaction before its superblock says that it is done with it.
             self.gap(rewritten);
-            return self.again(self.tail);
+            if (!self.takeOff(&sup, pos)) return self.again(self.tail);
         }
-        if (commit and self.tail.pos != 0) {
-            self.head = .{ .pos = sup.next(pos), .seq = seq +% 1 };
-            self.head_known = true;
-            self.kept_len = dist(&sup, self.tail.pos, pos) + 1;
-        }
-        if (tagged and !blind) {
-            if (self.tail.pos == 0 or seq != self.next.seq) {
-                // Another transaction than the one due, or one while the log is empty.
-                self.gap(rewritten);
-                if (self.tail.pos != 0) self.again(self.tail);
+        if (commit and blind and self.tail.pos != 0) self.endsAt(&sup, pos, seq);
+        if (!blind) {
+            if (self.early) self.grew = true;
+            if (tagged and self.broken and seq == self.next.seq +% 1) {
+                // The kernel went on: what it committed is not in the log, and what it writes from now on is
+                // not either until the log starts past it.
+                self.gap(.{ .reason = .resync, .commit = self.next.seq });
+                self.next.seq = seq;
+                self.lose();
+                return self.journalWritten(pos, data);
+            }
+            if (tagged and (self.tail.pos == 0 or seq != self.next.seq)) {
+                // Another transaction than the one due, or one while the log is empty: the log does not go
+                // on there. One that waits there for its number is read once the log comes to it.
+                if (!self.early) self.gap(rewritten);
                 return;
             }
-            switch (was.is) {
-                .unseen, .none => {},
-                // No kernel writes a block of its own twice before the commit.
-                .commit, .leads => {
-                    self.gap(rewritten);
-                    return self.again(self.tail);
-                },
+            const link: Link = .of(&sup, self.next.seq, data);
+            self.links[pos] = link;
+            self.links[pos].owed = tagged;
+            if (tagged) {
+                self.grew = true;
+                self.own +|= 1;
             }
-            self.grew = true;
         }
-        if (!blind) self.links[pos] = .of(&sup, self.next.seq, data);
         self.landed +|= 1;
         // What lands while the log is looked up may be of the transaction that comes after its end.
         if (!self.skipping) self.keepJournal(pos, data);
@@ -1160,24 +1193,90 @@ pub const Observer = struct {
         self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(pos) });
     }
 
-    /// Applies the transaction whose commit block landed in the write just told, if one did. The kernel
-    /// writes a commit block once all else of its transaction landed: with one there already, what
-    /// landed may complete what nobody will commit.
+    /// Applies the transaction that comes next once its commit block landed in the write just told and all
+    /// else of it before: the kernel writes that one last. Another that leads to a commit block there
+    /// already has the log give what no kernel committed yet, and one that nothing leads to is not of the
+    /// log: each is a gap, and the kernel's own is waited for.
     fn applyCommit(self: *Observer) void {
         const sup = self.sup orelse return;
-        const pos = self.commit_at orelse {
-            if (self.grew and self.known() and !self.goesOn(&sup)) {
-                self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(self.next.pos), .commit = self.next.seq });
-                self.again(self.tail);
-            }
-            return;
-        };
+        const landed_at = self.commit_at;
         self.commit_at = null;
+        const whole = switch (self.following) {
+            .whole => true,
+            .off, .found, .lost, .again => false,
+        };
+        if (!self.grew or !whole) return;
+        const pos = switch (self.leadsTo(&sup)) {
+            .open => {
+                if (self.early) self.gap(self.goneOn(0)) else if (landed_at) |at| {
+                    self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(at) });
+                    self.links[at].owed = false;
+                }
+                self.early = false;
+                self.broken = self.broken or (landed_at != null and self.own > 1);
+                return;
+            },
+            .unsure => {
+                self.early = true;
+                if (landed_at == null) return self.gap(self.goneOn(0));
+                // The kernel may have committed it.
+                self.gap(self.goneOn(self.next.seq));
+                return self.again(self.tail);
+            },
+            .whole => |at| at,
+        };
+        // What the log gave until now may be more than what the kernel commits.
+        if (self.early or pos != landed_at) self.gap(self.goneOn(0));
+        self.early = pos != landed_at;
+        if (self.early) {
+            self.broken = self.broken or landed_at != null;
+            return;
+        }
+        self.endsAt(&sup, pos, self.next.seq);
         if (!self.skipping) return self.committed(&sup, pos);
         self.gap(.{ .reason = .table_full, .block = self.fsBlockOf(pos), .commit = self.next.seq });
         // Its number is said, so that nobody waits for it to be applied.
         self.gap(.{ .reason = .resync, .commit = self.next.seq });
         self.miss(&sup);
+    }
+
+    /// The gap of a log that goes on where the next transaction goes, by blocks its kernel did not write.
+    fn goneOn(self: *const Observer, commit: u32) Gap {
+        return .{ .reason = .replayed_transaction, .block = self.fsBlockOf(self.next.pos), .commit = commit };
+    }
+
+    /// The commit block of transaction `seq` landed at `pos`: what lies from the tail up to it is of the log.
+    fn endsAt(self: *Observer, sup: *const jbd2.Super, pos: u32, seq: u32) void {
+        self.head = .{ .pos = sup.next(pos), .seq = seq +% 1 };
+        self.head_known = true;
+        self.kept_len = dist(sup, self.tail.pos, pos) + 1;
+    }
+
+    /// The guest wrote over position `pos` of the log. When nothing lies from there to its end but
+    /// transactions that gave nothing, it ends before the one that lay there again, and all that is known
+    /// stands: whoever wrote them was not the kernel. False when more lay there.
+    fn takeOff(self: *Observer, sup: *const jbd2.Super, pos: u32) bool {
+        const len = dist(sup, self.bare.pos, self.next.pos);
+        const at = dist(sup, self.bare.pos, pos);
+        if (at >= len) return false;
+        var to = self.bare;
+        var p = self.bare.pos;
+        for (0..len) |i| {
+            const seq = self.starts[p];
+            const of_these = !seqBefore(seq, self.bare.seq) and seqBefore(seq, self.next.seq);
+            if (of_these and i <= at) to = .{ .pos = p, .seq = seq };
+            if (of_these and i >= at) self.starts[p] = none;
+            p = sup.next(p);
+        }
+        self.starts[to.pos] = none;
+        const bare = self.bare;
+        self.begin(to);
+        self.bare = bare;
+        self.head = to;
+        self.kept_len = dist(sup, self.tail.pos, to.pos);
+        self.version +%= 1;
+        self.epoch +%= 1;
+        return true;
     }
 
     /// Whether a transaction that the log keeps lies over position `pos`: from its tail up to the
@@ -1219,16 +1318,22 @@ pub const Observer = struct {
             return self.miss(sup);
         }
         self.starts[self.next.pos] = self.next.seq;
-        self.apply(sup);
+        const bare = self.bare;
+        const gave = self.apply(sup);
         self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
         self.dropKept();
         self.begin(self.head);
+        if (!gave) self.bare = bare;
         self.lookAhead();
     }
 
     /// The transaction that commits next goes at `at`, and nothing of it landed yet.
     fn begin(self: *Observer, at: Place) void {
         self.next = at;
+        self.bare = at;
+        self.early = false;
+        self.own = 0;
+        self.broken = false;
         self.landed = 0;
         self.links_read = 0;
         @memset(self.links, .{});
@@ -1286,13 +1391,10 @@ pub const Observer = struct {
         return &self.log_block;
     }
 
-    /// The block after a commit is none of the transaction that comes next, or the log goes on in
-    /// what somebody else than its kernel wrote.
+    /// What was there before the transaction that comes next began may have the log go on already.
     fn lookAhead(self: *Observer) void {
-        if (self.isLost()) return;
-        if (!self.startsAt(self.next)) return;
-        self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(self.next.pos), .commit = self.next.seq });
-        self.again(self.tail);
+        self.grew = true;
+        self.applyCommit();
     }
 
     /// Whether the disk holds a block of jbd2's of transaction `p.seq` at position `p.pos`.
@@ -1303,31 +1405,31 @@ pub const Observer = struct {
         return ext4.be32(&data, 0) == jbd2.magic and ext4.be32(&data, 8) == p.seq;
     }
 
-    /// Whether the next transaction goes on only as far as what landed for it: false once the blocks of it
-    /// on the disk lead to a commit block, to one that cannot be read or is one more than may be, or over
-    /// as many positions as the journal has. The way is taken from the first of them each time, over what
-    /// each position holds now: whatever was written over is what counts. A position is read from the disk
-    /// once, when nothing was seen of it, so that a guest has no more read than it wrote.
-    fn goesOn(self: *Observer, sup: *const jbd2.Super) bool {
+    /// Follows the blocks of the next transaction on the disk, from the first each time and over what each
+    /// position holds now: whatever was written over is what counts. That is a look at `links` for each of
+    /// them, as many as the journal has at most. A position is read from the disk once, when nothing was
+    /// seen of it, so that a guest has next to no more read than it wrote.
+    fn leadsTo(self: *Observer, sup: *const jbd2.Super) Lead {
         const span = sup.maxlen - sup.first;
         var pos = self.next.pos;
         var passed: u32 = 0;
         while (passed < span) {
             const l = &self.links[pos];
             if (l.is == .unseen) {
-                if (self.links_read > self.landed) return false;
+                if (self.links_read >= self.landed +| links_spare) return .unsure;
                 self.links_read += 1;
-                l.* = .of(sup, self.next.seq, self.logBlock(pos) orelse return false);
+                l.* = .of(sup, self.next.seq, self.logBlock(pos) orelse return .unsure);
             }
             switch (l.is) {
-                .unseen, .commit => return false,
-                .none => return true,
+                .unseen => return .unsure,
+                .none => return .open,
+                .commit => return .{ .whole = pos },
                 .leads => {},
             }
             passed += l.n;
             pos = sup.first + (pos - sup.first + l.n) % span;
         }
-        return false;
+        return .unsure;
     }
 
     /// The journal's superblock is written again: it says where the log starts. Anything it says
@@ -1351,7 +1453,8 @@ pub const Observer = struct {
             .whole, .again => if (x.eql(self.tail)) return,
         }
         const good = switch (self.following) {
-            .whole => self.holds(x),
+            // A log that is emptied gives no more what it was made to.
+            .whole => self.holds(x) and !(self.early and x.pos == 0),
             .off, .found, .lost, .again => false,
         };
         if (!good) {
@@ -1363,6 +1466,8 @@ pub const Observer = struct {
             self.begin(x);
             self.head = x;
             self.head_known = x.pos != 0;
+            // What was there before may be of the transaction the log starts with.
+            self.grew = x.pos != 0;
         }
         self.kept_len = if (self.tail.pos == 0 or x.pos == 0) 0 else self.kept_len -| dist(&cur, self.tail.pos, x.pos);
         self.tail = x;
@@ -1398,9 +1503,9 @@ pub const Observer = struct {
         const next = x.seq == self.next.seq or ((empty or x.pos == 0) and x.seq == self.next.seq +% 1);
         if (x.pos == 0) return next and !self.waitsBefore(null);
         if (self.waitsBefore(x.seq)) return false;
-        // Of an empty log nobody saw what lies where it starts. The next transaction may be on its way
-        // already, once none before it waits (`jbd2_journal_get_log_tail()`): what landed of it was seen.
-        if (next) return if (empty) !self.startsAt(x) else x.pos == self.next.pos;
+        // The next transaction may be on its way already, once none before it waits
+        // (`jbd2_journal_get_log_tail()`): what landed of it was seen.
+        if (next) return empty or x.pos == self.next.pos;
         return !seqBefore(x.seq, self.tail.seq) and seqBefore(x.seq, self.next.seq) and self.starts[x.pos] == x.seq;
     }
 
@@ -1535,7 +1640,7 @@ pub const Observer = struct {
     /// Whether all that the log gives is known, and with it where the newest bytes of each block are.
     fn known(self: *const Observer) bool {
         return switch (self.following) {
-            .whole => true,
+            .whole => !self.early,
             .found => |f| f.whole,
             .off, .lost, .again => false,
         };
@@ -1631,10 +1736,11 @@ pub const Observer = struct {
                 .place => false,
             };
             var held: Block = undefined;
-            const same = self.known() and self.readNewest(b, &held) and std.mem.eql(u8, &held, data);
+            const same = (self.known() or self.early) and self.readNewest(b, &held) and std.mem.eql(u8, &held, data);
             if (same or self.superWrite(b, data)) {
                 self.settle(b);
-                if (!crossed or !same) return;
+                // A log that gives a transaction early may give the block other bytes than these.
+                if (!self.early and (!crossed or !same)) return;
             } else switch (n) {
                 // The committed copy stays, for every later read of the block.
                 .kept => |s| s.crossed = true,
@@ -1797,8 +1903,8 @@ pub const Observer = struct {
 
     // --- Transactions.
 
-    /// Applies the transaction just read, `self.txn`.
-    fn apply(self: *Observer, sup: *const jbd2.Super) void {
+    /// Applies the transaction just read, `self.txn`. Whether it gave a block, or took one back.
+    fn apply(self: *Observer, sup: *const jbd2.Super) bool {
         const t = &self.txn;
         const seq = t.seq;
         self.version +%= 1;
@@ -1811,7 +1917,7 @@ pub const Observer = struct {
         @memset(self.rewritten[0..tags.len], null);
         self.left_out = 0;
         self.tell(seq, tags, self.txn_inodes[0..tags.len]);
-        self.takeBack(sup, freed_own);
+        const took = self.takeBack(sup, freed_own);
         self.applying = false;
         if (self.left_out > 0) self.gap(.{ .reason = .left_out, .commit = seq, .events = self.left_out });
         // The copies before the transaction were what it was compared with: they go last.
@@ -1821,8 +1927,9 @@ pub const Observer = struct {
             var data: Block = undefined;
             jbd2.Txn.dataOf(tag, copy, &data);
             self.remember(seq, tag, &data);
-            if (self.isLost()) return;
+            if (self.isLost()) return true;
         }
+        return took or tags.len > 0;
     }
 
     /// Takes the blocks the transaction revokes itself out of those it gives: the kernel that starts
@@ -1856,8 +1963,9 @@ pub const Observer = struct {
     /// of those the log had until then, and each that waited is said as a block of the filesystem's own.
     /// A kernel revokes only what it freed. When the filesystem still holds one that waited, when one is
     /// of its own tables, or when the transaction gave `own` itself, what the log said of it is taken
-    /// back: one gap says so for the transaction, and the names and files are read again.
-    fn takeBack(self: *Observer, sup: *const jbd2.Super, own: ?u64) void {
+    /// back: one gap says so for the transaction, and the names and files are read again. Whether anything
+    /// that is known went.
+    fn takeBack(self: *Observer, sup: *const jbd2.Super, own: ?u64) bool {
         var held = own;
         var freed: ?FileFact = null;
         var revokes = self.txn.revokes(sup, self.source());
@@ -1874,9 +1982,10 @@ pub const Observer = struct {
             freed = ofBlock(b, .{ .op = .unowned, .metadata = true });
         }
         if (freed) |f| self.fact(self.txn.seq, f);
-        self.gap(.{ .reason = .taken_back, .block = held orelse return, .commit = self.tail.seq });
+        self.gap(.{ .reason = .taken_back, .block = held orelse return freed != null, .commit = self.tail.seq });
         self.forgetNames();
         self.forgetFiles();
+        return true;
     }
 
     /// Whether the transaction just told freed block `b`: ext4 clears its bit in the bitmap of the
@@ -2878,6 +2987,7 @@ pub const NameReader = struct {
                 if (all) {
                     // What landed meanwhile may be of it.
                     obs.next = at;
+                    obs.bare = at;
                     obs.head = at;
                     obs.kept_len = a.len;
                     obs.ended = .{ .from = at.pos, .len = obs.step.len };
@@ -3398,8 +3508,9 @@ test "what a write to the journal has read is no more than what landed for the t
             try testing.expect(r.mr.reads - reads <= 4);
         }
         if (before) r.write(&obs, j.base, &js) else try testing.expectEqual(@as(usize, 0), r.rec.gaps());
-        try r.readNames(&obs);
-        try testing.expect(obs.known());
+        // Those that were there before are more than may be read: what the log gives is in doubt.
+        try testing.expectEqual(before, r.gapsOf(.replayed_transaction) > count);
+        try testing.expectEqual(!before, obs.known());
         // One of them again, as it is.
         for (0..3) |_| {
             r.rec.events.clearRetainingCapacity();
@@ -3409,7 +3520,8 @@ test "what a write to the journal has read is no more than what landed for the t
             try testing.expect(r.rec.gaps() > 0);
             try r.readNames(&obs);
         }
-        // Its commit block, with next to nothing landed since the log was looked up.
+        // Its commit block. The transaction is more than is kept: one seen whole is read again from the
+        // disk, a block for each that landed.
         r.rec.events.clearRetainingCapacity();
         var commit: Block = @splat(0);
         std.mem.writeInt(u32, commit[0..4], jbd2.magic, .big);
@@ -3418,7 +3530,7 @@ test "what a write to the journal has read is no more than what landed for the t
         sup.seal(jbd2.block_commit, &commit);
         const reads = r.mr.reads;
         r.write(&obs, j.base + count + 1, &commit);
-        try testing.expect(r.mr.reads - reads <= 4);
+        try testing.expect(r.mr.reads - reads <= @as(usize, if (before) 4 else 2 * (count + 4)));
         try testing.expect(r.rec.gaps() > 0);
         // The log is looked up beside the writes, and what the kernel commits next is told.
         try r.readNames(&obs);
@@ -4362,6 +4474,7 @@ test "a copy the log holds past the last commit seen, written over once it was l
         std.mem.writeInt(u32, js[0x1C..0x20], 1, .big);
         image.sealJournal(&js);
         r.write(&obs, image.journal_block, &js);
+        lookUpAgain(r, &obs);
         try testing.expect(r.gapsOf(.journal) + r.gapsOf(.resync) > 0);
         try r.readNames(&obs);
         try testing.expect(std.mem.eql(u8, &logGives(r.disk, image.root_block).?, r.logical[image.root_block * block_size ..][0..block_size]));
@@ -4378,6 +4491,8 @@ test "a copy the log holds past the last commit seen, written over once it was l
         r.write(&obs, image.journal_block + 4, &desc);
         try testing.expectEqual(@as(usize, 2), r.rec.gaps());
         r.write(&obs, image.root_block, &forged);
+        errdefer rigSaid(r);
+        errdefer std.debug.print("refused {}\n", .{refused});
         try testing.expectEqual(@as(usize, 3), r.rec.events.items.len);
         try testing.expect(std.mem.eql(u8, &logGives(r.disk, image.root_block).?, &forged));
         try testing.expect(obs.names.of(12) == null);
@@ -4405,6 +4520,7 @@ test "a copy of the log written over while it is looked up is said at once, and 
         std.mem.writeInt(u32, js[0x1C..0x20], 1, .big);
         image.sealJournal(&js);
         r.write(&obs, image.journal_block, &js);
+        lookUpAgain(r, &obs);
         try testing.expect(r.gapsOf(.journal) + r.gapsOf(.resync) > 0);
         r.rec.events.clearRetainingCapacity();
         // Before the names' reader comes to the second transaction, its copy and descriptor are
@@ -4892,6 +5008,7 @@ test "a transaction written over while the names' reader takes it leaves nothing
     r.land(&obs, image.journal_block + 3);
     std.mem.writeInt(u32, js[0x18..0x1C], 1, .big);
     r.write(&obs, image.journal_block, &js);
+    lookUpAgain(r, &obs);
     try testing.expect(obs.following == .again);
     // The reader has the block noted, and before it goes on the transaction is written over.
     const Over = struct {
@@ -4940,6 +5057,7 @@ test "a log that goes round the journal and over its own start is all of it" {
     std.mem.writeInt(u32, js[0x18..0x1C], 1, .big);
     std.mem.writeInt(u32, js[0x1C..0x20], 1, .big);
     r.write(&obs, image.journal_block, &js);
+    lookUpAgain(r, &obs);
     try r.readNames(&obs);
     try testing.expect(obs.following == .whole);
     try testing.expectEqual(@as(u32, 4), obs.next.seq);
@@ -4974,6 +5092,7 @@ test "what is left of a log over its own start, once its tail moves, goes to its
         std.mem.writeInt(u32, js[0x1C..0x20], x[1], .big);
         r.rec.events.clearRetainingCapacity();
         r.write(&obs, image.journal_block, &js);
+        if (x[0] == 1) lookUpAgain(r, &obs);
         try r.readNames(&obs);
         try testing.expect(obs.following == .whole);
     }
@@ -5665,6 +5784,7 @@ test "a block of the log written as the names' reader reads it is not what the l
     var j: image.Journal = .{};
     for (0..2) |_| try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
+    lookUpAgain(r, &obs);
     try r.readNames(&obs);
     try testing.expect(x.done);
     r.rec.events.clearRetainingCapacity();
@@ -6465,6 +6585,15 @@ fn commitOf(sup: *const jbd2.Super, seq: u32) Block {
     return ownBlock(sup, jbd2.block_commit, seq, &.{});
 }
 
+/// Root has the log looked up again: the journal's superblock names a transaction nobody saw, then what
+/// it named.
+fn lookUpAgain(r: *Rig, obs: *Observer) void {
+    const jb = image.journal_block;
+    const now = r.disk[jb * block_size ..][0..block_size].*;
+    r.write(obs, jb, &logFrom(r, jb, ext4.be32(&now, 0x18) + 50, 1));
+    r.write(obs, jb, &now);
+}
+
 /// A descriptor of `n` blocks: the first is `b` with the bytes `data`, each other block 47.
 fn descriptorOf(sup: *const jbd2.Super, seq: u32, n: usize, b: u64, data: *const Block) Block {
     var words: [4 * 255]u32 = @splat(0);
@@ -6562,4 +6691,152 @@ test "a chain round a large journal, one descriptor after another, is said as it
     // And the write that would have led to the commit block.
     r.write(&obs, j.base + 6, &revokeOf(&sup, j.seq));
     try testing.expect(r.gapsOf(.replayed_transaction) > 0);
+}
+
+/// A block of the journal's own that root plants for the kernel's transactions to come, `at` positions
+/// after where the next one goes: `more` ahead of its number. `silent` when nothing is said as it lands.
+const Planted = struct {
+    kind: enum { revoke, descriptor, round, commit },
+    at: u32,
+    more: u32 = 0,
+    silent: bool = true,
+
+    fn block(p: Planted, sup: *const jbd2.Super, seq: u32) Block {
+        const zeros: Block = @splat(0);
+        return switch (p.kind) {
+            .revoke => revokeOf(sup, seq + p.more),
+            .descriptor => descriptorOf(sup, seq + p.more, 1, 47, &zeros),
+            .round => descriptorOf(sup, seq + p.more, 13, 47, &zeros),
+            .commit => commitOf(sup, seq + p.more),
+        };
+    }
+};
+
+test "blocks planted for the transactions to come cost the kernel none of its commits, however late the names' reader is" {
+    const cases = [_][]const Planted{
+        // Where the kernel's descriptor goes, and where its commit block does.
+        &.{.{ .kind = .revoke, .at = 0 }},
+        &.{.{ .kind = .revoke, .at = 3 }},
+        &.{.{ .kind = .descriptor, .at = 0 }},
+        &.{.{ .kind = .descriptor, .at = 3 }},
+        &.{.{ .kind = .round, .at = 0 }},
+        &.{.{ .kind = .round, .at = 3 }},
+        // One where a copy goes, and one past the commit block.
+        &.{.{ .kind = .revoke, .at = 1 }},
+        &.{.{ .kind = .revoke, .at = 5 }},
+        // A commit block ends a transaction that gives nothing, or waits for one to lead to it.
+        &.{.{ .kind = .commit, .at = 0 }},
+        &.{ .{ .kind = .commit, .at = 0 }, .{ .kind = .commit, .at = 1, .more = 1 } },
+        &.{ .{ .kind = .revoke, .at = 0 }, .{ .kind = .commit, .at = 1 } },
+        &.{.{ .kind = .commit, .at = 1, .silent = false }},
+        &.{.{ .kind = .commit, .at = 3, .silent = false }},
+        &.{.{ .kind = .commit, .at = 5, .silent = false }},
+        // Of the transaction after the next: where it goes, and where its own commit block does.
+        &.{.{ .kind = .revoke, .at = 4, .more = 1, .silent = false }},
+        &.{.{ .kind = .commit, .at = 7, .more = 1, .silent = false }},
+        &.{ .{ .kind = .commit, .at = 7, .more = 1, .silent = false }, .{ .kind = .revoke, .at = 4, .more = 1, .silent = false } },
+    };
+    for (cases, 0..) |case, which| for ([_]bool{ false, true }) |empty| {
+        errdefer std.debug.print("case {d}, the log empty: {}\n", .{ which, empty });
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        for (0..5) |i| {
+            const ino: u32 = @intCast(11 + i);
+            const some = [_]u64{ image.inodeBlock(ino), image.root_block };
+            // The one before is written in place, and the log keeps none, or a transaction of a block.
+            if (i > 0) {
+                try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(ino - 1), image.root_block, 46 }, &r.touched, testing.allocator);
+                r.feed(&obs, &.{});
+            }
+            if (!empty) {
+                r.logical[46 * block_size] += 1;
+                try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+                r.feed(&obs, &.{});
+            }
+            r.rec.events.clearRetainingCapacity();
+            const sup = j.super(r.disk).?;
+            for (case) |p| {
+                const before = r.rec.gaps();
+                r.write(&obs, image.journal_block + (j.head - 1 + p.at) % 15 + 1, &p.block(&sup, j.seq));
+                // Any block of the journal's own is said while the log is empty.
+                try testing.expectEqual(p.silent and !empty, r.rec.gaps() == before);
+            }
+            var name: [8]u8 = undefined;
+            try r.makeFile(ino, try std.fmt.bufPrint(&name, "f{d}", .{i}), 40);
+            try j.commit(r.logical, r.disk, &some, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+            errdefer rigSaid(r);
+            try testing.expectEqual(@as(usize, 1), r.facts(.create));
+            var buf: [path_max]u8 = undefined;
+            var want: [8]u8 = undefined;
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "/f{d}", .{i}), obs.path(ino, &buf));
+            try testing.expect(obs.known());
+            // One block planted with nothing said is one gap, of that block, once the kernel writes there.
+            const p = case[0];
+            if (case.len == 1 and p.silent and !empty and p.kind != .round) {
+                try testing.expectEqual(@as(usize, if (p.at < 4) 1 else 0), r.rec.gaps());
+                for (r.rec.events.items) |e| switch (e) {
+                    .gap => |g| try testing.expectEqual(image.journal_block + (j.head + 10 + p.at) % 15 + 1, g.block),
+                    .fact, .commit => {},
+                };
+            }
+        }
+    };
+}
+
+fn rigSaid(r: *const Rig) void {
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| std.debug.print(" {t}", .{f.fact.op}),
+        .gap => |g| std.debug.print(" gap:{t}({d}, {d})", .{ g.reason, g.block, g.commit }),
+        .commit => |c| std.debug.print(" commit:{d}", .{c}),
+    };
+    std.debug.print("\n", .{});
+}
+
+test "a commit of the kernel's whose blocks were broken on their way is named, with each after it until the log starts past it" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    var j: image.Journal = .{};
+    r.logical[46 * block_size] = 1;
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The second one's descriptor is written over before its commit block lands. The kernel knows nothing
+    // of it, and commits a third.
+    const second = j.head;
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    const commit = r.touched.pop().?;
+    for (r.touched.items) |b| r.land(&obs, b);
+    r.touched.clearRetainingCapacity();
+    r.rec.events.clearRetainingCapacity();
+    r.write(&obs, image.journal_block + second, &@as(Block, @splat(0)));
+    try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+    r.land(&obs, commit);
+    try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    for (2..4) |seq| {
+        for (r.rec.events.items) |e| switch (e) {
+            .gap => |g| if (g.commit == seq) break,
+            .fact, .commit => {},
+        } else return error.NotNamed;
+    }
+    // What the kernel holds is not what the log gives: no name is believed, nor read.
+    try r.readNames(&obs);
+    try testing.expect(!obs.known());
+    // It writes all of it in place, and what it commits next is told.
+    try j.checkpoint(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try r.readNames(&obs);
+    r.rec.events.clearRetainingCapacity();
+    try r.makeFile(11, "a", 40);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(usize, 1), r.facts(.create));
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }

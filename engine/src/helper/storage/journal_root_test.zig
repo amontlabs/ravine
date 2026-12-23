@@ -143,6 +143,8 @@ const World = struct {
     aim: ?u32 = null,
     tears: bool = false,
     gap: bool = false,
+    /// A transaction was applied in the write being told.
+    commits: bool = false,
     said: [blocks]bool = @splat(false),
     /// The inode the last fact of a making was of.
     made_ino: u64 = 0,
@@ -179,7 +181,7 @@ const World = struct {
                     .write, .change, .unowned, .link, .unlink, .rename => {},
                 }
             },
-            .commit => {},
+            .commit => w.commits = true,
         }
     }
 
@@ -262,6 +264,7 @@ const World = struct {
         const x = w.landed orelse return;
         w.landed = null;
         w.gap = false;
+        w.commits = false;
         w.said = @splat(false);
         w.made_ino = 0;
         const from: usize = @intCast(x.b * bs);
@@ -278,14 +281,12 @@ const World = struct {
             if (needs and !w.said[b] and w.told[b] != w.is[b] and w.told[b] != now) w.failed = error.Silent;
             if (w.said[b]) w.told[b] = now;
         }
-        if (w.gap and x.n == 1 and x.b > journal and x.b < journal + journal_len) w.applied(ext4.be32(w.disk.of(x.b), 8));
+        if (w.gap and w.commits and x.n == 1) w.applied();
     }
 
-    /// A gap was said as transaction `seq` committed: it stands for each value that one gives.
-    fn applied(w: *World, seq: u32) void {
-        const t = &w.obs.txn;
-        if (t.seq != seq) return;
-        for (t.tagSlice()) |tag| if (tag.fs_block < blocks) {
+    /// A gap was said as a transaction was applied: it stands for each value that one gives.
+    fn applied(w: *World) void {
+        for (w.obs.txn.tagSlice()) |tag| if (tag.fs_block < blocks) {
             w.told[@intCast(tag.fs_block)] = w.given(tag.fs_block);
         };
     }
