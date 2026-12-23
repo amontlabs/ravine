@@ -4122,6 +4122,26 @@ test "a restore that cannot be is refused at its save, with why, and the compute
     }
 }
 
+test "a computer that made its own host keys is pinned again once it went back to before it made them, and one of the base's is not" {
+    for ([_]bool{ true, false }) |own| {
+        errdefer std.debug.print("own keys: {}\n", .{own});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try restoringTo4(&b, &dir_buf, .stopped);
+        // It ran since checkpoint 4, and its helper pinned the key it answered with.
+        if (own) try writeTestFile(dir, "fork.token", "00112233445566aa\n", 0o600);
+        var ssh_buf: sys.PathBuf = undefined;
+        try writeTestFile(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "ravine-1 ssh-ed25519 K1\n", 0o600);
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+        var pins_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(!own, exists(try sshFile(&pins_buf, b.tmp.path(), 1, "known_hosts")));
+        // The key it signs in with stays the engine's.
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+    }
+}
+
 /// Writes `fill` over the first block of the stopped computer's disk in `dir`, through its store as
 /// a guest's write goes.
 fn guestWrites(dir: [:0]const u8, fill: u8) !void {

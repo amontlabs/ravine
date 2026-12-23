@@ -2590,6 +2590,7 @@ pub const HelperDriver = struct {
         }
         // The disk is the checkpoint's: from here on nothing answers `failed`, which would say that
         // the computer is where it was.
+        forgetHostKey(dir);
         self.unmarkAttached(id, job.snap.secrets);
         self.writeLeaseCurrent(id, dir, &l) catch return self.restoredUnsure(job, id, e.helper_gen);
         var mark_buf: sys.PathBuf = undefined;
@@ -4074,6 +4075,22 @@ fn importSummary(s: import.Summary) api.ImportSummary {
 /// The file that names the restore whose swap is out: its effect and its save, until the lease
 /// holds the effect.
 pub const restore_mark_name = "restore.effect";
+
+/// Lets go of the SSH host key pinned for the computer in `dir`, stopped, whose disk went back, when
+/// it makes its keys itself at its first boot (`fork.token`): a disk from before that boot makes
+/// others, and the pin would have every session and import refused. The helper pins the key the
+/// computer has now at its next session, over its own way in, as it did the first time. The keys of
+/// the base disk are on every disk of a computer that has them, and stay pinned.
+fn forgetHostKey(dir: [:0]const u8) void {
+    var buf: sys.PathBuf = undefined;
+    const token = sys.pathZ(&buf, "{s}/{s}", .{ dir, recipes.builder.fork_token_file }) catch return;
+    if (!exists(token)) return;
+    const pins = sys.pathZ(&buf, "{s}/ssh/known_hosts", .{dir}) catch return;
+    sys.unlink(pins) catch |err| switch (err) {
+        // The sessions are refused until it is removed; the disk went back all the same.
+        error.WriteFailed => {},
+    };
+}
 
 pub const RestoreMark = struct { effect: u64, save: u64 };
 
