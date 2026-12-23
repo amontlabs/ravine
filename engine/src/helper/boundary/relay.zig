@@ -3234,7 +3234,7 @@ const Exchange = struct {
         // is, and what its ask shows, cleared of secrets. A limited computer's model call may be
         // held by its tools, which are known only once its body is read.
         var begun: ?hold.Fingerprint.Begun = null;
-        if (held_by_rule or limited_model) {
+        if (held_by_rule or limited_model or (hold_to_parse and shared.holds.keepsUnseen())) {
             var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
             b.upgradeOf(&request);
@@ -3377,6 +3377,7 @@ const Exchange = struct {
                 .deny => {
                     var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
                     if (t.rule.len > 0) {
+                        self.noteWholeDecided(&begun);
                         self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"rule\":\"{s}\",\"tool\":\"{s}\",\"rule_version\":{d}", .{ t.rule, rec.esc(&kind_buf, t.kind orelse ""), t.version });
                     } else self.note("\"request-refused\",\"why\":\"tool-the-provider-runs\"", .{});
                     self.refuseTools(route, t);
@@ -3396,7 +3397,7 @@ const Exchange = struct {
                     .by_rule => {},
                     .by_you => on_way.by_you = true,
                 }
-            }
+            } else self.noteWholeDecided(&begun);
             try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
@@ -3511,7 +3512,7 @@ const Exchange = struct {
 
     /// Says a request the rules let through or refused at once was decided by them, when a yes is
     /// kept whose request was not seen since the helper started and may be this one. One with a
-    /// body is not told: its key is known only once its body was read, which only a hold waits for.
+    /// body is told only when it was read whole (`noteWholeDecided`): its key is not known before.
     fn noteDecided(self: *Exchange, head: []const u8, request: *const http1.Request) void {
         const shared = self.conn.shared;
         if (request.body.hasBody() or !shared.holds.keepsUnseen()) return;
@@ -3519,6 +3520,14 @@ const Exchange = struct {
         b.overridesOf(request, head);
         b.upgradeOf(request);
         shared.holds.decidedByRules(b.finish(hold.bodyHash("")).key);
+    }
+
+    /// `noteDecided` for a model call, once its body was read whole and the rules on its request and
+    /// on its tools let it through or refused it.
+    fn noteWholeDecided(self: *Exchange, begun: *const ?hold.Fingerprint.Begun) void {
+        const holds = &self.conn.shared.holds;
+        var b = begun.* orelse return;
+        if (holds.keepsUnseen()) holds.decidedByRules(b.finish(hold.bodyHash(self.held.items)).key);
     }
 
     /// The WebSocket a request asks for, kept for the reply that confirms it.
@@ -6585,6 +6594,35 @@ test "a yes given after a restart is spent by the rule that decides its request,
         defer t.close();
         try t.program.write(get);
         try waitParked(h, 1);
+        h.shared.holds.endAll();
+    }
+}
+
+test "a yes given after a restart is spent by the tool rule that decides its model call, so taking the rule away asks again" {
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    const allow_fetch = "{\"id\":\"allow-fetch\",\"action\":\"allow\",\"host\":\"api.anthropic.com\",\"tool\":\"versioned_prefix\",\"tool_kind\":\"web_fetch_\"}";
+    inline for ([_]struct { rule: []const u8, reaches: bool }{
+        .{ .rule = deny_fetch_rule, .reaches = false },
+        .{ .rule = allow_fetch, .reaches = true },
+    }) |k| {
+        const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ k.rule), FakeDecoders.decoders());
+        defer h.destroy();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        {
+            const t = try TestConn.open(h, "api.anthropic.com");
+            defer t.close();
+            const got = try t.once(call_with_fetch, &hb, &pb);
+            try testing.expectEqual(k.reaches, got.host.len > 0);
+        }
+        try testing.expect(h.shared.holds.spentYes(key, 1));
+        try h.apply(toolPolicy("2", allow_search_rule ++ "," ++ hold_fetch_rule), 2000);
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(call_with_fetch);
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
     }
 }
 
