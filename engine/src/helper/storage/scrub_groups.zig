@@ -162,7 +162,8 @@ const Map = struct {
         return m.end <= size_per_held * m.held and size / block_size <= size_per_held * m.held;
     }
 
-    /// The run that block `b` of the file is in, or the hole.
+    /// The run that block `b` of the file is in, or the hole: one that a broken tree leaves goes as far as
+    /// what is broken, since a file may say that it ends at any block.
     fn find(m: *Map, b: u64) ext4.Error!Run {
         if (b >= m.last.first and b - m.last.first < m.last.len) return m.last;
         m.last = try m.search(b);
@@ -177,7 +178,7 @@ const Map = struct {
         for (0..ext4.depth_max + 1) |level| {
             const count = ext4.le16(bytes, 2);
             const below = ext4.le16(bytes, 6);
-            if (ext4.le16(bytes, 0) != 0xF30A or 12 + 12 * @as(usize, count) > bytes.len or below != depth orelse below) return .{ .first = b, .len = 1 };
+            if (ext4.le16(bytes, 0) != 0xF30A or 12 + 12 * @as(usize, count) > bytes.len or below != depth orelse below) return hole;
             // The last entry that starts at the block or before it.
             var from: usize = 0;
             var to: usize = count;
@@ -195,7 +196,7 @@ const Map = struct {
                 const len: u64 = if (written) said else said - 32768;
                 if (b - first >= len) return hole;
                 const at = @as(u64, ext4.le32(e, 8)) | @as(u64, ext4.le16(e, 6)) << 32;
-                if (!m.fs.geo.within(at, len)) return .{ .first = b, .len = 1 };
+                if (!m.fs.geo.within(at, len)) return hole;
                 return .{ .first = first, .len = len, .at = if (written) at else null };
             }
             if (level == ext4.depth_max) break;
@@ -210,7 +211,7 @@ const Map = struct {
             bytes = &node.bytes;
             depth = below - 1;
         }
-        return .{ .first = b, .len = 1 };
+        return hole;
     }
 
     fn read(ctx: *anyopaque, first: u64, out: []u8) sqlite.Error!void {
@@ -334,3 +335,39 @@ const Work = struct {
         for (members) |*m| try m.map.keep();
     }
 };
+
+const testing = std.testing;
+const image = @import("image.zig");
+
+test "what a file's tree no longer names is one hole, however long the file says it is" {
+    const disk = try testing.allocator.alloc(u8, 40 * block_size);
+    defer testing.allocator.free(disk);
+    try image.format(disk, true);
+    // Two leaves below the inode; the second holds the file's last block.
+    image.writeInodeTree(disk, 11, 0x8180, 0, 1, 30, &.{.{ .start = 32, .len = 1 }}, 1);
+    const inode = image.inodeBytes(disk, 11);
+    const root = inode[40..100];
+    @memcpy(root[24..36], root[12..24]);
+    std.mem.writeInt(u16, root[2..4], 2, .little);
+    std.mem.writeInt(u32, root[24..28], 7, .little);
+    std.mem.writeInt(u32, root[28..32], 31, .little);
+    @memcpy(disk[31 * block_size ..][0..block_size], disk[30 * block_size ..][0..block_size]);
+    std.mem.writeInt(u32, disk[31 * block_size + 12 ..][0..4], std.math.maxInt(u32), .little);
+    std.mem.writeInt(u32, disk[31 * block_size + 20 ..][0..4], 33, .little);
+    var mem: image.MemReader = .{ .img = disk };
+    var geo = try ext4.Geo.parse(testing.allocator, disk[1024..2048], mem.reader());
+    defer geo.deinit(testing.allocator);
+    var counter: files.Counter = .{ .from = mem.reader() };
+    var where: files.Where = .{};
+    var fs = try Fs.init(testing.allocator, undefined, undefined, &geo, &counter, disk[1024..2048], &where);
+    defer fs.deinit();
+    var map: Map = undefined;
+    try map.open(&fs, &(try ext4.Inode.parse(inode)), &.{});
+    try testing.expectEqual(1 << 32, map.end);
+    try testing.expectEqual(33, (try map.find(std.math.maxInt(u32))).at);
+    try testing.expectEqual(32, (try map.find(0)).at);
+    // A page of zeros that a database empties, on the second leaf.
+    @memset(disk[31 * block_size ..][0..block_size], 0);
+    try map.keep();
+    try testing.expect(fs.kept.isSet(32) and !fs.kept.isSet(33));
+}

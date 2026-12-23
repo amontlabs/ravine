@@ -477,6 +477,7 @@ const testing = std.testing;
 
 test {
     _ = @import("scrub_fuzz_test.zig");
+    _ = @import("scrub_groups.zig");
     _ = @import("scrub_links_test.zig");
     _ = @import("scrub_names_test.zig");
     _ = @import("scrub_pem_test.zig");
