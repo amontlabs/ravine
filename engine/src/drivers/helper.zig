@@ -2032,6 +2032,8 @@ pub const HelperDriver = struct {
             },
             .helper_may_live => {
                 self.kill(l.computer, pid, null);
+                // The core shows the computer not observed until it is told of this helper's exit.
+                if (std.math.cast(u32, l.generation)) |gen| self.watch(l.computer, gen, pid, null);
                 return .gave_up;
             },
         }
