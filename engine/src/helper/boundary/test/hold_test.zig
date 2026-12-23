@@ -2036,9 +2036,13 @@ test "no yes is spent on a log written again until its folder says so durably: t
     var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
     defer t.deinit();
     var w: Waiter = undefined;
-    t.compact_bytes = 0;
-    t.faults.folder_flush_fails = true;
     const y = try releasedBy(&t, &w, &f);
+    // The log is written again as the table is let go next, and its folder does not say so.
+    t.compact_bytes = 0;
+    t.compacted_bytes = 0;
+    t.faults.folder_flush_fails = true;
+    _ = t.counts();
+    try testing.expect(t.folder_unsure);
     try testing.expectError(error.LogFailed, t.spend(y));
     t.faults.folder_flush_fails = false;
     try testing.expect(try t.spend(y));
@@ -2224,4 +2228,102 @@ test "a yes an older helper kept for a request or a connection ends at the start
     try testing.expect(t.spentYes(a_connection, 8));
     try testing.expect(t.findLate(kept.key, 1) != null);
     try testing.expectEqual(@as(usize, 3), t.counts().late);
+}
+
+test "a yes given after a restart is used up by a deny rule, though no copy came since, so removing the rule asks again" {
+    for ([_]bool{ false, true }) |again| {
+        errdefer std.debug.print("the log written again: {}\n", .{again});
+        var dir: TmpDir = .{};
+        try dir.make("held-fp");
+        defer dir.remove();
+        var rules: Rules = .{};
+        defer rules.deinit();
+        const fp = request("h1.example", "b1");
+        {
+            var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+            defer t.deinit();
+            var w: Waiter = .{ .fp = fp };
+            _ = try t.admit(&w, .hold);
+            _ = t.wait(&w, 0, {}, never, 1);
+            if (again) t.compact_bytes = 0;
+            // A yes of another request, which writes the log again.
+            _ = try t.answer(.{ .key = request("h2.example", "b1").key, .gen = 9, .answer = .once, .version = 1 });
+        }
+        // The helper started again; you say yes, then a rule denies the host.
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        rules.denied[0] = "h1.example";
+        t.applyVersion(2);
+        try testing.expect(t.spentYes(fp.key, 1));
+        rules.denied[0] = null;
+        t.applyVersion(3);
+        var copy: Waiter = .{ .fp = fp };
+        try testing.expectEqual(hold.Admitted.parked, try t.admit(&copy, .hold));
+        t.endAll();
+        // The yes of the request nobody held is kept all along: nothing says what it was.
+        try testing.expect(t.findLate(request("h2.example", "b1").key, 9) != null);
+    }
+}
+
+test "a yes given after a restart lets its next copy pass once, whatever of its held request the disk kept" {
+    for ([_]hold.Disk{ .ok, .full }) |disk| {
+        errdefer std.debug.print("disk {t}\n", .{disk});
+        var dir: TmpDir = .{};
+        try dir.make("held-pass");
+        defer dir.remove();
+        var rules: Rules = .{};
+        defer rules.deinit();
+        const fp = request("h1.example", "b1");
+        {
+            var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+            defer t.deinit();
+            t.faults.disk = disk;
+            var w: Waiter = .{ .fp = fp };
+            _ = try t.admit(&w, .hold);
+            _ = t.wait(&w, 0, {}, never, 1);
+        }
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        // A rule on another host decides nothing of it.
+        rules.denied[0] = "h2.example";
+        t.applyVersion(2);
+        var copy: Waiter = .{ .fp = fp };
+        switch (try t.admit(&copy, .hold)) {
+            .go => |y| try testing.expect(try t.spend(y.?)),
+            .parked, .refuse => return error.TestUnexpectedResult,
+        }
+        var second: Waiter = .{ .fp = fp };
+        try testing.expectEqual(hold.Admitted.parked, try t.admit(&second, .hold));
+        t.endAll();
+    }
+}
+
+test "requests held without end leave a bounded log, and the last of them known after a restart" {
+    var dir: TmpDir = .{};
+    try dir.make("held-many");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var last: Fingerprint = undefined;
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        t.compact_bytes = 32 * 1024;
+        for (0..2_000) |i| {
+            var body: [16]u8 = undefined;
+            last = request("h1.example", try std.fmt.bufPrint(&body, "b{d}", .{i}));
+            var w: Waiter = .{ .fp = last };
+            _ = try t.admit(&w, .hold);
+            _ = t.wait(&w, 0, {}, never, 1);
+            try testing.expect(t.log_bytes < 128 * 1024);
+        }
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    _ = try t.answer(.{ .key = last.key, .gen = 1, .answer = .once, .version = 1 });
+    rules.denied[0] = "h1.example";
+    t.applyVersion(2);
+    try testing.expect(t.spentYes(last.key, 1));
 }
