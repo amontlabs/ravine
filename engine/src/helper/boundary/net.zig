@@ -384,7 +384,12 @@ pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!F
 /// neither the deny list nor the default route: those are the network's, which never reaches
 /// this Mac, and a service's channel is not the network.
 pub fn connectLoopback(port: u16, timeout_ms: i32, cancel: Fd) DialError!Fd {
-    return openTcp(Address.loopback(port), timeout_ms, .{ .cancel = cancel }, false);
+    return connectLoopbackOr(port, timeout_ms, cancel, -1);
+}
+
+/// `connectLoopback`, whose wait `also` ends as `cancel` does; -1 for none.
+pub fn connectLoopbackOr(port: u16, timeout_ms: i32, cancel: Fd, also: Fd) DialError!Fd {
+    return openTcp(Address.loopback(port), timeout_ms, .{ .cancel = cancel, .also = also }, false);
 }
 
 fn openTcp(address: Address, timeout_ms: i32, dial: Dial, bind_default: bool) DialError!Fd {

@@ -502,6 +502,43 @@ pub const ApplyError = error{
     TimedOut,
 };
 
+/// Ends a wait of a connection that has no socket the registry knows yet, a lookup or a dial, once
+/// a newer policy cuts it: the registry is handed one of a pair of sockets in place of the one to
+/// come, and shuts it down with the rest. The policy is then not kept waiting for the connection
+/// to leave.
+pub const Wake = struct {
+    registry: *Registry,
+    entry: *Entry,
+    slot: u1,
+    pair: [2]net.Fd,
+
+    /// Null when the connection is cut already.
+    pub fn start(r: *Registry, e: *Entry, slot: u1) ?Wake {
+        var w: Wake = .{ .registry = r, .entry = e, .slot = slot, .pair = .{ -1, -1 } };
+        // The planted fault dials whether the connection is cut or not.
+        if (builtin.is_test and r.test_gate_skipped) return w;
+        // Without a pair the wait lasts as long as it may, and the connection leaves after.
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &w.pair)) w.pair = .{ -1, -1 };
+        if (r.attach(e, slot, w.pair[0])) return w;
+        w.close();
+        return null;
+    }
+
+    /// Readable once the connection is cut; -1 for none.
+    pub fn fd(w: *const Wake) net.Fd {
+        return w.pair[1];
+    }
+
+    pub fn end(w: *Wake) void {
+        w.registry.detach(w.entry, w.slot);
+        w.close();
+    }
+
+    fn close(w: *Wake) void {
+        for (w.pair) |s| if (s >= 0) net.close(s);
+    }
+};
+
 /// Every connection of one computer, and the policy in force.
 pub const Registry = struct {
     mutex: c.pthread_mutex_t = .{},

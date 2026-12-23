@@ -641,7 +641,12 @@ const Channel = struct {
         if (self.upstream.fd >= 0) return self.ulen == 0 and !relay.peerGone(self.upstream.fd, true);
         if (self.dialed) return false;
         self.dialed = true;
-        const fd = net.connectLoopback(self.port, self.shared.timeouts.connect_ms, self.cancel) catch return false;
+        const fd = fd: {
+            // A revoke, or a deny of the call, ends the dial at once.
+            var wake = policy.Wake.start(self.registry(), &self.entry, upstream_slot) orelse return false;
+            defer wake.end();
+            break :fd net.connectLoopbackOr(self.port, self.shared.timeouts.connect_ms, self.cancel, wake.fd()) catch return false;
+        };
         self.upstream = .{ .fd = fd, .cancel = self.cancel };
         if (!self.registry().attach(&self.entry, upstream_slot, fd)) {
             self.endUpstream();
@@ -2064,6 +2069,27 @@ test "a call to a granted service nothing listens on is refused and recorded" {
     const reply = try b.call(port, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf);
     try testing.expectEqualStrings("HTTP/1.1 502", statusOf(reply));
     try testing.expect(std.mem.find(u8, try b.lines(), "\"verdict\":\"refused\",\"why\":\"service-down\",\"rule\":\"all\"") != null);
+}
+
+test "a revoke ends the dial of a call to a service that does not answer, and is acknowledged at once" {
+    // A Mac answers every connection to its own loopback at once, if only with a refusal.
+    if (builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    var silent = try relay.SilentPort.open();
+    defer silent.close();
+    var rules_buf: [256]u8 = undefined;
+    const all = try withPort(&rules_buf, all_rule, silent.address.port);
+    var cfg_buf: [1024]u8 = undefined;
+    var b: Bench = .{ .h = undefined };
+    try b.open(try policyText(&cfg_buf, 1, "limited", silent.address.port, 1, all));
+    defer b.close();
+    const p = try b.connect(silent.address.port);
+    defer net.close(p.fd);
+    try p.write(tags_call);
+    // The call is decided and about to be dialed, or is being.
+    try relay.waitLive(b.h);
+    var after_buf: [1024]u8 = undefined;
+    try b.h.apply(try policyText(&after_buf, 2, "limited", silent.address.port, 0, ""), 3000);
+    try testing.expectEqual(@as(usize, 0), b.h.shared.policies.registry.counts().live);
 }
 
 test "a call whose fact cannot be written is refused and never reaches the service" {

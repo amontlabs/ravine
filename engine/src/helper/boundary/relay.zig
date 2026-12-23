@@ -1513,6 +1513,8 @@ const Connection = struct {
         why: []const u8,
         alert: u8 = clienthello.alert_internal_error,
 
+        const narrowed: Unreached = .{ .why = "policy-narrowed", .alert = clienthello.alert_access_denied };
+
         fn ofDial(err: net.DialError) Unreached {
             return switch (err) {
                 error.Denied => .{ .why = "destination-is-a-private-address", .alert = clienthello.alert_access_denied },
@@ -1535,7 +1537,7 @@ const Connection = struct {
         self.dialed = address;
         if (self.shared.dial.checked() and egress.isDeniedIp(address)) return Unreached.ofDial(error.Denied).why;
         if (builtin.is_test) if (self.shared.test_resolved) |hook| hook.f(hook.ctx);
-        self.upstream.fd = self.dialHost(address) catch |err| return Unreached.ofDial(err).why;
+        self.upstream.fd = self.dialHost(address) catch |err| return self.notReached(err).why;
         self.upstream.cancel = self.cancel;
         if (!self.registry().attach(&self.entry, upstream_slot, self.upstream.fd)) {
             self.endUpstream(false);
@@ -1580,7 +1582,7 @@ const Connection = struct {
     fn connectHost(self: *Connection, address: net.Address, yes: ?hold.Yes, hello: *const clienthello.Hello) bool {
         self.upstream.fd = self.dialHost(address) catch |err| {
             self.giveBack(yes);
-            const not = Unreached.ofDial(err);
+            const not = self.notReached(err);
             self.refuse(not.why, not.alert, hello);
             return false;
         };
@@ -1592,10 +1594,19 @@ const Connection = struct {
         return false;
     }
 
+    /// Dials the host. A cut ends the dial at once.
     fn dialHost(self: *Connection, address: net.Address) net.DialError!net.Fd {
+        var wake = policy.Wake.start(self.registry(), &self.entry, upstream_slot) orelse return error.Closed;
+        defer wake.end();
         var dial = self.shared.dial;
         dial.cancel = self.cancel;
+        dial.also = wake.fd();
         return net.connectTcpWith(address, self.shared.timeouts.connect_ms, dial);
+    }
+
+    /// Why a dial failed: a newer policy that cut the connection ended it, or what `err` says.
+    fn notReached(self: *Connection, err: net.DialError) Unreached {
+        return if (self.entry.isCut()) Unreached.narrowed else Unreached.ofDial(err);
     }
 
     /// Shakes hands with the host as the one the hello names, its certificate checked for that
@@ -1749,23 +1760,14 @@ const Connection = struct {
         var up = self.shared.upstream;
         if (limit_ms) |ms| up = up.within(ms);
         up.cancel = self.cancel;
-        // A cut ends the lookup at once: the registry shuts down one end of a pair while the
-        // lookup waits on the other, so a newer policy that refuses the connection never waits
-        // on a slow resolver for it to leave.
-        var wake: [2]c.fd_t = .{ -1, -1 };
-        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &wake)) wake = .{ -1, -1 };
-        defer for (wake) |fd| if (fd >= 0) net.close(fd);
-        if (wake[0] >= 0) {
-            if (!self.registry().attach(&self.entry, upstream_slot, wake[0])) {
-                return .{ .none = .{ .why = "policy-narrowed", .alert = clienthello.alert_access_denied } };
-            }
-            up.cut = wake[1];
-        }
-        const resolved = dns.resolveHost(up, self.host, self.port);
-        if (wake[0] >= 0) self.registry().detach(&self.entry, upstream_slot);
-        if (!self.registry().check(&self.entry)) {
-            return .{ .none = .{ .why = "policy-narrowed", .alert = clienthello.alert_access_denied } };
-        }
+        const resolved = resolved: {
+            // A cut ends the lookup at once.
+            var wake = policy.Wake.start(self.registry(), &self.entry, upstream_slot) orelse return .{ .none = Unreached.narrowed };
+            defer wake.end();
+            up.cut = wake.fd();
+            break :resolved dns.resolveHost(up, self.host, self.port);
+        };
+        if (!self.registry().check(&self.entry)) return .{ .none = Unreached.narrowed };
         return switch (resolved) {
             .found => |a| .{ .address = a },
             .refused => .{ .none = .{ .why = "name-is-a-private-address", .alert = clienthello.alert_access_denied } },
@@ -6637,6 +6639,70 @@ test "a held connection a yes let go is decided again once its address is found:
     // The deny used the yes up: it lets no later copy through.
     try testing.expect(h.shared.holds.spentYes(key, 1));
     try testing.expect(h.shared.holds.findLate(key, 1) == null);
+}
+
+/// An address that neither takes a connection nor refuses it, as with a host that is gone or a
+/// firewall that drops. On Linux, a port of loopback whose queue is full. macOS resets a connection
+/// to one, and says nothing of one to an address of loopback no interface has.
+pub const SilentPort = struct {
+    fd: net.Fd,
+    address: net.Address,
+    waiting: [16]net.Fd = @splat(-1),
+
+    pub fn open() !SilentPort {
+        const fd = try net.listenTcp(net.Address.loopback(0));
+        var s: SilentPort = .{ .fd = fd, .address = net.Address.loopback(net.boundPort(fd)) };
+        errdefer s.close();
+        if (builtin.os.tag.isDarwin()) {
+            s.address.ip = @bitCast([4]u8{ 127, 0, 0, 2 });
+            return s;
+        }
+        if (c.listen(fd, 1) != 0) return error.ListenFailed;
+        for (&s.waiting) |*w| {
+            w.* = net.connectLoopback(s.address.port, 100, -1) catch return s;
+        }
+        return error.NeverFull;
+    }
+
+    pub fn close(s: *SilentPort) void {
+        for (s.waiting) |w| if (w >= 0) net.close(w);
+        net.close(s.fd);
+    }
+};
+
+/// Waits until a connection is decided and registered.
+pub fn waitLive(h: *Harness) !void {
+    const deadline = net.deadlineIn(5000);
+    while (h.shared.policies.registry.counts().live == 0) {
+        _ = net.leftMs(deadline) catch return error.NotServed;
+        pauseMs(1);
+    }
+}
+
+test "a newer policy ends the dial of a connection it no longer allows, and is acknowledged at once" {
+    var silent = try SilentPort.open();
+    defer silent.close();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "dialcut");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const fd = try handOffAndHold(path, silent.address, "api.example.com");
+    defer net.close(fd);
+    try waitLive(h);
+    // Far less than a dial may take: past it the helper would end the computer's network.
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"open","roots":"r","rules":[{"id":"no","action":"deny","host":"api.example.com","reason":"no"}]}
+    , 3000);
+    try testing.expectEqual(@as(usize, 0), h.shared.policies.registry.counts().live);
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"way\":\"refused\",\"why\":\"policy-narrowed\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "host-out-of-reach") == null);
 }
 
 test "a deny put in force while a connection a yes let go waits on a silent resolver ends that lookup at once" {
