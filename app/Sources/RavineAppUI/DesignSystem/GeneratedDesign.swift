@@ -367,6 +367,7 @@ enum DesignCopy {
         static let serviceAllCalls = "All calls"
         static let serviceOnlyRules = "Only the calls its rules allow"
         static let serviceAllCallsWarning = "The computer can ask this service to do anything it supports, including sending your data on, for example through a model that runs in the cloud."
+        static let serviceRulesKept = "Rules for this port are here already: {rules}."
         static let serviceNoRules = "No rule allows a call yet, so every call is refused."
         static let serviceAddRule = "Add a rule"
         static let serviceMethod = "Method"

@@ -99,6 +99,7 @@ window.RAVINE_COPY = Object.freeze({
     "serviceAllCalls": "All calls",
     "serviceOnlyRules": "Only the calls its rules allow",
     "serviceAllCallsWarning": "The computer can ask this service to do anything it supports, including sending your data on, for example through a model that runs in the cloud.",
+    "serviceRulesKept": "Rules for this port are here already: {rules}.",
     "serviceNoRules": "No rule allows a call yet, so every call is refused.",
     "serviceAddRule": "Add a rule",
     "serviceMethod": "Method",

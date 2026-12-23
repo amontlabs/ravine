@@ -589,6 +589,31 @@ import Testing
     }
 
     /// A revoke then a grant of the same port is a grant of its own: another id.
+    /// A port granted with All calls, revoked, and granted again, by hand or as a step of an extension:
+    /// the rule is still there, and the question before Grant says what it lets through.
+    @Test func theQuestionBeforeAGrantSaysTheRulesAlreadyThere() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        h.engine.autoFinish = true
+        func kept(_ port: UInt16) -> (text: String, allCalls: Bool)? {
+            ServiceRulesKept.kept(h.store.projection?.rules ?? [], computer: c, port: port)
+        }
+        func run(_ action: UserAction) async throws {
+            await h.store.submitAnswered(action)
+            try await h.converge("\(action.kind)")
+        }
+        try await run(.grantService(computer: c, port: 1234, name: "lm-studio"))
+        try await run(.addServiceRule(computer: c, rule: ServiceRuleText.allCallsRule(port: 1234)))
+        try await run(.revokeService(computer: c, port: 1234))
+        #expect(kept(1234)?.text == "Rules for this port are here already: 1 rule." && kept(1234)?.allCalls == true)
+        #expect(kept(11434) == nil)
+        let tags = Rule(id: "local-models", action: .allow, host: "", method: "GET", path: "/v1/models", service: 11434)
+        try await run(.addServiceRule(computer: c, rule: tags))
+        #expect(kept(11434)?.allCalls == false)
+        await h.stop()
+    }
+
     @Test func aGrantAfterARevokeHasAnotherId() async throws {
         let s = try await setup()
         let h = s.h
