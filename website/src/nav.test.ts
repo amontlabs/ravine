@@ -553,6 +553,42 @@ describe('persistent shell router (nav.ts)', () => {
     expect(home.events).toEqual(['activate:home']);
   });
 
+  it('loads the document again when the page a back step leads to cannot be loaded', async () => {
+    const page = mountShell('home');
+    window.history.replaceState(null, '', '/workshop#built');
+    window.history.pushState(null, '', '/');
+    const asked: string[] = [];
+    // jsdom lets nobody replace the real ones, so the router is given a window that passes on everything else.
+    const location = new Proxy({} as Location, {
+      get: (_none, key) => (key === 'assign' || key === 'reload'
+        ? (href?: string) => { asked.push(`${key}${href ? ` ${href}` : ''} at ${window.location.pathname}${window.location.hash}`); }
+        : Reflect.get(window.location, key)),
+    });
+    const win = new Proxy({} as Window, {
+      get: (_none, key) => {
+        if (key === 'location') return location;
+        const value = Reflect.get(window, key);
+        return typeof value === 'function' ? value.bind(window) : value;
+      },
+    });
+    const home = makeController('home', page.main);
+    activeNav = installNavigation({
+      initial: home.controller,
+      loaders: { home: async () => home.controller, workshop: async () => { throw new Error('chunk gone'); } },
+      prewarmOnIdle: false,
+      win,
+    });
+    window.history.back();
+    // The address is already the Workshop's: assigning it again would only move inside the document.
+    await vi.waitFor(() => expect(asked).toEqual(['reload at /workshop#built']));
+
+    // A click has not changed the address yet: the browser goes there.
+    window.history.replaceState(null, '', '/');
+    asked.length = 0;
+    await activeNav.navigate('/workshop#built');
+    expect(asked).toEqual([`assign ${window.location.origin}/workshop#built at /`]);
+  });
+
   it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
     const dom = mountShell('home');
     const home = makeController('home', dom.main);

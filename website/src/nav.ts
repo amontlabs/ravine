@@ -255,8 +255,10 @@ export function installNavigation({
       next = await loadRoute(targetPage);
     } catch {
       if (seq !== navSeq) return;
-      // Stale deployment chunk or transient load failure: fall back to a real browser navigation.
-      win.location.assign(targetUrl.href);
+      // Stale deployment chunk or transient load failure: fall back to a real browser navigation. A back or forward
+      // step has already changed the address, and assigning it again would only move to its fragment.
+      if (mode === 'pop') win.location.reload();
+      else win.location.assign(targetUrl.href);
       return;
     }
     if (seq !== navSeq) return;
