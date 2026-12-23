@@ -73,6 +73,14 @@ import Testing
         }
         #expect(try ignored("") == [false, false])
         #expect(try ignored(#","ignored_folders_copied":[5]"#) == [false, true])
+        func words(_ more: String) throws -> [String?] {
+            try FollowResult.decodeEvents(json(#"{"v":10,"events":[\#(line(4)),\#(line(5))]\#(more)}"#)).map {
+                guard case .filesImported(let e) = $0.event else { return nil }
+                return e.words
+            }
+        }
+        #expect(try words("") == [nil, nil])
+        #expect(try words(#","import_notes":[{"op":4,"words":"/a/.gitignore says what Git ignores here."}]"#) == ["/a/.gitignore says what Git ignores here.", nil])
     }
 
     @Test func theImportOperationKindDecodes() throws {

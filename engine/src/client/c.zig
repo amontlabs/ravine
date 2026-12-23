@@ -1228,14 +1228,20 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-const Told = struct { records: []const api.EventRecord, ignored: []const u64 };
+const Told = struct { records: []const api.EventRecord, ignored: []const u64, notes: []const Note };
+
+/// The words kept of the import of operation `op`, as a person reads them.
+const Note = struct { op: u64, words: []const u8 };
 
 /// What a follow hands out of `records`, with the imports among them that copied a folder Git
-/// ignores: the engine's driver leaves that beside the computer (`io.import_notes`), where only a
-/// program of the same machine reads it.
+/// ignores, and with why one stopped or what it went on without: the engine's driver leaves that
+/// beside the computer (`io.import_notes`), where only a program of the same machine reads it.
 fn eventsJson(where: Where, records: []const api.EventRecord) error{OutOfMemory}!RavineBuf {
     var ignored: std.ArrayList(u64) = .empty;
     defer ignored.deinit(g.gpa);
+    var words: std.heap.ArenaAllocator = .init(g.gpa);
+    defer words.deinit();
+    var told: std.ArrayList(Note) = .empty;
     switch (where) {
         .ssh => {},
         .local => |data| for (records) |*r| {
@@ -1243,12 +1249,20 @@ fn eventsJson(where: Where, records: []const api.EventRecord) error{OutOfMemory}
             const notes = try io.import_notes.read(g.gpa, data, line);
             defer notes.deinit(g.gpa);
             if (notes.ignored) try ignored.append(g.gpa, @backingInt(line.op));
+            if (notes.words.len == 0) continue;
+            // The words name files, whose names can be bytes that are no text.
+            var shown: std.Io.Writer.Allocating = .init(words.allocator());
+            io.printable.writeEscaped(&shown.writer, std.mem.trimEnd(u8, notes.words, "\n")) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            try told.append(words.allocator(), .{ .op = @backingInt(line.op), .words = shown.written() });
         },
     }
-    return jsonBufWith(Told{ .records = records, .ignored = ignored.items }, writeRecords);
+    return jsonBufWith(Told{ .records = records, .ignored = ignored.items, .notes = told.items }, writeRecords);
 }
 
-/// `{"v":10,"events":[...]}`, and `"ignored_folders_copied":[...]` when there is one.
+/// `{"v":10,"events":[...]}`, with `"ignored_folders_copied":[...]` and `"import_notes":[...]` when
+/// there is one.
 fn writeRecords(jw: *json.Stringify, told: Told) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -1260,6 +1274,10 @@ fn writeRecords(jw: *json.Stringify, told: Told) json.Error!void {
     if (told.ignored.len > 0) {
         try jw.objectField("ignored_folders_copied");
         try jw.write(told.ignored);
+    }
+    if (told.notes.len > 0) {
+        try jw.objectField("import_notes");
+        try jw.write(told.notes);
     }
     try jw.endObject();
 }

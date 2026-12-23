@@ -322,15 +322,26 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
         /// The operations of the imports among them that copied a folder Git ignores.
         let ignoredFoldersCopied: [UInt64]?
+        /// What the engine kept of the imports among them that stopped over a file, or went on without
+        /// a folder.
+        let importNotes: [ImportNote]?
     }
 
-    /// `{"v":10,"events":[...]}`, with `"ignored_folders_copied":[...]` when there is one.
+    private struct ImportNote: Decodable {
+        let op: UInt64
+        let words: String
+    }
+
+    /// `{"v":10,"events":[...]}`, with `"ignored_folders_copied":[...]` and `"import_notes":[...]` when
+    /// there is one.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         let told = try RavineJSON.decode(Events.self, from: data)
-        guard let ignored = told.ignoredFoldersCopied else { return told.events }
+        let ignored = told.ignoredFoldersCopied ?? [], notes = told.importNotes ?? []
+        guard !ignored.isEmpty || !notes.isEmpty else { return told.events }
         return told.events.map { record in
-            guard case .filesImported(var line) = record.event, ignored.contains(line.op) else { return record }
-            line.ignoredFolder = true
+            guard case .filesImported(var line) = record.event else { return record }
+            line.ignoredFolder = ignored.contains(line.op)
+            line.words = notes.first { $0.op == line.op }?.words
             return EventRecord(seq: record.seq, endsInput: record.endsInput, event: .filesImported(line))
         }
     }

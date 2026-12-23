@@ -1520,9 +1520,11 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
         var buf: sys.PathBuf = undefined;
         try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}{s}", .{ tmp.path(), sub }));
     }
-    const Case = struct { kind: []const u8, failed: bool = false, says: bool };
+    const Case = struct { kind: []const u8, failed: bool = false, says: bool, text: []const u8 = "Git ignores this folder. It was copied because you chose it.\n", words: ?[]const u8 = null };
     const cases = [_]Case{
-        .{ .kind = "why", .says = false },
+        // A name of bytes that are no text, as a disk can hold one, is shown and spoils no answer.
+        .{ .kind = "why", .says = false, .text = "/Users/me/caf\xc3\xa9/\xff could not be opened.", .words = "/Users/me/caf\u{e9}/\\xff could not be opened." },
+        .{ .kind = "why", .failed = true, .says = false, .text = "/Users/me/a says what Git ignores here, and it cannot be read.", .words = "/Users/me/a says what Git ignores here, and it cannot be read." },
         .{ .kind = "ignored", .says = true },
         // Nothing was copied.
         .{ .kind = "ignored", .failed = true, .says = false },
@@ -1532,8 +1534,12 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
         for (0..16) |op| {
             var dir_buf: sys.PathBuf = undefined;
             var name_buf: [32]u8 = undefined;
-            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), "Git ignores this folder. It was copied because you chose it.\n");
+            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), case.text);
         }
+        defer for (0..16) |op| {
+            var path_buf: sys.PathBuf = undefined;
+            sys.unlink(sys.pathZ(&path_buf, "{s}{s}/{x:0>16}.{s}", .{ tmp.path(), imports, op, case.kind }) catch unreachable) catch {};
+        };
         mock.import_answer = if (case.failed) .{ .failed = .destination_exists } else null;
         gpa.free(try snapshotOf(a));
         const spec: ravine.RavineImportSpec = .{ .source = str("/Users/me/app/build"), .dest = str("build"), .include_ignored = false, .include_env = false, .https_remotes = false };
@@ -1547,6 +1553,12 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
             if (f.kind != ravine.follow_events or std.mem.indexOf(u8, bufText(&f.events_json), "\"files_imported\"") == null) continue;
             const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
             defer parsed.deinit();
+            if (case.words) |words| {
+                const notes = (parsed.value.object.get("import_notes") orelse return error.TestUnexpectedResult).array.items;
+                try testing.expectEqual(@as(usize, 1), notes.len);
+                try testing.expectEqual(@as(i64, @intCast(acc.op)), notes[0].object.get("op").?.integer);
+                try testing.expectEqualStrings(words, notes[0].object.get("words").?.string);
+            } else try testing.expect(parsed.value.object.get("import_notes") == null);
             const copied = parsed.value.object.get("ignored_folders_copied") orelse break false;
             try testing.expectEqual(@as(usize, 1), copied.array.items.len);
             try testing.expectEqual(@as(i64, @intCast(acc.op)), copied.array.items[0].integer);
