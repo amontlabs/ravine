@@ -195,6 +195,13 @@ pub const registry = [_]Artifact{
         .purpose = "The token of a fork, or of a computer made from a recipe, which its kernel line carries",
     },
     .{
+        .pattern = "computers/<id>/machine.json",
+        .kind = .internal_state,
+        .writer = "src/recipes/claim.zig (a recipe's stamp, taken by a setup), src/drivers/helper.zig (a fork's, as its source's)",
+        .consumer = "src/drivers/helper.zig (launch)",
+        .purpose = "The CPUs and the memory of a computer made from a recipe, which every start of its helper is given",
+    },
+    .{
         .pattern = "computers/<id>/authority.seed",
         .kind = .internal_state,
         .writer = "src/helper/runner/managed_net.zig",

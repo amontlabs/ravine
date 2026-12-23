@@ -2609,6 +2609,7 @@ pub const HelperDriver = struct {
                 .failed, .gave_up => return made,
             };
         }
+        recipes.machine.copy(&sys.real, src, dst) catch return failed;
         self.provideSsh(dst, src, null) catch return failed;
         if (readLease(dst)) |_| {} else |err| switch (err) {
             error.NotFound => {
@@ -3122,6 +3123,13 @@ pub const HelperDriver = struct {
             argv.add(p[0]) catch return error.LaunchFailed;
             argv.add(p[1]) catch return error.LaunchFailed;
         };
+        // Those its recipe asks for. A computer that says none has the helper's own.
+        if (recipes.machine.read(&sys.real, dir) catch return error.LaunchFailed) |m| {
+            argv.add("--cpus") catch return error.LaunchFailed;
+            argv.addInt(m.cpus) catch return error.LaunchFailed;
+            argv.add("--mem") catch return error.LaunchFailed;
+            argv.addInt(m.memory_mib) catch return error.LaunchFailed;
+        }
         switch (self.config.launch_mode) {
             .direct => {
                 var fds: [2]c.fd_t = undefined;

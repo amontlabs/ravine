@@ -38,6 +38,7 @@ const toml = @import("toml.zig");
 const nix = @import("nix.zig");
 const preflight = @import("preflight.zig");
 const store = @import("store.zig");
+const machine = @import("machine.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -712,6 +713,17 @@ pub fn diskPath(buf: *sys.PathBuf, cfg: *const Config, key: *const store.CacheKe
 
 pub const token_len = 32;
 
+/// What a computer is to be given.
+pub const Asked = struct {
+    disk_mib: u64,
+    machine: machine.Machine,
+
+    /// What `recipe` asks for.
+    pub fn of(recipe: *const toml.Recipe) Asked {
+        return .{ .disk_mib = preflight.diskBytes(recipe) / (1024 * 1024), .machine = preflight.machineOf(recipe) };
+    }
+};
+
 /// What a computer was given.
 pub const Stamped = struct {
     /// The token of the computer's own identity: 32 hex digits no other computer has.
@@ -721,9 +733,10 @@ pub const Stamped = struct {
 };
 
 /// Makes the disk of a new computer in `computer_dir`, which is there and holds no disk: a
-/// copy of the kept disk of `key`, `disk_mib` large when the kept disk is smaller, which its file
-/// system then grows to as the computer starts (`nix.writeBuildScript`), and a new `fork.token`. The token is durable before the disk appears, and the disk appears whole.
-pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.CacheKey, computer_dir: []const u8, disk_mib: u64) Error!Stamped {
+/// copy of the kept disk of `key`, as large as `asked` when the kept disk is smaller, which its file
+/// system then grows to as the computer starts (`nix.writeBuildScript`), the CPUs and the memory
+/// asked for (`machine`), and a new `fork.token`. The token is durable before the disk appears, and the disk appears whole.
+pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.CacheKey, computer_dir: []const u8, asked: Asked) Error!Stamped {
     const s = cfg.s;
     if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
 
@@ -751,11 +764,12 @@ pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.Cache
 
     try copyFile(s, disk, copy);
     errdefer unlinkQuiet(s, copy);
-    const want = std.math.mul(u64, disk_mib, 1024 * 1024) catch return error.IoFailed;
+    const want = std.math.mul(u64, asked.disk_mib, 1024 * 1024) catch return error.IoFailed;
     try growTo(s, copy, want);
     try flushFile(s, copy);
     const info = s.stat(copy) catch return error.IoFailed;
 
+    machine.write(s, computer, asked.machine) catch return error.IoFailed;
     var raw: [token_len / 2]u8 = undefined;
     s.randomBytes(&raw) catch return error.IoFailed;
     const token = std.fmt.bytesToHex(raw, .lower);

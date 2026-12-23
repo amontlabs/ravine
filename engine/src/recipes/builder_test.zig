@@ -14,6 +14,7 @@ const io = @import("io");
 const storage = @import("storage");
 const builder = @import("builder.zig");
 const store = @import("store.zig");
+const machine = @import("machine.zig");
 const preflight = @import("preflight.zig");
 const nix = @import("nix.zig");
 const toml = @import("toml.zig");
@@ -696,6 +697,11 @@ fn smallPlan(report: *preflight.Report, source: []const u8, resolved: *const nix
     return &report.outcome.plan;
 }
 
+/// What a computer of `plan` is given.
+fn askedOf(plan: *const preflight.Plan) builder.Asked {
+    return .{ .disk_mib = plan.disk_mib, .machine = builder.Asked.of(plan.recipe).machine };
+}
+
 /// What a published entry's folder holds, and nothing else.
 const published_names = "build.log build.sh disk.raw flake.nix lock.json meta.json";
 
@@ -760,11 +766,11 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     const first = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build);
     var dir_a_buf: sys.PathBuf = undefined;
     const dir_a = try h.computer(&dir_a_buf, "c-000000000000000a");
-    const a = try builder.stamp(gpa, &cfg, &first.key, dir_a, plan.disk_mib);
+    const a = try builder.stamp(gpa, &cfg, &first.key, dir_a, askedOf(plan));
     const second = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build);
     var dir_b_buf: sys.PathBuf = undefined;
     const dir_b = try h.computer(&dir_b_buf, "c-000000000000000b");
-    const b = try builder.stamp(gpa, &cfg, &second.key, dir_b, plan.disk_mib);
+    const b = try builder.stamp(gpa, &cfg, &second.key, dir_b, askedOf(plan));
 
     // then: isolated-build-and-cache. The recipe was built once, for the hash its lock gives.
     try testing.expect(first.built);
@@ -849,6 +855,10 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
         const token = try fixtures.readFile(try sys.pathZ(&path_buf, "{s}/fork.token", .{made[0]}));
         defer gpa.free(token);
         try testing.expectEqualStrings(&made[1].token, token);
+        // The CPUs and the memory the plan was approved with.
+        const given = (try machine.read(&sys.real, made[0])).?;
+        try testing.expectEqual(plan.cpus, given.cpus);
+        try testing.expectEqual(plan.memory_mib, given.memory_mib);
         const computer_disk = try sys.pathZ(&path_buf, "{s}/disk.raw", .{made[0]});
         try testing.expectEqual(small_disk, (try sys.stat(computer_disk)).size);
         const head = try headOf(computer_disk, kept.len);
@@ -882,7 +892,7 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     try testing.expectEqualStrings("GITHUB_TOKEN", plan.secrets()[0].text);
 
     // A folder that holds a disk is never given another.
-    try testing.expectError(error.AlreadyThere, builder.stamp(gpa, &cfg, &first.key, dir_a, plan.disk_mib));
+    try testing.expectError(error.AlreadyThere, builder.stamp(gpa, &cfg, &first.key, dir_a, askedOf(plan)));
     var path_buf: sys.PathBuf = undefined;
     const token_after = try fixtures.readFile(try sys.pathZ(&path_buf, "{s}/fork.token", .{dir_a}));
     defer gpa.free(token_after);
@@ -1004,7 +1014,7 @@ test "recipe-preflight-refuses-unknown-capability-or-bad-package" {
     try testing.expect(try h.published(&built.key));
     var dir_buf: sys.PathBuf = undefined;
     const dir = try h.computer(&dir_buf, "c-0000000000000001");
-    const stamped = try builder.stamp(gpa, &cfg, &built.key, dir, plan.disk_mib);
+    const stamped = try builder.stamp(gpa, &cfg, &built.key, dir, askedOf(plan));
     var path_buf: sys.PathBuf = undefined;
     try testing.expect(fixtures.exists(try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir})));
     try testing.expectEqual(@as(usize, builder.token_len), stamped.token.len);
@@ -1054,7 +1064,7 @@ test "package-download-differs-from-the-lock" {
     // then: no-disk-kept.
     try testing.expect(!try h.published(&key));
     try testing.expect(!fixtures.exists(try h.entry(&path_buf, &key, store.disk_file)));
-    try testing.expectError(error.NotBuilt, builder.stamp(gpa, &cfg, &key, dir, plan.disk_mib));
+    try testing.expectError(error.NotBuilt, builder.stamp(gpa, &cfg, &key, dir, askedOf(plan)));
     // then: lock-unchanged.
     var after_mismatch = try registry.load(gpa, "dev");
     defer after_mismatch.deinit(gpa);
@@ -1077,7 +1087,7 @@ test "package-download-differs-from-the-lock" {
     const built = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build);
     try testing.expect(built.built);
     try testing.expect(try h.published(&built.key));
-    _ = try builder.stamp(gpa, &cfg, &built.key, dir, plan.disk_mib);
+    _ = try builder.stamp(gpa, &cfg, &built.key, dir, askedOf(plan));
     try testing.expect(fixtures.exists(try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir})));
 }
 
@@ -1157,7 +1167,7 @@ test "lock-moves-only-on-update" {
     try testing.expect(b1.built);
     var dir1_buf: sys.PathBuf = undefined;
     const dir1 = try h.computer(&dir1_buf, "c-0000000000000001");
-    _ = try builder.stamp(gpa, &cfg, &b1.key, dir1, plan1.disk_mib);
+    _ = try builder.stamp(gpa, &cfg, &b1.key, dir1, askedOf(plan1));
 
     // then: build-does-not-move-the-lock (building again reuses the kept disk and leaves lock unchanged).
     const b1_again = try builder.ensureBuilt(gpa, &cfg, plan1, &loaded1.resolved.value, &build);
@@ -1187,7 +1197,7 @@ test "lock-moves-only-on-update" {
     try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
     var dir2_buf: sys.PathBuf = undefined;
     const dir2 = try h.computer(&dir2_buf, "c-0000000000000002");
-    _ = try builder.stamp(gpa, &cfg, &b2.key, dir2, plan2.disk_mib);
+    _ = try builder.stamp(gpa, &cfg, &b2.key, dir2, askedOf(plan2));
 
     // then: old-computer-untouched (computer 1's disk still carries the old hash marker while
     // computer 2's disk carries the new hash marker).
@@ -1250,7 +1260,7 @@ test "a disk kept smaller than its recipe asks for is built again, once" {
 
     // A computer may be given a disk larger still, of the disk that is kept.
     var dir_buf: sys.PathBuf = undefined;
-    const stamped = try builder.stamp(gpa, &cfg, &second.key, try h.computer(&dir_buf, "c-0000000000000001"), 3);
+    const stamped = try builder.stamp(gpa, &cfg, &second.key, try h.computer(&dir_buf, "c-0000000000000001"), .{ .disk_mib = 3, .machine = askedOf(&plan).machine });
     try testing.expectEqual(@as(u64, 3 * 1024 * 1024), stamped.disk_bytes);
 }
 
@@ -1397,7 +1407,7 @@ test "a build computer that cannot start, never ends, or is called off keeps not
     var fake: FakeBuild = .{};
     defer fake.deinit();
     const cfg = h.config(&s, &fake);
-    try testing.expectError(error.NotBuilt, builder.stamp(gpa, &cfg, &key, try h.computer(&dir_buf, "c-0000000000000002"), 0));
+    try testing.expectError(error.NotBuilt, builder.stamp(gpa, &cfg, &key, try h.computer(&dir_buf, "c-0000000000000002"), askedOf(plan)));
 }
 
 test "what a stopped build left is removed by the next, and a disk kept for another base is built again" {
@@ -1535,7 +1545,7 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
             try testing.expectEqualStrings(published_names, names);
             try testing.expect(fake.spawns.load(.acquire) <= 2);
             var dir_buf: sys.PathBuf = undefined;
-            _ = try builder.stamp(gpa, &next_cfg, &key, try h.computer(&dir_buf, "c-0000000000000003"), 0);
+            _ = try builder.stamp(gpa, &next_cfg, &key, try h.computer(&dir_buf, "c-0000000000000003"), askedOf(plan));
         }
     }
     try testing.expect(kept_none > 0);
@@ -1571,7 +1581,7 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
         const s = ts.ops();
         const cfg = h.config(&s, &fake);
         var dir_buf: sys.PathBuf = undefined;
-        _ = try builder.stamp(gpa, &cfg, &key, try h.computer(&dir_buf, "measure"), 1);
+        _ = try builder.stamp(gpa, &cfg, &key, try h.computer(&dir_buf, "measure"), askedOf(plan));
         break :blk ts.calls;
     };
     try testing.expect(calls > 10);
@@ -1588,7 +1598,7 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
             const cfg = h.config(&s, &fake);
             var dir_buf: sys.PathBuf = undefined;
             const dir = try h.computer(&dir_buf, try std.fmt.bufPrint(&name_buf, "{t}-{d}", .{ how, k }));
-            const done = if (builder.stamp(gpa, &cfg, &key, dir, 1)) |_| true else |_| false;
+            const done = if (builder.stamp(gpa, &cfg, &key, dir, askedOf(plan))) |_| true else |_| false;
 
             var path_buf: sys.PathBuf = undefined;
             const computer_disk = try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir});
@@ -1601,6 +1611,7 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
                 const token = try fixtures.readFile(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir}));
                 defer gpa.free(token);
                 try testing.expectEqual(@as(usize, builder.token_len), token.len);
+                try testing.expectEqual(@as(?machine.Machine, askedOf(plan).machine), try machine.read(&sys.real, dir));
                 with_disk += 1;
             } else {
                 try testing.expect(!done);
@@ -1619,7 +1630,7 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
     const s = ts.ops();
     const cfg = h.config(&s, &fake);
     var dir_buf: sys.PathBuf = undefined;
-    _ = try builder.stamp(gpa, &cfg, &key, try h.computer(&dir_buf, "after"), 1);
+    _ = try builder.stamp(gpa, &cfg, &key, try h.computer(&dir_buf, "after"), askedOf(plan));
     const names = try h.entryNames(&key);
     defer gpa.free(names);
     try testing.expectEqualStrings(published_names, names);

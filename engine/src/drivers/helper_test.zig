@@ -1300,6 +1300,8 @@ const KeptDisk = struct {
 
     const text = "a recipe's kept disk";
     const base_id = "the base";
+    /// The CPUs and the memory its recipe asks for.
+    const machine: recipes.machine.Machine = .{ .cpus = 8, .memory_mib = 16 * 1024 };
 
     fn publish(k: *const KeptDisk, b: *Bench) !void {
         var buf: sys.PathBuf = undefined;
@@ -1324,7 +1326,7 @@ const KeptDisk = struct {
             .base_id = base_id,
             .runner = .{ .ctx = @constCast(k), .spawn_fn = refuse },
         };
-        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, 1, 0);
+        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, .{ .disk_mib = 1, .machine = machine }, 0);
     }
 };
 
@@ -1344,6 +1346,50 @@ fn launchdStarted(b: *Bench, f: *Fake) !void {
     errdefer f.stop();
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
     try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+}
+
+test "a computer starts with the CPUs and the memory its recipe asks for, and a fork has those of its source" {
+    if (!spawns_helpers) return;
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var text_buf: [512]u8 = undefined;
+    try writeTestFile(b.tmp.path(), "ravine-helper", try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()}), 0o700);
+    var script_buf: sys.PathBuf = undefined;
+    b.driver.config.helper_bin = try b.tmp.sub(&script_buf, "ravine-helper");
+    var args_buf: sys.PathBuf = undefined;
+    const args_path = try b.tmp.sub(&args_buf, "args");
+    const kept: KeptDisk = .{};
+    try kept.publish(&b);
+    var claim = try kept.claim(&b, "web");
+    defer claim.release(testing.allocator);
+    try b.setUp(1, "web", .limited);
+    try b.setUp(2, "plain", .limited);
+    for ([_]u64{ 1, 2 }, [_]bool{ true, false }) |id, asks| {
+        b.computerRow(id - 1).state = .starting;
+        var f: Fake = .{ .data = b.tmp.path(), .id = id, .relaunch = true, .needs = args_path, .needs_generation = true };
+        try f.loop();
+        defer f.stop();
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(id), .helper_gen = 1, .policy_epoch = 1 } }));
+        const args = try readAll(args_path);
+        defer testing.allocator.free(args);
+        try testing.expectEqual(asks, holds(args, " --cpus 8 --mem 16384"));
+        try testing.expectEqual(asks, holds(args, "--cpus") or holds(args, "--mem"));
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(id) } }));
+        sys.unlink(args_path) catch return error.TestUnexpectedResult;
+    }
+
+    // Forks of a stopped computer that says them, and of the same one when it says none.
+    var dir_buf: sys.PathBuf = undefined;
+    const source = try computerDir(&dir_buf, b.tmp.path(), 2);
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(2), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+    for ([_]u64{ 3, 4 }, [_]?recipes.machine.Machine{ null, KeptDisk.machine }) |id, want| {
+        if (want) |m| try recipes.machine.write(&sys.real, source, m);
+        try b.world.computer(id, "fork", .setting_up, .open, 0);
+        try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(2), .checkpoint = @fromBackingInt(7), .fork = cid(id), .name = try api.ComputerName.init("fork") } }));
+        var fork_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(want, try recipes.machine.read(&sys.real, try computerDir(&fork_buf, b.tmp.path(), id)));
+    }
 }
 
 /// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
