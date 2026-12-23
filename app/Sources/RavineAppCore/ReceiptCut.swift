@@ -13,22 +13,50 @@ public struct ReceiptCut: Hashable, Sendable {
         public let computer: UInt64
         public let afterSeq: UInt64?
         public let throughSeq: UInt64
+        /// The checkpoints whose stretches these lines are, oldest first: a line about a file is of the
+        /// one it names, wherever it is.
+        let stretches: [DiskPlaces.Stretch]
 
         public init(computer: UInt64, afterSeq: UInt64?, throughSeq: UInt64) {
+            self.init(computer: computer, afterSeq: afterSeq, throughSeq: throughSeq, stretches: [])
+        }
+
+        init(computer: UInt64, afterSeq: UInt64?, throughSeq: UInt64, stretches: [DiskPlaces.Stretch]) {
             self.computer = computer
             self.afterSeq = afterSeq
             self.throughSeq = throughSeq
+            self.stretches = stretches
         }
 
-        public func contains(_ line: RecordLine) -> Bool {
-            if let afterSeq, line.seq <= afterSeq { return false }
-            return line.seq <= throughSeq
+        /// The stretches follow from the two lines, in one record.
+        public static func == (a: Segment, b: Segment) -> Bool {
+            a.computer == b.computer && a.afterSeq == b.afterSeq && a.throughSeq == b.throughSeq
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            hasher.combine(computer)
+            hasher.combine(afterSeq)
+            hasher.combine(throughSeq)
         }
     }
 
     /// Oldest first. The last is the computer the receipt ends on; those before it are of the
     /// computers it was forked from.
     public let segments: [Segment]
+
+    /// The lines of `segments`, each computer's in the order of its record. A restore makes several
+    /// stretches of one computer, and a file's line can come after lines of a later one.
+    public static func lines(of segments: [Segment], log: (UInt64) -> RecordLog?) -> [RecordLine] {
+        var out: [RecordLine] = [], start = 0
+        for (at, segment) in segments.enumerated() {
+            if at > 0, segments[at - 1].computer != segment.computer { start = out.count }
+            let lines = log(segment.computer)?.lines(in: segment) ?? []
+            let inOrder = out.count == start || lines.first.map { $0.seq > out[out.count - 1].seq } ?? true
+            out.append(contentsOf: lines)
+            if !inOrder { out[start...].sort { $0.seq < $1.seq } }
+        }
+        return out
+    }
 
     /// What can be said of a receipt from the records held.
     public enum Outcome: Hashable, Sendable {
@@ -97,7 +125,7 @@ public struct ReceiptCut: Hashable, Sendable {
     /// `Engine.causalPieces` in `engine/src/loop/server.zig`. Returns nil if `from` is not on
     /// `to`'s causal ancestry.
     private static func causalSegments(
-        computer: UInt64, marks: [Mark], from: Mark?, to: Mark
+        computer: UInt64, log: RecordLog, marks: [Mark], from: Mark?, to: Mark
     ) -> [Segment]? {
         let startSeq = from?.seq ?? 0
         var end = to
@@ -114,10 +142,12 @@ public struct ReceiptCut: Hashable, Sendable {
             let restoreAfter = end.restoredAt > 0 ? end.restoredAt - 1 : 0
             let after = max(previousSeq, restoreAfter)
             let afterOpt: UInt64? = after == 0 ? nil : after
+            let stretch = [log.places.stretch(of: end.checkpoint)].compactMap { $0 }
             if let last = segments.last, last.afterSeq == end.seq {
-                segments[segments.count - 1] = Segment(computer: computer, afterSeq: afterOpt, throughSeq: last.throughSeq)
+                segments[segments.count - 1] = Segment(
+                    computer: computer, afterSeq: afterOpt, throughSeq: last.throughSeq, stretches: stretch + last.stretches)
             } else {
-                segments.append(Segment(computer: computer, afterSeq: afterOpt, throughSeq: end.seq))
+                segments.append(Segment(computer: computer, afterSeq: afterOpt, throughSeq: end.seq, stretches: stretch))
             }
             if let prev = previous {
                 end = prev
@@ -152,10 +182,12 @@ public struct ReceiptCut: Hashable, Sendable {
             if target.unreadable.contains(where: { u in (start.map { u.position > $0 } ?? true) && u.position < end }) {
                 return .unknown
             }
-            return .cut(ReceiptCut(segments: [Segment(computer: computer, afterSeq: after, throughSeq: toMark.seq)]))
+            return .cut(ReceiptCut(segments: [Segment(
+                computer: computer, afterSeq: after, throughSeq: toMark.seq,
+                stretches: [target.places.stretch(of: span.to)].compactMap { $0 })]))
         }
         if let f = marks.first(where: { $0.checkpoint == from }) {
-            guard let segments = causalSegments(computer: computer, marks: marks, from: f, to: toMark) else {
+            guard let segments = causalSegments(computer: computer, log: target, marks: marks, from: f, to: toMark) else {
                 return .notOnTheWay
             }
             return .cut(ReceiptCut(segments: segments))
@@ -163,7 +195,7 @@ public struct ReceiptCut: Hashable, Sendable {
         // `from` may be on a computer this one was forked from. A record cut short, or holding a
         // line the app cannot read, may have lost its line.
         if target.mayLackLines { return .unknown }
-        guard let ownSegments = causalSegments(computer: computer, marks: marks, from: nil, to: toMark) else {
+        guard let ownSegments = causalSegments(computer: computer, log: target, marks: marks, from: nil, to: toMark) else {
             return .unknown
         }
         var segments = Array(ownSegments.reversed())
@@ -194,14 +226,14 @@ public struct ReceiptCut: Hashable, Sendable {
             if let forkMark = parentMarks.first(where: { $0.checkpoint == held }) {
                 if held == from { break }
                 if let f = fromMark {
-                    guard let parentSegs = causalSegments(computer: parentId, marks: parentMarks, from: f, to: forkMark) else {
+                    guard let parentSegs = causalSegments(computer: parentId, log: parent, marks: parentMarks, from: f, to: forkMark) else {
                         return .notOnTheWay
                     }
                     segments.append(contentsOf: parentSegs.reversed())
                     break
                 }
                 if parent.mayLackLines { return .unknown }
-                guard let parentSegs = causalSegments(computer: parentId, marks: parentMarks, from: nil, to: forkMark) else {
+                guard let parentSegs = causalSegments(computer: parentId, log: parent, marks: parentMarks, from: nil, to: forkMark) else {
                     return .unknown
                 }
                 segments.append(contentsOf: parentSegs.reversed())

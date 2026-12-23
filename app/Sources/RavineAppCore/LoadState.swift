@@ -288,6 +288,9 @@ public struct RecordLog: Equatable, Sendable {
     /// What the record's first `computer_added` line read says of where its computer came from. It
     /// stays when the line itself was left out to stay within the bounds.
     private(set) var added: ReceiptCut.AddedLine?
+    /// Where the lines about files belong, as every line read says: it stays when lines were left
+    /// out to stay within the bounds.
+    private(set) var places = DiskPlaces()
 
     public static func == (lhs: RecordLog, rhs: RecordLog) -> Bool {
         lhs.lines == rhs.lines && lhs.unreadable == rhs.unreadable && lhs.isTruncated == rhs.isTruncated
@@ -407,6 +410,7 @@ public struct RecordLog: Equatable, Sendable {
                 bytes += entry.byteCount
                 switch entry {
                 case .line(let line):
+                    places.take(line)
                     if timestampsMonotonic, let prev = lastTime, line.timeNs < prev { timestampsMonotonic = false }
                     lastTime = line.timeNs
                     lines.append(line)
@@ -489,6 +493,8 @@ public struct RecordLog: Equatable, Sendable {
             }
         }
         timestampsMonotonic = mono
+        // A line changed, or one came before others: what the lines held say is read again.
+        if changed { places = DiskPlaces(lines) }
         // The line that said it is another one now: the first that still does, if any, among those held.
         if addedReplaced, let line = lines.first(where: Self.saysOrigin), added.map({ line.seq < $0.seq }) ?? true {
             added = ReceiptCut.AddedLine(line)

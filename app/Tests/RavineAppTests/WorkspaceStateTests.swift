@@ -126,6 +126,55 @@ import Testing
         #expect(items.map(\.seq) == [4, nil, nil, nil, nil])
     }
 
+    /// The line that says a gap of files stands where the helper's end was read, which can be in the
+    /// next checkpoint's span: the gap is listed where the engine says it, with that line's time.
+    @Test func aGapOfFilesIsListedInTheDiffTheEngineSaysItOf() {
+        func gap(_ seq: UInt64, count: Int, first: Int) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000, kind: "gap",
+                fields: ["count": ["id": count], "first": first, "missing": 2], outside: "recorder")
+        }
+        func said(_ count: Int, _ first: Int) -> ReceiptFact {
+            Wire.decode(ReceiptFact.self, ["kind": "gap", "text": "{\"count\":{\"id\":\(count)},\"first\":\(first),\"missing\":2}"])
+        }
+        // Count 5 is the disk's, count 6 the network's. Lines 4 and 9 are the disk's; the span holds 7 to 9.
+        let disk = [gap(4, count: 5, first: 1), gap(9, count: 5, first: 8)], network = gap(8, count: 6, first: 3)
+        func listed(_ diff: CheckpointDiff?) -> [UInt64?] {
+            DiffGapItem.of(lines: [network, disk[1]], receiptGaps: [], diff: diff, fileGaps: disk, computer: 1, pin: nil).map(\.seq)
+        }
+        #expect(listed(CheckpointDiff(rows: [], gaps: [said(5, 1)])) == [8, 4])
+        #expect(listed(CheckpointDiff(rows: [], gaps: [said(5, 8)])) == [9, 8])
+        #expect(listed(CheckpointDiff(rows: [], gaps: [])) == [8], "the engine says that no file is missing")
+        // It left some out, or cannot say: the lines of the span stay.
+        #expect(listed(CheckpointDiff(rows: [], gaps: [said(5, 1)], omittedGaps: 1)) == [9, 8, 4, nil])
+        #expect(listed(CheckpointDiff(rows: [])) == [9, 8])
+        #expect(listed(nil) == [9, 8])
+        // The receipt names the same gap: it is listed once, across a fork too.
+        for acrossAFork in [false, true] {
+            let items = DiffGapItem.of(
+                lines: [network], receiptGaps: [PresentedFact(kind: .gap, factKind: .gap, text: said(5, 1).text)],
+                diff: CheckpointDiff(rows: [], gaps: [said(5, 1)]), fileGaps: disk, computer: 1, pin: nil, acrossAFork: acrossAFork)
+            #expect(items.map(\.seq) == [8, 4])
+        }
+    }
+
+    /// The Record shows a receipt's own lines, and live this computer's: a gap offers to go to its line
+    /// only where the Record then shows it.
+    @Test func aGapLeadsToItsLineOnlyWhereTheRecordShowsIt() {
+        func line(_ seq: UInt64, _ computer: UInt64 = 1) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer, timeNs: Int64(seq), kind: "gap",
+                fields: ["count": ["id": 5], "first": 1, "missing": 2], outside: "recorder")
+        }
+        let shown = [line(7), line(3, 2)]
+        func leads(_ to: RecordLine, live: Bool) -> Bool {
+            DiffGapItem.recordShows(to.lineID, live: live, computer: 1, receiptLines: shown)
+        }
+        #expect(leads(line(7), live: false) && leads(line(3, 2), live: false))
+        #expect(!leads(line(4), live: false), "the line is of another receipt")
+        #expect(leads(line(4), live: true) && !leads(line(3, 2), live: true))
+    }
+
     /// A gap a receipt names is left out only when its own line is listed. The engine sends the oldest
     /// facts of a receipt and the app holds the newest lines, so the two can name different gaps.
     @Test func aGapOfAReceiptIsListedOnceAndNeverLost() {

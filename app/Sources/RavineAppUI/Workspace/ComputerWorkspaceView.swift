@@ -1012,6 +1012,8 @@ struct WorkspaceWindow: Hashable, Sendable {
     let isResolved: Bool
     /// For a receipt that starts on a computer this one was forked from: the lines of each computer on the way, oldest first, which come before this computer's own.
     var ancestors: [ReceiptCut.Segment] = []
+    /// This computer's own lines of a receipt cut from its record.
+    var own: ReceiptCut.Segment?
 
     static let live = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: true)
     static let unresolved = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: false)
@@ -1025,6 +1027,7 @@ struct WorkspaceWindow: Hashable, Sendable {
         guard let own = cut.segments.last else { return nil }
         var window = seq(after: own.afterSeq, through: own.throughSeq)
         window.ancestors = Array(cut.segments.dropLast())
+        window.own = own
         return window
     }
 
@@ -1152,11 +1155,10 @@ enum WorkspaceScoping {
         let receiptLines: [RecordLine]
         if window.isLive {
             receiptLines = own
+        } else if let segment = window.own, !window.ancestors.isEmpty {
+            receiptLines = withoutMarks(ReceiptCut.lines(of: window.ancestors + [segment]) { store.recordsByComputer[$0]?.value })
         } else {
-            let above = window.ancestors.flatMap { segment in
-                withoutMarks(sliceSegment(store.recordsByComputer[segment.computer]?.value, segment: segment))
-            }
-            receiptLines = above.isEmpty ? own : (above + own)
+            receiptLines = own
         }
         let feed = store.feed(computer)
         var gaps: Int
@@ -1269,19 +1271,13 @@ enum WorkspaceScoping {
         let lines = log.lines
         if window.isLive { return lines }
         guard window.isResolved, !lines.isEmpty else { return [] }
+        if let own = window.own { return Array(log.lines(in: own)) }
         if window.bySeq {
             let lo = window.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
             let hi = window.throughSeq.map { upperBoundSeq(lines, after: $0) } ?? lines.count
             return lo < hi ? Array(lines[lo..<hi]) : []
         }
         return lines.filter(window.contains)
-    }
-
-    private static func sliceSegment(_ log: RecordLog?, segment: ReceiptCut.Segment) -> [RecordLine] {
-        guard let lines = log?.lines, !lines.isEmpty else { return [] }
-        let lo = segment.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
-        let hi = upperBoundSeq(lines, after: segment.throughSeq)
-        return lo < hi ? Array(lines[lo..<hi]) : []
     }
 
     private static func upperBoundSeq(_ lines: [RecordLine], after target: UInt64) -> Int {

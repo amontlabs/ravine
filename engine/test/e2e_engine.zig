@@ -20,6 +20,10 @@
 //! link <computer> <url>                          a program inside asks to open a link
 //! pause <computer> disk_full|disk_failed           its helper pauses it for the disk under it
 //! record <computer> fact|report <kind> <json>      a line of the computer's record from outside
+//! tap <computer> open <process>                    a disk tap opens a count, its helper that process
+//! tap <computer> moment <checkpoint> [late]        its mark of the moment a checkpoint was taken
+//! tap <computer> change <checkpoint> <path>        a file it saw change after that checkpoint
+//! tap <computer> lost                              its count ends with its helper, no last number said
 //! stop                                             stop the engine cleanly
 //! ```
 //!
@@ -47,6 +51,9 @@ const json = io.json;
 /// The longest command line taken, without its newline; a longer one is refused whole.
 pub const line_max = 64 * 1024;
 
+/// The version of a disk tap whose lines name checkpoints (`receipts.DiskTap.tagged_version`).
+const tap_version = 2;
+
 /// The deepest a payload nests, counting itself: far below what a line's writer holds and what
 /// an export reads.
 pub const payload_depth_max = 16;
@@ -62,6 +69,8 @@ pub const Refusal = enum {
     invalid_url,
     invalid_link,
     invalid_cause,
+    invalid_tap,
+    no_count_open,
     invalid_payload,
     reserved_field,
     secret_in_line,
@@ -130,6 +139,17 @@ pub const Record = struct {
 
 pub const Pause = struct { computer: u64, cause: api.PauseCause };
 
+/// What a computer's disk tap sends the recorder.
+pub const Tap = struct {
+    computer: u64,
+    what: union(enum) {
+        open: u64,
+        moment: struct { since: u64, late: bool },
+        change: struct { since: u64, path: []const u8 },
+        lost,
+    },
+};
+
 pub const Command = union(enum) {
     /// A blank line: no answer.
     empty,
@@ -137,6 +157,7 @@ pub const Command = union(enum) {
     link: Link,
     pause: Pause,
     record: Record,
+    tap: Tap,
 };
 
 pub const Parsed = union(enum) {
@@ -216,6 +237,29 @@ pub fn parseCommand(raw: []const u8) Parsed {
         const payload = w.rest();
         if (payload.len == 0) return .{ .refused = .missing_argument };
         return .{ .command = .{ .record = .{ .computer = computer, .is = is, .kind = kind, .payload = payload } } };
+    }
+    if (std.mem.eql(u8, verb, "tap")) {
+        const computer = parseComputer(w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_computer };
+        const what = w.next() orelse return .{ .refused = .missing_argument };
+        var tap: Tap = .{ .computer = computer, .what = .lost };
+        if (!std.mem.eql(u8, what, "lost")) {
+            const number = parseDecimal(u64, w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_tap };
+            if (std.mem.eql(u8, what, "open")) {
+                tap.what = .{ .open = number };
+            } else if (std.mem.eql(u8, what, "moment")) {
+                const late = w.next();
+                if (late) |word| if (!std.mem.eql(u8, word, "late")) return .{ .refused = .invalid_tap };
+                tap.what = .{ .moment = .{ .since = number, .late = late != null } };
+            } else if (std.mem.eql(u8, what, "change")) {
+                const path = w.next() orelse return .{ .refused = .missing_argument };
+                // Written between quotes as it is.
+                for (path) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "/._-", ch) == null) return .{ .refused = .invalid_tap };
+                if (path.len > 512) return .{ .refused = .invalid_tap };
+                tap.what = .{ .change = .{ .since = number, .path = path } };
+            } else return .{ .refused = .invalid_tap };
+        }
+        if (w.next() != null) return .{ .refused = .extra_argument };
+        return .{ .command = .{ .tap = tap } };
     }
     return .{ .refused = .unknown_command };
 }
@@ -359,6 +403,7 @@ const Job = struct {
         link: Link,
         pause: Pause,
         record: struct { computer: u64, is: recorder.Is, kind: []const u8, payload: *const std.json.Value },
+        tap: Tap,
     },
     /// Null when the command was done.
     refused: ?Refusal = null,
@@ -466,12 +511,14 @@ pub const Harness = struct {
             .link => |l| l.computer,
             .pause => |p| p.computer,
             .record => |r| r.computer,
+            .tap => |t| t.computer,
         };
         if (!hasComputer(st, computer)) return job.finish(.unknown_computer);
         switch (job.what) {
             .link => |l| job.finish(h.observeLink(l)),
             .pause => |p| job.finish(h.observePause(p)),
             .record => |r| job.finish(h.writeRecord(r.computer, r.is, r.kind, r.payload)),
+            .tap => |*t| job.finish(h.tapSends(t)),
         }
     }
 
@@ -541,6 +588,48 @@ pub const Harness = struct {
         return null;
     }
 
+    /// Hands the computer's counts what its helper's disk tap sends (`managed_record.zig`), each line
+    /// with the count's next number, and makes it durable before the command is answered.
+    fn tapSends(h: *Harness, tap: *const Tap) ?Refusal {
+        const sc = h.engine.rt.recording.countsFor(tap.computer) catch |err| switch (err) {
+            error.OutOfMemory => return .out_of_memory,
+            else => return .write_failed,
+        };
+        const now = h.engine.ops.awakeNs() catch |err| switch (err) {
+            error.ClockFailed => return .clock_failed,
+        };
+        const origin: recorder.counts.Origin = .{ .outside_fact = .disk_tap };
+        var buf: [1024]u8 = undefined;
+        const line: struct { kind: []const u8, fields: []const u8 } = switch (tap.what) {
+            .open => |process| {
+                sc.counts.hello(origin, process, tap_version, null, now) catch return .write_failed;
+                return flushCounts(sc);
+            },
+            .lost => {
+                sc.counts.died(origin) catch return .write_failed;
+                return flushCounts(sc);
+            },
+            .moment => |m| .{
+                .kind = "control",
+                .fields = std.fmt.bufPrint(&buf, "{{\"control\":\"checkpoint_moment\",\"since\":{d}{s}}}", .{ m.since, if (m.late) ",\"late\":true" else "" }) catch return .line_too_long,
+            },
+            .change => |c| .{
+                .kind = "file_change",
+                .fields = std.fmt.bufPrint(&buf, "{{\"op\":\"write\",\"path\":\"{s}\",\"since\":{d}}}", .{ c.path, c.since }) catch return .line_too_long,
+            },
+        };
+        const open = sc.counts.openOf(origin) orelse return .no_count_open;
+        sc.counts.line(origin, open.count, open.held + 1, line.kind, line.fields, now) catch return .write_failed;
+        return flushCounts(sc);
+    }
+
+    fn flushCounts(sc: *loop.recording.ScopeCounts) ?Refusal {
+        var replies_buf: [recorder.counts.replies_max]recorder.counts.Reply = undefined;
+        var replies: recorder.counts.Replies = .initBuffer(&replies_buf);
+        sc.counts.flush(&replies) catch return .write_failed;
+        return null;
+    }
+
     /// Whether `fields`, written as the line would hold them, still hold a secret's value.
     fn holdsSecret(h: *Harness, fields: PayloadFields) enum { clear, secret, out_of_memory } {
         var aw: std.Io.Writer.Allocating = .init(h.gpa);
@@ -587,6 +676,10 @@ pub const Harness = struct {
             },
             .pause => |p| {
                 var job: Job = .{ .what = .{ .pause = p } };
+                return answerOf(h.submit(&job));
+            },
+            .tap => |t| {
+                var job: Job = .{ .what = .{ .tap = t } };
                 return answerOf(h.submit(&job));
             },
             .record => |r| {
@@ -925,6 +1018,27 @@ test "commands: a pause names its computer and one of the causes" {
     try expectRefused(.invalid_computer, "pause main disk_full");
     try expectRefused(.invalid_cause, "pause 3 full");
     try expectRefused(.extra_argument, "pause 3 disk_full now");
+}
+
+test "commands: what a disk tap sends names its checkpoint, and nothing else is taken" {
+    for ([_]struct { []const u8, Tap }{
+        .{ "tap 3 open 70", .{ .computer = 3, .what = .{ .open = 70 } } },
+        .{ "tap 3 moment 4", .{ .computer = 3, .what = .{ .moment = .{ .since = 4, .late = false } } } },
+        .{ "tap 3 moment 4 late", .{ .computer = 3, .what = .{ .moment = .{ .since = 4, .late = true } } } },
+        .{ "tap 3 lost", .{ .computer = 3, .what = .lost } },
+    }) |case| try testing.expectEqual(case[1], parseCommand(case[0]).command.tap);
+    try testing.expectEqualStrings("/a/b-1.txt", parseCommand("tap 3 change 4 /a/b-1.txt").command.tap.what.change.path);
+    for ([_]struct { []const u8, Refusal }{
+        .{ "tap", .missing_argument },
+        .{ "tap 0 lost", .invalid_computer },
+        .{ "tap 3 moment", .missing_argument },
+        .{ "tap 3 moment x", .invalid_tap },
+        .{ "tap 3 moment 4 later", .invalid_tap },
+        .{ "tap 3 change 4", .missing_argument },
+        .{ "tap 3 change 4 /a\"b", .invalid_tap },
+        .{ "tap 3 close 4", .invalid_tap },
+        .{ "tap 3 lost now", .extra_argument },
+    }) |case| try testing.expectEqual(case[1], parseCommand(case[0]).refused);
 }
 
 test "commands: link, record, stop, blank lines" {
