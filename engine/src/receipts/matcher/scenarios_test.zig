@@ -2665,6 +2665,27 @@ test "a raw write whose fact there was no room for does not account for the next
     try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(hidden).?);
 }
 
+test "where a raw write may have been spent before, a write whose data it is given may still wait" {
+    // The transactions between are given back after a crash, one of them of more facts than there is room for.
+    var w = try WorldSized(.none, .{ .reports = 64, .facts = 12, .commits = 8, .raws = 4, .skips = 4 }).init();
+    defer w.deinit();
+    const c = w.m.count();
+    try w.rep(200, raw(5000));
+    const raw_mark = w.n;
+    try w.rep(100, write(notes, 18));
+    try w.rep(200, write(notes, 19));
+    try w.m.commit(c, 18, w.n, 1, &.{wfact(notes, 5000)});
+    try w.m.commit(c, 19, w.n, 2, &.{inodeChange(notes, .{ .size = true }, 9000)});
+    var facts: [12]FileFact = @splat(wfact(.{ .dev = root_dev, .ino = 77, .gen = 1 }, 100));
+    facts[11] = wfact(notes, 5000);
+    try w.m.commit(c, 13, raw_mark, 3, &facts);
+    try w.m.delivered(c, 19);
+    _ = try w.m.decide();
+    // The data that landed is A's or the raw write's, and A's may wait still: B's change of size can be of
+    // both, or of B alone.
+    for (0..2) |k| try w.expect(k, gap_said);
+}
+
 test "data a raw write may not have made is not said to be missing: a write and its sync are no lie" {
     for ([_]bool{ false, true }) |landed| {
         const M = match.MatcherSized(.none, .{ .reports = 64, .facts = 12, .commits = 8, .raws = 4, .skips = 4 });

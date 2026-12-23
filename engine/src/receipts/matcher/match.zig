@@ -442,6 +442,8 @@ pub const KeptFact = struct {
     /// known once it is decided.
     raw_only: bool = false,
     ends: bool = false,
+    /// A raw write that touches its blocks may have been spent before, on a fact left out.
+    raw_unsure: bool = false,
     /// It ended that of the reports of its own transaction numbered below this alone: the cut that
     /// it shows came before the others.
     ends_below: Number = std.math.maxInt(Number),
@@ -1555,9 +1557,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     var it = self.rawsOf(h);
                     while (it.next()) |j| {
                         const r = &self.kept[j];
-                        if (r.count != f.count or r.n >= mark_n) continue;
-                        r.closed_at = @min(r.closed_at, f.commit);
-                        if (r.author.of == .none and r.author.of.none == .gap) self.forgotten[f.count].raw_unsure = @max(self.forgotten[f.count].raw_unsure, r.closed_at);
+                        if (r.count == f.count and r.n < mark_n) r.closed_at = @min(r.closed_at, f.commit);
                     }
                 },
                 .connection, .left_out => {},
@@ -1834,6 +1834,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             switch (f.body) {
                 .file => |*h| {
                     f.raw_only = self.rawOnly(f, h);
+                    f.raw_unsure = f.raw_only and self.isRawUnsure(f, h);
+                    if (f.raw_unsure) self.forgotten[f.count].raw_unsure = @max(self.forgotten[f.count].raw_unsure, f.commit);
                     if (h.file) |key| {
                         const l = self.listOf(f.count, key);
                         f.ends = !self.couldBeRaw(f, f.raw_only) and endsAccount(h, f.raw_only, if (h.op == .unlink) self.leftUpTo(l, f.commit) else .before);
@@ -2832,9 +2834,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return true;
         }
 
+        /// Whether a raw write that covers blocks of a fact may have been spent before it, on a fact left out.
+        fn isRawUnsure(self: *const Self, f: *const KeptFact, h: *const HeldFile) bool {
+            if (self.forgotten[f.count].left_out == null) return false;
+            var it = self.rawsOf(h);
+            while (it.next()) |j| {
+                const r = &self.kept[j];
+                if (inWindow(r, f) and r.closed_at >= f.commit and r.author.of == .none and r.author.of.none == .gap) return true;
+            }
+            return false;
+        }
+
         /// Whether the data a fact shows landed could be that of a raw write there was no room for, in the
-        /// fact's window: then what was written to the file before can still land.
+        /// fact's window, or of one that may have been spent before: then what was written to the file before
+        /// can still land.
         fn couldBeRaw(self: *const Self, f: *const KeptFact, raw_only: bool) bool {
+            if (raw_only and (f.raw_unsure or (f.opinion == null and self.isRawUnsure(f, &f.body.file)))) return true;
             const x = self.forgotten[f.count].raws orelse return false;
             if (raw_only or !f.body.file.is.lands or x.lo >= f.mark) return false;
             return x.hi >= self.counts.windowStart(f.count, .{ .commit = f.commit }, false) catch |err| switch (err) {
