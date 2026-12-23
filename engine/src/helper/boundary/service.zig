@@ -22,7 +22,8 @@
 //! What goes on is written down first: a call's fact (`service-call`) and its header edits are in
 //! the record before any byte of it reaches the service, and before the yes that let a held call
 //! go is spent; a call whose fact cannot be written is refused, its yes kept. The boundary dials
-//! `127.0.0.1:<port>` itself, once per guest connection, and checks the call's grant and rules
+//! `127.0.0.1:<port>` itself, one connection for each of the guest's, opened again for a call that
+//! finds it closed, and checks the call's grant and rules
 //! once more just before it dials and just before it forwards. Calls on one connection are
 //! served one after another: the next is read only once the reply to the one before ended, and
 //! a reply is read as strictly as a call; one whose framing breaks cuts both sides. A program
@@ -153,9 +154,7 @@ const Channel = struct {
     cancel: net.Fd,
     port: u16,
     entry: policy.Entry = .{},
-    /// Whether the service was dialed, and reached, once on this connection: one upstream per
-    /// connection.
-    dialed: bool = false,
+    /// Whether the service was reached once on this connection.
     reached: bool = false,
     calls: u64 = 0,
     /// Bytes read from the program and not used yet.
@@ -453,7 +452,7 @@ const Channel = struct {
             return self.cutCall(method, path);
         }
 
-        // The service, reached once per connection at the literal `127.0.0.1:<port>`.
+        // The service, reached at the literal `127.0.0.1:<port>`.
         if (!self.reachService()) {
             // A yes that let nothing through is kept for the next exact copy (`YesNeverLost`).
             self.keepYes(yes, &held);
@@ -635,12 +634,20 @@ const Channel = struct {
         }
     }
 
-    /// Whether the service's side is open: reached now on a first call, or still open and quiet.
-    /// A connection the service closed is not opened again: one upstream per guest connection.
+    /// Whether the service's side is open: still open and quiet since the call before, or reached
+    /// now. Many servers close a connection that says nothing for a few seconds, which a program
+    /// of this channel does not see: the service is then reached again, since nothing of this call
+    /// was sent. What it said as it left answers no call, and goes nowhere.
     fn reachService(self: *Channel) bool {
-        if (self.upstream.fd >= 0) return self.ulen == 0 and !relay.peerGone(self.upstream.fd, true);
-        if (self.dialed) return false;
-        self.dialed = true;
+        if (self.upstream.fd >= 0) {
+            if (self.ulen == 0) switch (receive(&self.upstream, self.ubuf)) {
+                .again => return true,
+                .bytes, .end, .broken => {},
+            };
+            self.ulen = 0;
+            self.endUpstream();
+        }
+        const again = self.reached;
         const fd = fd: {
             // A revoke, or a deny of the call, ends the dial at once.
             var wake = policy.Wake.start(self.registry(), &self.entry, upstream_slot) orelse return false;
@@ -653,6 +660,7 @@ const Channel = struct {
             return false;
         }
         self.reached = true;
+        if (again) self.shared.record.write("\"kind\":\"service-reconnected\",\"id\":{d},\"call\":{d},\"port\":{d}", .{ self.id, self.calls, self.port });
         return true;
     }
 
@@ -2090,6 +2098,92 @@ test "a revoke ends the dial of a call to a service that does not answer, and is
     var after_buf: [1024]u8 = undefined;
     try b.h.apply(try policyText(&after_buf, 2, "limited", silent.address.port, 0, ""), 3000);
     try testing.expectEqual(@as(usize, 0), b.h.shared.policies.registry.counts().live);
+}
+
+/// A service that answers each call `200 ok` and closes a connection quiet for 100 ms, as Node's and
+/// Python's servers do after a few seconds; with `says`, it says so first.
+const IdleService = struct {
+    fd: net.Fd = -1,
+    port: u16 = 0,
+    says: []const u8 = "",
+    connects: std.atomic.Value(u32) = .init(0),
+    closed: std.atomic.Value(u32) = .init(0),
+    calls: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(s: *IdleService) !void {
+        s.fd = try net.listenTcp(net.Address.loopback(0));
+        s.port = net.boundPort(s.fd);
+        s.thread = try std.Thread.spawn(.{}, loop, .{s});
+    }
+
+    fn stop(s: *IdleService) void {
+        s.stopping.store(true, .release);
+        if (s.thread) |t| t.join();
+        net.close(s.fd);
+    }
+
+    fn loop(s: *IdleService) void {
+        while (!s.stopping.load(.acquire)) {
+            net.wait(s.fd, true, 20) catch continue;
+            const fd = net.accept(s.fd) orelse continue;
+            _ = s.connects.fetchAdd(1, .acq_rel);
+            var one: net.Stream = .{ .fd = fd };
+            var buf: [4096]u8 = undefined;
+            var have: usize = 0;
+            while (true) {
+                const n = one.read(buf[have..], 100) catch break;
+                if (n == 0) break;
+                have += n;
+                const e = std.mem.find(u8, buf[0..have], "\r\n\r\n") orelse continue;
+                if (have < e + 4 + (FakeService.lengthOf(buf[0 .. e + 4]) orelse 0)) continue;
+                have = 0;
+                _ = s.calls.fetchAdd(1, .acq_rel);
+                one.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 3000) catch break;
+            }
+            one.writeAll(s.says, 3000) catch {};
+            one.end(false);
+            _ = s.closed.fetchAdd(1, .acq_rel);
+        }
+    }
+};
+
+test "a call on a kept connection reaches a service that closed its idle side meanwhile, held or not" {
+    const show = "POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}";
+    for ([_][]const u8{ "", "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }) |says| {
+        for ([_]bool{ false, true }) |held| {
+            errdefer std.debug.print("held {}, says {s}\n", .{ held, says });
+            var service: IdleService = .{ .says = says };
+            try service.start();
+            defer service.stop();
+            var rules_buf: [2048]u8 = undefined;
+            var cfg_buf: [4096]u8 = undefined;
+            var b: Bench = .{ .h = undefined };
+            try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try withPort(&rules_buf, local_rules, service.port)));
+            defer b.close();
+            const p = try b.connect(service.port);
+            defer net.close(p.fd);
+            var buf: [4096]u8 = undefined;
+            try p.write(tags_call);
+            try testing.expect(std.mem.endsWith(u8, try p.message(&buf), "\r\n\r\nok"));
+            // The service leaves between two calls, or while the second waits for your answer.
+            if (held) {
+                try p.write(show);
+                try waitParked(b.h, 1);
+            }
+            try waitFor(&service.closed, 1);
+            if (held) {
+                const key = b.h.shared.holds.seen.items[b.h.shared.holds.seen.items.len - 1].key;
+                _ = try b.h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+            } else try p.write(tags_call);
+            const second = try p.message(&buf);
+            try testing.expect(std.mem.endsWith(u8, second, "\r\n\r\nok"));
+            try testing.expectEqual(@as(u32, 2), service.connects.load(.acquire));
+            try testing.expectEqual(@as(u32, 2), service.calls.load(.acquire));
+            try testing.expect(std.mem.find(u8, try b.lines(), "\"kind\":\"service-reconnected\"") != null);
+        }
+    }
 }
 
 test "a call whose fact cannot be written is refused and never reaches the service" {
