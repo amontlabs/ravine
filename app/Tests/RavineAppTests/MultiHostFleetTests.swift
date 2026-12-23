@@ -101,7 +101,8 @@ final class FleetHarness {
     init(
         remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
         localFactory: EngineSessionController.ClientFactory? = nil, hostSshSyncer: FleetStore.HostSshSyncer? = nil,
-        hostSshDropper: FleetStore.HostSshDropper? = nil, serverInstaller: FleetStore.ServerInstaller? = nil,
+        hostSshDropper: FleetStore.HostSshDropper? = nil, serverChecker: FleetStore.ServerChecker? = nil,
+        serverInstaller: FleetStore.ServerInstaller? = nil,
         holding: [String: DispatchSemaphore] = [:],
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
         awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
@@ -136,7 +137,7 @@ final class FleetHarness {
             storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
             cliLinkReader: FleetHarness.noCliLink, hostSshSyncer: hostSshSyncer, hostSshDropper: hostSshDropper,
-            serverInstaller: serverInstaller,
+            serverChecker: serverChecker, serverInstaller: serverInstaller,
             syncAgainAfter: syncAgainAfter, nowNs: nowNs, awakeNs: awakeNs)
     }
 
@@ -1574,13 +1575,21 @@ final class FleetHarness {
     /// it: when each host was last reached, and where an update put `ravine` on it.
     @Test func stoppingWaitsForTheChangesQueuedForHostsJson() async throws {
         let ravinePath = "/home/me/.local/bin/ravine"
-        let h = try FleetHarness(serverInstaller: { _, _, _, _, _ throws(RavineError) in
-            ServerInstallResult(outcome: .ok, remoteRavinePath: ravinePath)
-        })
+        // The server says that it runs an older release once the lock is held: no update begins before.
+        let answers = Mutex(false)
+        let h = try FleetHarness(
+            serverChecker: { _, _, _ throws(RavineError) in
+                guard answers.withLock({ $0 }) else { return ServerCheckResult(outcome: .unreachable) }
+                return ServerCheckResult(outcome: .olderInstalled, platform: .linux, installedVersion: "0.1.4", installedProtocol: 8)
+            },
+            serverInstaller: { _, _, _, _, _ throws(RavineError) in
+                ServerInstallResult(outcome: .ok, remoteRavinePath: ravinePath)
+            })
         h.fleet.start()
         try await h.settle(devbox, h.remote(), "devbox live")
 
         let held = try HostsLock(folder: h.folder)
+        answers.withLock { $0 = true }
         let update = Task { await h.fleet.updateServer("devbox") }
         try await h.eventually("devbox updated") { h.fleet.entry(for: devbox)?.remoteRavinePath == ravinePath }
         let stop = Task { () throws -> HostEntry? in
