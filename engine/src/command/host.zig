@@ -1004,7 +1004,7 @@ test "remote-origin strings from server_setup are sanitized before printing to s
         data,
         "ssh-ansi-check",
         \\cat >/dev/null
-        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=\033[31mEvilOS\033[0m\nhome=/home/me\ndata_dir=/home/me/\033[31mdata\nkvm_state=ok\ncow_state=ok\ncow_detail=\033[31mBtrfs\nlinger_state=on\nravine_path=/home/me/\033[31mbin/ravine\nravine_version=ravine 0.0.0, protocol 9\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n'
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=\033[31mEvilOS\033[0m\nhome=/home/me\ndata_dir=/home/me/\033[31mdata\nkvm_state=ok\ncow_state=ok\ncow_detail=\033[31mBtrfs\nlinger_state=on\nravine_path=/home/me/\033[31mbin/ravine\nravine_version=ravine 0.0.0, protocol 9\nservice_active=no\nlib_exists=yes\nRAVINE_CHECK_END\n'
     ,
         &check_ssh_buf,
     );

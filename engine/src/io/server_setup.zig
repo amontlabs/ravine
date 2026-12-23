@@ -1215,6 +1215,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\    see_main
     \\    whose "$OWN"
     \\    if [ "$1" != look ] || [ "$SUB" != running ] || [ "$ITS" = no ]; then
+    \\      step
     \\      STEP=restart
     \\      RAN="$MAIN"
     \\      if [ -z "$RAN" ]; then RAN="$LAST"; fi
@@ -6693,8 +6694,8 @@ test "every step an install takes on the server after the files is said, and one
     try rig.make();
     defer rig.remove();
     // Each part of the service's start takes most of the limit, and all of them more than it.
-    try rig.onSystemctl("case \"$2\" in daemon-reload|enable|restart) sleep 0.8 ;; esac\n");
-    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 2000 } });
+    try rig.onSystemctl("case \"$2\" in daemon-reload|enable|restart) sleep 1.2 ;; esac\n");
+    var res = try installServer(testing.allocator, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .finish_ms = 3000 } });
     defer res.deinit(testing.allocator);
     try testing.expectEqual(InstallOutcome.ok, res.outcome);
 }
