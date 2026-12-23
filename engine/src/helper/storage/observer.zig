@@ -23,10 +23,21 @@
 //! the cache cannot hold, is a gap: where the log has what it gave is looked up at once, before the
 //! guest's next write, so that what follows is compared with it.
 //!
-//! Root in the guest may write any block: the journal, its superblock, and any place. The observer
-//! sees each write, so what it read stays true until something is written over it. A write over a
-//! transaction the log keeps, a superblock that says what was not seen, or a transaction that was
-//! not due is a gap, and the log is then followed again from its superblock, as at the start.
+//! Root in the guest may write any block: the journal, its superblock, and any place. The observer sees
+//! each write, and what it believes of the disk is one rule:
+//!
+//! - **A block holds what was seen written or read there, until it is written again, whoever does.** The
+//!   write lets go of all that rested on it before anything is made of it: a copy of the journal's, where it
+//!   led in the log, the names in it, and which blocks the files have whose inodes it holds.
+//! - What rests on several blocks, as where the log ends and what it gives, is taken from what each holds
+//!   now, and not from how far it was followed before.
+//! - What says where all of this is (the superblock, the group descriptors, the journal's inode) holds from
+//!   one start to the next. Once it says otherwise nothing is believed until the next start.
+//!
+//! So a block planted in the log is one gap, and what the kernel writes over it counts; one that has the
+//! log go on already leaves it in doubt until the kernel's own commit block lands. A write over a
+//! transaction the log keeps, or a superblock that says what was not seen, is a gap, and the log is then
+//! followed again from its superblock, as at the start.
 //!
 //! What it cannot follow is an explicit gap, never a silence: a journal block of a transaction
 //! already applied, a metadata block written outside the journal that no commit accounts for, a
@@ -82,13 +93,16 @@ pub const Limits = struct {
 };
 
 pub const GapReason = enum {
-    /// The journal's superblock or the journal inode cannot be read, or nothing of the filesystem:
-    /// nothing is followed.
+    /// The journal's superblock or the journal inode cannot be read, or nothing of the filesystem: nothing
+    /// is followed. Or the journal or the filesystem's tables were moved, by `Gap.block`: nothing is until
+    /// the next start. Or the log a start found lies where the journal was moved to, from `Gap.block` on:
+    /// what it gives was followed by nobody.
     journal,
     /// A transaction the reader refuses (a checksum, a block type, a count), or one whose blocks
     /// never all came.
     transaction,
-    /// A journal block of a transaction already applied.
+    /// A journal block of a transaction already applied, or one no kernel wrote where it lies: of a
+    /// transaction that was not due, or that was there before the kernel wrote its own.
     replayed_transaction,
     /// A metadata block written in place that no committed copy accounts for.
     metadata_outside_journal,
