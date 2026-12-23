@@ -1247,6 +1247,34 @@ test "a change of the size of the pages that was cut short is put back" {
     try expectLaw(a, (try Reader.read(a, was)).rows.items, (try Reader.read(a, after.bytes)).rows.items);
 }
 
+/// `journal` with the name behind it of the file that joins the changes of many databases.
+fn joined(a: std.mem.Allocator, page: u32, journal: []const u8) !struct { bytes: []u8, end: []const u8 } {
+    const name = "/root/state.db-mj01234567";
+    const end = try a.alloc(u8, 4 + name.len + 16);
+    put32(end, 0, (1 << 30) / page + 1);
+    @memcpy(end[4..][0..name.len], name);
+    var sum: u32 = 0;
+    for (name) |c| sum += c;
+    put32(end, 4 + name.len, name.len);
+    put32(end, 8 + name.len, sum);
+    @memcpy(end[12 + name.len ..], &[8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
+    return .{ .bytes = try join(a, &.{ journal, end }), .end = end };
+}
+
+/// Forks a computer with the database `is` and the journal of its change from `was`, which is one over many
+/// databases: what is read is held to the law when the change holds and when it is put back, and
+/// no part of a secret is in either file.
+fn expectJoinedFork(a: std.mem.Allocator, page: u32, was: []const u8, is: []const u8, secrets: *const Secrets) !void {
+    const db = try a.dupe(u8, is);
+    const journal = (try joined(a, page, try journalOf(a, page, was, is, 0))).bytes;
+    try testing.expect(std.mem.eql(u8, was, (try putBack(a, db, journal)).bytes));
+    try forkJournal(db, journal);
+    try expectLaw(a, (try Reader.read(a, is)).rows.items, (try Reader.read(a, db)).rows.items);
+    try expectLaw(a, (try Reader.read(a, was)).rows.items, (try Reader.read(a, (try putBack(a, db, journal)).bytes)).rows.items);
+    try secrets.expectGone(db);
+    try secrets.expectGone(journal);
+}
+
 test "the name at the end of a journal, which joins the changes of many databases, stays" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1256,21 +1284,81 @@ test "the name at the end of a journal, which joins the changes of many database
     var secrets: Secrets = .{ .a = a, .r = r };
     const states = try growing(a, r, &secrets, .{}, 20, 10);
     const db = try a.dupe(u8, states[1]);
-    const name = "/root/state.db-mj01234567";
-    var end: [4 + name.len + 16]u8 = undefined;
-    put32(&end, 0, (1 << 30) / 4096 + 1);
-    @memcpy(end[4..][0..name.len], name);
-    var sum: u32 = 0;
-    for (name) |c| sum += c;
-    put32(&end, 4 + name.len, name.len);
-    put32(&end, 8 + name.len, sum);
-    @memcpy(end[12 + name.len ..], &[8]u8{ 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 });
-    const journal = try join(a, &.{ try journalOf(a, 4096, states[0], db, 0), &end });
-    try forkJournal(db, journal);
-    try testing.expect(std.mem.endsWith(u8, journal, &end));
+    const journal = try joined(a, 4096, try journalOf(a, 4096, states[0], db, 0));
+    try forkJournal(db, journal.bytes);
+    try testing.expect(std.mem.endsWith(u8, journal.bytes, journal.end));
     // Without the journal it names, the change holds.
     try expectLaw(a, (try Reader.read(a, states[1])).rows.items, (try Reader.read(a, db)).rows.items);
-    try secrets.expectGone(journal);
+    try secrets.expectGone(journal.bytes);
+}
+
+test "a row whose own page did not change goes on in the pages of both states" {
+    for ([_]u32{ 512, 4096 }) |page| for (0..6) |case| {
+        errdefer std.debug.print("pages of {}, case {}\n", .{ page, case });
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(case);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        // A secret in a row of its own; in some the long text holds one that a page cuts.
+        const own = if (case % 2 == 0) try secrets.token("ghp_") else try secrets.key(9, "\n");
+        const text = try words(a, r, 14000);
+        const usable = page - 4;
+        const cut = 13000 - (13000 - try firstPart(page, try record(a, &.{ .nothing, .{ .text = text } }))) % usable;
+        if (case > 1) {
+            const cuts = if (case < 4) try secrets.token("sk-ant-api03-") else try secrets.key(5, "\n");
+            @memcpy(text[cut - 20 ..][0..cuts.len], cuts);
+        }
+        const new = try a.dupe(u8, text);
+        // SQLite writes only the pages that differ of a row that stays as long as it was.
+        @memcpy(new[cut + usable - 80 ..][0..10], "0123456789");
+        const first = try record(a, &.{ .nothing, .{ .text = own } });
+        const was = try (try Db.make(a, .{ .page = page, .spare = 3 }, &.{ first, try record(a, &.{ .nothing, .{ .text = text } }) }, "")).bytes();
+        const is = try (try Db.make(a, .{ .page = page, .spare = 3 }, &.{ first, try record(a, &.{ .nothing, .{ .text = new } }) }, "")).bytes();
+        var wal = try Log.start(a, page, false, 5);
+        try wal.commit(was, is, true);
+        try testing.expectEqual(32 + 24 + page, wal.out.items.len);
+        try expectLogFork(a, was, wal.out.items, 1, &secrets);
+        try expectJoinedFork(a, page, was, is, &secrets);
+    };
+}
+
+/// How many bytes of the text of `row`, its last value, its own page holds.
+fn firstPart(page: u32, row: []const u8) !usize {
+    const db: Db = .{ .a = gpa, .shape = .{ .page = page }, .usable = page };
+    var at: usize = 0;
+    return db.local(row.len) - @as(usize, @intCast(try readVarint(row, &at)));
+}
+
+test "a page that holds the numbers of free ones in one state keeps them when it is only free in the other" {
+    for ([_]u32{ 512, 4096 }) |page| for ([_]bool{ false, true }) |in_log| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(page);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const row = try record(a, &.{ .nothing, .{ .text = try secrets.key(9, "\n") } });
+        const old = (try secrets.key(8, "\n"))[60..400];
+        const one = try (try Db.make(a, .{ .page = page, .spare = 9 }, &.{row}, old)).bytes();
+        // The first of those numbers takes the place of the page that holds them, which is a free page
+        // as any other then: SQLite writes nothing in it.
+        const trunk = get32(one, 32);
+        const from = one[(trunk - 1) * page ..][0..page];
+        const leaf = get32(from, 8);
+        const other = try a.dupe(u8, one);
+        put32(other, 32, leaf);
+        const to = other[(leaf - 1) * page ..][0..page];
+        @memcpy(to[0 .. 8 + 4 * get32(from, 4)], from[0 .. 8 + 4 * get32(from, 4)]);
+        put32(to, 8, trunk);
+        if (in_log) {
+            var wal = try Log.start(a, page, false, 5);
+            try wal.commit(one, other, true);
+            try testing.expectEqual(32 + 2 * (24 + page), wal.out.items.len);
+            try expectLogFork(a, one, wal.out.items, 1, &secrets);
+        } else try expectJoinedFork(a, page, other, one, &secrets);
+    };
 }
 
 test "a journal whose database is not on the disk keeps every page and every row" {
