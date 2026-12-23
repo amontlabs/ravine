@@ -405,6 +405,7 @@ test "an index of a scope that goes back holds what one made afresh does" {
         .{ .kind = "control", .text = "count={\"id\":9,\"n\":1};control=\"checkpoint_moment\";since=1", .engine = false, .by = .{ .outside_fact = .disk_tap } },
         .{ .kind = "file_change", .text = "count={\"id\":9,\"n\":2};op=\"create\";path=\"/f\";since=1", .engine = false, .by = .{ .outside_fact = .disk_tap } },
         .{ .kind = "gap", .text = "count={\"id\":9};first=3;missing=2", .engine = false, .by = .{ .outside_fact = .recorder } },
+        .{ .kind = "gap", .text = "missing=4;first_line=2;cause=\"changed\";named={\"seq\":5,\"hash\":\"00\"};kept=null", .engine = false, .by = .{ .outside_fact = .recorder } },
         // A number no checkpoint has: the record does not read past it.
         .{ .kind = "computer_checkpoint", .text = "checkpoint=4;taken=true;parent=0" },
     };
@@ -458,6 +459,7 @@ test "an index of a scope that goes back holds what one made afresh does" {
             for (fresh.taken.items, index.taken.items) |want, got| try std.testing.expectEqual(want, got);
             try same.hosts(&fresh.seen, &index.seen);
             try same.hosts(&fresh.denied, &index.denied);
+            try std.testing.expectEqualSlices(receipts.tap.Taps.Loss, fresh.taps.losses.items, index.taps.losses.items);
             for (std.enums.values(receipts.tap.Which)) |w| {
                 const want = fresh.taps.of.getPtrConst(w);
                 const got = index.taps.of.getPtrConst(w);

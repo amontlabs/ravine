@@ -9446,3 +9446,50 @@ test "a connection refused before it named a host is no host of the list" {
     try std.testing.expectEqual(@as(usize, 0), lists.denied.len);
     try std.testing.expectEqual(@as(usize, 0), lists.seen.len);
 }
+
+test "a diff over lines a mended record lost says that changes may be missing" {
+    for ([_][]const u8{ "1", "2" }) |version| for ([_]bool{ false, true }) |stops| {
+        var a: RecordOfOne = undefined;
+        try a.open();
+        defer a.close();
+        try a.h.run(.{ .computers = .{ .start = .{ .computer = RecordOfOne.id } } });
+        var buf: [160]u8 = undefined;
+        try a.line("mark", .{ .outside_fact = .recorder }, try std.fmt.bufPrint(&buf, "mark=\"count_open\";count={{\"id\":9,\"source\":{{\"outside\":\"disk_tap\"}}}};process=7;source_version={s}", .{version}));
+        try a.checkpoint();
+        try a.line("gap", .{ .outside_fact = .recorder }, RecordOfOne.mended);
+        try a.checkpoint();
+        if (stops) try a.h.run(.{ .computers = .{ .stop = .{ .computer = RecordOfOne.id } } });
+        const facts = (try a.diff(1, 2, api.diff_gaps)).receipts_get.facts.constSlice();
+        for (facts) |*f| {
+            if (std.mem.indexOf(u8, f.text.slice(), "\"missing\":412") != null) break;
+        } else {
+            std.debug.print("a helper of version {s}, stopped after: {}: {d} gaps told, none of the lines lost\n", .{ version, stops, facts.len });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+test "each checkpoint written again after lines were lost, and the next one, says that changes may be missing" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("mark", .{ .outside_fact = .recorder }, "mark=\"count_open\";count={\"id\":9,\"source\":{\"outside\":\"disk_tap\"}};process=7;source_version=1");
+    try a.checkpoint();
+    try a.line("gap", .{ .outside_fact = .recorder }, RecordOfOne.mended);
+    for (2..6) |id| {
+        var buf: [96]u8 = undefined;
+        const again = if (id < 4) ";written_again=true" else "";
+        try a.line("computer_checkpoint", engineSource(a.e), try std.fmt.bufPrint(&buf, "checkpoint={d};parent={d};taken=true;label=null{s}", .{ id, id - 1, again }));
+    }
+    // The files changed until the engine stopped, after checkpoint 3 too.
+    for ([_][3]u64{ .{ 1, 2, 1 }, .{ 2, 3, 1 }, .{ 3, 4, 1 }, .{ 4, 5, 0 }, .{ 1, 5, 1 } }) |c| {
+        var told: u64 = 0;
+        for ((try a.diff(c[0], c[1], api.diff_gaps)).receipts_get.facts.constSlice()) |*f| {
+            told += @intFromBool(std.mem.indexOf(u8, f.text.slice(), "\"missing\":412") != null);
+        }
+        std.testing.expectEqual(c[2], told) catch |err| {
+            std.debug.print("from {d} to {d}\n", .{ c[0], c[1] });
+            return err;
+        };
+    }
+}
