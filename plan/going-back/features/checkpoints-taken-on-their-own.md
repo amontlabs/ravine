@@ -29,11 +29,12 @@ rules below. TLC breaks a checkpoint
 with any of the first eight switched off.
 
 1. A copy of a block's old bytes, and its index entry, reach the drive before the guest's write to
-   that block. The hook copies up to 16 blocks and their index entries, puts one `F_BARRIERFSYNC`
-   on the delta and the index, then lets those writes through. The delta is on the volume of
-   `disk.raw`. Without the barrier, a power cut leaves an older checkpoint holding blocks written
-   after its moment, with nothing to tell (14 states). Measured on the Mac: one barrier per hook
-   call held the guest to 111 to 718 writes a second, and 32 to 78 under a heavy writer beside it;
+   that block. The hook copies the blocks of the write, up to 1,024 at a time, and their index
+   entries, puts one `F_BARRIERFSYNC` on the delta and the index, then lets those writes through.
+   The delta is on the volume of `disk.raw`. Without the barrier, a power cut leaves an older
+   checkpoint holding blocks written after its moment, with nothing to tell (14 states).
+   Measured on the Mac: one barrier per hook call held the guest to 111 to 718 writes a
+   second, and 32 to 78 under a heavy writer beside it;
    one barrier per 16 copies gave 5,700 to 25,000. Not measured yet: that a barrier on the delta
    orders later writes to `disk.raw` on the same volume. A power-cut test on a Mac settles it
    before the design is relied on.
@@ -227,7 +228,7 @@ liveness law as required by `liveness-has-a-number`. The four login laws come fr
 | `KRecover` | recovery | F | In `loop-sim`, recover a fork interrupted before made. Check that the provisional output is removed. |
 | `K2Recover` | recovery | F | In `loop-sim`, recover an interrupted grandchild and check that the parent remains made. |
 | `TRecover` | recovery | C | In `storage-sim`, resume a dropping checkpoint after a crash and read back every kept checkpoint. |
-| `HFenceAny`, `BatchWait` | durability boundary | C | Crash before, between and after required sync calls in `storage-sim`. Use batches with repeated blocks and ranges up to 16 blocks in `test/fuzz_test.zig`. |
+| `HFenceAny`, `BatchWait` | durability boundary | C | Crash before, between and after required sync calls in `storage-sim`. Use batches of 16 blocks with repeated blocks and ranges up to 16 blocks in `src/helper/storage/fuzz_test.zig`, and changes of 1,000 to 1,300 blocks over batches of 1,024 in `src/helper/storage/delta.zig`. |
 | `HFlush` | durability boundary | C | In `storage-sim`, crash before and after the post-moment sync of `disk.raw`. Check that a taken checkpoint holds its moment. |
 | `KScrub` | durability boundary | F | Crash between apply, scrub and flush in `storage-sim` and `loop-sim`. Check that a scrub in memory is insufficient to record the fork made. |
 | `WbLive` | writeback | C | Have `io.sim_sys` persist individual dirty `disk.raw` blocks before a crash. Reconstruct each taken checkpoint. |

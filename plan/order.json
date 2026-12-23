@@ -277,6 +277,7 @@
         "fork-shares-disk-blocks-v3",
         "checkpoint-per-system",
         "checkpoint-per-system-v2",
+        "checkpoint-per-system-v3",
         "checkpoints-taken-on-their-own",
         "restore-to-a-checkpoint",
         "forking-a-computer",

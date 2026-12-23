@@ -211,7 +211,7 @@ liveness law as required by `liveness-has-a-number`. The four login laws come fr
 | `KRecover` | recovery | F | In `loop-sim`, recover a fork interrupted before made. Check that the provisional output is removed. |
 | `K2Recover` | recovery | F | In `loop-sim`, recover an interrupted grandchild and check that the parent remains made. |
 | `TRecover` | recovery | C | In `storage-sim`, resume a dropping checkpoint after a crash and read back every kept checkpoint. |
-| `HFenceAny`, `BatchWait` | durability boundary | C | Crash before, between and after required sync calls in `storage-sim`. Use batches with repeated blocks and ranges up to 16 blocks in `test/fuzz_test.zig`. |
+| `HFenceAny`, `BatchWait` | durability boundary | C | Crash before, between and after required sync calls in `storage-sim`. Use batches of 16 blocks with repeated blocks and ranges up to 16 blocks in `src/helper/storage/fuzz_test.zig`, and changes of 1,000 to 1,300 blocks over batches of 1,024 in `src/helper/storage/delta.zig`. |
 | `HFlush` | durability boundary | C | In `storage-sim`, crash before and after the post-moment sync of `disk.raw`. Check that a taken checkpoint holds its moment. |
 | `KScrub` | durability boundary | F | Crash between apply, scrub and flush in `storage-sim` and `loop-sim`. Check that a scrub in memory is insufficient to record the fork made. |
 | `WbLive` | writeback | C | Have `io.sim_sys` persist individual dirty `disk.raw` blocks before a crash. Reconstruct each taken checkpoint. |
