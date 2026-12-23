@@ -759,7 +759,12 @@ const Asked = struct {
     fn there(a: Asked) anyerror!bool {
         const p = try rows(a.cl);
         defer gpa.destroy(p);
-        return held(p) == a.want;
+        switch (p.*) {
+            .network_list_asks => return held(p) == a.want,
+            // Refused while a secret has no value: one being deleted has none until that is done.
+            .refused => |code| return if (code == .not_allowed) false else error.TestUnexpectedResult,
+            else => return error.TestUnexpectedResult,
+        }
     }
 
     fn held(p: *const api.ReadReply) usize {
