@@ -905,7 +905,9 @@ fn races(a: Touch, b: Touch) bool {
             .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .answer, .extension, .service => return false,
         },
         .answer => |x| switch (b) {
-            .answer => |y| return x.computer == y.computer and std.mem.eql(u8, x.fingerprint, y.fingerprint),
+            // Each request held has a line of its own, and an answer is of its line: the same request
+            // may be held and answered again while an answer to the one before it is under way.
+            .answer => |y| return x.computer == y.computer and x.line == y.line,
             .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .extension, .service => return false,
         },
         // One extension's change at a time on each computer, and one install or enable at a

@@ -5043,3 +5043,49 @@ test "an extension turned off while one of its rules is being taken out is read 
     try h.follow();
     try expectReadAtNextStart(&h);
 }
+
+test "a request answered again while its first answer waits to be sent again is read at the next start" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try tickToDeadline(&h);
+    const line = lineAt(&h, m.base, 1).?.line;
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_once));
+    const first = answerRow(&h) orelse return error.TestUnexpectedResult;
+    // Lost after 10 s, then at once while the helper is silent: 1, 2, 4 s, and now 8 s.
+    try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns + 10 * std.time.ns_per_s } });
+    try h.finish(first, .gave_up);
+    for (0..3) |_| {
+        try tickToDeadline(&h);
+        try h.finish(answerRow(&h) orelse return error.TestUnexpectedResult, .gave_up);
+    }
+    const again_at = h.out.deadline_awake_ns.?;
+    try testing.expectEqual(8 * std.time.ns_per_s, again_at - h.state.awake_ns);
+    // The helper goes on a second later: the request passed, its yes spent.
+    try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns + std.time.ns_per_s } });
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    // The same request comes again, and is shown before the first answer goes again.
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try tickToDeadline(&h);
+    try testing.expect(h.state.awake_ns < again_at);
+    try testing.expect(lineAt(&h, m.base, 1).?.line != line);
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 1, m.base, 1, .allow_once));
+    try expectReadAtNextStart(&h);
+    // Each answer is asked of the driver by itself, and done by itself.
+    var rows: [2]core.EffectRow = undefined;
+    var n: usize = 0;
+    for (h.state.operations.constSlice()) |*op| switch (op.work) {
+        .answer_ask => {
+            rows[n] = op.effectRow();
+            n += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 2), n);
+    for (&rows) |row| try h.finish(row, .ok);
+    try h.follow();
+    try expectReadAtNextStart(&h);
+}
