@@ -385,7 +385,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const setTranscriptOpen = (next: boolean) => {
     if (!transcriptEl || transcriptOpen === next) return;
     transcriptOpen = next;
-    if (transcriptOpen && stagePanel && hero) {
+    // The page keeps the frame's height beside the transcript. In fullscreen the frame has the screen's.
+    if (transcriptOpen && stagePanel && hero && !stage.classList.contains('is-fullscreen')) {
       const currentH = stagePanel.getBoundingClientRect().height;
       if (currentH > 0) hero.style.setProperty('--stage-open-h', `${Math.round(currentH)}px`);
     }

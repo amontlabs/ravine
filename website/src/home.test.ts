@@ -857,6 +857,26 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('offers no transcript over a fullscreen film, and never keeps the height of the screen for the page', () => {
+    const { controller } = setup();
+    const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
+    const hero = stage.closest<HTMLElement>('.hero')!;
+    const transcript = document.querySelector<HTMLButtonElement>('[data-stage-transcript-btn]')!;
+    vi.spyOn(document.querySelector('.stage-frame')!, 'getBoundingClientRect')
+      .mockImplementation(() => new DOMRect(0, 0, 980, stage.classList.contains('is-fullscreen') ? 1010 : 480));
+    controller.play();
+    stage.classList.add('is-fullscreen');
+    transcript.click();
+    expect(hero.style.getPropertyValue('--stage-open-h')).toBe('');
+    transcript.click();
+    stage.classList.remove('is-fullscreen');
+    transcript.click();
+    expect(hero.style.getPropertyValue('--stage-open-h')).toBe('480px');
+    // The transcript is not shown over a fullscreen film, so neither is its button.
+    expect(css).toMatch(/\.stage\.is-fullscreen \.stage-transcript,\s*\.stage\.is-fullscreen \[data-stage-transcript-btn\]\s*\{\s*display: none;/);
+    controller.destroy();
+  });
+
   it('preserves a seek position across play() while audio metadata has not loaded yet', () => {
     const { controller, audio } = setup();
     const sub = document.querySelector<HTMLElement>('[data-stage-subtitle]')!;
