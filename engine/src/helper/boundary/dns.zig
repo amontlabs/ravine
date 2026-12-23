@@ -106,6 +106,9 @@ pub const Facts = struct {
     deniedFn: *const fn (ptr: *anyopaque, name: []const u8, qtype: u16, rule: []const u8, reason: []const u8, version: u64) void,
     /// The first lookup of a name: the earliest sign of a host seen for the first time.
     firstSeenFn: *const fn (ptr: *anyopaque, name: []const u8) void,
+    /// A lookup that failed because the resolver could not be dialed, and why.
+    /// Null uses the ordinary failed-lookup callback.
+    notAskedFn: ?*const fn (ptr: *anyopaque, name: []const u8, qtype: u16, why: net.NotDialed) void = null,
 };
 
 /// The policy the resolver answers by: the one in force when each lookup is answered.
@@ -774,7 +777,31 @@ pub const ResolvedCache = struct {
 
 // ---- Asking upstream -------------------------------------------------------------------------
 
-pub const ExchangeError = error{ Unreachable, Malformed };
+pub const ExchangeError = error{
+    Unreachable,
+    Malformed,
+    /// Nothing was sent: the default route leaves by a tunnel, or there is none.
+    TunnelDefault,
+    NoRoute,
+};
+
+/// Why the resolver could not be dialed.
+fn undialed(err: net.DialError) ExchangeError {
+    return switch (err) {
+        error.TunnelDefault => error.TunnelDefault,
+        error.NoRoute => error.NoRoute,
+        error.Denied, error.Closed, error.TimedOut => error.Unreachable,
+    };
+}
+
+/// The route error that prevented an attempt to reach the resolver.
+fn notDialed(err: ExchangeError) ?net.NotDialed {
+    return switch (err) {
+        error.TunnelDefault => .tunnel_default,
+        error.NoRoute => .no_route,
+        error.Unreachable, error.Malformed => null,
+    };
+}
 
 /// Asks `up` the question of `q`, and rewrites its answer into `out`. Over UDP first, `tries`
 /// times; over TCP when the answer was cut, or when `tcp` says the computer asked over TCP.
@@ -804,7 +831,7 @@ pub fn exchangeBy(up: Upstream, q: *const Query, tcp: bool, out: []u8, deadline:
 }
 
 fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, deadline: i64) ExchangeError![]const u8 {
-    const fd = net.udpSocket(up.address, up.dial) catch return error.Unreachable;
+    const fd = net.udpSocket(up.address, up.dial) catch |err| return undialed(err);
     defer net.close(fd);
     var tries: u8 = 0;
     while (tries < up.tries) : (tries += 1) {
@@ -836,7 +863,7 @@ fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeErr
     var dial = up.dial;
     dial.cancel = up.cancel;
     dial.also = up.cut;
-    const fd = net.connectTcpWith(up.address, net.leftMs(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
+    const fd = net.connectTcpWith(up.address, net.leftMs(deadline) catch return error.Unreachable, dial) catch |err| return undialed(err);
     var s: net.Stream = .{ .fd = fd, .cancel = up.cancel, .also = up.cut };
     defer s.end(false);
     var len_buf: [2]u8 = undefined;
@@ -893,6 +920,12 @@ pub const Resolver = struct {
     fn fact(r: *Resolver, name: []const u8, qtype: u16, outcome: Outcome) void {
         const f = r.facts orelse return;
         f.lookupFn(f.ptr, name, qtype, outcome);
+    }
+
+    fn notAsked(r: *Resolver, name: []const u8, qtype: u16, why: net.NotDialed) void {
+        const f = r.facts orelse return;
+        const tell = f.notAskedFn orelse return r.fact(name, qtype, .failed);
+        tell(f.ptr, name, qtype, why);
     }
 
     fn firstSeen(r: *Resolver, name: []const u8) void {
@@ -1005,8 +1038,8 @@ pub const Resolver = struct {
         r.firstSeen(name);
         var up = r.upstream;
         up.cancel = cancel;
-        const got = exchangeBy(up, &q, tcp, out, deadline) catch {
-            r.fact(name, q.qtype, .failed);
+        const got = exchangeBy(up, &q, tcp, out, deadline) catch |err| {
+            if (notDialed(err)) |why| r.notAsked(name, q.qtype, why) else r.fact(name, q.qtype, .failed);
             return local(&q, rcode_servfail, out);
         };
         r.fact(name, q.qtype, .forwarded);
@@ -1042,6 +1075,7 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
     if (!isHostNameText(host) or looksLikeAddress(host) or policy.namesInside(host) or isPrivateReverse(host)) return .not_found;
     var refused = false;
     var failed = false;
+    var not_dialed: ?net.NotDialed = null;
     var wire: [255]u8 = undefined;
     const w = wireOf(host, &wire) orelse return .not_found;
     for ([_]u16{ type_a, type_aaaa }) |qtype| {
@@ -1055,8 +1089,9 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
         q.name.len = @intCast(trimmed.len);
         _ = std.ascii.lowerString(q.name.buf[0..trimmed.len], trimmed);
         var buf: [message_max]u8 = undefined;
-        const got = exchange(up, &q, false, &buf) catch {
+        const got = exchange(up, &q, false, &buf) catch |err| {
             failed = true;
+            if (notDialed(err)) |why| not_dialed = why;
             continue;
         };
         if (got.found_len > 0) {
@@ -1069,6 +1104,7 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
         if (got.rcode != rcode_noerror and got.rcode != rcode_nxdomain) failed = true;
     }
     if (refused) return .refused;
+    if (not_dialed) |why| return .{ .not_dialed = why };
     if (failed) return .no_answer;
     return .not_found;
 }

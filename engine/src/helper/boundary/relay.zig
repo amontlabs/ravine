@@ -791,7 +791,7 @@ pub const Shared = struct {
             .upstream = self.upstream,
             .cache = &self.resolved,
             .placeholders = &self.placeholders,
-            .facts = .{ .ptr = self, .lookupFn = lookupFact, .deniedFn = deniedLookupFact, .firstSeenFn = firstSeenFact },
+            .facts = .{ .ptr = self, .lookupFn = lookupFact, .deniedFn = deniedLookupFact, .firstSeenFn = firstSeenFact, .notAskedFn = notAskedFact },
         };
     }
 
@@ -807,6 +807,12 @@ pub const Shared = struct {
         self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"denied\",\"rule\":\"{s}\",\"reason\":\"{s}\",\"rule_version\":{d}", .{
             rec.esc(&esc_buf, name), qtype, rule, rec.esc(&reason_buf, reason), version,
         });
+    }
+
+    fn notAskedFact(ptr: *anyopaque, name: []const u8, qtype: u16, why: net.NotDialed) void {
+        const self: *Shared = @ptrCast(@alignCast(ptr));
+        var esc_buf: [600]u8 = undefined;
+        self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{t}\",\"why\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, dns.Outcome.failed, why.word() });
     }
 
     fn lookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, outcome: dns.Outcome) void {
@@ -1533,8 +1539,8 @@ const Connection = struct {
         fn ofDial(err: net.DialError) Unreached {
             return switch (err) {
                 error.Denied => .{ .why = "destination-is-a-private-address", .alert = clienthello.alert_access_denied },
-                error.TunnelDefault => .{ .why = "default-route-is-a-tunnel" },
-                error.NoRoute => .{ .why = "no-default-route" },
+                error.TunnelDefault => .{ .why = net.NotDialed.tunnel_default.word() },
+                error.NoRoute => .{ .why = net.NotDialed.no_route.word() },
                 error.Closed, error.TimedOut => .{ .why = "host-out-of-reach" },
             };
         }
@@ -1783,6 +1789,7 @@ const Connection = struct {
             .refused => .{ .none = .{ .why = "name-is-a-private-address", .alert = clienthello.alert_access_denied } },
             .not_found => .{ .none = .{ .why = "name-not-found", .alert = clienthello.alert_unrecognized_name } },
             .no_answer => .{ .none = .{ .why = "host-out-of-reach" } },
+            .not_dialed => |why| .{ .none = .{ .why = why.word() } },
         };
     }
 
@@ -6553,6 +6560,41 @@ fn lookedUp(h: *Harness, comptime name: []const u8, port: u16) !net.Address {
     const got = resolver.answer(query, false, &out) orelse return error.NoAnswer;
     if (got[3] & 15 != 0 or got[7] != 1) return error.NoAddress;
     return .{ .ip = @bitCast(got[got.len - 4 ..][0..4].*), .port = port };
+}
+
+test "a lookup and a connection your yes let go say that this Mac's default route is a VPN's, or that there is none" {
+    const Route = struct {
+        fn tunnel(_: bool) egress.Error!egress.Interface {
+            var i: egress.Interface = .{ .index = 1, .flags = egress.iff_pointopoint };
+            @memcpy(i.name_buf[0..5], "utun4");
+            i.name_len = 5;
+            return i;
+        }
+        fn none(_: bool) egress.Error!egress.Interface {
+            return error.NoRoute;
+        }
+    };
+    defer egress.test_default_interface = null;
+    for ([_]struct { *const fn (bool) egress.Error!egress.Interface, []const u8 }{ .{ Route.tunnel, "default-route-is-a-tunnel" }, .{ Route.none, "no-default-route" } }) |k| {
+        egress.test_default_interface = k[0];
+        const h = try Harness.create(
+            \\{"computer":"c1","epoch":1,"mode":"limited","allow":["github.com"],"ask_unlisted":true,"roots":"r"}
+        , null);
+        defer h.destroy();
+        try testing.expectError(error.NoAddress, lookedUp(h, "github.com", 443));
+        var want: [120]u8 = undefined;
+        try testing.expect(std.mem.find(u8, try h.lines(), try std.fmt.bufPrint(&want, "\"answer\":\"failed\",\"why\":\"{s}\"", .{k[1]})) != null);
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(&path_buf, "vpnroute");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const fd = try handOffAndHold(path, try lookedUp(h, "new.example", 443), "new.example");
+        defer net.close(fd);
+        try waitParked(h, 1);
+        _ = try h.shared.holds.answer(.{ .key = hold.Fingerprint.ofConnection("new.example", 443).key, .gen = 1, .answer = .once, .version = 1 });
+        try waitRecorded(h, try std.fmt.bufPrint(&want, "\"way\":\"refused\",\"why\":\"{s}\"", .{k[1]}));
+    }
 }
 
 test "a connection to the address the resolver gave an unlisted host is held, and your yes lets it reach the host" {

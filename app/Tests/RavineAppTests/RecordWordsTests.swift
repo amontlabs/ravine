@@ -501,6 +501,11 @@ import Testing
         }
         #expect(lookup("", "malformed") == "A lookup that does not read")
         #expect(lookup("a.example", "placeholder") == "Looked up a.example: on no list, a connection to it will ask you")
+        #expect(lookup("a.example", "failed") == "Lookup of a.example failed")
+        #expect(Self.words("lookup", ["name": "a.example", "type": 1, "answer": "failed", "why": "default-route-is-a-tunnel"], outside: "boundary")
+            == "Lookup of a.example failed: default route is a tunnel")
+        #expect(Self.words("lookup", ["name": "a.example", "type": 1, "answer": "failed", "why": "no-default-route"], outside: "boundary")
+            == "Lookup of a.example failed: no default route")
     }
 
     /// The inspector shows the fact a line holds, not only the side it was read on.

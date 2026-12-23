@@ -301,7 +301,7 @@ enum RecordLineWords {
             case "refused": return "Lookup of \(name: name) refused"
             case "not_found": return "Looked up \(name: name): no such name"
             case "empty": return "Looked up \(name: name): no address"
-            case "failed": return "Lookup of \(name: name) failed"
+            case "failed": return "Lookup of \(name: name) failed\(reason)"
             case "placeholder": return "Looked up \(name: name): on no list, a connection to it will ask you"
             default: return nil
             }

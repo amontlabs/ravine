@@ -775,6 +775,24 @@ pub const Resolved = union(enum) {
     refused,
     /// The resolver could not be reached, or did not answer.
     no_answer,
+    /// A resolver dial was refused by the default route check.
+    not_dialed: NotDialed,
+};
+
+/// Why nothing of a computer leaves this Mac now.
+pub const NotDialed = enum {
+    /// Its default route leaves by a tunnel, a VPN's.
+    tunnel_default,
+    /// It has no default route.
+    no_route,
+
+    /// The record's word for it.
+    pub fn word(n: NotDialed) []const u8 {
+        return switch (n) {
+            .tunnel_default => "default-route-is-a-tunnel",
+            .no_route => "no-default-route",
+        };
+    }
 };
 
 /// Waits until `fd` can be read, or written.
