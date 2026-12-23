@@ -2230,6 +2230,33 @@ test "a raw write whose fact there was no room for does not account for the next
     try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(hidden).?);
 }
 
+/// What the landing of A's data says, after a checkpoint, once B wrote the same block raw with no room for
+/// the report of that. `lost_place`: the file gave its place to others in between.
+fn landsAfterRaw(lost_place: bool) !FactOpinion {
+    var w = try WorldSized(.none, .{ .raws = 1, .files = 4 }).init();
+    defer w.deinit();
+    var tally: Tally = .{};
+    try w.rep(100, write(notes, 10));
+    // One raw write that no commit touches takes the only place.
+    try w.rep(200, raw(9000));
+    try testing.expectError(error.TooMany, w.m.report(.{ .count = 0, .n = w.n, .pser = 200, .body = raw(5000) }));
+    try w.lostAct();
+    try w.expect(try w.commit(11, &.{wfact(notes, 5000)}), .{ .unattributed = .gap });
+    try w.m.checkpoint(.{ .count = 0, .kernel = w.n, .kernel_at_line = w.n, .commit = 11, .boundary = 0 });
+    try w.take(&tally);
+    if (lost_place) for (0..4) |i| {
+        const other: FileKey = .{ .dev = root_dev, .ino = 2000 + i, .gen = 1 };
+        try w.rep(100, write(other, 12));
+        _ = try w.commit(12, &.{wfact(other, 6000 + i)});
+        try w.take(&tally);
+    };
+    return w.m.ofFact(try w.commit(13, &.{wfact(notes, 5000)})).?;
+}
+
+test "data that lands after a raw write there was no room for is a gap, never a hidden act" {
+    for ([_]bool{ false, true }) |lost_place| try testing.expectEqual(FactOpinion{ .unattributed = .gap }, try landsAfterRaw(lost_place));
+}
+
 test "a write let go for room can still be what a sync brings after its minute" {
     const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 24, .commits = 8, .raws = 2, .skips = 4 });
     const m = try testing.allocator.create(M);

@@ -152,7 +152,7 @@ pub const File = struct {
     unknown_to: Tid = 0,
     names: Names = .{},
     /// The last commit that removed one of its names while one more could stand unseen, or be gone
-    /// unseen; 0 when none did.
+    /// unseen, or that landed data that could be a raw write's; 0 when none did.
     doubt_at: Tid = 0,
     /// Its mode and size after commit `state_at`; null when no fact said them.
     state: ?State = null,
@@ -205,6 +205,8 @@ pub fn FilesSized(comptime size: types.Size) type {
             short: bool = false,
             /// Past the last sync of one let go for room.
             unsynced_below: Number = 0,
+            /// The last commit that may have ended the account of the writes of one.
+            doubt_at: Tid = 0,
             /// One gave its place to another.
             replaced: bool = false,
         };
@@ -227,6 +229,7 @@ pub fn FilesSized(comptime size: types.Size) type {
             x.to = @max(x.to, f.state_at, f.ended_at, f.content_at);
             x.waiting = @max(x.waiting, f.waiting);
             x.short = x.short or f.short;
+            x.doubt_at = @max(x.doubt_at, f.doubt_at);
             x.unsynced_below = @max(x.unsynced_below, f.unsynced_below);
         }
 
@@ -282,7 +285,7 @@ pub fn FilesSized(comptime size: types.Size) type {
                 break :blk oldest;
             };
             const gone = &self.cleared[count];
-            row[at] = .{ .key = key, .count = count, .used = self.clock, .unknown_to = self.forgotten[count].to, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
+            row[at] = .{ .key = key, .count = count, .used = self.clock, .unknown_to = self.forgotten[count].to, .doubt_at = self.forgotten[count].doubt_at, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
             return &row[at];
         }
     };

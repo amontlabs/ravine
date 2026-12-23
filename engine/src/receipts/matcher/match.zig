@@ -501,6 +501,9 @@ const Forgotten = struct {
     /// By protocol, the numbers of the reports of sockets let go whose connection's line did not come
     /// or can come again, the first and the last: a connection with none may be of one of them.
     sockets: [2]?struct { lo: Number, hi: Number } = @splat(null),
+    /// The numbers of the raw writes there was no room for, the first and the last: data that landed in
+    /// the window of one can have been its.
+    raws: ?struct { lo: Number, hi: Number } = null,
     /// A connection was let go: a packet the device reports may be one of it.
     connection: bool = false,
     /// The disk source forgot which blocks a file holds.
@@ -514,6 +517,10 @@ const Forgotten = struct {
     fn noteSocket(self: *Forgotten, proto: types.Proto, n: Number) void {
         const x = &self.sockets[@backingInt(proto)];
         x.* = if (x.*) |s| .{ .lo = @min(s.lo, n), .hi = @max(s.hi, n) } else .{ .lo = n, .hi = n };
+    }
+
+    fn noteRaw(self: *Forgotten, n: Number) void {
+        self.raws = if (self.raws) |r| .{ .lo = @min(r.lo, n), .hi = @max(r.hi, n) } else .{ .lo = n, .hi = n };
     }
 
     fn noteFile(self: *Forgotten, tid: Tid, time: ?u64) void {
@@ -1187,7 +1194,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         if (class == .write) self.waitFor(r.count, k.body.write.file, tid);
                     },
                     .connection => self.noteSocket(&k, false),
-                    .plain, .sync, .raw => {},
+                    .raw => self.forgotten[r.count].noteRaw(r.n),
+                    .plain, .sync => {},
                 }
                 return error.TooMany;
             }
@@ -1741,7 +1749,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     f.raw_only = self.rawOnly(f, h);
                     if (h.file) |key| {
                         const l = self.listOf(f.count, key);
-                        f.ends = endsAccount(h, f.raw_only, if (h.op == .unlink) self.leftUpTo(l, f.commit) else .before);
+                        f.ends = !self.couldBeRaw(f, f.raw_only) and endsAccount(h, f.raw_only, if (h.op == .unlink) self.leftUpTo(l, f.commit) else .before);
                         if (f.ends) f.ends_below = self.endsBelow(l, f);
                     }
                     try self.accountsFile(i, &sum);
@@ -2058,7 +2066,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             var last: lists_mod.Shown = .{
                 .commit = 0,
                 .known = if (known) |x| x.names else .{},
-                .doubt_at = if (known) |x| x.doubt_at else 0,
+                .doubt_at = if (known) |x| x.doubt_at else self.files.forgotten[l.count].doubt_at,
                 .state = if (known) |x| x.state else null,
                 .state_at = if (known) |x| x.state_at else 0,
             };
@@ -2116,12 +2124,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         last.did.content = true;
                         if (taken) last.taken.content = true;
                     }
-                    if (h.op == .unlink and left == .unseen) {
+                    const could_be_raw = self.couldBeRaw(g, raw_only);
+                    if ((h.op == .unlink and left == .unseen) or could_be_raw) {
                         last.did.doubt = true;
                         if (taken) last.taken.doubt = true;
                         last.doubt_at = commit_n;
                     }
-                    if (if (g.opinion != null) g.ends else endsAccount(h, raw_only, left)) {
+                    if (if (g.opinion != null) g.ends else !could_be_raw and endsAccount(h, raw_only, left)) {
                         const below = if (g.opinion != null) g.ends_below else self.endsBelow(l, g);
                         last.did.end(below);
                         if (taken) last.taken.end(below);
@@ -2584,7 +2593,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn doubtBefore(self: *Self, l: *const List, c: Tid) Tid {
             if (c == 0) return 0;
             if (self.lists.upTo(l, c - 1)) |x| return x.doubt_at;
-            const at = (self.files.find(l.count, l.key) orelse return 0).doubt_at;
+            const at = if (self.files.find(l.count, l.key)) |x| x.doubt_at else self.files.forgotten[l.count].doubt_at;
             return if (at < c) at else 0;
         }
 
@@ -2617,6 +2626,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (pos < end) return false;
             }
             return true;
+        }
+
+        /// Whether the data a fact shows landed could be that of a raw write there was no room for, in the
+        /// fact's window: then what was written to the file before can still land.
+        fn couldBeRaw(self: *const Self, f: *const KeptFact, raw_only: bool) bool {
+            const x = self.forgotten[f.count].raws orelse return false;
+            if (raw_only or !f.body.file.is.lands or x.lo >= f.mark) return false;
+            return x.hi >= self.counts.windowStart(f.count, .{ .commit = f.commit }, false) catch |err| switch (err) {
+                error.UnknownCount, error.TooMany, error.AlreadyDecided, error.TooLong => 0,
+            };
         }
 
         fn touchesBlocks(self: *const Self, h: *const HeldFile, offset: u64, len: u64) bool {
@@ -3428,7 +3447,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             self.files.get(r.count, r.body.write.file).short = true;
                         }
                     },
-                    .raw => try self.counts.lost(r.count, .act, r.n, 1),
+                    .raw => {
+                        self.forgotten[r.count].noteRaw(r.n);
+                        try self.counts.lost(r.count, .act, r.n, 1);
+                    },
                     // It is noted once it is gone: its line can still come before that.
                     .connection => {},
                 }
