@@ -484,6 +484,27 @@ const Place = struct {
         return a.pos == b.pos and a.seq == b.seq;
     }
 };
+/// What a position of the journal holds of the transaction that comes next, as far as was seen since
+/// that one began.
+const Link = packed struct(u32) {
+    is: enum(u2) {
+        /// Not seen since.
+        unseen,
+        /// No block of it.
+        none,
+        /// Its commit block.
+        commit,
+        /// A block of it that takes `n` positions, after which the next one lies.
+        leads,
+    } = .unseen,
+    n: u30 = 0,
+
+    fn of(sup: *const jbd2.Super, seq: u32, data: *const Block) Link {
+        if (ext4.be32(data, 0) != jbd2.magic or ext4.be32(data, 8) != seq) return .{ .is = .none };
+        if (ext4.be32(data, 4) == jbd2.block_commit) return .{ .is = .commit };
+        return .{ .is = .leads, .n = @intCast(sup.takes(data) orelse return .{ .is = .none }) };
+    }
+};
 /// How the log is followed. What the observer believes of it, and of a block's place on the disk,
 /// is what it saw written or read itself, and no longer once anything is written over it
 /// (`JournalTrust`, the protocol's model).
@@ -609,11 +630,11 @@ pub const Observer = struct {
     head_known: bool = false,
     kept_len: u32 = 0,
     /// The blocks that landed for the next transaction since it began: the write hook reads no more of it
-    /// than that. Those of them that lead on to its commit block were passed already up to position
-    /// `ahead`, `passed` of them.
+    /// than that, and `links_read` of its own blocks were.
     landed: u32 = 0,
-    passed: u32 = 0,
-    ahead: u32 = 0,
+    links_read: u32 = 0,
+    /// What each position of the journal holds of the next transaction.
+    links: []Link = &.{},
     /// The transaction in flight is larger than is kept: it is dropped.
     skipping: bool = false,
     /// Where the commit block of the next transaction landed in the write being told, and whether
@@ -790,6 +811,7 @@ pub const Observer = struct {
         gpa.free(self.jruns);
         gpa.free(self.jslot);
         gpa.free(self.starts);
+        gpa.free(self.links);
         gpa.free(self.jcache);
         self.jfree.deinit(gpa);
         gpa.free(self.shadows);
@@ -863,6 +885,8 @@ pub const Observer = struct {
         @memset(self.jslot, none);
         self.starts = try self.gpa.alloc(u32, sup.maxlen);
         @memset(self.starts, none);
+        self.links = try self.gpa.alloc(Link, sup.maxlen);
+        @memset(self.links, .{});
         self.sup = sup;
         self.sup_base = jsb;
     }
@@ -1053,6 +1077,8 @@ pub const Observer = struct {
     fn journalWritten(self: *Observer, pos: u32, data: *const Block) void {
         const sup = self.sup orelse return;
         if (pos == 0) return self.superWritten(data);
+        const was = self.links[pos];
+        self.links[pos] = .{};
         // What the names' reader read there is not what it holds.
         const read = dist(&sup, self.step.from, pos) < self.step.len;
         if (read) self.epoch +%= 1;
@@ -1102,13 +1128,17 @@ pub const Observer = struct {
                 if (self.tail.pos != 0) self.again(self.tail);
                 return;
             }
-            if (dist(&sup, self.next.pos, pos) < dist(&sup, self.next.pos, self.ahead)) {
+            switch (was.is) {
+                .unseen, .none => {},
                 // No kernel writes a block of its own twice before the commit.
-                self.gap(rewritten);
-                return self.again(self.tail);
+                .commit, .leads => {
+                    self.gap(rewritten);
+                    return self.again(self.tail);
+                },
             }
             self.grew = true;
         }
+        if (!blind) self.links[pos] = .of(&sup, self.next.seq, data);
         self.landed +|= 1;
         // What lands while the log is looked up may be of the transaction that comes after its end.
         if (!self.skipping) self.keepJournal(pos, data);
@@ -1200,8 +1230,8 @@ pub const Observer = struct {
     fn begin(self: *Observer, at: Place) void {
         self.next = at;
         self.landed = 0;
-        self.passed = 0;
-        self.ahead = at.pos;
+        self.links_read = 0;
+        @memset(self.links, .{});
     }
 
     /// The next transaction, whose commit block just landed, is not seen whole: its gap was said. Where
@@ -1274,17 +1304,30 @@ pub const Observer = struct {
     }
 
     /// Whether the next transaction goes on only as far as what landed for it: false once the blocks of it
-    /// on the disk lead to a commit block, or to more than landed since it began. The way is taken up
-    /// where it ended, so all the calls for a transaction together pass each block that landed once.
+    /// on the disk lead to a commit block, to one that cannot be read or is one more than may be, or over
+    /// as many positions as the journal has. The way is taken from the first of them each time, over what
+    /// each position holds now: whatever was written over is what counts. A position is read from the disk
+    /// once, when nothing was seen of it, so that a guest has no more read than it wrote.
     fn goesOn(self: *Observer, sup: *const jbd2.Super) bool {
-        while (true) {
-            const b = self.logBlock(self.ahead) orelse return false;
-            if (ext4.be32(b, 0) != jbd2.magic or ext4.be32(b, 8) != self.next.seq) return true;
-            if (self.passed == self.landed) return false;
-            const then = sup.after(b, self.ahead) orelse return ext4.be32(b, 4) != jbd2.block_commit;
-            self.passed += 1;
-            self.ahead = then;
+        const span = sup.maxlen - sup.first;
+        var pos = self.next.pos;
+        var passed: u32 = 0;
+        while (passed < span) {
+            const l = &self.links[pos];
+            if (l.is == .unseen) {
+                if (self.links_read > self.landed) return false;
+                self.links_read += 1;
+                l.* = .of(sup, self.next.seq, self.logBlock(pos) orelse return false);
+            }
+            switch (l.is) {
+                .unseen, .commit => return false,
+                .none => return true,
+                .leads => {},
+            }
+            passed += l.n;
+            pos = sup.first + (pos - sup.first + l.n) % span;
         }
+        return false;
     }
 
     /// The journal's superblock is written again: it says where the log starts. Anything it says
@@ -2835,7 +2878,6 @@ pub const NameReader = struct {
                 if (all) {
                     // What landed meanwhile may be of it.
                     obs.next = at;
-                    obs.ahead = at.pos;
                     obs.head = at;
                     obs.kept_len = a.len;
                     obs.ended = .{ .from = at.pos, .len = obs.step.len };
@@ -6401,4 +6443,123 @@ test "B1: contiguous data=ordered write larger than 1 MiB coalesces into one fac
     try testing.expectEqual(@as(u8, 1), w.range_count);
     try testing.expectEqual(@as(u64, 40), w.ranges[0].start);
     try testing.expectEqual(@as(u64, 300), w.ranges[0].len);
+}
+
+/// A block of the journal's own of transaction `seq`, sealed: of kind `kind`, `words` from byte 12 on.
+fn ownBlock(sup: *const jbd2.Super, kind: u32, seq: u32, words: []const u32) Block {
+    var b: Block = @splat(0);
+    std.mem.writeInt(u32, b[0..4], jbd2.magic, .big);
+    std.mem.writeInt(u32, b[4..8], kind, .big);
+    std.mem.writeInt(u32, b[8..12], seq, .big);
+    for (words, 0..) |w, i| std.mem.writeInt(u32, b[12 + 4 * i ..][0..4], w, .big);
+    sup.seal(kind, &b);
+    return b;
+}
+
+/// A revoke block of nothing.
+fn revokeOf(sup: *const jbd2.Super, seq: u32) Block {
+    return ownBlock(sup, jbd2.block_revoke, seq, &.{16});
+}
+
+fn commitOf(sup: *const jbd2.Super, seq: u32) Block {
+    return ownBlock(sup, jbd2.block_commit, seq, &.{});
+}
+
+/// A descriptor of `n` blocks: the first is `b` with the bytes `data`, each other block 47.
+fn descriptorOf(sup: *const jbd2.Super, seq: u32, n: usize, b: u64, data: *const Block) Block {
+    var words: [4 * 255]u32 = @splat(0);
+    const per: usize = if (sup.csum_v3) 4 else 2;
+    for (0..n) |i| {
+        const flags: u32 = jbd2.flag_same_uuid | @as(u32, if (i + 1 == n) jbd2.flag_last else 0);
+        words[per * i] = if (i == 0) @intCast(b) else 47;
+        words[per * i + 1] = flags;
+        if (sup.csum_v3) words[per * i + 3] = sup.dataCsum(seq, data);
+    }
+    return ownBlock(sup, jbd2.block_descriptor, seq, words[0 .. per * n]);
+}
+
+/// The block of the journal's superblock with the log starting at `start`, with transaction `seq`.
+fn logFrom(r: *const Rig, base: u64, seq: u32, start: u32) Block {
+    var js = r.disk[@intCast(base * block_size)..][0..block_size].*;
+    std.mem.writeInt(u32, js[0x18..0x1C], seq, .big);
+    std.mem.writeInt(u32, js[0x1C..0x20], start, .big);
+    image.sealJournal(&js);
+    return js;
+}
+
+/// The block of the inode table with inode 11 made a setuid program.
+fn setuidTable(r: *const Rig) Block {
+    var b = r.disk[@intCast(image.inodeBlock(11) * block_size)..][0..block_size].*;
+    std.mem.writeInt(u16, b[(11 - 1) * image.inode_size ..][0..2], 0o104755, .little);
+    return b;
+}
+
+test "a chain of blocks that goes round the journal is said, and leads to no commit block unsaid" {
+    for ([_]bool{ false, true }) |csum| {
+        const r = try Rig.init(64, csum);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        r.logical[46 * block_size] = 1;
+        try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        const sup = j.super(r.disk).?;
+        const jb = image.journal_block;
+        // Root plants a commit block of the transaction that comes next while the log is empty, and names
+        // that transaction as the log's oldest, as a kernel does before its first.
+        r.write(&obs, jb + 7, &commitOf(&sup, j.seq));
+        try testing.expectEqual(@as(usize, 1), r.rec.gaps());
+        r.write(&obs, jb, &logFrom(r, jb, j.seq, 4));
+        // The block of the inode table, forged, then a descriptor whose blocks go round to it.
+        const b = image.inodeBlock(11);
+        const forged = setuidTable(r);
+        r.write(&obs, jb + 4, &descriptorOf(&sup, j.seq, 1, b, &forged));
+        r.write(&obs, jb + 5, &forged);
+        r.rec.events.clearRetainingCapacity();
+        r.write(&obs, jb + 6, &descriptorOf(&sup, j.seq, 13, 47, &forged));
+        try testing.expect(logGives(r.disk, b) == null);
+        try testing.expectEqual(@as(usize, 1), r.gapsOf(.replayed_transaction));
+        // A revoke block over it leads to the commit block: the log gives the forged block from now on.
+        r.rec.events.clearRetainingCapacity();
+        r.write(&obs, jb + 6, &revokeOf(&sup, j.seq));
+        try testing.expect(logGives(r.disk, b) != null);
+        try testing.expect(r.gapsOf(.replayed_transaction) > 0);
+    }
+}
+
+test "a chain round a large journal, one descriptor after another, is said as it closes" {
+    const r = try Rig.init(64 + 1200 + 40, true);
+    defer r.deinit();
+    try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+    const j = try bigJournal(r, 1200);
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    const sup = j.super(r.disk).?;
+    const forged = setuidTable(r);
+    r.write(&obs, j.base + 7, &commitOf(&sup, j.seq));
+    r.write(&obs, j.base, &logFrom(r, j.base, j.seq, 4));
+    r.write(&obs, j.base + 4, &descriptorOf(&sup, j.seq, 1, image.inodeBlock(11), &forged));
+    r.write(&obs, j.base + 5, &forged);
+    r.rec.events.clearRetainingCapacity();
+    // Each written where the one before leads: 6, 262, 518, 774 and 1030, from where it goes round to 5.
+    const full = descriptorOf(&sup, j.seq, 255, 47, &forged);
+    for ([_]u64{ 6, 262, 518, 774 }) |pos| r.write(&obs, j.base + pos, &full);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    const reads = r.mr.reads;
+    r.write(&obs, j.base + 1030, &descriptorOf(&sup, j.seq, 173, 47, &forged));
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.replayed_transaction));
+    try testing.expect(r.mr.reads - reads <= 4);
+    r.rec.events.clearRetainingCapacity();
+    // And the write that would have led to the commit block.
+    r.write(&obs, j.base + 6, &revokeOf(&sup, j.seq));
+    try testing.expect(r.gapsOf(.replayed_transaction) > 0);
 }
