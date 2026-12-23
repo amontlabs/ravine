@@ -1917,48 +1917,9 @@ fn sendTimeout(fd: Fd) void {
     _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &send, @sizeOf(c.timeval));
 }
 
-/// Fails with `InUse` when another socket of the Mac is bound to every address at `port`, in
-/// IPv4 or IPv6. A socket bound to 127.0.0.1 or ::1 with `SO_REUSEADDR` binds over such a
-/// listener on macOS and takes its loopback clients; a probe on the wildcard address, with the
-/// same option, is refused only by another wildcard socket. A probe that fails for any other
-/// reason than a Mac with no IPv6 fails with `BindFailed`: it could not tell.
-fn wildcardFree(port: u16) error{ InUse, BindFailed }!void {
-    for ([_]bool{ false, true }) |v6| {
-        const fd = c.socket(if (v6) c.AF.INET6 else c.AF.INET, c.SOCK.STREAM, 0);
-        if (fd < 0) switch (bindFailure(c.errno(fd), v6)) {
-            error.NoIpv6 => continue,
-            else => return error.BindFailed,
-        };
-        defer _ = c.close(fd);
-        const one: c_int = 1;
-        if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.BindFailed;
-        const rc = if (v6) blk: {
-            if (c.setsockopt(fd, c.IPPROTO.IPV6, c.IPV6.V6ONLY, &one, @sizeOf(c_int)) != 0) return error.BindFailed;
-            var addr: c.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = @splat(0), .scope_id = 0 };
-            break :blk c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in6));
-        } else blk: {
-            var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = 0 };
-            break :blk c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in));
-        };
-        if (rc != 0) switch (bindFailure(c.errno(rc), v6)) {
-            error.NoIpv6 => continue,
-            error.InUse => return error.InUse,
-            error.BindFailed => return error.BindFailed,
-        };
-    }
-}
-
-const BindError = error{ BindFailed, InUse, NoIpv6 };
-
-/// What a failed `socket` or `bind` of a loopback address means. Only a Mac with no IPv6, or no
-/// ::1, is `NoIpv6`; out of descriptors, of buffers, or anything else is a failure.
-fn bindFailure(e: c.E, v6: bool) BindError {
-    return switch (e) {
-        .ADDRINUSE => error.InUse,
-        .ADDRNOTAVAIL, .AFNOSUPPORT => if (v6) error.NoIpv6 else error.BindFailed,
-        else => error.BindFailed,
-    };
-}
+const BindError = http.BindError;
+const bindFailure = http.bindFailure;
+const wildcardFree = http.wildcardFree;
 
 /// `::1`.
 const loopback6: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };

@@ -9,6 +9,8 @@
 //!   with `IPV6_V6ONLY`, both with `SO_REUSEADDR` and neither with `SO_REUSEPORT` (which would
 //!   let a later program share the port and take the callback). If either bind fails, the other
 //!   is closed and the open fails. A `127.0.0.1` or `[::1]` redirect binds that address only.
+//!   A port at which a program of the Mac listens on every address is refused before any bind
+//!   (`wildcardFree`): macOS would give that program's `localhost` to the computer.
 //! - **`Match`:** only a `GET` or `POST` to the redirect's exact path that carries the link's
 //!   `state`, in its query or in the body of a posted form (`response_mode=form_post`), and a `Host` that names this port on a loopback name, is forwarded. A favicon, a
 //!   prefetch, a probe, a wrong path or a wrong `state` gets 404 and takes nothing.
@@ -117,8 +119,8 @@ pub const OpenError = error{
     /// The port, the path or the state is one a link cannot give.
     InvalidConfig,
     SocketFailed,
-    /// The port is held on one of the addresses: by another program, or by another computer's
-    /// listener.
+    /// The port is held on one of the addresses, by another program or by another computer's
+    /// listener, or a program listens on every address at it.
     BindFailed,
     ListenFailed,
 };
@@ -190,6 +192,10 @@ pub const Listener = struct {
             self.closeSockets();
             self.wipeLink();
         }
+        // A program of the Mac that listens on every address at this port would lose its `localhost` to
+        // the computer, and what is posted to it there: the port is refused, as a forward's is. So it
+        // is when the look fails for another reason: it could not tell.
+        wildcardFree(config.port) catch return error.BindFailed;
         switch (config.family) {
             .ipv4_only => self.listen_fds[0] = try bindLoopback(false, config.port),
             .ipv6_only => self.listen_fds[0] = try bindLoopback(true, config.port),
@@ -809,6 +815,49 @@ fn bindLoopback(v6: bool, port: u16) OpenError!Fd {
     }
     if (c.listen(fd, 16) != 0) return error.ListenFailed;
     return fd;
+}
+
+/// Fails with `InUse` when another socket of the Mac is bound to every address at `port`, in
+/// IPv4 or IPv6. A socket bound to 127.0.0.1 or ::1 with `SO_REUSEADDR` binds over such a
+/// listener on macOS and takes its loopback clients; a probe on the wildcard address, with the
+/// same option, is refused only by another wildcard socket. A probe that fails for any other
+/// reason than a Mac with no IPv6 fails with `BindFailed`: it could not tell.
+pub fn wildcardFree(port: u16) error{ InUse, BindFailed }!void {
+    for ([_]bool{ false, true }) |v6| {
+        const fd = c.socket(if (v6) c.AF.INET6 else c.AF.INET, c.SOCK.STREAM, 0);
+        if (fd < 0) switch (bindFailure(c.errno(fd), v6)) {
+            error.NoIpv6 => continue,
+            else => return error.BindFailed,
+        };
+        defer _ = c.close(fd);
+        const one: c_int = 1;
+        if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.BindFailed;
+        const rc = if (v6) blk: {
+            if (c.setsockopt(fd, c.IPPROTO.IPV6, c.IPV6.V6ONLY, &one, @sizeOf(c_int)) != 0) return error.BindFailed;
+            var addr: c.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = @splat(0), .scope_id = 0 };
+            break :blk c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in6));
+        } else blk: {
+            var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = 0 };
+            break :blk c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in));
+        };
+        if (rc != 0) switch (bindFailure(c.errno(rc), v6)) {
+            error.NoIpv6 => continue,
+            error.InUse => return error.InUse,
+            error.BindFailed => return error.BindFailed,
+        };
+    }
+}
+
+pub const BindError = error{ BindFailed, InUse, NoIpv6 };
+
+/// What a failed `socket` or `bind` of a loopback address means. Only a Mac with no IPv6, or no
+/// ::1, is `NoIpv6`; out of descriptors, of buffers, or anything else is a failure.
+pub fn bindFailure(e: c.E, v6: bool) BindError {
+    return switch (e) {
+        .ADDRINUSE => error.InUse,
+        .ADDRNOTAVAIL, .AFNOSUPPORT => if (v6) error.NoIpv6 else error.BindFailed,
+        else => error.BindFailed,
+    };
 }
 
 /// Writes all of `bytes` within `timeout_ms` in all, adding to `sent` (when given) each part that
