@@ -9,6 +9,8 @@
 pub const manifest = @import("manifest.zig");
 pub const registry = @import("registry.zig");
 pub const refusal = @import("refusal.zig");
+/// The most groups a panel's table keeps: one that reached it may have left others out.
+pub const panel_groups_max = @import("panels").spec.groups_max;
 /// For the tests of this module and of those built on it.
 pub const mutate = @import("mutate_test.zig").mutate;
 

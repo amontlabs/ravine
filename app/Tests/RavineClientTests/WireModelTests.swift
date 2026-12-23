@@ -479,6 +479,12 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         let lost = try RavineJSON.decode(CheckpointDiff.self, from: json(#"{"v":10,"gaps":[{"kind":"gap","text":"{\"missing\":null,\"cause\":\"source_died\"}"}],"omitted_gaps":0,"rows":[]}"#))
         #expect(!lost.waits)
 
+        let accentedPaths = try RavineJSON.decode(CheckpointDiff.self, from: json(#"""
+        {"v":10,"rows":[{"path":"/caf\u00e9","kind":"removed"},
+          {"path":"/cafe\u0301","kind":"added"},{"path":"/caf\u00e9","kind":"changed"}]}
+        """#))
+        #expect(accentedPaths.rows.map(\.kind) == [.removed, .added])
+
         let links = try RavineJSON.rows(LinkRow.self, from: json(#"{"v":10,"rows":[{"id":1,"computer":2,"url":"https://x.example/a","callback_port":8976,"requested_awake_ns":5}]}"#))
         #expect(links.first?.callbackPort == 8976)
 
