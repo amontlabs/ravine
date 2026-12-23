@@ -151,14 +151,18 @@ struct BoundaryGhosts: Equatable {
 
     /// The pending rows under the host list: a host being allowed or read that is not on the
     /// list yet; a host being unread that left it, as unread takes the host off the read list
-    /// when it is called, and stays shown until the helper confirms; and a host being revoked
-    /// while it is still allowed.
-    func pendingHostRows(listed: Set<String>, allowed: Set<String>) -> [PendingHost] {
+    /// when it is called, and stays shown until the helper confirms; and a host being revoked, which
+    /// leaves it in the same way. One still listed shows the change on its own row.
+    func pendingHostRows(listed: Set<String>) -> [PendingHost] {
         allowing.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.allow, host: $0) }
             + reading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.read, host: $0) }
             + unreading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.unread, host: $0) }
-            + revoking.filter { allowed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+            + revoking.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
     }
+
+    /// The secrets being taken from the computer that the engine lists on it no more: one still listed shows
+    /// it on its own row.
+    func pendingDetaches(attached: Set<UInt64>) -> [UInt64] { detaching.filter { !attached.contains($0) } }
 
     /// `ports` are this computer's open ports: a close names its port by the engine's number,
     /// which only they tie to the computer.
@@ -536,7 +540,7 @@ private struct BoundaryHostsSection: View {
                     }
                     ActionProblem(store.lastProblem(key), top: 4)
                 }
-                ForEach(ghosts.pendingHostRows(listed: Set(listed), allowed: allowed), id: \.self) { row in
+                ForEach(ghosts.pendingHostRows(listed: Set(listed)), id: \.self) { row in
                     GhostPendingRow(progress: row.progress, subject: row.host)
                         .padding(.top, 2)
                 }
@@ -847,7 +851,8 @@ private struct BoundarySecretsSection: View {
                     GhostPendingRow(progress: DesignCopy.Progress.attach, subject: "\(name(attach.secretId)) → \(attach.envVar)")
                         .padding(.top, 2)
                 }
-                ForEach(ghosts.detaching.filter { attachedIds.contains($0) }, id: \.self) { secret in
+                // The engine takes it off the list at the call, before it is taken from the computer.
+                ForEach(ghosts.pendingDetaches(attached: attachedIds), id: \.self) { secret in
                     GhostPendingRow(progress: DesignCopy.Progress.detach, subject: name(secret))
                         .padding(.top, 2)
                 }

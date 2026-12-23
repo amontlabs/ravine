@@ -1012,12 +1012,19 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// As the core: a narrower mode is in the row at the call, before the helper confirms it; a wider one once
+    /// it does.
     func setMode(_ c: UInt64, _ mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
         let row = try idle(c)
         if row.networkMode == mode { return RavineAcceptedResult() }
         let widening = !Self.narrows(row.networkMode, mode)
         if widening && wideningUnderWay(c) { throw .failed(.operationUnderWay, message: "") }
-        let op = start(.setMode, computer: c, holds: false, widening: widening) { e, outcome in
+        if !widening, let i = index(c) {
+            state.computers[i].networkMode = mode
+            let op = start(.setMode, computer: c, holds: false, first: [(.networkMode, ["computer": c, "mode": mode.rawValue])]) { _, _ in [] }
+            return RavineAcceptedResult(op: op, computer: c)
+        }
+        let op = start(.setMode, computer: c, holds: false, widening: true) { e, outcome in
             guard outcome == .done, let i = e.index(c) else { return [] }
             e.state.computers[i].networkMode = mode
             return [(.networkMode, ["computer": c, "mode": mode.rawValue])]
@@ -1092,14 +1099,12 @@ final class FakeEngine: @unchecked Sendable {
         return RavineAcceptedResult(op: op, computer: c)
     }
 
+    /// Like `unreadHost`: off the list at the call.
     func revokeHost(_ c: UInt64, _ host: String) throws(RavineError) -> RavineAcceptedResult {
         let row = try computer(c)
-        guard row.hosts.contains(host) else { return RavineAcceptedResult() }
-        let op = start(.revokeHost, computer: c, holds: false) { e, outcome in
-            guard outcome == .done, let i = e.index(c), let h = e.state.computers[i].hosts.firstIndex(of: host) else { return [] }
-            e.state.computers[i].hosts.remove(at: h)
-            return [(.hostRevoked, ["computer": c, "host": host])]
-        }
+        guard let at = row.hosts.firstIndex(of: host), let i = index(c) else { return RavineAcceptedResult() }
+        state.computers[i].hosts.remove(at: at)
+        let op = start(.revokeHost, computer: c, holds: false, first: [(.hostRevoked, ["computer": c, "host": host])]) { _, _ in [] }
         return RavineAcceptedResult(op: op, computer: c)
     }
 
@@ -1174,30 +1179,31 @@ final class FakeEngine: @unchecked Sendable {
         return RavineAcceptedResult(op: op, computer: c, secret: s, secretDetails: details)
     }
 
+    /// As the core: the secret is off the computer's list at the call.
     func detach(_ s: UInt64, _ c: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        guard state.attachments.contains(where: { $0.secret == s && $0.computer == c }) else {
+        guard let at = state.attachments.firstIndex(where: { $0.secret == s && $0.computer == c }) else {
             throw .failed(.unknownSecret, message: "")
         }
         if running.values.contains(where: { $0.kind == .attachSecret || $0.kind == .detachSecret || $0.kind == .deleteSecret }) {
             throw .failed(.operationUnderWay, message: "")
         }
-        let op = start(.detachSecret, computer: c, holds: false) { e, outcome in
-            guard outcome == .done, let i = e.state.attachments.firstIndex(where: { $0.secret == s && $0.computer == c }) else { return [] }
-            e.state.attachments.remove(at: i)
-            return [(.secretDetached, ["secret": s, "computer": c])]
-        }
+        state.attachments.remove(at: at)
+        let op = start(.detachSecret, computer: c, holds: false, first: [(.secretDetached, ["secret": s, "computer": c])]) { _, _ in [] }
         return RavineAcceptedResult(op: op, computer: c, secret: s)
     }
 
+    /// As the core: from the call on the secret is attached nowhere; it goes once every helper wiped it.
     func deleteSecret(_ s: UInt64) throws(RavineError) -> RavineAcceptedResult {
         guard state.secrets.contains(where: { $0.id == s }) else { throw .failed(.unknownSecret, message: "") }
         if running.values.contains(where: { $0.kind == .attachSecret || $0.kind == .detachSecret || $0.kind == .deleteSecret }) {
             throw .failed(.operationUnderWay, message: "")
         }
-        let op = start(.deleteSecret, computer: nil, holds: false) { e, outcome in
+        let detached: [(RavineEventKind, [String: Any])] = state.attachments.filter { $0.secret == s }
+            .map { (.secretDetached, ["secret": s, "computer": $0.computer]) }
+        state.attachments.removeAll { $0.secret == s }
+        let op = start(.deleteSecret, computer: nil, holds: false, first: detached) { e, outcome in
             guard outcome == .done, e.state.secrets.contains(where: { $0.id == s }) else { return [] }
             e.state.secrets.removeAll { $0.id == s }
-            e.state.attachments.removeAll { $0.secret == s }
             return [(.secretDeleted, ["secret": s])]
         }
         return RavineAcceptedResult(op: op, secret: s)

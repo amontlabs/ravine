@@ -544,7 +544,7 @@ import Testing
             let row = h.store.projection?.computer(c)
             let allowed = Set(row?.hosts ?? []), listed = allowed.union(row?.readHosts ?? [])
             return BoundaryGhosts(actions: h.store.actions.underWay, computer: c, ports: [])
-                .pendingHostRows(listed: listed, allowed: allowed)
+                .pendingHostRows(listed: listed)
         }
         #expect(rows() == [.init(progress: DesignCopy.Progress.unread, host: "api.stripe.com")])
 
@@ -558,8 +558,42 @@ import Testing
     @Test func anAllowedHostBeingUnreadKeepsItsRow() {
         var ghosts = BoundaryGhosts()
         ghosts.unreading = ["a.example", "b.example"]
-        let rows = ghosts.pendingHostRows(listed: ["a.example"], allowed: ["a.example"])
+        let rows = ghosts.pendingHostRows(listed: ["a.example"])
         #expect(rows == [.init(progress: DesignCopy.Progress.unread, host: "b.example")])
+    }
+
+    /// The engine says a narrower boundary at the call, before the helper cut a connection: a host revoked,
+    /// a mode narrowed and a secret detached stay on their way until it confirms.
+    @Test func aNarrowingStaysPendingUntilConfirmed() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .open)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.allowHost(computer: c, host: "api.stripe.com"))
+        try await h.converge("allowed")
+        h.engine.autoFinish = false
+        func ghosts() -> BoundaryGhosts { BoundaryGhosts(actions: h.store.actions.underWay, computer: c, ports: []) }
+        func pending() -> [BoundaryGhosts.PendingHost] { ghosts().pendingHostRows(listed: Set(h.store.projection?.computer(c)?.hosts ?? [])) }
+        #expect(pending().isEmpty)
+        let revoked = try #require(await h.store.submitAnswered(.revokeHost(computer: c, host: "api.stripe.com")))
+        try await h.converge("revoke called")
+        #expect(h.store.projection?.computer(c)?.hosts.isEmpty == true, "off the list at call time")
+        #expect(pending() == [.init(progress: DesignCopy.Progress.revoke, host: "api.stripe.com")])
+        let closed = try #require(await h.store.submitAnswered(.setNetworkMode(computer: c, mode: .closed)))
+        try await h.converge("closed called")
+        let mode = try #require(h.store.projection?.computer(c)?.networkMode)
+        #expect(mode == .closed)
+        func places() -> (Int?, Int?) {
+            SegmentedGhostControl(options: [NetworkMode.closed, .limited, .open], active: mode, pending: ghosts().mode, title: \.rawValue) { _ in }.places
+        }
+        #expect(places() == (0, 0), "on Closed, and on its way")
+        h.engine.finishAll()
+        try await h.eventually("done") { endOf(h, revoked)?.isDone == true && endOf(h, closed)?.isDone == true }
+        #expect(pending().isEmpty && places() == (0, nil))
+        var detaching = BoundaryGhosts()
+        detaching.detaching = [3, 4]
+        #expect(detaching.pendingDetaches(attached: [4]) == [3])
+        await h.stop()
     }
 
     struct Scenarios: Decodable {
