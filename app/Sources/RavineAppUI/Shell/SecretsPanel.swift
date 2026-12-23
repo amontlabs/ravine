@@ -598,7 +598,7 @@ enum SecretsInlineMode: Equatable {
 
 // MARK: - One secret
 
-private struct SecretRowView: View {
+struct SecretRowView: View {
     let store: RavineStore
     let secret: SecretRow
     /// Whether this secret's delete waits for a confirmation.
@@ -667,10 +667,18 @@ private struct SecretRowView: View {
         }
         // A secret named after a template is read under the template's variable.
         if let env = ExtensionPresets.envVar(forSecretNamed: secret.name, in: store.extensionList.value) { return env }
-        let sanitized = secret.name.uppercased().map { ch -> Character in
+        return Self.envVar(named: secret.name)
+    }
+
+    /// `STRIPE_KEY` of a secret named `stripe`: a variable the engine takes (`AttachNeeds.validEnvVar`),
+    /// whatever the name starts with and however long it is.
+    static func envVar(named name: String) -> String {
+        let suffix = "_KEY"
+        let letters = name.uppercased().map { ch -> Character in
             (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "_"
         }
-        return String(sanitized) + "_KEY"
+        let start = letters.first?.isNumber == false ? "" : "_"
+        return (start + String(letters)).prefix(AttachNeeds.envVarMax - suffix.count) + suffix
     }
 
     var body: some View {
