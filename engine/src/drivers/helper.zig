@@ -3288,7 +3288,7 @@ pub const HelperDriver = struct {
                 var w: std.Io.Writer = .fixed(&text_buf);
                 var log_buf: sys.PathBuf = undefined;
                 const log = sys.pathZ(&log_buf, "{s}/helper.log", .{dir}) catch return error.LaunchFailed;
-                launchd.plist(&w, .{ .computer = id, .argv = argv.slices(), .log_path = log }) catch return error.LaunchFailed;
+                launchd.plist(&w, .{ .folder = self.folderTag() orelse return error.LaunchFailed, .computer = id, .argv = argv.slices(), .log_path = log }) catch return error.LaunchFailed;
                 sys.writeFileAtomic(dir, "helper.plist", w.buffered()) catch return error.LaunchFailed;
                 var plist_buf: sys.PathBuf = undefined;
                 const plist = sys.pathZ(&plist_buf, "{s}/helper.plist", .{dir}) catch return error.LaunchFailed;
@@ -3305,7 +3305,7 @@ pub const HelperDriver = struct {
                 _ = self.systemctl(.stop, id);
                 var buf: [96]u8 = undefined;
                 var args: [systemd.run_args][]const u8 = undefined;
-                const scope = systemd.runArgv(id, &buf, &args) catch return error.LaunchFailed;
+                const scope = systemd.runArgv(self.folderTag() orelse return error.LaunchFailed, id, &buf, &args) catch return error.LaunchFailed;
                 var scoped: Argv = .{};
                 scoped.add(self.config.systemd_run_path) catch return error.LaunchFailed;
                 for (scope[1..]) |a| scoped.add(a) catch return error.LaunchFailed;
@@ -3370,11 +3370,19 @@ pub const HelperDriver = struct {
         }
     }
 
+    /// What the names of this engine's scopes and jobs tell its data folder by from any other of the
+    /// machine: the folder itself, whatever path leads to it. Null when it cannot be read.
+    pub fn folderTag(self: *const HelperDriver) ?u64 {
+        var buf: sys.PathBuf = undefined;
+        const info = sys.stat(sys.pathZ(&buf, "{s}", .{self.config.data_dir}) catch return null) catch return null;
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&[2]u64{ info.dev, info.ino }));
+    }
+
     /// Runs `systemctl` for computer `id`'s scope: its exit code, or null when it did not run.
     fn systemctl(self: *HelperDriver, cmd: systemd.Command, id: u64) ?u8 {
         var unit_buf: [systemd.unit_len]u8 = undefined;
         var args: [5][]const u8 = undefined;
-        const list = systemd.argvOf(cmd, id, &unit_buf, &args);
+        const list = systemd.argvOf(cmd, self.folderTag() orelse return null, id, &unit_buf, &args);
         var argv: Argv = .{};
         argv.add(self.config.systemctl_path) catch return null;
         for (list[1..]) |a| argv.add(a) catch return null;
@@ -3387,7 +3395,7 @@ pub const HelperDriver = struct {
     fn launchctl(self: *HelperDriver, cmd: launchd.Command, id: u64, plist: []const u8) ?u8 {
         var buf: [256]u8 = undefined;
         var args: [5][]const u8 = undefined;
-        const list = launchd.argvOf(cmd, sys.geteuid(), id, plist, &buf, &args) catch return null;
+        const list = launchd.argvOf(cmd, sys.geteuid(), self.folderTag() orelse return null, id, plist, &buf, &args) catch return null;
         var argv: Argv = .{};
         argv.add(self.config.launchctl_path) catch return null;
         for (list[1..]) |a| argv.add(a) catch return null;
@@ -3406,7 +3414,9 @@ pub const HelperDriver = struct {
 
     /// Kills a helper wanted gone: the child this driver spawned, one an earlier engine spawned as
     /// the process `held` that the monitor's connection reached, or the launchd job by its label or
-    /// the scope by its unit, never a pid that may have been given to another process since.
+    /// the scope by its unit, never a pid that may have been given to another process since. An older
+    /// engine gave its jobs and scopes names that say nothing of the data folder: a helper of one is
+    /// killed as the process it is, and none is asked for by such a name, which may be another folder's.
     fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t, held: ?*const peer.Peer) void {
         switch (self.config.launch_mode) {
             .direct => if (pid) |p| {
@@ -3414,8 +3424,14 @@ pub const HelperDriver = struct {
                     error.KillFailed => {},
                 };
             } else self.killListening(id, held),
-            .launchd => _ = self.launchctl(.kill, id, ""),
-            .systemd_scope => _ = self.systemctl(.kill, id),
+            .launchd => {
+                _ = self.launchctl(.kill, id, "");
+                self.killListening(id, held);
+            },
+            .systemd_scope => {
+                _ = self.systemctl(.kill, id);
+                self.killListening(id, held);
+            },
         }
     }
 

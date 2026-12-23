@@ -366,7 +366,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (builtin.os.tag == .linux and run.driver == .helper) {
         if (refusedHost(dir)) return 1;
         switch (launch_mode) {
-            .systemd_scope => say("ravine-engine: each helper runs in a systemd scope of its own (ravine-helper-<id>.scope) and outlives the engine", .{}),
+            .systemd_scope => say("ravine-engine: each helper runs in a systemd scope of its own (ravine-helper-<folder>-<id>.scope) and outlives the engine", .{}),
             .direct => say("ravine-engine: systemd gives this user no scope: each helper is the engine's child and ends with it", .{}),
             .launchd => {},
         }

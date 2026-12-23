@@ -1252,6 +1252,11 @@ fn fakeSystemd(b: *Bench, run_buf: *sys.PathBuf, ctl_buf: *sys.PathBuf) !void {
     b.driver.config.systemctl_path = ctl_path;
 }
 
+/// The scope of computer 1's helper.
+fn unitOf(b: *Bench, buf: *[helper_daemon.systemd.unit_len]u8) []const u8 {
+    return helper_daemon.systemd.unit(buf, b.driver.folderTag().?, 1);
+}
+
 /// A launchd helper, running and held by the engine as running, whose lifeline the monitor
 /// takes once the engine hands the driver its view, as after a restart.
 fn adoptLaunchd(b: *Bench, f: *Fake) !void {
@@ -1398,12 +1403,13 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
         const ran = try readAll(run_log);
         defer testing.allocator.free(ran);
         var want_buf: [4 * sys.path_max]u8 = undefined;
-        const want = try std.fmt.bufPrint(&want_buf, "/run/user/4242 --user --scope --quiet --collect --unit=ravine-helper-0000000000000001 --property=KillMode=control-group --property=TimeoutStopSec=10 -- /usr/bin/false run --computer 0000000000000001 --data {s} --generation 1 \n", .{b.tmp.path()});
+        var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "/run/user/4242 --user --scope --quiet --collect --unit={s} --property=KillMode=control-group --property=TimeoutStopSec=10 -- /usr/bin/false run --computer 0000000000000001 --data {s} --generation 1 \n", .{ unitOf(&b, &unit_buf)[0..helper_daemon.systemd.name_len], b.tmp.path() });
         try testing.expectEqualStrings(want, ran);
         // A scope left of the computer was stopped before its unit's name was taken again.
         const calls = try readAll(ctl_log);
         defer testing.allocator.free(calls);
-        try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "/run/user/4242 --user stop {s}\n", .{unitOf(&b, &unit_buf)}), calls);
     }
     {
         // What it said went to the helper's log in the computer's folder.
@@ -1440,7 +1446,9 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
     try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
     const after = try readAll(ctl_log);
     defer testing.allocator.free(after);
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, after, "--user stop ravine-helper-0000000000000001.scope\n"));
+    var line_buf: [128]u8 = undefined;
+    var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, after, try std.fmt.bufPrint(&line_buf, "--user stop {s}\n", .{unitOf(&b, &unit_buf)})));
     try testing.expect(!holds(after, " kill "));
 }
 
@@ -1486,7 +1494,7 @@ test "on Linux, where systemd gives scopes: a helper the driver starts runs in i
 
     // Its control group is its computer's scope, which is none of this process's.
     var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
-    const unit = helper_daemon.systemd.unit(&unit_buf, id);
+    const unit = helper_daemon.systemd.unit(&unit_buf, b.driver.folderTag().?, id);
     var cgroup_buf: sys.PathBuf = undefined;
     const in = try readAll(try b.tmp.sub(&cgroup_buf, "cgroup"));
     defer testing.allocator.free(in);
@@ -2164,7 +2172,10 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             var plist_buf: sys.PathBuf = undefined;
             const plist = try readAll(try sys.pathZ(&plist_buf, "{s}/helper.plist", .{dir}));
             defer testing.allocator.free(plist);
-            try testing.expect(holds(plist, "<string>com.amontlabs.ravine.helper.0000000000000001</string>"));
+            var label_buf: [helper_daemon.launchd.label_len]u8 = undefined;
+            var line_buf: [128]u8 = undefined;
+            const label = helper_daemon.launchd.label(&label_buf, b.driver.folderTag().?, 1);
+            try testing.expect(holds(plist, try std.fmt.bufPrint(&line_buf, "<string>{s}</string>", .{label})));
             try testing.expect(!holds(plist, "--lifeline"));
             const log = try readAll(log_path);
             defer testing.allocator.free(log);
@@ -2226,7 +2237,9 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
             const calls = try readAll(try b.tmp.sub(&log_buf, "ctl.log"));
             defer testing.allocator.free(calls);
-            try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
+            var line_buf: [128]u8 = undefined;
+            var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buf, "/run/user/4242 --user stop {s}\n", .{unitOf(&b, &unit_buf)}), calls);
         }
 
         // a fork gets its source's SSH key and no pinned host key: it makes its own at its first boot
@@ -5622,5 +5635,58 @@ test "a computer whose restore had not taken its save as the engine started agai
                 return s.exited(1, 3);
             }
         }.gone);
+    }
+}
+
+test "the engines of two data folders name the helpers of their computers apart, and one stops none of the other's" {
+    for ([_]helper.LaunchMode{ .launchd, .systemd_scope }) |mode| {
+        var said: [2][]u8 = undefined;
+        var n: usize = 0;
+        defer for (said[0..n]) |text| testing.allocator.free(text);
+        for (0..2) |_| {
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = mode, .runtime_dir = "/run/user/4242" });
+            defer b.deinit();
+            var tool_buf: sys.PathBuf = undefined;
+            const tool = try b.tmp.sub(&tool_buf, "tool");
+            var text_buf: [512]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" >> {s}/tool.log\nexit 0\n", .{b.tmp.path()});
+            try writeTestFile(b.tmp.path(), "tool", text, 0o700);
+            b.driver.config.launchctl_path = tool;
+            b.driver.config.systemctl_path = tool;
+            // Each folder counts its computers from 1. What is left of a helper that is gone is let go of.
+            try b.setUp(1, "main", .limited);
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            var log_buf: sys.PathBuf = undefined;
+            said[n] = try readAll(try b.tmp.sub(&log_buf, "tool.log"));
+            n += 1;
+        }
+        for (said) |text| try testing.expect(holds(text, "0000000000000001"));
+        try testing.expect(!std.mem.eql(u8, said[0], said[1]));
+    }
+}
+
+test "a helper no job or scope of its folder's name holds, as one an older engine started, is killed when it ignores stop" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    for ([_]helper.LaunchMode{ .launchd, .systemd_scope }) |mode| {
+        var b: Bench = undefined;
+        try b.make(.{ .launch_mode = mode, .cmd_timeout_ms = 200, .runtime_dir = "/run/user/4242" });
+        defer b.deinit();
+        var tool_buf: sys.PathBuf = undefined;
+        const tool = try b.tmp.sub(&tool_buf, "tool");
+        // Neither knows a job or a unit of the name it is asked of.
+        try writeTestFile(b.tmp.path(), "tool", "#!/bin/sh\nexit 5\n", 0o700);
+        b.driver.config.launchctl_path = tool;
+        b.driver.config.systemctl_path = tool;
+        try b.setUp(1, "main", .limited);
+        const h = try Stubborn.start(b.tmp.path(), 1);
+        var gone = false;
+        defer if (!gone) h.end();
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.driver.driver().setView(b.world.view());
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+        gone = true;
+        try testing.expectEqual(@as(u32, 9), ((try h.ended()) orelse return error.TestUnexpectedResult).signal);
     }
 }
