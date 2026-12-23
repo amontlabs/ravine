@@ -621,6 +621,13 @@ const Fake = struct {
         return holds(text, want);
     }
 
+    /// Whether it did not go down since `run`.
+    fn isRun(f: *Fake, run: u64) bool {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        return f.run == run;
+    }
+
     /// Leaves every `tag` unanswered from now on.
     fn keep(f: *Fake, tag: CommandTag) void {
         f.kept.getPtr(tag).store(true, .release);
@@ -678,7 +685,11 @@ const Fake = struct {
             while (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
                 const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
                 _ = f.came.getPtr(cmd).fetchAdd(1, .acq_rel);
-                while (f.kept.getPtr(cmd).load(.acquire) and !f.quit.load(.acquire)) sleepUs(500);
+                while (f.kept.getPtr(cmd).load(.acquire) and !f.quit.load(.acquire)) {
+                    // A helper that went down meanwhile answers nothing: its connections end with it.
+                    if (!f.isRun(my_run)) return;
+                    sleepUs(500);
+                }
                 switch (cmd) {
                     // Answered with a descriptor, which ends the connection.
                     .lifeline => {
@@ -4911,9 +4922,9 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
 
 test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
     const Case = enum {
-        /// The first holder is under a fork, or the last.
-        first_forks,
-        last_forks,
+        /// A change of the first holder is under way, or of the last.
+        first_busy,
+        last_busy,
         /// The first holder leaves the wipe itself unanswered.
         first_hangs,
         /// One holder refuses the wipe: the one that is done first, or last.
@@ -4934,20 +4945,20 @@ test "a deletion reaches each holder as soon as it is free, and answers once all
         b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
         const refused: control.Reply = .{ .err = .{ .code = .failed } };
         const by: CommandTag = switch (case) {
-            .first_forks, .last_forks, .first_done_refuses, .last_done_refuses => .fork,
+            .first_busy, .last_busy, .first_done_refuses, .last_done_refuses => .apply_policy,
             .first_hangs => .wipe_secret,
         };
         kept.keep(by);
-        if (by == .fork) {
-            issue(&b, try forkOf(&b, 1, 20));
-            try kept.waitSent(.fork, 1);
+        if (by == .apply_policy) {
+            issue(&b, narrowingOf(1, 2));
+            try kept.waitSent(.apply_policy, 1);
         }
         switch (case) {
-            .first_forks, .last_forks, .first_hangs => {},
+            .first_busy, .last_busy, .first_hangs => {},
             .first_done_refuses => free.wipe_reply = refused,
             .last_done_refuses => kept.wipe_reply = refused,
         }
-        const deletion = rowOf(try deletionOf(30, if (case == .last_forks) &.{ 65, 1 } else &.{ 1, 65 }));
+        const deletion = rowOf(try deletionOf(30, if (case == .last_busy) &.{ 65, 1 } else &.{ 1, 65 }));
         b.driver.driver().issue(&deletion, b.sink);
         try free.waitSent(.wipe_secret, 1);
         // Nor does it hold up a change of the holder it is done with.
@@ -4956,7 +4967,7 @@ test "a deletion reaches each holder as soon as it is free, and answers once all
 
         kept.letGo(by);
         try testing.expectEqual(switch (case) {
-            .first_forks, .last_forks, .first_hangs => ok,
+            .first_busy, .last_busy, .first_hangs => ok,
             .first_done_refuses, .last_done_refuses => failed,
         }, try outcomeOf(b.sink, &deletion, &b.seen));
         for ([_]*Fake{ &kept, &free }) |f| try testing.expectEqual(@as(usize, 1), f.asked(.wipe_secret));
@@ -5004,17 +5015,17 @@ test "a deletion some of whose holders are done when the driver is let go answer
     try runFake(&b, &free, 65, "other");
     defer free.stop();
     b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
-    kept.keep(.fork);
-    issue(&b, try forkOf(&b, 1, 20));
-    try kept.waitSent(.fork, 1);
+    kept.keep(.apply_policy);
+    issue(&b, narrowingOf(1, 2));
+    try kept.waitSent(.apply_policy, 1);
     const deletion = rowOf(try deletionOf(30, &.{ 1, 65 }));
     b.driver.driver().issue(&deletion, b.sink);
     try free.waitSent(.wipe_secret, 1);
-    // The fork is answered once the driver is being let go, so no worker takes the holder left.
+    // The change is answered once the driver is being let go, so no worker takes the holder left.
     const Ender = struct {
         fn run(driver: *HelperDriver, f: *Fake) void {
             while (!driver.stopping.load(.acquire)) sleepUs(500);
-            f.letGo(.fork);
+            f.letGo(.apply_policy);
         }
     };
     const ender = try std.Thread.spawn(.{}, Ender.run, .{ b.driver, &kept });
@@ -6215,5 +6226,83 @@ test "a computer whose network you closed as the engine ended has it cut by the 
         try testing.expectEqual(ended, f.linesEnded(ended + 1, 60));
         try testing.expect(f.isUp());
         try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    }
+}
+
+test "a computer being forked is closed, stopped and handed a secret meanwhile, and its fork is made all the same" {
+    const Case = enum { closed, secret, stopped };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .fork_timeout_ms = kept_ms, .workers = engine_workers });
+        defer b.deinit();
+        try b.setUp(1, "main", .open);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        try testing.expectEqual(ok, try b.run(checkpointOf(7, .asked)));
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.computerRow(0).state = .starting;
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.sink.setLive(&.{ cid(1), cid(20) });
+        // The helper is at the fork, which reads its whole disk.
+        f.keep(.fork);
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+        try testing.expectEqual(ok, try b.run(switch (case) {
+            .closed => .{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } },
+            .secret => .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } },
+            .stopped => .{ .stop_computer = .{ .computer = cid(1) } },
+        }));
+        switch (case) {
+            .closed => try testing.expectEqual(lease_mod.Mode.closed, f.policy.?.mode),
+            .secret => try testing.expect(f.secret_len > 0),
+            // Its helper is gone in the middle of the fork: the fork is made from the stopped disk.
+            .stopped => try testing.expect(!f.isUp()),
+        }
+        f.letGo(.fork);
+        try testing.expectEqual(ok, (try resultOf(b.sink, &fork)).outcome);
+        var dir_buf: sys.PathBuf = undefined;
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ try computerDir(&dir_buf, b.tmp.path(), 20), storage.chain.disk_name });
+        // The fake makes no disk of its own.
+        try testing.expectEqual(case == .stopped, exists(disk));
+    }
+}
+
+test "what else is asked of a computer's disk waits for the fork asked before it" {
+    const Case = enum { checkpoint, drop, fork };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .fork_timeout_ms = kept_ms, .workers = engine_workers });
+        defer b.deinit();
+        var f: Fake = undefined;
+        try runFake(&b, &f, 1, "main");
+        defer f.stop();
+        b.sink.setLive(&.{ cid(1), cid(20), cid(21) });
+        f.keep(.fork);
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+        const next = rowOf(switch (case) {
+            .checkpoint => checkpointOf(8, .asked),
+            .drop => .{ .drop_computer = .{ .computer = cid(1) } },
+            .fork => .{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(21), .name = try api.ComputerName.init("again") } },
+        });
+        if (case == .fork) try b.world.computer(21, "again", .setting_up, .open, 0);
+        b.driver.driver().issue(&next, b.sink);
+        // One asked after it is taken and done, so it was passed over.
+        try testing.expectEqual(ok, try b.run(narrowingOf(1, 2)));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.came.getPtr(.checkpoint).load(.acquire));
+        try testing.expectEqual(@as(usize, 1), f.came.getPtr(.fork).load(.acquire));
+        f.letGo(.fork);
+        const said = try outcomesOf(b.sink, &.{ fork, next }, &b.seen);
+        try testing.expectEqual(ok, said[0]);
+        try testing.expectEqual(ok, said[1]);
     }
 }

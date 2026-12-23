@@ -199,6 +199,8 @@ const watch_max = 2 * core.limits.computers;
 const computer_locks_max = 2 * workers_max + core.limits.computers + 1;
 /// How long a lifeline whose claims time out is let be at most before it is asked for again.
 const claim_pause_max_ms = 60_000;
+/// How often a fork is asked for: again each time its source was stopped and started meanwhile.
+const fork_tries = 3;
 const ping_line = "{\"ping\":{}}\n";
 /// Opens the monitor's connection. `numbered` comes first, so that the helper says nothing here
 /// without the number it is to be told `taken` by; one that does not know the command refuses it, and
@@ -448,8 +450,11 @@ const Holds = struct {
     /// The computers whose locks it takes, and may wait for their helpers with.
     locks: [2]?u64 = @splat(null),
     /// The computer whose helper it asks one thing without its lock: an answer to a request held, a
-    /// pause, a resume, a port.
+    /// pause, a resume, a port, a fork of it.
     asks: ?u64 = null,
+    /// The computer whose disk it reads whole or changes. One such job of a computer is out at a time, and
+    /// they go in the order they were asked: a drop never takes the disk from under a fork.
+    disk: ?u64 = null,
 
     fn locking(h: *const Holds) bool {
         return h.locks[0] != null;
@@ -1313,9 +1318,12 @@ pub const HelperDriver = struct {
     /// What `job` holds up while it runs.
     fn holdsOf(job: *const Job) Holds {
         return switch (job.row.effect) {
-            inline .setup_computer, .start_computer, .stop_computer, .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
+            inline .setup_computer, .start_computer, .stop_computer => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
+            inline .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null }, .disk = @backingInt(e.computer) },
             inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| .{ .locks = .{ @backingInt(e.change.computer), null } },
-            .fork_computer => |*e| .{ .locks = .{ @backingInt(e.source), @backingInt(e.fork) } },
+            // The source's lock is taken only to make the disk of a stopped source (`forkDisk`): a
+            // narrowing or a stop of the source never waits for its fork, which may take minutes.
+            .fork_computer => |*e| .{ .locks = .{ @backingInt(e.fork), null }, .asks = @backingInt(e.source), .disk = @backingInt(e.source) },
             inline .pause_computer, .resume_computer, .answer_ask, .open_port => |*e| .{ .asks = @backingInt(e.computer) },
             .close_port => .{ .asks = job.snap.port_computer },
             // A deletion holds up one holder a turn (`turnOf`). An import takes no lock, asks no helper,
@@ -1348,6 +1356,8 @@ pub const HelperDriver = struct {
     ///   request held above all, never waits for them.
     /// - Of these, a computer has at most half of the workers.
     /// - A doubted computer (`doubted`) has one worker for all of its jobs.
+    /// - One job at a time is at a computer's disk, and none while another job has its lock, which may
+    ///   start or end its helper.
     fn mayTake(self: *const HelperDriver, holds: *const Holds) bool {
         const workers: usize = @min(self.config.workers, workers_max);
         if (holds.locking()) {
@@ -1360,6 +1370,10 @@ pub const HelperDriver = struct {
         for (holds.locks) |one| if (one) |id| {
             if (!self.mayLock(id)) return false;
         };
+        if (holds.disk) |id| {
+            for (&self.serving) |*one| if (one.*) |*h| if (h.disk == id) return false;
+            if (!self.mayLock(id)) return false;
+        }
         const id = holds.asks orelse return true;
         const under_way = self.underWay(id);
         if (self.isDoubted(id)) return under_way.locks + under_way.asks == 0;
@@ -1485,6 +1499,14 @@ pub const HelperDriver = struct {
         return d.under_way == 0 and d.taken.count() == job.row.effect.delete_secret.holders.len;
     }
 
+    /// Whether the job `behind` others in `lane` would pass one of them that is of the same computer's
+    /// disk (`Holds.disk`). The caller holds `mutex`.
+    fn passesDisk(lane: *const Lane, behind: usize) bool {
+        const id = lane.jobs[(lane.head + behind) % queue_capacity].holds.disk orelse return false;
+        for (0..behind) |i| if (lane.jobs[(lane.head + i) % queue_capacity].holds.disk == id) return true;
+        return false;
+    }
+
     /// The next turn of `lane`, or null once the driver is let go: for the worker at place `at`, of the
     /// first job in line that it may take or take a part of (`turnOf`).
     fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize, at: ?usize) ?Turn {
@@ -1494,6 +1516,7 @@ pub const HelperDriver = struct {
             if (self.stopping.load(.acquire)) return null;
             if (at) |i| {
                 for (0..lane.len) |behind| {
+                    if (passesDisk(lane, behind)) continue;
                     const turn = self.turnOf(lane.jobs[(lane.head + behind) % queue_capacity]) orelse continue;
                     self.serving[i] = turn.holds;
                     if (turn.holder) |holder| {
@@ -2929,11 +2952,11 @@ pub const HelperDriver = struct {
     fn forkComputer(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.ForkComputer) Stopping!Outcome {
         const source: u64 = @backingInt(e.source);
         const fork: u64 = @backingInt(e.fork);
-        // Locked in the order of their ids, so that two forks never wait for each other.
-        const a = self.lockComputer(@min(source, fork));
-        defer self.unlockComputer(a);
-        const b = if (source == fork) null else self.lockComputer(@max(source, fork));
-        defer if (b) |l| self.unlockComputer(l);
+        // The source's lock, when it is taken, is taken after: a fork is always newer than its source,
+        // so no two forks wait for each other.
+        if (source >= fork) return failed;
+        const m = self.lockComputer(fork);
+        defer self.unlockComputer(m);
         const outcome = try self.forkLocked(client, job, e);
         switch (outcome) {
             .failed, .gave_up => self.removeUnmade(fork, @backingInt(job.row.id)),
@@ -2954,21 +2977,11 @@ pub const HelperDriver = struct {
         var disk_buf: sys.PathBuf = undefined;
         const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         if (!exists(disk)) {
-            // A running or paused source's store is its helper's: the helper makes the fork's
-            // disk in the fork's folder. A stopped source's is made here.
-            const by_helper: ?Outcome = switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
-                .ok => null,
-                .err => |code| self.helperFailed(source, code),
-                .status, .keyed => failed,
-                .absent, .lost => switch (self.life(source)) {
-                    .gone => self.forkStopped(src, dst, @backingInt(e.checkpoint), fork),
-                    .alive, .unknown => Outcome.gave_up,
-                },
-            };
-            if (by_helper) |made| switch (made) {
+            const made = try self.forkDisk(client, src, dst, e);
+            switch (made) {
                 .ok => {},
                 .failed, .gave_up => return made,
-            };
+            }
         }
         recipes.machine.copy(&sys.real, src, dst) catch return failed;
         self.provideSsh(dst, src, null) catch return failed;
@@ -2981,6 +2994,45 @@ pub const HelperDriver = struct {
             error.Damaged, error.VersionNewer => return failed,
         }
         return .ok;
+    }
+
+    /// Makes the disk of fork `e` in its folder `dst`. The store of a source that runs or is paused is its
+    /// helper's, which makes the disk. That of a stopped one is opened here, with the source's lock, so
+    /// that no helper starts on it meanwhile. A stop may end the helper in the middle of the fork, and a
+    /// start come before the lock is taken: then the other way is taken.
+    fn forkDisk(self: *HelperDriver, client: *control.Client, src: [:0]const u8, dst: [:0]const u8, e: *const core.effects.ForkComputer) Stopping!Outcome {
+        const source: u64 = @backingInt(e.source);
+        const fork: u64 = @backingInt(e.fork);
+        for (0..fork_tries) |_| {
+            switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
+                .ok => return .ok,
+                .err => |code| return self.helperFailed(source, code),
+                .status, .keyed => return failed,
+                .absent, .lost => {},
+            }
+            // A helper that ends answers nobody, and holds its computer's lock a moment longer.
+            if (!try self.waitGone(source, self.config.cmd_timeout_ms)) return .gave_up;
+            self.locksToo(fork, source);
+            defer self.locksToo(fork, null);
+            const m = self.lockComputer(source);
+            defer self.unlockComputer(m);
+            switch (self.life(source)) {
+                .gone => return self.forkStopped(src, dst, @backingInt(e.checkpoint), fork),
+                .alive, .unknown => {},
+            }
+        }
+        return .gave_up;
+    }
+
+    /// Notes that the worker making `fork` takes the lock of `source` too, or with null that it let it go:
+    /// no other worker is sent to wait for it.
+    fn locksToo(self: *HelperDriver, fork: u64, source: ?u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (&self.serving) |*one| if (one.*) |*h| if (h.disk != null and h.locks[0] == fork) {
+            h.locks[1] = source;
+        };
+        self.lookAgain();
     }
 
     /// Makes the fork's disk from a checkpoint of a stopped source, scrubbed of login tokens, and
