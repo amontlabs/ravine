@@ -390,7 +390,7 @@ const Channel = struct {
 
         var read_fields: ReadFields = undefined;
         const json: ?[]const u8 = if (!whole or request.fields.content_encoding != null) null else if (self.chunked) self.content.items else self.wire.items;
-        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = read_fields.of(self.registry(), self.port, json), .overridden = overridden };
+        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = read_fields.of(self.registry(), self.port, if (request.fields.content_type) |t| t.of(head) else null, json), .overridden = overridden };
 
         const got = self.registry().serviceVerdict(self.port, call, &text);
         var f: Fact = factOf(call, &text, got.version, got.rule);
@@ -1118,15 +1118,15 @@ const ReadFields = struct {
     values: fields.Bufs,
     facts: [rules.rules_max]rules.FieldFact,
 
-    /// Reads the fields the rules in force on `port` name from the body `json`. A null `json`,
-    /// a body not read whole or not as it is, gives none of them.
-    fn of(r: *ReadFields, registry: *policy.Registry, port: u16, json: ?[]const u8) []const rules.FieldFact {
+    /// Reads the fields the rules in force on `port` name from the body `json`, whose head says it
+    /// is `content_type`. A null `json`, a body not read whole or not as it is, gives none of them.
+    fn of(r: *ReadFields, registry: *policy.Registry, port: u16, content_type: ?[]const u8, json: ?[]const u8) []const rules.FieldFact {
         var lens: [rules.rules_max]usize = undefined;
         const n = registry.serviceKeys(port, &r.key_store, &lens);
         var keys: [rules.rules_max][]const u8 = undefined;
         for (keys[0..n], r.key_store[0..n], lens[0..n]) |*k, *stored, len| k.* = stored[0..len];
         const facts = r.facts[0..n];
-        if (json) |body| fields.read(body, keys[0..n], facts, &r.values) else for (keys[0..n], facts) |k, *f| f.* = .{ .key = k, .read = .unclear };
+        if (json) |body| fields.readAs(content_type, body, keys[0..n], facts, &r.values) else for (keys[0..n], facts) |k, *f| f.* = .{ .key = k, .read = .unclear };
         return facts;
     }
 };
@@ -2184,6 +2184,25 @@ test "a call on a kept connection reaches a service that closed its idle side me
             try testing.expect(std.mem.find(u8, try b.lines(), "\"kind\":\"service-reconnected\"") != null);
         }
     }
+}
+
+test "a rule on a field is not passed by a form that reads as JSON" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", "{\"id\":\"status\",\"action\":\"allow\",\"host\":\"\",\"service\":PORT,\"method\":\"POST\",\"path_prefix\":\"/run\",\"field\":{\"key\":\"action\",\"op\":\"equals\",\"values\":[\"status\"]}}");
+    defer b.close();
+    const Call = struct {
+        fn of(comptime body: []const u8) []const u8 {
+            return std.fmt.comptimePrint("POST /run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, Call.of("{\"action\":\"status\",\"x\":\"&action=delete&y=\"}"), &buf)));
+    try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
+    // JSON sent as a form without meaning it, as `curl -d` does, goes on.
+    try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, Call.of("{\"action\":\"status\"}"), &buf)));
 }
 
 test "a call whose fact cannot be written is refused and never reaches the service" {
