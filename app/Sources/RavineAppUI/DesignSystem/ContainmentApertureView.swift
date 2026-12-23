@@ -317,7 +317,7 @@ final class ApertureNSView: NSView {
     }
 
     private func spinnerAngle(now: CFTimeInterval) -> Double {
-        guard motionAllowed else { return 0 }
+        guard motionAllowed, model?.turns == true else { return 0 }
         let period = ApertureRenderer.spinnerPeriod
         return now.truncatingRemainder(dividingBy: period) / period * 360
     }
@@ -325,7 +325,7 @@ final class ApertureNSView: NSView {
     /// Whether something moves in the next frame.
     private func needsMotion(now: CFTimeInterval) -> Bool {
         guard motionAllowed, let model, !model.isReceipt else { return false }
-        if model.lifecycle == .transitional { return true }
+        if model.turns { return true }
         if pulseStratum != nil, progress(since: pulseStart, over: DesignGeometry.Aperture.pulseSeconds, now: now) < 1 {
             return true
         }

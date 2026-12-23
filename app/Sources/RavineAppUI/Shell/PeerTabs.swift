@@ -58,7 +58,7 @@ struct ShellAperture: View {
     static func model(_ computer: FleetComputerSummary, waiting: Int?, in store: RavineStore) -> ApertureModel {
         ApertureModel(
             summary: computer, profile: store.feed(computer.id).aperture,
-            waiting: waiting ?? store.waitingByComputer[computer.id, default: 0])
+            waiting: waiting ?? store.waitingByComputer[computer.id, default: 0], connected: store.connectionState.isConnected)
     }
 
     var body: some View {

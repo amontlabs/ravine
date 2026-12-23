@@ -73,32 +73,34 @@ extension ApertureParticleItem {
 }
 
 extension ApertureModel {
-    /// The aperture of a computer as it is now. `waiting` counts what waits for the owner: the
-    /// requests it holds and its links.
-    init(computer: ComputerRow, profile: StratumProfile, waiting: Int) {
+    /// The aperture of a computer as it is now, or as it was last read while the app is not
+    /// `connected` to its engine. `waiting` counts what waits for the owner: the requests it holds and
+    /// its links.
+    init(computer: ComputerRow, profile: StratumProfile, waiting: Int, connected: Bool = true) {
         self.init(
             live: computer.id, name: computer.name, state: computer.state, stateWord: computer.stateWord, mode: computer.networkMode,
-            isWaiting: waiting > 0, profile: profile)
+            isWaiting: waiting > 0, profile: profile, connected: connected)
     }
 
     /// The same from the fleet's summary, for the lists of computers.
-    init(summary: FleetComputerSummary, profile: StratumProfile, waiting: Int) {
+    init(summary: FleetComputerSummary, profile: StratumProfile, waiting: Int, connected: Bool = true) {
         self.init(
             live: summary.id, name: summary.name, state: summary.state, stateWord: summary.stateWord, mode: summary.networkMode,
-            isWaiting: waiting > 0, profile: profile)
+            isWaiting: waiting > 0, profile: profile, connected: connected)
     }
 
     /// `StratumProfile.liveParticles` is stored newest-first; `ApertureRenderer` fades particles
     /// oldest-first so the newest sits at full contrast, hence the reversal here.
     private init(
         live id: UInt64, name: String, state: ComputerState, stateWord: String, mode: NetworkMode, isWaiting: Bool,
-        profile: StratumProfile
+        profile: StratumProfile, connected: Bool
     ) {
         self.init(
             computerId: id,
             computerName: name,
             lifecycle: ApertureLifecycle(state),
             boundaryMode: ApertureBoundaryMode(mode),
+            isConnected: connected,
             stateWord: stateWord,
             modelCount: profile.modelCount,
             toolCount: profile.toolCount,

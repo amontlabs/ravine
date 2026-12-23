@@ -362,6 +362,7 @@ private struct OverviewLaneRowView: View {
                     feed: store.feed(cid),
                     summary: summary,
                     waiting: lane.heldRequestCount + lane.waitingLinkCount,
+                    connected: store.connectionState.isConnected,
                     hovered: apertureHovered,
                     onJumpToLine: { seq in onJumpToLine(cid, seq) },
                     onFilterKind: { kind in onFilterKind(cid, kind) }
@@ -421,6 +422,7 @@ private struct OverviewLaneApertureCell: View {
     let feed: ComputerFeed
     let summary: FleetComputerSummary
     let waiting: Int
+    let connected: Bool
     let hovered: Bool
     let onJumpToLine: @MainActor (UInt64) -> Void
     let onFilterKind: @MainActor (ApertureParticleKind) -> Void
@@ -432,7 +434,7 @@ private struct OverviewLaneApertureCell: View {
             RoundedRectangle(cornerRadius: Metrics.Radius.apertureButton, style: .continuous)
                 .fill(hovered ? palette.e4 : .clear)
             ContainmentApertureView(
-                model: ApertureModel(summary: summary, profile: feed.aperture, waiting: waiting),
+                model: ApertureModel(summary: summary, profile: feed.aperture, waiting: waiting, connected: connected),
                 size: DesignGeometry.Aperture.overviewLaneSize,
                 pulseToken: feed.pulseToken,
                 pulseStratum: feed.pulseStratum,

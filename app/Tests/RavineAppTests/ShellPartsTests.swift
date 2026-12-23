@@ -201,6 +201,33 @@ import Testing
         await h.stop()
     }
 
+    /// A server goes out of reach while one of its computers starts: the last state read stays shown,
+    /// and no ring turns for work nobody follows. It turns again once the server answers.
+    @Test func aRingTurnsOnlyWhileTheAppFollowsItsComputer() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        await h.store.submitAnswered(.start(computer: c))
+        try await h.eventually("starting") { h.store.projection?.computer(c)?.state == .starting }
+        func rings() throws -> [Bool] {
+            let summary = try #require(h.store.fleetSummary.computers.first { $0.id == c })
+            let row = try #require(h.store.projection?.computer(c))
+            return [
+                ShellAperture.model(summary, waiting: nil, in: h.store).turns,
+                SpineAperture.model(store: h.store, computer: row, scope: .live).turns,
+            ]
+        }
+        #expect(try rings() == [true, true])
+        h.engine.crash()
+        try await h.eventually("out of reach") { h.disconnected }
+        #expect(h.store.projection?.computer(c)?.state == .starting)
+        #expect(try rings() == [false, false])
+        // Nor does its mark in the list of servers.
+        #expect(ComputerStatusMark.pulses(followed: true, reduceMotion: false))
+        #expect(!ComputerStatusMark.pulses(followed: false, reduceMotion: false))
+        await h.stop()
+    }
+
     /// Every place that offers a checkpoint offers it in the same states: the engine takes none of a
     /// computer it lost sight of.
     @Test func aCheckpointIsOfferedOnlyWhereOneCanBeTaken() {
