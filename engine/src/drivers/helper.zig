@@ -2077,7 +2077,11 @@ pub const HelperDriver = struct {
             if (s.missing) continue;
             switch (try self.askSecret(client, id, s, l.policy.epoch)) {
                 .ok => {},
-                .err, .status, .keyed, .absent, .lost => return self.stopOrGiveUp(client, dir, l, effect, pid),
+                .err, .status, .keyed, .absent, .lost => {
+                    var line: [256]u8 = undefined;
+                    helper_daemon.logLine(dir, std.fmt.bufPrint(&line, "ravine-engine: the secret {s} could not be handed to the computer, which is not started: detach it, or add it again\n", .{s.name.slice()}) catch "");
+                    return self.stopOrGiveUp(client, dir, l, effect, pid);
+                },
             }
         }
         switch (restart) {
@@ -2944,7 +2948,9 @@ pub const HelperDriver = struct {
         client.send(cmd) catch |err| {
             switch (err) {
                 error.SendFailed => self.markSilent(id),
-                error.Unreachable, error.WrongPeer, error.TooLong, error.BadText, error.Closed, error.RecvFailed, error.BadReply => {},
+                // No frame holds it: nothing was sent.
+                error.TooLong, error.BadText => return .{ .err = .failed },
+                error.Unreachable, error.WrongPeer, error.Closed, error.RecvFailed, error.BadReply => {},
             }
             return .lost;
         };

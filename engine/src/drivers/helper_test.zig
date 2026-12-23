@@ -2560,6 +2560,13 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try b.world.state.secrets.append(.{ .id = @fromBackingInt(10), .name = try api.SecretName.init("gone"), .hosts = .{} });
             try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(10), .computer = cid(1), .env_var = try api.EnvVar.init("GONE") }, .epoch = 3 } }));
             try testing.expect(!(try b.leaseOf(1)).attaches(10));
+            // One whose value no frame can hold, kept by an engine that took it, was not sent: it is
+            // refused, and leased to nothing.
+            try b.world.secret(11, "latin", "caf\xe9-pass", "api.anthropic.com");
+            const sent = f1.asked(.attach_secret);
+            try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(11), .computer = cid(1), .env_var = try api.EnvVar.init("LATIN") }, .epoch = 3 } }));
+            try testing.expectEqual(sent, f1.asked(.attach_secret));
+            try testing.expect(!(try b.leaseOf(1)).attaches(11));
             // Detached: out of the lease, and the helper told with its epoch.
             try testing.expectEqual(ok, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 4 } }));
             try testing.expect(!(try b.leaseOf(1)).attaches(9));
@@ -4249,6 +4256,25 @@ test "a secret its helper refused is not left in the lease, for the next engine 
     f.attach_reply = .{ .err = .{ .code = .refused } };
     try testing.expectEqual(failed, try b.run(attach));
     try testing.expect((try b.leaseOf(1)).attaches(9));
+}
+
+test "a start that fails for a secret its helper cannot be given says which one in helper.log" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    try b.world.secret(9, "latin", "caf\xe9-pass", "api.anthropic.com");
+    try b.world.attach(9, 1);
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 2, .policy_epoch = 1 } }));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    var log_buf: sys.PathBuf = undefined;
+    const text = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("ravine-engine: the secret latin could not be handed to the computer, which is not started: detach it, or add it again\n", text);
 }
 
 test "a setup and a fork that fail leave no folder, and one of another computer's is not theirs to remove" {
