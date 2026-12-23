@@ -5605,3 +5605,31 @@ test "no status is asked while a resume is out, and one is asked once it is answ
     try waitSeen(b.sink, &b.seen, isPaused);
     try testing.expectEqual(api.PauseCause.disk_full, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
 }
+
+test "a start given up once its helper holds the computer says when that helper is gone" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 4_000 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // A helper that takes its computer's lock and is still at its disk when its time is over.
+    var text_buf: [2 * sys.path_max + 256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\nexec /usr/bin/python3 -I -c 'import fcntl,time; h=open(\"{s}/{s}\",\"a\"); fcntl.flock(h, fcntl.LOCK_EX); time.sleep(60)'\n", .{ dir, lock_mod.file_name });
+    try writeTestFile(b.tmp.path(), "slow-helper", text, 0o700);
+    var bin_buf: sys.PathBuf = undefined;
+    b.driver.config.helper_bin = try b.tmp.sub(&bin_buf, "slow-helper");
+    b.computerRow(0).state = .starting;
+    b.computerRow(0).helper_gen = 1;
+    b.sink.setLive(&.{cid(1)});
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    // The core shows it so until it hears of the exit: nothing else would let it be started again.
+    b.computerRow(0).state = .not_observed;
+    try waitSeen(b.sink, &b.seen, struct {
+        fn gone(s: *const Seen) bool {
+            return s.exitOf(1) != null;
+        }
+    }.gone);
+    try testing.expectEqual(1, b.seen.exitOf(1).?);
+}
