@@ -1427,7 +1427,7 @@ public final class RavineStore {
 
     /// Reads a receipt as `readDiffUntilWhole` reads a diff, and `then`, what is shown beside it, after
     /// each answer: the lines the receipt waited for are in the record by then.
-    public func readReceiptUntilWhole(_ key: ReceiptKey, then: @MainActor (_ again: Bool) async -> Void) async {
+    public func readReceiptUntilWhole(_ key: ReceiptKey, then: @MainActor () async -> Void) async {
         await readUntilWhole(.receipt(key), then: then) { self.receiptDetailCache.peek(key)?.value?.waits ?? false }
     }
 
@@ -1441,18 +1441,17 @@ public final class RavineStore {
     }
 
     private func readUntilWhole(
-        _ key: ReadKey, then: @MainActor (_ again: Bool) async -> Void = { _ in }, waits: () -> Bool
+        _ key: ReadKey, then: @MainActor () async -> Void = {}, waits: () -> Bool
     ) async {
-        var wait = readAgain.first, again = false
+        var wait = readAgain.first
         let connection = epoch
         while !Task.isCancelled, connectionState.isLive, epoch == connection {
             await read(key)
-            await then(again)
+            await then()
             // A sign that the lines came could itself come before the answer does: only time is waited for.
             guard waits() else { return }
             do { try await Task.sleep(for: wait) } catch { return }
             wait = min(wait * 2, readAgain.most)
-            again = true
         }
     }
     @discardableResult public func loadExtensions() async -> Bool { await read(.extensions) }

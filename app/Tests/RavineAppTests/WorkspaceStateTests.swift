@@ -104,6 +104,23 @@ import Testing
         #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
     }
 
+    // MARK: Lines on their way
+
+    /// Lines can come to the record between its read and the receipt's: the receipt then waits for
+    /// nothing, and the record held lacks them. It is read on after each answer of the receipt.
+    @Test func theRecordIsReadOnAfterTheReceiptIsWhole() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        #expect(await h.store.loadRecords(computer: c))
+        let before = h.engine.locked { h.engine.readLog.count }
+        await WorkspaceScoping.readReceipt(.receipt(1), store: h.store, computer: c, span: ReceiptSpan(endingAt: 1))
+        let keys = h.engine.locked { h.engine.readLog.dropFirst(before).map(\.key) }
+        let receipt = try #require(keys.lastIndex { $0.hasPrefix("receipt") }), record = keys.lastIndex { $0.hasPrefix("record") }
+        #expect(record.map { $0 > receipt } == true, "\(keys)")
+        await h.stop()
+    }
+
     // MARK: Reads refused
 
     /// The engine hands out no text that might show a secret's value, as while the Keychain is locked:

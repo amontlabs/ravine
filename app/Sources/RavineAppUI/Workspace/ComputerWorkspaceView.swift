@@ -343,10 +343,7 @@ struct ComputerWorkspaceView: View {
         }
         .task(id: WorkspaceReload(id: receiptKey, store: store)) {
             guard case .receipt(let span) = scope, let receiptKey, store.connectionState.isLive else { return }
-            await store.readReceiptUntilWhole(receiptKey) { again in
-                if again { await WorkspaceScoping.readRecordsOfCutOn(store: store, computer: computerId, span: span) }
-                await WorkspaceScoping.loadRecordsOfCut(store: store, computer: computerId, span: span)
-            }
+            await WorkspaceScoping.readReceipt(receiptKey, store: store, computer: computerId, span: span)
         }
         .task(id: RecordFollow(
             computer: computerId, isLive: scope.isLive, connected: store.connectionState.isLive,
@@ -1132,6 +1129,15 @@ enum WorkspaceScoping {
               case .needsRecord(let c) = ReceiptCut.of(span: span, computer: computer, store: store),
               asked.insert(c).inserted {
             await store.loadRecords(computer: c)
+        }
+    }
+
+    /// Reads a receipt, and after it the records its lines are in: what the receipt no longer waits for
+    /// is then among the lines held.
+    static func readReceipt(_ key: ReceiptKey, store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
+        await store.readReceiptUntilWhole(key) {
+            await loadRecordsOfCut(store: store, computer: computer, span: span)
+            await readRecordsOfCutOn(store: store, computer: computer, span: span)
         }
     }
 
