@@ -2182,6 +2182,8 @@ pub const Observer = struct {
             for (tags, 0..) |tag, i| {
                 if (!self.geo.within(tag.fs_block, 1) or self.firstInodeOf(tag.fs_block) != null) continue;
                 if (self.directoryOf(tag.fs_block)) |dir| {
+                    // `dirsGone` said the names of one that lost its own, by its path.
+                    if (self.isMarked(dir, "removed")) continue;
                     self.dirBlock(seq, tag.fs_block, dir, way, &self.txn_had[i]);
                 } else switch (way) {
                     .goes => {},
@@ -4504,6 +4506,29 @@ test "a directory removed with all it holds in one commit tells each name in it"
     defer paths.deinit(testing.allocator);
     for (r.unlinked.items) |p| try paths.print(testing.allocator, "{s}\n", .{p});
     try testing.expectEqualStrings("/d/sub\n/d/kept\n/d/sub/f\n/d\n", paths.items);
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "a directory removed while a program is in it tells each name in it once" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeDir(r.disk, 12, 40, image.root_ino, image.root_block, "w");
+    try image.makeFile(r.disk, 14, 42, 40, "a", "x");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    try r.readNames(&obs);
+    // rm -rf /w: the directory keeps its block, its size and no name, and is not freed yet.
+    removeFile(r, 14, 40, "a");
+    image.removeEntry(r.logical, image.root_block, "w");
+    std.mem.writeInt(u16, image.inodeBytes(r.logical, 12)[26..28], 0, .little);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(12), 40, image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var paths: std.ArrayList(u8) = .empty;
+    defer paths.deinit(testing.allocator);
+    for (r.unlinked.items) |p| try paths.print(testing.allocator, "{s}\n", .{p});
+    try testing.expectEqualStrings("/w/a\n/w\n", paths.items);
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
 }
 

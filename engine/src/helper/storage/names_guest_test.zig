@@ -31,7 +31,8 @@ const dir_blocks = 6;
 const inos = image.inodes - image.first_ino;
 
 const Node = struct {
-    kind: enum { free, file, dir } = .free,
+    /// A directory `held` was removed while a program is in it: it has no name and holds none.
+    kind: enum { free, file, dir, held } = .free,
     gen: u32 = 0,
     links: u16 = 0,
     /// A directory's entries, by the block they lie in.
@@ -43,7 +44,7 @@ const Node = struct {
     fn isDir(n: *const Node) bool {
         return switch (n.kind) {
             .dir => true,
-            .free, .file => false,
+            .free, .file, .held => false,
         };
     }
 
@@ -147,7 +148,7 @@ const Guest = struct {
         switch (n.kind) {
             .free => image.clearInode(g.logical, ino),
             .file => image.writeInode(g.logical, ino, 0x81A4, g.gen, n.links, 0, 0, n.gen),
-            .dir => {
+            .dir, .held => {
                 const size = @as(u64, n.blocks) * bs;
                 if (n.blocks <= 4) {
                     image.writeInode(g.logical, ino, 0x41ED, size, n.links, blockOf(ino, 0), n.blocks, n.gen);
@@ -243,23 +244,35 @@ const Guest = struct {
                 g.nodes[e.ino].links -= 1;
                 if (g.nodes[e.ino].isDir() or g.nodes[e.ino].links == 0) try g.removeTree(e.ino) else try g.put(e.ino);
             }
-            for (0..dir_span) |i| {
-                const b = blockOf(ino, i);
-                if (i >= n.written and !(i == dir_span - 1 and n.written > 4)) continue;
-                _ = g.dirty.swapRemove(b);
-                try g.freed.put(gpa, b, {});
+            if (g.rand.uintLessThan(u8, 3) == 0) {
+                // Its blocks stay, emptied one name after the other.
+                for (&n.parts) |*x| x.clearRetainingCapacity();
+                n.kind = .held;
+                n.links = 0;
+                return g.put(ino);
             }
-            n.clear();
+            try g.freeBlocks(ino);
         }
         n.kind = .free;
         n.links = 0;
         try g.put(ino);
     }
 
+    fn freeBlocks(g: *Guest, ino: u32) !void {
+        const n = &g.nodes[ino];
+        for (0..dir_span) |i| {
+            const b = blockOf(ino, i);
+            if (i >= n.written and !(i == dir_span - 1 and n.written > 4)) continue;
+            _ = g.dirty.swapRemove(b);
+            try g.freed.put(gpa, b, {});
+        }
+        n.clear();
+    }
+
     fn change(g: *Guest) !void {
         const dir = g.aDir();
         const d = &g.nodes[dir];
-        switch (g.rand.uintLessThan(u8, 14)) {
+        switch (g.rand.uintLessThan(u8, 15)) {
             0...3 => if (g.pick(.free)) |ino| {
                 g.nodes[ino].kind = .file;
                 g.nodes[ino].gen = g.gen;
@@ -309,6 +322,12 @@ const Guest = struct {
                 _ = try g.dropEntry(dir, i);
                 try g.put(ino);
                 if (g.nodes[was].links == 0) try g.removeTree(was) else try g.put(was);
+            },
+            13 => if (g.pick(.held)) |ino| {
+                // The program leaves it.
+                try g.freeBlocks(ino);
+                g.nodes[ino].kind = .free;
+                try g.put(ino);
             },
             else => if (g.pick(.file)) |ino| try g.put(ino),
         }
