@@ -374,7 +374,7 @@ const SecretCopy = struct {
 
 const NameCopy = struct { id: u64, name: api.ComputerName };
 
-/// What a restore leaves its computer as.
+/// What a restore leaves its computer as, which is what it was.
 const Restart = enum { none, run, pause };
 
 /// What a job copied out of the engine's state when it was issued.
@@ -436,6 +436,9 @@ const Turn = struct {
     /// The holder's place in the effect's list; null for a whole job.
     holder: ?usize = null,
 };
+
+/// A checkpoint and its computer; a computer of 0 is a free place.
+const Save = struct { computer: u64 = 0, checkpoint: u64 = 0 };
 
 /// What a turn may wait on, which is what the workers are shared out by (`mayTake`).
 const Holds = struct {
@@ -603,6 +606,9 @@ pub const HelperDriver = struct {
     /// Computers whose helper let something asked of it time out, and has answered nothing since; 0
     /// is a free place. Unlike `Watched.silent`, it stays while a stop has the helper unwatched.
     doubted: [core.limits.computers]u64 = @splat(0),
+    /// The last checkpoint this driver took of each computer. A restore of a computer that runs is
+    /// gone on with only from a save it took itself (`tookSave`).
+    saves: [core.limits.computers]Save = @splat(.{}),
     sink: ?*Sink = null,
     stopping: std.atomic.Value(bool) = .init(false),
     workers: [workers_max]?std.Thread = @splat(null),
@@ -891,8 +897,8 @@ pub const HelperDriver = struct {
 
     /// Takes the engine's view, or lets it go with null. With a view, every computer the engine
     /// holds as running or paused is watched, so that a helper that ended while no engine ran is
-    /// seen gone. So is one being restored whose save is not taken: a save that fails leaves it
-    /// running under the helper it has.
+    /// seen gone. So is one being restored whose swap has not begun: a restore that ends before it
+    /// leaves the computer running under the helper it has.
     /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
     /// marked stale, which stops it. A mark of a computer the engine no longer holds is let go.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
@@ -904,7 +910,7 @@ pub const HelperDriver = struct {
         for (st.computers.constSlice()) |*row| {
             const adopt = switch (row.state) {
                 .running, .paused, .pausing, .resuming, .not_observed => true,
-                .restoring => savesFirst(st, row.id),
+                .restoring => self.keepsHelper(st, row.id),
                 .setting_up, .stopped, .starting, .stopping, .dropping => false,
             };
             if (!adopt) continue;
@@ -1066,8 +1072,15 @@ pub const HelperDriver = struct {
         };
     }
 
-    /// Lets go of computer `id`'s mark: the computer is gone.
-    fn forgetStale(self: *HelperDriver, id: u64) void {
+    /// Lets go of computer `id`'s mark and of its save: the computer is gone.
+    fn forgetComputer(self: *HelperDriver, id: u64) void {
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            for (&self.saves) |*one| if (one.computer == id) {
+                one.* = .{};
+            };
+        }
         self.stale_mutex.lock();
         defer self.stale_mutex.unlock();
         if (self.staleOf(id)) |st| st.* = .{};
@@ -1154,7 +1167,10 @@ pub const HelperDriver = struct {
         };
         switch (row.effect) {
             .create_checkpoint => {
-                if (self.view) |v| job.snap.restores_to = targetOf(v.state(), row.op);
+                if (self.view) |v| {
+                    job.snap.restores_to = targetOf(v.state(), row.op);
+                    job.snap.restart = restartOf(v.state(), row.op);
+                }
                 return job;
             },
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .open_link, .answer_ask => return job,
@@ -1343,6 +1359,26 @@ pub const HelperDriver = struct {
         self.doubted[free] = id;
     }
 
+    /// Notes that this driver took `save`.
+    fn noteSave(self: *HelperDriver, save: Save) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const at = for (&self.saves) |*one| {
+            if (one.computer == save.computer) break one;
+        } else for (&self.saves) |*one| {
+            if (one.computer == 0) break one;
+        } else return;
+        at.* = save;
+    }
+
+    /// Whether this driver took `save` itself, and no engine before it.
+    fn tookSave(self: *HelperDriver, save: Save) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (&self.saves) |*one| if (one.computer == save.computer) return one.checkpoint == save.checkpoint;
+        return false;
+    }
+
     /// Notes that computer `id`'s helper answered, or is gone.
     fn trust(self: *HelperDriver, id: u64) void {
         self.mutex.lock();
@@ -1470,7 +1506,14 @@ pub const HelperDriver = struct {
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
             // With no holder there is nothing to wipe it from.
             .delete_secret => |*e| if (turn.holder) |i| self.wipeHolder(client, @backingInt(e.holders.constSlice()[i]), @backingInt(e.secret)) else .ok,
-            .create_checkpoint => |e| forTrigger(e.trigger, try self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint), job.snap.restores_to)),
+            .create_checkpoint => |e| {
+                const outcome = try self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint), &job.snap);
+                switch (outcome) {
+                    .ok => self.noteSave(.{ .computer = @backingInt(e.computer), .checkpoint = @backingInt(e.checkpoint) }),
+                    .failed, .gave_up => {},
+                }
+                return forTrigger(e.trigger, outcome);
+            },
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
             .fork_computer => |*e| self.forkComputer(client, job, e),
             .open_link => |*e| self.openLink(e),
@@ -1905,7 +1948,7 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         removeTree(self.gpa, dir, 4) catch return failed;
-        self.forgetStale(id);
+        self.forgetComputer(id);
         var sock_buf: [socket.path_len_max + 1]u8 = undefined;
         if (control.socketPath(&sock_buf, self.config.data_dir, id)) |p| {
             sys.unlink(p) catch return failed;
@@ -2472,14 +2515,21 @@ pub const HelperDriver = struct {
 
     // --- checkpoints, restores and forks
 
-    /// Takes checkpoint `checkpoint_id`; `restores_to` is the checkpoint that the restore it is
-    /// taken for goes back to, if it is taken for one. What the computer's folder says cannot be
-    /// is refused before anything is asked of the helper or changed.
-    fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64, restores_to: ?u64) Stopping!Outcome {
+    /// Takes checkpoint `checkpoint_id`; `snap` says which one the restore it is taken for goes back
+    /// to, if it is taken for one. What the computer's folder says cannot be is refused before
+    /// anything is asked of the helper or changed.
+    fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64, snap: *const Snapshot) Stopping!Outcome {
         if (self.heldIn(id)) |*held| {
-            if (restores_to) |target| if (cannotRestore(held, target)) |why| return .{ .failed = why };
-            // One taken before a restart is asked for again: the same request, the same answer.
-            if (std.mem.indexOfScalar(u64, held.deltaIds(), checkpoint_id) == null and held.delta_count >= storage.chain.deltas_max) return .{ .failed = .checkpoints_full };
+            if (snap.restores_to) |target| if (cannotRestore(held, target)) |why| return .{ .failed = why };
+            if (std.mem.indexOfScalar(u64, held.deltaIds(), checkpoint_id) != null) {
+                // Taken before a restart, and asked for again: the same request, the same answer. But
+                // the save of a restore is of the disk the swap puts away, and a computer that ran
+                // may have worked on since, with no engine there.
+                switch (snap.restart) {
+                    .run => return failed,
+                    .none, .pause => {},
+                }
+            } else if (held.delta_count >= storage.chain.deltas_max) return .{ .failed = .checkpoints_full };
         }
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
@@ -2564,9 +2614,15 @@ pub const HelperDriver = struct {
         defer self.unlockComputer(m);
         const ended = self.helperOf(id, job);
         // One that cannot be is refused with the computer left as it is, unless this effect began
-        // its swap before a restart.
+        // its swap before a restart. So is one whose save an engine before this one took of a
+        // computer that ran: it may have worked on since, and that work is in no checkpoint. From the
+        // swap's beginning on, and in a computer that did not run, nothing writes.
         if (!self.beganSwap(id, @backingInt(job.row.id), @backingInt(e.save))) {
             if (self.heldIn(id)) |*held| if (cannotRestore(held, @backingInt(e.checkpoint))) |why| return .{ .failed = why };
+            switch (job.snap.restart) {
+                .run => if (!self.tookSave(.{ .computer = id, .checkpoint = @backingInt(e.save) })) return failed,
+                .none, .pause => {},
+            }
         }
         const outcome = try self.restoreLocked(client, job, e);
         // Its helper was stopped first, whatever failed after: its disk did not change.
@@ -2575,6 +2631,20 @@ pub const HelperDriver = struct {
             .ok, .gave_up => {},
         }
         return outcome;
+    }
+
+    /// Whether computer `id`, which is being restored, is still under the helper it had before, or was
+    /// as that helper went: its swap has not begun.
+    fn keepsHelper(self: *const HelperDriver, st: *const core.State, id: core.ids.ComputerId) bool {
+        for (st.operations.constSlice()) |*o| switch (o.work) {
+            .restore => |w| if (w.computer == id) return switch (w.before) {
+                .running, .paused => !w.save.taken or !self.beganSwap(@backingInt(id), @backingInt(o.effect), @backingInt(w.save.checkpoint)),
+                .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => false,
+            },
+            .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
+            .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+        };
+        return false;
     }
 
     /// Whether the restore `effect`, whose save is `save`, began to swap the disk of computer `id`,
@@ -4410,19 +4480,6 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => .none,
     };
     return .none;
-}
-
-/// Whether computer `id`, being restored, still has the helper it had before: its save is not taken.
-fn savesFirst(st: *const core.State, id: core.ids.ComputerId) bool {
-    for (st.operations.constSlice()) |*o| switch (o.work) {
-        .restore => |w| if (w.computer == id and !w.save.taken) return switch (w.before) {
-            .running, .paused => true,
-            .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => false,
-        },
-        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
-        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
-    };
-    return false;
 }
 
 /// The checkpoint the restore `op` goes back to, or null when `op` is none.
