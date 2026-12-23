@@ -753,7 +753,7 @@ test "a file made after a moment whose mark found no room, and dropped before th
     const arena = arena_state.allocator();
     const main = try b.startMain();
     const create: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } };
-    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 50, .entries_max = 8, .moments = true });
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 50, .entries_max = 8, .disk_scale = 1, .moments = true });
     defer link.destroy();
     link.diskAt(0);
     try link.start();
@@ -1076,7 +1076,7 @@ const History = struct {
     /// The helper of a start: heard at once, or only later, as when the engine is away.
     fn launch(h: *History) !void {
         // Room for few lines, so that a held link fills it.
-        h.link = try rec.Link.create(gpa, h.b.tmp.path(), h.computer, .{ .retry_ms = 5, .heartbeat_ms = 20, .entries_max = 12, .moments = true });
+        h.link = try rec.Link.create(gpa, h.b.tmp.path(), h.computer, .{ .retry_ms = 5, .heartbeat_ms = 20, .entries_max = 12, .disk_scale = 1, .moments = true });
         h.heard = false;
         h.started_at = h.taken;
         h.link.?.diskAt(h.newest);
@@ -1392,7 +1392,7 @@ const Paper = struct {
 
     fn start(p: *Paper) !void {
         try p.write(by_engine, "computer_state", "\"computer_id\":1,\"state\":\"running\"", .{});
-        const link = try rec.Link.create(gpa, "/nowhere-ravine-test", 1, .{ .bytes_max = 16 * 1024, .entries_max = 16, .boundary_scale = 1, .moments = true, .moment_wait_ms = std.math.maxInt(u32), .planted = p.planted });
+        const link = try rec.Link.create(gpa, "/nowhere-ravine-test", 1, .{ .bytes_max = 16 * 1024, .entries_max = 16, .disk_scale = 1, .boundary_scale = 1, .moments = true, .moment_wait_ms = std.math.maxInt(u32), .planted = p.planted });
         p.link = link;
         p.heard = false;
         link.diskAt(p.on_disk);

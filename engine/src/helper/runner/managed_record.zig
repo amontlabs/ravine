@@ -18,8 +18,9 @@
 //! recorder writes an exact gap for it (`record-under-a-flood`): no line is lost unsaid, and none
 //! already kept is pushed out for a newer one. A quarter of each ring is kept for the lines a
 //! flood of others must not crowd out (`Class.kept`): the boundary's decisions, its model traffic
-//! and the requests it routed to a reading map, the disk tap's gaps, and the kernel's process lifecycle, which the runs are built from. The
-//! boundary, whose decisions they are, has the largest ring.
+//! and the requests it routed to a reading map, the disk tap's gaps, and the kernel's process
+//! lifecycle, which the runs are built from. The boundary, whose decisions they are, and the disk
+//! tap, which may be told of thousands of files at once, have the largest rings.
 //!
 //! The link (`Link`) runs on a thread of its own. It says hello for each source, sends the lines
 //! from the number after the last the recorder holds, forgets what it acknowledges, sends the last
@@ -461,10 +462,12 @@ const Out = struct {
 
 pub const Options = struct {
     /// The bytes and lines each source keeps until the recorder holds them; the boundary's
-    /// decisions have room of their own, four times as large.
+    /// decisions have room of their own, four times as large, and so has the disk tap: one write of
+    /// the guest's may hold the changes of thousands of files, told with no time to send any.
     bytes_max: usize = 1 << 20,
     entries_max: usize = 4096,
     boundary_scale: usize = 4,
+    disk_scale: usize = 4,
     /// How long a source with nothing new waits before it says its last number again.
     heartbeat_ms: u32 = 10_000,
     /// How long the link waits before it tries the recorder again.
@@ -636,7 +639,8 @@ pub const Link = struct {
         for (&l.streams, 0..) |*s, i| {
             const scale: usize = switch (streamAt(i)) {
                 .boundary => opts.boundary_scale,
-                .disk_tap, .kernel_ring, .program_account => 1,
+                .disk_tap => opts.disk_scale,
+                .kernel_ring, .program_account => 1,
             };
             s.* = try Numbered.init(gpa, scale * opts.bytes_max, scale * opts.entries_max);
             made += 1;
@@ -2593,7 +2597,7 @@ test "a file fact names its path, or its inode, and a gap its reason" {
 }
 
 test "the mark of a moment goes in before the first line after it, once; with no room it takes no number, and comes late" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 8, .moments = true });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 8, .disk_scale = 1, .moments = true });
     defer link.destroy();
     const s = &link.streams[indexOf(.disk_tap)];
     const fact: observer.Event = .{ .fact = .{ .commit = 9, .fact = .{ .op = .write, .file = .{ .dev = 1, .ino = 40, .gen = 2 }, .size = 1 }, .checksum_unchecked = false } };
@@ -2812,6 +2816,21 @@ test "more checkpoints than the link keeps the moments of, taken while one repor
     link.readsRings(null);
 }
 
+test "nine thousand files made at once, told in one write with no time to send any, are all in the record" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .moments = true });
+    defer link.destroy();
+    link.diskAt(1);
+    // Their folder too, and what the observer could not see in between: 9,615 lines in all.
+    for (0..9_615) |i| {
+        if (i % 16 == 15) {
+            _ = link.diskEvent(.{ .gap = .{ .reason = .table_full, .block = i } }, null);
+        } else _ = link.diskEvent(.{ .fact = .{ .commit = 9, .fact = .{ .op = .create, .file = .{ .dev = 1, .ino = 1_000_000 + i, .gen = 2 }, .size = 4096, .mode = 0o100644 }, .checksum_unchecked = false } }, null);
+    }
+    const tap = link.snapshot(.disk_tap);
+    try testing.expectEqual(@as(u64, 0), tap.dropped);
+    try testing.expectEqual(@as(usize, 9_616), tap.len);
+}
+
 test "a line as long as a source gives still names its checkpoint, and is kept" {
     const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .moments = true });
     defer link.destroy();
@@ -2876,7 +2895,7 @@ test "a flood of ordinary lines leaves the room kept for the lines that must not
 }
 
 test "a flood of the kernel's file reports never crowds out a process's life, and the boundary's decisions keep their room" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64, .disk_scale = 1 });
     defer link.destroy();
     const tap = link.kernelTap();
     var r: ring_drain.Record = .{ .ring = .file, .seq = 0, .kind = .write, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 5, .gen = 1, .tid = 3, .dev = 1, .aux32 = 0, .aux = 0, .text = "", .text_whole = true, .passed_over_before = 0 };
@@ -2899,7 +2918,7 @@ test "a flood of the kernel's file reports never crowds out a process's life, an
 }
 
 test "a request the boundary routed to a reading map keeps its room after a flood of other lines; one it did not route does not" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64, .disk_scale = 1 });
     defer link.destroy();
     const hook = link.boundaryHook();
     for (0..400) |_| hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"x\",\"kind\":\"lookup\",\"name\":\"a.example\",\"type\":1,\"answer\":\"allowed\"}");
@@ -3094,7 +3113,7 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
 }
 
 test "events of the disk left out of a transaction take as many numbers, with no line" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64, .disk_scale = 1 });
     defer link.destroy();
     const s = &link.streams[indexOf(.disk_tap)];
     _ = link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 3 } }, null);

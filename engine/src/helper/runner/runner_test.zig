@@ -576,7 +576,7 @@ fn options(w: *const World, generation: u64) managed.Options {
         .pty = false,
         .lock_poll_ms = 5,
         .tick_ms = 10,
-        .record = .{ .bytes_max = 16 * 1024, .entries_max = 64, .boundary_scale = 1 },
+        .record = .{ .bytes_max = 16 * 1024, .entries_max = 64, .disk_scale = 1, .boundary_scale = 1 },
     };
 }
 
