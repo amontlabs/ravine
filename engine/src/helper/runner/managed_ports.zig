@@ -835,8 +835,10 @@ const Forward = struct {
             break;
         }
         _ = c.shutdown(mac, c.SHUT.WR);
-        // The rest of a body the program answered without reading.
-        if ((up.left orelse 0) > 0) drain(mac);
+        // The rest of a body the program answered without reading. A browser sends all of it before it
+        // looks at the answer, however much that is.
+        const left = up.left orelse 0;
+        if (left > 0) drain(mac, .{ .bytes = left, .ms = up.send_ms, .quiet_ms = linger_quiet_ms });
     }
 
     /// The first head of a preview's connection that may be served: of a keyed preview, one that
@@ -1372,28 +1374,34 @@ fn respond(fd: Fd, taken: usize, status: []const u8) void {
         error.SendFailed => return,
     };
     _ = c.shutdown(fd, c.SHUT.WR);
-    drain(fd);
+    drain(fd, refused_rest);
 }
 
-/// Reads and drops for a moment what a client goes on sending after an answer that did not wait for
-/// it: closed with it unread, the socket would be reset and the answer lost.
-fn drain(fd: Fd) void {
-    var rest: [4096]u8 = undefined;
-    var left: usize = drain_max;
-    const deadline = nowMs() + drain_ms;
+/// How much of a client's rest is read, how long in all, and how long the client may say nothing.
+const Rest = struct { bytes: usize, ms: u64, quiet_ms: u64 };
+
+/// The rest of a request a forward or a preview refuses by itself.
+const refused_rest: Rest = .{ .bytes = 1024 * 1024, .ms = 1000, .quiet_ms = 1000 };
+
+/// How long a client that sends the rest of a body its program answered may pause.
+const linger_quiet_ms = 5_000;
+
+/// Reads and drops what a client goes on sending after an answer that did not wait for it: closed with
+/// it unread, the socket would be reset and the answer lost.
+fn drain(fd: Fd, rest: Rest) void {
+    var buf: [16 * 1024]u8 = undefined;
+    var left = rest.bytes;
+    const deadline = nowMs() + rest.ms;
     while (left > 0) {
         const now = nowMs();
         if (now >= deadline) break;
-        if (!(io.socket.pollReadable(fd, @intCast(deadline - now)) catch false)) break;
-        const rc = c.recv(fd, &rest, @min(rest.len, left), 0);
-        if (rc <= 0) break;
-        left -= @intCast(rc);
+        if (!(io.socket.pollReadable(fd, @intCast(@min(deadline - now, rest.quiet_ms))) catch false)) break;
+        const got = io.socket.recvSome(fd, buf[0..@min(buf.len, left)]) catch break;
+        const n = got orelse continue;
+        if (n == 0) break;
+        left -= n;
     }
 }
-
-/// How long, and how much, a refused client's rest is read before its connection closes.
-const drain_ms = 1000;
-const drain_max = 1024 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Sockets
@@ -3514,7 +3522,7 @@ const Ends = struct {
     send_ms: u32 = send_timeout_ms,
 
     /// As `make`, the client on TCP as a real one is: what its own side holds comes before its end.
-    fn makeTcp() !Ends {
+    fn makeTcp() anyerror!Ends {
         const client = try tcpPair();
         var b: [2]Fd = undefined;
         if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &b) != 0) return error.SocketPairFailed;
@@ -3522,7 +3530,7 @@ const Ends = struct {
         return .{ .client = client[0], .mac = client[1], .guest = b[0], .server = b[1] };
     }
 
-    fn make() !Ends {
+    fn make() anyerror!Ends {
         var a: [2]Fd = undefined;
         var b: [2]Fd = undefined;
         if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &a) != 0) return error.SocketPairFailed;
@@ -3879,7 +3887,10 @@ test "a program is told at once when its client leaves in the middle of an uploa
 }
 
 test "a program that ends in the middle of an upload has its whole reply passed on, to a client that sends all before it reads" {
-    const body_len = 4 << 20;
+    // Much more than any socket holds, as a browser uploads it. On TCP, as a browser's connection is, and
+    // on a pair whose client's side holds less than the reply on macOS: it waits while the client still
+    // sends.
+    const body_len = 24 << 20;
     const reply_len = 12 * 1024;
     const Server = struct {
         fn run(fd: Fd) void {
@@ -3891,22 +3902,24 @@ test "a program that ends in the middle of an upload has its whole reply passed 
             Ends.write(fd, &part);
         }
     };
-    const e = try Ends.make();
-    defer sys.close(e.client);
-    const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 5000 });
-    defer relay.join();
-    const server = try std.Thread.spawn(.{}, Server.run, .{e.server});
-    defer server.join();
     const body = try testing.allocator.alloc(u8, body_len);
     defer testing.allocator.free(body);
     @memset(body, 'b');
-    io.socket.setTimeouts(e.client, 5000);
-    // More of the reply than the client's side holds waits while the client still sends.
-    try sendAll(e.client, body);
-    const want = "HTTP/1.1 200 OK\r\nContent-Length: 12288\r\nConnection: close\r\n\r\n";
-    var got: [want.len + reply_len + 1]u8 = undefined;
-    try testing.expectEqual(want.len + reply_len, try recvToEnd(e.client, &got));
-    try testing.expectEqualStrings(want, got[0..want.len]);
+    for ([_]*const fn () anyerror!Ends{ Ends.makeTcp, Ends.make }, 0..) |make, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const e = try make();
+        const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 5000 });
+        defer relay.join();
+        const server = try std.Thread.spawn(.{}, Server.run, .{e.server});
+        defer server.join();
+        defer sys.close(e.client);
+        io.socket.setTimeouts(e.client, 5000);
+        try sendAll(e.client, body);
+        const want = "HTTP/1.1 200 OK\r\nContent-Length: 12288\r\nConnection: close\r\n\r\n";
+        var got: [want.len + reply_len + 1]u8 = undefined;
+        try testing.expectEqual(want.len + reply_len, try recvToEnd(e.client, &got));
+        try testing.expectEqualStrings(want, got[0..want.len]);
+    }
 }
 
 test "a client that leaves in its upload to a program that neither reads nor closes is heard at once when all it sent is here, else at the idle limit" {
