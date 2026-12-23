@@ -5,7 +5,7 @@ description: Discover and query Ravine documentation via llms.txt, Markdown nego
 
 # Using Docs with Agents
 
-These docs are built with Vocs v2 so coding agents and LLM clients can discover, fetch and search pages without scraping HTML.
+These docs are built with Vocs v2 so coding agents and LLM clients can read exact product capabilities, walkthrough steps, CLI flags and the full backlog without scraping HTML.
 
 ## Machine-readable endpoints
 
@@ -13,22 +13,22 @@ These docs are built with Vocs v2 so coding agents and LLM clients can discover,
 | --- | --- |
 | `/llms.txt` | Structured Markdown index of every documentation page |
 | `/llms-full.txt` | Full documentation concatenated as clean Markdown |
-| `/<path>.md` | Raw Markdown twin for any page (for example, `/getting-started.md` or `/reference/cli.md`) |
+| `/<path>.md` | Raw Markdown twin for any page (for example `/try-it-now.md`, `/roadmap.md` or `/backlog.md`) |
 | `/api/mcp` | Model Context Protocol (MCP) server exposing `list_pages`, `read_page` and `search_docs` |
 
-Every HTML page also includes `<link rel="alternate" type="text/markdown" href="...">` pointing to its Markdown twin.
+Every HTML page also advertises `<link rel="alternate" type="text/markdown" href="...">` pointing to its Markdown twin.
 
 ## HTTP content negotiation
 
-Agents requesting any documentation URL with `Accept: text/markdown` or `Accept: text/plain` receive the Markdown output directly instead of HTML:
+Request any page with `Accept: text/markdown` or `Accept: text/plain` to fetch raw Markdown directly:
 
 ```sh
-curl -H "Accept: text/markdown" https://docs.ravine.sh/primitives/outside-record
+curl -H "Accept: text/markdown" https://docs.ravine.sh/roadmap
 ```
 
 ## Connecting via MCP
 
-Point any MCP-compatible client (such as Claude Code or Cursor) at the streamable HTTP endpoint `/api/mcp`:
+Point any MCP client at `/api/mcp`:
 
 ```json
 {
@@ -42,12 +42,12 @@ Point any MCP-compatible client (such as Claude Code or Cursor) at the streamabl
 
 Available MCP tools:
 
-- `list_pages` — returns every page path in the documentation
-- `read_page` — fetches the Markdown content of a given `pagePath`
-- `search_docs` — searches documentation pages for a query string
+- `list_pages`: Returns every page path in the documentation.
+- `read_page`: Fetches the Markdown content of a given `pagePath`.
+- `search_docs`: Searches documentation pages for a query string.
 
 ## Prompt example
 
-:::prompt[Summarize Ravine's boundary model]
-Read `/llms.txt`, then inspect `/primitives/outside-record.md` and `/primitives/rules-and-secrets.md`. Summarize what Ravine observes from outside the VM, what remains unverified, and how off-computer secrets work.
+:::prompt[Check Ravine product state and MVP gaps]
+Read `/llms.txt`, then inspect `/roadmap.md`, `/try-it-now.md` and `/backlog.md`. Summarize what works on Apple Silicon today, what blocks smooth daily use, and which features are still undecided.
 :::

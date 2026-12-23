@@ -1,0 +1,44 @@
+---
+title: How It Works Under the Hood
+description: Technical architecture of Ravine's Zig engine, per-computer helper, Linux VM stack, boundary enforcement and verification suites.
+---
+
+# How It Works Under the Hood
+
+This page holds the technical plumbing that powers the features described in **The Product**. You do not need to read this page to use or manage Ravine; it is here for contributors, security reviewers and anyone curious how the boundary is enforced.
+
+## Host process architecture
+
+Every boundary control runs outside the guest virtual machine across separated host processes:
+
+1. **Core engine (`ravine-engine`):** A single-threaded Zig daemon that owns the state machine, append-only recorder, extensions registry and authenticated client API (protocol `9`) spoken by `Ravine.app` and `ravine`. Its pure state machine (`engine/src/core/`) performs zero I/O, keeps drivers, clock and RNG behind interfaces, and excludes secret values from core inputs at compile time (`SecretMeta`).
+2. **Per-computer helper (`ravine-helper`) and network proxy (`gvproxy`):** One separate helper process per running computer, which spawns its own `gvproxy` child process for guest networking. The helper owns the virtual machine, virtual disk interception, TLS inspection for read hosts and attached secrets. If a helper crashes, only that computer stops; `ravine-engine` and other computers keep running.
+
+## Linux virtual machine and boundary stack
+
+On Apple Silicon Macs (and `x86_64` Linux KVM servers), each computer uses three pinned runtime components staged from [`vm/`](https://github.com/amontlabs/ravine/blob/main/vm/README.md):
+
+- **Hypervisor & VM runtime (`libkrun`):** Boots a patched Linux 6.12 guest kernel (`Image` on arm64, `vmlinux` on x86_64) against a whole-disk ext4 Ubuntu 26.04 LTS image (`disk.raw`). No host directory is shared into the guest.
+- **Userspace network stack (`gvproxy`):** Runs as a child process of `ravine-helper` (`-sealed` / `-closed` modes) with loopback DNS, PROXY v2 handoff, monotonic policy epochs and live connection cutting when rules tighten or modes switch.
+- **Outside disk tap (`ext4` / `jbd2`):** Parses virtual disk writes from outside the guest to emit outside `file_change` facts without trusting guest code, alongside copy-before-write disk checkpoints and forks.
+- **Wire reading maps (`.rvn`):** Declarative extensions compile loop-free, fixed-memory protocol decoders that run inside `ravine-helper` to extract structured model and tool call facts on read hosts.
+- **Kernel report ring & guest `probe`:** Process launches and live guest file/socket mutations stream out of Ravine's patched guest kernel ring (`daemon/ring_drain.zig`), alongside guest-reported listening ports from `probe`. Every line from inside the guest is tagged `UNVERIFIED REPORT` and never promoted to a fact.
+
+## Fail-closed defaults
+
+- Certificate verification errors, malformed protocol frames or timed-out held asks fail closed (request denied).
+- If the host disk fills up, Ravine pauses the computer with existing checkpoints intact.
+- Copy-in imports, SSH proxy forwarding (`ravine proxy`) and Preview windows restrict environment variables, host paths and browser storage by default.
+
+## Verification and testing
+
+Ravine verifies its engine and boundaries through four layers:
+
+- **Deterministic fault simulators (`engine/sim/`):** Six simulator runs built from five Zig programs (`sim`, `sim-tiny` using small-limit profiles, `loop-sim`, `matcher-sim`, `storage-sim` and `helper-sim`) drive the real core, event loop, recorder, storage, report-to-fact matcher and helper across crashes, out-of-memory conditions, full disks, dropped facts, lying guest reports and event floods.
+- **Fuzzing and hostile tests:** Boundary and storage parsers are fuzzed (`engine/src/helper/boundary/fuzz_test.zig`, `engine/src/helper/storage/*fuzz_test.zig`), engine-side parsers are fuzzed (`engine/test/fuzz_test.zig`), and `engine/test/auth_hostile.zig` attacks engine authentication and secret leakage directly.
+- **Real-VM acceptance tests (`engine/test/acceptance/`):** Boot real Linux VMs to test SSH, boundary rules, placeholder swap, outside disk/network recording and receipts.
+- **Upfront TLA+ models (`tools/tla/tlc`):** Multi-process protocols and crash recovery paths are model-checked before implementation, with dated `.tla`/`.cfg` evidence kept in `research/` and permanent invariants enforced in Zig.
+
+## Licensing
+
+Ravine is licensed under Apache-2.0 (`LICENSE`), except the Linux kernel patch stack under `vm/kernel/` which is `GPL-2.0-only`. Contributions use Developer Certificate of Origin sign-off (`git commit -s`).

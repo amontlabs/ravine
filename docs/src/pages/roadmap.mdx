@@ -1,0 +1,63 @@
+---
+title: Roadmap
+description: Current daily MVP focus, observed gaps blocking everyday use, product-area status, and what is proposed next.
+---
+
+# Roadmap
+
+This page gives you the high-level picture of where Ravine stands and what we propose working on next. For every single feature tracked in `plan/` (built, taken and undecided), see the [Full Feature Backlog](/backlog).
+
+The intended product vision lives in [`plan/PRODUCT.md`](https://github.com/amontlabs/ravine/blob/main/plan/PRODUCT.md).
+
+## Current focus: one smooth daily MVP
+
+> On my Mac, my agents live and work inside an isolated Linux computer with approvals off. I control their network access and credentials (including GitHub) from outside, inspect what happened, rewind or fork when needed, and push branches or open PRs directly from the computer.
+
+All expansion outside this loop (remote servers, executable extensions, new recipes and optimization work) stays paused until this local daily loop works cleanly without manual workarounds.
+
+## Product areas at a glance
+
+| Product area | What it covers | Status today |
+| --- | --- | --- |
+| [Computers](/product/computers) | Create, start, pause, stop, drop and SSH into isolated Linux computers on your Mac | Works today (Drop is permanent; bare Ubuntu setup is manual) |
+| [Code, Ports & Preview](/product/code-and-ports) | Clone or copy repos in, push branches (host-held token or `gh auth login`) and open PRs (`gh auth login` or browser), forward ports, preview web apps in an isolated window, expose a Mac service | Works today |
+| [Network Rules & Asks](/product/network-and-rules) | Closed/Limited/Open modes, host allow/read controls, allow/hold/deny rules, live asks | Works today (host/tool rules are CLI or extension only) |
+| [Secrets & Sign-in](/product/secrets-and-signin) | Host-held API keys swapped outside the computer, plus Mac browser OAuth sign-in | Works, rough (OAuth logins can break on restore and are scrubbed on fork) |
+| [Checkpoints, Restore & Forks](/product/checkpoints-and-forks) | Whole-disk checkpoints, diff list, restore and parallel forks | Works, rough (no automatic periodic checkpoints or reversible bin yet) |
+| [Record & Receipts](/product/record-and-receipts) | Outside record separating facts from unverified reports, Traffic view and exported receipts | Works, rough (diffs list paths and sizes, not line patches yet) |
+| [Extensions](/product/extensions) | Shipped declarative presets, rules and panels today; isolated VM extensions proposed next | Declarative built; executable VM extensions next |
+| [Remote Servers & Recipes](/product/servers-and-recipes) | Manage remote Linux servers over SSH and build computers from plain-text recipes | Built beyond MVP (paused while local daily MVP is tightened) |
+
+## Observed gaps blocking smooth daily MVP use
+
+These six concrete gaps sit between what already runs on `main` and smooth everyday use. None starts automatically without the founder's explicit go-ahead:
+
+| Gap | What happens today | Status in `plan/` | Product page |
+| --- | --- | --- | --- |
+| **Guided first-run agent setup** | New computers boot bare Ubuntu with SSH; installing coding agents, setting env vars and checking auth is manual. | To decide (`After MVP`) | [Computers](/product/computers) |
+| **Rotating OAuth logins across restore & forks** | Restore reverts the disk verbatim (which can bring back a spent refresh token), and forks scrub known agent login files. | To decide (`After MVP`) | [Secrets & Sign-in](/product/secrets-and-signin) |
+| **Line-level file diffs in receipts** | Receipts and the Diff lens list changed paths, change kinds and sizes, not line-by-line patches. | To decide (`After MVP`) | [Record & Receipts](/product/record-and-receipts) |
+| **Reversible bin on Drop** | Dropping a computer permanently deletes its disk and checkpoints immediately. | To decide (`After MVP`) | [Checkpoints, Restore & Forks](/product/checkpoints-and-forks) |
+| **Automatic periodic checkpoints** | Checkpoints are taken manually (and automatically before restore); there is no interval timer yet. | To decide (`After MVP`) | [Checkpoints, Restore & Forks](/product/checkpoints-and-forks) |
+| **Finalizing recipes** | Recipe CLI, engine and app **Starts from** picker are already on `main`; final contract checks and registering recipes in the UI remain. | Taken (`After MVP`) | [Remote Servers & Recipes](/product/servers-and-recipes) |
+
+## Proposed next (after the daily MVP is solid)
+
+Once daily solo coding feels natural without workarounds, these are the core differentiators built on top of the outside record:
+
+1. **Executable isolated-VM extensions:** Run extension code inside its own isolated computer with every grant, trigger and network path shown before install and zero ability to widen access beyond what you confirmed or erase state. *(To decide · After MVP)*
+2. **Disposable offline check forks:** Fork a checkpoint with network closed and zero attached secrets to run tests or dry-run a deploy before approval. *(Taken · After MVP)*
+3. **Past-record replay:** Test a candidate extension against your own past local records before turning it on live. *(To decide · After MVP)*
+4. **Starter extensions:** Spend and rate budgets *(Taken · After MVP)*, claim-vs-reality audits, prompt-injection guards, package-age checks and offline deploy checks *(To decide · After MVP)*.
+5. **Signed offline-verifiable receipts:** Portable signed receipts with off-machine anchoring and a standalone verifier for PRs and team reviews. *(Staged `Later` in `plan/`)*
+
+## Later
+
+- **macOS guest computers** (for Xcode, Swift and macOS-native builds).
+- **External secret stores and non-HTTP credentials** (host secret managers, SSH signing, cloud signing, database and MCP channels).
+- **Shared team features** (shared recipe catalogs, shared extension catalogs and checkpoint/fork handoffs).
+- **Independent external security review** (bare-metal test suite and published audit findings).
+
+## See every tracked feature
+
+Browse all features currently tracked in `plan/` (built, taken and open to decide) in the [Full Feature Backlog](/backlog). The interactive architecture map also remains online in the [Workshop](https://ravine.sh/workshop).

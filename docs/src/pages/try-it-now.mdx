@@ -1,0 +1,149 @@
+---
+title: Try It Now
+description: Step-by-step walkthrough to run one real coding task inside a Ravine Linux computer on your Mac, open a PR on GitHub, and test fork and rewind.
+---
+
+# Try It Now
+
+This walkthrough takes you from opening `Ravine.app` on an Apple Silicon Mac to completing one real coding task inside an isolated Linux computer, inspecting what the agent actually did, pushing a branch and opening a PR on GitHub, and testing a fork and a rewind.
+
+Pick a **Linux-compatible repository** (for example a web app, a Node, Python, Rust or Zig repo, or the `website/`, `docs/` or `engine/` folders of Ravine). macOS-only projects like Xcode or Swift apps stay on your Mac until macOS guest computers exist.
+
+:::tip[Need to build the app first?]
+If you do not have `app/.build/Ravine.app` built on your Mac yet, follow [Building From Source](/getting-started) first, then come back here.
+:::
+
+## 1. Open `Ravine.app` and enable SSH and the CLI
+
+Launch `Ravine.app` (for example `open app/.build/Ravine.app`). When the app opens and no engine is running yet, it starts one automatically in the background.
+
+In the Mac menu bar, open **File → Servers… → This Mac** and click two buttons:
+
+1. **Enable SSH:** Adds one `Include` line to `~/.ssh/config` so your terminal, editor and Git can reach any Ravine computer by name (`ssh work`).
+2. **Install CLI:** Puts the `ravine` command on your `PATH`.
+
+Check that the CLI connects:
+
+```sh
+ravine engine status
+```
+
+## 2. Create a computer
+
+Click **+ New computer** (`⌘N`) in the top bar.
+
+![Sample data in Ravine.app showing the New computer modal with network mode options and Copy In folder picker](/screenshots/new-computer.jpg)
+
+1. Give the computer a name (for example `work`).
+2. Leave **Network** on **Limited** (only hosts you allow, zero access to your Mac or local network).
+3. **Optional Copy In:** If you want to clone directly from GitHub inside the computer, leave **Copy In** empty and click **Set up**, then start the computer from **More → Start** (or `ravine computers start work`). If you already have uncommitted local files on your Mac, click **Choose…** under **Copy In** to copy that folder in once (and turn on **SSH remotes to HTTPS** if it uses SSH remotes).
+
+:::info[First computer setup downloads Ubuntu once]
+Creating your first Linux computer downloads the Ubuntu base image and prepares it offline on your Mac. Later computers and forks reuse that prepared disk and start much faster. With Copy In selected, Ravine starts the computer automatically; without Copy In, a new computer starts stopped.
+:::
+
+Copy In makes a **one-time copy** into `/home/ravine/`. Nothing stays shared with your Mac, and by default `.env` and `.gitignore`d files stay behind on your Mac.
+
+## 3. Give the computer model and GitHub access
+
+Click `work` from Overview, then click **limited** (or press `B`) to open the **Boundary** dock.
+
+![Sample data in Ravine.app showing the Boundary dock with network mode, hosts, services, ports, secrets and extensions](/screenshots/boundary.jpg)
+
+1. At the bottom of the Boundary dock, click **All extensions** and install:
+   - Your model provider's shipped extension (for example **Anthropic**, **OpenAI** or **Google Gemini**).
+   - The shipped **GitHub** extension (allows `github.com`, `api.github.com` and GitHub's download hosts, and sets up the `GITHUB_TOKEN` secret template).
+2. Open **Secrets** (`⌘5` in the top bar), click **+ Add**, and add your model API key outside any chat (for example `anthropic-key` for `api.anthropic.com`), attached to `work` as `ANTHROPIC_API_KEY` with **Read traffic** enabled.
+3. Choose how `work` authenticates to GitHub:
+   - **Browser sign-in (`gh auth login`) for `git push` and `gh pr create`:** Install `gh` inside the computer (allowing your Ubuntu package hosts or `github.com` release downloads first), then run `gh auth login` (approved through your Mac's browser) and `gh auth setup-git`. Leave `GITHUB_TOKEN` unattached when using `gh auth login`, because `gh` prefers the environment variable over a stored login.
+   - **Host-held `GITHUB_TOKEN` (for HTTPS `git push` without signing into `gh`):** Add a scoped GitHub token in **Secrets (`⌘5`)** for both `api.github.com` and `github.com`, attach it to `work` as `GITHUB_TOKEN` with **Read traffic** enabled on both hosts, and inside `work` install `gh` and run `gh auth setup-git` (which passes `x-access-token` and `$GITHUB_TOKEN` as an HTTP Basic password that Ravine swaps on the wire). Note: `gh pr create` sends `Authorization: token`, which Ravine does not swap yet, so with a host-held token open the PR in your browser from the URL `git push` prints (or use `gh auth login` instead).
+
+![Sample data in Ravine.app showing the Secrets dock with host-held secrets, placeholder tokens and attachments](/screenshots/secrets.jpg)
+
+Also allow whatever package hosts your project needs (such as `registry.npmjs.org`), or turn on **Ask on unlisted hosts** in the Boundary dock so unknown hosts pause and ask you live instead of being refused straight away.
+
+### Using browser / OAuth sign-in instead of tokens
+
+If you sign into your coding agent or `gh auth login` through a browser instead of static tokens, allow the provider's sign-in hosts first in **Limited** mode (or turn on **Ask on unlisted hosts**). When the computer asks to open a login URL, Ravine prompts you with **Open in browser** / **Deny** on your Mac and hands the single login callback back into the computer.
+
+:::warning[Important caveats for Google sign-in, restore and forks]
+- **Google account sign-in (Gemini):** Leave **Read traffic** off for `cloudcode-pa.googleapis.com` when signing in with a Google account. Google can suspend accounts whose sign-in traffic is read.
+- **Restore and forks:** Restoring a checkpoint puts the disk back verbatim, which can bring back an already-spent OAuth refresh token and require signing in again. Forking scrubs known Claude, Codex and Gemini login files so they are not copied into the fork. See [Secrets & Sign-in](/product/secrets-and-signin).
+:::
+
+## 4. Connect over SSH and take a baseline checkpoint
+
+Copy the computer's SSH command from the top bar (or run `ravine computers ssh-info work`) and connect:
+
+```sh
+ssh work
+```
+
+You can also connect a remote-SSH editor or run your coding agent inside that SSH session. Install your coding agent and language toolchain inside the computer if they are not installed yet.
+
+Before letting the agent change files, click **Checkpoint** (`T`) in the Workspace top bar (or run `ravine checkpoints create work --label clean-repo`).
+
+:::warning[Take checkpoints yourself, and treat Drop as permanent]
+Background automatic checkpoints are not built yet, so take a checkpoint explicitly before risky work. **Drop permanently deletes the computer, its disk and its checkpoints today** (the reversible bin is not built yet; the outside record stays).
+:::
+
+## 5. Run a real task with approvals off, commit, and inspect the record
+
+Run your coding agent inside `ssh work` with approval prompts turned off, give it a real task (fix a bug, add a test or update a page), and **have it commit its changes on a branch inside the computer**.
+
+Watch the four Workspace lenses update in real time:
+
+![Sample data in Ravine.app showing the Computer Workspace checkpoint spine and outside Record separated from an unverified guest report](/screenshots/workspace.jpg)
+
+- **Record (`1`):** Outside-observed facts (file writes, hosts reached, model calls, rules) kept visibly separate from dashed **`UNVERIFIED REPORT`** rows sent from inside the computer.
+- **Diff (`2`):** Files created, modified or deleted between checkpoints (paths, change kinds and sizes; line-level diffs are proposed on the [roadmap](/roadmap)).
+- **Network (`3`):** Hosts reached and refused. Any live held asks appear in the strip at the top of the window.
+- **Traffic (`4`):** Decoded model calls, token counts and provider tool calls.
+
+When the agent finishes and commits, click **Checkpoint** (`T`) again (or run `ravine checkpoints create work --label after-task`).
+
+## 6. Export a receipt, push a branch and open a PR
+
+List `work`'s checkpoints to get their exact numbers (checkpoint numbers are shared across all your computers, not per computer):
+
+```sh
+ravine checkpoints list work
+```
+
+Export a receipt comparing `<before>` and `<after>` (including `--include-record` and `--include-diffs` matches the app's Copy / Export output):
+
+```sh
+ravine receipts export --computer work --from <before> --to <after> --format markdown --include-record --include-diffs
+```
+
+Review the diff inside `work` (over SSH or in your remote-SSH editor), then push the branch and open a pull request on GitHub directly from inside the computer **before** testing a rewind:
+
+```sh
+# Inside ssh work (after installing gh and running gh auth setup-git):
+git push -u origin <branch>
+# If signed in with `gh auth login` (and no GITHUB_TOKEN attached):
+gh pr create
+```
+
+If you attached a host-held `GITHUB_TOKEN` instead of running `gh auth login`, open the PR URL that `git push` prints in your browser. Either way, you never need to move the repository back out to your bare Mac.
+
+## 7. Try a fork and a rewind
+
+Now that your branch is pushed, try Ravine's two recovery primitives:
+
+- **Fork from `<before>`** to test an alternative approach in a separate peer computer (forks start stopped in `limited` mode with no allowed hosts, read hosts, rules or secrets, or `closed` if forked from a closed computer):
+
+```sh
+ravine checkpoints fork work <before> work-spike
+ravine computers start work-spike
+```
+
+Before running an agent or pushing from `work-spike`, reinstall your model and GitHub extensions and reattach any secrets it needs (and switch its mode to `limited` if it came from a `closed` computer).
+
+- **Rewind** `work` back to `<before>` (stops running programs in `work`, saves a safety checkpoint first, and reverts its disk to `<before>`):
+
+```sh
+ravine checkpoints restore work <before>
+```
+
+To jump forward again to your post-task disk state at any time, run `ravine checkpoints restore work <after>`.

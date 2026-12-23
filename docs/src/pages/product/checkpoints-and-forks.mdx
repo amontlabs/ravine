@@ -1,0 +1,63 @@
+---
+title: Checkpoints, Restore & Forks
+description: Taking whole-disk checkpoints, comparing disk changes, rewinding a computer, and branching into parallel forks.
+---
+
+# Checkpoints, Restore & Forks
+
+Git tracks source code, while coding agents also install system packages, edit config files, seed local databases and leave build artifacts behind. Ravine snapshots the entire computer disk from outside the virtual machine so you can compare, rewind or branch the whole machine together.
+
+![Sample data in Ravine.app Overview timeline showing checkpoints and auth-experiment branching off checkpoint #1 on main](/screenshots/overview.jpg)
+
+## What works today
+
+### Taking checkpoints
+
+Click **Checkpoint (`T`)** in the Workspace top bar or run `ravine checkpoints create <computer> [--label <name>]`.
+
+- Checkpoints share unchanged disk blocks, so taking a checkpoint is fast and uses extra disk space only for what changed.
+- Every checkpoint appears on the computer's Workspace spine and in the Overview timeline.
+- Checkpoint numbers are shared across all computers in the engine (not per computer). List a computer's checkpoints any time with `ravine checkpoints list <computer>`.
+
+### Comparing two checkpoints
+
+Select a range on the Workspace checkpoint spine (or open the **Diff (`2`)** lens, or run `ravine checkpoints diff <computer> <from> <to>`).
+
+- Shows every file created, modified or deleted between those two checkpoints, with its change kind and byte size.
+- Works both on one computer and across an ancestor checkpoint on a parent computer into a fork.
+
+### Restoring (rewinding) a computer
+
+Click **Restore** from the Workspace checkpoint spine or History feed, or run `ravine checkpoints restore <computer> <checkpoint>`.
+
+- Ravine takes a safety checkpoint of the current state first, stops running programs in the computer, and puts the entire disk back to the chosen checkpoint.
+- Anything that happened after that checkpoint (broken packages, wiped files, corrupted local database state) is gone from the disk while staying preserved in the safety checkpoint and outside record.
+
+### Forking into a parallel computer
+
+Select any checkpoint on the Workspace spine and click **Fork #N** (or use **More** to fork the newest checkpoint), or run:
+
+```sh
+ravine checkpoints fork <computer> <checkpoint> <name>
+ravine computers start <name>
+```
+
+- **Peer computer (starts stopped):** The fork shows up as its own lane branching off the parent checkpoint in Overview, starts stopped until you start it, and has all the same controls, checkpoints and record as any other computer.
+- **What a fork inherits vs. resets:**
+  - Inherits the checkpoint's disk snapshot.
+  - **Starts with zero outbound reach:** A fork of a `closed` computer stays `closed`; a fork of a `limited` or `open` computer starts `limited` with no allowed hosts. A fork never starts `open` and never reaches more than its parent.
+  - **Scrubs** known Claude, Codex and Gemini login files, SSH host keys, common GitHub, GitLab, Slack, Anthropic and OpenAI tokens, and every PEM private key it finds (including keys inside your repo). Other credentials saved on the disk (such as copied `.env` values, `.npmrc`, AWS keys or database passwords) are copied into the fork.
+  - **Resets** allowed hosts, read hosts, boundary rules, **Ask on unlisted hosts**, Mac service grants and attached secrets.
+
+## Current limits and gaps
+
+- **Manual checkpoints only today:** Automatic periodic checkpoints and automatic thinning of old checkpoints are not built yet, so take a checkpoint explicitly before risky work.
+- **Drop is permanent today:** Confirming Drop (`ravine computers drop <computer>`) permanently deletes the computer, its disk and its checkpoints immediately (the outside record stays). A reversible **bin** with a grace window is proposed on the [roadmap](/roadmap), not built yet.
+- **No single-file put-back yet:** You restore the whole computer disk to a checkpoint; restoring a single path without rewinding the whole machine is in the [backlog](/backlog).
+- **OAuth logins on restore:** Restoring a disk verbatim can resurrect an already-spent rotating OAuth refresh token and require signing in again (see [Secrets & Sign-in](/product/secrets-and-signin)).
+
+## What comes next
+
+- Reversible bin on Drop so dropping a fork or experiment can be undone during a grace window.
+- Automatic periodic checkpoints with disk-space thinning.
+- Guided comparison of what exists only in a fork before you drop it.

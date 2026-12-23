@@ -1,0 +1,68 @@
+---
+title: Computers
+description: Creating, running, controlling and connecting to isolated Linux computers in Ravine.
+---
+
+# Computers
+
+A **computer** is an isolated virtual machine that Ravine runs for your agents. Inside a computer, an agent has full access (`sudo`, packages, local databases, build tools and browsers) with approval prompts turned off, while your Mac's files, ports and local network stay out of reach unless you open an explicit channel.
+
+Every computer is a peer: a forked computer has the same status, controls and workspace as the computer it came from.
+
+![Sample data in Ravine.app Overview showing running and paused computers with their history](/screenshots/overview.jpg)
+
+## What works today
+
+### Creating a computer
+
+Click **+ New computer** (`⌘N`) in the top bar (or run `ravine computers setup <name> <mode>`).
+
+![Sample data in Ravine.app showing the New computer modal with name, network mode and Copy In folder selection](/screenshots/new-computer.jpg)
+
+- **Name:** Lowercase letters, digits and hyphens (for example `work`).
+- **Network mode:** Defaults to **Limited** (only hosts you list, no Mac or local network access). You can also choose **Closed** or **Open**.
+- **Copy In (optional):** Pick a folder or repository from your Mac to copy in once when the computer starts. See [Code, Ports & Preview](/product/code-and-ports) for exact copy rules.
+- **Initial state:** With Copy In selected, Ravine starts the computer automatically to copy your files in. Without Copy In, the new computer starts stopped; start it from **More → Start** or `ravine computers start <name>`.
+- **First-run base image:** On your very first Linux computer, Ravine automatically downloads and prepares the Ubuntu arm64 base image offline. Every computer after that reuses the cached disk.
+
+### Starting, pausing, stopping and dropping
+
+Control any computer from its Workspace top bar, the **More** menu, the Menu Bar Deck or the CLI (`start`, `pause`, `resume`, `stop`, `drop`):
+
+- **Pause / Resume:** Freezes running programs in place without losing memory state, then resumes where they left off.
+- **Stop:** Ends all programs running inside the computer; unsaved in-memory state is lost while disk files stay intact.
+- **Drop:** Permanently deletes the computer, its disk and its checkpoints (the outside record stays). Ravine asks for confirmation (`"This cannot be undone."`) before deleting.
+
+When you quit `Ravine.app` while computers are still running, Ravine asks whether to leave them running in the background or stop them and quit (configurable in Settings `⌘,`).
+
+### Connecting over SSH
+
+Once you click **Enable SSH** under **File → Servers… → This Mac** (or run `ravine ssh-install`), every computer on your Mac is reachable directly by name:
+
+```sh
+ssh work
+```
+
+- Copy the SSH command directly from the Workspace top bar or run `ravine computers ssh-info work`.
+- Works with your normal terminal, VS Code / Cursor Remote-SSH and terminal coding agents.
+- Ravine limits which Mac environment variables cross the SSH connection (passing only locale and Git protocol settings by default).
+
+### Navigating computers in the Mac app
+
+- **Overview (`⌘1`):** Shows every computer, its timeline lane, any forked branches and the filterable History stream across all computers (with inline actions to restore checkpoints or undo network and secret changes).
+- **Computer Switcher:** Jump between computers from the top bar without leaving the Workspace view.
+- **Jump to (`⌘K`):** Quick search palette for switching computers and actions from the keyboard.
+- **Menu Bar Deck:** Always available in your Mac menu bar to check status, start, pause or stop computers, and answer browser sign-in links.
+
+## Current limits and gaps
+
+- **Manual agent and toolchain setup:** New computers boot bare Ubuntu with SSH. Installing Claude Code, Codex or project toolchains and verifying authentication is still manual (tracked in the [backlog](/backlog)).
+- **Drop is permanent:** Dropping a computer immediately deletes its disk and checkpoints instead of placing it in a reversible bin (see [Full Feature Backlog](/backlog)).
+- **No idle memory reclamation yet:** Keeping many computers running simultaneously holds their full memory (see [Full Feature Backlog](/backlog)).
+- **Linux only on your Mac today:** macOS guest computers for Xcode and Swift projects are planned for later.
+
+## What comes next
+
+- Guided first-run setup and recipes so new coding computers start with your preferred agent, network rules and toolchain ready to use.
+- Reversible bin for dropped computers.
+- macOS guest computers once the Linux daily loop and extension layer are solid.

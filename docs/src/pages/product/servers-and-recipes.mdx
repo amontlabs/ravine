@@ -1,0 +1,44 @@
+---
+title: Remote Servers & Recipes
+description: Remote Linux and Mac hosts and plain-text computer recipes already implemented beyond the local MVP and currently paused.
+---
+
+# Remote Servers & Recipes
+
+:::info[Built beyond local MVP (paused for now)]
+Both capabilities on this page already have substantial working code on `main`. Further work on them is paused until the local Mac daily MVP loop works smoothly end-to-end (see [Roadmap](/roadmap)).
+:::
+
+## Remote hosts (multi-host fleet)
+
+Ravine can manage computers on your own Linux KVM servers and other Macs running Ravine alongside your local Mac from the same Mac app and `ravine` CLI, with no vendor cloud in between.
+
+### What works today
+
+- **Add and manage hosts from the app:** Open **File → Servers…** to inspect **This Mac** or click **+ Add server** to check, install, add or uninstall Ravine on a remote Linux server (or connect to another Mac already running Ravine) over SSH.
+- **Automatic in-place Linux server updates:** Connecting from a newer Mac app updates an older Linux server in place without stopping running computers when the app bundle includes the Linux server payload (see [Building From Source](/getting-started)).
+- **Unified computer names:** Computers on a remote host appear in the Servers sidebar and are addressed with dot notation (for example `api.devbox` in both `ravine` and `ssh`), while names without a dot always refer to this Mac.
+- **Local ownership:** Each host keeps its own secrets, checkpoints and outside record. No public port is opened on the host; everything travels over your existing SSH connection.
+- **Disk store management:** Check a Linux server's computer disk store from the app or CLI (`ravine store status`, `ravine store grow`). Clicking **Grow store** in the app shows the exact command to run on the server as root.
+- **SSH certificate sync:** `ravine server sync-ssh` syncs SSH entries so your local terminal and editor reach remote computers by name without copying private keys to the server.
+
+### Current limits
+
+- Development debug builds do not include the Linux server installer files by default (see [Building From Source](/getting-started)).
+- Root users on a remote server can still read secrets stored on that server (disclosed directly in the Secrets dock whenever viewing a remote server).
+
+## Plain-text recipes
+
+Recipes let you describe a computer's packages, tools, allowed hosts and required secret names in a plain-text file so every new computer starts ready to work and teams share the same setup.
+
+### What works today
+
+- **Create from a recipe in the app or CLI:** Once a recipe is registered with `ravine recipe add`, the Mac app's **New computer** modal shows a **Starts from** picker to select it. From the CLI, run `ravine computers setup <name> <mode> --recipe <recipe>` (note: `--recipe` and Copy In / `--import` cannot be combined).
+- **Full recipe CLI (`ravine recipe --help`):** `add`, `update`, `list`, `show`, `plan`, `remove`, `build` and `stamp`.
+- **Isolated recipe builds:** Ravine checks the recipe, builds its disk once in an isolated build computer with zero secrets attached, caches the disk and gives each new computer a fresh copy with its own identity.
+- **Upfront preview:** `ravine recipe add` shows the resolved package plan (including any unfree packages, build hosts and first-seen checksums) and asks once before saving.
+
+### Current limits
+
+- **Contract checks not finalized yet:** While the recipe code and app picker are merged on `main`, `made-from-a-recipe` is still marked taken in `plan/` pending final scenario checks, and registering a new recipe still requires `ravine recipe add`.
+- **No shipped starter recipe library yet:** Reusable modular recipe pieces and shipped recipes for common coding agents are in the [Full Feature Backlog](/backlog).

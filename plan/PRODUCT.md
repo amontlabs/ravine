@@ -1,86 +1,78 @@
 # Ravine
 
-What Ravine is for, and what holds in every part of it. The parts are listed in
-[`parts.json`](parts.json); each has its own page. This page names statements and decisions by id
-and does not repeat them: `plan show <id>` gives each one.
+Ravine is an open-source Mac app and CLI for running AI agents inside reproducible computers you can rewind, fork and share across your Mac and your own Linux servers. Instead of trusting an agent's word, Ravine records disk writes and network traffic from outside the virtual machine so you and your team can verify what happened and run isolated extensions on top.
 
-## Thesis
+This page defines the **intended product** and is owned by the project owner. Any change to what Ravine does for users goes through this page first. For what is actually built today, how to try it and the current roadmap, see [`docs/`](../docs/). For the engineering contract ledger that binds agents (settled decisions, checked properties and scenario tests), see [`plan/README.md`](README.md).
 
-Agents are inherently non-deterministic, yet most agent tooling treats them like semi-trusted
-teammates: it interrupts every step for approval, runs uncertain classifiers inside the user's
-laptop to police the agent live, or trusts hooks and logs that live inside the same environment the
-agent controls. Stacking probabilistic guesses on top of a probabilistic agent yields unpredictable
-behavior; placing deterministic hooks inside the guest still leaves them within reach of an agent
-with full access. Neither gives ground truth or a boundary that holds.
+## The problem
+
+Running AI agents directly on your machine encourages bad habits. You get bombarded with approval prompts, stop reading them, and eventually turn on full access while hoping nothing breaks. In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-claude-code) of 1,053 testers, human review caught only **13.6%** of planted dangerous commands, and Anthropic's auto-mode classifier still missed **11%**.
+
+Prompt instructions rely on self-policing. Classifiers guess what to allow and can still be tricked. Same-machine hooks, allowlists, logs and keys live inside the system the agent controls, where it can read, alter or bypass them. Plain VM tools isolate a shell and hide keys, yet they still leave you trusting an agent's summary of its work and give teams no way to share the burden of auditing what ran.
 
 | | Probabilistic (guesses) | Deterministic (rules and facts) |
 |---|---|---|
-| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt rules, agent self-summaries | In-guest hooks, local command allowlists, repo-local tests, linters and CI configs |
-| **Outside** (agent cannot reach or alter) | External LLM classifiers watching logs | **Ravine**: isolated computers with untamperable, deterministic primitives outside |
+| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt instructions, agent summaries | Same-machine hooks, local allowlists, repo-local checks |
+| **Outside** (agent cannot read or alter) | External classifiers watching logs | **Ravine**: isolated computers with deterministic rules and an outside record |
 
-Ravine treats agents as untrusted tools and separates full autonomy inside from deterministic
-control outside. Agents get full access inside isolated macOS and Linux computers
-(`full-access-inside`, `computers-are-peers`), while Ravine controls the network and virtual disk
-boundary from outside the VM where nothing inside can read or alter it (`one-position`). From that
-position, Ravine exposes composable primitives: isolated computers, an outside record that separates
-facts from inside reports and opinions, boundary rules, off-computer secrets, and copy-on-write
-checkpoints and forks (`record`, `boundary`, `the-shape`).
+## Who it is for
 
-## Positioning
+Solo developers, open-source maintainers and small teams who want to give AI agents real shell access and credentials without running a dedicated security team or handing their machines over to a vendor cloud.
 
-Ravine is an open-source app and CLI that manages AI agents in isolated computers across Macs and Linux servers, built around an outside record of disk and network activity and isolated extensions.
+## The base layer and what sits on top
 
-Isolated VMs, outside network rules and off-computer secrets are the base layer that lets agents run with full autonomy inside. What sets Ravine apart sits on top of that base:
+Isolated virtual machines, off-computer secrets and outside network rules form the base layer. They let an agent run inside a computer with full access (`sudo`, packages, local databases, build tools, browsers) and every approval prompt turned off, while keeping your host files, host ports and local network out of reach.
 
-- **Reproducible computers, forks and receipts across machines and teams.** Agents run inside peer computers built from plain-text recipes (`computers-are-peers`, `full-access-inside`, `where-computers-run`). Whole-computer checkpoints and forks let you branch, share or rewind files, packages and databases together, and the outside record exports verifiable receipts separating observed facts from guest reports and opinions (`one-position`, `facts-before-reports`).
-- **Build anything on top as an isolated extension.** Ravine's core contains only mechanisms and no domain policy (`mechanism-or-use`, `mechanism-not-use`). Declarative extensions add rules, protocol reading maps and panels with zero code execution; executable extensions run in their own isolated computers on top of the record, boundary holds and disposable offline check forks. Because extensions can never loosen rules or erase state (`less-sure-less-power`, `grant-needs-a-fact-or-you`, `precaution-grants-nothing`), anyone can inspect and run someone else's budgets, audits, prompt-injection guards or deploy checks without trusting it.
-- **Checked properties around non-deterministic agents.** Deterministic rules match facts at the boundary, while Ravine's own state machine is a pure deterministic core tested under fault simulation.
+The product sits on top of that base:
 
-## For
+- **Solo daily work:** Spin up a Linux (and later macOS) computer from a plain-text recipe, connect your usual terminal, editor or coding agent over SSH, let it work without approval prompts, fork the whole machine for parallel or risky tries, rewind the entire computer when something breaks, and push a branch or open a PR under your boundary rules.
+- **Across your own machines:** Manage computers on your Mac and on your own Linux servers from the same Mac app and `ravine` CLI, using the same rules, secrets and outside record with no vendor cloud in between.
+- **Teams and reviews:** Share plain-text recipes so everyone starts from the same environment, share whole-computer checkpoints or forks, and export outside-recorded receipts showing what actually ran and changed on disk and over the network.
+- **Extensions on top of the record:** Ravine puts only the core primitives into the engine and leaves domain checks and guardrails to extensions that anyone can write and share (e.g. spend budgets, package-age checks, prompt-injection guards, claim-vs-reality audits or dry-running deploys in an offline fork). Because extensions can never widen access beyond what you confirmed at install or erase state, you can inspect and run someone else's extension without trusting it.
 
-The first users are the owner on a Mac and small teams or individual developers giving AI agents
-real credentials without a security team (`who-ravine-is-for`). The MVP starts with a Linux computer
-on the Mac, one settled engine API driving the Swift Mac app and the `ravine` command, boundary
-secret placeholders, the outside record, disk checkpoints and forks, model calls at the boundary,
-and receipts with copy and export (`mvp-scope`). Where computers run beyond the user's first machine:
-`where-computers-run`. The sentence for the home page: `one-sentence`. What Ravine cannot see from
-outside is still to decide: `what-ravine-cannot-see`.
+## Core building blocks
 
-## Why it is so
+### Computers
+Peer virtual machines managed from one Mac app and CLI across your Mac and your own Linux servers. Every computer has full access inside and zero access to your host files, host ports or local network unless you open an explicit channel. A fork is a peer computer with the same status and controls as the computer it came from.
 
-- **The agent is treated as hostile** (`security-framing`). Inside its computer:
-  `full-access-inside`. All computers are peers (`computers-are-peers`). Where limits are set:
-  `where-limits-are-set`, `boundary`.
-- Whatever would give a computer more than it has: `what-an-agent-inside-may-do`.
-- **The record is the core of the product** (`the-shape`, `facts-before-reports`). Ravine tells apart
-  what it saw, what it was told and what is only an opinion (`fact`, `report`, `opinion`).
-- **What Ravine does by itself depends on how sure it is** (`less-sure-less-power`). Only a fact or
-  you can grant (`grant-needs-a-fact-or-you`), and a precaution can only protect
-  (`precaution-grants-nothing`).
-- **The core holds the mechanism, and a use of it is an extension** (`mechanism-or-use`,
-  `mechanism-not-use`). Spend and budgets ship with Ravine as an extension
-  (`spend-and-budgets-ship-as-an-extension`). Which others do is still to decide
-  (`what-ships-with-ravine`, `first-extensions-that-ship`).
-- **Each thing is done in the most reliable way that can do it**, a rule wherever a rule can do it
-  (`which-way-first`, still to decide).
-- **Every addition answers the same questions** (`questions-for-an-addition`): what kind each of
-  its actions is (`kind-before-design`), what triggers it, and what its bad paths are
-  (`bad-paths-principle`, still to decide).
-- **Boundary testing and outside audit:** `when-security-hardening-comes`.
+### Outside record and receipts
+Ravine logs disk writes and network calls (including model calls on the wire) from outside the virtual machine as untamperable, hash-chained facts. It also collects process and command context from inside to help explain what happened, kept strictly separate and marked unverified since anything inside can be altered or spoofed.
 
-What Ravine is not: `what-ravine-is-not`. What it does not build is still to decide:
-`what-ravine-does-not-build`.
+A receipt compares two checkpoints on a computer (or across a fork) and packages the outside-recorded facts, file changes and gaps so you, a teammate or another tool can verify what ran without relying on the agent's summary.
 
-## Two examples
+### Rules and off-computer secrets
+Network modes (`open`, `limited`, `closed`) and boundary rules (`allow`, `hold`, `deny`, where deny beats hold and hold beats allow) run outside the computer. A held call pauses at the boundary until you approve or deny it, or until its hold window times out and denies the call while keeping the ask open.
 
-You let an agent run inside a computer with every approval off. It ends its turn with "All tests
-pass." Ravine read the model calls at the boundary and compared the disk between checkpoints. The
-receipt shows the failing test command and the files that actually changed beside the agent's own
-words, and the `ravine` command prints the same record as JSON lines for you, another agent or an
-extension to read.
+Secrets stay on the host. Inside the computer, the agent sees only a placeholder token. When the computer calls a permitted host whose traffic Ravine reads, Ravine swaps in the real secret on the wire and scrubs it from replies before they enter the VM.
 
-You want an agent to try a tool you do not trust yet. You fork your computer from a checkpoint
-(`computers-are-peers`, `git-words`), where the agent has `sudo` and nothing asks for approval
-(`full-access-inside`). Checkpoints are taken on their own (`the-shape`). If the try goes wrong,
-you restore a checkpoint, or you drop the fork and it waits in the bin (`git-words`,
-`drop-and-bin`).
+### Checkpoints, rewind and forks
+Copy-on-write checkpoints capture the entire virtual disk, covering files, system packages, config edits and local databases that Git leaves out. Rewind any time when an attempt goes wrong, or fork a checkpoint into a parallel computer with its own scoped network rules and secrets.
+
+### Extensions
+Ravine supports two tiers of extensions on top of the same manifest format:
+
+1. **Declarative extensions:** Plain readable manifests that bundle host presets, boundary rules, protocol reading maps and record panels with zero code execution.
+2. **Executable extensions:** Extensions that run code (e.g. classifiers, audits, spend guards or offline fork checks) run inside their own isolated virtual machine. Before install, Ravine shows every rule, trigger, tool and network path the extension requests, and lets you replay it against past local records before turning it on.
+
+## Trust model
+
+Ravine separates what it observed itself from everything less certain:
+
+- **Fact:** Observed directly outside the virtual machine (disk writes, network calls, boundary actions). Exact rules match facts and can allow, hold or deny requests.
+- **Report:** Sent from inside the computer (such as process launches). Always marked unverified.
+- **Opinion:** A judgment from a classifier or a person about the record (such as matching a report to a fact, or flagging a mismatch). Stored apart from the record.
+
+What Ravine does automatically depends on how certain the input is. Only a fact or your explicit action can grant access. A precaution triggered by an unverified report or a classifier opinion can only protect (e.g. hold a request, take a checkpoint, pause a computer or alert you) and can never widen access beyond what you confirmed or destroy state.
+
+## What Ravine does not do
+
+- **No vendor cloud:** Your computers, secrets and records stay on your Mac and your own Linux servers.
+- **No silent host sharing:** Repositories are cloned inside your computer or copied in once explicitly, never silently mounted from your Mac into an untrusted computer.
+- **No inside-the-VM security promises:** Ravine assumes an agent with `root` inside a computer can tamper with anything inside that computer. Every rule, secret and fact lives outside.
+- **No domain policy baked into core:** Budgets, provider presets, package rules and audits live as inspectable extensions, not hidden logic inside the engine.
+
+## Where everything else lives
+
+- **What works today, walkthroughs, screenshots and roadmap:** [`docs/`](../docs/) (the main developer-facing guide to the real built app and CLI).
+- **Engineering contracts for agents:** [`plan/`](README.md) (settled technical decisions, checked properties, scenario contracts and verification links enforced by `plan check`).
+- **Writing and voice standards:** [`guides/writing.md`](../guides/writing.md).
