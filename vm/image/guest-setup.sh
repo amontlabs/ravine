@@ -969,6 +969,8 @@ LIST_MAX = 4096
 PORTS_MAX = 8
 PORT_MIN = 1024
 CONNECTIONS_MAX = 64
+# Seconds a guest has, once the Mac ended the call, to send the rest of its request and close.
+LINGER = 2.0
 CHUNK = 65536
 LOOPBACKS = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
 
@@ -1044,7 +1046,7 @@ def listen(family, host, port):
     return s
 
 
-def end_both(ends):
+def end(*ends):
     for s in ends:
         try:
             s.shutdown(socket.SHUT_RDWR)
@@ -1052,7 +1054,10 @@ def end_both(ends):
             pass
 
 
-def pump(src, dst, ends, half_close):
+def pump(src, dst, drops):
+    # Passes on what `src` says until its end, and that end as the end of what `dst` hears only: a
+    # guest that shuts its write half after its request still reads the whole reply. A side that
+    # fails ends both.
     taken = True
     try:
         while True:
@@ -1064,27 +1069,19 @@ def pump(src, dst, ends, half_close):
             try:
                 dst.sendall(chunk)
             except OSError:
-                if not half_close:
+                if not drops:
                     raise
-                # The Mac takes no more of the request. The other way passes its answer on, and
-                # ends both; until then the rest is read and dropped, so that a guest that sends
-                # all before it reads comes to the answer.
+                # The Mac takes no more of the request. The other way passes its answer on; until
+                # then the rest is read and dropped, so that a guest that sends all before it reads
+                # comes to the answer.
                 taken = False
     except OSError:
-        # A failed side ends both ways.
-        end_both(ends)
+        end(src, dst)
         return
-    if half_close:
-        # The guest's end is passed on as the end of its request only: a client that shuts its
-        # write half after its request still reads the whole reply.
-        try:
-            dst.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-    else:
-        # The Mac's end (an idle limit, a refusal, a cut) ends both ways, so a guest that keeps
-        # its socket open never holds one of the forwarder's slots.
-        end_both(ends)
+    try:
+        dst.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
 
 
 def forward(conn, port, slots):
@@ -1092,10 +1089,17 @@ def forward(conn, port, slots):
     try:
         conn.setblocking(True)
         up = dial_mac(port)
-        back = threading.Thread(target=pump, args=(up, conn, (conn, up), False), daemon=True)
-        back.start()
-        pump(conn, up, (conn, up), True)
-        back.join()
+        request = threading.Thread(target=pump, args=(conn, up, True), daemon=True)
+        request.start()
+        pump(up, conn, False)
+        # The Mac's end (an idle limit, a refusal, a cut) ends the call. A guest still sending has a
+        # moment to send the rest, which is dropped: a socket closed with some of it unread resets
+        # the guest's, and may take the answer with it. No longer, so that a guest that keeps its
+        # socket open never holds one of the forwarder's slots.
+        end(up)
+        request.join(LINGER)
+        end(conn)
+        request.join()
     except OSError:
         pass
     finally:

@@ -612,7 +612,9 @@ const forwarder_cases_py =
     \\    ls.close()
     \\    return a, b
     \\
-    \\def start(mac_pair=pair):
+    \\def start(mac_pair=pair, linger=30):
+    \\    # As long as no case takes, but where the forwarder is to let go by itself.
+    \\    ns["LINGER"] = linger
     \\    app, conn = pair()
     \\    mac, up = mac_pair()
     \\    ns["dial_mac"] = lambda port: up
@@ -621,7 +623,7 @@ const forwarder_cases_py =
     \\    t = threading.Thread(target=ns["forward"], args=(conn, 11434, slots), daemon=True)
     \\    t.start()
     \\    for s in (app, mac):
-    \\        s.settimeout(3)
+    \\        s.settimeout(10)
     \\    return app, mac, slots, t
     \\
     \\def read_all(s):
@@ -633,11 +635,11 @@ const forwarder_cases_py =
     \\        out += chunk
     \\
     \\def ended(slots, t):
-    \\    t.join(3)
+    \\    t.join(10)
     \\    return not t.is_alive() and slots.acquire(blocking=False)
     \\
     \\# The Mac ends the call (an idle limit, a refusal, a cut) while the guest keeps its socket open.
-    \\app, mac, slots, t = start()
+    \\app, mac, slots, t = start(linger=0.2)
     \\app.sendall(b"GET /api/tags")
     \\assert mac.recv(64) == b"GET /api/tags"
     \\mac.sendall(b"reply")
@@ -678,8 +680,37 @@ const forwarder_cases_py =
     \\mac.sendall(b"413 too big")
     \\mac.close()
     \\assert read_all(app) == b"413 too big", "the guest did not read why its request was refused"
+    \\app.shutdown(socket.SHUT_WR)
     \\assert ended(slots, t), "a refused request left the forwarder slot held"
     \\print("refused-upload-reads-answer")
+    \\app.close()
+    \\
+    \\# The Mac answers and closes while the guest is still sending: the guest sends the rest, and its
+    \\# connection ends as any other does.
+    \\app, mac, slots, t = start(refusing)
+    \\app.sendall(b"POST /api/chat")
+    \\mac.sendall(b"413 too big")
+    \\mac.close()
+    \\assert app.recv(64) == b"413 too big", "the answer was not passed on"
+    \\assert app.recv(64) == b"", "the end of the answer was not passed on"
+    \\app.sendall(big)
+    \\app.shutdown(socket.SHUT_WR)
+    \\assert ended(slots, t), "a guest that sent all left the forwarder slot held"
+    \\print("answered-upload-sent-whole")
+    \\app.close()
+    \\
+    \\# A guest that never stops sending is let go all the same.
+    \\app, mac, slots, t = start(refusing, 0.2)
+    \\mac.close()
+    \\def endless():
+    \\    try:
+    \\        while True:
+    \\            app.sendall(big)
+    \\    except OSError:
+    \\        pass
+    \\threading.Thread(target=endless, daemon=True).start()
+    \\assert ended(slots, t), "a guest that sends without end keeps the forwarder slot"
+    \\print("endless-upload-let-go")
     \\app.close()
 ;
 
@@ -702,7 +733,7 @@ fn expectCases(script: []const u8, cases: []const u8, lines: []const []const u8)
 }
 
 test "the forwarder frees its slot once the Mac closes, though the guest holds its socket open, and a guest's half-close still reads the whole reply" {
-    try expectCases(guestScript("/usr/local/sbin/ravine-mac-services"), forwarder_cases_py, &.{ "mac-close-frees-slot\n", "guest-half-close-reads-reply\n", "refused-upload-reads-answer\n" });
+    try expectCases(guestScript("/usr/local/sbin/ravine-mac-services"), forwarder_cases_py, &.{ "mac-close-frees-slot\n", "guest-half-close-reads-reply\n", "refused-upload-reads-answer\n", "answered-upload-sent-whole\n", "endless-upload-let-go\n" });
 }
 
 /// Runs the port agent's own `pump`, as `vm/image/guest-setup.sh` writes it, between a socket pair that
