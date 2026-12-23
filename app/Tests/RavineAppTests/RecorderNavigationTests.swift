@@ -90,7 +90,7 @@ import Testing
             return try #require(await RecorderModel.build(lines: shown, key: key, version: 1, held: [held])).rows.map(\.plainText)
         }
         #expect(try await words(lines, held: lines) == [
-            "Opened port 3000 · forward · #4", "Port 3000 is open", "Closed port 3000", "Opened the preview · #5", "Closed the preview",
+            "Opening port 3000 · forward · #4", "Port 3000 is open", "Closed port 3000", "Opening the preview · #5", "Closed the preview",
         ])
         #expect(try await words([lines[2]], held: lines) == ["Closed port 3000"], "opened before the span shown")
         #expect(try await words([lines[1], lines[2]], held: [lines[1], lines[2]]) == ["The port opened as #4 is open", "Closed the port opened as #4"])

@@ -214,7 +214,14 @@ public enum HistoryBuilder {
         var secretNames: [UInt64: String] = [:]
         var modes: [UInt64: NetworkMode] = [:]
         var states: [UInt64: ComputerState] = [:]
-        var portComputers: [UInt64: (computer: UInt64, guestPort: UInt16)] = [:]
+        var ports: [UInt64: Port] = [:]
+
+        /// A port asked for. `isOpen` is nil when events are missing since.
+        struct Port {
+            let computer: UInt64
+            let guestPort: UInt16
+            var isOpen: Bool?
+        }
 
         init(projection: RavineProjection?, names: [UInt64: String], host: HostID) {
             self.projection = projection
@@ -227,6 +234,7 @@ public enum HistoryBuilder {
         mutating func forget(except keep: Set<UInt64>) {
             states = states.filter { keep.contains($0.key) }
             modes = modes.filter { keep.contains($0.key) }
+            for (id, port) in ports where port.isOpen == false && !keep.contains(port.computer) { ports[id]!.isOpen = nil }
         }
 
         func name(_ c: UInt64) -> String { names[c] ?? "computer #\(c)" }
@@ -337,13 +345,22 @@ public enum HistoryBuilder {
                 case .expired, .cancelled: return nil
                 }
             case .portOpening(let row):
-                portComputers[row.id] = (row.computer, row.guestPort)
-                if row.kind == .preview { return make(.boundary, row.computer, "Opened the preview of \(name(row.computer))") }
-                return make(.boundary, row.computer, "Opened port \(row.guestPort) of \(name(row.computer))")
+                // Only asked for: another program can hold the port.
+                ports[row.id] = Port(computer: row.computer, guestPort: row.guestPort, isOpen: false)
+                return nil
+            case .portState(let p, let state, _):
+                guard state == .open, let port = ports[p], port.isOpen != true else { return nil }
+                ports[p]!.isOpen = true
+                let what = port.guestPort == 0 ? "the preview" : "port \(port.guestPort)"
+                return make(.boundary, port.computer, "Opened \(what) of \(name(port.computer))")
             case .portClosed(let p, let computer):
-                guard let port = portComputers[p] else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
-                if port.guestPort == 0 { return make(.boundary, port.computer, "Closed the preview of \(name(port.computer))") }
-                return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
+                guard let port = ports.removeValue(forKey: p) else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
+                if port.isOpen == false {
+                    let what = port.guestPort == 0 ? "The preview" : "Port \(port.guestPort)"
+                    return make(.boundary, port.computer, "\(what) of \(name(port.computer)) did not open")
+                }
+                let what = port.guestPort == 0 ? "the preview" : "port \(port.guestPort)"
+                return make(.boundary, port.computer, "Closed \(what) of \(name(port.computer))")
             case .serviceGranted(let c, let grant):
                 let still = projection?.computer(c)?.services.contains(grant) ?? false
                 return make(
@@ -390,7 +407,7 @@ public enum HistoryBuilder {
                 case .held, .notAnswered:
                     return nil
                 }
-            case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
+            case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested,
                  .operationStarted, .operationFinished, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
                  .listenersChanged:
                 return nil
@@ -420,10 +437,12 @@ extension RavineEvent {
             true
         case .linkResolved(_, let outcome, _):
             outcome == .approved || outcome == .denied
+        case .portState(_, let state, _):
+            state == .open
         case .askLine(let row):
             (row.status == .held && row.copies == 1) || (row.status == .answered && row.answer != nil)
         case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested,
-             .portState, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
+             .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
              .listenersChanged:
             false
         }

@@ -207,7 +207,7 @@ import Testing
     @Test func aLinkNobodyAnsweredIsNotDenied() {
         #expect(Self.words("link_resolved", ["link": 4, "outcome": "approved", "computer_id": 1]) == "Opened link in browser")
         #expect(Self.words("link_resolved", ["link": 4, "outcome": "denied", "computer_id": 1]) == "Denied link")
-        #expect(Self.words("link_resolved", ["link": 4, "outcome": "expired", "computer_id": 1]) == "Link expired, not answered")
+        #expect(Self.words("link_resolved", ["link": 4, "outcome": "expired", "computer_id": 1]) == "Link closed without being opened")
         #expect(Self.words("link_resolved", ["link": 4, "outcome": "cancelled", "computer_id": 1]) == "Link withdrawn, not answered")
     }
 
@@ -220,7 +220,7 @@ import Testing
         let opening: [String: Any] = [
             "id": 4, "computer_id": 1, "guest_port": 0, "host_port": 0, "port_kind": "preview", "state": "opening",
         ]
-        #expect(Self.words("port_opening", opening) == "Opened the preview · #4", "the number its closing can name")
+        #expect(Self.words("port_opening", opening) == "Opening the preview · #4", "the number its closing can name")
     }
 
     // MARK: States

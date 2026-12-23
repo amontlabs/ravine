@@ -347,9 +347,9 @@ enum WorkbenchRecordFormatter {
                 let p = f["guest_port"].map(WorkspaceRecordText.scalar) ?? ""
                 // The number of its row, by which the lines that follow name it.
                 let row = f["id"].map { " · #\(WorkspaceRecordText.scalar($0))" } ?? ""
-                if line.portKind == .preview { return "Opened the preview\(row)" }
+                if line.portKind == .preview { return "Opening the preview\(row)" }
                 let k = line.portKind.map { portKindWord($0.rawValue) }
-                return "Opened port \(p)\(k.map { " · \($0)" } ?? "")\(row)"
+                return "Opening port \(p)\(k.map { " · \($0)" } ?? "")\(row)"
             case .portClosed:
                 return "Closed \(port?.text ?? "the port opened as #\(f["port"].map(WorkspaceRecordText.scalar) ?? "")")"
             case .portState:
@@ -370,7 +370,8 @@ enum WorkbenchRecordFormatter {
                 switch f["outcome"]?.stringValue {
                 case "approved": return "Opened link in browser"
                 case "denied": return "Denied link"
-                case "expired": return "Link expired, not answered"
+                // It was not answered, or its port could not be opened.
+                case "expired": return "Link closed without being opened"
                 case "cancelled": return "Link withdrawn, not answered"
                 default: return WorkspaceRecordText.summary(line, on: host)
                 }

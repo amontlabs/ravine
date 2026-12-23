@@ -168,6 +168,34 @@ import Testing
         #expect(entries.isEmpty)
     }
 
+    /// A port is said open once it is: one another program holds never was.
+    @Test func aPortThatNeverOpenedIsNotSaidOpened() {
+        func opening(_ id: Int, _ port: Int, kind: String = "forward") -> (RavineEventKind, [String: Any]) {
+            (.portOpening, ["id": id, "computer": 1, "guest_port": port, "host_port": port, "kind": kind, "state": "opening"])
+        }
+        func open(_ id: Int) -> (RavineEventKind, [String: Any]) { (.portState, ["port": id, "state": "open", "computer": 1]) }
+        func closed(_ id: Int) -> (RavineEventKind, [String: Any]) { (.portClosed, ["port": id, "computer": 1]) }
+        let entries = Self.build([
+            Self.added(1, "web", state: "running"),
+            opening(4, 1455), closed(4), opening(5, 3000), open(5), closed(5), opening(6, 0, kind: "preview"), open(6), closed(6),
+            opening(7, 0, kind: "preview"), closed(7), opening(8, 8080),
+        ])
+        #expect(entries.dropFirst().map(\.title) == [
+            "Port 1455 of web did not open", "Opened port 3000 of web", "Closed port 3000 of web",
+            "Opened the preview of web", "Closed the preview of web", "The preview of web did not open",
+        ])
+        #expect(entries.dropFirst().map(\.eventSeq) == [3, 5, 6, 8, 9, 11])
+        #expect(Wire.event(.portState, open(5).1).affectsHistory)
+        // Events are missing between the two: whether it opened is not known.
+        let records = [
+            Wire.record(1, ends: true, .computerAdded, Self.added(1, "web", state: "running").1),
+            Wire.record(2, ends: true, .portOpening, opening(4, 1455).1), Wire.record(9, ends: true, .portClosed, closed(4).1),
+        ]
+        let gone = HistoryBuilder.build(
+            recordItems: [], liveEvents: records, projection: Wire.projection(FakeState(history: Self.h, seq: 9)), names: [:])
+        #expect(gone.first?.title == "Closed port 1455 of web")
+    }
+
     /// A computer that goes before its setup finished failed to be set up; it was not dropped.
     @Test func aFailedSetupOrForkIsSaidSo() {
         let entries = Self.build([
