@@ -69,6 +69,13 @@ const Raw = struct {
         self.nonce = w.nonce;
     }
 
+    /// The header of a `register` the engine takes on this connection, once it was welcomed.
+    fn registerHeader(self: *const Raw) [api.header_size]u8 {
+        var header: [api.header_size]u8 = undefined;
+        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0, .nonce = self.nonce }, &header);
+        return header;
+    }
+
     /// The kind of the next message, or null when the engine closed the connection.
     fn next(self: *Raw) !?api.Kind {
         var n: u64 = 0;
@@ -646,6 +653,10 @@ fn lastEvent(cl: *client_mod.Client) !u64 {
     };
 }
 
+/// Where a header holds its session and its number.
+const session_at = 16;
+const number_at = 24;
+
 /// Reads the engine's answer to a frame: a reply, after which the connection stays open, or an
 /// error and a close, or a close.
 fn drain(raw: *Raw) !void {
@@ -675,6 +686,25 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     // Sessions open, the client's own included: when the table is full, a new one puts out a
     // second event, for the session it evicts.
     var sessions: usize = 1;
+    // The frame changed below is refused for the change alone: as it is, it opens a session. Then
+    // each field the core alone checks, whatever the seed draws.
+    for ([_]?usize{ null, session_at, number_at }) |changed| {
+        var raw = try Raw.open(tmp.path());
+        defer raw.close();
+        try raw.hello();
+        var header = raw.registerHeader();
+        if (changed) |at| header[at] ^= 1;
+        try socket.sendAll(raw.fd, &header);
+        if (changed == null) {
+            try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
+            expected += 1;
+            sessions += 1;
+        } else {
+            // The core's own answer: a frame refused for its nonce is closed with an error.
+            try testing.expectEqual(api.Kind.reply, (try raw.next()).?);
+        }
+        try testing.expectEqual(expected, try lastEvent(cl));
+    }
     var i: usize = 0;
     while (i < 80) : (i += 1) {
         switch (rng.uintLessThan(u8, 4)) {
@@ -710,8 +740,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 var raw = try Raw.open(tmp.path());
                 defer raw.close();
                 try raw.hello();
-                var header: [api.header_size]u8 = undefined;
-                api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 }, &header);
+                var header = raw.registerHeader();
                 header[rng.uintLessThan(usize, header.len)] ^= @as(u8, 1) << rng.int(u3);
                 try socket.sendAll(raw.fd, &header);
                 try drain(&raw);
