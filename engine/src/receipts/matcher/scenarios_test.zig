@@ -3092,15 +3092,44 @@ test "twice the syncs, names or writes of a file are twice the work, up to what 
     };
 }
 
-test "a write report reaches back one transaction only for a change of time or size, never for data" {
+test "a page synced while the transaction before is being committed is a gap, never a hidden act" {
     var w = try W.init();
     defer w.deinit();
-    // B's hidden write lands its data in commit 1; A then writes the file in transaction 2.
-    try w.rep(100, write(notes, 2));
-    const c1 = try w.commit(1, &.{wfact(notes, 5000)});
-    const c2 = try w.commit(2, &.{wfact(notes, 5001)});
-    try w.expect(c1, .{ .unattributed = .no_report });
-    try w.expect(c2, .{ .matched = run_a });
+    // Transaction 19 is on its way to the log and 20 runs: A's page changes the time in 20, and its data
+    // lands before the commit block of 19.
+    try w.rep(100, write(notes, 20));
+    try w.rep(100, .{ .sync = .{ .file = notes, .next_tid = 20, .head = w.n } });
+    const page = try w.commit(19, &.{wfact(notes, 5000)});
+    const time = try w.commit(20, &.{inodeChange(notes, .{ .mtime = true }, 8192)});
+    try w.expect(page, .{ .unattributed = .gap });
+    try w.expect(time, .{ .matched = run_a });
+    // What lands after that is not A's, and no report of one transaction further can be of what lands.
+    const hidden = try w.commit(21, &.{wfact(notes, 5000)});
+    try w.rep(100, write(notes, 24));
+    const early = try w.commit(22, &.{wfact(notes, 5000)});
+    for ([_]u64{ hidden, early }) |i| try w.expect(i, .{ .unattributed = .no_report });
+}
+
+test "data that lands beside another run's write of the next transaction can be of both" {
+    for ([_]types.Serial{ 100, 200 }) |next| {
+        var w = try W.init();
+        defer w.deinit();
+        // B writes the file in 19, and A or B again in 20, reported before the commit of 19 was seen. B also
+        // writes another block raw.
+        try w.rep(200, write(notes, 19));
+        try w.rep(200, raw(5001));
+        try w.rep(next, write(notes, 20));
+        const at = try w.commit(19, &.{ wfact(notes, 5000), wfact(notes, 5001) });
+        try w.expect(at, if (next == 200) .{ .matched = run_b } else .{ .unattributed = .gap });
+        try w.expect(at + 1, .{ .matched = run_b });
+        // A report given after the commit was seen is of what came after it.
+        const later = try w.commit(22, &.{wfact(notes, 5000)});
+        try w.rep(100, write(notes, 23));
+        try w.rep(200, write(notes, 23));
+        const both = try w.commit(23, &.{wfact(notes, 5000)});
+        try w.expect(later, .{ .matched = if (next == 200) run_b else run_a });
+        try w.expect(both, .{ .unattributed = .several_runs });
+    }
 }
 
 test "a fact the comparer gives back after a crash is read in its commit's place" {

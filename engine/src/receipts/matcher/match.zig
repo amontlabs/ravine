@@ -45,7 +45,9 @@
 //!   content up to the first commit, from its transaction on, that lands the file's data and is
 //!   not wholly a raw write: within `write_window_ns` of its transaction's commit, or up to the
 //!   transaction a sync of the file after it made commit, and never past it. A truncate to zero,
-//!   or an unlink of the file's last name, ends that account.
+//!   or an unlink of the file's last name, ends that account. A write of the next transaction,
+//!   reported by then, can have landed in place while the one before was being committed: a gap,
+//!   unless what lands is said to be the same run's without it.
 //! - A file's creating report accounts for the first landing of its data within
 //!   `create_window` commits, so overlayfs copy-up, which writes a file's data with no write
 //!   report, is its creator's. A hard link creates no data.
@@ -167,6 +169,8 @@ pub const Planted = enum {
     older_is_the_next_ones,
     /// A report lost before a checkpoint is of no fact after it.
     loss_ends_at_checkpoint,
+    /// Data that lands while the transaction before that of its write is being committed is of nobody.
+    ahead_is_hidden,
 };
 
 pub const Size = types.Size;
@@ -2167,6 +2171,16 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (h.op == .change and !h.is.truncate and !h.parts.blocks and c < never and !self.isCut(i)) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
                     if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, .{ .size = true, .time = true });
                 };
+                // One transaction runs while the one before it is being committed. Data synced in place then is
+                // counted with the first and its report names the second: it can be that data, or be in it.
+                if (h.op == .write and !raw and c < never and planted != .ahead_is_hidden) {
+                    var both = sum.*;
+                    for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
+                        const w = &self.kept[j];
+                        if (inWindow(w, f)) both.add(w.author, w.n, .all);
+                    }
+                    if (!both.opinion().eql(sum.opinion())) sum.gap = true;
+                }
             }
             if (data and !sum.gap and self.couldWait(l, f, key)) sum.gap = true;
             if (!sum.needs.isNone() and !sum.gap and h.op == .change) try self.accountsEffect(i, l, sum, c_time, ended);
