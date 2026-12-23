@@ -471,33 +471,6 @@ import Testing
         await h.stop()
     }
 
-    /// A connection that went dead without a word is found so once it was silent for long: the engine is
-    /// asked, and one that answers is asked no more often than that.
-    @Test func aConnectionThatWentSilentIsAskedWhetherItIsThere() async throws {
-        let h = Harness(silenceLimit: .milliseconds(60))
-        try await h.start()
-        #expect(h.engine.locked { h.engine.connects } == 1)
-        h.engine.locked { h.engine.holdFollow = true }
-        let silentFrom = ContinuousClock.now
-        try await h.eventually("asked twice", timeout: .seconds(2)) { reads(h, "status") >= 2 }
-        #expect(ContinuousClock.now - silentFrom >= .milliseconds(120))
-        #expect(h.store.connectionState == .live && h.engine.locked { h.engine.connects } == 1)
-        // Its answer never comes.
-        h.engine.locked { h.engine.failNextRead["status"] = .failed(.engineUnreachable, message: "engine_unreachable") }
-        try await h.eventually("connected again", timeout: .seconds(2)) { h.engine.locked { h.engine.connects } == 2 }
-        #expect(h.shownStates.contains(.disconnected(lastError: .failed(.engineUnreachable, message: "engine_unreachable"))))
-        h.engine.releaseFollow()
-        try await h.converge("back")
-        await h.stop()
-
-        // This Mac's engine tells its end by itself.
-        let local = Harness()
-        try await local.start()
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(reads(local, "status") == 0)
-        await local.stop()
-    }
-
     // -----------------------------------------------------------------------------------------
     // Exports
     // -----------------------------------------------------------------------------------------

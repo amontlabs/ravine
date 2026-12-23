@@ -30,7 +30,6 @@ final class Harness {
         engine: FakeEngine = FakeEngine(),
         followTimeoutMs: Int32 = 25,
         backoff: ReconnectPolicy = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)),
-        silenceLimit: Duration? = nil,
         defaults: UserDefaults? = nil,
         tracer: AppTracer? = nil,
         dataDirectory: String? = nil,
@@ -39,7 +38,7 @@ final class Harness {
         self.engine = engine
         store = RavineStore(
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
-            followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, silenceLimit: silenceLimit, defaults: defaults,
+            followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, defaults: defaults,
             tracer: tracer, dataDirectory: dataDirectory, baseImagePollInterval: baseImagePollInterval)
         store.projectionObserver = { [unowned self] p in
             shownCount += 1

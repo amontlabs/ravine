@@ -737,6 +737,8 @@ fn runRemoteSsh(
         sys.close(child.fd);
         remote.reap(child.pid);
     };
+    // All the time a connection to it may take.
+    const connecting = calls.within(world.server_limits.ready(opts.ssh_connect_timeout_s));
     // A server that takes no more of what it is sent holds no send past this.
     socket.setTimeouts(child.fd, world.server_limits.stall_ms);
     const sent = if (send_transfer) |tr| (if (tr.send(world.gpa, child.fd)) |_| true else |err| switch (err) {
@@ -746,6 +748,18 @@ fn runRemoteSsh(
     _ = c.shutdown(child.fd, c.SHUT.WR);
     // One that did not take it all has nothing to do: only what it says of it is waited for.
     const deadline = calls.within(if (sent) world.server_limits.build_ms else world.server_limits.ready(opts.ssh_connect_timeout_s));
+    var pulse: remote.Pulse = .start(opts.ssh_path, ssh_target, opts.ssh_connect_timeout_s, world.server_limits.pulse);
+    defer pulse.end();
+    const said = switch (remote.first(child.fd, deadline, &pulse)) {
+        .said => true,
+        .nothing => false,
+        .gone => return .server_stopped,
+    };
+    if (said) switch (form) {
+        .text => {},
+        // A shell that greets every command puts a line of its own before the first JSON line.
+        .json => _ = remote.passGreeting(child.fd, "{\"", @intCast(deadline.remainingMs() catch 0)),
+    };
     const output_failed = !(calls.passOn(out, child.fd, form, deadline) catch |err| switch (err) {
         error.ReadFailed => return .{ .recipe = read_fail },
         error.TimedOut => return .server_stopped,
@@ -756,7 +770,10 @@ fn runRemoteSsh(
     if (output_failed) return .output_failed;
     switch (ended) {
         .exited => |code| {
-            if (code == 255 or code == 3) return .host_unreachable;
+            // ssh's own failure. Of a server that had been reached, it says that the way to it was cut:
+            // the server knows nothing of that and goes on. Its word shows it was, or the time.
+            if (code == 255) return if (said or connecting.expired()) .server_stopped else .host_unreachable;
+            if (code == 3) return .host_unreachable;
             if (!sent) return .{ .recipe = read_fail };
             if (code == 0) return null;
             if (code == 1) return .{ .recipe = refused_fail };
@@ -1419,6 +1436,15 @@ test "what a host prints of a recipe reaches the terminal as text, and its JSON 
         try std.testing.expect(failed == null);
         try std.testing.expectEqualStrings(case[1], out.written());
     }
+    // What the server's shell greets every command with is no JSON.
+    const greets = try remote.writeFakeSsh(root, "ssh-greets", "printf 'Welcome to devbox\\n\\033]0;devbox\\007'\nprintf '{\"a\":1}\\n'", &ssh_buf);
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: Writer.Discarding = .init(&.{});
+    var world: World = .{ .gpa = gpa, .out = &out.writer, .err = &err.writer, .env = io.default_data.Env.process };
+    world.client.ssh_path = greets;
+    try std.testing.expect(try runRemoteSsh(&world, &out.writer, .json, "me@devbox", &.{ "ravine", "computers", "setup" }, null, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed) == null);
+    try std.testing.expectEqualStrings("{\"a\":1}\n", out.written());
 }
 
 test "a server that stops answering while a recipe is sent to it or built there is left once its time passed" {
@@ -1453,6 +1479,58 @@ test "a server that stops answering while a recipe is sent to it or built there 
         try std.testing.expect(!deadline.expired());
         try std.testing.expect(failed.? == .server_stopped);
     }
+}
+
+test "a session cut while the server works is not told as a server never reached" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "/tmp/ravine-recipe-cut-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(root);
+    defer sys.removeTreeQuiet(gpa, root, 2);
+    const transfer: Transfer = .{ .source = "s", .lock = "l" };
+    // ssh ends with 255 for both. A recipe fits in what a session holds, so that it was sent says nothing.
+    for ([_]struct { body: []const u8, ready_ms: u32, want: std.meta.Tag(Failure) }{
+        .{ .body = "cat >/dev/null\necho 'Checking the lock'\nexit 255", .ready_ms = 60_000, .want = .server_stopped },
+        // A build says nothing until it is done.
+        .{ .body = "cat >/dev/null\nsleep 0.3\nexit 255", .ready_ms = 100, .want = .server_stopped },
+        .{ .body = "exit 255", .ready_ms = 60_000, .want = .host_unreachable },
+    }, 0..) |case, i| {
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake = try remote.writeFakeSsh(root, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), case.body, &ssh_buf);
+        var out: Writer.Discarding = .init(&.{});
+        var err: Writer.Discarding = .init(&.{});
+        var world: World = .{ .gpa = gpa, .out = &out.writer, .err = &err.writer, .env = io.default_data.Env.process };
+        world.client.ssh_path = fake;
+        world.server_limits.ready_ms = case.ready_ms;
+        const failed = try runRemoteSsh(&world, &out.writer, .text, "me@devbox", &.{ "ravine", "recipe", "import-and-build", "x" }, &transfer, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
+        try std.testing.expectEqual(case.want, std.meta.activeTag(failed.?));
+    }
+}
+
+test "a build on a server that died behind the user's shared connection is left long before a build's own limit" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "/tmp/ravine-recipe-shared-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(root);
+    defer sys.removeTreeQuiet(gpa, root, 2);
+    // Neither the session nor the machine asked over the same connection ever says a word.
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake = try remote.writeFakeSsh(root, "ssh", "exec sleep 20", &ssh_buf);
+    try io.testdir.writeFile(root, "ssh.shared", "");
+    var out: Writer.Discarding = .init(&.{});
+    var err: Writer.Discarding = .init(&.{});
+    var world: World = .{ .gpa = gpa, .out = &out.writer, .err = &err.writer, .env = io.default_data.Env.process };
+    world.client.ssh_path = fake;
+    world.server_limits.pulse = .{ .quiet_ms = 50, .answer_ms = 200 };
+    const deadline = try socket.Deadline.afterMs(10_000);
+    const failed = try runRemoteSsh(&world, &out.writer, .text, "me@devbox", &.{ "ravine", "recipe", "import-and-build", "x" }, null, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
+    try std.testing.expect(!deadline.expired());
+    try std.testing.expect(failed.? == .server_stopped);
 }
 
 /// Stands in for GitHub: what it was asked, and what it says.
