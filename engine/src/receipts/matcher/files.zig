@@ -148,6 +148,36 @@ pub const Names = struct {
     }
 };
 
+/// The commit that ended the account of a file's reports, those of its own transaction only when
+/// numbered below `below`. None does with `at` 0.
+pub const Ended = struct {
+    at: Tid = 0,
+    below: Number = 0,
+
+    pub fn ends(self: Ended, tid: Tid, n: Number) bool {
+        return tid < self.at or (tid == self.at and n < self.below);
+    }
+
+    pub fn later(a: Ended, b: Ended) Ended {
+        if (a.at != b.at) return if (a.at > b.at) a else b;
+        return .{ .at = a.at, .below = @max(a.below, b.below) };
+    }
+};
+
+/// The last write of a file up to some commit: what can still land of one before it can be of it.
+pub const Last = struct {
+    tid: Tid,
+    n: Number,
+    /// The time of its transaction, when it is known.
+    time: ?u64,
+    /// The last commit its data can land in, by the syncs of the file after it.
+    reach: Tid = std.math.maxInt(Tid),
+
+    pub fn isBefore(a: *const Last, tid: Tid, n: Number) bool {
+        return a.tid < tid or (a.tid == tid and a.n < n);
+    }
+};
+
 /// What the facts let go said of one file of one count, and its reports let go.
 pub const File = struct {
     key: FileKey,
@@ -167,6 +197,10 @@ pub const File = struct {
     /// content; 0 when none did.
     ended_at: Tid = 0,
     content_at: Tid = 0,
+    /// The last commit that cut it, or removed its last name: nothing written before is left to land. And the
+    /// last write of it let go, whose data can be in more than one commit.
+    cut: Ended = .{},
+    last_write: ?Last = null,
     /// Past the last write a fact accounted for, and past the last write a sync settled; 0 when
     /// none was.
     accounted_below: Number = 0,
@@ -209,6 +243,8 @@ pub fn FilesSized(comptime size: types.Size) type {
             /// The last write one was waiting for the data of, and whether one had a write let go open.
             waiting: Tid = 0,
             short: bool = false,
+            /// What bounds the last write of each, but for the syncs of one, which bring no other's data.
+            last_write: ?Last = null,
             /// Past the last sync of one let go for room.
             unsynced_below: Number = 0,
             /// The last commit that may have ended the account of the writes of one.
@@ -237,6 +273,14 @@ pub fn FilesSized(comptime size: types.Size) type {
             x.short = x.short or f.short;
             x.doubt_at = @max(x.doubt_at, f.doubt_at);
             x.unsynced_below = @max(x.unsynced_below, f.unsynced_below);
+            if (f.last_write) |w| if (!f.cut.ends(w.tid, w.n)) {
+                const y: Last = x.last_write orelse .{ .tid = 0, .n = 0, .time = 0 };
+                x.last_write = .{
+                    .tid = @max(y.tid, w.tid),
+                    .n = @max(y.n, w.n),
+                    .time = if (y.time == null or w.time == null) null else @max(y.time.?, w.time.?),
+                };
+            };
         }
 
         /// Forgets every file, for what commit `to` of count `count` did not say of any.
@@ -291,7 +335,7 @@ pub fn FilesSized(comptime size: types.Size) type {
                 break :blk oldest;
             };
             const gone = &self.cleared[count];
-            row[at] = .{ .key = key, .count = count, .used = self.clock, .unknown_to = self.forgotten[count].to, .doubt_at = self.forgotten[count].doubt_at, .waiting = gone.waiting, .short = self.forgotten[count].short, .unsynced_below = gone.unsynced_below };
+            row[at] = .{ .key = key, .count = count, .used = self.clock, .unknown_to = self.forgotten[count].to, .doubt_at = self.forgotten[count].doubt_at, .waiting = gone.waiting, .short = self.forgotten[count].short, .unsynced_below = gone.unsynced_below, .last_write = self.forgotten[count].last_write };
             return &row[at];
         }
     };

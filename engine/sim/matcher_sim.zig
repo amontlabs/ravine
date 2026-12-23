@@ -67,6 +67,7 @@ pub const Planted = enum {
     older_is_the_next_ones,
     loss_ends_at_checkpoint,
     ahead_is_hidden,
+    rest_is_hidden,
     /// The disk source does not say of a transaction in the middle of a freeing that it is one.
     going_unsaid,
 
@@ -80,6 +81,7 @@ pub const Planted = enum {
             .older_is_the_next_ones => .older_is_the_next_ones,
             .loss_ends_at_checkpoint => .loss_ends_at_checkpoint,
             .ahead_is_hidden => .ahead_is_hidden,
+            .rest_is_hidden => .rest_is_hidden,
             .window_at_line => .window_at_line,
             .one_count_across_restore => .one_count_across_restore,
             .opinion_before_drain => .opinion_before_drain,
@@ -100,7 +102,7 @@ pub const Planted = enum {
         return switch (p) {
             .nothing_is_sure => .attributed_if_no_fault,
             .fact_before_checkpoint_line => .receipts_stable,
-            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .older_is_hidden, .older_is_the_next_ones, .loss_ends_at_checkpoint, .ahead_is_hidden, .going_unsaid => null,
+            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .older_is_hidden, .older_is_the_next_ones, .loss_ends_at_checkpoint, .ahead_is_hidden, .rest_is_hidden, .going_unsaid => null,
         };
     }
 
@@ -180,6 +182,7 @@ pub fn catchers(p: Planted) []const Law {
         .older_is_the_next_ones => &.{ .older_is_a_gap, .innocent_not_framed },
         .loss_ends_at_checkpoint => &.{ .epistemic_separation, .hidden_shown },
         .ahead_is_hidden => &.{ .epistemic_separation, .innocent_not_framed },
+        .rest_is_hidden => &.{.epistemic_separation},
         .going_unsaid => &.{ .epistemic_separation, .freeing_follows, .attributed_if_no_fault },
     };
 }
@@ -387,6 +390,8 @@ const Act = struct {
     older: bool = false,
     /// Some of the data it lands was, whatever else it lands.
     holds_older: bool = false,
+    /// The data it lands is of a write some of whose data landed before.
+    rest: bool = false,
     /// Its transaction was under way when a restore paused the computer: it never landed.
     never: bool = false,
     /// The act whose name an `unlink` removes; the one that left the inode a `free` frees with no name.
@@ -481,6 +486,9 @@ pub const Action = union(enum) {
     page: struct { run: T.RunId, target: u8 },
     /// The data of the target's file that waits lands.
     land: u8,
+    /// More data lands of the last write of the target's file, some of which landed before: Linux writes a
+    /// file back in parts, and a commit fell between two.
+    rest: u8,
     /// The next act on the disk is of the transaction the guest was in at a checkpoint.
     go_on,
     /// `B` writes the target's block through the disk device.
@@ -568,6 +576,7 @@ pub const Coverage = struct {
     launches: u64 = 0,
     grown: u64 = 0,
     landings: u64 = 0,
+    rests: u64 = 0,
     /// Data written before a restored checkpoint that landed after it, or whose report was lost.
     older_landings: u64 = 0,
     lost_landings: u64 = 0,
@@ -894,7 +903,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return set;
         }
 
-        /// The writes of file `key` whose data waits in memory.
+        /// The writes of file `key` whose data waits in memory, with no sync since.
         fn waiting(self: *const Self, key: u64) ActSet {
             var set: ActSet = .empty;
             for (self.acts[0..self.act_len], 0..) |*o, oi| {
@@ -906,6 +915,24 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 }
             }
             return set;
+        }
+
+        /// The last write of file `key`, when all that waited landed since it, some of its data can have been
+        /// left, and it was made in the open.
+        fn restOf(self: *const Self, key: u64) ?u8 {
+            if (self.waiting(key).count() > 0) return null;
+            var last: ?u8 = null;
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.key != key or !self.hist.isSet(oi)) continue;
+                switch (o.kind) {
+                    .write, .share, .dirty => last = @intCast(oi),
+                    .tcp, .udp, .create, .chmod, .link, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
+                }
+            }
+            const w = last orelse return null;
+            const act = &self.acts[w];
+            if (act.hidden or self.synced.isSet(w) or self.timeOf(self.tx) - self.timeOf(act.tid) > matcher.match.write_window_ns) return null;
+            return w;
         }
 
         /// Whether data of the file act `i` made waits, and none for longer than the kernel keeps it.
@@ -978,6 +1005,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .forget => |d| self.up and self.forgets < self.opts.max_forgets and self.forgot_at[d] == null,
                 .share => |sh| self.guestRuns() and self.act_len < max_acts and self.isFile(sh.target, false) and self.acts[sh.target].run != sh.run and
                     (!sh.hidden or sh.run == run_b) and !self.clashes(.share, self.acts[sh.target].key),
+                .rest => |t| self.guestRuns() and self.act_len < max_acts and !self.goes_on and self.isFile(t, false) and self.restOf(self.acts[t].key) != null,
                 .page => |p| self.guestRuns() and self.act_len < max_acts and self.isFile(p.target, false) and !self.goes_on,
                 .dirty => |d| self.guestRuns() and self.act_len < max_acts and self.isFile(d.target, false) and !self.clashes(.dirty, self.acts[d.target].key),
                 // A raw write over a block whose writeback has not landed leaves the write's
@@ -1258,6 +1286,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .step = o.step,
                 .grows = o.grows,
                 .ahead = o.ahead,
+                .rest = o.rest,
                 .with_removal = o.with_removal,
             };
             now[i] = n;
@@ -1276,6 +1305,30 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             }
         }
 
+        /// Data of the writes `set` of the file act `t` made lands.
+        fn landing(self: *Self, t: u8, set: ActSet, rest: bool) void {
+            const last = &self.acts[set.findLastSet().?];
+            const i = self.newAct(last.run, .land, last.key, false, t);
+            const act = &self.acts[i];
+            act.rest = rest;
+            act.touched = last.touched;
+            // Whether a report of the count is of what waited, and whether it was of one run alone.
+            var known = false;
+            var older = false;
+            var it = set.iterator(.{});
+            while (it.next()) |wi| {
+                const x = &self.acts[wi];
+                if (x.older or x.count != act.count) older = true else if (!x.lost) known = true;
+                if (x.run != act.run or x.touched != act.touched) act.claimed = true;
+            }
+            act.holds_older = older;
+            act.older = older and !known;
+            act.lost = !older and !known;
+            self.cov.landings += 1;
+            if (older) self.cov.older_landings += 1;
+            if (act.lost) self.cov.lost_landings += 1;
+        }
+
         /// Whether act `a`, of before the checkpoint its count starts from, set only what the innocent run set
         /// again after it in the same transaction: the disk shows the last.
         fn setAgainByA(self: *const Self, a: u8) bool {
@@ -1292,17 +1345,18 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return false;
         }
 
-        /// Whether hidden act `a` lands data of the innocent run's too: some that waited in memory, or some
-        /// written in its transaction.
+        /// Whether hidden act `a`, or one that lands the rest of a write, lands data of the innocent run's too:
+        /// some that waited in memory, or some written in its transaction.
         fn landsForA(self: *const Self, a: u8) bool {
             const act = &self.acts[a];
             if (act.lands_a_data) return true;
             switch (act.kind) {
-                .write, .share, .raw => {},
-                .tcp, .udp, .create, .chmod, .link, .dirty, .land, .meta, .unlink, .slot, .unnamed, .free, .parts => return false,
+                .write, .share, .raw => if (!act.hidden) return false,
+                .land => if (!act.rest) return false,
+                .tcp, .udp, .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => return false,
             }
             for (self.acts[0..self.act_len]) |*o| {
-                if (!act.hidden or o.key != act.key or (o.tid != act.tid and !(o.ahead and o.tid + 1 == act.tid)) or o.count != act.count) continue;
+                if (o.key != act.key or (o.tid != act.tid and !(o.ahead and o.tid + 1 == act.tid)) or o.count != act.count) continue;
                 // Another of its own took the same data with it.
                 if (o.lands_a_data) return true;
                 if (o.run == run_a) switch (o.kind) {
@@ -1417,7 +1471,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 self.claimOthers(run, key, 0, reach);
                 if (wrote) self.claimOthers(other, key, 0, reach);
             }
-            self.synced.setUnion(self.waiting(key));
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.key == key and self.hist.isSet(oi)) self.synced.set(oi);
+            }
             self.cov.syncs += 1;
         }
 
@@ -1735,27 +1791,12 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.report(i, .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
                     self.cov.dirties += 1;
                 },
-                .land => |t| {
-                    const set = self.waiting(self.acts[t].key);
-                    const last = &self.acts[set.findLastSet().?];
-                    const i = self.newAct(last.run, .land, last.key, false, t);
-                    const act = &self.acts[i];
-                    act.touched = last.touched;
-                    // Whether a report of the count is of what waited, and whether it was of one run alone.
-                    var known = false;
-                    var older = false;
-                    var it = set.iterator(.{});
-                    while (it.next()) |wi| {
-                        const x = &self.acts[wi];
-                        if (x.older or x.count != act.count) older = true else if (!x.lost) known = true;
-                        if (x.run != act.run or x.touched != act.touched) act.claimed = true;
-                    }
-                    act.holds_older = older;
-                    act.older = older and !known;
-                    act.lost = !older and !known;
-                    self.cov.landings += 1;
-                    if (older) self.cov.older_landings += 1;
-                    if (act.lost) self.cov.lost_landings += 1;
+                .land => |t| self.landing(t, self.waiting(self.acts[t].key), false),
+                .rest => |t| {
+                    var set: ActSet = .empty;
+                    set.set(self.restOf(self.acts[t].key).?);
+                    self.landing(t, set, true);
+                    self.cov.rests += 1;
                 },
                 .go_on => self.goes_on = true,
                 .raw => |t| {
@@ -2265,7 +2306,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     if (act.kind == .create and act.unseen and o.eql(.{ .unattributed = .gap })) continue;
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
                         if (seen(fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
-                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !self.gapSince(a) and !(self.holdsOlder(a) and o.eql(.{ .unattributed = .gap })) and !act.older and !act.holds_older and !act.lost and !act.unknown_next and !self.besideOlder(a) and !((act.ahead or act.lands_next) and o.eql(.{ .unattributed = .gap })) and !o.eql(own))
+                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !self.gapSince(a) and !(self.holdsOlder(a) and o.eql(.{ .unattributed = .gap })) and !act.older and !act.holds_older and !act.lost and !act.unknown_next and !self.besideOlder(a) and !((act.ahead or act.rest or act.lands_next) and o.eql(.{ .unattributed = .gap })) and !o.eql(own))
                         if (seen(fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                 }
                 if (act.run == run_b and o.eql(.{ .matched = run_a }) and !((self.landsForA(a) or self.setAgainByA(a)) and self.opts.without != .innocent_not_framed))
@@ -2377,8 +2418,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     // What the checkpoint a restore went back to held in memory, and a file with no name at it:
                     // who did it, or removed it, is of the count before.
                     // Content written soon after it to a file written soon before can hold both.
-                    // Nor is it known of data that lands with the transaction before that of its write.
-                    const before = self.acts[a].older or self.acts[a].ahead or self.besideOlder(a) or self.holdsOlder(a) or
+                    // Nor is it known of data that lands with the transaction before that of its write, nor of the
+                    // rest of what landed.
+                    const before = self.acts[a].older or self.acts[a].ahead or self.acts[a].rest or self.besideOlder(a) or self.holdsOlder(a) or
                         (self.acts[a].kind == .free and (self.acts[self.acts[a].of.?].older or self.acts[self.acts[a].of.?].count != self.acts[a].count));
                     if (!o.eql(.{ .matched = self.acts[a].run }) and !((is_tight or before) and o.eql(.{ .unattributed = .gap })))
                         return fail(.attributed_if_no_fault, self.step, "act {d} of run {d} ends as {any} with no fault", .{ a, self.acts[a].run, o });
@@ -2480,6 +2522,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return from;
         }
 
+        /// The first act from `from` on, going round, that made a file with data left to land.
+        fn restFrom(self: *const Self, from: u8) u8 {
+            for (0..self.act_len) |k| {
+                const i: u8 = @intCast((from + k) % self.act_len);
+                if (self.isFile(i, false) and self.restOf(self.acts[i].key) != null) return i;
+            }
+            return from;
+        }
+
         /// A raw write over a file whose facts all landed, looked for from act `from` on, or the step that
         /// is missing for one.
         fn towardsRaw(self: *const Self, from: u8) Action {
@@ -2566,7 +2617,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     3 => .{ .write = .{ .run = run_b, .hidden = !self.opts.no_fault and r.boolean(), .net = false } },
                     4 => .{ .write = .{ .run = run_b, .hidden = !self.opts.no_fault and r.uintLessThan(u8, 3) == 0, .net = true } },
                     24 => .{ .udp = .{ .run = run, .hidden = !self.opts.no_fault and run == run_b and r.uintLessThan(u8, 3) == 0 } },
-                    58, 59 => .{ .land = self.landFrom(target) },
+                    58, 59 => if (r.uintLessThan(u8, 3) == 0) .{ .rest = self.restFrom(target) } else .{ .land = self.landFrom(target) },
                     60, 61 => .go_on,
                     62 => .{ .page = .{ .run = if (self.opts.no_fault) self.ownerOf(target) else run, .target = target } },
                     25 => .{ .create = run },
@@ -2826,10 +2877,12 @@ pub fn script(p: Planted) []const Action {
             a_file,        .drain,          .emit_fact, .{ .dirty = .{ .run = run_b, .target = 0 } }, .drain,     .emit_fact,     .{ .cp_moment = 0 }, .cp_line, .{ .restore_begin = .{ .to = 0 } },
             .restore_save, .restore_commit, a_writes,   .drain,                                       .emit_fact, .{ .land = 0 }, .emit_fact,          .decide,
         },
-        // The ring is full when A writes a file again; a checkpoint, and the data lands.
-        .loss_ends_at_checkpoint => &.{ a_file, .drain, .emit_fact, .flood, a_writes, .drain, .emit_fact, .{ .cp_moment = 0 }, .cp_line, .{ .land = 0 }, .emit_fact, .decide },
-        // A writes a page of its file while the transaction before is being committed.
-        .ahead_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .page = .{ .run = run_a, .target = 0 } }, .drain, .drain, .emit_fact, .decide },
+        // A syncs a file; the ring is full when A writes it again; a checkpoint, and the data lands.
+        .loss_ends_at_checkpoint => &.{ a_file, .drain, .emit_fact, .{ .sync = 0 }, .drain, .flood, a_writes, .drain, .emit_fact, .{ .cp_moment = 0 }, .cp_line, .{ .land = 0 }, .emit_fact, .decide },
+        // A syncs its file, then writes a page of it while the transaction before is being committed.
+        .ahead_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .sync = 0 }, .drain, .{ .page = .{ .run = run_a, .target = 0 } }, .drain, .drain, .emit_fact, .decide },
+        // A writes a file, and a commit falls between two parts of its data.
+        .rest_is_hidden => &.{ a_file, .drain, .emit_fact, .{ .rest = 0 }, .emit_fact, .decide },
         // A removes a big file, freed over three transactions.
         .going_unsaid => &.{
             .{ .create = run_a },                          .drain,                                         .{ .unlink = .{ .run = run_a, .target = 0, .first = true } }, .drain,

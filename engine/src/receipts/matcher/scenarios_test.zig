@@ -614,6 +614,8 @@ test "after a restore, content that can hold what another wrote before its check
         if (taken) try w.take(&tally);
         try w.expect(try w.commitAt(26, 25 * second, &.{wfact(since, 7300)}), .{ .matched = run_a });
         if (taken) try w.take(&tally);
+        // Once synced, nothing of it is left to land.
+        try w.rep(100, .{ .sync = .{ .file = since, .next_tid = 26, .head = w.n } });
         try w.expect(try w.commitAt(27, 30 * second, &.{wfact(since, 7300)}), hidden_said);
         // Past the minute, what A writes is A's.
         try w.rep(100, write(notes, 40));
@@ -806,7 +808,7 @@ test "what lands after a checkpoint is a gap when its report was lost before it,
         try w.rep(100, write(notes, 26));
         try w.expect(try w.commitAt(26, 120 * second, &.{wfact(notes, 5000)}), .{ .matched = run_a });
         if (taken) try w.take(&tally);
-        const late = try w.commitAt(40, 175 * second, &.{ wfact(notes, 5000), unowned(8001) });
+        const late = try w.commitAt(40, 185 * second, &.{ wfact(notes, 5000), unowned(8001) });
         for (0..2) |k| try w.expect(late + k, hidden_said);
         // A socket's port can come again for good.
         var again = udp;
@@ -1580,13 +1582,13 @@ test "a file the disk source forgot and read again is in doubt no longer" {
     const honest = try w.commit(60, &.{ inodeChange(notes, .{ .mtime = true }, 9000), wfact(notes, 5000) });
     try w.expect(honest + 1, .{ .matched = run_a });
     try w.take(&tally);
-    for (61..90) |t| _ = try w.commit(@intCast(t), &.{});
-    try w.expect(try w.commit(90, &.{wfact(notes, 5001)}), .{ .unattributed = .no_report });
+    for (61..125) |t| _ = try w.commit(@intCast(t), &.{});
+    try w.expect(try w.commit(125, &.{wfact(notes, 5001)}), .{ .unattributed = .no_report });
     // A block of no file is no longer one of a file forgotten.
     var loose: FileFact = .{ .op = .unowned };
     loose.ranges[0] = .{ .start = 7000, .len = 1 };
     loose.range_count = 1;
-    try w.expect(try w.commit(91, &.{loose}), .{ .unattributed = .no_report });
+    try w.expect(try w.commit(126, &.{loose}), .{ .unattributed = .no_report });
 }
 
 test "with no commit times, a write's account ends past its commits: a first landing 65 commits later is no report" {
@@ -2897,13 +2899,17 @@ const Load = enum {
     /// The same with no sync, written in as many transactions, each commit a second after the one
     /// before and with a mark of its own.
     unlanded_late,
+    /// Data of one file no report is of, beside as many names made for it, a sixteenth of them each time.
+    hidden_among_names,
+    /// The same with no names, as many writes of the transaction given only after the commit was seen.
+    hidden_before_writes,
 
     /// Whether what was forgotten of any file changes what the matcher asks: only a name's question
     /// hangs on it.
     fn named(self: Load) bool {
         return switch (self) {
             .names, .names_by_turns, .unseen_names, .names_of_two, .names_of_many, .names_in_two_commits, .names_of_one_among_many, .names_half_told => true,
-            .syncs, .synced_writes, .in_place, .in_place_each, .files, .writes_half_raw, .unlanded, .unlanded_synced, .unlanded_late => false,
+            .syncs, .synced_writes, .in_place, .in_place_each, .files, .writes_half_raw, .unlanded, .unlanded_synced, .unlanded_late, .hidden_among_names, .hidden_before_writes => false,
         };
     }
 
@@ -2913,7 +2919,7 @@ const Load = enum {
             .syncs => types.limits.reports - 8,
             .synced_writes => types.limits.reports / 2 - 8,
             .names, .unseen_names => 65_000,
-            .names_of_two, .names_of_many, .names_in_two_commits, .names_of_one_among_many, .names_half_told, .writes_half_raw => 60_000,
+            .names_of_two, .names_of_many, .names_in_two_commits, .names_of_one_among_many, .names_half_told, .writes_half_raw, .hidden_among_names, .hidden_before_writes => 60_000,
             .unlanded, .unlanded_synced, .unlanded_late => types.limits.commits * 16 - 16,
             .names_by_turns => 32_000,
             .in_place => types.limits.commits - 8,
@@ -3059,6 +3065,28 @@ fn stepsOf(load: Load, n: u32, forgotten: bool) !u64 {
                 try m.fact(c, tid, 1 + i, &.{ .op = op, .file = key, .entry = e });
             }
             try T.end(&w, tid);
+            try T.step(&w);
+        },
+        .hidden_among_names => for (0..16) |_| {
+            for (0..n / 32) |_| {
+                const e = try T.named(@intCast(w.line));
+                try T.report(&w, .{ .name = .{ .op = .link, .file = notes, .tid = tid, .entry = e } });
+                for ([_]FileFact{ .{ .op = .link, .file = notes, .entry = e }, wfact(notes, 5000 + w.line) }) |f| {
+                    try m.fact(c, tid, w.line, &f);
+                    w.line += 1;
+                }
+            }
+            try T.end(&w, tid);
+            tid += 1;
+            try T.step(&w);
+        },
+        .hidden_before_writes => {
+            for (0..n / 2) |i| try m.fact(c, tid, 1 + i, &wfact(notes, 5000 + i));
+            try m.applied(c, tid);
+            try m.flush(c, w.n, @as(u64, tid) * std.time.ns_per_ms, tid);
+            for (0..n / 2) |_| try T.report(&w, write(notes, tid));
+            try m.drained(c, w.n);
+            try m.delivered(c, tid);
             try T.step(&w);
         },
         .writes_half_raw => {
@@ -3462,6 +3490,142 @@ fn edge(r: std.Random, comptime I: type) I {
     };
 }
 
+test "the rest of a write some of whose data landed a commit before is a gap, never a hidden act" {
+    for ([_]bool{ false, true }) |let_go| for ([_]bool{ false, true }) |synced| {
+        errdefer std.debug.print("facts let go {any}, synced {any}\n", .{ let_go, synced });
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        try w.rep(100, write(notes, 20));
+        if (synced) try w.rep(100, .{ .sync = .{ .file = notes, .next_tid = 20, .head = w.n } });
+        const part = try w.commitAt(20, 60 * second, &.{ inodeChange(notes, .{ .size = true }, 40960), blocksFact(notes, 40960, 5000, 10) });
+        for (0..2) |k| try w.expect(part + k, .{ .matched = run_a });
+        if (let_go) try w.take(&tally);
+        // A sync leaves nothing of what was written before it.
+        const rest = try w.commitAt(21, 90 * second, &.{ inodeChange(notes, .{ .size = true }, 81920), blocksFact(notes, 81920, 5010, 10) });
+        for (0..2) |k| try w.expect(rest + k, .{ .unattributed = if (synced) .no_report else .gap });
+        if (let_go) try w.take(&tally);
+        // Nor of a time or a mode, which no data that lands changes, nor of what lands after its minute.
+        const other = try w.commitAt(22, 100 * second, &.{ inodeChange(notes, .{ .mtime = true }, 81920), inodeChange(notes, .{ .mode = true }, 81920) });
+        const late = try w.commitAt(23, 121 * second, &.{blocksFact(notes, 122880, 5020, 10)});
+        for ([_]u64{ other, other + 1, late }) |i| try w.expect(i, .{ .unattributed = .no_report });
+    };
+}
+
+const Cut = enum { cut, cut_in_its_transaction, before_it, removed };
+
+test "a cut and a last name removed leave nothing of a write to land, but for one after the cut" {
+    for ([_]bool{ false, true }) |let_go| for (std.enums.values(Cut)) |how| {
+        errdefer std.debug.print("facts let go {any}, {t}\n", .{ let_go, how });
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const log: FileKey = .{ .dev = root_dev, .ino = 1002, .gen = 1 };
+        const name = try entry(500, "build.log");
+        const none: FileFact = .{ .op = .change, .file = log, .what = .{ .blocks = true }, .mode = 0o644 };
+        const cut: Body = .{ .setattr = .{ .file = log, .tid = if (how == .cut) 21 else 20, .size = 0 } };
+        try w.rep(100, .{ .name = .{ .op = .create, .file = log, .tid = 19, .entry = name } });
+        _ = try w.commitAt(19, 30 * second, &.{.{ .op = .create, .file = log, .mode = 0o644, .entry = name }});
+        if (how == .before_it) try w.rep(100, cut);
+        try w.rep(100, write(log, 20));
+        if (how == .cut_in_its_transaction) try w.rep(100, cut);
+        if (how == .cut or how == .removed) _ = try w.commitAt(20, 60 * second, &.{ inodeChange(log, .{ .size = true }, 40960), blocksFact(log, 40960, 5000, 10) });
+        if (let_go) try w.take(&tally);
+        switch (how) {
+            .cut => {
+                try w.rep(100, cut);
+                _ = try w.commitAt(21, 70 * second, &.{ inodeChange(log, truncated, 0), none });
+            },
+            .cut_in_its_transaction => _ = try w.commitAt(20, 60 * second, &.{ inodeChange(log, truncated, 0), none }),
+            // What was written after the cut lands, but for the rest of it.
+            .before_it => {
+                _ = try w.commitAt(20, 60 * second, &.{ inodeChange(log, truncated, 0), none });
+                if (let_go) try w.take(&tally);
+                const first = try w.commitAt(21, 70 * second, &.{ inodeChange(log, .{ .size = true }, 40960), blocksFact(log, 40960, 5000, 10) });
+                for (0..2) |k| try w.expect(first + k, .{ .matched = run_a });
+            },
+            // The file is held open, with no name left.
+            .removed => {
+                try w.rep(100, .{ .name = .{ .op = .unlink, .file = log, .tid = 21, .entry = name } });
+                _ = try w.commitAt(21, 70 * second, &.{.{ .op = .unlink, .file = log, .entry = name }});
+            },
+        }
+        if (let_go) try w.take(&tally);
+        const rest = try w.commitAt(22, 80 * second, &.{ inodeChange(log, .{ .size = true }, 81920), blocksFact(log, 81920, 5010, 10) });
+        for (0..2) |k| try w.expect(rest + k, .{ .unattributed = if (how == .before_it) .gap else .no_report });
+    };
+}
+
+test "a write let go for room after a fact leaves what could have landed before it a gap" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    // A file is written in 20, whose first part lands with it, and again in 24. Sockets fill the table then.
+    try m.report(.{ .count = 0, .n = 0, .pser = 100, .body = write(notes, 20) });
+    try m.report(.{ .count = 0, .n = 1, .pser = 100, .body = .{ .sync = .{ .file = notes, .next_tid = 24, .head = 1 } } });
+    try m.commit(0, 20, 2, 1, &.{wfact(notes, 5000)});
+    try m.report(.{ .count = 0, .n = 2, .pser = 100, .body = write(notes, 24) });
+    try m.drained(0, 3);
+    // The rest lands in 22, and is decided once the writes are gone.
+    const rest = m.nextFact();
+    try m.commit(0, 22, 4, 2, &.{wfact(notes, 5001)});
+    try m.delivered(0, 20);
+    for (3..15) |n| try m.report(.{ .count = 0, .n = n, .pser = 100, .body = .{ .tcp_syn = .{ .flow = .{ .dst = 9, .dport = 443 }, .isn = @intCast(n) } } });
+    for (0..3) |_| {
+        _ = try m.decide();
+        var at = m.untaken();
+        while (m.next(&at)) |_| {}
+        m.took(at);
+        try m.letGo();
+    }
+    try m.drained(0, 15);
+    try m.delivered(0, 22);
+    _ = try m.decide();
+    try testing.expectEqual(gap_said, m.ofFact(rest).?);
+}
+
+test "the rest of a write of a file that lost its place is a gap, and of a file made since nothing is left" {
+    const M = match.MatcherSized(.none, .{ .reports = 64, .facts = 32, .commits = 16, .raws = 2, .skips = 4, .files = 1 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    const other: FileKey = .{ .dev = root_dev, .ino = 50, .gen = 1 };
+    const since: FileKey = .{ .dev = root_dev, .ino = 51, .gen = 1 };
+    // Two files are written, then a third is made in the open and written in hiding.
+    try m.report(.{ .count = 0, .n = 0, .pser = 100, .body = write(notes, 20) });
+    try m.report(.{ .count = 0, .n = 1, .pser = 100, .body = write(other, 20) });
+    try m.report(.{ .count = 0, .n = 2, .pser = 100, .body = .{ .name = .{ .op = .create, .file = since, .tid = 21, .entry = try entry(500, "s") } } });
+    // The second is synced, which brings no data of the first.
+    try m.report(.{ .count = 0, .n = 3, .pser = 100, .body = .{ .sync = .{ .file = other, .next_tid = 20, .head = 3 } } });
+    const facts = [_][]const FileFact{
+        &.{ wfact(notes, 5000), wfact(other, 6000) },
+        &.{ .{ .op = .create, .file = since, .mode = 0o644, .entry = try entry(500, "s") }, wfact(notes, 5001) },
+        &.{wfact(notes, 5002)},
+        &.{},
+        &.{wfact(since, 7000)},
+    };
+    var line: u64 = 1;
+    for (facts, 20..) |of, tid| {
+        try m.commit(0, @intCast(tid), 4, line, of);
+        line += of.len;
+        try m.drained(0, 4);
+        try m.delivered(0, @intCast(tid));
+        _ = try m.decide();
+        var at = m.untaken();
+        while (m.next(&at)) |said| switch (said) {
+            .fact => |f| switch (f.line) {
+                4, 5 => try testing.expectEqual(gap_said, f.opinion),
+                6 => try testing.expectEqual(hidden_said, f.opinion),
+                else => {},
+            },
+            .report => {},
+        };
+        m.took(at);
+        try m.letGo();
+    }
+}
+
 test "no write is called a lie once one of its file was let go for room, also when the file lost its place" {
     const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4, .files = 1 });
     const m = try testing.allocator.create(M);
@@ -3498,4 +3662,37 @@ test "no write is called a lie once one of its file was let go for room, also wh
     try m.delivered(0, 30);
     _ = try m.decide();
     try testing.expectEqual(ReportOpinion{ .none = .kernel_gap }, m.ofReport(again).?);
+}
+
+test "after a restore, a report of a transaction the checkpoint holds leaves nothing to land" {
+    var w = try W.init();
+    defer w.deinit();
+    _ = try w.commitAt(20, 100 * second, &.{});
+    try restoreTo(&w, try checkpointNow(&w, 20, 20), 20);
+    // The write names the transaction that last changed the file, from before the checkpoint.
+    try w.rep(100, write(notes, 20));
+    _ = try w.commitAt(21, 5 * second, &.{});
+    try w.expect(try w.commitAt(40, 70 * second, &.{wfact(notes, 5000)}), hidden_said);
+}
+
+test "the rest of a file copied up is a gap: its making stands for the write no report says" {
+    for ([_]bool{ false, true }) |let_go| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const image: FileKey = .{ .dev = root_dev, .ino = 1002, .gen = 1 };
+        const name = try entry(500, "#1a");
+        try w.rep(100, .{ .name = .{ .op = .create, .file = image, .tid = 19, .entry = name } });
+        const made = try w.commitAt(19, 30 * second, &.{
+            .{ .op = .create, .file = image, .mode = 0o644, .entry = name },
+            blocksFact(image, 40960, 5000, 10),
+        });
+        for (0..2) |k| try w.expect(made + k, .{ .matched = run_a });
+        if (let_go) try w.take(&tally);
+        const rest = try w.commitAt(20, 35 * second, &.{ inodeChange(image, .{ .size = true }, 81920), blocksFact(image, 81920, 5010, 10) });
+        for (0..2) |k| try w.expect(rest + k, .{ .unattributed = .gap });
+        if (let_go) try w.take(&tally);
+        const late = try w.commitAt(22, 91 * second, &.{blocksFact(image, 122880, 5020, 10)});
+        try w.expect(late, .{ .unattributed = .no_report });
+    }
 }

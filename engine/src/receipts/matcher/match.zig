@@ -48,6 +48,10 @@
 //!   or an unlink of the file's last name, ends that account. A write of the next transaction,
 //!   reported by then, can have landed in place while the one before was being committed: a gap,
 //!   unless what lands is said to be the same run's without it.
+//! - Linux writes a file back in parts, and a commit can fall between two. What lands within a
+//!   write's reach after the commit that ended its account, that no report accounts for, is a gap:
+//!   it can be the rest of it. The making of a file stands for a write there too. Of what was
+//!   written before a cut, or before the last name was removed, nothing is left to land.
 //! - A file's creating report accounts for the first landing of its data within
 //!   `create_window` commits, so overlayfs copy-up, which writes a file's data with no write
 //!   report, is its creator's. A hard link creates no data.
@@ -109,7 +113,7 @@ const limits = types.limits;
 const Author = procs_mod.Author;
 const Change = files_mod.Change;
 const List = lists_mod.List;
-const Ended = lists_mod.Ended;
+const Ended = files_mod.Ended;
 const Fold = lists_mod.Fold;
 
 pub const Error = types.Error || error{
@@ -171,6 +175,8 @@ pub const Planted = enum {
     loss_ends_at_checkpoint,
     /// Data that lands while the transaction before that of its write is being committed is of nobody.
     ahead_is_hidden,
+    /// What lands of a file after the first part did is of nobody.
+    rest_is_hidden,
 };
 
 pub const Size = types.Size;
@@ -216,6 +222,10 @@ const Parts = packed struct(u8) {
 
     fn meets(a: Parts, b: Parts) bool {
         return a.bits() & b.bits() != 0;
+    }
+
+    fn covers(a: Parts, b: Parts) bool {
+        return b.less(a).isNone();
     }
 
     fn less(a: Parts, b: Parts) Parts {
@@ -1114,6 +1124,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         fn leave(self: *Self, j: u32) void {
+            const r = &self.kept[j];
+            if (r.count == self.current and !self.finished) if (self.lastWrite(j)) |w| {
+                const x = &self.files.get(r.count, r.body.file().?).last_write;
+                if (x.* == null or x.*.?.isBefore(w.tid, w.n)) x.* = w;
+            };
             self.flags[j].gone = true;
             self.report_live -= 1;
             if (self.classes[j] == .sync) self.sync_live -= 1;
@@ -1873,7 +1888,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             const said = sum.opinion();
             const older = if (said.eql(.{ .unattributed = .no_report }))
-                try self.couldBeOlder(i, &sum, place, lo)
+                self.couldBeRest(i, &sum) or try self.couldBeOlder(i, &sum, place, lo)
             else if (said.eql(.{ .unattributed = .no_key })) false else try self.holdsOlder(i);
             return if (older) .{ .unattributed = .gap } else said;
         }
@@ -1946,37 +1961,104 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 },
                 .left_out => return false,
             };
-            const c = f.commit;
-            if (c <= begun) return true;
             // Past the transactions under way then, only data written before it can land.
-            const landed: Parts = if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
-            return sum.needs.less(landed).isNone() and try self.landsOlder(i, begun, time);
+            return f.commit <= begun or (landedBy(h).covers(sum.needs) and try self.landsOlder(i, begun, time));
         }
 
-        /// Whether data written before a moment, as `reachesBack` has it, can be of the content fact `i` shows.
-        /// Of a file made since, or cut, none is.
-        fn landsOlder(self: *Self, i: u32, begun: Tid, time: ?u64) Error!bool {
+        /// What data that lands after its write changes: no time, which is a later write's.
+        fn landedBy(h: *const HeldFile) Parts {
+            return if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
+        }
+
+        /// Whether data written before its commit can be what fact `i` shows. Of a file made since, or cut, none
+        /// is.
+        fn canLand(self: *Self, i: u32) bool {
             const f = &self.facts[i];
             const h = switch (f.body) {
                 .file => |*x| x,
                 .connection, .left_out => return false,
             };
-            const c = f.commit;
             if (h.op == .create or h.is.truncate or h.is.freed) return false;
-            if (!h.is.content and h.op != .unowned) {
-                // The inode's own change, beside the data.
-                const key = h.file orelse return false;
-                if (h.op != .change or !h.parts.rest or !self.lists.inCommit(self.listOf(f.count, key), c).?.lands) return false;
+            if (h.is.content or h.op == .unowned) return true;
+            // The inode's own change, beside the data.
+            const key = h.file orelse return false;
+            return h.op == .change and h.parts.rest and self.lists.inCommit(self.listOf(f.count, key), f.commit).?.lands;
+        }
+
+        /// Whether what fact `i` shows, beside what the reports of `sum` account for, can be the rest of data
+        /// some of which landed before.
+        fn couldBeRest(self: *Self, i: u32, sum: *const Summary) bool {
+            const f = &self.facts[i];
+            const h = switch (f.body) {
+                .file => |*x| x,
+                .connection, .left_out => return false,
+            };
+            const key = h.file orelse return false;
+            if (planted == .rest_is_hidden or !landedBy(h).covers(sum.needs) or !self.canLand(i)) return false;
+            const l = self.listOf(f.count, key);
+            const here = self.lists.inCommit(l, f.commit).?;
+            if (here.rest) |x| if (x.mark == f.mark) return x.lands;
+            const lands = self.restLands(l, f);
+            here.rest = .{ .mark = f.mark, .lands = lands };
+            return lands;
+        }
+
+        /// Whether the last write of the file given by fact `f` reaches its commit, with nothing between that
+        /// leaves none of it to land. What can be of an earlier write can be of that one.
+        fn restLands(self: *Self, l: *List, f: *const KeptFact) bool {
+            const c = f.commit;
+            const known = self.files.find(l.count, l.key);
+            var w = if (known) |x| x.last_write else self.files.forgotten[l.count].last_write;
+            // Let go for want of room, one from after the fact took the place of those from before it.
+            if (w) |x| if (x.tid > c) return true;
+            const ids = self.lists.idsOf(l.writes_by_tid);
+            var at = if (c == never) ids.len else self.tidPlace(ids, c + 1);
+            while (at > 0 and !inWindow(&self.kept[ids[at - 1]], f)) : (at -= 1) self.walked(1);
+            const made = if (l.making != nil and inWindow(&self.kept[l.making], f) and self.tids[l.making] <= c) l.making else nil;
+            for ([_]u32{ made, if (at > 0) ids[at - 1] else nil }) |j| {
+                if (j == nil) continue;
+                const x = self.lastWrite(j) orelse continue;
+                if (w == null or w.?.isBefore(x.tid, x.n)) w = x;
             }
+            const x = w orelse return false;
+            const cut: Ended = if (self.lists.upTo(l, c -| 1)) |y| y.cut else if (known) |y| y.cut else .{};
+            if (cut.ends(x.tid, x.n)) return false;
+            self.joinSyncs(l, f.mark);
+            const reach = @min(x.reach, self.lists.leastPast(l, x.n) orelse never);
+            if (reach != never) return c <= reach;
+            return self.inWriteReach(l.count, x.tid, x.time, c, self.timeOf(l.count, c));
+        }
+
+        /// Report `j` as a write whose data can land; null when it is none, or names a transaction that the
+        /// checkpoint its count starts from holds. Overlayfs copies a file up with no write report: its making
+        /// is one, for as many commits as a making accounts for with no times.
+        fn lastWrite(self: *const Self, j: u32) ?files_mod.Last {
+            const r = &self.kept[j];
+            const tid = self.tids[j];
+            if (self.counts.infos[r.count].parent) |p| if (tid <= p.held) return null;
+            const time = self.timeOf(r.count, tid);
+            return switch (r.body) {
+                .write => |*w| .{ .tid = tid, .n = r.n, .time = w.time orelse time },
+                .name => |*nm| if (creates(nm.op)) .{ .tid = tid, .n = r.n, .time = time, .reach = if (time == null) tid +| create_window else never } else null,
+                .setattr, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => null,
+            };
+        }
+
+        /// Whether data written before a moment, as `reachesBack` has it, can be of the content fact `i` shows.
+        fn landsOlder(self: *Self, i: u32, begun: Tid, time: ?u64) Error!bool {
+            if (!self.canLand(i)) return false;
+            const f = &self.facts[i];
+            const c = f.commit;
             if (c <= begun) return true;
-            if (h.file) |key| {
+            const of = f.body.file.file;
+            if (of) |key| {
                 const l = self.listOf(f.count, key);
                 const names = if (self.lists.upTo(l, c)) |x| x.known else files_mod.Names{};
                 if (names.whole and names.made_at > begun) return false;
             }
             if (self.inWriteReach(f.count, begun, time, c, self.timeOf(f.count, c))) return true;
             // Later, a sync brings what was still waiting, once.
-            const key = h.file orelse return false;
+            const key = of orelse return false;
             const l = self.listOf(f.count, key);
             if (self.lists.endedBefore(l, c)) |e| if (e.at > begun) return false;
             if (self.files.find(f.count, key)) |x| if (x.ended_at > begun) return false;
@@ -2171,14 +2253,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (h.op == .change and !h.is.truncate and !h.parts.blocks and c < never and !self.isCut(i)) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
                     if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, .{ .size = true, .time = true });
                 };
-                // One transaction runs while the one before it is being committed. Data synced in place then is
-                // counted with the first and its report names the second: it can be that data, or be in it.
-                if (h.op == .write and !raw and c < never and planted != .ahead_is_hidden) {
+                if (h.op == .write and !raw and c < never) {
+                    var beside: Summary = .{};
+                    // One transaction runs while the one before it is being committed. Data synced in place
+                    // then is counted with the first and its report names the second.
+                    if (planted != .ahead_is_hidden) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
+                        if (inWindow(&self.kept[j], f)) beside.add(self.kept[j].author, self.kept[j].n, .all);
+                    };
                     var both = sum.*;
-                    for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
-                        const w = &self.kept[j];
-                        if (inWindow(w, f)) both.add(w.author, w.n, .all);
-                    }
+                    both.addAll(&beside, .all);
                     if (!both.opinion().eql(sum.opinion())) sum.gap = true;
                 }
             }
@@ -2213,7 +2296,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 n += 1;
                 switch (self.classes[j]) {
                     .write => writes += 1,
-                    .name => names += 1,
+                    .name => {
+                        names += 1;
+                        if (creates(self.kept[j].body.name.op) and (l.making == nil or self.tids[l.making] <= self.tids[j])) l.making = j;
+                    },
                     .attribute => attributes += 1,
                     .sync, .plain, .raw, .connection => {},
                 }
@@ -2287,6 +2373,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .doubt_at = if (known) |x| x.doubt_at else self.files.forgotten[l.count].doubt_at,
                 .state = if (known) |x| x.state else null,
                 .state_at = if (known) |x| x.state_at else 0,
+                .cut = if (known) |x| x.cut else .{},
             };
             const names = self.lists.idsOf(l.names);
             // What those up to the facts let go made is noted, and some of them are gone.
@@ -2354,6 +2441,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         const below = if (g.opinion != null) g.ends_below else self.endsBelow(l, g);
                         last.did.end(below);
                         if (taken) last.taken.end(below);
+                        if (!h.is.lands) last.cut = last.cut.later(.{ .at = commit_n, .below = below });
                     }
                 }
                 if (last.did.ends) last.last_end = here;
@@ -3467,6 +3555,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (f.ends) {
                 x.ended_at = @max(x.ended_at, c);
                 if (c >= x.waiting) x.waiting = 0;
+                if (!h.is.lands) x.cut = x.cut.later(.{ .at = c, .below = f.ends_below });
             }
             if (content) x.content_at = @max(x.content_at, c);
         }
@@ -3525,6 +3614,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             if (self.settlesKept(j)) continue;
                             const x = self.files.get(r.count, r.body.sync.file);
                             x.synced_below = @max(x.synced_below, r.body.sync.head);
+                            // Those of the writes before it: it goes after them.
+                            if (x.last_write) |*w| if (w.n < r.body.sync.head) {
+                                w.reach = @min(w.reach, tid);
+                            };
                         },
                         .raw => if (r.closed_at > s) continue,
                         // A second line of the same connection finds its socket again.
