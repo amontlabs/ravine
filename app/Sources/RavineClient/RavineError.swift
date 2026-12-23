@@ -233,7 +233,7 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         case .changedSinceShown: "This extension changed since its grants were shown. Read what it grants again, then confirm."
         case .unknownExtension: "No extension has this ID."
         case .shippedWithRavine: "This extension ships with Ravine. It cannot be removed, and its ID cannot be used by another."
-        case .extensionEnabled: "This extension is enabled on a computer. Disable it there first."
+        case .extensionEnabled: "This extension is enabled on a computer, or being changed there. Disable it there first."
         case .manifestRefused: "Ravine refused this extension's manifest. Fix what it names, then import it again."
         case .alreadyImported: "An extension with this ID is already imported."
         case .extensionInstalled: "This extension is already installed on the computer. Enable it instead."
