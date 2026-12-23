@@ -5948,6 +5948,11 @@ test "ravine recipe build finds the published disk and stamp gives each copy its
     try testing.expectEqual(a.len, b.len);
     try testing.expect(!std.mem.eql(u8, a, b));
 
+    // One mebibyte more than the largest disk a computer starts with.
+    const large = try runIn(tmp.path(), &.{ "recipe", "stamp", "tools", first, "--disk-mib", "65537" }, .{});
+    defer large.deinit();
+    try large.expectCode(2);
+
     const again = try runIn(tmp.path(), &.{ "recipe", "stamp", "tools", first, "--disk-mib", "1" }, .{});
     defer again.deinit();
     try again.expectCode(1);

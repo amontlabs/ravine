@@ -1215,6 +1215,13 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
         .stopping = world.stop,
     };
     const size = disk_mib orelse loaded.recipe.computer.disk_mib orelse preflight.default_disk_mib;
+    if (size > preflight.disk_mib_max) {
+        const report = try world.gpa.create(preflight.Report);
+        defer world.gpa.destroy(report);
+        _ = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch);
+        try sayPreflight(world, report, false);
+        return .{ .recipe = .recipe_preflight_refused };
+    }
     const stamped = builder.stamp(world.gpa, &cfg, &key, dest, size) catch |err| return try buildFailure(err);
     try world.out.writeAll("Stamped ");
     try io.printable.writeEscaped(world.out, dest);

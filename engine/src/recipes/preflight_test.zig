@@ -7,6 +7,7 @@ const preflight = @import("preflight.zig");
 const toml = @import("toml.zig");
 const nix = @import("nix.zig");
 const catalog = @import("catalog.zig");
+const storage = @import("storage");
 const fixtures = @import("fixtures_test.zig");
 
 const testing = std.testing;
@@ -172,4 +173,24 @@ test "every host and resource exceeding the host bounds is reported in one pass"
     defer gpa.destroy(report);
     try testing.expectError(error.Refused, preflight.check(report, source, null, .arm64, mac));
     try testing.expectEqual(@as(usize, 6), report.outcome.refused.slice().len);
+}
+
+test "a disk larger than a computer's checkpoints can be kept of is refused wherever it is built, and the largest is not" {
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    const largest = try preflight.check(report, sys_line ++ "[computer]\ndisk = \"64G\"\n", null, .arm64, .none);
+    // What a start of the computer opens, and a checkpoint of it.
+    try testing.expectEqual(@as(u64, storage.chain.disk_blocks_max) * storage.image.block_size, largest.disk_mib * 1024 * 1024);
+    for ([_][]const u8{ "65537M", "100G", "4096G" }) |size| {
+        const source = try std.fmt.allocPrint(gpa, sys_line ++ "[computer]\ndisk = \"{s}\"\n", .{size});
+        defer gpa.free(source);
+        // A recipe kept before the bound still reads: it is listed, shown and removed.
+        try testing.expectError(error.Refused, preflight.check(report, source, null, .arm64, .none));
+        const problems = report.outcome.refused.slice();
+        try testing.expectEqual(@as(usize, 1), problems.len);
+        var said: std.Io.Writer.Allocating = .init(gpa);
+        defer said.deinit();
+        try problems[0].write(&said.writer);
+        try testing.expect(std.mem.endsWith(u8, said.written(), "disk: a computer's disk is at most 64G"));
+    }
 }
