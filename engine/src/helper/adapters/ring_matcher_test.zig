@@ -890,6 +890,34 @@ test "a restore refused leaves the old guest's reserved slots pinned before the 
     try testing.expectEqual(gen, r.reader.generation);
 }
 
+test "after a restore, a transaction under way at the checkpoint is judged once it commits" {
+    // Taken after a commit, or before any was seen: which transactions were under way is not known then.
+    for ([_]bool{ true, false }) |seen| {
+        var r: Rig = undefined;
+        try r.init();
+        defer r.deinit();
+        const value = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+        try r.m.procs.launch(1, "A", value);
+        r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
+        r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+        if (seen) r.b.onDiskEvent(.{ .commit = 4 });
+        r.drain();
+        r.b.flushFacts();
+        r.b.checkpoint(0);
+        const moment = r.m.counts.moments[0];
+        _ = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4 * @as(types.Tid, @intFromBool(seen)));
+        // The restored guest goes on in the transaction it was in, and no other follows.
+        r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+        r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+        r.b.onDiskEvent(.{ .commit = 5 });
+        r.drain();
+        r.b.flushFacts();
+        _ = try r.m.decide();
+        const opinion = r.m.ofFact(0) orelse return error.NotJudged;
+        try testing.expect(opinion.eql(.{ .matched = 1 }));
+    }
+}
+
 test "a restore after any number of quiet commits is not refused for them" {
     var r: Rig = undefined;
     try r.init();
@@ -1318,6 +1346,25 @@ test "a write's data that lands 20 s later is the writer's, however many commits
     while (tid < 405) : (tid += 1) try databaseSyncs(&r, tid, 100 * second + @as(u64, tid - 5) * second / 20);
     r.b.onDiskEvent(ev(405, fileFact(.write, 11, 30)));
     try databaseSyncs(&r, 405, 120 * second);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
+
+test "data written back in place after 33 s is its writer's, when the next commit comes minutes later" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const second = std.time.ns_per_s;
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 100 * second, .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    // Programs come and go for two minutes, and change no file.
+    try databaseSyncs(&r, 5, 100 * second);
+    for (0..24) |k| {
+        const i: u32 = @intCast(k);
+        r.k.emit(proc, .{ .kind = kind(.fork), .ts = (105 + 5 * k) * second, .pser = 900 + i, .tid = 100 });
+        r.drain();
+        if (i == 6) r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
+    }
+    try databaseSyncs(&r, 6, 225 * second);
     try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
 }
 
