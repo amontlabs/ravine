@@ -116,7 +116,8 @@ pub const Console = struct {
         var rest = input;
         while (rest.len > 0) {
             const room = line_max - con.pending_len;
-            const nl = std.mem.indexOfScalar(u8, rest[0..@min(rest.len, room)], '\n');
+            // The newline can follow a full buffer without making the line too long.
+            const nl = std.mem.indexOfScalar(u8, rest[0..@min(rest.len, room + 1)], '\n');
             if (nl) |i| {
                 @memcpy(con.pending[con.pending_len..][0..i], rest[0..i]);
                 con.pending_len += i;
@@ -128,7 +129,7 @@ pub const Console = struct {
             @memcpy(con.pending[con.pending_len..][0..take], rest[0..take]);
             con.pending_len += take;
             rest = rest[take..];
-            if (con.pending_len == line_max) try con.logLine("[cut] ", now_ns, w);
+            if (rest.len > 0) try con.logLine("[cut] ", now_ns, w);
         }
     }
 
@@ -218,6 +219,20 @@ test "lines a second are bounded too, and a line too long is cut" {
     try con2.end(0, &w2);
     try testing.expect(std.mem.startsWith(u8, w2.buffered(), "[cut] "));
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "[missing newline] yyyyyyyyyy\n") != null);
+}
+
+test "a console line exactly at the limit is logged whole" {
+    const line = @as([line_max]u8, @splat('x')) ++ "\n";
+    for ([_]usize{ 0, line_max - 1, line_max, line.len }) |split| {
+        var con: Console = .init(0);
+        var out: [line_max + 16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try con.feed(line[0..split], 0, &w);
+        try con.feed(line[split..], 0, &w);
+        try con.end(0, &w);
+        try testing.expectEqual(@as(u64, 1), con.logged_lines);
+        try testing.expectEqualStrings(line, w.buffered());
+    }
 }
 
 test "fuzz: any bytes at any pace give only printable lines, within the budget" {
