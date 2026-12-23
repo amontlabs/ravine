@@ -422,7 +422,7 @@ const Prep = struct {
         // and never overwritten; its public key is trusted by every computer built from this image.
         var user_ca = ssh.cert.ensureCaInBaseLocked(gpa, p.base_dir) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Busy, error.Damaged, error.Untrusted, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => return p.failed(error.PrepFailed, "user_ca beside the base image is damaged or could not be created."),
+            error.Busy, error.Damaged, error.Untrusted, error.ImageTrustsNone, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => return p.failed(error.PrepFailed, "user_ca beside the base image is damaged or could not be created."),
         };
         defer user_ca.deinit(gpa);
 
