@@ -6814,9 +6814,9 @@ test "ravine server setup keeps the data directory of the server's service, and 
     const left = "The computers in /srv/ravine stay on disk and are no longer listed.";
     for ([_]struct { served: []const u8, asked: ?[]const u8 = null, check: []const u8, before: []const u8 = "", last: []const u8, registered: []const u8 }{
         .{ .served = "0.0.0-rc.1", .check = "Data directory: /srv/ravine\n", .last = " and registered server devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
-        .{ .served = "0.0.0", .check = "Data directory: /srv/ravine\n", .last = "Server me@gpu-box already runs Ravine 0.0.0; registered as devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
+        .{ .served = command.manifest.version, .check = "Data directory: /srv/ravine\n", .last = "Server me@gpu-box already runs Ravine " ++ command.manifest.version ++ "; registered as devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
         .{
-            .served = "0.0.0",
+            .served = command.manifest.version,
             .asked = "/srv/b",
             .check = "Service data directory: /srv/ravine\n",
             .before = "This has the service on me@gpu-box use /srv/b in place of /srv/ravine. " ++ left ++ "\nInstalled Ravine ",
@@ -6833,7 +6833,7 @@ test "ravine server setup keeps the data directory of the server's service, and 
         var ssh_buf: sys.PathBuf = undefined;
         const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-keep", try std.fmt.bufPrint(&body_buf,
             \\if [ "$1" != sh ]; then exit 1; fi
-            \\if [ "$4" = 0.0.0 ]; then
+            \\if [ "$4" = {1s} ]; then
             \\  D=${{5:-/srv/ravine}}
             \\  if [ -z "$5" ]; then printf 'RAVINE_OWN_DATA /srv/ravine\n'; fi
             \\  printf 'HOME=/home/me\nDATA=%s\nRAVINE_SEEN yes|yes|yes|no|ravine {0s}, protocol 10|\nRAVINE_READY\n' "$D"
@@ -6847,7 +6847,7 @@ test "ravine server setup keeps the data directory of the server's service, and 
             \\D=${{4:-/srv/ravine}}
             \\if [ "$D" = /srv/ravine ]; then same=yes; else same=no; fi
             \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=%s\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nserved_path=/home/me/.local/bin/ravine\nserved_version=ravine {0s}, protocol 10\nsame_data=%s\nown_data=/srv/ravine\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n' "$D" "$same"
-        , .{row.served}), &ssh_buf);
+        , .{ row.served, command.manifest.version }), &ssh_buf);
         var words: std.ArrayList([]const u8) = .empty;
         defer words.deinit(gpa);
         try words.appendSlice(gpa, &.{ "server", "check", "me@gpu-box", "--ssh-path", ssh });
@@ -6895,16 +6895,16 @@ test "ravine server update moves no data, and registers the data directory it fi
     try add.expectCode(0);
     // An update gives the directory that is registered with `keep`, so that it takes the place of none.
     var ssh_buf: sys.PathBuf = undefined;
-    const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-found",
+    const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-found", std.fmt.comptimePrint(
         \\if [ "$1" != sh ]; then exit 1; fi
         \\case "$5 $6" in '/srv/old keep'|'/srv/ravine keep') ;; *) exit 1 ;; esac
-        \\printf 'HOME=/home/me\nDATA=/srv/ravine\nRAVINE_OWN_DATA /srv/ravine\nRAVINE_SEEN yes|yes|yes|yes|ravine 0.0.0, protocol 10|\nRAVINE_READY\n'
+        \\printf 'HOME=/home/me\nDATA=/srv/ravine\nRAVINE_OWN_DATA /srv/ravine\nRAVINE_SEEN yes|yes|yes|yes|ravine {s}, protocol 10|\nRAVINE_READY\n'
         \\while read -r line; do if [ "$line" = END ]; then break; fi; done
         \\printf 'RAVINE_STREAM\n'
         \\cat >/dev/null
         \\printf 'RAVINE_OK\n'
         \\exit 0
-    , &ssh_buf);
+    , .{command.manifest.version}), &ssh_buf);
     for ([_][]const u8{ " Its data is in /srv/ravine, as before, and devbox is registered with that now.\n", "\n" }) |last| {
         const update = try runProgram(&.{ "server", "update", "devbox", "--bundle", bundle, "--data", data, "--ssh-path", ssh }, null);
         defer update.deinit();
