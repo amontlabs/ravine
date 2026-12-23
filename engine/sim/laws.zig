@@ -235,12 +235,15 @@ fn importOnlyAsked(t: *const Transition, its_case: *bool) ?[]const u8 {
 }
 
 /// How a copy-in whose setup or start ended with no next step is told: nothing was copied, so a
-/// step done, or one whose outcome is not known, is told `invalid_state`; any other failure as
-/// the step failed.
+/// step done, one whose outcome is not known, or one that failed with nothing more to say, is told
+/// `invalid_state`; any other failure as the step failed.
 fn copyInTold(finished: api.OperationOutcome) api.OperationOutcome {
     return switch (finished) {
         .done => .{ .failed = .invalid_state },
-        .failed => |code| if (code == .outcome_unknown) .{ .failed = .invalid_state } else finished,
+        .failed => |code| switch (code) {
+            .outcome_unknown, .driver_failed => .{ .failed = .invalid_state },
+            else => finished,
+        },
     };
 }
 
@@ -6171,7 +6174,8 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             return .{ .op = op };
         },
         // An answer starts on its way; Allow & add and Always deny first add the rule for the
-        // line's host, and the answer carries that rule's number.
+        // line's host, and the answer carries that rule's number. An Allow & add answers with the
+        // operation of its rule, which may fail; the rule of an Always deny is in force already.
         .network_answer_ask => |*a| {
             const was = rowOf(&before.computers, a.computer) orelse return null;
             const line = answeredLine(before, a) orelse return null;
@@ -6193,7 +6197,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
                         c.mark = mark;
                     }
                     c.started = .{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } };
-                    answer_op = ids.make(ids.OperationId, before.next.operation + 1);
+                    if (narrowing) answer_op = ids.make(ids.OperationId, before.next.operation + 1);
                 },
             }
             const work: core.Work = .{ .answer_ask = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line, .action = a.action, .version = version } };

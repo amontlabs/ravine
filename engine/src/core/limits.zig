@@ -118,6 +118,9 @@ pub const extension_items: comptime_int = sizes.extension_items;
 pub const extension_installs: comptime_int = sizes.extension_installs;
 pub const secrets: comptime_int = sizes.secrets;
 pub const secret_attachments: comptime_int = sizes.secret_attachments;
+/// The secrets attached to one computer at most: what the lease of its helper holds. A call past it
+/// is refused before it reaches the log (`core.attachPastShare`).
+pub const secrets_per_computer = 32;
 pub const links: comptime_int = sizes.links;
 pub const ports: comptime_int = sizes.ports;
 /// The most links one computer has pending, and ports it holds: a computer that stops cancels

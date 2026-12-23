@@ -184,11 +184,13 @@ pub const import_threads = core.limits.computers;
 /// Every operation under way has one effect: the queue holds all of them.
 const queue_capacity = core.limits.operations;
 
-// A computer's whole policy goes into its lease: every host it may allow and every host it may
-// read fits there, so no change the core accepts is refused for want of room in the lease.
+// A computer's whole policy goes into its lease: every host it may allow, every host it may read and
+// every secret attached to it fits there, so no change the engine accepts is refused for want of room
+// in the lease.
 comptime {
     if (lease_mod.hosts_max < core.limits.allowed_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may allow");
     if (lease_mod.hosts_max < core.limits.read_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may read");
+    if (lease_mod.secrets_max < core.limits.secrets_per_computer) @compileError("the lease holds fewer secrets than may be attached to a computer");
     if (lease_mod.services_max < api.services_max or lease_mod.service_name_max < api.ServiceName.capacity) @compileError("the lease holds fewer services than a computer may be granted");
     if (lease_mod.rule_field_values_max < api.field_values_max or lease_mod.rule_field_max < api.FieldKey.capacity or lease_mod.rule_field_max < api.FieldValue.capacity) @compileError("the lease holds less of a field match than a rule may name");
 }

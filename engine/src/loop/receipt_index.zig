@@ -261,8 +261,13 @@ const Reader = struct {
             var name_buf: std.ArrayList(u8) = .empty;
             // A connection that ended before it named a host has an address alone: it is of no host.
             if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| if (host.len > 0) {
-                const list = if (receipts.refusedConnection(l)) &index.denied else &index.seen;
-                try list.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null);
+                const list: ?*Hosts = switch (receipts.connectionOutcome(l)) {
+                    .reached => &index.seen,
+                    .refused => &index.denied,
+                    // Nobody refused it, and it was not reached.
+                    .failed => null,
+                };
+                if (list) |of| try of.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null);
             };
         }
         // The taps take a line whole or not at all, last of what may fail: a line the index does not

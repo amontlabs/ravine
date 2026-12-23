@@ -1651,6 +1651,9 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
         }
     }
     var version = answerVersion(state, a.computer, &state.ask_lines.items[at]);
+    // The change of the rules an Allow & add waits for. It is what the caller is told to follow: when
+    // it fails the host is not added and the request is refused, though the helper took the answer.
+    var rule_op: ?ids.OperationId = null;
     if (adds) |action| {
         const line = &state.ask_lines.items[at];
         const rule = askRule(line, action);
@@ -1667,7 +1670,8 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
             try takeRuleEdit(ctx, a.computer, &edit);
         }
         version = try commitPolicyEpoch(ctx, a.computer, narrowing);
-        _ = try startOperation(ctx, &.{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } });
+        const op = try startOperation(ctx, &.{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } });
+        if (!narrowing) rule_op = op;
     } else if (!roomForOperation(ctx)) return refuse(.table_full);
     const line = &state.ask_lines.items[at];
     line.status = .answered;
@@ -1681,7 +1685,7 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
         .action = a.action,
         .version = version,
     } });
-    return accept(.{ .op = op });
+    return accept(.{ .op = rule_op orelse op });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2038,6 +2042,28 @@ fn addSecret(ctx: *Ctx, a: *const input.SecretMeta) Error!api.Reply {
         try emit(ctx, .secret_host, .{ .secret = id, .host = host.* });
     }
     return accept(.{ .secret = .{ .secret = id, .name = a.name, .allowed_hosts = a.allowed_hosts } });
+}
+
+/// Whether `a`, a call not answered yet that names a secret and a computer there are, asks for one
+/// secret more than a computer holds (`limits.secrets_per_computer`), those being attached counted.
+/// The engine refuses it before it reaches the log, and `attachSecret` does not: a log may hold one
+/// that an earlier build took, and is replayed to the state that build had.
+pub fn attachPastShare(state: *const State, a: *const api.Attach) bool {
+    if (state_mod.indexOf(&state.secrets, a.secret) == null or state_mod.indexOf(&state.computers, a.computer) == null) return false;
+    var n: usize = 0;
+    for (state.attachments.constSlice()) |*row| {
+        if (row.computer != a.computer) continue;
+        // Refused for that, whatever the computer holds.
+        if (row.secret == a.secret or row.env_var.eql(&a.env_var)) return false;
+        n += 1;
+    }
+    for (state.operations.constSlice()) |*op| switch (state_mod.touches(&op.work)) {
+        .attach => |w| if (w.computer == a.computer) {
+            n += 1;
+        },
+        .computer, .fork, .network_mode, .host, .read, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => {},
+    };
+    return n >= limits.secrets_per_computer;
 }
 
 fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
@@ -2890,11 +2916,24 @@ fn importLine(op: *const Operation, outcome: moves.Outcome, finished: api.Operat
 /// How a copy-in whose setup or start ended as `outcome`, told `finished`, with no next step is
 /// told. No import was ever issued, so nothing was copied: a step that ended done left its
 /// computer not running, and one that gave up is told as not running as well, never as a copy
-/// that may be in place; one that failed is told by its own failure.
+/// that may be in place. One that failed is told by its own failure, but for the plain one: of an
+/// import that says the copy failed, and here none was tried.
 fn copyInEnd(outcome: moves.Outcome, finished: api.OperationOutcome) api.OperationOutcome {
-    return switch (outcome) {
-        .done, .gave_up => .{ .failed = .invalid_state },
-        .failed => finished,
+    const not_running: api.OperationOutcome = .{ .failed = .invalid_state };
+    switch (outcome) {
+        .done, .gave_up => return not_running,
+        .failed => {},
+    }
+    return switch (finished) {
+        .done => finished,
+        .failed => |code| switch (code) {
+            .driver_failed => not_running,
+            .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed => finished,
+            .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => finished,
+            .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused => finished,
+            .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => finished,
+            .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => finished,
+        },
     };
 }
 
@@ -3659,7 +3698,7 @@ pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
             for (state.links.constSlice()) |*row| {
                 if (row.computer == l.computer and std.mem.eql(u8, row.url.slice(), l.url.slice())) return .settled;
             }
-            return .now;
+            return if (takesOnlyLink(state, l.computer)) .later else .now;
         },
         .hold_ended => |*e| {
             const c = &state.computers.items[state_mod.indexOf(&state.computers, e.computer) orelse return .settled];
@@ -3668,6 +3707,19 @@ pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
         },
         .port_finished, .computer_exited, .held, .yes_spent, .helper_listening, .listeners_seen, .computer_paused => return .now,
     }
+}
+
+/// Whether a new link of `computer`, which has one waiting already, would push out the only link of
+/// another computer: a full table makes room with the oldest link of all (`observation`). Such a link
+/// waits until a place is free, so that programs that ask for many never take the one you are to
+/// answer. What makes room is left as it is: the engine's log is played again by it.
+fn takesOnlyLink(state: *const State, computer: ids.ComputerId) bool {
+    if (!state.links.isFull()) return false;
+    const oldest = state.links.items[0].computer;
+    if (oldest == computer or countOf(&state.links, oldest) > 1) return false;
+    const own = countOf(&state.links, computer);
+    // At its share, its own oldest makes room.
+    return own > 0 and own < limits.links_per_computer;
 }
 
 fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
