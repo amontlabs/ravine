@@ -168,6 +168,12 @@ final class FakeEngine: @unchecked Sendable {
     private var nextAskLine: UInt32 = 0
     private(set) var running: [UInt64: Running] = [:]
     private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
+    /// The lines of this history's events already made, by record and number: a long record is asked for
+    /// many times.
+    private var writtenLines: [UInt64?: [UInt64: RecordLine]] = [:]
+    /// The records, by computer or nil for the engine's own, that a start of the engine mended: each holds
+    /// these lines and none else.
+    var mendedRecords: [UInt64?: [RecordLine]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
     /// What every diff answers; nil for an engine that has none.
@@ -223,6 +229,8 @@ final class FakeEngine: @unchecked Sendable {
     var inputsPerFollow = Int.max
     /// The last event of this history the store showed, as `Harness` tells it.
     private var shownSeq: UInt64 = 0
+    /// How many of the newest events are not in the record yet.
+    var recorderBehind: UInt64 = 0
     /// Whether this fake engine was launched with `--managed-by-app`.
     var managedByApp = true
     /// Set to `true` once `stopEngine` accepts a stop request.
@@ -236,6 +244,9 @@ final class FakeEngine: @unchecked Sendable {
     var unreadableRecordLineAt: UInt64?
     /// The same, in the engine's own record.
     var unreadableEngineRecordLineAt: UInt64?
+    /// The lines of a computer's record it says yes to are handed out as text in which the client reads not
+    /// even a number.
+    var numberlessRecordLines: ((UInt64) -> Bool)?
     /// Reads of every computer's own record fail.
     var failComputerRecords = false
     /// A record read page by page hands out this many lines a page; nil is one page.
@@ -414,6 +425,7 @@ final class FakeEngine: @unchecked Sendable {
             running = [:]
             ring = []
             eventData = [:]
+            writtenLines = [:]
             shownSeq = 0
             var next = state
             next.history = Wire.historyHex(generation)
@@ -921,6 +933,24 @@ final class FakeEngine: @unchecked Sendable {
             guard let i = index(c), state.computers[i].state == .running, state.computers[i].op == nil else { return }
             state.computers[i].pauseCause = cause
             input([setState(c, .paused)])
+        }
+    }
+
+    /// The helper of computer `c` is gone and nobody asked for that: as the core, the computer is stopped
+    /// at once, by no operation. With `gap`, the recorder first says in its record that lines are missing,
+    /// as it does when a helper's link closes.
+    func exit(_ c: UInt64, gap: Bool = false) {
+        locked {
+            guard let i = index(c), [.running, .paused, .notObserved].contains(state.computers[i].state) else { return }
+            if gap {
+                // Its line takes the number of an event that no computer's record holds.
+                input([(.sessionRegistered, ["session": id()])])
+                extraRecordLines[c, default: []].append(Wire.recordLine(
+                    seq: state.seq, history: state.history, eventSeq: 0, computer: c,
+                    timeNs: 1_764_000_000_000_000_000 + Int64(state.seq) * 1_000_000, kind: "gap",
+                    fields: ["cause": "source_died"], outside: "recorder"))
+            }
+            input([setState(c, .stopped)])
         }
     }
 
@@ -1668,8 +1698,9 @@ final class FakeEngine: @unchecked Sendable {
 
     func engineStatusRow() -> EngineStatus {
         Wire.decode(EngineStatus.self, [
-            "v": 7, "version": 4, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
-            "recorder_state": "running", "computers_count": state.computers.count,
+            "v": 7, "version": 4, "history": state.history, "event_seq": state.seq,
+            "recorder_acked_seq": state.seq - min(state.seq, recorderBehind),
+            "recorder_state": recorderBehind > 0 ? "behind" : "running", "computers_count": state.computers.count,
         ] as [String: Any])
     }
 
@@ -1714,9 +1745,11 @@ final class FakeEngine: @unchecked Sendable {
     /// The record of computer `c`: one line for each event of this history that names it. The
     /// engine's own record, for a nil `c`, holds every event.
     func recordLines(_ c: UInt64?) -> [RecordLine] {
-        eventData.keys.sorted().compactMap { seq -> RecordLine? in
+        if let mended = mendedRecords[c] { return mended }
+        let lines = eventData.keys.sorted().compactMap { seq -> RecordLine? in
             guard let (kind, data) = eventData[seq] else { return nil }
             if let c, (data["computer"] as? UInt64) != c { return nil }
+            if let written = writtenLines[c, default: [:]][seq] { return written }
             var fields: [String: Any] = [:]
             for (k, v) in data {
                 switch k {
@@ -1725,10 +1758,14 @@ final class FakeEngine: @unchecked Sendable {
                 default: fields[k] = v
                 }
             }
-            return Wire.recordLine(
+            let line = Wire.recordLine(
                 seq: seq, history: state.history, eventSeq: seq, computer: c,
                 timeNs: 1_764_000_000_000_000_000 + Int64(seq) * 1_000_000, kind: kind.rawValue, fields: fields)
-        } + (c.flatMap { extraRecordLines[$0] } ?? [])
+            writtenLines[c, default: [:]][seq] = line
+            return line
+        }
+        guard let extra = c.flatMap({ extraRecordLines[$0] }), !extra.isEmpty else { return lines }
+        return (lines + extra).sorted { $0.seq < $1.seq }
     }
 }
 
@@ -1919,15 +1956,18 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
         ) { e throws(RavineError) in
             if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
             if query.computer != nil, e.failComputerRecords { throw .failed(.logDamaged, message: "log_damaged") }
-            let lines = e.recordLines(query.computer).filter { line in
+            let matching = e.recordLines(query.computer).filter { line in
                 (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
             }
+            let lines = Array(matching.prefix(query.limit.map(Int.init) ?? matching.count))
             e.recordAnswers[key, default: []].append(lines.map(\.seq))
             let bad = query.computer == nil ? e.unreadableEngineRecordLineAt : e.unreadableRecordLineAt
-            guard bad != nil else { return lines.map(RecordEntry.line) }
+            let numberless = query.computer == nil ? nil : e.numberlessRecordLines
+            guard bad != nil || numberless != nil else { return lines.map(RecordEntry.line) }
             // The answer goes through the client's own reading of the text the engine hands out.
             let text = lines.map { line in
-                line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
+                if numberless?(line.seq) == true { return #"{"v":1}"# }
+                return line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
             }.joined(separator: "\n")
             return RecordLine.decodeEntries(Data(text.utf8), after: query.afterSeq)
         }

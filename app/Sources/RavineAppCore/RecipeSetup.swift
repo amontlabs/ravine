@@ -48,18 +48,51 @@ public struct RavineCommand: Sendable, Equatable {
     }
 
     /// Runs it with `arguments`, off the main thread, and gives what it printed on both its
-    /// outputs, in the order it printed it.
+    /// outputs, in the order it printed it. Once the task that asked is cancelled the program is asked to
+    /// end (SIGTERM), and what it printed until then is given.
     public func run(_ arguments: [String]) async -> RavineCommandOutput {
+        let running = Running()
         let executable = executable
         let environment = environment
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: Self.runBlocking(executable: executable, arguments: arguments, environment: environment))
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: Self.runBlocking(
+                        executable: executable, arguments: arguments, environment: environment, running))
+                }
+            }
+        } onCancel: {
+            running.end()
+        }
+    }
+
+    /// The program of one run, once it started, and whether it was asked to end.
+    private final class Running: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var ended = false
+
+        /// Starts `next`; false when the run was ended before.
+        func start(_ next: Process) throws -> Bool {
+            try lock.withLock {
+                guard !ended else { return false }
+                try next.run()
+                process = next
+                return true
+            }
+        }
+
+        func end() {
+            lock.withLock {
+                ended = true
+                if let process, process.isRunning { process.terminate() }
             }
         }
     }
 
-    private static func runBlocking(executable: String, arguments: [String], environment: [String: String]) -> RavineCommandOutput {
+    private static func runBlocking(
+        executable: String, arguments: [String], environment: [String: String], _ running: Running
+    ) -> RavineCommandOutput {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -70,7 +103,7 @@ public struct RavineCommand: Sendable, Equatable {
         process.standardOutput = pipe
         process.standardError = pipe
         do {
-            try process.run()
+            guard try running.start(process) else { return RavineCommandOutput(status: -1, text: "The ravine command was not started.") }
         } catch {
             return RavineCommandOutput(status: -1, text: "The ravine command could not be started.")
         }
@@ -129,7 +162,7 @@ public struct RecipeService: Sendable {
     static let failureLines = 6
 }
 
-/// One making of a computer from a recipe, as the dialog follows it.
+/// One making of a computer from a recipe, as the dialog follows it. `FleetStore` keeps it while it runs.
 @MainActor
 @Observable
 public final class RecipeSetupRun {
@@ -142,8 +175,24 @@ public final class RecipeSetupRun {
         case made(String)
     }
 
+    /// What a run makes.
+    public struct Making: Equatable, Sendable {
+        public let computer: String
+        public let recipe: String
+
+        public init(computer: String, recipe: String) {
+            self.computer = computer
+            self.recipe = recipe
+        }
+    }
+
     public private(set) var phase: Phase = .idle
+    /// What the last run started makes.
+    public private(set) var making: Making?
+    /// Whether a dialog shows how it goes.
+    @ObservationIgnored public var isShown = false
     @ObservationIgnored private var run = 0
+    @ObservationIgnored private var task: Task<Void, Never>?
 
     public init() {}
 
@@ -172,12 +221,19 @@ public final class RecipeSetupRun {
         let arguments = RecipeService.setupArguments(
             computer: computer, mode: mode, recipe: recipe, dataDirectory: service.dataDirectory, host: host)
         phase = .running
+        making = Making(computer: computer, recipe: recipe)
         run += 1
         let mine = run
-        Task { @MainActor [weak self] in
+        task = Task { @MainActor [weak self] in
             let output = await runner(arguments)
             guard let self, self.run == mine else { return }
             self.phase = output.status == 0 ? .made(computer) : .failed(RecipeService.failureText(output))
         }
     }
+
+    /// Waits until the run under way has ended.
+    public func ended() async { await task?.value }
+
+    /// Asks the command under way to end.
+    public func cancel() { task?.cancel() }
 }

@@ -192,8 +192,9 @@ enum RecipeText {
     static func strings(in text: String, section: String, key: String) -> [String]? {
         var current = ""
         var collecting: String?
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = uncommented(raw).trimmingCharacters(in: .whitespaces)
+        // By scalar, as `ravine` reads it by byte: a CRLF is one `Character`, and so is a `#` with a mark on it.
+        for raw in text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = uncommented(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             if var held = collecting {
                 held += " " + line
                 if closes(held) { return parseList(held) }
@@ -220,9 +221,9 @@ enum RecipeText {
     }
 
     /// `line` without its comment: a `#` outside a string starts one.
-    private static func uncommented(_ line: Substring) -> String {
-        var quote: Character?
-        var out = ""
+    private static func uncommented(_ line: Substring.UnicodeScalarView) -> String {
+        var quote: Unicode.Scalar?
+        var out = String.UnicodeScalarView()
         for ch in line {
             if let open = quote {
                 if ch == open { quote = nil }
@@ -233,7 +234,7 @@ enum RecipeText {
             }
             out.append(ch)
         }
-        return out
+        return String(out)
     }
 
     /// Whether `value` holds a `]` outside a string: the list ends there.

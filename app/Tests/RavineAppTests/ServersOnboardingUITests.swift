@@ -91,6 +91,7 @@ import Testing
                 }
                 return box.cli
             },
+            ravineProgramPath: "/Applications/Ravine.app/Contents/Helpers/ravine",
             localVersion: localVersion)
         await fleet.firstLocalSetupRead.value
         return (fleet, { try? FileManager.default.removeItem(at: root) })

@@ -361,13 +361,13 @@ public struct ExtensionInspectKey: Hashable, Sendable {
 }
 
 public enum PanelFormat {
-    /// What a cell shows: a number with thin-space thousands, a text as it is, a yes or no, and
-    /// a dash for null or anything else.
+    /// What a cell shows: a number with thin-space thousands, a text as a row shows one a program chose, a
+    /// yes or no, and a dash for null or anything else.
     public static func text(_ value: JSONValue) -> String {
         switch value {
         case .null: "—"
         case .bool(let b): b ? "yes" : "no"
-        case .string(let s): s.isEmpty ? "—" : s
+        case .string(let s): s.isEmpty ? "—" : ShownText.inRow(s)
         case .int(let n): grouped(n.magnitude, negative: n < 0)
         case .uint(let n): grouped(n, negative: false)
         case .double(let d): decimal(d)
