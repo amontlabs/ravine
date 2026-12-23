@@ -539,6 +539,34 @@ import Testing
         return (log, unreadable)
     }
 
+    /// Reports left out of a span are said even when an older fact is still held before them,
+    /// and a span no line was left out of is whole.
+    @Test func aSpanWithReportsLeftOutIsCutThoughAnOlderFactIsHeld() {
+        // Facts 1, 2 and 9,000 among 17,400 lines, a nanosecond apart.
+        let log = RecordLog(lines: (1...UInt64(17_400)).map {
+            RecordLogBoundsTests.line($0, is: [1, 2, 9_000].contains($0) ? .fact : .report, timeNs: Int64($0))
+        })
+        #expect(log.lines.first?.seq == 1 && log.isTruncated)
+        let firstReport = log.lines.first { $0.is == .report }!.seq
+        func cut(_ window: WorkspaceWindow) -> Bool { WorkspaceScoping.isCut(own: log, window: window, ancestors: []) }
+        #expect(cut(.live))
+        #expect(cut(.seq(after: nil, through: 17_400)))
+        #expect(cut(.seq(after: 1, through: 9_000)))
+        #expect(cut(.seq(after: firstReport - 2, through: 17_400)))
+        #expect(!cut(.seq(after: firstReport - 1, through: 17_400)))
+        #expect(!cut(.seq(after: nil, through: 2)))
+        #expect(cut(.time(from: nil, to: 17_400)))
+        #expect(cut(.time(from: 1, to: 9_000)))
+        #expect(cut(.time(from: Int64(firstReport) - 2, to: 17_400)))
+        #expect(!cut(.time(from: Int64(firstReport) - 1, to: 17_400)))
+        #expect(!cut(.time(from: nil, to: 2)))
+        let above = ReceiptCut.Segment(computer: 2, afterSeq: 1, throughSeq: 9_000)
+        let whole = ReceiptCut.Segment(computer: 2, afterSeq: nil, throughSeq: 2)
+        let own = WorkspaceWindow.seq(after: nil, through: 4)
+        #expect(WorkspaceScoping.isCut(own: RecordLog(), window: own, ancestors: [(above, log)]))
+        #expect(!WorkspaceScoping.isCut(own: RecordLog(), window: own, ancestors: [(whole, log)]))
+    }
+
     /// A record cut to its bounds that holds no line read, as when one line past 64 MiB took
     /// the place of all, still says lines may be missing, in every lens.
     @Test func aRecordCutToNoLineStillSaysItIsCut() async {

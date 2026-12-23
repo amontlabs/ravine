@@ -1643,19 +1643,20 @@ public final class RavineStore {
         }
     }
 
-    private nonisolated static func nextRecordItems(
+    nonisolated static func nextRecordItems(
         log: RecordLog, changed: Bool, beforeNil: Bool, incremental: Bool,
         priorItems: [HistoryBuilder.Item], priorMayLackLines: Bool?, newEngineEvents: [RecordLine]
     ) -> ([HistoryBuilder.Item]?, Bool) {
         if !changed && !beforeNil { return (nil, false) }
         if beforeNil || !incremental { return (HistoryBuilder.recordItems(log.lines), true) }
-        let minSeq = log.lines.first?.seq
-        let evicted = priorItems.first?.recordLineSeq.map { seq in minSeq.map { seq < $0 } ?? true } ?? false
+        // A line still held may be older than one left out, so each item's own line is looked up.
+        func isHeld(_ item: HistoryBuilder.Item) -> Bool { item.recordLineSeq.map(log.holds(seq:)) ?? true }
+        let evicted = log.isTruncated && !priorItems.allSatisfy(isHeld)
         if newEngineEvents.isEmpty && !evicted { return (nil, log.mayLackLines != priorMayLackLines) }
-        var next = evicted ? priorItems.filter { $0.recordLineSeq.map { s in minSeq.map { s >= $0 } ?? false } ?? true } : priorItems
+        var next = evicted ? priorItems.filter(isHeld) : priorItems
         if !newEngineEvents.isEmpty {
             let decoder = RecordEventDecoder()
-            for line in newEngineEvents where minSeq.map({ line.seq >= $0 }) ?? false {
+            for line in newEngineEvents where log.holds(seq: line.seq) {
                 if let item = HistoryBuilder.recordItem(line, using: decoder) { next.append(item) }
             }
         }

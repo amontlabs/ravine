@@ -104,6 +104,8 @@ Ravine records only what crosses the network boundary or writes to the virtual d
 ## Current limits and gaps
 
 - **File diffs show paths and sizes, not line patches:** Today the Diff lens and exported receipts list changed file paths, change kinds and byte sizes. Line-by-line patch diffs are proposed on the [roadmap](/roadmap).
+- **The app holds 10,000 lines of each record:** The record on disk keeps every line. When a record is longer than the app holds (a Linux boot alone can report more), the app leaves out the oldest guest reports first, so facts stay visible, and says that lines are missing.
+- **A copied receipt stops at 64 MiB:** Save a longer one to a file, which has no such limit.
 - **No conversation prompt/reasoning view yet:** Model calls currently record models, token counts, stop reasons and tool calls; full conversation text capture is queued in the [backlog](/backlog).
 - **Receipts are local and unsigned today:** Off-machine anchoring, cryptographic signatures and a standalone offline verifier for PR reviews are staged later in the [backlog](/backlog).
 
