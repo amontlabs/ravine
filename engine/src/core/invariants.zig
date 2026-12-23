@@ -1066,7 +1066,14 @@ fn checkOperations(state: *const State) InvariantError!void {
                             if (!sameRuleRow(state, w.change.computer, r)) return error.OperationCannotFinish;
                         }
                     },
-                    .remove => if (present == w.narrowing) return error.OperationCannotFinish,
+                    // A narrowing asked after a widening may have taken its rule out too: the
+                    // extension the rule is of was turned off. The widening then takes nothing in.
+                    .remove => if (present) {
+                        if (w.narrowing) return error.OperationCannotFinish;
+                    } else if (!w.narrowing) {
+                        const at = state_mod.indexOf(&state.computer_marks, w.change.computer) orelse return error.RowMissing;
+                        if (!state.computer_marks.items[at].passed(w.epoch)) return error.OperationCannotFinish;
+                    },
                     // Off is in force from its call on, and on once it is done.
                     .ask_unlisted => if ((try computerOf(state, w.change.computer)).ask_unlisted) return error.OperationCannotFinish,
                 }

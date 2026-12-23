@@ -5006,3 +5006,40 @@ test "why a computer is paused stays with it until it runs or stops, and is neve
     try testing.expectEqual(null, causeOf(&h, m.base));
     try h.follow();
 }
+
+/// The next start reads the state as the engine saves it when it stops now.
+fn expectReadAtNextStart(h: *const Harness) !void {
+    const buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(buf);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    _ = try codec.decodeState(try codec.encodeState(h.state, 1, buf), back);
+}
+
+test "an extension turned off while one of its rules is being taken out is read at the next start" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const allow = try acmeRule("allow-web-search", .allow, "api.acme.dev", .{ .versioned_prefix = try api.ToolKind.init("web_search_") });
+    const hold = try acmeRule("hold-web-fetch", .hold, "api.acme.dev", .{ .versioned_prefix = try api.ToolKind.init("web_fetch_") });
+    try stage(&h, m.base, &.{ .{ .rule = allow }, .{ .rule = hold } });
+    _ = try acceptedOf(try activate(&h, m.session, m.next, .install, m.base, 2));
+    try h.driverOk();
+    // The computer starts: its driver answers none of what follows until it is done.
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    const start = h.lastEffect();
+    // A hold taken out lets more through: its rule stays until the driver has it.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, .{ .network = .{ .remove_rule = .{ .computer = m.base, .id = hold.id } } }));
+    const removal = h.lastEffect();
+    try testing.expectEqual(@as(usize, 2), rulesOfAcme(&h));
+    _ = try acceptedOf(try h.call(m.session, m.next + 3, try disableCall(m.base)));
+    const off = h.lastEffect();
+    try testing.expectEqual(@as(usize, 0), rulesOfAcme(&h));
+    try expectReadAtNextStart(&h);
+    try h.finish(start, .ok);
+    try h.finish(removal, .ok);
+    try h.finish(off, .ok);
+    try testing.expectEqual(@as(usize, 0), rulesOfAcme(&h));
+    try h.follow();
+    try expectReadAtNextStart(&h);
+}
