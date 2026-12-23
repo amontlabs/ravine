@@ -35,7 +35,8 @@
 //! The observer reads filesystem blocks of 4 KiB from `fs_offset` on the disk. A write that
 //! starts inside a block says that part as a `partial_block` gap and hands on the blocks after
 //! it, never shifted to another block; the observer says a part past the last whole block the
-//! same way. A write of zeroes or a discard is handed to it as the zeros that landed, up to
+//! same way. A discard of free blocks, as ext4 makes one of what it freed, is not told. Any other,
+//! and a write of zeroes, is handed to it as the zeros that landed, up to
 //! `zeroes_read_max` bytes, and as a `zeroes_unread` gap past that.
 //!
 //! libkrun's worker thread calls `before`, `written` and `done`, and a control thread of the
@@ -76,6 +77,8 @@ pub const Stats = struct {
     partial_block_gaps: u64 = 0,
     /// Bytes outside the filesystem the observer reads.
     outside_fs: u64 = 0,
+    /// Discards of blocks that were free already, which the observer is not told.
+    free_discards: u64 = 0,
     /// Writes of zeroes or discards too large to read block by block.
     zeroes_unread: u64 = 0,
     /// Changes libkrun said failed after `before` let them through.
@@ -300,7 +303,8 @@ pub const Hook = struct {
             defer obs.endCall();
             if (!ok) self.notRead(obs, .partial_block, offset, len) else switch (kind) {
                 .write => {},
-                .write_zeroes, .discard => self.zeroesLanded(obs, offset, len),
+                .write_zeroes => self.zeroesLanded(obs, offset, len),
+                .discard => if (!self.wasFree(obs, offset, len)) self.zeroesLanded(obs, offset, len),
             }
         }
         if (self.after) |a| a.call(a.ctx);
@@ -338,6 +342,14 @@ pub const Hook = struct {
         if (bytes.len % block_size != 0) self.stats.partial_block_gaps += 1;
         obs.written(rel / block_size, bytes);
         if (obs.namesWait()) self.names_wait.broadcast();
+    }
+
+    /// Whether a discard is of whole blocks that are free: it changes nothing anyone holds.
+    fn wasFree(self: *Hook, obs: *observer.Observer, offset: u64, len: u64) bool {
+        const at = std.math.sub(u64, offset, self.fs_offset) catch return false;
+        if (at % block_size != 0 or len % block_size != 0 or !obs.areFree(at / block_size, len / block_size)) return false;
+        self.stats.free_discards += 1;
+        return true;
     }
 
     /// A write of zeroes or a discard that landed: zeros, handed to the observer as they read, in

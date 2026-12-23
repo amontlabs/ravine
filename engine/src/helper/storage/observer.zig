@@ -1119,6 +1119,34 @@ pub const Observer = struct {
         self.applyCommit();
     }
 
+    /// Whether blocks `first..first+n` are free by the last commit applied: none is a file's or the
+    /// filesystem's own. Then a discard of them throws away nothing: ext4 mounted with `discard` gives up
+    /// what a transaction freed once it committed, and `fstrim` all that is free. False when it is not
+    /// known, and for blocks of more than two groups, whose bitmaps are not read while a guest waits.
+    pub fn areFree(self: *Observer, first: u64, n: u64) bool {
+        if (n == 0 or !self.known() or first < self.geo.first_data or !self.geo.within(first, n)) return false;
+        const end = first + n;
+        if (end > self.groupEnd(self.groupEnd(first))) return false;
+        for ([_]*const Known{ &self.owners, &self.dirs }) |x| {
+            const held = x.upTo(first);
+            if (held.file != null or held.end < end) return false;
+        }
+        const i = floorOf(ext4.Range, "start", self.meta, end - 1);
+        if (i) |x| if (self.meta[x].start + self.meta[x].len > first) return false;
+        var bits: Block = undefined;
+        for (first..end) |b| {
+            const bit = b - self.geo.first_data;
+            if (b == first or bit % self.geo.bpg == 0) {
+                if (!self.readNewest(self.geo.groups[@intCast(bit / self.geo.bpg)].bbitmap, &bits)) return false;
+            }
+            const at: usize = @intCast(bit % self.geo.bpg);
+            if (bits[at / 8] >> @intCast(at % 8) & 1 != 0) return false;
+            // A copy the log holds of what a block was can still be written there.
+            if (self.newest(b).waits()) return false;
+        }
+        return true;
+    }
+
     /// The guest wrote blocks `first..first+n` and what they hold now is not read: a gap, and
     /// nothing is believed of them any more.
     pub fn unread(self: *Observer, reason: GapReason, first: u64, n: u64) void {

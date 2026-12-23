@@ -533,6 +533,32 @@ test "who tries the hook's lock has it only when nobody does, and gives it back 
     try testing.expectEqual(@as(u32, 0), r.hook.callers.load(.acquire));
 }
 
+test "a discard of free blocks is told nobody, whatever its size, and of any other the zeros" {
+    const blocks = bh.zeroes_read_max / bs + 512;
+    var r: Rig = undefined;
+    try r.init(blocks, false);
+    defer r.deinit();
+    var w: Watch = undefined;
+    try w.init(blocks);
+    defer w.deinit();
+    r.hook.observer = &w.obs;
+    const free = image.first_data + 8;
+    for ([_]u64{ 2, bh.zeroes_read_max / bs + 1 }) |n| {
+        try testing.expectEqual(krun.HookVerdict.proceed, r.before(.discard, free * bs, n * bs));
+        try r.done(.discard, free * bs, n * bs, true);
+    }
+    var got: std.ArrayList(u64) = .empty;
+    defer got.deinit(gpa);
+    try w.told(&got);
+    try testing.expectEqual(@as(usize, 0), w.heard.events.items.len);
+    try testing.expectEqual(@as(u64, 2), r.hook.stats.free_discards);
+    // The bitmap says that the root directory's block is held.
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.discard, image.root_block * bs, bs));
+    try r.done(.discard, image.root_block * bs, bs, true);
+    try testing.expectEqual(@as(usize, 1), w.heard.gaps(.metadata_outside_journal));
+    try testing.expectEqual(@as(u64, 2), r.hook.stats.free_discards);
+}
+
 /// A control thread asking for a moment while the disk's worker has a change in flight.
 const Asker = struct {
     hook: *bh.Hook,

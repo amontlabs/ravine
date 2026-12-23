@@ -1,8 +1,9 @@
 //! What is said of the data a guest writes, from the writes that land to the matcher's opinions. The
 //! guest writes in the order ext4 does: a file is given its blocks in the running transaction and its data
 //! is sent at once, so the data lands before the transaction that says whose it is; and a transaction can be
-//! on its way to the log while the next one runs. It empties its log when it has nothing left to
-//! do. Its kernel reports what each program does, but for what root writes to the disk behind it.
+//! on its way to the log while the next one runs. It discards the blocks a transaction freed once it
+//! committed, as Ubuntu mounts its root, and empties its log when it has nothing left to do. Its kernel
+//! reports what each program does, but for what root writes to the disk behind it.
 //!
 //! What must hold, whatever the history: no honest act is called hidden, each block of a file's data is said
 //! to be that file's, and a block root wrote in hiding is said to be no file's.
@@ -288,7 +289,16 @@ const Guest = struct {
         }
         g.touched.clearRetainingCapacity();
         for (g.closing.items) |b| g.logged.set(@intCast(b));
+        for (g.freed, 0..) |t, b| if (t == g.j.seq - 1) g.discard(b, 1);
         try g.judge();
+    }
+
+    /// The guest gives up blocks `first..first+n` of the disk, and the write hook tells the observer.
+    fn discard(g: *Guest, first: u64, n: u64) void {
+        const at: usize = @intCast(first * bs);
+        const len: usize = @intCast(n * bs);
+        for ([_][]u8{ g.disk, g.seen }) |x| @memset(x[at..][0..len], 0);
+        if (!g.obs.areFree(first, n)) g.obs.written(first, g.seen[at..][0..len]);
     }
 
     /// The kernel commits what runs, writes all of the log in place and empties it, as it does before it
@@ -446,6 +456,32 @@ test "the data of a file made and removed within one transaction is said of nobo
     try g.remove(0);
     for (1..4) |i| {
         try g.make(i);
+        try testing.expect(try g.close());
+        try g.commit();
+    }
+    try testing.expectEqual(@as(usize, 0), g.unownedData());
+    try g.check();
+}
+
+test "blocks a transaction freed are discarded once it committed, and no file is said to lose them" {
+    const g = try Guest.init(1);
+    defer g.deinit();
+    try g.make(1);
+    try g.writeBack(1, 3);
+    try testing.expect(try g.close());
+    try g.commit();
+    const start = g.files[1].start;
+    // Held by a file, the filesystem's own or the journal's, none is free; nor before the commit.
+    try testing.expect(!g.obs.areFree(start, 3) and !g.obs.areFree(start - 1, 2) and !g.obs.areFree(image.bbitmap_block, 1) and !g.obs.areFree(journal_at, 1));
+    try g.remove(1);
+    try testing.expect(!g.obs.areFree(start, 3));
+    try testing.expect(try g.close());
+    try g.commit();
+    try testing.expect(g.obs.areFree(start, 3) and !g.obs.areFree(blocks - 1, 2) and !g.obs.areFree(start, 0));
+    // Nor has the group's bitmap to change again for them.
+    for (0..3) |_| {
+        g.second += 5;
+        try g.overwrite(0);
         try testing.expect(try g.close());
         try g.commit();
     }
