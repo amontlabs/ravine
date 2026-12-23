@@ -10,8 +10,9 @@
 //! The runs are there themselves, and no number made of them, which a guest could find another journal for.
 //!
 //! The order of the writes (`Observer.placeAtStart`, `Observer.keepPlace`). Each is on the drive before
-//! what comes after it. After a crash between two, the next start says one gap too many at most, and never
-//! one too few:
+//! what comes after it. When the helper ends between two, the next start says one gap too many at most, and
+//! never one too few. A power loss is not held to that: the disk may then be older than this file, so a log
+//! that the guest had ended, and had not flushed, may be back, and nothing says so:
 //!
 //! 1. A start that finds a log the file does not say was followed says the gap, and writes `nobody`. Only
 //!    then does the guest run.
@@ -119,12 +120,18 @@ pub fn doubted(s: StorageIo, checkpoint: u64) bool {
 
 /// A restore of `checkpoint` is about to make the disk of that time the live one.
 pub fn restoring(s: StorageIo, checkpoint: u64) Error!void {
-    const followed = followedAt(s, checkpoint) catch |err| switch (err) {
+    var text: Text = .{};
+    const said = read(s, &text) catch |err| switch (err) {
         // The next start does not read it either, and says so.
         error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return,
         error.Crashed => return err,
     };
-    if (!followed) try put(s, nobody ++ "\n");
+    switch (said.last) {
+        // A fork that has not started says the gap at its first start, whatever log that finds. `nobody`
+        // would have it say none, for the log it has is empty.
+        .none, .nobody, .written_back => {},
+        .followed => if (checkpoint <= said.since) try put(s, nobody ++ "\n"),
+    }
 }
 
 /// After a crash the file is the old one or the new one; it is the new one once this returns.

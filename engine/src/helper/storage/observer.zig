@@ -131,7 +131,8 @@ pub const GapReason = enum {
     /// back nothing the log gave it. What was said of it from transaction `Gap.commit` on is in doubt.
     taken_back,
     /// The kernel wrote back the log it found at its start, up to transaction `Gap.commit`. All of it
-    /// was read before the guest ran, and seen written in place: nothing of it is missing.
+    /// was read before the guest ran, and seen written in place: what is missing of it, the run that saw
+    /// it written said.
     written_back,
     /// A file or directory forgotten to make room for a newer one, or because the write it changed
     /// in had as many blocks of extent trees read as one may: its blocks are said without it until
@@ -7993,4 +7994,25 @@ test "a write of the superblock is held to what is in its place: one that change
     r.feed(&obs, &.{});
     for (0..2) |i| r.write(&obs, 0, &at.time(r.logical, @intCast(10 + i)));
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "a fork restored before its first start says once that nobody followed the log it was made of" {
+    for ([_]bool{ false, true }) |restored| {
+        var fork = try movableRig();
+        defer fork.deinit();
+        const s = &fork.folder;
+        try s.writeDurable("journal.place", journal_place.forked_unfollowed);
+        if (restored) {
+            // Checkpoint 1 is taken of the fork while it is stopped, and 2 is the restore's save.
+            fork.newest = 2;
+            try journal_place.restoring(s.storage(), 1);
+        }
+        var said: usize = 0;
+        for (0..3) |_| {
+            var obs = try fork.next();
+            defer obs.deinit();
+            said += fork.gapsOf(.journal);
+        }
+        try testing.expectEqual(@as(usize, 1), said);
+    }
 }

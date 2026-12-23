@@ -425,3 +425,18 @@ test "a restore whose new disk does not open keeps the old one open, once, until
     try finish(&store);
     try testing.expectEqual(@as(u64, 4 * index.block_size), try store.s.size(store.disk));
 }
+
+test "a restore of a fork that never started keeps what its file says of its parent's log" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    try sim.writeDurable(chain_mod.journal_place, journal_place.forked_unfollowed);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    for ([_]u64{ 1, 2 }) |id| {
+        try store.moment(id);
+        _ = try store.flushDisk();
+    }
+    try testing.expectEqual(Swapped.ran, try swap(&store, 1, 2));
+    try testing.expectEqualStrings(journal_place.forked_unfollowed, sim.contents(chain_mod.journal_place).?);
+}
