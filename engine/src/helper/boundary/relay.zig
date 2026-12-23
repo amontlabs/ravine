@@ -620,7 +620,7 @@ pub const Shared = struct {
     }
 
     fn holdHooks(self: *Shared) hold.Hooks {
-        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .spent_again = spentAgainHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
+        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .used_up = usedUpHook, .spent_again = spentAgainHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
     }
 
     /// Writes into `f` what an ask shows of a held request, or of a held call to a service, and
@@ -730,6 +730,17 @@ pub const Shared = struct {
     fn spentHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d}", .{ key, gen });
+        if (self.hold_events) |e| e.spent(e.ctx, key, gen);
+    }
+
+    /// The record says why no request went on by the yes. A Deny on a line with no yes is told
+    /// to the engine alone: the end of the request it refuses is on the record already.
+    fn usedUpHook(ctx: *anyopaque, key: hold.Key, gen: u32, why: hold.UsedUp) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        switch (why) {
+            .denied => {},
+            .you, .rule, .older => self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d},\"how\":\"{t}\"", .{ key, gen, why }),
+        }
         if (self.hold_events) |e| e.spent(e.ctx, key, gen);
     }
 
@@ -6379,6 +6390,34 @@ test "a yes is recorded as used when it is, once, and only the engine hears it a
     try testing.expectEqual(hold.Table.Applied.spent, try h.shared.holds.answer(yes));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
     try testing.expectEqual(@as(usize, 4), seen.spent_n);
+}
+
+test "the record calls a yes used only by the request it let go: a Deny is none, and one used up says by what" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    // No yes was ever given: the engine closes the line, and the record holds the refusal.
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .deny, .version = 1 });
+    try testing.expect(std.mem.startsWith(u8, try t.program.message(&pb), "HTTP/1.1 403 "));
+    try testing.expectEqual(@as(usize, 1), seen.spent_n);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"hold-ended\",\"how\":\"you\"") != null);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    // A yes kept for the next copy, taken back by a Deny on its line.
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 2, .answer = .once, .version = 1 });
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 2, .answer = .deny, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"line\":2,\"how\":\"you\""));
+    // Another, whose request a new rule denies.
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 3, .answer = .once, .version = 1 });
+    try h.apply(ruledPolicy("2", ",\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\"}]"), 2000);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"line\":3,\"how\":\"rule\""));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    try testing.expectEqual(@as(usize, 3), seen.spent_n);
 }
 
 test "your yes lets a request with a path longer than is kept go on beside a deny on another path, and never one the deny names" {

@@ -525,8 +525,11 @@ pub const Hooks = struct {
     ctx: *anyopaque,
     /// A request is held: it opens or joins a line of the computer's open ask.
     held: *const fn (ctx: *anyopaque, fp: *const Fingerprint, copies: u16) void,
-    /// A yes was spent, or used up by a deny: the engine marks its line done.
+    /// A yes was spent by the request it let go: the engine marks its line done.
     spent: *const fn (ctx: *anyopaque, key: Key, gen: u32) void,
+    /// A line is done though no request went on by a yes of it, and why: the engine marks it done.
+    /// Null: said by `spent`.
+    used_up: ?*const fn (ctx: *anyopaque, key: Key, gen: u32, why: UsedUp) void = null,
     /// The same yes said spent again, to an engine that may not have heard it: nothing happened
     /// now. Null: said by `spent`.
     spent_again: ?*const fn (ctx: *anyopaque, key: Key, gen: u32) void = null,
@@ -542,6 +545,18 @@ pub const Hooks = struct {
 };
 
 pub const Action = enum { allow, hold, deny };
+
+/// What closed an answered line without a request going on by its yes.
+pub const UsedUp = enum {
+    /// Your Deny, on a line that had no yes.
+    denied,
+    /// Your Deny, on a line whose yes was not used yet.
+    you,
+    /// The rules decide the request the yes was for.
+    rule,
+    /// An older helper kept the yes under a name no request has any more.
+    older,
+};
 
 /// The most late yeses one helper keeps, the most answers that wait for their rule version, and
 /// the most requests it holds at once. Spent yeses are all kept: each is one answer you gave, and one forgotten could let its
@@ -808,7 +823,7 @@ pub const Table = struct {
                 const sp: Spent = .{ .key = l.key, .gen = l.gen };
                 t.spent.putAssumeCapacity(sp, {});
                 t.owed.appendAssumeCapacity(sp);
-                t.hooks.spent(t.hooks.ctx, l.key, l.gen);
+                t.sayUsedUp(l.key, l.gen, .older);
             } else if (damaged or t.late.items.len >= late_max) {
                 t.letGo(l.key, l.gen);
                 let_go = true;
@@ -1103,9 +1118,13 @@ pub const Table = struct {
         if (t.hooks.let_go) |f| f(t.hooks.ctx, key, gen);
     }
 
-    fn useUpLateAt(t: *Table, idx: usize) void {
+    fn useUpLateAt(t: *Table, idx: usize, why: UsedUp) void {
         const l = t.late.orderedRemove(idx);
-        t.useUpLocked(l.key, l.gen);
+        t.useUpLocked(l.key, l.gen, why);
+    }
+
+    fn sayUsedUp(t: *Table, key: Key, gen: u32, why: UsedUp) void {
+        if (t.hooks.used_up) |f| f(t.hooks.ctx, key, gen, why) else t.hooks.spent(t.hooks.ctx, key, gen);
     }
 
     /// Whether the rules in force decide a request with this fingerprint without holding it: a
@@ -1132,12 +1151,12 @@ pub const Table = struct {
     /// Spends the yes `key`, `gen`, whatever the disk does, and tells the engine: a rule decided
     /// its request, or you denied it. What the log could not take is written once it can. Room for
     /// it was made when the yes came (`reserveYes`).
-    fn useUpLocked(t: *Table, key: Key, gen: u32) void {
+    fn useUpLocked(t: *Table, key: Key, gen: u32, why: UsedUp) void {
         if (t.isSpent(key, gen)) return;
         t.spent.putAssumeCapacity(.{ .key = key, .gen = gen }, {});
         const forget = builtin.is_test and t.faults.forget_used_up;
         if (!forget and !t.writeSpent(key, gen) and t.log_fd >= 0) t.owed.appendAssumeCapacity(.{ .key = key, .gen = gen });
-        t.hooks.spent(t.hooks.ctx, key, gen);
+        t.sayUsedUp(key, gen, why);
     }
 
     // --- a request reaches the boundary
@@ -1153,11 +1172,11 @@ pub const Table = struct {
         // anyway, and a deny uses the yes up (`hold-sentence`).
         if (action) |a| switch (a) {
             .allow => {
-                if (late) |i| t.useUpLateAt(i);
+                if (late) |i| t.useUpLateAt(i, .rule);
                 return .{ .go = null };
             },
             .deny => {
-                if (late) |i| t.useUpLateAt(i);
+                if (late) |i| t.useUpLateAt(i, .rule);
                 return .{ .refuse = .rule };
             },
             .hold => {},
@@ -1198,7 +1217,7 @@ pub const Table = struct {
     pub fn decidedByRules(t: *Table, key: Key) void {
         t.lock();
         defer t.unlock();
-        while (t.lateFor(key)) |i| t.useUpLateAt(i);
+        while (t.lateFor(key)) |i| t.useUpLateAt(i, .rule);
     }
 
     /// How many requests of fingerprint `key` are parked now: told with each, so a copy told
@@ -1347,7 +1366,7 @@ pub const Table = struct {
         t.settleOwed();
         const i = t.findGoing(y.key, y.gen) orelse return;
         _ = t.going.orderedRemove(i);
-        t.useUpLocked(y.key, y.gen);
+        t.useUpLocked(y.key, y.gen, .rule);
         t.askAgain(y.key);
     }
 
@@ -1373,7 +1392,7 @@ pub const Table = struct {
         }
         late.fp = fp.*;
         if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return;
-        if (t.rulesDecide(fp)) return t.useUpLocked(y.key, y.gen);
+        if (t.rulesDecide(fp)) return t.useUpLocked(y.key, y.gen, .rule);
         // A copy parked while the yes was on its way goes on with it now.
         if (t.newestParked(y.key)) |w| return t.release(w, late);
         t.keepLate(late);
@@ -1407,7 +1426,7 @@ pub const Table = struct {
         // A Deny on a line whose yes is kept for the next copy, or waits for its version, uses
         // that yes up: the same line answered again is never let through by the earlier answer.
         if (t.findLate(g.key, g.gen)) |i| {
-            if (!g.answer.yes()) t.useUpLateAt(i);
+            if (!g.answer.yes()) t.useUpLateAt(i, .you);
             return .applied;
         }
         // The line's yes is on its way with a released request: the same yes again changes
@@ -1416,7 +1435,7 @@ pub const Table = struct {
         if (t.findGoing(g.key, g.gen)) |i| {
             if (!g.answer.yes()) {
                 _ = t.going.orderedRemove(i);
-                t.useUpLocked(g.key, g.gen);
+                t.useUpLocked(g.key, g.gen, .you);
                 t.endKey(g.key, .{ .refuse = .you }, null);
             }
             return .applied;
@@ -1424,7 +1443,7 @@ pub const Table = struct {
         if (t.findPending(g.key, g.gen)) |i| {
             if (g.answer.yes() or !t.pending.items[i].answer.yes()) return .waiting;
             _ = t.pending.orderedRemove(i);
-            t.useUpLocked(g.key, g.gen);
+            t.useUpLocked(g.key, g.gen, .you);
             t.endKey(g.key, .{ .refuse = .you }, null);
             return .applied;
         }
@@ -1469,7 +1488,7 @@ pub const Table = struct {
         switch (g.answer) {
             .deny, .always => {
                 t.endKey(g.key, .{ .refuse = .you }, null);
-                t.useUpLocked(g.key, g.gen);
+                t.useUpLocked(g.key, g.gen, .denied);
             },
             .once, .add => {
                 const late: Late = .{ .key = g.key, .gen = g.gen, .version = g.version };
@@ -1481,10 +1500,10 @@ pub const Table = struct {
                     // an Allow & add is spent all the same, since the version in force came with
                     // the rule it added, and that rule decides the next copy.
                     const f = t.seenFp(g.key) orelse return switch (g.answer) {
-                        .add => t.useUpLocked(g.key, g.gen),
+                        .add => t.useUpLocked(g.key, g.gen, .rule),
                         .once, .deny, .always => t.keepLate(late),
                     };
-                    if (t.rulesDecide(f)) return t.useUpLocked(g.key, g.gen);
+                    if (t.rulesDecide(f)) return t.useUpLocked(g.key, g.gen, .rule);
                     var known = late;
                     known.fp = f.*;
                     return t.keepLate(known);
@@ -1495,7 +1514,7 @@ pub const Table = struct {
                 switch (now) {
                     .deny => if (!(builtin.is_test and t.faults.release_under_deny)) {
                         t.endKey(g.key, .{ .refuse = .rule }, null);
-                        return t.useUpLocked(g.key, g.gen);
+                        return t.useUpLocked(g.key, g.gen, .rule);
                     },
                     .allow, .hold => {},
                 }
@@ -1568,7 +1587,7 @@ pub const Table = struct {
             } else false;
             if (denied and !(builtin.is_test and t.faults.release_under_deny)) {
                 const gone = t.going.orderedRemove(i);
-                t.useUpLocked(gone.key, gone.gen);
+                t.useUpLocked(gone.key, gone.gen, .rule);
             } else i += 1;
         }
         // A late yes the rules now decide is spent: a deny uses it up, and an allow lets its
@@ -1577,7 +1596,7 @@ pub const Table = struct {
         i = 0;
         while (i < t.late.items.len) {
             const decided = if (t.late.items[i].fp) |*f| t.rulesDecide(f) else false;
-            if (decided) t.useUpLateAt(i) else i += 1;
+            if (decided) t.useUpLateAt(i, .rule) else i += 1;
         }
         // Every answer that waited for this version. A yes there is no room to keep is let go.
         i = 0;

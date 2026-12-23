@@ -358,7 +358,14 @@ enum RecordLineWords {
             case let how?: return "A held request ended: \(plain(how))"
             case nil: return nil
             }
-        case .yesSpent: return "Your yes was used by the request it allows"
+        case .yesSpent:
+            switch text("how") {
+            case "you": return "Your yes was not used: you denied the request after it"
+            case "rule": return "Your yes was not used: a rule decides the request now"
+            case "older": return "Your yes was not used: an earlier Ravine kept it, and the request will ask again"
+            case let how?: return "Your yes was not used: \(plain(how))"
+            case nil: return "Your yes was used by the request it allows"
+            }
         case .yesNotKept: return "Your yes was not used: it stays for the same request"
         case .hostReconnected: return host.map { "Connected to \($0) again" }
         case .hostNotReached: return host.map { "Did not reach \($0)\(reason)" }

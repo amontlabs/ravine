@@ -102,6 +102,7 @@ import Testing
             ("held", ["host": "a.example", "port": 0, "method": "GET", "path": "/a", "body_sha256": "aa", "fingerprint": "bb", "rule_version": 1]),
             ("held", ["host": "a.example", "port": 5432, "method": "", "path": "", "fingerprint": "bb", "rule_version": 1]),
             ("hold_ended", ["id": 1, "how": "limit", "fingerprint": "bb"]), ("yes_spent", ["fingerprint": "bb", "line": 1]),
+            ("yes_spent", ["fingerprint": "bb", "line": 1, "how": "some-later-cause"]),
             ("host_reconnected", ["id": 1, "host": "a.example"]),
             ("yes_not_kept", ["fingerprint": "bb", "line": 1]),
             ("host_not_reached", ["why": "host-out-of-reach", "id": 1, "request": 1, "host": "a.example"]),
@@ -120,6 +121,15 @@ import Testing
         for ((kind, fields), outside) in all {
             let text = Self.words(kind, fields, outside: outside)
             #expect(!text.contains("=") && !text.contains("{") && !text.contains("_") && !text.contains("  ") && !text.contains("RecordPhrase"), "\(kind): \(text)")
+        }
+    }
+
+    /// A yes is called used only when a request went on by it.
+    @MainActor
+    @Test func aYesThatLetNothingGoIsNotCalledUsed() {
+        #expect(Self.shown(Self.line("yes_spent", ["line": 1], outside: "boundary")) == "Your yes was used by the request it allows")
+        for how in ["you", "rule", "older"] {
+            #expect(Self.shown(Self.line("yes_spent", ["line": 1, "how": how], outside: "boundary")).hasPrefix("Your yes was not used: "), "\(how)")
         }
     }
 
