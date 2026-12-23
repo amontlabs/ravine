@@ -158,7 +158,7 @@ pub const Report = struct {
     /// The stage the build script said it failed at; empty when it said none.
     stage_buf: [32]u8 = undefined,
     stage_len: u8 = 0,
-    /// The end of the build computer's log.
+    /// The end of the build's log, or what comes before and with the line that says the stage.
     log_tail_buf: [log_tail_max]u8 = undefined,
     log_tail_len: usize = 0,
     /// What the disk's check refused: the file it held and should not, or lacked and should
@@ -171,7 +171,7 @@ pub const Report = struct {
         script,
         /// The build computer could not be started.
         runner,
-        /// The build computer ended with a failure.
+        /// The build computer ended with a failure, or its script did.
         exited,
         timed_out,
         /// The built disk is not a file system that was unmounted cleanly.
@@ -522,20 +522,32 @@ fn holdsFile(disk: *Ext4Disk, path: []const u8, report: *Report) Error!bool {
 pub const failed_at = "ravine-recipe: failed at stage ";
 
 /// The end of the log at `path`, in `buf`; empty when it does not read.
-pub fn readTail(s: *const Sys, path: [:0]const u8, buf: *[log_tail_max]u8) []const u8 {
+pub fn readTail(s: *const Sys, path: [:0]const u8, buf: []u8) []const u8 {
     const fd = s.open(path, .read) catch return "";
     defer s.close(fd);
     const info = s.fstat(fd) catch return "";
-    const n = s.preadFull(fd, buf, info.size -| log_tail_max) catch return "";
+    const n = s.preadFull(fd, buf, info.size -| buf.len) catch return "";
     return buf[0..n];
 }
 
-/// Reads the end of the build's log into `report`, and the stage its script failed at.
+/// How much of a log's end is looked through for the stage a script failed at: a computer that
+/// powers off says much after its script's last word.
+const log_searched = 256 * 1024;
+
+/// Reads into `report` the stage the build's script failed at, and the end of the build's log:
+/// up to the line that says the stage, when one does.
 fn readLog(cfg: *const Config, log_path: [:0]const u8, report: *Report) void {
-    report.log_tail_len = readTail(cfg.s, log_path, &report.log_tail_buf).len;
-    const tail = report.logTail();
-    const at = std.mem.lastIndexOf(u8, tail, failed_at) orelse return;
-    const rest = tail[at + failed_at.len ..];
+    const gpa = std.heap.page_allocator;
+    const buf = gpa.alloc(u8, log_searched) catch return;
+    defer gpa.free(buf);
+    const log = readTail(cfg.s, log_path, buf);
+    const said = std.mem.lastIndexOf(u8, log, failed_at);
+    const until = if (said) |at| (if (std.mem.indexOfScalarPos(u8, log, at, '\n')) |nl| nl + 1 else log.len) else log.len;
+    const tail = log[until -| log_tail_max..until];
+    @memcpy(report.log_tail_buf[0..tail.len], tail);
+    report.log_tail_len = tail.len;
+    const at = said orelse return;
+    const rest = log[at + failed_at.len .. until];
     const end = std.mem.indexOfAny(u8, rest, " \n") orelse rest.len;
     const name = rest[0..@min(end, report.stage_buf.len)];
     @memcpy(report.stage_buf[0..name.len], name);
@@ -624,7 +636,19 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     };
     try runBuild(cfg, &launch, report);
 
-    try checkDisk(gpa, tmp, &lock.content_hash, report);
+    checkDisk(gpa, tmp, &lock.content_hash, report) catch |err| {
+        // A script that failed powers its computer off as one that ended well does: what it
+        // printed says at which stage.
+        if (report.failure == .disk_unfinished) {
+            readLog(cfg, log_path, report);
+            if (report.stage_len != 0) {
+                report.failure = .exited;
+                report.refused = "";
+                return error.BuildFailed;
+            }
+        }
+        return err;
+    };
 
     // Publish: what the disk was built from, then the disk itself, whole.
     const built = s.stat(tmp) catch return error.IoFailed;
@@ -667,6 +691,9 @@ pub fn runBuild(cfg: *const Config, launch: *const BuildLaunch, report: *Report)
         const now = s.awakeNs() catch return error.IoFailed;
         if (now - start >= @as(u64, cfg.build_timeout_ms) * std.time.ns_per_ms) {
             report.failure = .timed_out;
+            // Ended first: what the computer printed is in the log once it did.
+            child.killAndWait();
+            reaped = true;
             readLog(cfg, launch.log_path, report);
             return error.BuildTimedOut;
         }

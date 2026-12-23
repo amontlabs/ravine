@@ -13,9 +13,11 @@
 //!    output in that log;
 //! 5. puts the build script in the computer and starts it (`Deliver`).
 //!
-//! The script powers the computer off when it ends, and the helper ends with it. `poll` then
-//! moves the disk back to where the builder checks it, and removes the folder. A helper that
-//! is ended early leaves its folder removed, disk included. When the `ravine` that builds is
+//! The script powers the computer off when it ends, well or not, and the helper ends with it.
+//! `poll` then moves the disk back to where the builder checks it, and removes the folder. What
+//! the script printed is on the computer's console, which its helper logs in the folder: it goes
+//! to the build's log before the folder does. A helper that is ended early leaves its folder
+//! removed too, disk included. When the `ravine` that builds is
 //! killed, the folder and its disk stay: `owner`, a file in it that only that process held locked,
 //! says so to the next build, which removes them once no helper runs there.
 //!
@@ -71,6 +73,9 @@ pub const Config = struct {
 /// The file of a build computer's folder that the process it belongs to holds locked.
 const owner_file = "owner";
 
+/// What a build computer's console holds is kept from its end, up to this.
+const console_kept = 1024 * 1024;
+
 /// The helper generation a build computer runs under: it is started once.
 const generation: u64 = 1;
 
@@ -84,6 +89,11 @@ pub const HelperBuildRunner = struct {
     /// Where the builder looks for the built disk.
     home_buf: sys.PathBuf = undefined,
     home_len: usize = 0,
+    /// The folder of the build's log, and the log's name in it.
+    log_dir_buf: sys.PathBuf = undefined,
+    log_dir_len: usize = 0,
+    log_name_buf: [64]u8 = undefined,
+    log_name_len: usize = 0,
     /// The lock of the folder's `owner`, held while the build computer is this runner's.
     owner: ?store.FileLock = null,
 
@@ -120,6 +130,10 @@ pub const HelperBuildRunner = struct {
         self.folder_len = dir.len;
         const back = sys.pathZ(&self.home_buf, "{s}", .{launch.disk_path}) catch return error.RunnerFailed;
         self.home_len = back.len;
+        const log_dir = sys.pathZ(&self.log_dir_buf, "{s}", .{std.fs.path.dirname(launch.log_path) orelse "."}) catch return error.RunnerFailed;
+        self.log_dir_len = log_dir.len;
+        const log_name = std.fmt.bufPrint(&self.log_name_buf, "{s}", .{std.fs.path.basename(launch.log_path)}) catch return error.RunnerFailed;
+        self.log_name_len = log_name.len;
         var disk_buf: sys.PathBuf = undefined;
         const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dir, store.disk_file }) catch return error.RunnerFailed;
 
@@ -216,6 +230,7 @@ pub const HelperBuildRunner = struct {
             .exited => |code| code == 0,
             .signalled, .gone => false,
         };
+        self.keepConsole();
         self.status = if (clean and self.returnDisk()) .exited_ok else .exited_failed;
         self.letGo();
         return self.status;
@@ -229,6 +244,30 @@ pub const HelperBuildRunner = struct {
         return true;
     }
 
+    /// Puts the end of the computer's console in the build's log: what the script printed, and
+    /// what the kernel said last. It goes before what the helper and `ssh` said, so that the
+    /// reason a computer did not start is still the end of the log. A console or a log that does
+    /// not read leaves the log as it is.
+    fn keepConsole(self: *const HelperBuildRunner) void {
+        const gpa = std.heap.page_allocator;
+        var console_buf: sys.PathBuf = undefined;
+        const console = sys.open(sys.pathZ(&console_buf, "{s}/console.log", .{self.folder()}) catch return, .read) catch return;
+        defer sys.close(console);
+        const size = (sys.fstat(console) catch return).size;
+        const log_dir = self.log_dir_buf[0..self.log_dir_len :0];
+        const log_name = self.log_name_buf[0..self.log_name_len];
+        var log_buf: sys.PathBuf = undefined;
+        const said = sys.readFileAlloc(gpa, sys.pathZ(&log_buf, "{s}/{s}", .{ log_dir, log_name }) catch return, console_kept) catch return;
+        defer gpa.free(said);
+        const text = gpa.alloc(u8, console_kept + said.len) catch return;
+        defer gpa.free(text);
+        const n = sys.preadFull(console, text[0..console_kept], size -| console_kept) catch return;
+        @memcpy(text[n..][0..said.len], said);
+        sys.writeFileAtomic(log_dir, log_name, text[0 .. n + said.len]) catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => {},
+        };
+    }
+
     fn doKillAndWait(ctx: *anyopaque) void {
         const self: *HelperBuildRunner = @ptrCast(@alignCast(ctx));
         self.end();
@@ -240,6 +279,7 @@ pub const HelperBuildRunner = struct {
         if (!self.reaped and self.pid > 0) {
             proc.killGroup(self.pid, c.SIG.KILL);
             _ = proc.wait(self.pid);
+            self.keepConsole();
         }
         self.reaped = true;
         self.status = .exited_failed;
@@ -253,8 +293,8 @@ pub const HelperBuildRunner = struct {
 
 /// What the build computer runs with the script on its standard input, as root: it keeps the
 /// script in `/run`, which is memory, and starts it as a unit of its own. The build then goes
-/// on once the session ends, and what it prints reaches the console, which the helper writes
-/// to the build's log.
+/// on once the session ends, and what it prints reaches the console, whose end is kept in the
+/// build's log.
 pub const start_command = "sudo -n /bin/sh -c 'umask 077; cat > /run/ravine-recipe-build.sh && " ++
     "systemd-run --quiet --unit=ravine-recipe-build --property=StandardOutput=journal+console " ++
     "--property=StandardError=journal+console /bin/sh /run/ravine-recipe-build.sh'";

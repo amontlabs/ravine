@@ -272,8 +272,10 @@ const FakeBuild = struct {
             fixtures.writeFile(launch.log_path, "ravine-helper: libkrun is not there\n") catch return error.RunnerFailed;
             return error.RunnerFailed;
         }
-        const built = self.build(launch) catch false;
-        self.status = if (built) .exited_ok else .exited_failed;
+        // As the real script does: one that fails powers its computer off too, and the disk it
+        // leaves lacks its marker.
+        const built = self.build(launch) catch null;
+        self.status = if (built != null) .exited_ok else .exited_failed;
         return .{ .ctx = self, .poll_fn = doPoll, .kill_and_wait_fn = doKill };
     }
 
@@ -290,6 +292,8 @@ const FakeBuild = struct {
         var log: std.ArrayList(u8) = .empty;
         defer log.deinit(gpa);
         defer fixtures.writeFile(launch.log_path, log.items) catch |err| std.debug.print("the build's log was not written: {t}\n", .{err});
+        // What the computer says as it powers off, after its script's last word.
+        defer for (0..200) |_| log.appendSlice(gpa, "[  OK  ] Stopped a unit of the base system.\r\n") catch {};
 
         // The script on the disk is the one the launch holds.
         const on_disk = try fixtures.readFile(launch.script_path);
