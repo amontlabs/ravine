@@ -57,6 +57,24 @@ pub const Outputs = struct {
     answer: ?Answer = null,
     /// The awake time at which the core wants the clock as an input, when it waits for one.
     deadline_awake_ns: ?u64 = null,
+    /// Whether a rule of `Rules.since_v9` made of the input something else than the build before
+    /// would: its slot is then of the newest format, which that build does not play again.
+    by_new_rule: bool = false,
+};
+
+/// The rules an input is decided by. Those of today, but for an input of the log: that one is played
+/// again by the rules of the engine that wrote it (`codec.rulesOf`).
+pub const Rules = struct {
+    /// The mode a fork made by the input starts in.
+    forks: ForkMode,
+    /// Whether these hold, which came with version 9 of a slot: a pre-granted port that a sign-in waits
+    /// for is not opened (`realise`), a yes to a sign-in started again closes the port of the one given
+    /// up (`approveLink`), the port of a sign-in has its whole time from its bind (`bindOf`), and a
+    /// request that a rule decided closes its line (`holdEnded`). Each asks `newRule` where what it makes
+    /// of an input differs.
+    since_v9: bool,
+
+    pub const today: Rules = .{ .forks = .never_open, .since_v9 = true };
 };
 
 pub fn apply(state: *State, in: *const Input, out: *Outputs) Error!void {
@@ -64,17 +82,17 @@ pub fn apply(state: *State, in: *const Input, out: *Outputs) Error!void {
 }
 
 pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *Outputs) Error!void {
-    return applyAs(p, .never_open, state, in, out);
+    return applyAs(p, .today, state, in, out);
 }
 
 /// Carries out an input of the log as the engine that wrote it did (`codec.replay`): the inputs
 /// after it in the log, and the record, follow from what that engine made of it.
-pub fn applyLogged(forks: ForkMode, state: *State, in: *const Input, out: *Outputs) Error!void {
-    return applyAs(.none, forks, state, in, out);
+pub fn applyLogged(rules: Rules, state: *State, in: *const Input, out: *Outputs) Error!void {
+    return applyAs(.none, rules, state, in, out);
 }
 
-fn applyAs(comptime p: Planted, forks: ForkMode, state: *State, in: *const Input, out: *Outputs) Error!void {
-    comptime if (@typeInfo(Outputs).@"struct".field_names.len != 5) {
+fn applyAs(comptime p: Planted, rules: Rules, state: *State, in: *const Input, out: *Outputs) Error!void {
+    comptime if (@typeInfo(Outputs).@"struct".field_names.len != 6) {
         @compileError("update applyAs header reset for Outputs fields");
     };
     out.changed = false;
@@ -82,11 +100,12 @@ fn applyAs(comptime p: Planted, forks: ForkMode, state: *State, in: *const Input
     out.effects.len = 0;
     out.answer = null;
     out.deadline_awake_ns = null;
+    out.by_new_rule = false;
     var ctx: Ctx = .{
         .state = state,
         .out = out,
         .input_seq = try count(state.last_input),
-        .forks = forks,
+        .rules = rules,
     };
     const realises = switch (in.body) {
         .register => |r| blk: {
@@ -169,8 +188,7 @@ const Ctx = struct {
     state: *State,
     out: *Outputs,
     input_seq: u64,
-    /// The mode a fork made by this input starts in.
-    forks: ForkMode,
+    rules: Rules,
     /// While an operation's end is carried out: whether the helper of the computer it held
     /// exited meanwhile.
     exited: bool = false,
@@ -180,6 +198,14 @@ const Ctx = struct {
     /// What the driver's result for the operation ending said an import sent; null otherwise.
     summary: ?api.ImportSummary = null,
 };
+
+/// Whether the rules of version 9 of a slot hold. Asked only where they and the ones before make
+/// something else of the input, which the outputs then say.
+fn newRule(ctx: *Ctx) bool {
+    if (!ctx.rules.since_v9) return false;
+    ctx.out.by_new_rule = true;
+    return true;
+}
 
 fn count(value: u64) Error!u64 {
     return checked.add(u64, value, 1) catch |err| switch (err) {
@@ -1565,7 +1591,10 @@ fn holdEnded(ctx: *Ctx, at: usize, e: *const input.HoldEnded) Error!void {
         // A rule decides the request, now and the next time it is sent: there is nothing left to ask
         // about. Of a line you answered, the yes it used up closes it.
         .rule => switch (state.ask_lines.items[at].status) {
-            .held => return closeLine(ctx, at),
+            .held => {
+                if (newRule(ctx)) try closeLine(ctx, at);
+                return;
+            },
             .not_answered, .answered => return,
         },
         // The yes your deny used up closes the line. Another copy went on with the yes.
@@ -2273,7 +2302,7 @@ pub const ForkMode = enum {
     /// and reaches nothing until you allow it. A closed computer's fork is closed.
     never_open,
     /// The source's own mode: a fork in a slot of the log before format 8
-    /// (`codec.slot_format_version`).
+    /// (`codec.rulesOf`).
     as_source,
 };
 
@@ -2339,7 +2368,7 @@ fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
         .id = id,
         .name = a.name,
         .state = .setting_up,
-        .network_mode = forkNetworkMode(ctx.forks, state.computers.items[i].network_mode),
+        .network_mode = forkNetworkMode(ctx.rules.forks, state.computers.items[i].network_mode),
         .parent_computer = a.computer,
         .parent_checkpoint = a.checkpoint,
     });
@@ -2476,13 +2505,13 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     // The browser on your Mac is sent back to `localhost` at the port of the `redirect_uri`, so
     // the callback port is that same port on your Mac, held by one computer at a time.
     if (link.callback_port) |port| {
-        if (openCallback(state, link.computer, port)) |given_up| {
+        if (openCallback(state, link.computer, port)) |given_up| if (newRule(ctx)) {
             // Only one program of a computer waits on a port at a time: a new link for it says that the
             // sign-in before is over. Its port closes first, whatever becomes of the new link.
             if (!roomForOperation(ctx)) return refuse(.table_full);
             const op = try startClose(ctx, given_up, .{ .must = true, .then = id });
             return accept(.{ .link = .{ .op = op, .link = id } });
-        }
+        };
         if (portBusy(state, link.computer, port) or hostPortTaken(state, port) or servicePortTaken(state, port)) return refuse(.port_busy);
         if (state.ports.isFull() or countOf(&state.ports, link.computer) >= limits.ports_per_computer) return refuse(.table_full);
     }
@@ -2505,7 +2534,9 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
 /// once the port is (`BindFirst`). The port's time counts from its bind: what the link had left to wait
 /// for your yes says nothing of the time a sign-in takes in the browser.
 fn bindOf(ctx: *Ctx, link: *const api.LinkRow, callback: u16) Error!state_mod.Binding {
-    const due = checked.addClamped(ctx.state.awake_ns, limits.link_ttl_ns);
+    const from_ask = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
+    const from_bind = checked.addClamped(ctx.state.awake_ns, limits.link_ttl_ns);
+    const due = if (from_bind != from_ask and newRule(ctx)) from_bind else from_ask;
     const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due, .link);
     return .{
         .link = .{ .link = link.id, .computer = link.computer, .url = link.url },
@@ -2857,8 +2888,8 @@ fn realise(comptime p: Planted, ctx: *Ctx) Error!void {
             if (!last_comp_listens) continue;
             const grants = !need_grant or state_mod.coveredBy(state.port_grants.constSlice(), l.computer, l.port);
             if (!grants or portBusy(state, l.computer, l.port)) continue;
-            if (state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) continue;
             if (countOf(&state.ports, l.computer) >= limits.ports_per_computer) continue;
+            if (state_mod.signInWaits(state.links.constSlice(), l.computer, l.port) and newRule(ctx)) continue;
             if (ctx.out.effects.isFull() or eventsSoFar(ctx) + limits.realised_events > limits.events_per_input_max) {
                 due = true;
                 break :scan;

@@ -208,6 +208,29 @@ test "a log of format 8 with a bind asked again after its port finished replays 
     try replays(case(@embedFile("fixtures/log-4a713b6c1/bind-again.bin"), 15, 26, 7, 8, 1));
 }
 
+// Each is played as the engine that wrote it decided it (`codec.rulesOf`): what follows is numbered after
+// that. A port you allowed in advance is opened for the program that waits for its sign-in there, and
+// your yes is then refused.
+test "logs with a pre-granted port opened under a sign-in that waits for it replay to the state each build held" {
+    if (!limits_as_shipped) return;
+    try replays(case(@embedFile("fixtures/log-preview-1/sign-in-granted.bin"), 15, 33, 7, 7, 0));
+    try replays(case(@embedFile("fixtures/log-4a713b6c1/sign-in-granted.bin"), 15, 33, 7, 7, 0));
+}
+
+// The yes to a sign-in started again is refused while the port of the one given up is open.
+test "logs with a yes refused to a sign-in started again replay to the state each build held" {
+    if (!limits_as_shipped) return;
+    try replays(case(@embedFile("fixtures/log-preview-1/sign-in-again.bin"), 16, 34, 8, 8, 0));
+    try replays(case(@embedFile("fixtures/log-4a713b6c1/sign-in-again.bin"), 16, 34, 8, 8, 0));
+}
+
+// You say yes when a tenth of the link's time is left, and the port closes at the end of that time.
+test "logs with a sign-in port closed at its link's time replay to the state each build held" {
+    if (!limits_as_shipped) return;
+    try replays(case(@embedFile("fixtures/log-preview-1/sign-in-late.bin"), 18, 33, 8, 8, 0));
+    try replays(case(@embedFile("fixtures/log-4a713b6c1/sign-in-late.bin"), 18, 33, 8, 8, 0));
+}
+
 // A computer is paused for a full disk and another is set up. In the first, a fork was made before and
 // nothing is saved since; in the second, the engine saved while the computer was paused.
 test "logs with a computer paused for its disk in format 8 replay to the state that build held" {
@@ -278,7 +301,8 @@ const Caller = struct {
 
 /// Whether the build before this one, which reads states of format 11 and 12 and slots of format 6
 /// to 8, opens the directory: it refuses one where either saved file or any slot whose checksum
-/// holds is of another, or holds what that build does not know, whichever save the slot is of.
+/// holds is of another, or holds what that build does not know, whichever save the slot is of. It
+/// holds the host, the method and the path of a held request to what a rule can name.
 fn buildBeforeOpens(sim: *SimSys) !bool {
     for ([_][]const u8{ "/data/engine/state.a", "/data/engine/state.b" }) |path| {
         const format = std.mem.readInt(u16, (sim.contents(path) orelse continue)[8..10], .little);
@@ -294,7 +318,15 @@ fn buildBeforeOpens(sim: *SimSys) !bool {
         };
         if (slot.format_version < 6 or slot.format_version > 8) return false;
         switch (body) {
-            .observation => |*seen| if (seen.* == .computer_paused) return false,
+            .observation => |*seen| switch (seen.*) {
+                .computer_paused => return false,
+                .held => |*h| {
+                    const input = core.input;
+                    if (h.service == 0 and !input.validHost(h.host.slice())) return false;
+                    if (!input.validMethod(h.method.slice(), true) or !input.validRuleText(h.path.slice())) return false;
+                },
+                .link_requested, .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+            },
             .driver => |*said| switch (said.outcome) {
                 .failed => |why| if (why == .cannot_save or why == .checkpoints_full) return false,
                 .ok, .gave_up => {},
@@ -351,4 +383,103 @@ test "the build before opens the directory unless a computer is paused for its d
     // A pause no helper gave a cause of is one the build before knows how to hold.
     try c.paused(null);
     try testing.expect(try buildBeforeOpens(&sim));
+}
+
+/// What this build decides by a rule the build before does not have, or takes in where that build refuses.
+const Newer = enum { granted_port_left, sign_in_again, whole_time, ruled, held_past_a_rule };
+
+/// A sign-in of the computer `id`, whose browser comes back at port 1455.
+fn asksForSignIn(c: *Caller, id: api.ComputerId, comptime state: []const u8) !void {
+    const url = try api.Url.init("https://auth.example.com/oauth/authorize?redirect_uri=http://localhost:1455/auth/callback&state=" ++ state);
+    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = id, .helper_gen = 1, .url = url } } }, c);
+}
+
+fn heldRequest(c: *Caller, id: api.ComputerId, host: []const u8) !void {
+    try c.rt.fromDriver(.{ .observation = .{ .held = .{ .computer = id, .helper_gen = 1, .fingerprint = @splat(1), .host = try api.Host.init(host), .port = 443, .method = .{}, .path = .{}, .body_sha256 = null, .rule_version = 0 } } }, c);
+}
+
+/// What `newer` needs to have come first, all of it as the build before decides it.
+fn before(c: *Caller, sim: *SimSys, id: api.ComputerId, newer: Newer) !void {
+    switch (newer) {
+        .granted_port_left => {
+            try c.call(.{ .ports = .{ .grant = .{ .computer = id, .first = 1024, .last = 65535 } } });
+            try asksForSignIn(c, id, "first");
+        },
+        .sign_in_again => {
+            try asksForSignIn(c, id, "first");
+            try c.call(.{ .links = .{ .approve = .{ .link = c.rt.state().links.items[0].id } } });
+            try asksForSignIn(c, id, "second");
+        },
+        .whole_time => {
+            try asksForSignIn(c, id, "first");
+            // The clock of a line to show takes the time to the core.
+            sim.advance(core.limits.link_ttl_ns / 2);
+            try heldRequest(c, id, "api.example.com");
+            sim.advance(3 * std.time.ns_per_s);
+            try c.rt.tick(try sim.ops().awakeNs(), c);
+        },
+        .ruled => try heldRequest(c, id, "api.example.com"),
+        .held_past_a_rule => {},
+    }
+}
+
+fn decide(c: *Caller, id: api.ComputerId, newer: Newer) !void {
+    switch (newer) {
+        .granted_port_left => {
+            var seen: core.input.ListenersSeen = .{ .computer = id, .helper_gen = 1, .listeners = .{} };
+            try seen.listeners.append(.{ .port = 1455, .loopback_only = true });
+            try c.rt.fromDriver(.{ .observation = .{ .listeners_seen = seen } }, c);
+        },
+        .sign_in_again, .whole_time => try c.call(.{ .links = .{ .approve = .{ .link = c.rt.state().links.items[0].id } } }),
+        .ruled => try c.rt.fromDriver(.{ .observation = .{ .hold_ended = .{ .computer = id, .helper_gen = 1, .fingerprint = @splat(1), .how = .rule } } }, c),
+        .held_past_a_rule => try heldRequest(c, id, "my_app.example.com"),
+    }
+}
+
+test "the build before never plays again what a newer rule decided: it refuses the directory until that is saved" {
+    for (std.enums.values(Newer)) |newer| {
+        errdefer std.debug.print("case {t}\n", .{newer});
+        var sim: SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const rt = try gpa.create(Runtime);
+        defer gpa.destroy(rt);
+        const c = try gpa.create(Caller);
+        defer gpa.destroy(c);
+        c.* = .{ .rt = rt };
+        try rt.open(gpa, &ops, .{ .data = "/data" });
+        var open = true;
+        defer if (open) rt.close(.crash);
+        try c.send(.register, "");
+        try c.call(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("work"), .network_mode = .limited } } });
+        const id = rt.state().computers.items[0].id;
+        try c.call(.{ .computers = .{ .start = .{ .computer = id } } });
+        try before(c, &sim, id, newer);
+        try testing.expect(try buildBeforeOpens(&sim));
+
+        // The engine stops once the input is in its log, before it saves.
+        rt.crash_after_flushes = rt.stats.inputs_flushed + 1;
+        try testing.expectError(error.Crashed, decide(c, id, newer));
+        const held = core.codec.keptDigest(rt.state());
+        sim.crash();
+        rt.close(.crash);
+        open = false;
+        sim.restart();
+        try testing.expect(!try buildBeforeOpens(&sim));
+
+        try rt.open(gpa, &ops, .{ .data = "/data" });
+        open = true;
+        try testing.expectEqualSlices(u8, &held, &core.codec.keptDigest(rt.state()));
+        switch (newer) {
+            // What waits on the sign-in is itself of the newest format, until its link is gone.
+            .granted_port_left, .sign_in_again => {
+                try testing.expect(!try buildBeforeOpens(&sim));
+                c.* = .{ .rt = rt };
+                try c.send(.register, "");
+                try c.call(.{ .links = .{ .deny = .{ .link = rt.state().links.items[0].id } } });
+            },
+            .whole_time, .ruled, .held_past_a_rule => {},
+        }
+        try testing.expect(try buildBeforeOpens(&sim));
+    }
 }

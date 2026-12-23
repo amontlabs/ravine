@@ -716,7 +716,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .history = w.state.history,
                 .wall_ns = @intCast(w.awake),
                 .awake_ns = w.awake,
-            }, &in.body, w.slot_buf);
+            }, &in.body, out.by_new_rule, w.slot_buf);
             const target = &w.log[w.log_pos];
             switch (around.crash) {
                 .torn_write => {

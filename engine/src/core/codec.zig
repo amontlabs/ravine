@@ -44,10 +44,12 @@ pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// The newest format of a slot of the log this build writes, and the ones it reads. An input that
 /// needs nothing of version 9 is written in version 8.
 /// Version 9: the observation of a computer its helper holds paused, a driver that says the
-/// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can, and
-/// a held request no rule can name (`heldPastARule`).
+/// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can,
+/// a held request no rule can name (`heldPastARule`), and any input that a rule the build before does
+/// not have decided (`core.Outputs.by_new_rule`). A slot before it is played by the rules it was
+/// written with (`rulesOf`).
 /// Version 8 has the layout of version 7: a fork of an open computer starts limited, and in a slot
-/// before it starts open, as its source (`forksOf`).
+/// before it starts open, as its source.
 /// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
 /// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
@@ -579,13 +581,14 @@ comptime {
     }
 }
 
-pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_size]u8) api.EncodeError![]u8 {
-    return encodeSlotVersion(slot, body, out, slotFormatOf(body));
+/// Encodes the slot of `body`, which `by_new_rule` says a new rule decided (`core.Outputs`).
+pub fn encodeSlot(slot: Slot, body: *const input.Body, by_new_rule: bool, out: *[limits.log_slot_size]u8) api.EncodeError![]u8 {
+    return encodeSlotVersion(slot, body, out, slotFormatOf(body, by_new_rule));
 }
 
 /// The format of the slot `body` is written in.
-pub fn slotFormatOf(body: *const input.Body) u16 {
-    return if (olderReads(body)) slot_format_plain else slot_format_version;
+pub fn slotFormatOf(body: *const input.Body, by_new_rule: bool) u16 {
+    return if (olderReads(body) and !by_new_rule) slot_format_plain else slot_format_version;
 }
 
 /// Whether the build before reads `body` from a log.
@@ -797,16 +800,16 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         const in = input.fromLog(&body) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };
-        const forks = forksOf(slot.format_version);
+        const rules = rulesOf(slot.format_version);
         switch (body) {
             .clock => |c| {
                 var asked: AskedAgain = .{};
                 askedAgain(out, saved.save, c.awake_ns, slots[i + 1 ..], &asked);
                 for (asked.constSlice()) |op| setPortFinished(out, op, false);
-                try core.applyLogged(forks, out, &in, &outputs);
+                try core.applyLogged(rules, out, &in, &outputs);
                 for (asked.constSlice()) |op| setPortFinished(out, op, true);
             },
-            .register, .request, .driver, .observation, .extension_part => try core.applyLogged(forks, out, &in, &outputs),
+            .register, .request, .driver, .observation, .extension_part => try core.applyLogged(rules, out, &in, &outputs),
         }
         // A slot holds only an input that changed the state. A report may have changed no more than
         // its own number for the build that wrote it, and nothing for this one; any other input
@@ -923,11 +926,15 @@ fn setPortFinished(state: *State, op: ids.OperationId, finished: bool) void {
     }
 }
 
-/// The mode a fork in a slot of `format` starts in. Formats 6 and 7 are read as the log of an
-/// engine whose fork of an open computer is open. The slots after it rest on that: whether a
-/// change of the fork's mode narrows or widens decides its events, and what is refused meanwhile.
-fn forksOf(format: u16) core.ForkMode {
-    return if (format < 8) .as_source else .never_open;
+/// The rules of the engine that wrote a slot of `format`. The slots after it rest on what that engine
+/// made of it: the operations and the effects a driver answers are numbered after it, and a call was
+/// taken or refused by it. Formats 6 and 7 are read as the log of an engine whose fork of an open
+/// computer is open.
+fn rulesOf(format: u16) core.Rules {
+    return .{
+        .forks = if (format < 8) .as_source else .never_open,
+        .since_v9 = format >= slot_format_version,
+    };
 }
 
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot
@@ -1201,7 +1208,7 @@ test "a state and a slot that say nothing of why a computer is paused are what t
         .{ .observation = .{ .computer_exited = .{ .computer = id, .helper_gen = 1 } } },
         .{ .observation = .{ .listeners_seen = .{ .computer = id, .helper_gen = 1, .listeners = .{} } } },
     };
-    for (&bodies) |*body| h.update(try encodeSlot(slot, body, &slot_buf));
+    for (&bodies) |*body| h.update(try encodeSlot(slot, body, false, &slot_buf));
     var sum: [32]u8 = undefined;
     h.final(&sum);
     try testing.expectEqualStrings(uncaused_sum, &std.fmt.bytesToHex(sum, .lower));
@@ -1217,11 +1224,11 @@ test "a slot of an older format is read, and never with an observation that form
     try testing.expectEqual(@as(u16, 7), (try decodeSlot(try encodeSlotVersion(slot, &listeners, &buf, 7), &body)).format_version);
     try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 7), &body));
     try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 6), &body));
-    try testing.expectEqual(@as(u16, 8), (try decodeSlot(try encodeSlot(slot, &listeners, &buf), &body)).format_version);
-    try testing.expect(!needsNewest(try decodeSlot(try encodeSlot(slot, &listeners, &buf), &body), &body));
+    try testing.expectEqual(@as(u16, 8), (try decodeSlot(try encodeSlot(slot, &listeners, false, &buf), &body)).format_version);
+    try testing.expect(!needsNewest(try decodeSlot(try encodeSlot(slot, &listeners, false, &buf), &body), &body));
     try testing.expect(needsNewest(try decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 8), &body), &body));
-    try testing.expect(needsNewest(try decodeSlot(try encodeSlot(slot, &paused, &buf), &body), &body));
-    try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, &buf), &body)).format_version);
+    try testing.expect(needsNewest(try decodeSlot(try encodeSlot(slot, &paused, false, &buf), &body), &body));
+    try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, false, &buf), &body)).format_version);
     try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
     // A held request no rule can name, as a build that had no version 9 wrote it.
     const held: input.Body = .{ .observation = .{ .held = .{ .computer = computer, .helper_gen = 2, .fingerprint = @splat(1), .host = try api.Host.init("my_app.example.com"), .port = 443, .method = .{}, .path = .{}, .body_sha256 = null, .rule_version = 1 } } };
@@ -1235,7 +1242,7 @@ test "a driver's word that a drop goes on without its checkpoint, or that a comp
     for (std.enums.values(effects.DriverFailure)) |failure| {
         const said: input.Body = .{ .driver = .{ .effect = @fromBackingInt(4), .op = @fromBackingInt(2), .outcome = .{ .failed = failure } } };
         const newest = failure == .cannot_save or failure == .checkpoints_full;
-        try testing.expectEqual(if (newest) slot_format_version else slot_format_plain, (try decodeSlot(try encodeSlot(slot, &said, &buf), &body)).format_version);
+        try testing.expectEqual(if (newest) slot_format_version else slot_format_plain, (try decodeSlot(try encodeSlot(slot, &said, false, &buf), &body)).format_version);
         for ([_]u16{ 6, 7 }) |format| {
             const read = decodeSlot(try encodeSlotVersion(slot, &said, &buf, format), &body);
             if (newest) try testing.expectError(error.LogDamaged, read) else _ = try read;

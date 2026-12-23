@@ -403,9 +403,10 @@ pub const Store = struct {
     }
 
     /// Writes the input `body`, which `apply` just carried out, to its slot, and flushes it.
+    /// `by_new_rule` is what its outputs say (`core.Outputs`).
     /// Returns the wall time the slot holds. A clock that cannot be read fails the write: a slot
     /// never holds a made-up time.
-    pub fn append(self: *Store, body: *const core.input.Body) error{WriteFailed}!i64 {
+    pub fn append(self: *Store, body: *const core.input.Body, by_new_rule: bool) error{WriteFailed}!i64 {
         const wall_ns = self.ops.wallNs() catch |err| switch (err) {
             error.ClockFailed => return error.WriteFailed,
         };
@@ -419,11 +420,11 @@ pub const Store = struct {
             .wall_ns = wall_ns,
             .awake_ns = awake_ns,
         };
-        const written = codec.encodeSlot(slot, body, self.slot_buf) catch |err| switch (err) {
+        const written = codec.encodeSlot(slot, body, by_new_rule, self.slot_buf) catch |err| switch (err) {
             // A slot holds the largest input: the codec checks it when compiling.
             error.NoSpace => return error.WriteFailed,
         };
-        if (codec.slotFormatOf(body) == codec.slot_format_version) self.newest_format = true;
+        if (codec.slotFormatOf(body, by_new_rule) == codec.slot_format_version) self.newest_format = true;
         @memset(self.slot_buf[written.len..], 0);
         try self.ops.pwriteAll(self.log_fd, self.slot_buf, self.slots * slot_size);
         try self.ops.flush(self.log_fd);
@@ -596,7 +597,7 @@ const History = struct {
         var made: u64 = 0;
         while (store.state.last_input < inputs_total) {
             const body = try register(alloc, store.state);
-            _ = try store.append(&body);
+            _ = try store.append(&body, false);
             h.committed = store.state.last_input;
             made += 1;
             if (h.stop_after) |stop| if (made == stop) return;

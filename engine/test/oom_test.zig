@@ -287,7 +287,7 @@ fn writtenData(sim: *SimSys) !void {
         const body = registerBody();
         const in = try core.input.fromLog(&body);
         try core.apply(store.state, &in, out);
-        const wall = try store.append(&in.body);
+        const wall = try store.append(&in.body, out.by_new_rule);
         if (i < 4) try rec.record(store.state, out.events.?, wall);
         try store.saveIfDue();
     }
@@ -322,7 +322,7 @@ fn startWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     const body = registerBody();
     const in = try core.input.fromLog(&body);
     try core.apply(store.state, &in, out);
-    const wall = try store.append(&in.body);
+    const wall = try store.append(&in.body, out.by_new_rule);
     try rec.record(store.state, out.events.?, wall);
     try store.state.check();
 }

@@ -20,6 +20,8 @@ const Harness = struct {
     state: *State,
     follower: *projection.Follower,
     out: core.Outputs = .{},
+    /// The input applied last, as its slot of the log holds it.
+    last: input.Body = undefined,
     buf: [8192]u8 = undefined,
     sealed_buf: [8192]u8 = undefined,
 
@@ -39,6 +41,7 @@ const Harness = struct {
     /// Applies one input, and holds the state it leaves to every invariant.
     fn run(h: *Harness, raw: input.Raw) !void {
         const in = try input.validate(&raw);
+        h.last = in.body;
         const before = core.invariants.marksOf(h.state);
         try core.apply(h.state, &in, &h.out);
         try h.state.check();
@@ -973,7 +976,7 @@ const Log = struct {
     fn write(log: *Log, h: *Harness, save: u64, raw: input.Raw) !void {
         const in = try input.validate(&raw);
         try core.apply(h.state, &in, &h.out);
-        log.used[log.len] = try codec.encodeSlot(.{ .input = h.state.last_input, .save = save, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &log.slots[log.len]);
+        log.used[log.len] = try codec.encodeSlot(.{ .input = h.state.last_input, .save = save, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, h.out.by_new_rule, &log.slots[log.len]);
         log.len += 1;
     }
 
@@ -1023,7 +1026,7 @@ test "a saved state and its log replay to the same state, over the slots of olde
     // A slot of save 2 after a hole is damage, not a tail.
     var later: [limits.log_slot_size]u8 = undefined;
     const later_in = try input.validate(&register);
-    const later_used = try codec.encodeSlot(.{ .input = 9, .save = 2, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &later_in.body, &later);
+    const later_used = try codec.encodeSlot(.{ .input = 9, .save = 2, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &later_in.body, false, &later);
     const holed = [_][]const u8{ log.used[0], torn[0..log.used[1].len], later_used };
     try testing.expectError(error.LogDamaged, codec.replay(.none, back, save2, &holed));
     const stale_then_current = [_][]const u8{ log.used[0], log.used[2], later_used };
@@ -1061,7 +1064,7 @@ test "a report an older build logged and this one takes as nothing new replays, 
         try testing.expectEqualSlices(u8, &before, &h.digest());
         h.state.last_input = number + 1;
         const in = try input.validate(&again);
-        log.used[log.len] = try codec.encodeSlot(.{ .input = number + 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, &log.slots[log.len]);
+        log.used[log.len] = try codec.encodeSlot(.{ .input = number + 1, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &in.body, h.out.by_new_rule, &log.slots[log.len]);
         log.len += 1;
     }
     try log.write(&h, 1, try heldOf(m.base, gen, 2, "api.example.com", 0, 1));
@@ -1072,7 +1075,7 @@ test "a report an older build logged and this one takes as nothing new replays, 
     // The clock is logged only when it moves something: a tick that does not is damage.
     log.len = 1;
     const tick: input.Body = .{ .clock = .{ .awake_ns = 0 } };
-    log.used[1] = try codec.encodeSlot(.{ .input = h.state.last_input - 2, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &tick, &log.slots[1]);
+    log.used[1] = try codec.encodeSlot(.{ .input = h.state.last_input - 2, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &tick, false, &log.slots[1]);
     log.len = 2;
     try testing.expectError(error.LogDamaged, codec.replay(.none, back, save, log.view()));
 }
@@ -1108,7 +1111,7 @@ test "a report that changes nothing is damage when it names what the state has n
         .{ .body = .{ .observation = .{ .port_finished = .{ .port = ids.make(ids.PortId, next.port) } } }, .given_out = false },
     }) |*told| {
         var bytes: [limits.log_slot_size]u8 = undefined;
-        const written = try codec.encodeSlot(slot, &told.body, &bytes);
+        const written = try codec.encodeSlot(slot, &told.body, false, &bytes);
         const replayed = codec.replay(.none, back, save, &.{written});
         if (told.given_out) {
             try testing.expectEqual(@as(usize, 1), (try replayed).applied);
@@ -1132,9 +1135,9 @@ test "a held request no rule can name is a slot of the newest format, and one in
         raw.observation.held.method = try api.RuleMethod.init(k.method);
         raw.observation.held.path = try api.RulePath.init(k.path);
         const in = try input.validate(&raw);
-        try testing.expectEqual(k.format, codec.slotFormatOf(&in.body));
+        try testing.expectEqual(k.format, codec.slotFormatOf(&in.body, false));
         var bytes: [limits.log_slot_size]u8 = undefined;
-        const slot = try codec.encodeSlot(.{ .input = 1, .save = 1, .history = ids.make(ids.HistoryId, 7), .wall_ns = 0, .awake_ns = 0 }, &in.body, &bytes);
+        const slot = try codec.encodeSlot(.{ .input = 1, .save = 1, .history = ids.make(ids.HistoryId, 7), .wall_ns = 0, .awake_ns = 0 }, &in.body, false, &bytes);
         var body: input.Body = undefined;
         for ([_]u16{ k.format, 8, 7 }) |format| {
             std.mem.writeInt(u16, slot[32..34], format, .little);
@@ -1147,7 +1150,7 @@ test "a held request no rule can name is a slot of the newest format, and one in
     var call = try heldOf(ids.make(ids.ComputerId, 1), 1, 9, "", 0, 1);
     call.observation.held.port = 0;
     call.observation.held.service = 11434;
-    try testing.expectEqual(codec.slot_format_plain, codec.slotFormatOf(&(try input.validate(&call)).body));
+    try testing.expectEqual(codec.slot_format_plain, codec.slotFormatOf(&(try input.validate(&call)).body, false));
 }
 
 fn operationOf(h: *const Harness, id: ids.OperationId) ?*const core.Operation {
@@ -1245,7 +1248,7 @@ test "an answer the slot of an older save or another history holds is none of th
         const history = if (other_history) ids.make(ids.HistoryId, ids.raw(h.state.history) + 1) else h.state.history;
         const raw: input.Raw = .{ .driver = .{ .effect = waits.effect, .op = waits.id, .outcome = .ok } };
         const answer = try input.validate(&raw);
-        const old = try codec.encodeSlot(.{ .input = 1, .save = if (other_history) 2 else 1, .history = history, .wall_ns = 0, .awake_ns = 0 }, &answer.body, &log.slots[2]);
+        const old = try codec.encodeSlot(.{ .input = 1, .save = if (other_history) 2 else 1, .history = history, .wall_ns = 0, .awake_ns = 0 }, &answer.body, false, &log.slots[2]);
 
         const r = try codec.replay(.none, back, save, &.{ log.used[0], log.used[1], old });
         try testing.expectEqual(@as(usize, 2), r.applied);
@@ -5697,6 +5700,110 @@ test "a sign-in has its whole time from your yes, however late you gave it" {
     try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 1455).?.state);
     try h.run(.{ .clock = .{ .awake_ns = yes + limits.link_ttl_ns } });
     try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+}
+
+/// The state that input `h.last` leaves `saved` in, read from a slot of `format`.
+fn playedAs(h: *const Harness, saved: []const u8, format: u16, out: *State) !void {
+    var bytes: [limits.log_slot_size]u8 = undefined;
+    const slot = try codec.encodeSlot(.{ .input = h.state.last_input, .save = 1, .history = h.state.history, .wall_ns = 0, .awake_ns = 0 }, &h.last, h.out.by_new_rule, &bytes);
+    if (std.mem.readInt(u16, slot[32..34], .little) != format) {
+        std.mem.writeInt(u16, slot[32..34], format, .little);
+        codec.resealSlot(slot);
+    }
+    try testing.expectEqual(@as(usize, 1), (try codec.replay(.none, out, saved, &.{slot})).applied);
+}
+
+test "an input that a newer rule decides is a slot of the newest format, and in an older one it is played by the older rules" {
+    const Case = enum { granted_port_left, sign_in_again, whole_time, ruled };
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const yes = limits.link_ttl_ns / 2;
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        switch (case) {
+            .granted_port_left => {
+                _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 65535)));
+                try h.run(try asked(m.base, signin_link ++ "first"));
+            },
+            .sign_in_again => {
+                try h.run(try asked(m.base, signin_link ++ "first"));
+                _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+                try h.driverOk();
+                try h.driverOk();
+                try h.run(try asked(m.base, signin_link ++ "second"));
+            },
+            .whole_time => {
+                try h.run(try asked(m.base, signin_link ++ "first"));
+                try h.run(.{ .clock = .{ .awake_ns = yes } });
+            },
+            .ruled => try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "api.example.com", 0, 1)),
+        }
+        const saved = try codec.encodeState(h.state, 1, saved_buf);
+        switch (case) {
+            .granted_port_left => try h.run(listening(m.base, 1, &.{1455})),
+            .sign_in_again => _ = try acceptedOf(try approveFirst(&h, m.session, m.next + 1)),
+            .whole_time => _ = try acceptedOf(try approveFirst(&h, m.session, m.next)),
+            .ruled => try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = genOf(&h, m.base), .fingerprint = @splat(1), .how = .rule } } }),
+        }
+        try testing.expect(h.out.by_new_rule);
+        try testing.expectEqual(codec.slot_format_version, codec.slotFormatOf(&h.last, h.out.by_new_rule));
+        try playedAs(&h, saved, codec.slot_format_version, back);
+        try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
+        for ([_]u16{ 6, 7, 8 }) |format| {
+            // Format 6 has no listeners.
+            if (format == 6 and case == .granted_port_left) continue;
+            try playedAs(&h, saved, format, back);
+            switch (case) {
+                .granted_port_left => {
+                    try testing.expectEqual(api.PortKind.forward, back.ports.items[0].kind);
+                    try testing.expectEqual(h.state.next.operation + 1, back.next.operation);
+                },
+                .sign_in_again => {
+                    try testing.expectEqual(api.PortState.open, back.ports.items[0].state);
+                    try testing.expectEqual(@as(usize, 0), back.operations.len);
+                },
+                .whole_time => {
+                    try testing.expectEqual(limits.link_ttl_ns, back.ports.items[0].expires_awake_ns);
+                    try testing.expectEqual(yes + limits.link_ttl_ns, h.state.ports.items[0].expires_awake_ns);
+                },
+                .ruled => {
+                    try testing.expectEqual(.held, back.ask_lines.items[0].status);
+                    try testing.expectEqual(@as(usize, 0), h.state.ask_lines.len);
+                },
+            }
+        }
+    }
+}
+
+test "an input that the older rules decide the same way stays in the format before" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    // A sign-in answered at once, on a computer that listens where nothing is allowed in advance.
+    try h.run(listening(m.base, 1, &.{1455}));
+    try testing.expect(!h.out.by_new_rule);
+    try h.run(try asked(m.base, signin_link ++ "first"));
+    try testing.expect(!h.out.by_new_rule);
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+    try testing.expect(!h.out.by_new_rule);
+    // Its port takes the place of the one its listener would have.
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, portsGrantCall(m.base, 1024, 65535)));
+    try testing.expect(!h.out.by_new_rule);
+    // A request that ended without a rule, and one whose line a rule finds not answered.
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    for ([_]input.HoldEnd{ .limit, .rule }) |how| {
+        try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .how = how } } });
+        try testing.expect(!h.out.by_new_rule);
+    }
+    try testing.expectEqual(codec.slot_format_plain, codec.slotFormatOf(&h.last, h.out.by_new_rule));
 }
 
 /// A computer whose first sign-in you said yes to: its port is bound and its browser was sent, and the

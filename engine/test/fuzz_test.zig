@@ -311,7 +311,7 @@ fn savedFixture(s: *Saved, corpus: *std.ArrayList([]const u8), log: *std.ArrayLi
     var n: u64 = 0;
     while (n < 3) : (n += 1) {
         const body: core.input.Body = .{ .clock = .{ .awake_ns = 2000 + n } };
-        const written = try codec.encodeSlot(.{ .input = s.state.last_input + 1 + n, .save = 1, .history = s.state.history, .wall_ns = 5, .awake_ns = 6 }, &body, &slot);
+        const written = try codec.encodeSlot(.{ .input = s.state.last_input + 1 + n, .save = 1, .history = s.state.history, .wall_ns = 5, .awake_ns = 6 }, &body, false, &slot);
         try entry(log, written);
     }
 }
@@ -393,8 +393,8 @@ test "a saved state cut short or changed anywhere is damage, and one written rea
 test "a slot cut at every length is torn, and one written reads back the same" {
     var slot: [core.limits.log_slot_size]u8 = undefined;
     const body: core.input.Body = .{ .clock = .{ .awake_ns = 77 } };
-    const s: codec.Slot = .{ .input = 3, .save = 2, .history = @fromBackingInt(5), .wall_ns = -1, .awake_ns = std.math.maxInt(u64), .format_version = codec.slotFormatOf(&body) };
-    const written = try codec.encodeSlot(s, &body, &slot);
+    const s: codec.Slot = .{ .input = 3, .save = 2, .history = @fromBackingInt(5), .wall_ns = -1, .awake_ns = std.math.maxInt(u64), .format_version = codec.slotFormatOf(&body, false) };
+    const written = try codec.encodeSlot(s, &body, false, &slot);
     var back: core.input.Body = undefined;
     try testing.expectEqualDeep(s, try codec.decodeSlot(written, &back));
     try testing.expectEqualDeep(body, back);
