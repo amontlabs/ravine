@@ -3571,6 +3571,98 @@ test "no text of a hostile engine's answer reaches the terminal raw, whatever th
     try testing.expectEqual(@as(usize, 0), raw);
 }
 
+/// A read answered with JSON whose lists nest as deep as one answer of the engine's can hold.
+fn answerNested(call: *const api.ReadCall, out: *api.ReplyBody) bool {
+    switch (call.*) {
+        .extensions, .panels => {
+            const begins = "{\"id\":\"p\",\"title\":\"p\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":1,\"skipped\":0,\"counted\":1,\"calls_split\":0,\"widgets\":[],\"extensions\":[{\"id\":";
+            const chunk: *api.Chunk = switch (call.*) {
+                .extensions => |*e| switch (e.*) {
+                    .list => blk: {
+                        out.* = .{ .read = .{ .extensions_list = undefined } };
+                        break :blk &out.read.extensions_list;
+                    },
+                    .inspect => blk: {
+                        out.* = .{ .read = .{ .extensions_inspect = undefined } };
+                        break :blk &out.read.extensions_inspect;
+                    },
+                    .import => return false,
+                },
+                .panels => |*e| switch (e.*) {
+                    .list => blk: {
+                        out.* = .{ .read = .{ .panels_list = undefined } };
+                        break :blk &out.read.panels_list;
+                    },
+                    .show => blk: {
+                        out.* = .{ .read = .{ .panels_show = undefined } };
+                        break :blk &out.read.panels_show;
+                    },
+                },
+                else => unreachable,
+            };
+            chunk.index = 0;
+            chunk.count = 1;
+            chunk.bytes.len = @intCast(nest(&chunk.bytes.bytes, begins, "}]}"));
+        },
+        .record => |*r| switch (r.*) {
+            .query => {
+                out.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = null } } };
+                const lines = &out.read.record_query.lines;
+                const begins = "{\"v\":1,\"seq\":1,\"time\":\"2026-11-30T09:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":";
+                lines.len = @intCast(nest(&lines.bytes, begins, "}\n"));
+            },
+            .opinions => {
+                out.* = .{ .read = .{ .record_opinions = .{ .lines = .{}, .next_seq = null } } };
+                const lines = &out.read.record_opinions.lines;
+                lines.len = @intCast(nest(&lines.bytes, "{\"classifier\":\"c\",\"opinion\":{\"a\":", "}}\n"));
+            },
+            .head, .verify => return false,
+        },
+        .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .receipts => return false,
+    }
+    return true;
+}
+
+/// Fills `buf` with `begins`, as many lists one in the other as fit, and `ends`.
+fn nest(buf: []u8, begins: []const u8, ends: []const u8) usize {
+    const deep = (buf.len - begins.len - ends.len) / 2;
+    @memcpy(buf[0..begins.len], begins);
+    @memset(buf[begins.len..][0..deep], '[');
+    @memset(buf[begins.len + deep ..][0..deep], ']');
+    @memcpy(buf[begins.len + 2 * deep ..][0..ends.len], ends);
+    return begins.len + 2 * deep + ends.len;
+}
+
+test "an answer whose JSON nests too deep is no answer, and does not end the program" {
+    var tmp = try support.TmpDir.make("cmd-nested");
+    defer tmp.remove();
+    const data = tmp.path();
+    const fake = try support.FakeEngine.start(gpa, data, fake_history, &.{});
+    defer fake.stop();
+    fake.answer_read = answerNested;
+    // The program itself, which a stack that runs out ends with a signal.
+    for ([_]struct { args: []const []const u8, code: u8 = 2, says: []const u8 = "" }{
+        .{ .args = &.{ "extensions", "list" } },
+        .{ .args = &.{ "extensions", "list", "--json" } },
+        .{ .args = &.{ "extensions", "inspect", "p" } },
+        .{ .args = &.{ "extensions", "inspect", "p", "--json" } },
+        .{ .args = &.{ "panels", "list", "7" } },
+        .{ .args = &.{ "panels", "show", "7", "p", "p" } },
+        .{ .args = &.{ "record", "query", "7" }, .code = 0, .says = "report, unverified  a line that does not read: {" },
+        .{ .args = &.{ "record", "opinions", "7" }, .code = 0 },
+        // Handed on as it came, and never read.
+        .{ .args = &.{ "record", "query", "7", "--json" }, .code = 0, .says = "[[[[" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.args[0], case.args[1] });
+        const full = try std.mem.concat(gpa, []const u8, &.{ &.{ "--data", data }, case.args });
+        defer gpa.free(full);
+        const ran = try runProgram(full, null);
+        defer ran.deinit();
+        try testing.expectEqual(case.code, ran.code);
+        try expectHolds(ran.out, case.says);
+    }
+}
+
 test "no text a server says over ssh reaches the terminal raw, whatever command asked" {
     var tmp = try support.TmpDir.make("cmd-hostile-server");
     defer tmp.remove();

@@ -1065,6 +1065,7 @@ fn readChunkedText(s: *Session, comptime action: Action, payload: *const Payload
 
 /// The engine's JSON text, read: text that does not read is no answer the engine gives.
 fn parseExtensions(gpa: std.mem.Allocator, got: []const u8) RunError!std.json.Parsed(std.json.Value) {
+    if (text.nestsTooDeep(got)) return error.ProtocolViolation;
     return std.json.parseFromSlice(std.json.Value, gpa, got, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.ProtocolViolation,

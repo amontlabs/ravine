@@ -624,8 +624,38 @@ fn writeMarkedLine(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8,
     try writeRows(w, mark.words(), mark.words(), content.written(), width);
 }
 
+/// The deepest nesting of lists and objects an answer of the engine's or a line of the record is
+/// read with, as the app reads them. An engine's own nest a few levels.
+const nesting_max = 64;
+
+/// Whether the JSON `raw` nests deeper than `nesting_max`. A value read is written by a function
+/// that calls itself for each level, and a server that is no longer honest could answer with one
+/// deep enough to run out of stack.
+pub fn nestsTooDeep(raw: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (raw) |b| {
+        if (in_string) {
+            if (escaped) escaped = false else if (b == '\\') escaped = true else if (b == '"') in_string = false;
+            continue;
+        }
+        switch (b) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > nesting_max) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// The object a line of JSON holds, or null when it does not read as one.
 fn objectOfLine(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?std.json.ObjectMap {
+    if (nestsTooDeep(raw)) return null;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return null,
