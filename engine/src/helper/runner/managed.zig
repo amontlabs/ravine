@@ -1447,14 +1447,15 @@ pub const Runner = struct {
     ///
     /// What only takes away is carried out all the same: a policy that narrows, at an epoch newer
     /// than the one applied; a secret deleted, for good; the stop of this helper; and a detach,
-    /// unless the secret was attached at a later epoch. A policy at the epoch applied may take back
-    /// a widening that an engine started since asked for again, and was told is applied.
+    /// unless the secret was attached at its epoch or a later one. What came at the very epoch applied
+    /// takes back a change that failed, and an engine started since may have asked for that change
+    /// again, and been told that it is applied.
     fn givenUp(r: *Runner, conn: *const serve.Conn, cmd: *const control.Command) bool {
         if (peerThere(conn.fd)) return false;
         return switch (cmd.*) {
             .pause, .@"resume", .attach_secret, .checkpoint, .fork => true,
             .apply_policy => |a| !a.narrowing or a.epoch <= r.helper.applied.epoch,
-            .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch > d.epoch else false,
+            .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch >= d.epoch else false,
             .wipe_secret, .stop, .status, .status_why, .ping => false,
             // Decided before any lock.
             .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .connect, .lifeline => false,

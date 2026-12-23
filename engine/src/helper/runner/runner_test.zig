@@ -3965,7 +3965,8 @@ test "a command the engine gave up on is not carried out after a newer one, and 
     try testing.expect(!run.r.vault.holds(5));
     // One attached again is not taken by the detach given up before, and is by a newer one.
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .epoch = 9, .hosts = &hosts, .value = value } }));
-    _ = try carryOutLate(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 8 } });
+    // Nor by one that takes back an attach of the same number, which another engine asked for again.
+    for ([_]u64{ 8, 9 }) |epoch| _ = try carryOutLate(run.r, .{ .detach_secret = .{ .id = 5, .epoch = epoch } });
     try testing.expect(run.r.vault.holds(5));
     _ = try carryOutLate(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 10 } });
     try testing.expect(!run.r.vault.holds(5));
