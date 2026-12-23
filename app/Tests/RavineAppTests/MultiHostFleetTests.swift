@@ -470,7 +470,20 @@ final class FleetHarness {
         #expect(h.fleet.newComputerHosts == [.local, devbox])
         #expect(!h.fleet.secretsReadableByHostRoot(.local))
         #expect(h.fleet.secretsReadableByHostRoot(devbox))
-        #expect(h.fleet.storeGrowCommand(for: devbox) == "ssh -t me@devbox ravine store grow")
+        #expect(h.fleet.storeGrowCommand(for: devbox)
+            == #"ssh -t me@devbox 'sudo "$HOME/.local/bin/ravine" store grow SIZE_IN_GIB --data "$HOME/.local/share/ravine"'"#)
+        #expect(h.fleet.storeGrowCommand(for: .local) == nil)
+        await h.cleanUp()
+    }
+
+    /// The command that grows a server's store names the server's own `ravine`, which a command over ssh
+    /// has not in its path, and the folder the server keeps its data in: root's own is another one.
+    @Test func theCommandThatGrowsAStoreNamesTheServersRavineAndFolder() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "custom": .linux], registered: ["devbox"])
+        try await h.fleet.addHost(HostEntry(
+            name: "custom", sshTarget: "me@custom", remoteDataDir: "/srv/ravine", remoteRavinePath: "/opt/ravine/bin/ravine"))
+        #expect(h.fleet.storeGrowCommand(for: .remote("custom"))
+            == #"ssh -t me@custom 'sudo "/opt/ravine/bin/ravine" store grow SIZE_IN_GIB --data "/srv/ravine"'"#)
         #expect(h.fleet.storeGrowCommand(for: .local) == nil)
         await h.cleanUp()
     }

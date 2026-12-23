@@ -714,10 +714,14 @@ public final class FleetStore {
     public var newComputerHosts: [HostID] { remoteHosts.isEmpty ? [] : hosts }
 
     /// What grows a remote Linux host's XFS store (`fork-shares-disk-blocks-v3`): `ravine store
-    /// grow` run on that host over SSH, with a terminal for its questions.
+    /// grow` run on that host over SSH, with a terminal for its questions, once the person put the new size
+    /// in place of `SIZE_IN_GIB`. Growing is root's alone; the program and the data folder are named, since
+    /// a command over SSH has not `~/.local/bin` in its path, and root's own data folder is another one.
     public func storeGrowCommand(for host: HostID) -> String? {
         guard let entry = entry(for: host) else { return nil }
-        return "ssh -t \(entry.sshTarget) ravine store grow"
+        let ravine = entry.remoteRavinePath ?? "$HOME/.local/bin/ravine"
+        let data = entry.remoteDataDir ?? "$HOME/.local/share/ravine"
+        return "ssh -t \(entry.sshTarget) 'sudo \"\(ravine)\" store grow SIZE_IN_GIB --data \"\(data)\"'"
     }
 
     /// Registers a remote host in `hosts.json` and starts following it, unless the remote hosts
