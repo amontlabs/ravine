@@ -2021,7 +2021,7 @@ pub const Engine = struct {
                 .calls => .{ .sections = calls_sections, .keep_long_lines = true },
                 .lines => .{},
             };
-            var fold: PanelFold = .{ .ev = ev, .guard = self.guard(), .arena = .init(self.gpa) };
+            var fold: PanelFold = .{ .engine = self, .ev = ev, .guard = self.guard(), .arena = .init(self.gpa) };
             defer fold.arena.deinit();
             try scope.walk(self.gpa, 1, filter, &fold, PanelFold.line);
             switch (panel.rows) {
@@ -2041,6 +2041,7 @@ pub const Engine = struct {
 
     /// Folds each line of a record into a panel, as it is handed out (`recorder.own_fields`).
     const PanelFold = struct {
+        engine: *const Engine,
         ev: *panels.Evaluator,
         guard: ?recorder.search.Guard,
         arena: std.heap.ArenaAllocator,
@@ -2048,10 +2049,67 @@ pub const Engine = struct {
         fn line(f: *PanelFold, l: *const recorder.Line) recorder.QueryError!bool {
             _ = f.arena.reset(.retain_capacity);
             const text = if (f.guard) |*g| try recorder.own_fields.handedOut(f.arena.allocator(), l.bytes, g) orelse l.bytes else l.bytes;
-            f.ev.lineWithKind(text, l.kind_name);
+            f.ev.lineWithKind(if (f.ev.wantsKind(l.kind_name) and !f.engine.clearOfSecrets(text)) try f.marked(text) else text, l.kind_name);
             return true;
         }
+
+        /// `text` with `value_mark` in place of each secret's value in it. A panel keeps the first
+        /// bytes of a text, and could hold a part of a value, which nothing that looks for the value
+        /// in its output would find.
+        fn marked(f: *PanelFold, text: []const u8) error{OutOfMemory}![]const u8 {
+            const arena = f.arena.allocator();
+            var v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The panel takes nothing from a line that does not read.
+                else => return "{}",
+            };
+            if (!try f.markIn(&v)) return text;
+            return std.json.Stringify.valueAlloc(arena, v, .{});
+        }
+
+        /// Marks what `v` holds; whether it held anything.
+        fn markIn(f: *PanelFold, v: *std.json.Value) error{OutOfMemory}!bool {
+            switch (v.*) {
+                .string => |s| {
+                    if (!vaultHolds(&f.engine.rt.vault, s)) return false;
+                    v.* = .{ .string = try f.markText(s) };
+                    return true;
+                },
+                .array => |a| {
+                    var any = false;
+                    for (a.items) |*item| any = try f.markIn(item) or any;
+                    return any;
+                },
+                .object => |*o| {
+                    var any = false;
+                    for (o.values()) |*item| any = try f.markIn(item) or any;
+                    return any;
+                },
+                .null, .bool, .integer, .float, .number_string => return false,
+            }
+        }
+
+        fn markText(f: *PanelFold, s: []const u8) error{OutOfMemory}![]const u8 {
+            const vault = &f.engine.rt.vault;
+            var out: std.ArrayList(u8) = .empty;
+            var at: usize = 0;
+            while (vault.firstIn(s, at)) |found| : (at = found.end) {
+                try out.appendSlice(f.arena.allocator(), s[at..found.start]);
+                try out.appendSlice(f.arena.allocator(), value_mark);
+            }
+            try out.appendSlice(f.arena.allocator(), s[at..]);
+            // One written in another form, as the escapes of a name: nothing of the text is kept.
+            return if (at == 0 or vaultHolds(vault, out.items)) value_mark else out.items;
+        }
     };
+
+    /// Stands for a secret's value in a line a panel is given: one character, which no cut parts, of
+    /// those no text is written in.
+    const value_mark = "\u{E0FF}";
+
+    fn holdsMark(_: void, text: []const u8) bool {
+        return std.mem.indexOf(u8, text, value_mark) != null;
+    }
 
     /// What takes the secrets' values out of a text in each form it is written in, or null while
     /// there is none to look for.
@@ -2069,6 +2127,7 @@ pub const Engine = struct {
             // The evaluator writes JSON: output that does not read is not handed out.
             else => return true,
         };
+        if (!self.rt.vault.isEmpty() and panels_read.eachRecordValue(v, {}, holdsMark)) return true;
         return panels_read.eachRecordValue(v, &self.rt.vault, vaultHolds);
     }
 
@@ -8764,6 +8823,43 @@ test "a panel folds a computer's record a line at a time, as the evaluator folds
     const none = (try panelAnswer(e, &.{ .panels = .{ .list = .{ .where = .overview } } })).?;
     defer gpa.free(none);
     try std.testing.expectEqualStrings("{\"panels\":[]}", none);
+}
+
+test "a panel that would hand out a part of a secret's value, where a text is cut, is refused" {
+    const gpa = std.testing.allocator;
+    // The value begins before the byte a panel cuts a text at, and ends after it.
+    const before = comptime &@as([56]u8, @splat('m'));
+    for ([_]bool{ true, false }) |held| {
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        try shippedExtensionsOnly(e, gpa);
+        defer e.registry.deinit();
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        var hosts: api.SecretHosts = .{};
+        try hosts.append(try api.Host.init("api.github.com"));
+        const value = if (held) "panel-cut-value-47" else "another-value-47";
+        try h.run(.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
+        try writeModelCalls(e, 1, before ++ "panel-cut-value-47");
+        const show = try panelShow(1, "anthropic", "anthropic-traffic");
+        if (held) {
+            try expectPanelRefused(e, show, .not_allowed);
+        } else {
+            const text = (try panelAnswer(e, &show)).?;
+            defer gpa.free(text);
+            // It is there that it is cut.
+            try std.testing.expect(std.mem.indexOf(u8, text, before ++ "panel-c") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "panel-cut-value-47") == null);
+        }
+    }
 }
 
 test "a panel that would hand out a secret's value is refused, and none is read while the vault lacks a value" {
