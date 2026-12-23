@@ -22,8 +22,6 @@ const root = 0;
 
 /// The longest path a line gives: a folder's, and a name in it.
 const path_max = 4096 + 1 + 255;
-/// The longest `<deep INO>`, which a path starts with when all of it is longer than that.
-const deep_max = "<deep >".len + 20;
 
 /// A file as the filesystem tells it from every other: its inode is another's once it is gone.
 pub const Id = struct {
@@ -802,21 +800,17 @@ pub const Tree = struct {
             }
             if (text.items.len + p.name.len > path_max) if (start) |s| {
                 text.shrinkRetainingCapacity(s.len);
-                var buf: [deep_max]u8 = undefined;
-                try appendReversed(arena, text, std.fmt.bufPrint(&buf, "<deep {d}>", .{s.ino}) catch unreachable); // `deep_max` holds any
+                try text.print(arena, "<deep {d}>", .{s.ino});
+                std.mem.reverse(u8, text.items[s.len..]);
                 break;
             };
-            try appendReversed(arena, text, p.name);
+            const from = text.items.len;
+            try text.appendSlice(arena, p.name);
+            std.mem.reverse(u8, text.items[from..]);
             at = p.parent;
         }
         std.mem.reverse(u8, text.items);
         return text.items;
-    }
-
-    fn appendReversed(arena: std.mem.Allocator, text: *std.ArrayList(u8), part: []const u8) Error!void {
-        const from = text.items.len;
-        try text.appendSlice(arena, part);
-        std.mem.reverse(u8, text.items[from..]);
     }
 };
 
@@ -1172,6 +1166,9 @@ test "the size of a file replaced at one path belongs to the old file only" {
     try testing.expectEqual(@as(usize, 1), rows.count());
     try testing.expectEqual(Ends{ .was = true, .is = true, .was_size = 42 }, rows.get("/file").?);
 }
+
+/// The longest `<deep INO>`, which a path starts with when all of it is longer than `path_max`.
+const deep_max = "<deep >".len + 20;
 
 /// Makes folders `from..to`, a file in each, and moves each folder into the next: the names of the first one
 /// lie as deep as there are folders, though no line gives a long path.
