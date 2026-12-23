@@ -1745,6 +1745,8 @@ pub const Follower = struct {
     pub fn connect(self: *Follower) Error!void {
         try self.conn.open(&self.route, self.opts);
         errdefer self.conn.close();
+        // What was asked on the connection before went with it.
+        self.owes_answer = false;
         try self.resync();
     }
 
@@ -1781,6 +1783,8 @@ pub const Follower = struct {
     /// connection, so the next `poll` starts again; what the follower shows stays as it was.
     fn resync(self: *Follower) Error!void {
         errdefer self.conn.close();
+        // An answer still owed comes before the state's: the engine answers in the order it is asked.
+        if (self.owes_answer) try self.takeAnswer();
         const body = api.encodeReadAction(self.conn.history, .engine, .snapshot, &{}, self.conn.buf[api.header_size..]) catch |err| switch (err) {
             error.NoSpace => return error.ProtocolViolation,
         };
@@ -1797,8 +1801,20 @@ pub const Follower = struct {
         socket.sendMessageVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, .follow, 0, 0, &self.conn.nonce, &f) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
-        self.owes_answer = false;
         self.heard();
+    }
+
+    /// Reads the answer to `askForLife`, from an engine that sends no events meanwhile.
+    fn takeAnswer(self: *Follower) Error!void {
+        var count: u64 = 0;
+        switch (socket.readFrameVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, &count)) {
+            .message => |msg| switch (msg.header.kind) {
+                .reply => self.owes_answer = false,
+                .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
+            },
+            .closed, .bad => return error.EngineUnreachable,
+            .refuse => |code| return refuseToError(code),
+        }
     }
 
     /// The engine sent something: it is there.
@@ -1864,8 +1880,7 @@ pub const Follower = struct {
     pub fn poll(self: *Follower, timeout_ms: u31) Error!Update {
         self.applied.clearRetainingCapacity();
         if (self.conn.fd < 0) {
-            try self.conn.open(&self.route, self.opts);
-            try self.resync();
+            try self.connect();
             return .resynced;
         }
         self.wait(timeout_ms);
@@ -3559,6 +3574,47 @@ test "an engine of the released preview.1, which reads version 9 headers only, w
     try testing.expectEqual(@as(u16, 9), rc.negotiatedVersion());
     // What it offers still ends with the newest, so an engine that speaks it chooses it.
     try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
+}
+
+test "a follower told to start again while a sign of life is owed takes the state, not that answer, for the state" {
+    const gpa = testing.allocator;
+    const state = try gpa.create(core.State);
+    defer gpa.destroy(state);
+    core.invariants.fixture(state);
+    const whole = try gpa.create(Projection);
+    defer gpa.destroy(whole);
+    whole.fill(state);
+    const bytes = try gpa.alloc(u8, comptime api.maxEncodedSize(Projection));
+    defer gpa.free(bytes);
+    const chunk = try gpa.create(api.StateChunk);
+    defer gpa.destroy(chunk);
+    chunk.* = .{ .history = whole.history, .event_seq = whole.seq, .index = 0, .count = 1, .bytes = try .init(try api.encodeToBuffer(Projection, whole, bytes)) };
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    reply.* = .{ .read = .{ .refused = .session_evicted } };
+    const resync: api.Resync = .{ .history = whole.history, .last_event = whole.seq };
+
+    var ends: [2]sys.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+    for (ends) |end| socket.makeRoom(end, 2 * socket.frame_size_max);
+    defer sys.close(ends[1]);
+    socket.setTimeouts(ends[1], 20_000);
+    const f = try Follower.createAt(gpa, .{ .ssh = .{ .target = "me@devbox" } }, .{ .follow_quiet_ms = 0 });
+    defer f.close();
+    f.conn.fd = ends[0];
+    socket.setTimeouts(ends[0], 20_000);
+    f.heard();
+    // The follower asks. The engine had already said to start again, and answers what it is asked in turn.
+    try testing.expect(try f.poll(0) == .none);
+    try testing.expect(f.owes_answer);
+    const buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(buf);
+    try socket.sendMessage(ends[1], buf, .resync, 0, 0, &socket.no_nonce, &resync);
+    try socket.sendMessage(ends[1], buf, .reply, 0, 0, &socket.no_nonce, reply);
+    try socket.sendMessage(ends[1], buf, .state, 0, 0, &socket.no_nonce, chunk);
+    try testing.expect(try f.poll(1_000) == .resynced);
+    try testing.expect(!f.owes_answer);
+    try testing.expectEqualSlices(u8, &core.projection.digest(whole), &core.projection.digest(f.view()));
 }
 
 test "an event of a row the client holds already is not followed, and nothing of it is shown" {
