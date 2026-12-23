@@ -284,7 +284,7 @@ pub const Recording = struct {
                 // One set aside for a part its disk does not give is searched in all the others.
                 const got = switch (which) {
                     .every_file => try ops.preadFull(fd, buf[kept..][0..chunk], offset),
-                    .set_aside => (try recorder.readAround(ops, fd, buf[kept..][0..chunk], offset, recorder.sector_size_default)).len,
+                    .set_aside => (try recorder.readAround(ops, fd, buf[kept..][0..chunk], offset, recorder.sector_size_default, recorder.unread_max_default)).len,
                 };
                 if (got == 0) break;
                 const part = buf[0 .. kept + got];

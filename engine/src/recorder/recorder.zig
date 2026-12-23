@@ -307,22 +307,32 @@ pub const Around = struct {
 /// The size of the parts a disk gives or does not give, each by itself.
 pub const sector_size_default = 4096;
 
+/// The most parts not given that one read asks for: a drive may take seconds to refuse each.
+pub const unread_max_default = 16;
+
 /// Reads the bytes of `fd` from `offset` on into `buf`, as many as there are. A part of
 /// `sector_size` the disk does not give, asked for by itself, is zeros: no line of the record holds
-/// a zero byte.
-pub fn readAround(ops: *const sys.Sys, fd: sys.Fd, buf: []u8, offset: u64, sector_size: u64) sys.ReadError!Around {
+/// a zero byte. So is all that comes after `unread_max` of them, which is not asked for.
+pub fn readAround(ops: *const sys.Sys, fd: sys.Fd, buf: []u8, offset: u64, sector_size: u64, unread_max: usize) sys.ReadError!Around {
     if (ops.preadFull(fd, buf, offset)) |len| return .{ .len = len } else |err| switch (err) {
         error.ReadFailed => {},
     }
     const there = buf[0..@intCast(@min(buf.len, (try ops.fstat(fd)).size -| offset))];
     var got: Around = .{ .len = 0 };
+    var unread: usize = 0;
     while (got.len < there.len) {
+        if (unread == unread_max) {
+            @memset(there[got.len..], 0);
+            got.len = there.len;
+            break;
+        }
         const at = offset + got.len;
         const part = there[got.len..][0..@intCast(@min(there.len - got.len, sector_size - at % sector_size))];
         // Twice, so that one read that fails loses no line of a part that is given.
         const len = ops.preadFull(fd, part, at) catch ops.preadFull(fd, part, at) catch |err| switch (err) {
             error.ReadFailed => blk: {
                 @memset(part, 0);
+                unread += 1;
                 if (got.unread == null) got.unread = at;
                 break :blk part.len;
             },
@@ -392,12 +402,13 @@ const SegmentStream = struct {
             }
             switch (self.on_unread) {
                 .fail => return error.ReadFailed,
-                .pass => |sector_size| break :blk try readAround(self.ops, self.fd, room, self.file_offset + self.filled, sector_size),
+                // No line is read past the first part not given: nothing after it is asked for.
+                .pass => |sector_size| break :blk try readAround(self.ops, self.fd, room, self.file_offset + self.filled, sector_size, 1),
             }
         };
         if (self.unread == null) self.unread = got.unread;
         self.filled += got.len;
-        if (got.len < room.len) self.eof = true;
+        if (got.len < room.len or self.unread != null) self.eof = true;
     }
 
     fn headerBytes(self: *const SegmentStream) []const u8 {
@@ -1052,7 +1063,7 @@ pub const Scope = struct {
         const size = (try self.ops.fstat(fd)).size;
         const bytes = try self.gpa.alloc(u8, @intCast(size -| self.size));
         errdefer self.gpa.free(bytes);
-        const got = try readAround(self.ops, fd, bytes, self.size, opts.sector_size);
+        const got = try readAround(self.ops, fd, bytes, self.size, opts.sector_size, unread_max_default);
         if (got.len != bytes.len) return error.ReadFailed;
         const at = got.unread orelse return .{ .bytes = bytes, .unread = false, .line_unread = false };
         // Where the line would end. A length the disk did not give is zero, and ends in its part.
