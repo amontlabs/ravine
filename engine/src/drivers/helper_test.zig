@@ -312,6 +312,25 @@ fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
     return error.TestUnexpectedResult;
 }
 
+/// The outcomes of `rows`, which the driver answers in any order.
+fn outcomesOf(sink: *Sink, rows: *const [2]EffectRow, seen: *Seen) ![2]Outcome {
+    var out: [2]?Outcome = @splat(null);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (out[0] == null or out[1] == null) {
+        while (sink.take()) |p| switch (p) {
+            .driver => |d| for (rows, &out) |*row, *one| if (d.effect == row.id) {
+                one.* = d.outcome;
+            },
+            .said => {},
+            .observation => |o| seen.add(o),
+        };
+        if (waited_us >= patience_ms * 1000) return error.TestUnexpectedResult;
+        waited_us += backoffUs(&step_us, 2_000);
+    }
+    return .{ out[0].?, out[1].? };
+}
+
 /// Waits until `want` holds of what the sink handed out, taking every observation into `seen`.
 fn isPaused(s: *const Seen) bool {
     return s.pausedOf(1) != null;
@@ -1112,6 +1131,7 @@ const Bench = struct {
         self.driver = try HelperDriver.init(testing.allocator, config);
         self.driver.driver().attach(self.sink);
         self.driver.driver().setView(self.world.view());
+        self.driver.finishSshStart();
     }
 
     fn deinit(self: *Bench) void {
@@ -1657,6 +1677,108 @@ test "SSH settings others can write take no name, and every computer has an entr
     try writeEntriesAgain(&b);
     try expectEntry(&b, 1, "main", .included);
     try expectEntry(&b, 2, "prod", .aside);
+}
+
+/// The names of the `Host` lines of the SSH entries of `b`, each followed by a space.
+fn entryNames(b: *Bench, out: *[256]u8) ![]const u8 {
+    const text = try entriesFile(b, "config");
+    defer testing.allocator.free(text);
+    var w: std.Io.Writer = .fixed(out);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "Host ")) try w.print("{s} ", .{line["Host ".len..]});
+    return w.buffered();
+}
+
+/// Waits until the SSH entries of `b` are of the computers `want`, as `entryNames` gives them.
+fn waitEntries(b: *Bench, want: []const u8) !void {
+    var out: [256]u8 = undefined;
+    errdefer std.debug.print("the entries are of: {s}\n", .{entryNames(b, &out) catch "(none read)"});
+    const Wanted = struct {
+        b: *Bench,
+        names: []const u8,
+
+        fn there(w: @This()) bool {
+            var names: [256]u8 = undefined;
+            const got = entryNames(w.b, &names) catch return false;
+            return std.mem.eql(u8, got, w.names);
+        }
+    };
+    try waitFor(Wanted{ .b = b, .names = want }, Wanted.there);
+}
+
+test "the SSH entries are written as the engine starts: they name the ravine that runs, and every computer it holds" {
+    var b: Bench = undefined;
+    try b.make(.{ .ravine_bin = "/Users/x/Downloads/Ravine.app/Contents/Helpers/ravine" });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "try-bun", .limited);
+    for (0..2) |i| b.computerRow(i).state = .stopped;
+    // The app is moved while it does not run, and an entry is lost, as when a drive was full.
+    const d = b.driver.driver();
+    d.setView(null);
+    d.attach(null);
+    var next = b.driver.config;
+    b.driver.deinit();
+    try writeTestFile(b.tmp.path(), "ssh/config", "", 0o600);
+    next.ravine_bin = "/Applications/Ravine.app/Contents/Helpers/ravine";
+    b.driver = try HelperDriver.init(testing.allocator, next);
+    b.driver.driver().attach(b.sink);
+    b.driver.driver().setView(b.world.view());
+    try waitEntries(&b, "main try-bun ");
+    const text = try entriesFile(&b, "config");
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "  ProxyCommand \"/Applications/Ravine.app/Contents/Helpers/ravine\" proxy "));
+}
+
+test "computers made and dropped at one time leave an entry for each one that is there, whichever job ends last" {
+    const Case = enum {
+        /// Two are dropped.
+        both_dropped,
+        /// The drop of one fails: it is still there.
+        one_drop_fails,
+        /// One is made while the other's making fails.
+        one_setup_fails,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const first_dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+        if (case == .one_setup_fails) {
+            // The disk of the first cannot be made: a folder stands where it is first written.
+            var disk_buf: sys.PathBuf = undefined;
+            for ([_][]const u8{ "", "/disk.raw.tmp" }) |sub| try sys.mkdirPrivate(try sys.pathZ(&disk_buf, "{s}{s}", .{ first_dir, sub }));
+            try b.world.computer(2, "fork-a", .setting_up, .limited, 0);
+            try b.world.computer(3, "fork-b", .setting_up, .limited, 0);
+        } else {
+            try b.setUp(2, "fork-a", .limited);
+            try b.setUp(3, "fork-b", .limited);
+            for (1..3) |i| b.computerRow(i).state = .dropping;
+        }
+        if (case == .one_drop_fails) try sys.chmod(first_dir, 0o500);
+        defer sys.chmod(first_dir, 0o700) catch {};
+        // Both are asked before either ends: each job knows the computers of that time.
+        var rows: [2]EffectRow = undefined;
+        for (&rows, [_][]const u8{ "fork-a", "fork-b" }, 2..) |*row, name, id| {
+            row.* = rowOf(if (case == .one_setup_fails)
+                .{ .setup_computer = .{ .computer = cid(id), .name = try api.ComputerName.init(name), .network_mode = .limited } }
+            else
+                .{ .drop_computer = .{ .computer = cid(id) } });
+            b.driver.driver().issue(row, b.sink);
+        }
+        const outcomes = try outcomesOf(b.sink, &rows, &b.seen);
+        try testing.expectEqual(ok, outcomes[1]);
+        try testing.expectEqual(case == .both_dropped, outcomes[0] == .ok);
+        var out: [256]u8 = undefined;
+        try testing.expectEqualStrings(switch (case) {
+            .both_dropped => "main ",
+            .one_drop_fails => "main fork-a ",
+            .one_setup_fails => "main fork-b ",
+        }, try entryNames(&b, &out));
+    }
 }
 
 test "setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys" {
@@ -3736,6 +3858,11 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqualStrings("main", info.ssh_alias.slice());
             try testing.expectEqualStrings("ravine", info.user.slice());
             try testing.expect(!info.config_installed);
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}/ssh/ravine.conf\" main", .{b.tmp.path()}), info.ssh_command.slice());
+            // Without the file that includes them, the entries themselves are named.
+            var ravine_buf: sys.PathBuf = undefined;
+            try sys.unlink(try b.tmp.sub(&ravine_buf, "ssh/ravine.conf"));
+            info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
             try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{entries}), info.ssh_command.slice());
 
             // Included, but after a host: it does not apply to every host.

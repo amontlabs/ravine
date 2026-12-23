@@ -369,6 +369,7 @@ const SecretCopy = struct {
 };
 
 const NameCopy = struct { id: u64, name: api.ComputerName };
+const Names = api.List(NameCopy, core.limits.computers);
 
 /// What a restore leaves its computer as.
 const Restart = enum { none, run, pause };
@@ -380,8 +381,7 @@ const Snapshot = struct {
     secrets: []SecretCopy = &.{},
     /// Every computer the engine holds, for the SSH entries.
     names: ?[]NameCopy = null,
-    /// The order of the snapshot among those of the SSH entries: an older one never overwrites
-    /// the file a newer one wrote.
+    /// The order of the copy among those of the names: an older one never takes the place of a newer.
     names_seq: u64 = 0,
     link_url: ?api.Url = null,
     restart: Restart = .none,
@@ -630,8 +630,13 @@ pub const HelperDriver = struct {
     /// Guards the places of `computer_locks`, not the locks in them.
     computer_locks_mutex: sys.Mutex = .{},
     computer_locks: [computer_locks_max]ComputerLock = @splat(.{}),
+    /// Held while the SSH entries are written, and guards the two after it.
     ssh_mutex: sys.Mutex = .{},
-    ssh_written: u64 = 0,
+    /// The last copy handed in of the computers' names, and its number: the entries are of these.
+    ssh_names: Names = .{},
+    ssh_names_seq: u64 = 0,
+    /// The thread that writes the entries once the engine gave its view.
+    ssh_writer: ?std.Thread = null,
     /// The computers whose entry is set aside (`writeSsh`), as the entries were last written. Its
     /// lock is held for no input or output: a list of computers asks for each of them.
     ssh_aside_mutex: sys.Mutex = .{},
@@ -870,6 +875,7 @@ pub const HelperDriver = struct {
         };
         if (self.monitor) |th| th.join();
         self.monitor = null;
+        self.finishSshStart();
         // The monitor started them, and nobody else does. Each wakes the monitor as it ends: what
         // wakes it is closed after the last one.
         for (&self.stoppers) |*slot| self.joinStopper(slot);
@@ -903,6 +909,7 @@ pub const HelperDriver = struct {
     /// seen gone.
     /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
     /// marked stale, which stops it. A mark of a computer the engine no longer holds is let go.
+    /// The SSH entries are written of the computers it holds.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
         const self = of(ctx);
         self.view = view;
@@ -918,6 +925,7 @@ pub const HelperDriver = struct {
             self.watch(@backingInt(row.id), row.helper_gen, null, null);
             self.staleOnAdoption(st, row);
         }
+        self.startSshWriter(st);
     }
 
     /// Marks computer `row` stale when its lease is behind the engine's state: below the last
@@ -1168,8 +1176,7 @@ pub const HelperDriver = struct {
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => {},
             .import_files => job.snap.history = @backingInt(st.history),
-            .setup_computer => try self.snapNames(job, st, null),
-            .drop_computer => |e| try self.snapNames(job, st, e.computer),
+            .setup_computer, .drop_computer => try self.snapNames(job, st),
             .start_computer => |e| {
                 job.snap.policy = policyOf(st, e.computer);
                 try self.snapSecrets(job, v, st, e.computer);
@@ -1203,7 +1210,7 @@ pub const HelperDriver = struct {
             },
             .fork_computer => |e| {
                 job.snap.policy = policyOf(st, e.fork) orelse policyOf(st, e.source);
-                try self.snapNames(job, st, null);
+                try self.snapNames(job, st);
             },
             .open_port => job.snap.link_url = linkOf(st, row.op),
             .close_port => |e| job.snap.port_computer = portComputer(st, row.op, e.port),
@@ -1211,20 +1218,19 @@ pub const HelperDriver = struct {
         return job;
     }
 
-    /// Every computer the engine holds, but `without`, one being dropped.
-    fn snapNames(self: *HelperDriver, job: *Job, st: *const core.State, without: ?core.ids.ComputerId) SnapError!void {
-        var n: usize = 0;
-        const names = try self.gpa.alloc(NameCopy, st.computers.len);
-        // Held whole until it is cut to its length, so that it is freed whole.
-        job.snap.names = names;
-        for (st.computers.constSlice()) |*row| {
-            if (without) |w| if (row.id == w) continue;
-            names[n] = .{ .id = @backingInt(row.id), .name = row.name };
-            n += 1;
-        }
-        if (n != names.len) job.snap.names = try self.gpa.realloc(names, n);
+    /// Every computer the engine holds, those being made or dropped with them.
+    fn snapNames(self: *HelperDriver, job: *Job, st: *const core.State) SnapError!void {
+        var names: Names = .{};
+        const seq = self.copyNames(&names, st);
+        job.snap.names = try self.gpa.dupe(NameCopy, names.constSlice());
+        job.snap.names_seq = seq;
+    }
+
+    /// Copies into `names` every computer `st` holds, and numbers the copy.
+    fn copyNames(self: *HelperDriver, names: *Names, st: *const core.State) u64 {
+        for (st.computers.constSlice()) |*row| names.appendAssumeCapacity(.{ .id = @backingInt(row.id), .name = row.name });
         self.names_seq += 1;
-        job.snap.names_seq = self.names_seq;
+        return self.names_seq;
     }
 
     fn snapSecrets(self: *HelperDriver, job: *Job, v: EngineView, st: *const core.State, computer: core.ids.ComputerId) SnapError!void {
@@ -1621,19 +1627,58 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Writes the SSH entries of the computers the job saw, unless a later job wrote them.
+    /// Writes the SSH entries at the end of `job`, which made a computer, dropped one, or could not.
     fn refreshSsh(self: *HelperDriver, job: *const Job) void {
-        const names = job.snap.names orelse return;
+        self.refreshNames(job.snap.names orelse return, job.snap.names_seq);
+    }
+
+    /// Writes the SSH entries of the computers of the last copy of the names, which is `names` unless
+    /// one numbered above `seq` was handed in: the jobs end in any order.
+    fn refreshNames(self: *HelperDriver, names: []const NameCopy, seq: u64) void {
         self.ssh_mutex.lock();
         defer self.ssh_mutex.unlock();
-        if (job.snap.names_seq <= self.ssh_written) return;
-        self.writeSsh(names) catch |err| switch (err) {
-            else => {
+        if (seq > self.ssh_names_seq) {
+            self.ssh_names_seq = seq;
+            self.ssh_names = .{};
+            for (names) |*one| self.ssh_names.appendAssumeCapacity(one.*);
+        }
+        // Some are being made or dropped, and it is not known which will be there: the folder of each
+        // says which are now, and the end of its job has the entries written again.
+        var there: Names = .{};
+        for (self.ssh_names.constSlice()) |*one| {
+            var dir_buf: sys.PathBuf = undefined;
+            if (exists(self.computerDir(&dir_buf, one.id) orelse continue)) there.appendAssumeCapacity(one.*);
+        }
+        self.writeSsh(there.constSlice()) catch |err| switch (err) {
+            else => _ = self.ssh_failures.fetchAdd(1, .monotonic),
+        };
+    }
+
+    /// Writes the SSH entries as the engine starts, of the computers `st` holds: an entry names the
+    /// program of the Ravine that wrote it, which may have been moved since, and one that could not be
+    /// written then, or was set aside for a name now free, is written. On a thread of its own: the
+    /// engine's waits for no drive.
+    fn startSshWriter(self: *HelperDriver, st: *const core.State) void {
+        self.finishSshStart();
+        var names: Names = .{};
+        const seq = self.copyNames(&names, st);
+        self.ssh_writer = std.Thread.spawn(.{}, writeSshAtStart, .{ self, names, seq }) catch |err| switch (err) {
+            // The next change of the computers writes them.
+            error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => {
                 _ = self.ssh_failures.fetchAdd(1, .monotonic);
                 return;
             },
         };
-        self.ssh_written = job.snap.names_seq;
+    }
+
+    fn writeSshAtStart(self: *HelperDriver, names: Names, seq: u64) void {
+        self.refreshNames(names.constSlice(), seq);
+    }
+
+    /// Waits until the entries `setView` has written are written.
+    pub fn finishSshStart(self: *HelperDriver) void {
+        if (self.ssh_writer) |t| t.join();
+        self.ssh_writer = null;
     }
 
     /// Writes the entries of the computers of `names`: those the user's settings include, and in a
@@ -1772,6 +1817,7 @@ pub const HelperDriver = struct {
             .failed, .gave_up => self.removeUnmade(id, @backingInt(job.row.id)),
             .ok => {},
         }
+        self.refreshSsh(job);
         return outcome;
     }
 
@@ -1856,7 +1902,6 @@ pub const HelperDriver = struct {
         var token_buf: sys.PathBuf = undefined;
         const own_identity = exists(sys.pathZ(&token_buf, "{s}/{s}", .{ dir, recipes.builder.fork_token_file }) catch return failed);
         self.provideSsh(dir, null, if (own_identity) null else id) catch return failed;
-        self.refreshSsh(job);
         return .ok;
     }
 
@@ -1908,7 +1953,8 @@ pub const HelperDriver = struct {
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
         const ended = self.helperOf(id, job);
-        const outcome = try self.dropLocked(client, job, id);
+        const outcome = try self.dropLocked(client, id);
+        self.refreshSsh(job);
         switch (outcome) {
             .failed => self.sayStopped(id, ended),
             .ok, .gave_up => {},
@@ -1916,7 +1962,7 @@ pub const HelperDriver = struct {
         return outcome;
     }
 
-    fn dropLocked(self: *HelperDriver, client: *control.Client, job: *Job, id: u64) Stopping!Outcome {
+    fn dropLocked(self: *HelperDriver, client: *control.Client, id: u64) Stopping!Outcome {
         switch (try self.stopHelper(client, id)) {
             .stopped => {},
             .still_running => return .gave_up,
@@ -1933,7 +1979,6 @@ pub const HelperDriver = struct {
         } else |err| switch (err) {
             error.PathTooLong, error.BadPath => {},
         }
-        self.refreshSsh(job);
         return .ok;
     }
 
@@ -2630,6 +2675,7 @@ pub const HelperDriver = struct {
             .failed, .gave_up => self.removeUnmade(fork, @backingInt(job.row.id)),
             .ok => {},
         }
+        self.refreshSsh(job);
         return outcome;
     }
 
@@ -2668,7 +2714,6 @@ pub const HelperDriver = struct {
             },
             error.Damaged, error.VersionNewer => return failed,
         }
-        self.refreshSsh(job);
         return .ok;
     }
 
