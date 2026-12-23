@@ -1,5 +1,6 @@
 import Foundation
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -277,6 +278,34 @@ import Testing
         #expect(OverviewInlineRestore.answer("h1:7", in: [other], shown: [other], seen: nil) == .nothing, "no longer in History")
         #expect(OverviewInlineRestore.answer("h1:8", in: all, shown: all, seen: "h1:8") == .nothing)
         #expect(OverviewInlineRestore.answer(nil, in: all, shown: all, seen: nil) == .nothing)
+    }
+
+    /// The bar of History is as wide as its pane, however many filters are picked.
+    @MainActor
+    @Test func theHistoryBarIsNoWiderThanItsPane() async throws {
+        let h = Harness()
+        try await h.start()
+        struct Bar: View {
+            let store: RavineStore
+            let chips: [HistoryFilterChip]
+            @State private var query = ""
+            @FocusState private var focused: Bool
+
+            var body: some View {
+                OverviewHistoryHeaderBar(
+                    store: store, totalCount: 1_204, shownCount: 87, latestEntry: nil, collapsed: .constant(false), chips: chips,
+                    searchQuery: $query, searchFocused: $focused, onRemoveChip: { _ in }, onBackspaceEmpty: {}, onSubmitSearch: {},
+                    onEscapeSearch: {}, computerName: { "a-computer-with-a-long-name-\($0)" })
+            }
+        }
+        let many = HistoryDisplayKind.allCases.map(HistoryFilterChip.kind) + (1...4).map(HistoryFilterChip.computer)
+        for chips in [[], [.kind(.network)], many] as [[HistoryFilterChip]] {
+            let host = NSHostingController(rootView: Bar(store: h.store, chips: chips))
+            for width in [691.0, 440, 1_260] {
+                #expect(host.sizeThatFits(in: CGSize(width: width, height: 32)).width <= width, "\(chips.count) filters in \(width)")
+            }
+        }
+        await h.stop()
     }
 
     // MARK: The way

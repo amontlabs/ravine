@@ -491,7 +491,7 @@ private enum HistoryTagSuggestion: Hashable, Identifiable {
     }
 }
 
-private struct OverviewHistoryHeaderBar: View {
+struct OverviewHistoryHeaderBar: View {
     let store: RavineStore
     let totalCount: Int
     let shownCount: Int
@@ -533,11 +533,13 @@ private struct OverviewHistoryHeaderBar: View {
             Text("History")
                 .font(.ravine(.body, weight: .semibold))
                 .foregroundStyle(palette.ink)
+                .fixedSize()
 
             Text(verbatim: countText)
                 .font(RavineFonts.monoFont(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(palette.ink3)
+                .fixedSize()
 
             if collapsed {
                 if let summary = foldedSummary {
@@ -557,16 +559,14 @@ private struct OverviewHistoryHeaderBar: View {
                 Spacer(minLength: 8)
 
                 if !chips.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(chips) { chip in
-                            HistoryFilterChipPill(
-                                chip: chip,
-                                computerName: computerName
-                            ) {
-                                onRemoveChip(chip)
-                            }
-                        }
+                    // Any number of them in the room there is: the last picked stays in sight.
+                    ViewThatFits(in: .horizontal) {
+                        chipRow
+                        ScrollView(.horizontal) { chipRow }
+                            .scrollIndicators(.never)
+                            .defaultScrollAnchor(.trailing)
                     }
+                    .layoutPriority(1)
                 }
 
                 HistorySearchBox(
@@ -580,9 +580,19 @@ private struct OverviewHistoryHeaderBar: View {
         }
         .padding(.leading, 6)
         .padding(.trailing, 10)
+        // As wide as the pane, whatever it holds: a wider bar would widen the timeline above it too.
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .frame(height: OverviewSplit.barHeight)
         .background(palette.e1, ignoresSafeAreaEdges: [])
         .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+    }
+
+    private var chipRow: some View {
+        HStack(spacing: 4) {
+            ForEach(chips) { chip in
+                HistoryFilterChipPill(chip: chip, computerName: computerName) { onRemoveChip(chip) }
+            }
+        }
     }
 
     private var foldedSummary: String? {
@@ -672,7 +682,7 @@ private struct HistorySearchBox: View {
             onEscape: { onEscape(); return true },
             onSubmit: onSubmit
         )
-        .frame(width: 220)
+        .frame(minWidth: 120, idealWidth: 220, maxWidth: 220)
     }
 }
 
