@@ -1272,3 +1272,13 @@ test "a call in a Responses reply is told with its name and its id, in the order
         \\
     , lines.out.items);
 }
+
+test "an error OpenAI sends as an event with its code inside is told" {
+    var lines: Lines = .{};
+    defer lines.deinit();
+    try readReplyMessages("/v1/responses", &.{
+        \\{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}
+        ,
+    }, &lines);
+    try testing.expectEqualStrings("reply failure=usage_limit_reached\n", lines.out.items);
+}

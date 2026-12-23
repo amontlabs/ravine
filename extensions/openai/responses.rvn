@@ -342,7 +342,9 @@ reply {
   on string service_tier if whole_response {
     whole { if not wrapped or event == "response.completed" { fact tier_answered text } }
   }
-  on string error.(code|type) if whole_response { whole { fact failure text } }
+  # An error is in a reply read whole, in the response an event wraps, or in an event of its own,
+  # which is all a WebSocket gives when a plan's limit is reached.
+  on string error.(code|type) if whole_response or not wrapped and event == "error" { whole { fact failure text } }
   on string ^code if not wrapped and event == "error" { whole { fact failure text } }
 
   on number ^output_index { set output_index = count }
