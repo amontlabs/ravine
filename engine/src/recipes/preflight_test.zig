@@ -175,6 +175,29 @@ test "every host and resource exceeding the host bounds is reported in one pass"
     try testing.expectEqual(@as(usize, 6), report.outcome.refused.slice().len);
 }
 
+test "only the CPUs, the memory and the disk a recipe names are held to the host" {
+    const small: preflight.HostBounds = .{ .cpus = 2, .memory_mib = 3900, .disk_mib = 4 * 1024 };
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    // A computer without a recipe is asked for with the same defaults, whatever the host has.
+    const defaults = try preflight.check(report, sys_line, null, .arm64, small);
+    try testing.expectEqual(preflight.default_cpus, defaults.cpus);
+    try testing.expectEqual(preflight.default_memory_mib, defaults.memory_mib);
+    for ([_]struct { []const u8, preflight.Reason }{
+        .{ "cpus = 4", .cpus_exceed_host },
+        .{ "memory = \"4G\"", .memory_exceeds_host },
+        .{ "disk = \"8G\"", .disk_exceeds_host },
+    }) |case| {
+        const source = try std.fmt.allocPrint(gpa, sys_line ++ "[computer]\n{s}\n", .{case[0]});
+        defer gpa.free(source);
+        try testing.expectError(error.Refused, preflight.check(report, source, null, .arm64, small));
+        const problems = report.outcome.refused.slice();
+        try testing.expectEqual(@as(usize, 1), problems.len);
+        try testing.expectEqual(case[1], problems[0].reason);
+        try testing.expect(problems[0].line != 0);
+    }
+}
+
 test "a disk larger than a computer's checkpoints can be kept of is refused wherever it is built, and the largest is not" {
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);

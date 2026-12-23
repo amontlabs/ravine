@@ -943,7 +943,9 @@ fn importAndBuild(world: *const World, registry: *const Registry, name: []const 
 
     const report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(report);
-    const planned = readPreflight(report, transfer.source, &verified.resolved.value, native_arch) orelse {
+    // The disk is built for computers of this machine: a recipe that names more than it has is
+    // refused before anything is kept or built.
+    const planned = readPreflightFor(machineBounds(), report, transfer.source, &verified.resolved.value, native_arch) orelse {
         try sayPreflight(world, report, false);
         return .{ .recipe = .recipe_preflight_refused };
     };
@@ -1732,6 +1734,36 @@ test "a recipe that asks for more than this machine has makes no computer here, 
         .ready => return error.TestUnexpectedResult,
         .failed => |f| try std.testing.expectEqual(RecipeFailure.recipe_base_missing, f.recipe),
     }
+}
+
+test "a host that lacks what a recipe names refuses it before it keeps or builds anything" {
+    const gpa = std.testing.allocator;
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const registry = l.registry();
+    const source = LockFromElsewhere.recipe_text ++ "\n[computer]\nmemory = \"1024G\"\n";
+    const recipe = try gpa.create(toml.Recipe);
+    defer gpa.destroy(recipe);
+    var diag: toml.Diagnostic = .{};
+    try toml.parseInto(recipe, source, &diag);
+    const lock = try nix.lockAlloc(gpa, recipe, &LockFromElsewhere.resolved);
+    defer gpa.free(lock.text);
+    var ends: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
+    defer sys.close(ends[1]);
+    {
+        defer sys.close(ends[0]);
+        const transfer: Transfer = .{ .source = source, .lock = lock.text };
+        try transfer.send(gpa, ends[0]);
+    }
+    var world = l.world();
+    world.stdin = ends[1];
+    const failed = try importAndBuild(&world, &registry, "demo", FakeAsk.ask);
+    try std.testing.expectEqual(RecipeFailure.recipe_preflight_refused, failed.?.recipe);
+    try std.testing.expect(std.mem.indexOf(u8, l.out.written(), "memory: this host does not have that much memory") != null);
+    try std.testing.expect(!try l.isRegistered());
+    try std.testing.expectEqual(@as(usize, 0), FakeAsk.asked);
 }
 
 test "a recipe an earlier Ravine registered is never called damaged: each door says that its text is kept, and how it is registered again" {
