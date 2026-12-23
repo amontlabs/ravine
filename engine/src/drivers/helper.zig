@@ -157,6 +157,8 @@ pub const Config = struct {
     tool_stop_ms: u32 = 5_000,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
+    /// The bytes free on the volume of a folder, or null when the system does not say.
+    free_bytes: *const fn (dir: [:0]const u8) ?u64 = freeBytes,
     /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
     /// computer's lock (`mayTake`), and four take those, so that three computers that start, fork or
     /// hang, for up to minutes, leave one to the stop or the narrowing of another.
@@ -2453,16 +2455,17 @@ pub const HelperDriver = struct {
     /// taken for goes back to, if it is taken for one. What the computer's folder says cannot be
     /// is refused before anything is asked of the helper or changed.
     fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64, restores_to: ?u64) Stopping!Outcome {
-        const m = self.lockComputer(id);
-        defer self.unlockComputer(m);
         if (self.heldIn(id)) |*held| {
             if (restores_to) |target| if (cannotRestore(held, target)) |why| return .{ .failed = why };
             // One taken before a restart is asked for again: the same request, the same answer.
             if (std.mem.indexOfScalar(u64, held.deltaIds(), checkpoint_id) == null and held.delta_count >= storage.chain.deltas_max) return .{ .failed = .checkpoints_full };
         }
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         switch (try self.ask(client, id, .{ .checkpoint = .{ .id = checkpoint_id } })) {
             .ok => return .ok,
-            .err, .status, .keyed => return failed,
+            .err => |code| return self.helperFailed(id, code),
+            .status, .keyed => return failed,
             .absent, .lost => switch (self.life(id)) {
                 .gone => {},
                 .alive, .unknown => return .gave_up,
@@ -2472,6 +2475,19 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         return self.takeStopped(dir, checkpoint_id);
+    }
+
+    /// Why the helper of computer `id` did not make the checkpoint or the fork asked of it. It says
+    /// only that it could not: on a volume without the room a checkpoint sets aside first, that is why.
+    fn helperFailed(self: *const HelperDriver, id: u64, code: control.ErrCode) Outcome {
+        switch (code) {
+            .failed => {},
+            .bad_command, .frame_too_long, .refused => return failed,
+        }
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return failed;
+        const free = self.config.free_bytes(dir) orelse return failed;
+        return if (free < storage.delta.reserve_blocks * storage.image.block_size) .{ .failed = .disk_too_small } else failed;
     }
 
     /// The checkpoints and put-away disks the folder of computer `id` holds, read as they are, also
@@ -2706,7 +2722,8 @@ pub const HelperDriver = struct {
             // disk in the fork's folder. A stopped source's is made here.
             const by_helper: ?Outcome = switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
                 .ok => null,
-                .err, .status, .keyed => failed,
+                .err => |code| self.helperFailed(source, code),
+                .status, .keyed => failed,
                 .absent, .lost => switch (self.life(source)) {
                     .gone => self.forkStopped(src, dst, @backingInt(e.checkpoint), fork),
                     .alive, .unknown => Outcome.gave_up,
@@ -4156,6 +4173,13 @@ fn phaseBooted(p: control.Phase) bool {
         .booted, .paused => true,
         .waiting, .holding, .exited => false,
     };
+}
+
+fn freeBytes(dir: [:0]const u8) ?u64 {
+    const s = io.xfs_store.status(dir) catch |err| switch (err) {
+        error.NotFound, error.Unavailable => return null,
+    };
+    return s.free_bytes;
 }
 
 fn storageFailure(err: anyerror) Outcome {

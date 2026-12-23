@@ -4249,6 +4249,43 @@ test "a checkpoint past the most a computer holds says so, and one taken already
     try testing.expectEqual(ok, try b.run(checkpointOf(storage.chain.deltas_max, .asked)));
 }
 
+test "a checkpoint and a fork of a running computer that a full disk fails say that the disk is full" {
+    const Volume = struct {
+        fn full(_: [:0]const u8) ?u64 {
+            return storage.delta.reserve_blocks * storage.image.block_size - 1;
+        }
+        fn roomy(_: [:0]const u8) ?u64 {
+            return storage.delta.reserve_blocks * storage.image.block_size;
+        }
+        fn unknown(_: [:0]const u8) ?u64 {
+            return null;
+        }
+    };
+    const Case = struct { free: *const fn ([:0]const u8) ?u64, says: core.effects.DriverFailure };
+    for ([_]Case{
+        .{ .free = Volume.full, .says = .disk_too_small },
+        .{ .free = Volume.roomy, .says = .failed },
+        .{ .free = Volume.unknown, .says = .failed },
+    }) |case| {
+        var b: Bench = undefined;
+        try b.make(.{ .free_bytes = case.free });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        // The helper says only that it could not.
+        f.checkpoint_reply = .{ .err = .{ .code = .failed } };
+        f.fork_reply = .{ .err = .{ .code = .failed } };
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.run(checkpointOf(1, .asked)));
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.run(checkpointOf(1, .before_restore)));
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.run(try forkOf(&b, 1, 2)));
+        // One it refuses is refused for another cause.
+        f.checkpoint_reply = .{ .err = .{ .code = .refused } };
+        try testing.expectEqual(failed, try b.run(checkpointOf(1, .asked)));
+    }
+}
+
 test "a drop does not go on without its checkpoint while a helper may hold the disk" {
     var b: Bench = undefined;
     try b.make(.{ .cmd_timeout_ms = 200 });
