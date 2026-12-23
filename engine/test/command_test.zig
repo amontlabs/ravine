@@ -7044,3 +7044,38 @@ test "secrets attach with --allow and --read does both beside another change of 
         try support.waitIdle(data);
     }
 }
+
+fn writeHosts65(scope: *recorder.Scope, t: i64) anyerror!void {
+    for (0..65) |i| {
+        var buf: [128]u8 = undefined;
+        const raw = if (i == 64) "{\"host\":\"drop.example\",\"way\":\"passed\"}" else try std.fmt.bufPrint(&buf, "{{\"host\":\"h{d}.example\",\"way\":\"passed\"}}", .{i});
+        try scope.append(t, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .raw = raw });
+    }
+}
+
+test "list-hosts says when a list is full, and the command it gives names the host that is not in it" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-hosts-full");
+    defer e.stop();
+    const data = e.tmp.path();
+    {
+        const ran = try runIn(data, &.{ "network", "list-hosts", "api" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try testing.expectEqualStrings("", ran.err);
+    }
+    try e.withRecord(writeHosts65);
+    const text = try runIn(data, &.{ "network", "list-hosts", "api" }, .{});
+    defer text.deinit();
+    try text.expectCode(0);
+    try expectLacks(text.out, "drop.example");
+    try expectHolds(text.err, "ravine record query 1 --kind host-reached");
+    const json = try runIn(data, &.{ "network", "list-hosts", "api", "--json" }, .{});
+    defer json.deinit();
+    try json.expectCode(0);
+    try expectHolds(json.err, "\"warning\":\"hosts_left_out\"");
+    const record = try runIn(data, &.{ "record", "query", "1", "--kind", "host-reached" }, .{});
+    defer record.deinit();
+    try record.expectCode(0);
+    try expectHolds(record.out, "drop.example");
+}

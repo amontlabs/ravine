@@ -712,6 +712,7 @@ fn readOne(s: *Session, comptime action: Action, payload: *const PayloadOf(actio
         .refused => |code| return .{ .refused = code },
     };
     try showOne(s, action, v);
+    if (table.Line(action) == api.HostLists) try sayFullLists(s, payload.computer, v);
     if (comptime table.specOf(action).passes) |field| {
         if (!@field(v.*, field)) return .check_failed;
     }
@@ -722,6 +723,18 @@ fn showOne(s: *Session, comptime action: Action, v: *const table.Line(action)) R
     const T = table.Line(action);
     if (s.json) return jsonl.line(s.world.out, T, v);
     try text.writeFields(s.world.gpa, s.world.out, T, v);
+}
+
+/// Says on standard error that a list of hosts reached or denied is full, and the command that
+/// prints every one: the engine lists the first of each, and drops those after without a count.
+fn sayFullLists(s: *Session, computer: api.ComputerId, v: *const api.HostLists) RunError!void {
+    if (!v.seen.isFull() and !v.denied.isFull()) return;
+    var buf: [512]u8 = undefined;
+    const note = std.fmt.bufPrint(&buf, "At most {d} hosts reached and {d} denied are listed, the first of each: one after them is left out. The record holds every one: ravine record query {d} --kind host-reached{f}", .{ v.seen.items.len, v.denied.items.len, @backingInt(computer), s.machine().flag() }) catch |err| switch (err) {
+        // A server's name is far shorter than what is left of the buffer.
+        error.NoSpaceLeft => return,
+    };
+    if (s.json) try jsonl.noticeLine(s.world.err, "hosts_left_out", note) else try s.world.err.print("{s}\n", .{note});
 }
 
 /// What the engine of a registered host answered: its computers, which the caller frees, or its
