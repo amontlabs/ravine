@@ -1705,6 +1705,7 @@ private struct SpineApertureCapView: View {
         let versions: [UInt64]
         let checkpoints: [[CheckpointRow]]
         let receipt: ReceiptDetail?
+        let isRead: Bool
     }
 
     private struct ClockKey: Equatable {
@@ -1741,7 +1742,8 @@ private struct SpineApertureCapView: View {
         return ReceiptApertureKey(
             computerId: computer.id, computerName: computer.name, state: computer.state,
             networkMode: computer.networkMode, span: span, epoch: store.epoch,
-            versions: versions, checkpoints: checkpoints, receipt: receipt)
+            versions: versions, checkpoints: checkpoints, receipt: receipt,
+            isRead: store.recordsByComputer[computer.id]?.value != nil)
     }
 
     private func currentModel(receiptKey: ReceiptApertureKey?) -> ApertureModel {
@@ -1769,17 +1771,30 @@ enum SpineAperture {
                 computer: computer, profile: store.feed(computer.id).aperture,
                 waiting: store.waitingByComputer[computer.id, default: 0])
         case .receipt(let span):
-            let segments: [ReceiptCut.Segment]
+            let shown = WorkspaceScoping.span(store: store, computer: computer.id, scope: scope)
+            let slots: ReceiptApertureSlots
             if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer.id, store: store) {
-                segments = cut.segments
+                slots = ReceiptApertureSlots.compute(
+                    segments: cut.segments, computerId: computer.id, toCheckpoint: span.to,
+                    log: { store.recordsByComputer[$0]?.value })
             } else {
-                segments = []
+                // Not cut by line, the receipt is the lines the lenses take by their time.
+                let log = RecordLog(entries: shown.receiptLines.map(RecordEntry.line) + shown.unreadable.map { .unreadable($0.line) })
+                slots = ReceiptApertureSlots.compute(
+                    segments: [(ReceiptCut.Segment(computer: computer.id, afterSeq: nil, throughSeq: .max), log)],
+                    computerId: computer.id, toCheckpoint: span.to)
             }
-            let slots = ReceiptApertureSlots.compute(
-                segments: segments, computerId: computer.id, toCheckpoint: span.to,
-                log: { store.recordsByComputer[$0]?.value })
-            return ApertureModel(computer: computer, receipt: slots, spanText: span.spanText)
+            return ApertureModel(computer: computer, receipt: slots, spanText: span.spanText + wholenessText(of: shown))
         }
+    }
+}
+
+extension SpineAperture {
+    /// ` · partial` or ` · gap` after the ends of a receipt whose counts may be short: a count of none is
+    /// then no word that nothing happened.
+    static func wholenessText(of span: WorkspaceSpan) -> String {
+        guard span.isRead, span.window.isResolved else { return " · \(SpanWholenessBadge.partial.text)" }
+        return SpanWholenessBadge.of(SpanWholeness(span)).map { " · \($0.text)" } ?? ""
     }
 }
 

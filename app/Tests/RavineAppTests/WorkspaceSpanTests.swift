@@ -81,4 +81,21 @@ import Testing
         await h.stop()
     }
 
+    /// The aperture of a receipt counts the lines the lens beside it shows, and one whose lines are
+    /// not all held does not say that there are none.
+    @Test func theApertureCountsWhatTheLensShows() async throws {
+        let (h, c) = try await afterARestore()
+        let row = try #require(h.store.projection?.computer(c))
+        func aperture(_ from: UInt64, _ to: UInt64) -> ApertureModel {
+            SpineAperture.model(store: h.store, computer: row, scope: .receipt(ReceiptSpan(from: from, to: to)))
+        }
+        #expect(aperture(1, 3).fileCount == 300)
+        #expect(aperture(1, 3).hostCount == 0)
+        let long = aperture(1, 2)
+        let lens = WorkspaceScoping.span(store: h.store, computer: c, scope: .receipt(ReceiptSpan(from: 1, to: 2)))
+        #expect(lens.receiptLines.count > 9_000 && lens.isCut)
+        #expect(long.fileCount == lens.receiptLines.count { $0.kind == .fileChange } && long.hostCount == 1)
+        await h.stop()
+    }
+
 }
