@@ -316,10 +316,16 @@ import Testing
         try await h.start()
         let c = try await h.setUpComputer("web")
         h.engine.autoFinish = true
-        for _ in 0..<2 { await h.store.submitAnswered(.createCheckpoint(computer: c)) }
-        try await h.converge("two checkpoints")
+        for _ in 0..<2 {
+            // The second is refused while the first is under way.
+            await h.store.submitAnswered(.createCheckpoint(computer: c))
+            try await h.converge("a checkpoint")
+            try await h.eventually("the computer is free") { h.store.actions.underWay.isEmpty }
+        }
         _ = await h.store.loadCheckpoints(computer: c)
-        let first = try #require(h.store.checkpointsByComputer[c]?.value?.map(\.id).min())
+        let taken = try #require(h.store.checkpointsByComputer[c]?.value?.map(\.id))
+        try #require(taken.count == 2)
+        let first = try #require(taken.min())
         let hosted = HostedView(OverviewContainerView(store: h.store, onOpenNewComputer: {}), width: 1_100, height: 760)
         await hosted.settle { hosted.reads("Restore #\(first)…") }
         let question = "Restore web to #\(first)?"
