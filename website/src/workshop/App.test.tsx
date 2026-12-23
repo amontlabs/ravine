@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { StrictMode } from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -144,6 +144,52 @@ describe('Workshop App', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(scrollSpy).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(searchInput);
+  });
+
+  it('goes to what an address names on a first visit, and leaves a page come back to where it was left', async () => {
+    const jump = vi.fn();
+    Element.prototype.scrollIntoView = jump;
+    const settle = () => act(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    // An entry visited before carries the name the router gave it (nav.ts).
+    const arrive = async (hash: string, state: unknown) => {
+      window.history.replaceState(state, '', `/workshop${hash}`);
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate', { state }));
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      await settle();
+    };
+    const row = '#area/core/engine-program-and-clients';
+    const before = { ravineVisit: 'before' };
+
+    window.history.replaceState(before, '', '/workshop#proposed');
+    const view = render(<App data={REAL_DATA} />);
+    await settle();
+    expect(jump).toHaveBeenCalledTimes(1);
+
+    // Home and back, to the same address.
+    view.rerender(<App data={REAL_DATA} active={false} />);
+    view.rerender(<App data={REAL_DATA} navTick={1} />);
+    await settle();
+    expect(jump).toHaveBeenCalledTimes(1);
+
+    // Back and forward inside the Workshop, with another view in between.
+    for (const hash of ['#built', '#proposed', '#built', row, '#built', row]) await arrive(hash, before);
+    expect(jump).toHaveBeenCalledTimes(1);
+    expect(document.getElementById(ENGINE_ROW)?.classList.contains('is-open')).toBe(true);
+
+    // Home, then back to an entry whose address is not the one shown last.
+    view.rerender(<App data={REAL_DATA} active={false} />);
+    window.history.replaceState(before, '', '/workshop#proposed');
+    view.rerender(<App data={REAL_DATA} navTick={2} />);
+    await settle();
+    expect(jump).toHaveBeenCalledTimes(1);
+
+    // A link followed or an address typed is a new entry: it goes there.
+    await arrive(row, null);
+    expect(jump).toHaveBeenCalledTimes(2);
+    await arrive('#proposed', null);
+    expect(jump).toHaveBeenCalledTimes(3);
   });
 
   it('says so when the notes cannot load, and loads them on the next try', async () => {
