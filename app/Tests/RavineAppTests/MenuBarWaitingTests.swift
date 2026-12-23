@@ -1,4 +1,6 @@
+import AppKit
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -102,5 +104,34 @@ import Testing
         try await h.eventually("it is too old to say") { refused() == 0 }
         deck.close()
         await h.cleanUp()
+    }
+
+    /// The longest link a program may ask to open, whose host is not plain, is written whole: what is
+    /// under it, its answers among them, stays on a small screen.
+    @Test func theLongestLinkLeavesItsAnswersOnScreen() async throws {
+        let h = try FleetHarness(remotes: [:])
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.run(.setUpComputer(name: "web", networkMode: .limited), on: .local, h.localEngine)
+        let id = try #require(h.localEngine.currentState.computers.first?.id)
+        func height() -> CGFloat {
+            NSHostingView(rootView: MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState())).fittingSize.height
+        }
+        let without = height()
+        let start = "https://example.com/@"
+        _ = try #require(h.localEngine.requestLink(id, url: start + String(repeating: "a", count: 3_072 - start.count)))
+        try await h.settle(.local, h.localEngine, "the link")
+        #expect(height() > without + 120 && height() < without + 300, "\(without) then \(height())")
+        await h.cleanUp()
+    }
+
+    /// A text shorter than the cap is as high as it is, and one past it scrolls inside the cap.
+    @Test func aCappedTextIsAsHighAsItIsUpToItsCap() {
+        func height(_ lines: Int) -> CGFloat {
+            let text = Array(repeating: "x", count: lines).joined(separator: "\n")
+            return NSHostingView(rootView: CappedScroll(maxHeight: 120) { Text(verbatim: text) }.frame(width: 200)).fittingSize.height
+        }
+        #expect(height(1) < 30 && height(3) > height(1) && height(3) < 120)
+        #expect(height(200) == 120)
     }
 }

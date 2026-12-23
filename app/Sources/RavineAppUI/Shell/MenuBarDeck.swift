@@ -26,6 +26,8 @@ struct MenuBarDeck: View {
 
     private static let width: CGFloat = 340
     private static let linkLimit = 4
+    /// The most of a link written whole that shows at once.
+    fileprivate static let linkHeight: CGFloat = 120
     private static let computerLimit = 8
 
     var body: some View {
@@ -245,11 +247,13 @@ private struct DeckLinkRow: View {
                         .help(query.decoded)
                 }
                 if host == nil {
-                    Text(verbatim: link.url)
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help(link.url)
+                    CappedScroll(maxHeight: MenuBarDeck.linkHeight) {
+                        Text(verbatim: link.url)
+                            .font(.ravineMono(.small))
+                            .foregroundStyle(palette.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .help(link.url)
                 } else {
                     Text(verbatim: link.url)
                         .font(.ravineMono(.small))

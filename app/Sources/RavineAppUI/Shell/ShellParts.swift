@@ -97,6 +97,25 @@ extension View {
     func clicksOnceStanding() -> some View { modifier(ClicksOnceStanding()) }
 }
 
+// MARK: - Texts of any length
+
+/// A text whose length a program or a file chose: as high as it is up to `maxHeight`, and scrolled
+/// past that, so that all of it can be read and what stands under it stays in reach.
+struct CappedScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView(.vertical) {
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicatorsFlash(onAppear: true)
+        .frame(maxHeight: maxHeight)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 // MARK: - Rows and floating panels
 
 /// A row that is a button: a hover fill, a stronger fill while pressed or picked by the arrow

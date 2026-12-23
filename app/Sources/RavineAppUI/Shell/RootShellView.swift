@@ -1389,6 +1389,10 @@ private struct WaitingAskRow: View {
     @Environment(\.palette) private var palette
     @Environment(\.fleetHost) private var fleetHost
 
+    /// The most of a link, or of its query, written whole that shows at once: a program may give one of
+    /// 3,072 characters, and the answers stay on screen under any.
+    private static let wholeTextHeight: CGFloat = 120
+
     private var computerName: String {
         store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
     }
@@ -1431,20 +1435,24 @@ private struct WaitingAskRow: View {
                 }
 
                 if let query, !query.decoded.isEmpty {
-                    Text(verbatim: query.decoded)
+                    let text = Text(verbatim: query.decoded)
                         .font(RavineFonts.monoFont(size: 11.5))
                         .foregroundStyle(palette.ink2)
-                        .lineLimit(expanded || host == nil ? nil : 2)
-                        .truncationMode(.tail)
                         .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if expanded || host == nil {
+                        CappedScroll(maxHeight: Self.wholeTextHeight) { text.fixedSize(horizontal: false, vertical: true) }
+                    } else {
+                        text.lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 HStack(alignment: .top, spacing: 4) {
                     Group {
                         if host == nil || expanded {
-                            Text(verbatim: link.url)
-                                .fixedSize(horizontal: false, vertical: true)
+                            CappedScroll(maxHeight: Self.wholeTextHeight) {
+                                Text(verbatim: link.url)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         } else {
                             Text(verbatim: link.url)
                                 .lineLimit(1)
