@@ -459,13 +459,21 @@ fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]c
     if (res.root_command) |cmd| {
         try w.print("Root command required before setup:\n  {s}\n", .{cmd});
     }
+    if (res.cut_install) try w.writeAll("An install was cut on this server. ravine server update <name> finishes it, or puts back what ran before. If its engine runs there and does not answer, a newer release takes its place; or uninstall Ravine there with ravine server uninstall <name> and set it up again, which keeps the computers and their data.\n");
+    const refusal: ?[]const u8 = switch (res.outcome) {
+        // An install is the next step there, and the server's service has it refused. One that has this
+        // release in its path is registered with nothing installed.
+        .ready, .older_installed => res.refusal,
+        .installed, .root_needed, .newer_installed, .unsupported_platform, .unreachable_host => null,
+    };
+    if (refusal) |why| try w.print("{f}\n", .{safeText(why)});
     switch (res.outcome) {
         .newer_installed => try w.writeAll("The server runs a newer Ravine than this machine: update Ravine on this Mac (servers are never downgraded).\n"),
         .unsupported_platform => try w.writeAll("This server platform or architecture is not supported (requires Linux x86_64).\n"),
         .ready, .installed, .older_installed, .root_needed, .unreachable_host => {},
     }
     return switch (res.outcome) {
-        .ready, .installed, .older_installed => 0,
+        .ready, .installed, .older_installed => if (refusal == null) 0 else @backingInt(Exit.refused),
         .root_needed, .newer_installed, .unsupported_platform => @backingInt(Exit.refused),
         .unreachable_host => @backingInt(Exit.engine_unreachable),
     };
@@ -477,6 +485,7 @@ fn runInstall(
     remote_data: ?[]const u8,
     bundle: []const u8,
     ssh_path: []const u8,
+    replace_same: bool,
 ) error{OutOfMemory}!union(enum) {
     ok: server_setup.InstallResult,
     failed: u8,
@@ -485,6 +494,8 @@ fn runInstall(
         .ssh_target = ssh_target,
         .remote_data_dir = remote_data,
         .version = build_info.version,
+        .local_protocol = api.version,
+        .replace_same = replace_same,
         .bundle_dir = bundle,
         .ssh_path = ssh_path,
         .connect_timeout_s = world.client.ssh_connect_timeout_s,
@@ -516,33 +527,39 @@ fn runInstall(
         .service_start_failed => {
             const journal = res.journal_command orelse "journalctl --user -u ravine-engine -n 40";
             say: {
-                world.err.print("ravine host: ravine-engine service failed to start. Check logs with:\n  {f}\n", .{safeText(journal)}) catch break :say;
+                const why = res.detail orelse "Ravine did not start on this server.";
+                world.err.print("ravine host: {f} Its log says why:\n  {f}\n", .{ safeText(why), safeText(journal) }) catch break :say;
                 world.err.flush() catch break :say;
             }
             res.deinit(world.gpa);
             return .{ .failed = @backingInt(Exit.failed) };
         },
-        .unfinished => {
+        .unfinished, .failed => {
+            defer res.deinit(world.gpa);
             say: {
-                world.err.print("ravine host: {s}.\n", .{server_setup.unfinished_detail}) catch break :say;
-                world.err.flush() catch break :say;
-            }
-            res.deinit(world.gpa);
-            return .{ .failed = @backingInt(Exit.failed) };
-        },
-        .failed => {
-            say: {
-                if (res.detail) |d| {
-                    world.err.print("ravine host: server install failed ({f}).\n", .{safeText(d)}) catch break :say;
+                const w = world.err;
+                w.writeAll("ravine host: ") catch break :say;
+                if (res.reason != null and res.detail != null) {
+                    w.print("{f}{s}\n", .{ safeText(res.detail.?), if (std.mem.endsWith(u8, res.detail.?, ".")) "" else "." }) catch break :say;
+                } else if (res.detail) |d| {
+                    w.print("server install failed ({f}).\n", .{safeText(d)}) catch break :say;
                 } else {
-                    world.err.writeAll("ravine host: server install failed.\n") catch break :say;
+                    w.writeAll("server install failed.\n") catch break :say;
                 }
-                world.err.flush() catch break :say;
+                w.flush() catch break :say;
             }
-            res.deinit(world.gpa);
-            return .{ .failed = @backingInt(Exit.failed) };
+            return .{ .failed = @backingInt(exitOf(res.reason)) };
         },
     }
+}
+
+/// A server that has a release this machine must not replace is refused; what may do better when it is
+/// run again failed.
+fn exitOf(reason: ?server_setup.Reason) Exit {
+    return switch (reason orelse return .failed) {
+        .newer_installed, .engine_unknown => .refused,
+        .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => .failed,
+    };
 }
 
 fn setupServer(
@@ -576,6 +593,11 @@ fn setupServer(
     var install_res: ?server_setup.InstallResult = null;
     defer if (install_res) |*ir| ir.deinit(world.gpa);
 
+    // One that runs this release with another data directory does not run what is asked for.
+    const runs_as_asked = check_res.serves_data_dir and switch (check_res.outcome) {
+        .installed => true,
+        .unreachable_host, .root_needed, .ready, .older_installed, .newer_installed, .unsupported_platform => false,
+    };
     switch (check_res.outcome) {
         .unreachable_host => return fail(world, "the server is unreachable over ssh.", .engine_unreachable),
         .unsupported_platform => return fail(world, "the server's platform or architecture is not supported (requires Linux x86_64).", .refused),
@@ -600,14 +622,13 @@ fn setupServer(
             }
             return @backingInt(Exit.refused);
         },
-        .ready, .older_installed => {
-            install_res = switch (try runInstall(world, ssh_target, remote_data, bundle, sync_world.client.ssh_path)) {
+        .ready, .older_installed, .installed => if (!runs_as_asked) {
+            install_res = switch (try runInstall(world, ssh_target, remote_data, bundle, sync_world.client.ssh_path, false)) {
                 .ok => |ir| ir,
                 .failed => |code| return code,
             };
             installed_now = true;
         },
-        .installed => {},
     }
 
     const raw_ravine_path: ?[]const u8 = if (install_res) |*ir|
@@ -686,7 +707,7 @@ fn updateServer(
     var ssh_buf: sys.PathBuf = undefined;
     const sync_world = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
 
-    var install_res = switch (try runInstall(world, h.ssh_target, h.remote_data_dir, bundle, sync_world.client.ssh_path)) {
+    var install_res = switch (try runInstall(world, h.ssh_target, h.remote_data_dir, bundle, sync_world.client.ssh_path, true)) {
         .ok => |ir| ir,
         .failed => |code| return code,
     };
@@ -983,7 +1004,7 @@ test "remote-origin strings from server_setup are sanitized before printing to s
         data,
         "ssh-ansi-check",
         \\cat >/dev/null
-        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=\033[31mEvilOS\033[0m\nhome=/home/me\ndata_dir=/home/me/\033[31mdata\nkvm_state=ok\ncow_state=ok\ncow_detail=\033[31mBtrfs\nlinger_state=on\nravine_path=/home/me/\033[31mbin/ravine\nravine_version=ravine 0.0.0, protocol 9\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n'
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=\033[31mEvilOS\033[0m\nhome=/home/me\ndata_dir=/home/me/\033[31mdata\nkvm_state=ok\ncow_state=ok\ncow_detail=\033[31mBtrfs\nlinger_state=on\nravine_path=/home/me/\033[31mbin/ravine\nravine_version=ravine 0.0.0, protocol 9\nservice_active=no\nlib_exists=yes\nRAVINE_CHECK_END\n'
     ,
         &check_ssh_buf,
     );
