@@ -794,6 +794,11 @@ extension SshInfo {
         sshCommand = try c.decode(String.self, forKey: .sshCommand)
     }
 
+    /// Whether a host of the person's own SSH settings, or a server's address, has the computer's name, so
+    /// that `ssh <name>` reaches that one: the engine then keeps the computer's entry in a file no settings
+    /// include (`aside_conf_name` in `engine/src/ssh/include.zig`), which its command names.
+    public var isSetAside: Bool { !configInstalled && sshCommand.contains("/ssh/aside.conf\"") }
+
     /// A computer's name the engine writes an ssh entry for (`validAlias` in
     /// `engine/src/ssh/names.zig`): 1 to 32 bytes of lower-case letters, digits and `-`, a letter
     /// first, and never `localhost`. No shell and no `ssh` reads such a name as anything but itself,

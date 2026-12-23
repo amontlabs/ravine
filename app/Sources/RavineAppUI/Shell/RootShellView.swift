@@ -470,12 +470,14 @@ private struct TopBar: View {
     }
 
     private func sshCopyButton(computer: FleetComputerSummary, alias: String) -> some View {
-        // `ssh api` on this Mac, `ssh api.devbox` for a computer of a remote server.
-        // Enabled, a click copies the short command; until then, a click opens SSH details.
-        let shortCommand = "ssh \(fleetHost.host.qualifiedName(alias))"
+        // `ssh api` on this Mac, `ssh api.devbox` for a computer of a remote server, and a longer one for
+        // a computer whose name a host of the person's own SSH settings has.
+        // Enabled, a click copies the command; until then, a click opens SSH details.
+        let ref = FleetComputerRef(host: fleetHost.host, computer: computer.id)
+        let shortCommand = fleetStore?.sshCommandOnceEnabled(ref) ?? "ssh \(fleetHost.host.qualifiedName(alias))"
         let sshEnabled = fleetStore?.localSshInclude.isEnabled ?? true
         let showsPopoverMode = fleetStore != nil && !sshEnabled
-        let command = fleetStore?.sshCommandFor(host: fleetHost.host, bareAlias: alias) ?? shortCommand
+        let command = fleetStore?.sshCommand(ref) ?? shortCommand
         let copyDisabled = !showsPopoverMode && computer.state != .running
 
         return HStack(spacing: 0) {
@@ -505,11 +507,14 @@ private struct TopBar: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.ink2)
                         .accessibilityHidden(true)
-                    Text(verbatim: showsPopoverMode ? shortCommand : command)
+                    let shown = showsPopoverMode ? shortCommand : command
+                    Text(verbatim: shown)
                         .font(RavineFonts.monoFont(size: 12, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        // One that names a file is as long as its path: the bar has other things to show.
+                        .frame(maxWidth: shown.count > 44 ? 300 : nil)
                     Image(systemName: showsPopoverMode ? "chevron.down" : "doc.on.doc")
                         .font(.system(size: showsPopoverMode ? 9.5 : 10.5, weight: showsPopoverMode ? .semibold : .medium))
                         .foregroundStyle(palette.ink3)

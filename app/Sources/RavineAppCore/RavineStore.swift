@@ -630,6 +630,7 @@ public final class RavineStore {
             // a list a view asked for is read again with the state.
             if hostsByComputer[computer.id] != nil { refresh(.hosts(computer.id)) }
         }
+        rereadSshInfo()
         refresh(.engineRecord)
     }
 
@@ -1416,6 +1417,11 @@ public final class RavineStore {
     @discardableResult public func loadOpinions(computer c: UInt64) async -> Bool { await read(.opinions(c)) }
     @discardableResult public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
     @discardableResult public func loadSshInfo(computer c: UInt64) async -> Bool { await read(.sshInfo(c)) }
+    /// Reads again how each computer asked about is reached: the name of one can be taken by a host of the
+    /// person's, or be free again, from one change of the computers to the next.
+    func rereadSshInfo() {
+        for c in sshInfoByComputer.keys { refresh(.sshInfo(c)) }
+    }
     @discardableResult public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool { await read(.receipts(key)) }
     @discardableResult public func loadReceipt(_ key: ReceiptKey) async -> Bool { await read(.receipt(key)) }
     @discardableResult public func loadDiff(_ key: DiffKey) async -> Bool { await read(.diff(key)) }
@@ -2058,7 +2064,11 @@ public final class RavineStore {
                 if projection?.computer(range.computer) != nil { add(.records(range.computer)) }
             // The record of a computer that is gone is not read: the engine's own holds this too.
             case .secretAdded, .secretDeleted, .computerDropped: add(.engineRecord)
-            case .operationFinished(_, _, let c): if let c, projection?.computer(c) != nil { add(.records(c)) }
+            case .operationFinished(_, _, let c):
+                if let c, projection?.computer(c) != nil { add(.records(c)) }
+                // A computer made or dropped, by now with its SSH entry written or gone. A server's engine
+                // says nothing of this Mac's settings.
+                if !host.isRemote { for c in sshInfoByComputer.keys where projection?.computer(c) != nil { add(.sshInfo(c)) } }
             case .ruleAdded(let row): if hostsByComputer[row.computer] != nil { add(.hosts(row.computer)) }; addInspects(row.computer)
             case .extensionRow(let row):
                 if extensionList.answer != nil || extensionList.isLoading { add(.extensions) }; addInspects(row.computer)

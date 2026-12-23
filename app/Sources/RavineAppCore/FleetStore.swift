@@ -237,7 +237,8 @@ public struct FleetSshDetails: Equatable, Sendable {
     public let alias: String
     public let user: String
     public let configText: String
-    /// Nil when the computer's name cannot be used with ssh.
+    /// Nil when the computer's name cannot be used with ssh, and while its engine has not said how it is
+    /// reached.
     public let command: String?
     public let installed: Bool
 
@@ -304,6 +305,9 @@ public final class FleetStore {
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
     public private(set) var sshSyncErrors: [HostID: String] = [:]
+    /// The servers one of whose computers has the name of a host in the person's own SSH settings, as the last
+    /// sync said: which one it did not.
+    private var serversWithNamesTaken: Set<HostID> = []
     /// Whether this Mac's `~/.ssh/config` includes Ravine's local and remote SSH entry files; absent
     /// until `firstLocalSetupRead` ends.
     public private(set) var localSshInclude: LocalSshIncludeState
@@ -813,6 +817,7 @@ public final class FleetStore {
         versionProbeTasks.removeValue(forKey: name)?.cancel()
         nextVersionChecks.removeValue(forKey: name)
         sshSyncErrors[host] = nil
+        serversWithNamesTaken.remove(host)
         observedPlatforms[host] = nil
         remoteVersions[host] = nil
         serverUpdateState[host] = nil
@@ -977,6 +982,7 @@ public final class FleetStore {
                 return
             }
             let host = HostID.remote(hostName)
+            if result.error == "alias_collision" { self.serversWithNamesTaken.insert(host) } else if result.ok { self.serversWithNamesTaken.remove(host) }
             if result.ok {
                 self.sshSyncErrors[host] = nil
             } else {
@@ -1614,7 +1620,7 @@ public final class FleetStore {
     /// Changes a part of this Mac's setup off the main actor, after the changes asked for before
     /// it. The task ends once the state shows how it went, and gives that state. The quit waits for
     /// one under way, and begins none.
-    private func changeLocalSetup<T: Sendable>(
+    private func changeLocalSetup<T: Sendable & Equatable>(
         _ change: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
     ) -> Task<T, Never> {
         let before = lastLocalSetupChange
@@ -1628,7 +1634,7 @@ public final class FleetStore {
             noteChecked(path)
             switch outcome {
             case .success(let next):
-                self[keyPath: path] = next
+                show(next, at: path)
                 localSetupError = nil
             case .failure(let error):
                 localSetupError = error.userMessage
@@ -1643,7 +1649,7 @@ public final class FleetStore {
     /// Reads a part of this Mac's setup off the main actor. A read that a change overtook may
     /// hold what was there before it, so it is read again. Reads can overlap and end in any order:
     /// one that ends after a later read was shown is dropped.
-    private func rereadLocalSetup<T: Sendable>(
+    private func rereadLocalSetup<T: Sendable & Equatable>(
         _ read: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
     ) async {
         var changes: UInt64
@@ -1660,10 +1666,17 @@ public final class FleetStore {
         noteChecked(path)
         switch found {
         case .success(let next):
-            self[keyPath: path] = next
+            show(next, at: path)
         case .failure(let error):
             localSetupError = error.userMessage
         }
+    }
+
+    private func show<T: Equatable>(_ next: T, at path: ReferenceWritableKeyPath<FleetStore, T>) {
+        guard self[keyPath: path] != next else { return }
+        self[keyPath: path] = next
+        // What the engine says of how each computer is reached rests on what the person's settings include.
+        if path == \FleetStore.localSshInclude { local.rereadSshInfo() }
     }
 
     @discardableResult public func enableLocalSsh() -> Task<LocalSshIncludeState, Never> {
@@ -1900,20 +1913,49 @@ public final class FleetStore {
         }
     }
 
-    public func sshCommand(_ ref: FleetComputerRef, alias overrideAlias: String? = nil) -> String? {
-        guard let bare = overrideAlias ?? store(for: ref.host).flatMap({
-            $0.sshInfoByComputer[ref.computer]?.value?.sshAlias ?? $0.projection?.computer(ref.computer)?.name
-        }) else { return nil }
-        return sshCommandFor(host: ref.host, bareAlias: bare)
+    /// The command that reaches a computer from this Mac; nil while that is not known, and for a name no
+    /// command can have.
+    public func sshCommand(_ ref: FleetComputerRef) -> String? {
+        guard let store = store(for: ref.host) else { return nil }
+        return sshCommand(
+            ref.host, name: store.projection?.computer(ref.computer)?.name, info: store.sshInfoByComputer[ref.computer]?.value)
     }
 
-    /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state. Nil for a
+    /// The command of a computer once this Mac's SSH includes Ravine's entries: what enabling it gives.
+    public func sshCommandOnceEnabled(_ ref: FleetComputerRef) -> String? {
+        guard let store = store(for: ref.host) else { return nil }
+        let info = store.sshInfoByComputer[ref.computer]?.value
+        if ref.host == .local {
+            guard let info else { return nil }
+            if info.isSetAside { return info.sshCommand }
+        }
+        guard let alias = info?.sshAlias ?? store.projection?.computer(ref.computer)?.name, SshInfo.validAlias(alias) else { return nil }
+        if serversWithNamesTaken.contains(ref.host) { return sshCommandFor(host: ref.host, bareAlias: alias, readsSettings: false) }
+        return "ssh \(ref.host.qualifiedName(alias))"
+    }
+
+    /// `ssh <name>` reaches a computer of this Mac only while no host in the person's own SSH settings has
+    /// its name, and this Mac's engine alone knows that: until it answered there is no command, and its own is
+    /// taken wherever the entries included do not reach the computer. A server's engine speaks of its own
+    /// machine: no command of it is ever shown or copied here.
+    private func sshCommand(_ host: HostID, name: String?, info: SshInfo?) -> String? {
+        guard host == .local else {
+            // Any of them may be the one: the longer command reads no settings of the person's.
+            let taken = serversWithNamesTaken.contains(host)
+            return (info?.sshAlias ?? name).flatMap { sshCommandFor(host: host, bareAlias: $0, readsSettings: !taken) }
+        }
+        guard let info else { return nil }
+        return info.configInstalled ? sshCommandFor(host: .local, bareAlias: info.sshAlias) : info.sshCommand
+    }
+
+    /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state, as if no host of the
+    /// person's own had that name; with `readsSettings` false, as a command that asks none. Nil for a
     /// name the engine writes no ssh entry for: a server names its computers, and the command is
     /// pasted in a shell, so such a name is neither quoted nor changed into one that fits.
-    public func sshCommandFor(host: HostID, bareAlias: String) -> String? {
+    public func sshCommandFor(host: HostID, bareAlias: String, readsSettings: Bool = true) -> String? {
         guard SshInfo.validAlias(bareAlias) else { return nil }
         let qualified = host.qualifiedName(bareAlias)
-        if localSshInclude.isEnabled { return "ssh \(qualified)" }
+        if localSshInclude.isEnabled, readsSettings { return "ssh \(qualified)" }
         let ravineConf = localSshInclude.ravineConfPath
         let hasRavineConf: Bool
         if !ravineConf.isEmpty, ravineConfExistsCache.path == ravineConf, ravineConfExistsCache.exists {
@@ -1929,8 +1971,12 @@ public final class FleetStore {
 
     /// The SSH details shown in the workspace More menu and SSH details popover for a computer.
     public func sshDetails(_ ref: FleetComputerRef, computerName: String, sshInfo: SshInfo?) -> FleetSshDetails {
-        let bareAlias = sshInfo?.sshAlias ?? computerName, installed = localSshInclude.isEnabled
+        let bareAlias = sshInfo?.sshAlias ?? computerName
+        // A computer of this Mac that the entries included do not reach is not in them.
+        let left = ref.host == .local && sshInfo?.configInstalled == false
+        let installed = localSshInclude.isEnabled && !left
         let configText: String = if isCheckingLocalSsh { "checking this Mac…" }
+        else if localSshInclude.isEnabled, left { "not installed" }
         else if installed { "installed in ~/.ssh/config" }
         else if let err = localSshInclude.error {
             switch err {
@@ -1949,7 +1995,7 @@ public final class FleetStore {
         }
         return FleetSshDetails(
             alias: ref.host.qualifiedName(bareAlias), user: sshInfo?.user ?? "agent", configText: configText,
-            command: sshCommandFor(host: ref.host, bareAlias: bareAlias), installed: installed)
+            command: sshCommand(ref.host, name: computerName, info: sshInfo), installed: installed)
     }
 
     public func select(host: HostID) { if store(for: host) != nil { selectedHost = host } }

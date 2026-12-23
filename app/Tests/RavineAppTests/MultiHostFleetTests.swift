@@ -443,6 +443,8 @@ final class FleetHarness {
         #expect(groups[0].computers.map(\.name) == ["api"] && groups[1].computers.map(\.name) == ["api"])
         #expect(groups[0].computers.map(\.qualifiedName) == ["api"])
         #expect(groups[1].computers.map(\.qualifiedName) == ["api.devbox"])
+        h.localEngine.locked { h.localEngine.sshInfoByComputer[localId] = Self.sshInfo("api") }
+        _ = await h.store(.local).loadSshInfo(computer: localId)
         #expect(h.fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == "ssh api")
         #expect(h.fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
 
@@ -1098,6 +1100,88 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// What an engine says of how its computer `name` is reached: by its short command, or by `command`.
+    static func sshInfo(_ name: String, by command: String? = nil) -> SshInfo {
+        Wire.decode(SshInfo.self, [
+            "ssh_alias": name, "user": "agent", "config_installed": command == nil, "ssh_command": command ?? "ssh \(name)",
+        ])
+    }
+
+    /// `ssh prod` is the person's own host when their SSH settings have one of that name. This Mac's engine
+    /// alone knows, so the command of a computer is the one it gives, and there is none before it answered.
+    @Test func aComputerNamedAsAHostOfThePersonsIsReachedByTheEnginesCommand() async throws {
+        let h = try FleetHarness()
+        let engine = h.localEngine, store = h.store(.local)
+        h.fleet.start()
+        try await h.settle(.local, engine, "this Mac live")
+        try await h.run(.setUpComputer(name: "prod", networkMode: .limited), on: .local, engine)
+        let c = try #require(engine.currentState.computers.first?.id)
+        let ref = FleetComputerRef(host: .local, computer: c)
+        #expect(h.fleet.localSshInclude.isEnabled)
+        func shown() throws -> SpineSshPresentation {
+            SpineSshPresentation.resolve(
+                store: store, computer: try #require(store.projection?.computer(c)), fleet: h.fleet, host: .local)
+        }
+
+        #expect(h.fleet.sshCommand(ref) == nil && h.fleet.sshCommandOnceEnabled(ref) == nil)
+        #expect(try shown().copyCommand == nil && shown().command == "reading…")
+
+        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod") }
+        _ = await store.loadSshInfo(computer: c)
+        #expect(h.fleet.sshCommand(ref) == "ssh prod")
+        #expect(try shown().copyCommand == "ssh prod" && shown().configText == "installed in ~/.ssh/config")
+
+        // The person gives a host that name. The engine finds it as it next writes the entries, for a change of
+        // any computer, and is asked again after each.
+        let aside = #"ssh -F "/Users/me/Library/Application Support/Ravine/ssh/aside.conf" prod"#
+        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod", by: aside) }
+        try await h.run(.setUpComputer(name: "other", networkMode: .limited), on: .local, engine)
+        try await h.eventually("the engine asked again") { h.fleet.sshCommand(ref) == aside }
+        #expect(h.fleet.sshCommandOnceEnabled(ref) == aside)
+        #expect(try shown().copyCommand == aside && shown().command == aside)
+        #expect(try shown().configText == "not installed", "its entry is not in what the settings include")
+
+        // Free again, while the app was away.
+        engine.crash()
+        try await h.eventually("lost") { !h.fleet.canAct(on: .local) }
+        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod") }
+        engine.restart()
+        try await h.eventually("the engine asked again") { h.fleet.sshCommand(ref) == "ssh prod" }
+        await h.cleanUp()
+    }
+
+    /// What the engine says rests on what the settings include, so it is asked again once that changes here.
+    @Test func turningSshOnAsksAgainHowAComputerIsReached() async throws {
+        let engine = FakeEngine(), store = FleetHarness.store(of: engine)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-ssh-on-\(UUID().uuidString)").path
+        let on = Mutex(false)
+        let state: @Sendable () -> LocalSshIncludeState = {
+            on.withLock { $0 } ? .installed(dataDirectory: folder) : .absent(dataDirectory: folder)
+        }
+        let fleet = FleetStore(
+            local: store, registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
+            sshIncludeReader: state, sshIncludeInstaller: { on.withLock { $0 = true }; return state() },
+            cliLinkReader: FleetHarness.noCliLink)
+        try await withFleet(fleet) {
+            await fleet.firstLocalSetupRead.value
+            store.start()
+            try await waitUntil("live") { store.connectionState == .live }
+            engine.autoFinish = true
+            await store.submitAnswered(.setUpComputer(name: "web", networkMode: .limited))
+            try await waitUntil("made") { store.projection?.computers.isEmpty == false && store.actions.isEmpty }
+            let c = try #require(store.projection?.computers.first?.id), ref = FleetComputerRef(host: .local, computer: c)
+            let long = #"ssh -F "/data/ssh/ravine.conf" web"#
+            engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("web", by: long) }
+            _ = await store.loadSshInfo(computer: c)
+            #expect(fleet.sshCommand(ref) == long)
+            #expect(fleet.sshCommandOnceEnabled(ref) == "ssh web")
+            engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("web") }
+            _ = await fleet.enableLocalSsh().value
+            try await waitUntil("asked again") { fleet.sshCommand(ref) == "ssh web" }
+        }
+    }
+
     /// A server names its computers, and the command the app copies is pasted in a shell: only a name
     /// every shell reads as itself goes into it. For any other nothing is copied, no name is changed
     /// into one that fits, and the app says why.
@@ -1191,6 +1275,8 @@ final class FleetHarness {
             ])
             let remoteStore = try #require(fleet.store(for: devbox))
             _ = await remoteStore.loadSshInfo(computer: remoteId)
+            localEngine.locked { localEngine.sshInfoByComputer[localId] = Self.sshInfo("api") }
+            _ = await localStore.loadSshInfo(computer: localId)
             let remoteRow = try #require(remoteStore.projection?.computer(remoteId))
 
             await fleet.firstLocalSetupRead.value
@@ -1249,7 +1335,7 @@ final class FleetHarness {
                 store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
             #expect(misplacedPresented.configText == "misplaced in ~/.ssh/config")
             #expect(misplacedPresented.command == wantRemoteFallback)
-            let localMisplaced = fleet.sshDetails(FleetComputerRef(host: .local, computer: localId), computerName: "api", sshInfo: nil)
+            let localMisplaced = fleet.sshDetails(FleetComputerRef(host: .local, computer: localId), computerName: "api", sshInfo: Self.sshInfo("api"))
             #expect(!localMisplaced.installed)
             #expect(localMisplaced.configText == "misplaced in ~/.ssh/config")
             #expect(localMisplaced.command == wantLocalFallback)
@@ -1358,6 +1444,16 @@ final class FleetHarness {
             }
             #expect(counter.count > before)
             #expect(fleet.sshSyncErrors[devbox]?.contains("Host line") == true)
+
+            // The host the settings name may be this computer's: no command that reads them is offered.
+            let api = try #require(remoteEngine.currentState.computers.first?.id), ref = FleetComputerRef(host: devbox, computer: api)
+            let long = #"ssh -F "\#(folder.path)/ssh/remote.conf" api.devbox"#
+            #expect(fleet.localSshInclude.isEnabled)
+            #expect(fleet.sshCommand(ref) == long && fleet.sshCommandOnceEnabled(ref) == long)
+            counter.setResult(HostSshSyncResult(ok: true, computers: 1, pinned: 1, entries: 1))
+            fleet.scheduleSshSync(for: "devbox")
+            try await waitUntil("synced again") { fleet.sshSyncErrors[devbox] == nil }
+            #expect(fleet.sshCommand(ref) == "ssh api.devbox")
         }
     }
 
