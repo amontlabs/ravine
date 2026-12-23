@@ -265,6 +265,7 @@ refused_for 'missing Linux x86_64 server bundle directory' 'refused the commit i
 tree_commit two
 refused_for 'was released from another commit' 'took the version of an earlier release' \
   RAVINE_VERSION=3.1.0 release
+git -C "$tree" tag -d v3.1.0 >/dev/null
 
 # release-dmg.sh --skip-build packages the bundle as it is: a version or build number asked for
 # that is not the bundle's is refused. Signing and the disk image are faked, so nothing is signed;
@@ -334,7 +335,6 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   cp "$here/../Resources/RavineEngine-Info.plist" "$tree/app/Resources/"
   printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/install_name_tool"
   chmod +x "$tmp/signers/install_name_tool"
-  git -C "$tree" tag -d v3.1.0 >/dev/null
   "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
   for config in debug release; do
     rm -f "$tmp/release.dmg"
