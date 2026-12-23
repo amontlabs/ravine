@@ -53,8 +53,12 @@ pub const Timeouts = struct {
     /// How long the program may take to send the body of a request read whole before it is sent,
     /// while the computer's connections keep more than half of what they may (`Shared.kept_max`).
     slow_body_ms: i32 = 30_000,
-    /// Idle limit between keep-alive requests, during streaming bodies, and on tunnels.
-    idle_ms: i32 = 120_000,
+    /// Idle limit between keep-alive requests, during streaming bodies, and on a tunnel one side of
+    /// which ended.
+    idle_ms: i32 = 2 * std.time.ms_per_min,
+    /// Idle limit of a WebSocket and of a connection passed unread while both its sides are open: a
+    /// shell, a database's client or a chat may say nothing for long, and is not opened again by itself.
+    tunnel_idle_ms: i32 = 2 * std.time.ms_per_hour,
 };
 const read_max = 64 * 1024;
 /// What a request's body may decode to, for reading. Past it the body is forwarded unread.
@@ -130,9 +134,11 @@ const Leaf = struct { host: []u8, der: []u8, made: i64, used_seq: u64 };
 pub const leaf_der_max = 2048;
 /// Maximum number of host leaf certificates kept in memory at once.
 pub const leaves_max: usize = 1024;
-/// Short-lived per-computer CA (`ending-the-encrypted-connection-v3`, B19) and leaf lifetimes.
-/// A leaf is renewed a week before it ends. The CA is renewed when the computer restarts.
-pub const authority_days: u32 = 30;
+/// How long a computer's authority (`ending-the-encrypted-connection-v3`, B19) and the certificates it
+/// signs last. The authority is made anew at each start of the computer, and a program keeps the one
+/// it read when it started, so it lasts longer than any computer stays up. A leaf is renewed a week
+/// before it ends.
+pub const authority_days: u32 = 3650;
 const leaf_days = 14;
 const leaf_used_days = leaf_days - 7;
 
@@ -1936,7 +1942,7 @@ const Connection = struct {
     /// Passes the connection unread: the bytes go both ways as they come.
     fn pass(self: *Connection, hello: *const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
-        tunnel(&self.client, &self.upstream, self.hello_buf[0..self.hello_taken], self.shared.timeouts.idle_ms);
+        tunnel(&self.client, &self.upstream, self.hello_buf[0..self.hello_taken], self.shared.timeouts);
         var addr_buf: [64]u8 = undefined;
         var key_buf: [128]u8 = undefined;
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}{s}", .{
@@ -2075,9 +2081,9 @@ pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
 ///
 /// A program that is gone and one that only finished sending look alike until something is
 /// written to it, so one that left keeps its connection until its host speaks, which shows it
-/// gone, or ends, or nothing moved for `idle_ms`.
+/// gone, or ends, or nothing moved for `Timeouts.idle_ms`.
 /// `first` was already taken from the program, and goes before the rest.
-fn tunnel(client: *net.Stream, upstream: *net.Stream, first: []const u8, idle_ms: i32) void {
+fn tunnel(client: *net.Stream, upstream: *net.Stream, first: []const u8, timeouts: Timeouts) void {
     var up_buf: [read_max]u8 = undefined;
     @memcpy(up_buf[0..first.len], first);
     var down_buf: [read_max]u8 = undefined;
@@ -2085,7 +2091,8 @@ fn tunnel(client: *net.Stream, upstream: *net.Stream, first: []const u8, idle_ms
         .up = .{ .from = client, .to = upstream, .buf = &up_buf, .end = first.len },
         .down = .{ .from = upstream, .to = client, .buf = &down_buf },
         .half_close = true,
-        .idle_ms = idle_ms,
+        .idle_ms = timeouts.tunnel_idle_ms,
+        .ended_idle_ms = timeouts.idle_ms,
     };
     // Only a host's frames are refused, and none are read here.
     _ = t.run();
@@ -2225,15 +2232,22 @@ const Tunnel = struct {
     /// Whether the end of one side is told to the other, and the other way goes on. Else the end
     /// of one side ends both, once what was read is written.
     half_close: bool,
-    /// How long nothing may move, either way.
+    /// How long nothing may move, either way, while both sides are open.
     idle_ms: i32,
+    /// How long nothing may move once a side ended.
+    ended_idle_ms: i32,
 
-    /// Runs until both ways are done, nothing moved for `idle_ms`, or the connection is
+    fn bothOpen(t: *const Tunnel) bool {
+        return t.up.isOpen() and t.down.isOpen();
+    }
+
+    /// Runs until both ways are done, nothing moved for as long as it may, or the connection is
     /// cancelled. Returns why the host's frames could not be read or searched, if that ended it.
     fn run(t: *Tunnel) ?HostFrames.FeedError {
         var deadline = net.deadlineIn(t.idle_ms);
         while (true) {
             var moved = false;
+            const were_open = t.bothOpen();
             for ([_]*Flow{ &t.up, &t.down }, [_]*Flow{ &t.down, &t.up }) |w, other| {
                 if (w.isDone()) continue;
                 if (w.step(t.half_close) catch |err| return err) moved = true;
@@ -2250,7 +2264,8 @@ const Tunnel = struct {
                 }
             }
             if (t.up.isDone() and t.down.isDone()) return null;
-            if (moved) deadline = net.deadlineIn(t.idle_ms);
+            const open = t.bothOpen();
+            if (moved or open != were_open) deadline = net.deadlineIn(if (open) t.idle_ms else t.ended_idle_ms);
             // After what came was read: what waits of a message is searched with it first.
             if (t.down.frames) |f| if (f.letGo(net.monotonicMs())) continue;
             t.wait(deadline) catch return null;
@@ -5092,7 +5107,8 @@ const Exchange = struct {
             .up = .{ .from = client, .to = upstream, .buf = self.cbuf, .end = self.clen, .tap = if (up_tap) |*x| x else null },
             .down = .{ .from = upstream, .to = client, .buf = self.ubuf, .tap = if (down_tap) |*x| x else null, .frames = &frames },
             .half_close = false,
-            .idle_ms = self.idleMs(),
+            .idle_ms = shared.timeouts.tunnel_idle_ms,
+            .ended_idle_ms = shared.timeouts.idle_ms,
         };
         self.clen = 0;
         if (t.run()) |err| return self.cutFrames(&frames, err);
@@ -9432,7 +9448,7 @@ test "a program that refuses a computer's authority once it ended is recorded wi
     }
 }
 
-test "B19: per-computer CA is short-lived (not 10 years)" {
+test "B19: a computer's authority lasts ten years from its start, and a host's certificate two weeks" {
     const roots = testRoots() orelse return error.TestUnexpectedResult;
     var cfg_buf: [256]u8 = undefined;
     const cfg_text = try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"open\",\"roots\":\"{s}\"}}", .{roots});
@@ -9452,9 +9468,9 @@ test "B19: per-computer CA is short-lived (not 10 years)" {
     }
     const parsed = try std.crypto.Certificate.parse(.{ .buffer = shared.authority.cert, .index = 0 });
     const span_days = @divTrunc(parsed.validity.not_after - parsed.validity.not_before, 24 * 60 * 60);
-    // Short-lived CA (<= 35 days including the 1-day backdate, never 3650 days).
-    try testing.expect(span_days <= 35);
-    try testing.expect(authority_days <= 30);
+    // From the day before the computer started.
+    try testing.expectEqual(3650 + 1, span_days);
+    try testing.expectEqual(14, leaf_days);
 }
 
 test "B19: WebSocket permessage-deflate is decoded in place, never stripped, secret leaks cut, unknown extensions refused" {
@@ -10236,23 +10252,24 @@ const Passed = struct {
     program: Peer,
     host: Peer,
     idle_ms: i32,
+    tunnel_idle_ms: i32,
     thread: std.Thread = undefined,
 
     fn open(idle_ms: i32) !*Passed {
-        return openOver(false, idle_ms);
+        return openOver(false, idle_ms, idle_ms);
     }
 
-    fn openOver(tcp: bool, idle_ms: i32) !*Passed {
+    fn openOver(tcp: bool, idle_ms: i32, tunnel_idle_ms: i32) !*Passed {
         const a = try connectedPair(tcp);
         const b = try connectedPair(tcp);
         const p = try testing.allocator.create(Passed);
-        p.* = .{ .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .program = .{ .fd = a[1] }, .host = .{ .fd = b[1] }, .idle_ms = idle_ms };
+        p.* = .{ .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .program = .{ .fd = a[1] }, .host = .{ .fd = b[1] }, .idle_ms = idle_ms, .tunnel_idle_ms = tunnel_idle_ms };
         p.thread = try std.Thread.spawn(.{}, run, .{p});
         return p;
     }
 
     fn run(p: *Passed) void {
-        tunnel(&p.client, &p.upstream, "", p.idle_ms);
+        tunnel(&p.client, &p.upstream, "", .{ .idle_ms = p.idle_ms, .tunnel_idle_ms = p.tunnel_idle_ms });
         p.client.end(false);
         p.upstream.end(false);
     }
@@ -10301,7 +10318,7 @@ test "a reset by either side of a connection passed unread is told to the other 
         .{ .by_host = true, .answers = "sorry" },
     }) |case| {
         // Longer than the 5 s the other side waits here.
-        const p = try Passed.openOver(true, 60_000);
+        const p = try Passed.openOver(true, 60_000, 60_000);
         defer p.close();
         try p.program.write("hello");
         try expectNext(p.host, "hello");
@@ -10338,7 +10355,7 @@ test "a program that is gone is known gone once its host sends, and both sides t
 
 test "a host's last words reach a program that still sends when the host is gone" {
     for ([_]bool{ false, true }) |tcp| {
-        const p = try Passed.openOver(tcp, 60_000);
+        const p = try Passed.openOver(tcp, 60_000, 60_000);
         defer p.close();
         try p.program.write("a first piece");
         try expectNext(p.host, "a first piece");
@@ -10436,11 +10453,80 @@ test "both sides sending a lot at once never stand still on a WebSocket" {
         const h = try Harness.create(policy_text, null);
         defer h.destroy();
         h.shared.timeouts.idle_ms = 1000;
+        h.shared.timeouts.tunnel_idle_ms = 1000;
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
         try openWebSocket(t, "");
         try testing.expectEqual(@as(usize, both_ways_total), try echoed(t.program, t.host, true, both_ways_total));
     }
+}
+
+fn quietFor(ms: u32) void {
+    const ts: c.timespec = .{ .sec = 0, .nsec = @as(c_long, ms) * std.time.ns_per_ms };
+    _ = c.nanosleep(&ts, null);
+}
+
+test "a WebSocket quiet for longer than the pause between two requests stays open" {
+    for ([_][]const u8{ reads_without_secret, reads_with_secret }) |policy_text| {
+        const h = try Harness.create(policy_text, null);
+        defer h.destroy();
+        h.shared.timeouts.idle_ms = 100;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try openWebSocket(t, "");
+        quietFor(400);
+        // Two frames of text, the program's masked with zeros.
+        const from_program = "\x81\x85\x00\x00\x00\x00hello";
+        const from_host = "\x81\x05world";
+        try t.program.write(from_program);
+        try expectNext(t.host, from_program);
+        try t.host.write(from_host);
+        try expectNext(t.program, from_host);
+    }
+}
+
+test "a connection passed unread stays open while it is quiet for longer than the pause between two requests" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.timeouts.idle_ms = 100;
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "plain-quiet");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    const p: Peer = .{ .fd = fd };
+    try p.write(&proxyHeader(net.Address.loopback(host.port)));
+    try p.write("GET /plain HTTP/1.1\r\n");
+    quietFor(400);
+    try p.write("Host: example.com\r\n\r\n");
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.endsWith(u8, try p.message(&buf), "\r\n\r\nok"));
+}
+
+test "a connection passed unread ends after the ordinary pause once its program finished sending and its host says nothing" {
+    const p = try Passed.openOver(false, 100, 60_000);
+    defer p.close();
+    quietFor(300);
+    try p.program.write("bye");
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(p.program.fd, c.SHUT.WR));
+    try expectNext(p.host, "bye");
+    // Its host heard the end, and holds the connection open.
+    try testing.expect(try p.host.ended());
+    try testing.expect(try p.program.ended());
+}
+
+test "a connection that is quiet may be so for two hours while both its sides are open, and an ordinary request for two minutes" {
+    const timeouts: Timeouts = .{};
+    try testing.expectEqual(@as(i32, 2 * 60 * 60 * 1000), timeouts.tunnel_idle_ms);
+    try testing.expectEqual(@as(i32, 2 * 60 * 1000), timeouts.idle_ms);
 }
 
 test "a WebSocket message and an event of a stream reach the program whole, though nothing comes next" {
@@ -11402,6 +11488,7 @@ test "a reset by either side of a WebSocket in TLS is told to the other at once,
         defer h.destroy();
         h.tcp = true;
         h.shared.timeouts.idle_ms = 60_000;
+        h.shared.timeouts.tunnel_idle_ms = 60_000;
         const b = try TlsConn.open(h, "api.example.com");
         defer b.close();
         var buf: [4096]u8 = undefined;
