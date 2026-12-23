@@ -2174,8 +2174,18 @@ pub fn endsRunOf(t: *const Transition, computer: ids.ComputerId) bool {
     }
 }
 
+/// Whether the tick ended a waiting bind of `link`.
+fn bindEnded(t: *const Transition, link: ids.LinkId) bool {
+    for (t.before.operations.constSlice()) |*op| switch (op.work) {
+        .bind_callback => |*w| if (w.link.link == link and endedOnTick(t, op.id) != null and rowOf(&t.after.operations, op.id) == null) return true,
+        else => {},
+    };
+    return false;
+}
+
 fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
     var expired: usize = 0;
+    var with_their_bind: usize = 0;
     var it = eventsOf(t);
     while (it.next()) |record| {
         switch (record.event) {
@@ -2234,6 +2244,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                     },
                     .expired => {
                         expired += 1;
+                        if (bindEnded(t, e.link)) with_their_bind += 1;
                         switch (t.input.*) {
                             // Its time has passed.
                             .clock => if (!due(t.after.awake_ns, was)) return "the clock expired a link whose time had not passed",
@@ -2288,7 +2299,9 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                     if (was.computer == now.computer and was.line == now.line and !was.shown and now.shown) shown += 1;
                 }
             }
-            if (expired + shown > limits.link_expiries_per_tick) return "one tick expired more links than its bound";
+            // The binds the tick ends have a bound of their own, and each may take its link with it.
+            const by_binds: usize = @min(with_their_bind, limits.waits_ended_per_tick);
+            if (expired + shown > limits.link_expiries_per_tick + by_binds) return "one tick expired more links than its bound";
             // A reading older than the state's clock is not a tick: it changes nothing.
             if (c.awake_ns >= t.before.awake_ns and expired + shown < limits.link_expiries_per_tick) {
                 for (t.after.links.constSlice()) |*link| {
@@ -8182,6 +8195,40 @@ test "a port of your Mac refused as busy moves the next open to another, and eve
     _ = try b.call(open);
     try testing.expect(b.check() == null);
     try testing.expectEqual(limits.host_port_first + 1, b.state.ports.items[0].host_port);
+}
+
+test "a tick that expires all the links it may also ends a waiting bind, whose link expires with it, and every law holds" {
+    var b = try Bench.init(testing.allocator);
+    defer b.deinit();
+    const count = limits.link_expiries_per_tick + 1;
+    var computer: ids.ComputerId = undefined;
+    for (0..count) |i| {
+        if (i % limits.links_per_computer == 0) {
+            var name_buf: [16]u8 = undefined;
+            const name = try api.ComputerName.init(try std.fmt.bufPrint(&name_buf, "box-{d}", .{i}));
+            _ = try b.call(.{ .computers_setup = .{ .name = name, .network_mode = .limited } });
+            try b.drive(.ok);
+            computer = b.state.computers.items[b.state.computers.len - 1].id;
+            _ = try b.call(.{ .computers_start = .{ .computer = computer } });
+            try b.drive(.ok);
+        }
+        // The last link, past those the tick expires by itself, names a port to bind.
+        var url_buf: [96]u8 = undefined;
+        const url = if (i + 1 < count) try std.fmt.bufPrint(&url_buf, "https://example.com/{d}", .{i}) else "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb";
+        try b.observe(.{ .link_requested = .{ .computer = computer, .helper_gen = 1, .url = try api.Url.init(url) } });
+        try testing.expect(b.check() == null);
+    }
+    const last = b.state.links.items[count - 1].id;
+    _ = try b.call(.{ .links_approve = .{ .link = last } });
+    try b.drive(.{ .failed = .port_busy });
+    try testing.expect(b.check() == null);
+    try testing.expectEqual(@as(u16, 1), b.state.operations.len);
+    try b.tick(limits.link_ttl_ns);
+    try testing.expectEqual(@as(u16, 0), b.state.links.len);
+    if (b.check()) |violation| {
+        std.debug.print("{t}: {s}\n", .{ violation.law, violation.detail });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "every law read from one transition has its own planted fault" {
