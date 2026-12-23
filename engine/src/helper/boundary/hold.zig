@@ -1542,8 +1542,8 @@ pub const Table = struct {
 /// The longest line of the log: a late yes with its request's host, method and rule path in hex.
 const line_max = 160 + fp_text_max;
 const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max) + tools_text_max + service_text_max + override_text_max;
-/// An override as a line keeps it: ` O` and `m`, `p` or both.
-const override_text_max = 4;
+/// An override as a line keeps it: `m`, `p` or both.
+const override_text_max = 2;
 /// A call to a service's port as a line keeps it: ` S` and up to five digits.
 const service_text_max = 7;
 /// The tools of a model call as a line keeps them: ` T`, `!` when there were more, and each
@@ -1551,21 +1551,20 @@ const service_text_max = 7;
 const tools_text_max = 3 + model.tools_max * (2 + 2 * model.tool_kind_max);
 
 /// What a late yes's line keeps of its request, so that the rules decide it after a restart
-/// before any copy comes: whether Ravine read it, then its host, method and the path the rules
-/// match cleared of secrets (`logRulePath`), each in hex after an `x` (`-` for a path too long
-/// to keep), then, when the tool rules decide it, its tools (`toolsText`). Empty when not
-/// known.
+/// before any copy comes: whether Ravine read it, `R` or `C`, and what it asks its server to take
+/// instead, `m` for another method and `p` for another path, in that one word; then its host, method
+/// and the path the rules match cleared of secrets (`logRulePath`), each in hex after an `x` (`-` for
+/// a path too long to keep), then, when the tool rules decide it, its tools (`toolsText`). Empty when
+/// not known. The helper of v0.1.0-preview.1 starts on no log with a word after the path that it does
+/// not know, and takes a first word it does not know for a request Ravine did not read.
 fn fpText(fp: ?*const Fingerprint, buf: *[fp_text_max]u8) []const u8 {
     const f = fp orelse return "";
-    const plain = std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
-        if (f.read) "R" else "C", f.host(), f.method(), if (f.logged_cut) "-" else "x", f.logged_buf[0..f.logged_len],
+    const plain = std.fmt.bufPrint(buf, " {s}{s}{s} x{x} x{x} {s}{x}", .{
+        if (f.read) "R" else "C", if (f.overridden.method) "m" else "", if (f.overridden.path) "p" else "", f.host(), f.method(), if (f.logged_cut) "-" else "x", f.logged_buf[0..f.logged_len],
     }) catch return "";
     // A call to a service: ` S` and its port, so that its rules decide it after a restart.
     const service = if (f.service == 0) "" else std.fmt.bufPrint(buf[plain.len..], " S{d}", .{f.service}) catch return "";
-    // An override: ` O` and `m` for the method, `p` for the path.
-    const at = plain.len + service.len;
-    const override = if (!f.overridden.any()) "" else std.fmt.bufPrint(buf[at..], " O{s}{s}", .{ if (f.overridden.method) "m" else "", if (f.overridden.path) "p" else "" }) catch return "";
-    const head = buf[0 .. at + override.len];
+    const head = buf[0 .. plain.len + service.len];
     if (!f.tools_ruled) return head;
     const tools = toolsText(f, buf[head.len..]) catch return "";
     return buf[0 .. head.len + tools.len];
@@ -1622,7 +1621,8 @@ fn toolsRead(f: *Fingerprint, text: []const u8) error{Bad}!void {
 /// Reads back what `fpText` wrote, if anything.
 fn fpRead(key: Key, it: *std.mem.TokenIterator(u8, .scalar)) error{Bad}!?Fingerprint {
     const kind = it.next() orelse return null;
-    var f: Fingerprint = .{ .key = key, .read = std.mem.eql(u8, kind, "R") };
+    var f: Fingerprint = .{ .key = key, .read = kind[0] == 'R' };
+    try overrideRead(&f, kind[1..]);
     var host_buf: [host_max]u8 = undefined;
     f.setHost(try hexField(it.next(), &host_buf));
     const m = try hexField(it.next(), &f.method_buf);
@@ -1642,15 +1642,22 @@ fn fpRead(key: Key, it: *std.mem.TokenIterator(u8, .scalar)) error{Bad}!?Fingerp
             f.service = std.fmt.parseInt(u16, more[1..], 10) catch return error.Bad;
             if (f.service == 0) return error.Bad;
         } else if (more.len > 0 and more[0] == 'O') {
-            for (more[1..]) |ch| switch (ch) {
-                'm' => f.overridden.method = true,
-                'p' => f.overridden.path = true,
-                else => return error.Bad,
-            };
+            // An override as builds between two releases wrote it: a word of its own.
+            try overrideRead(&f, more[1..]);
             if (!f.overridden.any()) return error.Bad;
         } else try toolsRead(&f, more);
     }
     return f;
+}
+
+/// Reads what a request asks its server to take instead into `f`: `m` for another method, `p` for
+/// another path.
+fn overrideRead(f: *Fingerprint, letters: []const u8) error{Bad}!void {
+    for (letters) |ch| switch (ch) {
+        'm' => f.overridden.method = true,
+        'p' => f.overridden.path = true,
+        else => return error.Bad,
+    };
 }
 
 fn hexField(field: ?[]const u8, out: []u8) error{Bad}![]u8 {
