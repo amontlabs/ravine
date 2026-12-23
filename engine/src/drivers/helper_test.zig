@@ -2117,6 +2117,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(2) } }));
             try testing.expect(!exists(fork_dir));
             try testing.expect(!exists(left));
+            b.world.state.computers.orderedRemove(1);
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));
@@ -4881,6 +4882,8 @@ test "an answer for a computer two of whose changes are under way is handed over
 }
 
 test "what computers wait for holds up neither a narrowing, a stop nor an answer of the others" {
+    // The tiny limits hold fewer computers than wait here.
+    if (core.limits.computers < 8) return error.SkipZigTest;
     const Case = enum {
         /// Two start, and one forks.
         starts_and_fork,
