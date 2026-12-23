@@ -38,7 +38,9 @@
 //!   starts again and numbers its connections from 1, and are folded first. At most
 //!   `calls_open_max` calls are open at once: past that, the one written to longest ago is
 //!   folded and its later lines, if any, make a call of their own, which the output counts
-//!   (`calls_split`). The rest are folded at `finish`, in the order they began.
+//!   (`calls_split`). The rest are folded at `finish`, in the order they began. A WebSocket is
+//!   one request that carries many calls, one after another: what its program asks once the
+//!   reply before told its counts, its end or its failure begins the next call, and is no split.
 //!
 //! The host of a connection is kept from its `host_reached` line until the connection is
 //! `closed`, for the calls whose lines come after. Of `conns_max` connections kept, the ones
@@ -123,11 +125,25 @@ const Routed = struct {
     seen: u64,
 };
 
-/// The `request` of a folded call whose connection began again: no line names it.
+/// The `request` of a folded call whose connection began again, or was followed by the next call
+/// of its request: no line names it.
 const request_gone = std.math.minInt(i64);
+
+/// A call folded lately, and whether its reply had told how it ended.
+const Folded = struct {
+    key: CallKey,
+    replied: bool,
+};
+
+/// Whether a fact of a reply is one its end tells: its counts, why it stopped, or its failure.
+fn tellsEnd(fact_name: []const u8) bool {
+    return std.mem.startsWith(u8, fact_name, "tokens.") or std.mem.eql(u8, fact_name, "stop") or std.mem.eql(u8, fact_name, "failure");
+}
 
 const Call = struct {
     key: CallKey,
+    /// Its reply told how it ended: what the program asks next under the same key is another call.
+    replied: bool,
     row: Row,
     hits: Hits,
     touched: u64,
@@ -397,7 +413,7 @@ pub const Evaluator = struct {
     conns: [conns_max]Conn,
     n_conns: u16,
     conn_tick: u64,
-    folded: [folded_max]CallKey,
+    folded: [folded_max]Folded,
     n_folded: u16,
     folded_next: u16,
     routed: [requests_max]Routed,
@@ -537,7 +553,10 @@ pub const Evaluator = struct {
                 }
                 if (!std.mem.eql(u8, kind, "model_call") and !std.mem.eql(u8, kind, "tool_call")) return;
                 const key: CallKey = .{ .computer = computer, .id = id, .request = request };
-                const call = if (o.get("fact") != null) ev.callOf(key) else ev.openCall(&key) orelse return;
+                const side = strField(o, "side") orelse "";
+                const asks = std.mem.eql(u8, side, "request");
+                const call = if (o.get("fact") != null) ev.callOf(key, asks) else ev.openCall(&key) orelse return;
+                if (std.mem.eql(u8, side, "reply") and tellsEnd(fact.name)) call.replied = true;
                 var got: Row = undefined;
                 for (0..ev.panel.n_fields) |f| {
                     got[f] = valueAt(o, &fact, ev.panel.field(@intCast(f)));
@@ -704,26 +723,41 @@ pub const Evaluator = struct {
             }
             ev.foldCall(first orelse break);
         }
-        for (ev.folded[0..ev.n_folded]) |*k| {
-            if (k.id == id and k.computer.eql(computer)) k.request = request_gone;
+        for (ev.folded[0..ev.n_folded]) |*f| {
+            if (f.key.id == id and f.key.computer.eql(computer)) f.key.request = request_gone;
         }
         for (ev.routed[0..ev.n_routed]) |*r| {
             if (r.key.id == id and r.key.computer.eql(computer)) r.key.request = request_gone;
         }
     }
 
-    fn callOf(ev: *Evaluator, key: CallKey) *Call {
-        if (ev.openCall(&key)) |c| return c;
+    /// The call a line with a fact belongs to, opened when it is not. `asks`: the line is of what
+    /// the program asked.
+    fn callOf(ev: *Evaluator, key: CallKey, asks: bool) *Call {
+        if (ev.openCall(&key)) |c| {
+            if (!asks or !c.replied) return c;
+            ev.foldCall(c - &ev.calls[0]);
+        }
         // A call opened, or opened again, uses its routed request.
         for (ev.routed[0..ev.n_routed]) |*r| {
             if (r.key.eql(&key)) r.seen = ev.tick;
         }
-        for (ev.folded[0..ev.n_folded]) |*k| {
-            if (k.eql(&key)) {
-                ev.calls_split += 1;
-                break;
-            }
+        // The last of its key that was folded, when one was: a call that goes on after it is split
+        // from it, and one asked after its reply ended is the next of its request.
+        var before: ?bool = null;
+        var k: usize = 0;
+        while (k < ev.n_folded) : (k += 1) {
+            const f = &ev.folded[(ev.folded_next + folded_max - 1 - k) % folded_max];
+            if (!f.key.eql(&key)) continue;
+            before = f.replied;
+            break;
         }
+        const next = asks and (before orelse false);
+        if (next) {
+            for (ev.folded[0..ev.n_folded]) |*f| {
+                if (f.key.eql(&key)) f.key.request = request_gone;
+            }
+        } else if (before != null) ev.calls_split += 1;
         if (ev.n_calls == calls_open_max) {
             var oldest: usize = 0;
             for (ev.calls[0..ev.n_calls], 0..) |*c, i| {
@@ -734,6 +768,8 @@ pub const Evaluator = struct {
         const c = &ev.calls[ev.n_calls];
         ev.n_calls += 1;
         c.key = key;
+        // The rest of a reply that told its end already is followed by the next call as well.
+        c.replied = !next and (before orelse false);
         c.row = @splat(.null);
         c.hits = @splat(@splat(false));
         // The host is taken now: the connection may be forgotten among many before the call ends.
@@ -747,7 +783,7 @@ pub const Evaluator = struct {
         const c = &ev.calls[i];
         ev.fillCall(c);
         ev.offer(&c.row, &c.hits);
-        ev.folded[ev.folded_next] = c.key;
+        ev.folded[ev.folded_next] = .{ .key = c.key, .replied = c.replied };
         ev.folded_next = (ev.folded_next + 1) % folded_max;
         if (ev.n_folded < folded_max) ev.n_folded += 1;
         ev.n_calls -= 1;

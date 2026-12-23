@@ -534,3 +534,155 @@ test "every shipped rule applies to the kind its reading map gives the provider'
         }
     }
 }
+
+/// A WebSocket of a computer as the boundary reads it (`relayUpgraded`): one reader of each
+/// direction for the whole socket, each message a document, every fact under request 1.
+const Socket = struct {
+    lines: *Lines,
+    up: *rmap.Body(Lines),
+    down: *rmap.Body(Lines),
+
+    fn open(lines: *Lines, p: *const rmap.Program) !Socket {
+        const up = try gpa.create(rmap.Body(Lines));
+        errdefer gpa.destroy(up);
+        try up.init(p, .request, .messages, lines);
+        const down = try gpa.create(rmap.Body(Lines));
+        errdefer gpa.destroy(down);
+        try down.init(p, .reply, .messages, lines);
+        return .{ .lines = lines, .up = up, .down = down };
+    }
+
+    fn ask(s: *const Socket, model: []const u8) !void {
+        var buf: [512]u8 = undefined;
+        s.lines.side = .request;
+        s.up.plain(try std.fmt.bufPrint(&buf, "{{\"type\":\"response.create\",\"model\":\"{s}\",\"tools\":[{{\"type\":\"function\",\"name\":\"exec\"}}],\"input\":\"go on\"}}", .{model}));
+        s.up.endDocument();
+        try testing.expect(!s.lines.failed);
+    }
+
+    fn event(s: *const Socket, text: []const u8) !void {
+        s.lines.side = .reply;
+        s.down.plain(text);
+        s.down.endDocument();
+        try testing.expect(!s.lines.failed);
+    }
+
+    fn began(s: *const Socket, n: usize, model: []const u8) !void {
+        var buf: [512]u8 = undefined;
+        try s.event(try std.fmt.bufPrint(&buf, "{{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"{s}\",\"output\":[],\"usage\":null}}}}", .{ n, model }));
+    }
+
+    fn ended(s: *const Socket, n: usize, model: []const u8, how: []const u8, input: i64, output: i64) !void {
+        var buf: [512]u8 = undefined;
+        try s.event(try std.fmt.bufPrint(&buf, "{{\"type\":\"response.{s}\",\"response\":{{\"id\":\"resp_{d}\",\"object\":\"response\",\"status\":\"{s}\",\"model\":\"{s}\",\"output\":[],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"total_tokens\":{d}}}}}}}", .{ how, n, how, model, input, output, input + output }));
+    }
+
+    fn close(s: *const Socket) void {
+        s.up.finish();
+        s.down.finish();
+        gpa.destroy(s.up);
+        gpa.destroy(s.down);
+    }
+};
+
+/// What the panel of `spec_text` shows of `lines`.
+fn shownBy(spec_text: []const u8, lines: []const u8) ![]u8 {
+    const panel = try gpa.create(panels.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, panels.spec.scratch_min);
+    defer gpa.free(scratch);
+    try panels.parse(spec_text, scratch, panel);
+    const ev = try gpa.create(panels.Evaluator);
+    defer gpa.destroy(ev);
+    ev.init(panel);
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |l| ev.line(l);
+    ev.finish();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try ev.write(&out.writer);
+    return out.toOwnedSlice();
+}
+
+test "the calls of one WebSocket are counted one by one, each with its model, its status and its own tokens" {
+    const maps = try Maps.load();
+    defer gpa.destroy(maps);
+    var lines: Lines = .{ .id = 7 };
+    defer lines.out.deinit(gpa);
+    try lines.request("openai-responses", "api.openai.com");
+    {
+        const s = try Socket.open(&lines, maps.of("openai-responses") orelse return error.TestUnexpectedResult);
+        defer s.close();
+        try s.ask("gpt-6");
+        try s.began(1, "gpt-6-2026-10-01");
+        try s.ended(1, "gpt-6-2026-10-01", "completed", 1000, 10);
+        // Another model answers, and is stopped short.
+        try s.ask("gpt-6-mini");
+        try s.began(2, "gpt-6-mini-2026-10-01");
+        try s.ended(2, "gpt-6-mini-2026-10-01", "incomplete", 2000, 20);
+        // Input added while the reply is under way belongs to its call.
+        try s.ask("gpt-6");
+        try s.began(3, "gpt-6-2026-10-01");
+        lines.side = .request;
+        s.up.plain("{\"type\":\"response.steer\",\"input\":\"stop there\"}");
+        s.up.endDocument();
+        try s.ended(3, "gpt-6-2026-10-01", "completed", 3000, 30);
+        // The same model and the same status again: the map says neither twice.
+        try s.ask("gpt-6");
+        try s.began(4, "gpt-6-2026-10-01");
+        try s.ended(4, "gpt-6-2026-10-01", "completed", 50, 5);
+        // A call refused with an error, and one after it.
+        try s.ask("gpt-6");
+        try s.event("{\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}");
+        try s.ask("gpt-6");
+        try s.began(6, "gpt-6-2026-10-01");
+        try s.ended(6, "gpt-6-2026-10-01", "completed", 7, 1);
+    }
+    // Among more calls than are kept open, a socket's next call is not told as one split.
+    for (0..80) |i| {
+        lines.id = 100 + i;
+        try lines.request("anthropic-messages", "api.anthropic.com");
+        try lines.write("tokens.output=1");
+    }
+    lines.id = 7;
+    lines.side = .request;
+    try lines.write("model_asked=gpt-6");
+    lines.side = .reply;
+    for ([_][]const u8{ "model_answered=gpt-6-2026-10-01", "stop=completed", "tokens.input=100" }) |fact| try lines.write(fact);
+    const got = try shownBy(registry.shippedFile("openai", "responses-traffic.json").?, lines.out.items);
+    defer gpa.free(got);
+    errdefer std.debug.print("{s}\n", .{got});
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, got, .{});
+    defer parsed.deinit();
+    const v = parsed.value;
+    try testing.expectEqual(@as(i64, 7), itemOf(v, "totals", "calls").?.integer);
+    try testing.expectEqual(@as(i64, 6157), itemOf(v, "totals", "input").?.integer);
+    try testing.expectEqual(@as(i64, 66), itemOf(v, "totals", "output").?.integer);
+    try testing.expectEqual(@as(i64, 0), v.object.get("calls_split").?.integer);
+    for (v.object.get("widgets").?.array.items) |w| {
+        const id = w.object.get("id").?.string;
+        const rows = (w.object.get("rows") orelse continue).array.items;
+        if (std.mem.eql(u8, id, "models")) {
+            // Calls of each model; the refused one was answered by none.
+            const want = [_]struct { ?[]const u8, i64 }{ .{ "gpt-6-2026-10-01", 5 }, .{ "gpt-6-mini-2026-10-01", 1 }, .{ null, 1 } };
+            try testing.expectEqual(want.len, rows.len);
+            for (want) |x| {
+                for (rows) |r| {
+                    const same = switch (r.array.items[0]) {
+                        .string => |m| if (x[0]) |name| std.mem.eql(u8, m, name) else false,
+                        .null => x[0] == null,
+                        else => false,
+                    };
+                    if (same) break try testing.expectEqual(x[1], r.array.items[1].integer);
+                } else return error.ModelNotShown;
+            }
+        } else if (std.mem.eql(u8, id, "recent")) {
+            const statuses = [_]?[]const u8{ "completed", "incomplete", "completed", "completed", null, "completed", "completed" };
+            try testing.expectEqual(statuses.len, rows.len);
+            for (statuses, rows) |status, r| switch (r.array.items[3]) {
+                .string => |t| try testing.expectEqualStrings(status orelse "", t),
+                else => try testing.expectEqual(@as(?[]const u8, null), status),
+            };
+        }
+    }
+}
