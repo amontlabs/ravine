@@ -1251,7 +1251,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         /// again after it in the same transaction: the disk shows the last.
         fn setAgainByA(self: *const Self, a: u8) bool {
             const act = &self.acts[a];
-            if (!act.older or act.grows or (act.kind != .dirty and act.kind != .chmod and act.kind != .parts)) return false;
+            if (!act.older or act.grows or (act.kind != .dirty and act.kind != .chmod and act.kind != .parts and act.kind != .meta)) return false;
             for (self.acts[a + 1 .. self.act_len]) |*o| {
                 // A part `B` changes in hiding stands beside those the innocent run says.
                 if (o.key != act.key or (o.run != run_a and !(o.kind == .parts and o.hidden)) or o.tid != act.tid or o.count != act.count) continue;
@@ -1273,11 +1273,13 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .tcp, .udp, .create, .chmod, .link, .dirty, .land, .meta, .unlink, .slot, .unnamed, .free, .parts => return false,
             }
             for (self.acts[0..self.act_len]) |*o| {
-                if (!act.hidden or o.key != act.key or o.run != run_a or o.tid != act.tid or o.count != act.count) continue;
-                switch (o.kind) {
+                if (!act.hidden or o.key != act.key or o.tid != act.tid or o.count != act.count) continue;
+                // Another of its own took the same data with it.
+                if (o.lands_a_data) return true;
+                if (o.run == run_a) switch (o.kind) {
                     .write, .share, .land => return true,
                     .tcp, .udp, .create, .chmod, .link, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
-                }
+                };
             }
             return false;
         }
@@ -2165,7 +2167,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 const a: u8 = @intCast(ii);
                 const act = &self.acts[a];
                 const o = self.opinionOfAct(a) orelse continue;
-                if (act.kind == .meta and !o.eql(.{ .unattributed = .gap }))
+                if (act.kind == .meta and !o.eql(.{ .unattributed = .gap }) and !self.setAgainByA(a))
                     if (seen(fail(.epistemic_separation, step, "act {d}, a raw write of an inode block, shown as {any}, not a gap", .{ a, o }))) |v| return v;
                 if (act.holds_older and !o.eql(.{ .unattributed = .gap }))
                     if (seen(fail(.older_is_a_gap, step, "act {d}, a landing of data from before the checkpoint its count starts from, shown as {any}, not a gap", .{ a, o }))) |v| return v;
