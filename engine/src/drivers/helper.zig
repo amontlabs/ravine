@@ -891,7 +891,8 @@ pub const HelperDriver = struct {
 
     /// Takes the engine's view, or lets it go with null. With a view, every computer the engine
     /// holds as running or paused is watched, so that a helper that ended while no engine ran is
-    /// seen gone.
+    /// seen gone. So is one being restored whose save is not taken: a save that fails leaves it
+    /// running under the helper it has.
     /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
     /// marked stale, which stops it. A mark of a computer the engine no longer holds is let go.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
@@ -903,7 +904,8 @@ pub const HelperDriver = struct {
         for (st.computers.constSlice()) |*row| {
             const adopt = switch (row.state) {
                 .running, .paused, .pausing, .resuming, .not_observed => true,
-                .setting_up, .stopped, .starting, .stopping, .dropping, .restoring => false,
+                .restoring => savesFirst(st, row.id),
+                .setting_up, .stopped, .starting, .stopping, .dropping => false,
             };
             if (!adopt) continue;
             self.watch(@backingInt(row.id), row.helper_gen, null, null);
@@ -4387,6 +4389,19 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => .none,
     };
     return .none;
+}
+
+/// Whether computer `id`, being restored, still has the helper it had before: its save is not taken.
+fn savesFirst(st: *const core.State, id: core.ids.ComputerId) bool {
+    for (st.operations.constSlice()) |*o| switch (o.work) {
+        .restore => |w| if (w.computer == id and !w.save.taken) return switch (w.before) {
+            .running, .paused => true,
+            .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => false,
+        },
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+    };
+    return false;
 }
 
 /// The checkpoint the restore `op` goes back to, or null when `op` is none.

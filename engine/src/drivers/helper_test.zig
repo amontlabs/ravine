@@ -5588,3 +5588,39 @@ test "a secret being attached when a start or a restore is asked is in the compu
         try testing.expectEqual(handed, f.asked(.attach_secret));
     }
 }
+
+test "a computer whose restore had not taken its save as the engine started again is watched, and one whose save was taken is not" {
+    for ([_]bool{ false, true }) |taken| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        var l = try b.leaseOf(1);
+        l.generation = 3;
+        l.run = true;
+        var dir_buf: sys.PathBuf = undefined;
+        try lease_mod.write(try computerDir(&dir_buf, b.tmp.path(), 1), &l);
+        b.sink.setLive(&.{cid(1)});
+        const row = b.computerRow(0);
+        row.helper_gen = 3;
+        row.state = .restoring;
+        try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = taken }, .helper_gen = 3 } });
+        // The engine that starts takes back the helpers of the computers it holds.
+        b.driver.driver().setView(b.world.view());
+        try testing.expectEqual(!taken, b.driver.watching(1) != null);
+        if (taken) continue;
+        // The save is asked again and fails, so the computer runs on; then it powers off.
+        f.checkpoint_reply = .{ .err = .{ .code = .failed } };
+        try testing.expectEqual(failed, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(5), .label = null, .trigger = .before_restore } }));
+        row.state = .running;
+        f.goDown();
+        try waitSeen(b.sink, &b.seen, struct {
+            fn gone(s: *const Seen) bool {
+                return s.exited(1, 3);
+            }
+        }.gone);
+    }
+}
