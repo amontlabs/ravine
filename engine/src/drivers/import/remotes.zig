@@ -341,7 +341,14 @@ pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOf
                 const cut = try withoutUserinfo(gpa, &scratch, v, if (isProxyEntry(section, e.key)) .proxy else .value);
                 var changed = cut > 0;
                 result.credentials_removed +|= cut;
-                var current: []const u8 = scratch.items;
+                var key_scratch: std.ArrayList(u8) = .empty;
+                defer key_scratch.deinit(gpa);
+                const keys_cut = try free_text.stripKeys(gpa, &key_scratch, scratch.items);
+                if (keys_cut > 0) {
+                    changed = true;
+                    result.credentials_removed +|= keys_cut;
+                }
+                var current: []const u8 = if (keys_cut > 0) key_scratch.items else scratch.items;
                 var https: ?[]u8 = null;
                 defer if (https) |h| gpa.free(h);
                 const is_url = std.ascii.eqlIgnoreCase(e.key, "url") or std.ascii.eqlIgnoreCase(e.key, "pushurl");
@@ -475,13 +482,9 @@ fn sectionOf(name: []const u8) []const u8 {
 /// Whether the entry `key` under the header `name` is a credential as a whole: removed, never
 /// rewritten.
 fn isCredentialEntry(name: []const u8, key: []const u8) bool {
-    for ([_][]const u8{ "token", "password", "pass", "secret" }) |secret| {
-        if (std.ascii.eqlIgnoreCase(key, secret)) return true;
-    }
+    if (free_text.isSecretName(key)) return true;
     const section = sectionOf(name);
     if (std.ascii.eqlIgnoreCase(section, "credential")) return true;
-    if (std.ascii.eqlIgnoreCase(section, "http")) return std.ascii.eqlIgnoreCase(key, "extraheader");
-    if (std.ascii.eqlIgnoreCase(section, "sendemail")) return std.ascii.eqlIgnoreCase(key, "smtppass");
     return false;
 }
 
@@ -775,6 +778,8 @@ test "a key named as a secret goes from any section, and so do the credentials o
         .{ .in = "[remote \"o\"]\n\turl = git@h:a/b # was https://S1@h/a\n", .out = "[remote \"o\"]\n\turl = https://h/a/b\n", .removed = 1, .https = true },
         // A quote that never ends, and a header that does.
         .{ .in = "[a]\n\tpassword = \"S1\n[b\ntoken = S2\\q\n[c] secret = \"S3\n", .out = "[a]\n\tpassword =\n[b\ntoken =\n[c] secret =\n", .removed = 3 },
+        // Compound secret key names and known key shapes inside ordinary values (such as aliases).
+        .{ .in = "[hub]\n\toauthtoken = S1\n[github]\n\toauth-token = S2\n[gitlab]\n\taccesstoken = S3\n[bitbucket]\n\tapppassword = S4\n[x]\n\tapikey = sk-ant-api03-0123456789abcdefghij\n\tauthToken = ghp_0123456789abcdefghij\n[alias]\n\tci = \"!curl -H \\\"Authorization: Bearer ghp_0123456789abcdefghij\\\" https://api.example\"\n", .out = "[hub]\n[github]\n[gitlab]\n[bitbucket]\n[x]\n[alias]\n\tci = \"!curl -H \\\"Authorization: Bearer \\\" https://api.example\"\n", .removed = 7 },
     };
     for (cases) |cs| {
         errdefer std.debug.print("config: {s}\n", .{cs.in});

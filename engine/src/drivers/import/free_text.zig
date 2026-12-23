@@ -59,12 +59,30 @@ pub fn strip(gpa: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8, 
     return removed;
 }
 
+/// Appends `text` to `out` with every key of a known program removed, and gives how many were.
+pub fn stripKeys(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!u16 {
+    var removed: u16 = 0;
+    var kept: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (keyEnd(text, i)) |end| {
+            try out.appendSlice(gpa, text[kept..i]);
+            kept = end;
+            i = end;
+            removed +|= 1;
+        } else i += 1;
+    }
+    try out.appendSlice(gpa, text[kept..]);
+    return removed;
+}
+
 /// How the keys of known programs start.
 const key_starts = [_][]const u8{
-    "ghp_",   "gho_",   "ghu_",  "ghs_",     "ghr_",     "github_pat_", "glpat-",   "gldt-",    "glrt-",
-    "glptt-", "gloas-", "xoxb-", "xoxp-",    "xoxa-",    "xapp-",       "pypi-",    "npm_",     "dckr_pat_",
-    "sk-",    "ya29.",  "AIza",  "sk_live_", "rk_live_", "dop_v1_",     "lin_api_", "GOCSPX-",  "hf_",
-    "AKIA",   "ASIA",   "ATATT", "sk_test_", "rk_test_", "dckr_oat_",   "ATCTT",    "atlasv1.", "shpat_",
+    "ghp_",     "gho_",     "ghu_",        "ghs_",      "ghr_",  "github_pat_", "glpat-",   "gldt-",    "glrt-",
+    "glptt-",   "gloas-",   "xoxb-",       "xoxp-",     "xoxa-", "xapp-",       "pypi-",    "npm_",     "dckr_pat_",
+    "sk-ant-",  "sk-proj-", "sk-svcacct-", "sk-admin-", "ya29.", "AIza",        "sk_live_", "rk_live_", "dop_v1_",
+    "lin_api_", "GOCSPX-",  "hf_",         "AKIA",      "ASIA",  "ATATT",       "sk_test_", "rk_test_", "dckr_oat_",
+    "ATCTT",    "atlasv1.", "shpat_",
 };
 
 /// The fewest characters of a key after its start. One of them at least is a digit: names have none.
@@ -79,6 +97,15 @@ fn keyEnd(text: []const u8, i: usize) ?usize {
         var end = from;
         while (end < text.len and (isNameChar(text[end]) or text[end] == '.')) end += 1;
         if (end - from >= key_min and std.mem.indexOfAny(u8, text[from..end], "0123456789") != null) return end;
+    }
+    // Legacy OpenAI keys (`sk-<alphanumeric>`) carry no hyphens, so branch names such as
+    // `sk-refactor-2024-auth-module` stay untouched.
+    if (std.mem.startsWith(u8, text[i..], "sk-")) {
+        const from = i + 3;
+        var end = from;
+        while (end < text.len and std.ascii.isAlphanumeric(text[end])) end += 1;
+        if (end - from >= 20 and (end == text.len or !isNameChar(text[end])) and
+            std.mem.indexOfAny(u8, text[from..end], "0123456789") != null) return end;
     }
     return null;
 }
@@ -133,8 +160,8 @@ fn isNameChar(ch: u8) bool {
 }
 
 /// Whether a value of `name` is a secret: `token`, `GITHUB_TOKEN`, `accessToken`, `smtpPass`.
-fn isSecretName(name: []const u8) bool {
-    for ([_][]const u8{ "token", "password", "passwd", "secret", "_pass", "-pass", "smtppass", "extraheader" }) |end| {
+pub fn isSecretName(name: []const u8) bool {
+    for ([_][]const u8{ "token", "password", "passwd", "secret", "_pass", "-pass", "smtppass", "extraheader", "apikey", "api_key", "api-key" }) |end| {
         if (std.ascii.endsWithIgnoreCase(name, end)) return true;
     }
     // `compass` ends as `pass` does.
@@ -175,4 +202,24 @@ test "random text loses what is planted in it, and no text without a secret chan
         try testing.expectEqualStrings(want.items, got.text);
         try testing.expectEqual(removed, got.removed);
     }
+}
+
+test "a branch name starting with sk- stays in a reflog while real sk- keys are stripped" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const branch_line = "0000 1111 me <m@e> 1700000000 +0000\tcheckout: moving from main to sk-refactor-2024-auth-module\n";
+    const kept = try stripAll(gpa, branch_line, .log);
+    defer gpa.free(kept.text);
+    try testing.expectEqualStrings(branch_line, kept.text);
+    try testing.expectEqual(@as(u16, 0), kept.removed);
+
+    const legacy = try stripAll(gpa, "commit: key sk-AbCdEf0123456789GhIjKlMnOp done\n", .log);
+    defer gpa.free(legacy.text);
+    try testing.expectEqualStrings("commit: key  done\n", legacy.text);
+    try testing.expectEqual(@as(u16, 1), legacy.removed);
+
+    const prefixed = try stripAll(gpa, "commit: key sk-ant-api03-AbCdEf0123456789GhIj done\n", .log);
+    defer gpa.free(prefixed.text);
+    try testing.expectEqualStrings("commit: key  done\n", prefixed.text);
+    try testing.expectEqual(@as(u16, 1), prefixed.removed);
 }
