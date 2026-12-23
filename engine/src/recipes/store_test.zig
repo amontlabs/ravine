@@ -631,3 +631,152 @@ test "what a lock cannot hold is refused when it is registered, never found dama
     try testing.expectError(error.BadLock, registry.register(gpa, "big", src.written(), &resolved, &diag));
     try testing.expectError(error.NotFound, registry.load(gpa, "big"));
 }
+
+const cache = data_dir ++ "/recipes/cache";
+
+/// Where the disk of recipe `source` kept for `arch` is.
+fn keptPath(buf: *sys.PathBuf, source: []const u8, arch: @FieldType(store.CacheKey, "arch"), leaf: []const u8) ![:0]const u8 {
+    const key: store.CacheKey = .{ .arch = arch, .content_hash = try hashOf(source) };
+    return store.cachePath(buf, data_dir, &key, leaf);
+}
+
+/// Keeps what a build leaves for recipe `source` on `arch`: its disk, what it was built from, its
+/// log and the lock builds take in turn.
+fn keepDisk(sim: *SimSys, source: []const u8, arch: @FieldType(store.CacheKey, "arch")) !void {
+    sim.mkdirDurable(data_dir ++ "/recipes");
+    sim.mkdirDurable(cache);
+    var buf: sys.PathBuf = undefined;
+    sim.mkdirDurable(try keptPath(&buf, source, arch, ""));
+    for ([_][]const u8{ store.disk_file, store.meta_file, "build.log", store.build_lock_file }) |leaf| {
+        sim.writeDurable(try keptPath(&buf, source, arch, leaf), "kept");
+    }
+}
+
+fn isKept(s: *const sys.Sys, source: []const u8, arch: @FieldType(store.CacheKey, "arch")) !bool {
+    var buf: sys.PathBuf = undefined;
+    _ = s.stat(try keptPath(&buf, source, arch, store.disk_file)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+test "the disks built for a recipe go once no registered recipe has them, and no other does" {
+    var sim = newSim(31);
+    defer sim.deinit();
+    const s = sim.ops();
+    const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "dev", v1, r1, &diag);
+    _ = try registry.register(gpa, "same", v1, r1, &diag);
+    _ = try registry.register(gpa, "other", v2, r2, &diag);
+    try keepDisk(&sim, v1, .arm64);
+    try keepDisk(&sim, v1, .x86_64);
+    try keepDisk(&sim, v2, .arm64);
+    // What Ravine did not name there is not its to remove.
+    sim.mkdirDurable(cache ++ "/arm64-notes");
+    sim.writeDurable(cache ++ "/arm64-notes/disk.raw", "mine");
+    sim.writeDurable(cache ++ "/README", "mine");
+
+    // Another recipe takes the name, and the one it had is registered under a second name.
+    _ = try registry.register(gpa, "dev", v3, r3, &diag);
+    try testing.expect(try isKept(&s, v1, .arm64));
+    try testing.expect(try isKept(&s, v1, .x86_64));
+    try registry.remove(gpa, "same");
+    try testing.expect(!try isKept(&s, v1, .arm64));
+    try testing.expect(!try isKept(&s, v1, .x86_64));
+    var buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, s.stat(try keptPath(&buf, v1, .arm64, store.meta_file)));
+    try testing.expect(try isKept(&s, v2, .arm64));
+
+    // A new version of a recipe leaves the disk of the one before to nobody, as an update does.
+    _ = try registry.register(gpa, "other", v1, r1, &diag);
+    try testing.expect(!try isKept(&s, v2, .arm64));
+    _ = try s.stat(cache ++ "/arm64-notes/disk.raw");
+    _ = try s.stat(cache ++ "/README");
+    try sim.expectNoLeaks();
+}
+
+test "a disk that is being built or copied is left alone until it is not" {
+    var sim = newSim(32);
+    defer sim.deinit();
+    const s = sim.ops();
+    const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "dev", v1, r1, &diag);
+    _ = try registry.register(gpa, "other", v2, r2, &diag);
+    try keepDisk(&sim, v1, .arm64);
+    var buf: sys.PathBuf = undefined;
+    var building = try store.FileLock.acquire(&s, try keptPath(&buf, v1, .arm64, store.build_lock_file), 0, 1, null);
+    try registry.remove(gpa, "dev");
+    try testing.expect(try isKept(&s, v1, .arm64));
+    building.release();
+    try registry.remove(gpa, "other");
+    try testing.expect(!try isKept(&s, v1, .arm64));
+    // The lock stays where it was: a build that waited for it and one that comes later take the same one.
+    _ = try s.stat(try keptPath(&buf, v1, .arm64, store.build_lock_file));
+    try sim.expectNoLeaks();
+}
+
+test "no disk goes while a registered recipe does not say which is its own" {
+    var sim = newSim(33);
+    defer sim.deinit();
+    const s = sim.ops();
+    const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "dev", v2, r2, &diag);
+    _ = try registry.register(gpa, "other", v3, r3, &diag);
+    try keepDisk(&sim, v1, .arm64);
+    try keepDisk(&sim, v2, .arm64);
+    placeOlder(&sim, fixtures.older_recipe, fixtures.older_lock);
+    try registry.remove(gpa, "other");
+    try testing.expect(try isKept(&s, v1, .arm64));
+    try testing.expect(try isKept(&s, v2, .arm64));
+    sim.writeDurable(defs ++ "/dev/lock.json", "damaged");
+    _ = try registry.register(gpa, "other", v3, r3, &diag);
+    try testing.expect(try isKept(&s, v1, .arm64));
+    try testing.expect(try isKept(&s, v2, .arm64));
+    try sim.expectNoLeaks();
+}
+
+test "a clean-up of unused disks stopped at any call leaves every recipe its disk, and the next one ends it" {
+    const calls: u64 = blk: {
+        var sim = newSim(1);
+        defer sim.deinit();
+        const s = sim.ops();
+        const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+        var diag: toml.Diagnostic = .{};
+        _ = try registry.register(gpa, "dev", v1, r1, &diag);
+        _ = try registry.register(gpa, "other", v2, r2, &diag);
+        try keepDisk(&sim, v1, .arm64);
+        try keepDisk(&sim, v2, .arm64);
+        const before = sim.calls;
+        try registry.remove(gpa, "dev");
+        break :blk sim.calls - before;
+    };
+    for (stops, 0..) |effect, effect_index| {
+        var k: u64 = 1;
+        while (k <= calls) : (k += 1) {
+            var sim = newSim(41000 + 1000 * effect_index + k);
+            defer sim.deinit();
+            const s = sim.ops();
+            const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+            var diag: toml.Diagnostic = .{};
+            _ = try registry.register(gpa, "dev", v1, r1, &diag);
+            _ = try registry.register(gpa, "other", v2, r2, &diag);
+            try keepDisk(&sim, v1, .arm64);
+            try keepDisk(&sim, v2, .arm64);
+            errdefer std.debug.print("{t} at call {d} of {d}\n", .{ effect, k, calls });
+            sim.fault = .{ .at = sim.calls + k, .effect = effect };
+            _ = registry.remove(gpa, "dev") catch {};
+            sim.restart();
+            const held = try heldBy(&registry, v1, v2);
+            if (held == .first) try testing.expect(try isKept(&s, v1, .arm64));
+            try testing.expect(try isKept(&s, v2, .arm64));
+            if (held == .first) try registry.remove(gpa, "dev") else _ = try registry.register(gpa, "third", v3, r3, &diag);
+            try testing.expect(!try isKept(&s, v1, .arm64));
+            try testing.expect(try isKept(&s, v2, .arm64));
+            try sim.expectNoLeaks();
+        }
+    }
+}

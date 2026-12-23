@@ -312,6 +312,67 @@ pub const Registry = struct {
             // The folder that was in place is now at the new name: it goes.
             .swapped => removeDefinition(s, new_dir),
         }
+        // The disks built from it, and those a removal that was stopped left.
+        r.removeUnusedDisks(gpa);
+    }
+
+    /// Removes the disks kept for no registered recipe: gigabytes each, which nothing would ever copy
+    /// again. A computer made from one has a copy of its own. The caller holds the registry's lock,
+    /// so no recipe comes or goes meanwhile, and what it registered or removed is on the drive.
+    ///
+    /// One a build or a copy is at stays, and so does each while a registered recipe cannot be read,
+    /// for it may be that recipe's: the next recipe registered or removed looks again. So does whatever a
+    /// failure left.
+    fn removeUnusedDisks(r: *const Registry, gpa: std.mem.Allocator) void {
+        const s = r.s;
+        var cache_buf: sys.PathBuf = undefined;
+        const cache = sys.pathZ(&cache_buf, "{s}/recipes/cache", .{r.data_dir}) catch return;
+        const kept = s.listDir(gpa, cache) catch return;
+        defer sys.freeNames(gpa, kept);
+        if (kept.len == 0) return;
+        const names = r.list(gpa) catch return;
+        defer sys.freeNames(gpa, names);
+        const used = gpa.alloc([nix.hash_hex_len]u8, names.len) catch return;
+        defer gpa.free(used);
+        var defs_buf: sys.PathBuf = undefined;
+        const definitions = r.definitionsDir(&defs_buf) catch return;
+        for (names, used) |name, *hash| {
+            var loaded = r.loadPair(gpa, definitions, name) catch return;
+            defer loaded.deinit(gpa);
+            hash.* = loaded.content_hash;
+        }
+        for (kept) |entry| {
+            const key = keyOf(entry) orelse continue;
+            for (used) |*hash| {
+                if (std.mem.eql(u8, hash, &key.content_hash)) break;
+            } else r.removeDisk(gpa, &key);
+        }
+    }
+
+    /// Removes the disk kept for `key` with all that was built with it, unless a build or a copy has its
+    /// lock. The folder and the lock stay, and take no room: whoever waits for the lock and whoever comes
+    /// later take the same one, and find a disk that was never built.
+    fn removeDisk(r: *const Registry, gpa: std.mem.Allocator, key: *const CacheKey) void {
+        const s = r.s;
+        var buf: sys.PathBuf = undefined;
+        const lock = cachePath(&buf, r.data_dir, key, build_lock_file) catch return;
+        var held = FileLock.acquire(s, lock, 0, 1, null) catch return;
+        defer held.release();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = cachePath(&dir_buf, r.data_dir, key, "") catch return;
+        const names = s.listDir(gpa, dir) catch return;
+        defer sys.freeNames(gpa, names);
+        for (names) |name| {
+            if (std.mem.eql(u8, name, build_lock_file)) continue;
+            const path = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch continue;
+            s.unlink(path) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        }
+        s.flushDir(dir) catch |err| switch (err) {
+            // What comes back after a power cut goes the next time.
+            error.WriteFailed => {},
+        };
     }
 
     /// Removes a recipe's folder and the two files it holds. A failure leaves a folder the
@@ -408,8 +469,8 @@ pub const Registry = struct {
         return sys.pathZ(buf, "{s}/recipes/definitions/{s}/{s}", .{ r.data_dir, name, recipe_file }) catch return error.IoFailed;
     }
 
-    /// Removes the recipe registered under `name`. The disks built from it stay: a computer
-    /// made from one keeps running, and the same recipe registered again finds its disk.
+    /// Removes the recipe registered under `name`, and the disks built from it that no other
+    /// registered recipe has. A computer made from one keeps running, on a copy of its own.
     pub fn remove(r: *const Registry, gpa: std.mem.Allocator, name: []const u8) RemoveError!void {
         if (!validName(name)) return error.BadName;
         const s = r.s;
@@ -438,6 +499,7 @@ pub const Registry = struct {
         s.rename(final_dir, gone_dir) catch return error.IoFailed;
         s.flushDir(definitions) catch return error.IoFailed;
         removeDefinition(s, gone_dir);
+        r.removeUnusedDisks(gpa);
     }
 
     fn mustBeThere(s: *const Sys, dir: [:0]const u8) error{ NotFound, IoFailed }!void {
@@ -490,6 +552,16 @@ pub const CacheKey = struct {
     arch: Arch,
     content_hash: [nix.hash_hex_len]u8,
 };
+
+/// What the folder `name` of the cache is kept for; null for a name `cachePath` does not make.
+fn keyOf(name: []const u8) ?CacheKey {
+    const dash = std.mem.indexOfScalar(u8, name, '-') orelse return null;
+    const hash = name[dash + 1 ..];
+    if (!catalog.validSha256(hash)) return null;
+    var key: CacheKey = .{ .arch = Arch.parse(name[0..dash]) orelse return null, .content_hash = undefined };
+    @memcpy(&key.content_hash, hash);
+    return key;
+}
 
 /// `{data}/recipes/cache/<arch>-<hash>`, and `leaf` under it when it is not empty.
 pub fn cachePath(buf: *sys.PathBuf, data_dir: []const u8, key: *const CacheKey, leaf: []const u8) error{NameTooLong}![:0]const u8 {
