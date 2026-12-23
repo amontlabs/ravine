@@ -515,7 +515,7 @@ const Walk = struct {
                 if (len == 0 or lblk < self.next_lblk) return error.Extent;
                 if (!self.geo.within(pblk, len)) return error.Extent;
                 if (self.n == self.out.len) return error.Extent;
-                self.out[self.n] = .{ .lblk = lblk, .pblk = pblk, .len = len };
+                self.out[self.n] = .{ .lblk = lblk, .pblk = pblk, .len = len, .written = raw <= 32768 };
                 self.n += 1;
                 self.next_lblk = @as(u64, lblk) + len;
             } else {
