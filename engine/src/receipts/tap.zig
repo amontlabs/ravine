@@ -35,6 +35,9 @@ const receipts = @import("export.zig");
 
 const Line = receipts.Line;
 
+/// The field of an engine's line that says it was written again, in place of one the record lost.
+pub const written_again = "written_again";
+
 /// A source of the helper's.
 pub const Which = enum {
     boundary,

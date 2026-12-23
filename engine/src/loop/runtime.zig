@@ -2003,3 +2003,54 @@ fn startsAfterRenewals(times: usize) !void {
 test "the engine starts however many values were deleted before" {
     for ([_]usize{ core.limits.secrets - 1, core.limits.secrets, core.limits.secrets + 1, 3 * core.limits.secrets }) |times| try startsAfterRenewals(times);
 }
+
+test "a checkpoint written again after a record was mended keeps the time it was taken at" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    var times: [3]i64 = undefined;
+    for (&times) |*t| {
+        c.sim.advance(3_600_000_000_000);
+        _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        try c.drive();
+        t.* = c.sim.wall_ns;
+    }
+    c.sim.advance(600_000_000_000);
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}", .{c.rt.recording.existingScope(@backingInt(main)).?.dirZ()});
+    c.rt.close(.clean);
+    // One line before the first checkpoint's does not read any more.
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/000001.ravinerec", .{dir});
+    const bytes = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+    defer testing.allocator.free(bytes);
+    var frames: recorder.segment.Frames = .{ .bytes = bytes };
+    var before = frames.next().line.bytes;
+    while (true) {
+        const at = frames.next().line.bytes;
+        if (std.mem.indexOf(u8, at, "\"kind\":\"computer_checkpoint\"") != null) break;
+        before = at;
+    }
+    @constCast(before)[before.len / 2] ^= 1;
+    c.sim.writeDurable(path, bytes);
+
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &c.ops, dir, @backingInt(main), .{}, &out);
+    var it = std.mem.tokenizeScalar(u8, out.items, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"kind\":\"computer_checkpoint\"") == null) continue;
+        var time_buf: [30]u8 = undefined;
+        const taken = io.json.rfc3339(&time_buf, times[n]);
+        const at = std.mem.indexOf(u8, line, "\"time\":\"").? + 8;
+        try testing.expectEqualStrings(taken, line[at..][0..30]);
+        n += 1;
+    }
+    try testing.expectEqual(times.len, n);
+}

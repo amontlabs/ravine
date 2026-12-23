@@ -451,6 +451,8 @@ pub const Recording = struct {
             const holds_lines = if (scope) |s| s.last_engine_event != 0 or s.mended_last else false;
             if (!holds_lines and !ringHoldsAdded(state, c.id)) return error.RecordLinesLost;
         }
+        var again: WrittenAgain = try .init(self, state.ring.oldest());
+        defer again.deinit(self.gpa);
         var seq = state.ring.oldest();
         // An input's events are written together: start at the first event of an input.
         while (seq <= state.ring.last) {
@@ -459,7 +461,9 @@ pub const Recording = struct {
                 const r = state.ring.get(end) orelse break;
                 if (r.ends_input) break;
             }
-            try self.recordInput(state, .{ .first = seq, .last = end }, true, wall_ns);
+            // `wall_ns` is the time of the last input.
+            again.last_input = end == state.ring.last;
+            try self.recordInput(state, .{ .first = seq, .last = end }, &again, wall_ns);
             seq = end + 1;
         }
         // A line written before the memory ran out is in no input's hands any more. A record the
@@ -473,15 +477,92 @@ pub const Recording = struct {
     /// Writes the events one input put out, at the wall time its slot of the log holds, and
     /// makes them durable.
     pub fn record(self: *Recording, state: *const core.State, range: core.EventRange, wall_ns: i64) (WriteError || OpenError)!void {
-        try self.recordInput(state, range, false, wall_ns);
+        try self.recordInput(state, range, null, wall_ns);
     }
+
+    /// What a start writes again of the events the ring holds.
+    const WrittenAgain = struct {
+        /// The records whose lines were lost, and not only those of the last input before a stop.
+        mended: std.ArrayList(*const recorder.Scope) = .empty,
+        /// The time of each event from `first` on, from a line some record still holds of it: an event
+        /// does not say when it was. Null where every line of it is lost; empty when none was.
+        times: []?i64 = &.{},
+        first: u64,
+        last_input: bool = false,
+
+        fn init(rec: *const Recording, first: u64) error{OutOfMemory}!WrittenAgain {
+            var w: WrittenAgain = .{ .first = first };
+            errdefer w.deinit(rec.gpa);
+            if (rec.engine_scope.mended_last) try w.mended.append(rec.gpa, &rec.engine_scope);
+            for (rec.computers.values()) |s| if (s.mended_last) try w.mended.append(rec.gpa, s);
+            if (w.mended.items.len == 0) return w;
+            w.times = try rec.gpa.alloc(?i64, limits.events);
+            @memset(w.times, null);
+            var arena: std.heap.ArenaAllocator = .init(rec.gpa);
+            defer arena.deinit();
+            try w.read(rec.gpa, &arena, &rec.engine_scope);
+            // The engine's own record holds every event, but for those it lost itself.
+            if (rec.engine_scope.mended_last) for (rec.computers.values()) |s| try w.read(rec.gpa, &arena, s);
+            return w;
+        }
+
+        fn deinit(w: *WrittenAgain, gpa: std.mem.Allocator) void {
+            w.mended.deinit(gpa);
+            gpa.free(w.times);
+        }
+
+        const Reader = struct { w: *WrittenAgain, arena: *std.heap.ArenaAllocator };
+
+        fn read(w: *WrittenAgain, gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator, scope: *const recorder.Scope) error{OutOfMemory}!void {
+            const reader: Reader = .{ .w = w, .arena = arena };
+            scope.walk(gpa, 1, .{}, &reader, note) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The times read so far are those of their events, and no other is guessed.
+                error.Damaged, error.VersionUnsupported, error.ReadFailed, error.NameTooLong => {},
+            };
+        }
+
+        fn note(r: *const Reader, line: *const recorder.Line) recorder.QueryError!bool {
+            _ = r.arena.reset(.retain_capacity);
+            const head = try recorder.segment.parseLineHead(r.arena.allocator(), line.bytes);
+            const seq = head.source.engine_event orelse return true;
+            if (seq >= r.w.first and seq - r.w.first < r.w.times.len) r.w.times[@intCast(seq - r.w.first)] = line.time_ns;
+            return true;
+        }
+
+        fn isMended(w: *const WrittenAgain, scope: *const recorder.Scope) bool {
+            return std.mem.indexOfScalar(*const recorder.Scope, w.mended.items, scope) != null;
+        }
+
+        /// When event `seq` was, when that is known.
+        fn timeOf(w: *const WrittenAgain, seq: u64) ?i64 {
+            return if (w.times.len == 0) null else w.times[@intCast(seq - w.first)];
+        }
+    };
+
+    /// When a line says its event was, and whether it says that it was written again.
+    const Said = struct {
+        wall_ns: i64,
+        /// The record lost the event's line, and this one is written in its place.
+        again: bool = false,
+        /// No line says when the event was: `wall_ns` is when the line was written again.
+        untimed: bool = false,
+
+        fn of(again: ?*const WrittenAgain, scope: *const recorder.Scope, seq: u64, wall_ns: i64) Said {
+            const w = again orelse return .{ .wall_ns = wall_ns };
+            const known = if (w.last_input) wall_ns else w.timeOf(seq);
+            const mended = w.isMended(scope);
+            return .{ .wall_ns = known orelse wall_ns, .again = mended, .untimed = mended and known == null };
+        }
+    };
 
     /// The number of the last engine event `scope` holds, 0 when it holds none.
     pub fn lastEngineEvent(scope: *const recorder.Scope) u64 {
         return scope.last_engine_event;
     }
 
-    fn recordInput(self: *Recording, state: *const core.State, range: core.EventRange, catching_up: bool, wall_ns: i64) (WriteError || OpenError)!void {
+    fn recordInput(self: *Recording, state: *const core.State, range: core.EventRange, again: ?*const WrittenAgain, wall_ns: i64) (WriteError || OpenError)!void {
+        const catching_up = again != null;
         const first = range.first;
         const last = range.last;
         self.tick += 1;
@@ -530,12 +611,12 @@ pub const Recording = struct {
                         },
                         .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => &.{},
                     };
-                    try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
+                    try self.writeEvent(scope, .of(again, scope, seq, wall_ns), seq, event, cutoffs);
                     try addTouched(&touched, scope);
                 }
             }
             if (!catching_up or self.engine_scope.last_engine_event < seq) {
-                try self.writeEvent(&self.engine_scope, wall_ns, seq, event);
+                try self.writeEvent(&self.engine_scope, .of(again, &self.engine_scope, seq, wall_ns), seq, event, &.{});
                 try addTouched(&touched, &self.engine_scope);
             }
             switch (event.*) {
@@ -680,18 +761,23 @@ pub const Recording = struct {
         try written(scope.commit());
     }
 
-    fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {
-        return self.writeEventCut(scope, wall_ns, seq, event, &.{});
-    }
-
-    fn writeEventCut(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event, cutoffs: []const recorder.counts.Cutoff) WriteError!void {
+    fn writeEvent(self: *Recording, scope: *recorder.Scope, said: Said, seq: u64, event: *const api.Event, cutoffs: []const recorder.counts.Cutoff) WriteError!void {
         const Fields = struct {
             event: *const api.Event,
             filter: json.Filter,
+            said: Said,
             cutoffs: []const recorder.counts.Cutoff,
 
             pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
                 try writeEventFields(jw, f.event, f.filter);
+                if (f.said.again) {
+                    try jw.objectField(receipts.tap.written_again);
+                    try jw.write(true);
+                }
+                if (f.said.untimed) {
+                    try jw.objectField("time_known");
+                    try jw.write(false);
+                }
                 if (f.cutoffs.len == 0) return;
                 try jw.objectField("source_counts");
                 try jw.beginArray();
@@ -706,9 +792,10 @@ pub const Recording = struct {
                 try jw.endArray();
             }
         };
-        try written(scope.append(wall_ns, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
+        try written(scope.append(said.wall_ns, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
             .event = event,
             .filter = self.filter(),
+            .said = said,
             .cutoffs = cutoffs,
         }));
     }
