@@ -45,6 +45,8 @@ pub const Removals = struct {
     len: usize = 0,
     /// Removals past `max`, counted and not listed.
     more: u64 = 0,
+    /// The last of those: what touches it is the same removal.
+    past: ?Removal = null,
 
     pub const max = 32;
 
@@ -59,9 +61,9 @@ pub const Removals = struct {
     /// Notes a removal found in a reader's view of the text: `len` bytes of the text at `at`. One
     /// that another reader's view gave already is the same removal.
     pub fn noteEscaped(r: *Removals, secret: u32, at: u64, len: u32) void {
-        for (r.slice()) |x| {
+        for ([_][]const Removal{ r.slice(), if (r.past) |*p| p[0..1] else &.{} }) |list| for (list) |x| {
             if (x.secret == secret and x.kind.isEscaped() and at >= x.at and at + len <= x.at + x.len) return;
-        }
+        };
         r.note(secret, .escaped, at, len);
     }
 
@@ -85,17 +87,19 @@ pub const Removals = struct {
     /// found as both, it is one removal.
     fn note(r: *Removals, secret: u32, kind: forms.Kind, at: u64, len: u32) void {
         if (r.len > 0) {
-            const last = &r.list[r.len - 1];
+            const last = if (r.past) |*p| p else &r.list[r.len - 1];
             if (last.secret == secret and last.kind.isBase64() == kind.isBase64() and at >= last.at and at <= last.at + last.len) {
                 last.len = @intCast(@max(last.at + last.len, at + len) - last.at);
                 return;
             }
         }
+        const new: Removal = .{ .secret = secret, .kind = kind, .at = at, .len = len };
         if (r.len == max) {
             r.more += 1;
+            r.past = new;
             return;
         }
-        r.list[r.len] = .{ .secret = secret, .kind = kind, .at = at, .len = len };
+        r.list[r.len] = new;
         r.len += 1;
     }
 };
@@ -925,6 +929,23 @@ fn through(set: *const Set, wire: []const u8, is_content: []const bool, rnd: std
     try out.appendSlice(testing.allocator, r.ready());
     r.consume(r.ready().len);
     if (removals) |dst| dst.* = r.removals;
+}
+
+test "a value past the removals listed counts once, whatever its length" {
+    const gpa = testing.allocator;
+    const value = "Q7yb3kZRf0aN2uVx8Lp1Hc4eWm6Jt9Gs5Q0dE1rTmB4kWq9ZtXr2LsVd6HyNc8JpGf1uKe7aTo3EiQxRvYwPz5Ch0Dn8Fj2Mk7Sl4UgIo6";
+    const mask: [value.len]u8 = @splat('*');
+    var set = try Set.init(gpa, &.{.{ .value = value, .mask = &mask }}, .{ .mode = .runs });
+    defer set.deinit(gpa);
+    for ([_]usize{ Removals.max, Removals.max + 1, Removals.max + 5 }) |times| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (0..times) |i| try text.print(gpa, "{d}: {s} ;\n", .{ i, value });
+        var removals: Removals = .{};
+        try redactWhole(gpa, &set, text.items, &removals);
+        try testing.expectEqual(@as(u64, times), removals.count());
+        try testing.expect(std.mem.find(u8, text.items, value[0..12]) == null);
+    }
 }
 
 test "a value cut by chunk framing is replaced, and the framing stays where it was" {
