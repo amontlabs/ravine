@@ -334,10 +334,11 @@ pub const Runtime = struct {
             var id: ?api.SecretId = if (secret_vault.parseAccount(it.account)) |a| (if (a.history == history) a.id else null) else null;
             // A number the state has not given yet: an add whose item was written and whose
             // slot was not. Its value is searched for, and its item set aside under a name of
-            // its own, so that the secret the state next gives that number is the only one its
-            // name ever holds.
+            // its own too, so that it is still searched for once the state gives that number to
+            // another secret, whose item then takes its place. It stays under this name: the state
+            // may be an earlier copy, and the secret one a later state holds.
             if (id) |own| if (@backingInt(own) >= st.next.secret) {
-                rt.setAside(it.account, item.value);
+                rt.setAside(item.value);
                 id = null;
             };
             if (id) |own| if (digestOf(st, own)) |recorded| {
@@ -360,22 +361,42 @@ pub const Runtime = struct {
             };
             rt.stats.searched_at_start += 1;
         }
-        for (st.secrets.constSlice()) |*row| rt.stats.missing_at_start += @intFromBool(!rt.vault.has(row.id));
+        for (st.secrets.constSlice()) |*row| {
+            if (!rt.vault.has(row.id)) try rt.takeBack(row.id, items);
+            rt.stats.missing_at_start += @intFromBool(!rt.vault.has(row.id));
+        }
     }
 
-    /// Moves the item `account` to the name `asideAccount` gives its value. A Keychain that
-    /// refuses leaves it: the value is searched for all the same, from the vault.
-    fn setAside(rt: *Runtime, account: []const u8, v: []const u8) void {
+    /// Looks for the value of secret `id`, which has none under its name, among `items`: a start on
+    /// an earlier copy of the state takes a later secret's for one never added, and sets it aside.
+    /// The state's own digest says whether a value is this secret's.
+    fn takeBack(rt: *Runtime, id: api.SecretId, items: []const keychain.Item) error{ OutOfMemory, KeychainUnavailable }!void {
+        if (rt.item_digest_only) return;
+        const recorded = digestOf(rt.store.state, id) orelse return;
+        for (items) |it| {
+            const item = secret_vault.decodeItem(it.data) orelse continue;
+            if (item.value.len == 0 or !secret_vault.coreRecorded(&rt.seal_key, recorded, item.value)) continue;
+            try rt.vault.reserve();
+            rt.vault.put(id, item.value) catch |err| switch (err) {
+                error.Full, error.TooLong => return error.KeychainUnavailable,
+            };
+            rt.keepFirst(id, item.value) catch |err| switch (err) {
+                // It is found again at the next start.
+                error.Locked, error.Unavailable => {},
+            };
+            return;
+        }
+    }
+
+    /// Writes an item of the value `v` under the name `asideAccount` gives it. A Keychain that refuses
+    /// changes nothing: the value is searched for all the same, from the vault.
+    fn setAside(rt: *Runtime, v: []const u8) void {
         var acc_buf: [keychain.account_max]u8 = undefined;
         const aside = secret_vault.asideAccount(&acc_buf, @backingInt(rt.store.state.history), v);
         var buf: [secret_vault.item_max]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
         const digest = secret_vault.itemDigest(&rt.seal_key, aside, v);
         rt.keychain.put(aside, secret_vault.encodeItem(&buf, .tombstone, &digest, v)) catch |err| switch (err) {
-            error.Locked, error.Unavailable => return,
-        };
-        rt.keychain.remove(account) catch |err| switch (err) {
-            // Both names hold the value: the next add under the old one writes over it.
             error.Locked, error.Unavailable => {},
         };
     }
@@ -2002,6 +2023,89 @@ fn startsAfterRenewals(times: usize) !void {
 
 test "the engine starts however many values were deleted before" {
     for ([_]usize{ core.limits.secrets - 1, core.limits.secrets, core.limits.secrets + 1, 3 * core.limits.secrets }) |times| try startsAfterRenewals(times);
+}
+
+const engine_files = [_][]const u8{ "/data/engine/state.a", "/data/engine/state.b", "/data/engine/log", "/data/engine/seal.key" };
+
+/// A Mac whose data was copied after its first secret was added, and then given a second one:
+/// returns the copy, and the second secret.
+fn copiedBefore(c: *Caller) !struct { copy: SimSys, later: api.SecretId } {
+    _ = try c.accepted(try addSecret("first", &.{"api.example.com"}, "value-of-monday"));
+    var copy = try c.sim.clone(testing.allocator);
+    errdefer copy.deinit();
+    copy.crash();
+    copy.restart();
+    const later = (try c.accepted(try addSecret("later", &.{"api.example.com"}, "value-of-tuesday"))).secret.secret;
+    c.sim.crash();
+    c.rt.close(.crash);
+    c.sim.restart();
+    return .{ .copy = copy, .later = later };
+}
+
+test "a start on an earlier copy of the whole data directory leaves the secrets added since their values" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var was = try copiedBefore(c);
+    defer was.copy.deinit();
+    {
+        const other = try testing.allocator.create(Runtime);
+        defer testing.allocator.destroy(other);
+        const copy_ops = was.copy.ops();
+        try other.open(testing.allocator, &copy_ops, .{ .data = "/data", .keychain = &c.kc_iface });
+        defer other.close(.clean);
+        // There, the value belongs to no secret yet, and is searched for all the same.
+        try testing.expect(!other.vault.has(was.later));
+        try testing.expect(other.vault.appearsIn("value-of-tuesday"));
+    }
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    defer c.close();
+    try testing.expectEqualStrings("value-of-tuesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
+}
+
+test "a start refused on an earlier engine/ leaves the secrets added since their values" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var was = try copiedBefore(c);
+    defer was.copy.deinit();
+    var now: [engine_files.len]?[]u8 = @splat(null);
+    defer for (now) |b| if (b) |bytes| testing.allocator.free(bytes);
+    for (engine_files, 0..) |path, i| {
+        if (c.sim.contents(path)) |b| now[i] = try testing.allocator.dupe(u8, b);
+        if (was.copy.contents(path)) |b| c.sim.writeDurable(path, b) else if (now[i] != null) c.sim.removeDurable(path);
+    }
+    try testing.expectError(error.RecordAheadOfEngine, c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface }));
+    for (engine_files, 0..) |path, i| {
+        if (now[i]) |b| c.sim.writeDurable(path, b) else if (c.sim.contents(path) != null) c.sim.removeDurable(path);
+    }
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    defer c.close();
+    try testing.expectEqualStrings("value-of-tuesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
+}
+
+test "a secret whose value was set aside under another name has it back at the next start" {
+    var c: Caller = undefined;
+    try c.open();
+    defer c.close();
+    const id = (try c.accepted(try addSecret("key", &.{"api.example.com"}, "value-set-aside"))).secret.secret;
+    const other = (try c.accepted(try addSecret("other", &.{"api.example.com"}, "value-of-another"))).secret.secret;
+    // As an engine started on an earlier copy of the state left it.
+    c.rt.setAside("value-set-aside");
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    try c.kc_iface.remove(c.rt.accountOf(&acc_buf, id));
+    for (0..2) |_| {
+        c.rt.close(.clean);
+        try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+        try testing.expectEqualStrings("value-set-aside", c.rt.vault.value(id) orelse return error.TestUnexpectedResult);
+        try testing.expectEqualStrings("value-of-another", c.rt.vault.value(other).?);
+        try testing.expect(c.rt.vaultComplete());
+    }
+    // One whose value is nowhere has none.
+    try c.kc_iface.remove(c.rt.accountOf(&acc_buf, other));
+    c.rt.close(.clean);
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    try testing.expect(!c.rt.vault.has(other));
 }
 
 test "a checkpoint written again after a record was mended keeps the time it was taken at" {
