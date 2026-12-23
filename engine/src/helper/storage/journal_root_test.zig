@@ -258,10 +258,12 @@ const World = struct {
         }
     }
 
-    /// Whether the inode of file `ino` has block `b`, by the log or in its place.
+    /// Whether the inode of file `ino` has block `b`, by the log or in its place; or in the kernel's memory
+    /// while the log gives more than the kernel committed, which a gap said.
     fn holds(w: *const World, ino: u32, b: u64) bool {
         if (ino > image.inodes) return false;
-        for ([_]*const Disk{ &w.worth, &w.disk }) |d| {
+        const views = [_]*const Disk{ &w.worth, &w.disk, &w.mem };
+        for (views[0..if (w.obs.early) 3 else 2]) |d| {
             const at = image.inodeBytes(d.img, ino);
             const from = ext4.le32(at, 60);
             if (b >= from and b - from < ext4.le16(at, 56)) return true;
