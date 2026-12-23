@@ -232,6 +232,9 @@ if [[ -n "${RAVINE_BUILD_NUMBER:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RAVINE_BUILD_NUMBER" \
     "$engine_bundle/Contents/Info.plist"
 fi
+# What release-dmg.sh reads: the guards above on the runtime, the server payload and the version are
+# asked of a release alone.
+/usr/libexec/PlistBuddy -c "Add :RavineConfiguration string $config" "$bundle/Contents/Info.plist"
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 notices="$app/Resources/THIRD_PARTY_NOTICES.txt"
 if [[ ! -f "$notices" ]]; then

@@ -150,6 +150,14 @@ else
   fi
 fi
 
+# Only a release build is held to this tree's VM runtime, server payload and version: a debug
+# bundle may lack any of them.
+configuration="$(/usr/libexec/PlistBuddy -c "Print :RavineConfiguration" "$bundle/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "$configuration" != "release" ]]; then
+  echo "release-dmg.sh: $bundle is a debug bundle, or was made before bundles said which they are: build it with app/Scripts/bundle-app.sh release, or without --skip-build" >&2
+  exit 1
+fi
+
 verify_hardened_bundle "$bundle" "release-dmg.sh"
 
 # A debug bundle may carry an offline base disk and the key that signs in to it

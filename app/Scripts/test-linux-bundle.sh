@@ -275,14 +275,14 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   mkdir -p "$app_bundle/Contents/Resources" "$tmp/signers"
   cp -R "$valid" "$app_bundle/Contents/Resources/linux_x86_64"
   chmod 0644 "$app_bundle/Contents/Resources/linux_x86_64/"*
-  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string></dict></plist>\n' \
+  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string><key>RavineConfiguration</key><string>release</string></dict></plist>\n' \
     >"$app_bundle/Contents/Info.plist"
   mkdir -p "$app_bundle/Contents/Helpers"
   programs_of() { printf '#!/bin/sh\necho "ravine %s, protocol 10"\n' "$1" >"$app_bundle/Contents/Helpers/ravine"; }
   programs_of 0.1.0
   chmod +x "$app_bundle/Contents/Helpers/ravine"
-  # Asked about a program, it says what the hardened runtime and a timestamp say.
-  printf '#!/bin/sh\n[ "$1" != -dvv ] || printf "flags=0x10000(runtime)\\nTimestamp=now\\n"\n' >"$tmp/signers/codesign"
+  # Asked about a program, it says what the hardened runtime, a timestamp and the entitlements say.
+  printf '#!/bin/sh\n[ "$1" != -dvv ] || printf "flags=0x10000(runtime)\\nTimestamp=now\\n"\n[ "$1" != -d ] || echo com.apple.security.hypervisor keychain-access-groups com.apple.application-identifier\n' >"$tmp/signers/codesign"
   printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/security"
   printf '#!/bin/sh\nfor last; do :; done\nprintf dmg >"$last"\n' >"$tmp/signers/hdiutil"
   chmod +x "$tmp/signers/"*
@@ -317,6 +317,43 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
     # shellcheck disable=SC2086
     if release $asked || [[ -e "$tmp/release.dmg" ]]; then
       echo "test-linux-bundle.sh: release-dmg.sh --skip-build packaged a bundle without the $asked asked for" >&2
+      exit 1
+    fi
+  done
+
+  # A bundle says which configuration bundle-app.sh made it with, and only one made for a release is
+  # packaged: the guards on the runtime and the payload are a release's, and a debug bundle passed
+  # none. The programs, the app and its resources are stand-ins, signed by the fake above.
+  mkdir -p "$tree/app/.zig-out/bin" "$tree/app/.zig-out/lib" "$tmp/swift/Ravine_RavineAppUI.bundle" "$tree/engine/entitlements"
+  printf '#!/bin/sh\necho "ravine 3.1.0, protocol 10"\n' >"$tree/app/.zig-out/bin/ravine"
+  for f in "$tree/app/.zig-out/bin/ravine-engine" "$tree/app/.zig-out/bin/ravine-helper" "$tree/app/.zig-out/lib/libravine_client.a" "$tmp/swift/RavineApp"; do
+    printf '%s' "${f##*/}" >"$f"
+  done
+  chmod +x "$tree/app/.zig-out/bin/"* "$tmp/swift/RavineApp"
+  printf 'x' >"$tree/app/Resources/AppIcon.icns"
+  cp "$here/../Resources/RavineEngine-Info.plist" "$tree/app/Resources/"
+  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/install_name_tool"
+  chmod +x "$tmp/signers/install_name_tool"
+  git -C "$tree" tag -d v3.1.0 >/dev/null
+  "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
+  for config in debug release; do
+    rm -f "$tmp/release.dmg"
+    PATH="$tmp/signers:$PATH" RAVINE_SIGN_IDENTITY=- RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 \
+      RAVINE_SWIFT_BIN_DIR="$tmp/swift" RAVINE_LINUX_BUNDLE_DIR="$stamped" \
+      RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+      RAVINE_BUNDLE_KERNEL="$fake_vm/Image" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
+      { echo "test-linux-bundle.sh: bundle-app.sh $config made no bundle of stand-ins" >&2; tail -n 5 "$tmp/bundle.log" >&2; exit 1; }
+    # A real Developer ID bundle holds its provisioning profile; one signed ad hoc has none.
+    printf 'x' >"$app_bundle/Contents/Helpers/RavineEngine.app/Contents/embedded.provisionprofile"
+    made=0
+    release && [[ -e "$tmp/release.dmg" ]] && made=1
+    if [[ "$config" == release && "$made" == 0 ]]; then
+      echo "test-linux-bundle.sh: release-dmg.sh --skip-build refused a release bundle" >&2
+      tail -n 5 "$tmp/release.log" >&2
+      exit 1
+    elif [[ "$config" == debug && "$made" == 1 ]] || { [[ "$config" == debug ]] && ! grep -q 'debug bundle' "$tmp/release.log"; }; then
+      echo "test-linux-bundle.sh: release-dmg.sh --skip-build packaged a debug bundle" >&2
+      tail -n 5 "$tmp/release.log" >&2
       exit 1
     fi
   done
