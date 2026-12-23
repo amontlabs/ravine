@@ -262,6 +262,9 @@ public final class RavineStore {
     @ObservationIgnored private var recordItemsByComputer: [UInt64: [HistoryBuilder.Item]] = [:]
     /// History's items read from the engine's own record.
     @ObservationIgnored private var engineRecordItems: [HistoryBuilder.Item] = []
+    /// What was read so far of each record under way, or cut by a refusal or a lost connection: it is
+    /// begun from the lines held now, so it goes once others are.
+    @ObservationIgnored private var recordReadings: [ReadKey: RecordReading] = [:]
     /// The last number given in `recordVersionByComputer`. It only goes up.
     @ObservationIgnored private var lastRecordVersion: UInt64 = 0
     /// The last `ReadNumber` given. It only goes up, for the life of the store.
@@ -742,6 +745,7 @@ public final class RavineStore {
         let absent: (UInt64) -> Bool = { !present.contains($0) }
         drop(&checkpointsByComputer, where: absent)
         drop(&recordsByComputer) { !recordsKept.contains($0) }
+        recordReadings = recordReadings.filter { $0.key.computer.map(recordsKept.contains) ?? true }
         keep(&recordVersionByComputer, recordsKept)
         drop(&recordVerifyByComputer, where: absent); drop(&recordHeadByComputer, where: absent)
         drop(&opinionsByComputer, where: absent); drop(&hostsByComputer, where: absent); drop(&sshInfoByComputer, where: absent)
@@ -805,7 +809,7 @@ public final class RavineStore {
         completedOpsInHistory = CompletedOps(); importsByComputer = [:]
         observedComputerNames = [:]; historyComputerNames = [:]; historyEntries = []
         historyGeneration += 1; liveEvents = []; liveEventsSkipped = false; historyLacksEvents = false
-        recordItemsByComputer = [:]; engineRecordItems = []
+        recordItemsByComputer = [:]; engineRecordItems = []; recordReadings = [:]
         scopeByComputer = [:]; lensByComputer = [:]; historyFilter = nil; historyComputers = []
         activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
     }
@@ -1741,106 +1745,84 @@ public final class RavineStore {
         return next
     }
 
-    /// Reads a record, the engine's own when `computer` is nil, past the lines held now.
+    /// Reads a record, the engine's own when `computer` is nil, past the lines held now: each piece of it a
+    /// call of its own, so that an action never waits behind more than one.
     private func carryRecord(_ computer: UInt64?, _ n: ReadNumber, full: Bool, on c: EngineConnection) {
         let key: ReadKey = computer.map { .records($0) } ?? .engineRecord
         let slot = recordSlot(computer)
-        let before = slot.get()?.value
-        let base = full ? nil : before
-        let priorItems: [HistoryBuilder.Item] = computer.map { recordItemsByComputer[$0] ?? [] } ?? engineRecordItems
-        let priorUnplacedTime = computer.flatMap { feeds[$0]?.unplacedUnreadableTime }
-        let priorMayLackLines = before?.mayLackLines
-        let query = RecordQuery(computer: computer, afterSeq: base?.lastSeq)
         let client = c.client, calls = c.calls
+        var reading: RecordReading
+        if let cut = recordReadings[key], cut.full == full {
+            reading = cut
+            reading.goOn()
+        } else {
+            reading = RecordReading(computer: computer, before: slot.get()?.value, full: full, nowNs: Self.recordClockNs())
+        }
+        recordReadings[key] = nil
         spawn {
-            let answer = await calls.submit(.read) { () throws(RavineError) -> RecordRead in
-                var log = base ?? RecordLog(), merged = false, rewroteExisting = false
-                let isIncremental = base != nil && before != nil
-                let prevFrontier = base?.lastSeq.map { RecordPosition(seq: $0, sub: 0) }
-                var newEngineEvents: [RecordLine] = []
-                var update = computer.map { _ in RecordFeedRead(before: before, base: base, observedAt: Self.recordClockNs()) }
-                try client.recordEntries(query) { page in
-                    if isIncremental, !rewroteExisting {
-                        for entry in page {
-                            if let prevFrontier, entry.position <= prevFrontier { rewroteExisting = true; break }
-                            if case .line(let line) = entry, case .engineEvent = line.source { newEngineEvents.append(line) }
-                        }
-                    }
-                    if log.merge(entries: page) { merged = true }
-                    update?.append(page)
+            while !reading.isWhole {
+                let sofar = reading
+                let answer = await calls.submit(.read) { () throws(RavineError) -> RecordReading in
+                    var next = sofar
+                    try next.readPiece(from: client)
+                    return next
                 }
-                let changed = base != nil ? merged : !log.sameBytes(as: before)
-                let nowNs = Self.recordClockNs()
-                update?.finish(log: log, changed: changed, computerId: computer,
-                               priorUnplacedUnreadableTime: priorUnplacedTime, apertureNowNs: nowNs)
-                let (items, historyDirty) = Self.nextRecordItems(
-                    log: log, changed: changed, beforeNil: before == nil,
-                    incremental: isIncremental && !rewroteExisting,
-                    priorItems: priorItems, priorMayLackLines: priorMayLackLines, newEngineEvents: newEngineEvents)
-                return RecordRead(log: log, items: items, changed: changed, historyDirty: historyDirty, feed: update, apertureNowNs: nowNs)
-            }
-            var droppedLines = false
-            let settled = self.settle(key, n, c, slot, answer.map(\.log)) { state in
                 switch answer {
-                case .success(let read):
-                    if let computer {
-                        if read.changed { self.recordLinesChanged(computer) }
-                        if let items = read.items {
-                            self.recordItemsByComputer[computer] = items
-                            self.tellPauseGoneBy(computer)
-                        }
-                        if let update = read.feed {
-                            let feed = self.feed(computer)
-                            self.updateApertureAlerts(feed) { feed.settle(log: read.log, changed: read.changed, update: update, nowNs: read.apertureNowNs) }
-                        }
-                    } else if let items = read.items {
-                        self.engineRecordItems = items
-                    }
-                case .failure where before != nil && state.value == nil:
-                    droppedLines = true
-                    if let computer {
-                        self.recordLinesChanged(computer)
-                        self.recordItemsByComputer[computer] = nil
-                        if let feed = self.feeds[computer] { self.updateApertureAlerts(feed) { feed.clearRecord() } }
-                    } else {
-                        self.engineRecordItems = []
-                    }
-                case .failure: break
+                case .success(let next):
+                    // Dropped meanwhile: nobody waits for the rest.
+                    guard slot.get()?.reading?.current == n else { return }
+                    reading = next
+                    self.recordReadings[key] = next
+                case .failure(let error):
+                    self.recordFailed(computer, key, n, c, slot, error)
+                    return
                 }
             }
-            let dirty: Bool = if case .success(let read) = answer { read.historyDirty } else { false }
-            if settled && (dirty || droppedLines) { self.rebuildHistory() }
+            let ended = await reading.ended(
+                items: computer.map { self.recordItemsByComputer[$0] ?? [] } ?? self.engineRecordItems,
+                unplacedTime: computer.flatMap { self.feeds[$0]?.unplacedUnreadableTime }, nowNs: Self.recordClockNs())
+            let settled = self.settle(key, n, c, slot, .success(ended.log)) { _ in
+                self.recordReadings[key] = nil
+                if let computer {
+                    if ended.changed { self.recordLinesChanged(computer) }
+                    if let items = ended.items {
+                        self.recordItemsByComputer[computer] = items
+                        self.tellPauseGoneBy(computer)
+                    }
+                    if let update = ended.feed {
+                        let feed = self.feed(computer)
+                        self.updateApertureAlerts(feed) {
+                            feed.settle(log: ended.log, changed: ended.changed, update: update, nowNs: ended.apertureNowNs)
+                        }
+                    }
+                } else if let items = ended.items {
+                    self.engineRecordItems = items
+                }
+            }
+            if settled && ended.historyDirty { self.rebuildHistory() }
         }
     }
 
-    private nonisolated static func nextRecordItems(
-        log: RecordLog, changed: Bool, beforeNil: Bool, incremental: Bool,
-        priorItems: [HistoryBuilder.Item], priorMayLackLines: Bool?, newEngineEvents: [RecordLine]
-    ) -> ([HistoryBuilder.Item]?, Bool) {
-        if !changed && !beforeNil { return (nil, false) }
-        if beforeNil || !incremental { return (HistoryBuilder.recordItems(log.lines), true) }
-        let minSeq = log.lines.first?.seq
-        let evicted = priorItems.first?.recordLineSeq.map { seq in minSeq.map { seq < $0 } ?? true } ?? false
-        if newEngineEvents.isEmpty && !evicted { return (nil, log.mayLackLines != priorMayLackLines) }
-        var next = evicted ? priorItems.filter { $0.recordLineSeq.map { s in minSeq.map { s >= $0 } ?? false } ?? true } : priorItems
-        if !newEngineEvents.isEmpty {
-            let decoder = RecordEventDecoder()
-            for line in newEngineEvents where minSeq.map({ line.seq >= $0 }) ?? false {
-                if let item = HistoryBuilder.recordItem(line, using: decoder) { next.append(item) }
+    /// A piece of a record was refused, or its connection is gone. The pieces before it are kept for the next
+    /// read, unless the engine cannot read the record at all: then the lines held go too.
+    private func recordFailed(
+        _ computer: UInt64?, _ key: ReadKey, _ n: ReadNumber, _ c: EngineConnection, _ slot: Slot<RecordLog>, _ error: RavineError
+    ) {
+        let held = slot.get()?.value != nil
+        var droppedLines = false
+        let settled = settle(key, n, c, slot, .failure(error)) { state in
+            guard held, state.value == nil else { return }
+            droppedLines = true
+            self.recordReadings[key] = nil
+            if let computer {
+                self.recordLinesChanged(computer)
+                self.recordItemsByComputer[computer] = nil
+                if let feed = self.feeds[computer] { self.updateApertureAlerts(feed) { feed.clearRecord() } }
+            } else {
+                self.engineRecordItems = []
             }
         }
-        return (next, true)
-    }
-
-    private struct RecordRead: Sendable {
-        let log: RecordLog
-        let items: [HistoryBuilder.Item]?
-        /// Whether `log` holds other lines than were held when the read started.
-        let changed: Bool
-        /// Whether History items or record completeness changed.
-        let historyDirty: Bool
-        let feed: RecordFeedRead?
-        let apertureNowNs: Int64
+        if settled && droppedLines { rebuildHistory() }
     }
 
     private nonisolated static func recordClockNs() -> Int64 {

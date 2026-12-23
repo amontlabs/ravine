@@ -1,0 +1,238 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+
+/// What the store reads again on its own, and in what steps: History and the marks of a computer say
+/// what the record holds, and no read keeps an action waiting for longer than a few pages take.
+@MainActor
+@Suite(.serialized) struct StoreReadsTests {
+    /// A store that follows an engine with the computer `web`, which runs.
+    private func running() async throws -> (Harness, UInt64) {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        try await go(h, .start(computer: c))
+        try await settled(h, c)
+        return (h, c)
+    }
+
+    /// Carries `action` out to its end.
+    private func go(_ h: Harness, _ action: UserAction) async throws {
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(action)
+        h.engine.autoFinish = false
+        try await h.converge("\(action.kind)")
+    }
+
+    /// Waits until the store reads nothing more of its own accord.
+    private func settled(_ h: Harness, _ c: UInt64) async throws {
+        try await h.eventually("no read under way") { h.store.readsInFlight.byEntry.isEmpty }
+        await h.store.historySettled()
+    }
+
+    private func reads(_ h: Harness, _ key: String) -> Int { h.engine.reads(of: key).count }
+
+    // -----------------------------------------------------------------------------------------
+    // A long record
+    // -----------------------------------------------------------------------------------------
+
+    /// A Mac whose app opens with the computer `web`, whose record has `count` more lines.
+    private func opened(_ count: Int) async throws -> (Harness, UInt64) {
+        let (before, c) = try await running()
+        await before.stop()
+        before.engine.locked {
+            before.engine.input((0..<UInt64(count)).map { n in
+                (.computerEpochs, ["computer": c, "helper_gen": 1, "policy_epoch": n, "acked_epoch": n])
+            })
+        }
+        return (Harness(engine: before.engine), c)
+    }
+
+    /// Holds piece `number` of the read of `key`, counted from 1, and lets every read before it through.
+    private func hold(_ h: Harness, _ key: String, piece number: Int) async throws {
+        var pieces: [UInt64] = []
+        try await h.eventually("piece \(number) asked for", timeout: .seconds(20)) {
+            for read in h.engine.locked({ h.engine.gatedReads }) {
+                if read.key == key, !pieces.contains(read.id) { pieces.append(read.id) }
+                if pieces.count < number || read.id != pieces[number - 1] { h.engine.releaseRead(read.id) }
+            }
+            return pieces.count == number
+        }
+    }
+
+    /// Holds no read any more.
+    private func letGo(_ h: Harness) {
+        h.engine.locked { h.engine.gateReads = false }
+        for read in h.engine.locked({ h.engine.gatedReads }) { h.engine.releaseRead(read.id) }
+    }
+
+    /// The store holds the record of `c` as one read of the whole of it gives it, its timeline too.
+    private func expectWhole(_ h: Harness, _ c: UInt64) {
+        let lines = h.engine.locked { h.engine.recordLines(c) }
+        #expect(h.store.recordsByComputer[c]?.value == RecordLog(lines: lines))
+        var grain = GrainSeries()
+        grain.append(lines: lines[...], unreadableTimes: [])
+        #expect(h.store.feed(c).grain == grain, "the timeline has the lines the app does not keep")
+    }
+
+    /// The connection carries out one call at a time: what a person asks for while a long record is read
+    /// for the first time goes before the rest of it.
+    @Test func aStopGoesBeforeTheRestOfALongRecord() async throws {
+        let (h, c) = try await opened(3_000)
+        let key = "records:\(c)"
+        h.engine.locked { h.engine.gateReads = true }
+        h.store.start()
+        try await hold(h, key, piece: 1)
+        let sent = h.store.submit(.stop(computer: c))
+        guard case .started = sent else { throw TimedOut(description: "\(sent)") }
+        letGo(h)
+        try await h.eventually("the record read") { h.store.recordsByComputer[c]?.value != nil }
+        let order = h.engine.locked { h.engine.callOrder }
+        let acted = try #require(order.lastIndex(of: "action"))
+        #expect(order[acted...].contains(key), "the whole record was read before the stop")
+        h.engine.finishAll()
+        try await h.converge("stopped")
+        try await settled(h, c)
+        expectWhole(h, c)
+        await h.stop()
+    }
+
+    /// What a read in pieces shows is what one read of the whole record shows, and nothing of it is shown
+    /// before its end.
+    @Test func aRecordReadInPiecesIsShownWholeAtItsEnd() async throws {
+        let (h, c) = try await opened(11_000)
+        var shown: [Int] = []
+        h.store.start()
+        try await h.eventually("the record read", timeout: .seconds(60)) {
+            if let log = h.store.recordsByComputer[c]?.value { shown.append(log.lines.count) }
+            return !shown.isEmpty
+        }
+        #expect(shown.first == RecordLog.capacity)
+        try await settled(h, c)
+        expectWhole(h, c)
+        #expect(h.store.feed(c).pulseToken == 0, "nothing arrived: it was there")
+        #expect(reads(h, "records:\(c)") > 4)
+        await h.stop()
+    }
+
+    /// A connection lost on the way loses the piece under way alone: the next one goes on after those read.
+    @Test func aLostConnectionLosesOnePieceOfALongRecord() async throws {
+        let (h, c) = try await opened(3_000)
+        let key = "records:\(c)"
+        h.engine.locked { h.engine.gateReads = true }
+        h.store.start()
+        try await hold(h, key, piece: 3)
+        let session = try #require(h.engine.reads(of: key).last?.session)
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        letGo(h)
+        h.engine.restart()
+        try await h.converge("back")
+        try await h.eventually("the record read") { h.store.recordsByComputer[c]?.value != nil }
+        try await settled(h, c)
+        let again = try #require(h.engine.reads(of: key).first { $0.session > session })
+        #expect(again.afterSeq != .some(nil), "the record is read from its first line again")
+        expectWhole(h, c)
+        await h.stop()
+    }
+
+    /// A piece the engine refuses shows why, as before, with nothing of the pieces before it; the next read
+    /// goes on after them.
+    @Test func aRefusedPieceIsAskedAgainAlone() async throws {
+        let (h, c) = try await opened(3_000)
+        let key = "records:\(c)"
+        h.engine.locked { h.engine.gateReads = true }
+        h.store.start()
+        try await hold(h, key, piece: 1)
+        h.engine.locked { h.engine.failNextRead[key] = .failed(.logDamaged, message: "log_damaged") }
+        letGo(h)
+        try await h.eventually("the second piece refused") { h.store.recordsByComputer[c]?.error != nil }
+        #expect(h.store.recordsByComputer[c]?.value == nil)
+        let asked = reads(h, key)
+        #expect(await h.store.loadRecords(computer: c))
+        #expect(h.engine.reads(of: key)[asked].afterSeq != .some(nil))
+        #expect(h.store.recordsByComputer[c]?.error == nil)
+        expectWhole(h, c)
+        await h.stop()
+    }
+
+    /// More lines in a row than a piece has, in none of which the app reads a number to go on after, hide
+    /// nothing of what follows them.
+    @Test func linesWithNoNumberHoldUpNoReading() async throws {
+        let (h, c) = try await opened(0)
+        let numberless = Int(RecordReading.firstLines) * 3
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = (0..<UInt64(numberless)).map { i in
+                RecordLogBoundsTests.line(1_000 + i, bytes: 200)
+            } + [RecordLogBoundsTests.line(9_000, bytes: 200)]
+            h.engine.numberlessRecordLines = { (1_000...8_999).contains($0) }
+        }
+        h.store.start()
+        try await h.eventually("the record read") { h.store.recordsByComputer[c]?.value != nil }
+        let log = try #require(h.store.recordsByComputer[c]?.value)
+        #expect(log.unreadable.count == numberless)
+        #expect(log.lastSeq == 9_000)
+        await h.stop()
+    }
+
+    /// A piece can end among such lines, and the next one begins with them again: they are taken once, and the
+    /// timeline keeps the lines of before those the app holds.
+    @Test func aPieceThatEndsAmongLinesWithNoNumberLosesNothing() async throws {
+        let (h, c) = try await opened(11_000)
+        let first = h.engine.locked { h.engine.recordLines(c).last?.seq ?? 0 } + 1
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = (0..<600).map { RecordLogBoundsTests.line(first + $0, bytes: 200) }
+            h.engine.numberlessRecordLines = { $0 >= first && ($0 - first) % 3 != 0 }
+        }
+        h.store.start()
+        try await h.eventually("the record read", timeout: .seconds(60)) { h.store.recordsByComputer[c]?.value != nil }
+        try await settled(h, c)
+        // What one answer with the whole record gives.
+        let client = try h.engine.connect()
+        let entries = try client.recordEntries(RecordQuery(computer: c))
+        client.close()
+        var whole = RecordFeedRead(before: nil, base: nil, observedAt: 0)
+        whole.append(entries)
+        #expect(h.store.recordsByComputer[c]?.value == RecordLog(entries: entries))
+        #expect(h.store.recordsByComputer[c]?.value?.unreadable.count == 400)
+        #expect(h.store.feed(c).grain == whole.grain)
+        await h.stop()
+    }
+
+    /// A reading's pieces have fewer lines where the lines are long: over ssh every page is waited for.
+    @Test func longLinesMakeSmallPieces() throws {
+        let engine = FakeEngine()
+        engine.locked {
+            engine.extraRecordLines[7] = (1...400).map { RecordLogBoundsTests.line($0, bytes: 32 * 1_024) }
+        }
+        let client = try engine.connect()
+        defer { client.close() }
+        var reading = RecordReading(computer: 7, before: nil, full: false, nowNs: 0)
+        var asked: [UInt64?] = []
+        while !reading.isWhole {
+            try reading.readPiece(from: client)
+            asked.append(engine.reads(of: "records:7").last?.afterSeq ?? nil)
+        }
+        // 32 KiB a line: eight of them once the first piece told how long they are.
+        #expect(asked.prefix(4) == [nil, 128, 136, 144])
+        #expect(asked.last == 400)
+    }
+
+    /// The pieces read in one history say nothing of another.
+    @Test func thePiecesOfARecordGoWithItsHistory() async throws {
+        let (h, c) = try await opened(3_000)
+        let key = "records:\(c)"
+        h.engine.locked { h.engine.gateReads = true }
+        h.store.start()
+        try await hold(h, key, piece: 2)
+        h.engine.rebuild()
+        letGo(h)
+        try await h.converge("another history")
+        try await settled(h, c)
+        #expect(h.store.recordsByComputer[c]?.value == RecordLog(lines: h.engine.locked { h.engine.recordLines(c) }))
+        h.checkConverged()
+        await h.stop()
+    }
+}

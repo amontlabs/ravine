@@ -168,6 +168,9 @@ final class FakeEngine: @unchecked Sendable {
     private var nextAskLine: UInt32 = 0
     private(set) var running: [UInt64: Running] = [:]
     private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
+    /// The lines of this history's events already made, by record and number: a long record is asked for
+    /// many times.
+    private var writtenLines: [UInt64?: [UInt64: RecordLine]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
     /// What every diff answers; nil for an engine that has none.
@@ -236,6 +239,9 @@ final class FakeEngine: @unchecked Sendable {
     var unreadableRecordLineAt: UInt64?
     /// The same, in the engine's own record.
     var unreadableEngineRecordLineAt: UInt64?
+    /// The lines of a computer's record it says yes to are handed out as text in which the client reads not
+    /// even a number.
+    var numberlessRecordLines: ((UInt64) -> Bool)?
     /// Reads of every computer's own record fail.
     var failComputerRecords = false
     /// A record read page by page hands out this many lines a page; nil is one page.
@@ -414,6 +420,7 @@ final class FakeEngine: @unchecked Sendable {
             running = [:]
             ring = []
             eventData = [:]
+            writtenLines = [:]
             shownSeq = 0
             var next = state
             next.history = Wire.historyHex(generation)
@@ -1714,9 +1721,10 @@ final class FakeEngine: @unchecked Sendable {
     /// The record of computer `c`: one line for each event of this history that names it. The
     /// engine's own record, for a nil `c`, holds every event.
     func recordLines(_ c: UInt64?) -> [RecordLine] {
-        eventData.keys.sorted().compactMap { seq -> RecordLine? in
+        let lines = eventData.keys.sorted().compactMap { seq -> RecordLine? in
             guard let (kind, data) = eventData[seq] else { return nil }
             if let c, (data["computer"] as? UInt64) != c { return nil }
+            if let written = writtenLines[c, default: [:]][seq] { return written }
             var fields: [String: Any] = [:]
             for (k, v) in data {
                 switch k {
@@ -1725,10 +1733,14 @@ final class FakeEngine: @unchecked Sendable {
                 default: fields[k] = v
                 }
             }
-            return Wire.recordLine(
+            let line = Wire.recordLine(
                 seq: seq, history: state.history, eventSeq: seq, computer: c,
                 timeNs: 1_764_000_000_000_000_000 + Int64(seq) * 1_000_000, kind: kind.rawValue, fields: fields)
-        } + (c.flatMap { extraRecordLines[$0] } ?? [])
+            writtenLines[c, default: [:]][seq] = line
+            return line
+        }
+        guard let extra = c.flatMap({ extraRecordLines[$0] }), !extra.isEmpty else { return lines }
+        return (lines + extra).sorted { $0.seq < $1.seq }
     }
 }
 
@@ -1919,15 +1931,18 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
         ) { e throws(RavineError) in
             if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
             if query.computer != nil, e.failComputerRecords { throw .failed(.logDamaged, message: "log_damaged") }
-            let lines = e.recordLines(query.computer).filter { line in
+            let matching = e.recordLines(query.computer).filter { line in
                 (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
             }
+            let lines = Array(matching.prefix(query.limit.map(Int.init) ?? matching.count))
             e.recordAnswers[key, default: []].append(lines.map(\.seq))
             let bad = query.computer == nil ? e.unreadableEngineRecordLineAt : e.unreadableRecordLineAt
-            guard bad != nil else { return lines.map(RecordEntry.line) }
+            let numberless = query.computer == nil ? nil : e.numberlessRecordLines
+            guard bad != nil || numberless != nil else { return lines.map(RecordEntry.line) }
             // The answer goes through the client's own reading of the text the engine hands out.
             let text = lines.map { line in
-                line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
+                if numberless?(line.seq) == true { return #"{"v":1}"# }
+                return line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
             }.joined(separator: "\n")
             return RecordLine.decodeEntries(Data(text.utf8), after: query.afterSeq)
         }
