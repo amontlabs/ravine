@@ -581,6 +581,86 @@ test "after a restore, what was reported just before its checkpoint is a gap whe
     };
 }
 
+test "after a restore, content that can hold what another wrote before its checkpoint is no run's alone" {
+    for ([_]bool{ false, true }) |taken| {
+        errdefer std.debug.print("taken {any}\n", .{taken});
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const other: FileKey = .{ .dev = root_dev, .ino = 2910, .gen = 1 };
+        const since: FileKey = .{ .dev = root_dev, .ino = 2911, .gen = 1 };
+        const name = try entry(500, "s");
+        // B writes two files just before the checkpoint, one of them in the transaction under way.
+        try w.rep(200, write(notes, 20));
+        _ = try w.commitAt(20, 100 * second, &.{inodeChange(notes, .{ .mtime = true }, 9000)});
+        try w.rep(200, write(other, 22));
+        try restoreTo(&w, try checkpointNow(&w, 20, 22), 20);
+        // A writes both just after the restore, and the data of the two runs lands at once.
+        try w.rep(100, write(other, 22));
+        try w.rep(100, write(notes, 23));
+        const cut = try w.commitAt(22, 5 * second, &.{ inodeChange(other, .{ .mtime = true }, 9000), wfact(other, 7000) });
+        // The time of its last change is A's: A wrote it last.
+        try w.expect(cut, .{ .matched = run_a });
+        try w.expect(cut + 1, gap_said);
+        if (taken) try w.take(&tally);
+        const both = try w.commitAt(23, 10 * second, &.{ inodeChange(notes, .{ .size = true, .mtime = true }, 9500), wfact(notes, 5000) });
+        for (0..2) |k| try w.expect(both + k, gap_said);
+        // A file made since holds nothing older, whoever writes it; nor does one A cuts.
+        try w.rep(100, .{ .name = .{ .op = .create, .file = since, .tid = 24, .entry = name } });
+        try w.rep(100, write(since, 24));
+        try w.rep(100, .{ .setattr = .{ .file = other, .tid = 24, .size = 0 } });
+        const made = try w.commitAt(24, 15 * second, &.{ .{ .op = .create, .file = since, .mode = 0o644, .entry = name }, inodeChange(other, .{ .size = true, .mtime = true }, 0) });
+        for (0..2) |k| try w.expect(made + k, .{ .matched = run_a });
+        if (taken) try w.take(&tally);
+        try w.expect(try w.commitAt(26, 25 * second, &.{wfact(since, 7300)}), .{ .matched = run_a });
+        if (taken) try w.take(&tally);
+        try w.expect(try w.commitAt(27, 30 * second, &.{wfact(since, 7300)}), hidden_said);
+        // Past the minute, what A writes is A's.
+        try w.rep(100, write(notes, 40));
+        try w.expect(try w.commitAt(40, 70 * second, &.{wfact(notes, 5000)}), .{ .matched = run_a });
+    }
+}
+
+test "after a restore, only what was reported in the minutes before its checkpoint is in doubt" {
+    // Long before the checkpoint, B wrote one file; just before it, A wrote another, or a report was lost, or
+    // the checkpoint gave its place to later ones.
+    const Before = enum { quiet, lost, forgotten };
+    for (std.enums.values(Before)) |before| {
+        errdefer std.debug.print("{t}\n", .{before});
+        var w = try W.init();
+        defer w.deinit();
+        const long: FileKey = .{ .dev = root_dev, .ino = 2920, .gen = 1 };
+        const never_named: FileKey = .{ .dev = root_dev, .ino = 2921, .gen = 1 };
+        const tcp: types.Connection = .{ .proto = .tcp, .flow = .{ .dst = ip4(1, 1, 1, 1), .dport = 443 }, .isn = 5, .boundary_n = 3 };
+        const udp: types.Connection = .{ .proto = .udp, .flow = .{ .sport = 4000, .dst = ip4(1, 1, 1, 1), .dport = 53 }, .boundary_n = 4 };
+        try w.rep(200, write(long, 10));
+        for (10..21) |t| _ = try w.commitAt(@intCast(t), 20 * (t - 9) * second, if (t == 10) &.{wfact(long, 7000)} else &.{});
+        try w.rep(100, write(notes, 21));
+        if (before == .lost) try w.lostAct();
+        const moment = try checkpointNow(&w, 20, 22);
+        if (before == .forgotten) for (0..types.limits.moments) |_| {
+            try w.rep(100, .exit);
+            _ = try checkpointNow(&w, 20, 22);
+        };
+        try restoreTo(&w, moment, 20);
+        const hidden = if (before == .quiet) hidden_said else gap_said;
+        const under_way = try w.commitAt(22, 5 * second, &.{
+            .{ .op = .create, .file = never_named, .mode = 0o644, .entry = try entry(500, "n") },
+            inodeChange(notes, .{ .mtime = true }, 9000),
+        });
+        try w.expect(under_way, hidden);
+        try w.expect(under_way + 1, gap_said);
+        // Data of each, with no report; then the same by A.
+        const landed = try w.commitAt(23, 10 * second, &.{ wfact(notes, 5000), wfact(long, 7000), unowned(8001) });
+        try w.expect(landed, gap_said);
+        for (1..3) |k| try w.expect(landed + k, hidden);
+        try w.expect(try w.conn(tcp), hidden);
+        try w.expect(try w.conn(udp), hidden);
+        try w.rep(100, write(long, 24));
+        try w.expect(try w.commitAt(24, 15 * second, &.{wfact(long, 7000)}), if (before == .quiet) .{ .matched = run_a } else gap_said);
+    }
+}
+
 test "after a restore, a sync brings data written before its checkpoint past its minute, once" {
     for ([_]bool{ false, true }) |taken| {
         var w = try W.init();

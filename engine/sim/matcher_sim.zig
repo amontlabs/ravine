@@ -120,8 +120,8 @@ pub const Law = enum {
     innocent_not_framed,
     /// An act with no report, nothing lost in its window and no other report that reaches it: no
     /// report, exactly. A change of several parts with one of them hidden is one. Where an act of before
-    /// a checkpoint could look the same, and its report was lost or is of the count a restore left, it is a
-    /// gap.
+    /// a checkpoint could look the same, it is a gap when a report was lost since, and can be one when a
+    /// report of before the checkpoint its count starts from was of its file.
     hidden_shown,
     /// The freeing of an inode is what was said of the act that left it with no name; a gap where a name
     /// of it could have gone unseen, and nothing else but one where something was lost.
@@ -399,13 +399,16 @@ const Cp = struct {
     /// Acts made before the moment.
     acts: u8,
     start: Start,
+    /// The kernel's number below which every report had been drained when its line was written, or came
+    /// before the moment: those the matcher can keep with it.
+    told_to: Number = 0,
     taken_line: ?u32 = null,
 };
 
 /// A moment past which an act of before it can still show: the last transaction begun by then, the time of
 /// the first commit from that one on, and the kernel's number; and of one a restore went back to, the last
-/// connection begun by when no packet from before it was sent again.
-const Start = struct { begun: T.Tid, kq: Number, time: ?u64 = null, packets_to: ?u64 = null };
+/// connection begun by when no packet from before it was sent again, and its checkpoint.
+const Start = struct { begun: T.Tid, kq: Number, time: ?u64 = null, packets_to: ?u64 = null, cp: u8 = 0 };
 
 const Op = union(enum) {
     none,
@@ -568,6 +571,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         loss_counts: [max_emits]Count = undefined,
         loss_rings: [max_emits]T.Ring = undefined,
         loss_len: u32 = 0,
+        /// Every report that reached the ring.
+        told: [max_reports]struct { count: Count, n: Number, body: T.Body } = undefined,
+        told_len: u32 = 0,
         losses_told: u32 = 0,
         inflight: [max_acts]u8 = undefined,
         inflight_len: u32 = 0,
@@ -934,6 +940,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const n = self.kq;
             self.kq += 1;
             if (self.ring_len < self.opts.ring) {
+                self.told[self.told_len] = .{ .count = self.m.count(), .n = n, .body = body };
+                self.told_len += 1;
                 self.ring[self.ring_len] = .{ .act = act, .run = run, .pser = pser, .n = n, .body = body };
                 self.ring_len += 1;
                 return true;
@@ -965,6 +973,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             for (self.inflight[0..self.inflight_len]) |a| next = @min(next, self.acts[a].tid);
             for (self.lostf[0..self.lostf_len]) |a| next = @min(next, self.acts[a].tid);
             try self.both("delivered", .{ self.m.count(), next - 1 });
+        }
+
+        fn fileOf(body: *const T.Body) ?u64 {
+            return switch (body.*) {
+                .name => |*x| x.file.ino,
+                .setattr => |*x| x.file.ino,
+                .write => |*x| x.file.ino,
+                .fork, .exec, .exit, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .connect, .touch => null,
+            };
         }
 
         fn fileKey(key: u64) T.FileKey {
@@ -1259,6 +1276,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
 
         fn writeCpLine(self: *Self, c: u8) !void {
             self.cps[c].moment.kernel_at_line = self.kq;
+            self.cps[c].told_to = @max(self.cps[c].kq, if (self.ring_len > 0) self.ring[0].n else self.kq);
             self.cps[c].taken_line = self.rec_len;
             self.append(.{ .cp = .{ .cp = c, .taken = true } });
             self.at = c;
@@ -1497,7 +1515,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.kq = cp.kq;
                     self.tx = cp.tx;
                     self.window_lo = cp.kq;
-                    self.starts[self.m.count()] = .{ .begun = cp.moment.commit, .kq = cp.kq };
+                    self.starts[self.m.count()] = .{ .begun = cp.moment.commit, .kq = cp.kq, .cp = t };
                     self.clock = null;
                     self.applied = cp.moment.commit;
                     // The disk source starts again from the checkpoint's disk.
@@ -1629,9 +1647,51 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 if (self.reachesBack(a, &x.start, false)) continue;
                 from = x.kq;
                 break;
-            } else if (start) |*x| if (self.reachesBack(a, x, true)) return true;
+            } else if (start) |*x| if (self.inPast(a) and self.reachesBack(a, x, true)) return true;
+            return self.lostBetween(act.count, from, act.lo);
+        }
+
+        fn lostBetween(self: *const Self, c: Count, from: Number, to: Number) bool {
             for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, count, ring| {
-                if (ring == .act and count == act.count and from <= n and n < act.lo) return true;
+                if (ring == .act and count == c and from <= n and n < to) return true;
+            }
+            return false;
+        }
+
+        /// Whether the ring lost a report in act `a`'s own count, before a checkpoint it could show an act of
+        /// before: then it is a gap, and not a hidden act.
+        fn lostOlder(self: *const Self, a: u8) bool {
+            return self.starts[self.acts[a].count] == null and self.couldBeOlder(a);
+        }
+
+        /// Whether a report from before the checkpoint act `a`'s count starts from was of its file or of its
+        /// kind of packet, or one was lost. The matcher keeps those of the last minutes alone.
+        fn inPast(self: *const Self, a: u8) bool {
+            const act = &self.acts[a];
+            var count = act.count;
+            while (self.starts[count]) |x| {
+                const cp = &self.cps[x.cp];
+                // One there was no room for is lost too.
+                if (!self.m.hadRoom(cp.moment.count)) return true;
+                for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, c, ring| {
+                    if (ring == .act and c == cp.moment.count and n < cp.moment.kernel_at_line) return true;
+                }
+                for (self.told[0..self.told_len]) |*t| {
+                    if (t.count != cp.moment.count or t.n >= cp.told_to) continue;
+                    if (switch (t.body) {
+                        .tcp_syn => act.kind == .tcp,
+                        .udp_send => act.kind == .udp,
+                        .blkwrite => switch (act.kind) {
+                            .write, .share, .raw, .meta => true,
+                            .tcp, .udp, .create, .chmod, .link, .dirty, .unlink, .slot, .unnamed, .free, .parts => false,
+                        },
+                        .name, .setattr, .write => !act.kind.boundary() and fileOf(&t.body).? == act.key,
+                        .fork, .exec, .exit, .sync, .egress, .connect, .touch => false,
+                    }) return true;
+                }
+                // With the fault of one count for all, there is none before.
+                if (cp.moment.count >= count) return false;
+                count = cp.moment.count;
             }
             return false;
         }
@@ -1651,10 +1711,23 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             };
         }
 
+        /// Whether the content act `a` shows can hold some that was written before the checkpoint its count
+        /// starts from.
+        fn holdsOlder(self: *const Self, a: u8) bool {
+            const act = &self.acts[a];
+            const x = &(self.starts[act.count] orelse return false);
+            return self.inPast(a) and switch (act.kind) {
+                .write, .share, .raw => self.reachesBack(a, x, true),
+                .dirty => act.grows and (act.tid <= x.begun or self.timeOf(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
+                    (self.isSynced(a) and !self.landedSince(a, x.begun))),
+                .tcp, .udp, .create, .chmod, .link, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
+            };
+        }
+
         /// Whether data of the file landed before act `a` in a transaction past `begun`.
         fn landedSince(self: *const Self, a: u8, begun: T.Tid) bool {
-            for (self.acts[0..a], 0..) |*o, oi| {
-                if (o.key != self.acts[a].key or o.tid <= begun or !self.hist.isSet(oi)) continue;
+            for (self.acts[0..a]) |*o| {
+                if (o.key != self.acts[a].key or o.tid <= begun or o.count != self.acts[a].count) continue;
                 switch (o.kind) {
                     .write, .share => return true,
                     .tcp, .udp, .create, .chmod, .link, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
@@ -1786,9 +1859,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                             if (seen(fail(.freeing_follows, step, "act {d}, a freeing, shown as {any}, where act {d} left it with no name and is {any}", .{ a, o, act.of.?, was }))) |v| return v;
                     }
                 } else if (act.hidden and act.kind != .meta and (act.kind == .parts or (!act.claimed and act.said_by == 0 and !act.lands_a_data))) {
-                    const want: T.FactOpinion = .{ .unattributed = if (self.couldBeOlder(a)) .gap else .no_report };
-                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !o.eql(want))
-                        if (seen(fail(.hidden_shown, step, "act {d} ({t}), hidden and no gap in its window, shown as {any}, not {any}", .{ a, act.kind, o, want }))) |v| return v;
+                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !(o.eql(.{ .unattributed = .gap }) and self.couldBeOlder(a)) and
+                        (!o.eql(.{ .unattributed = .no_report }) or self.lostOlder(a)))
+                        if (seen(fail(.hidden_shown, step, "act {d} ({t}), hidden and no gap in its window, shown as {any}", .{ a, act.kind, o }))) |v| return v;
                 } else if (!act.hidden and !act.claimed) {
                     // A touched process's acts are unverified, never its run's.
                     const own: T.FactOpinion = if (act.touched) .unverified_touched else .{ .matched = act.run };
@@ -1797,7 +1870,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     if (act.kind == .create and act.unseen and o.eql(.{ .unattributed = .gap })) continue;
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
                         if (seen(fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
-                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !self.gapSince(a) and !o.eql(own))
+                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !self.gapSince(a) and !(self.holdsOlder(a) and o.eql(.{ .unattributed = .gap })) and !o.eql(own))
                         if (seen(fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                 }
                 if (act.run == run_b and o.eql(.{ .matched = run_a }) and !(act.lands_a_data and self.opts.without != .innocent_not_framed))
@@ -1907,7 +1980,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     // A table with no room is a fault of its own.
                     // A file with no name at the checkpoint a restore went back to: who removed it is
                     // of the count before.
-                    const before = self.acts[a].kind == .free and self.acts[self.acts[a].of.?].count != self.acts[a].count;
+                    // Content written soon after it to a file written soon before can hold both.
+                    const before = self.holdsOlder(a) or (self.acts[a].kind == .free and self.acts[self.acts[a].of.?].count != self.acts[a].count);
                     if (!o.eql(.{ .matched = self.acts[a].run }) and !((is_tight or before) and o.eql(.{ .unattributed = .gap })))
                         return fail(.attributed_if_no_fault, self.step, "act {d} of run {d} ends as {any} with no fault", .{ a, self.acts[a].run, o });
                 }

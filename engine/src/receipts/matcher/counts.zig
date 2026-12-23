@@ -9,11 +9,12 @@
 //!
 //! No loss is refused: with the table of gaps full, the two nearest gaps of a count become one that
 //! covers both, which can only make more facts a gap. With the table of moments full the oldest is
-//! let go, and a gap reaches the facts after it from further back, never less far. A moment is all a
-//! checkpoint leaves here: no report is kept for one.
+//! let go, and a gap reaches the facts after it from further back, never less far. Beside its moment a
+//! checkpoint leaves which inodes were reported of in the minutes before it (`past.zig`), and no report.
 
 const std = @import("std");
 const types = @import("types.zig");
+const past_mod = @import("past.zig");
 
 const Count = types.Count;
 const Number = types.Number;
@@ -85,6 +86,8 @@ pub fn CountsSized(comptime size: types.Size) type {
         moments: [size.moments]Moment = undefined,
         /// By moment, the time of the first commits from its `commit` on, as `Parent.time`.
         times: [size.moments]?u64 = undefined,
+        /// By moment, what was reported in the minutes before it.
+        pasts: [size.moments]past_mod.Past = undefined,
         moment_len: u32 = 0,
 
         /// Opens a count. The first one has no parent; one opened by a restore or a fork starts from
@@ -293,18 +296,37 @@ pub fn CountsSized(comptime size: types.Size) type {
 
         /// Keeps a moment. A fact's window starts at the last moment it comes after, so the oldest is
         /// the one to let go: without it a window starts earlier and more gaps reach the fact. `time` is
-        /// that of the last commits judged, for one no transaction was under way at.
-        pub fn addMoment(self: *Self, m: Moment, time: ?u64) Error!void {
+        /// that of the last commits judged, for one no transaction was under way at. Gives the place for what
+        /// was reported before it.
+        pub fn addMoment(self: *Self, m: Moment, time: ?u64) Error!*past_mod.Past {
             if (m.count >= self.len) return error.UnknownCount;
             if (self.moment_len == size.moments) {
                 self.infos[self.moments[0].count].moments_gone = true;
                 std.mem.copyForwards(Moment, self.moments[0 .. size.moments - 1], self.moments[1..]);
                 std.mem.copyForwards(?u64, self.times[0 .. size.moments - 1], self.times[1..]);
+                std.mem.copyForwards(past_mod.Past, self.pasts[0 .. size.moments - 1], self.pasts[1..]);
                 self.moment_len -= 1;
             }
             self.moments[self.moment_len] = m;
             self.times[self.moment_len] = if (m.commit <= self.infos[m.count].commit) time else null;
             self.moment_len += 1;
+            return &self.pasts[self.moment_len - 1];
+        }
+
+        /// What was reported before moment `m`; null when it was let go, or never came.
+        pub fn pastOf(self: *const Self, m: *const Moment) ?*const past_mod.Past {
+            for (self.moments[0..self.moment_len], self.pasts[0..self.moment_len]) |*x, *p| {
+                if (x.count == m.count and x.kernel == m.kernel and x.commit == m.commit and x.boundary == m.boundary) return p;
+            }
+            return null;
+        }
+
+        /// The places of the moments that the report numbered `n` of count `c` came before, whose lines came
+        /// first.
+        pub fn lateFor(self: *Self, c: Count, n: Number) []past_mod.Past {
+            var from = self.moment_len;
+            while (from > 0 and self.moments[from - 1].count == c and self.moments[from - 1].kernel > n) from -= 1;
+            return self.pasts[from..self.moment_len];
         }
 
         /// A fact's place in its own source: its commit, or the boundary's number.
@@ -410,10 +432,13 @@ test "with every gap taken the nearest two become one, and no loss is refused or
 }
 
 test "a checkpoint past the last the table holds moves the window's start as any other" {
-    var c: Counts = .{};
+    const c = try testing.allocator.create(Counts);
+    defer testing.allocator.destroy(c);
+    c.len = 0;
+    c.moment_len = 0;
     const boot = try c.open(null, 0, 0);
     for (1..limits.moments + 10) |i| {
-        try c.addMoment(.{ .count = boot, .kernel = i * 10, .kernel_at_line = i * 10, .commit = @intCast(i), .boundary = i }, null);
+        _ = try c.addMoment(.{ .count = boot, .kernel = i * 10, .kernel_at_line = i * 10, .commit = @intCast(i), .boundary = i }, null);
     }
     try testing.expectEqual(@as(Number, (limits.moments + 9) * 10), try c.windowStart(boot, .{ .commit = limits.moments + 10 }, false));
 }

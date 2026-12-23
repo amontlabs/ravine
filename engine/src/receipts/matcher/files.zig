@@ -65,6 +65,10 @@ pub const Hasher = struct {
         return self.pair(dir, tid);
     }
 
+    pub fn inode(self: Hasher, ino: u64) u64 {
+        return self.pair(ino, 0);
+    }
+
     pub fn connection(self: Hasher, proto: types.Proto, dst: u128, dport: u16, isn: u32) u64 {
         const to = self.pair(@truncate(dst), @truncate(dst >> 64));
         return self.pair(to, (@as(u64, @backingInt(proto)) << 48) | (@as(u64, dport) << 32) | isn);
@@ -98,8 +102,10 @@ pub const State = struct { mode: u16, size: u64 };
 
 /// The names of a file: one count for all that ask.
 pub const Names = struct {
-    /// Its creation was seen, so `count` is of every name it has that the disk source said.
+    /// Its creation was seen, so `count` is of every name it has that the disk source said; and the commit
+    /// that showed it.
     whole: bool = false,
+    made_at: Tid = 0,
     /// One was made where the disk source did not see it, or can have been.
     unseen: bool = false,
     dir_len: u8 = 0,
