@@ -59,6 +59,7 @@ export function ProductView({
   const areaStripRef = useRef<HTMLElement | null>(null);
   const activeChipRef = useRef<HTMLButtonElement | null>(null);
   const focusTitleRef = useRef<HTMLHeadingElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
   const handleHoverArea = useCallback((next: string | null, immediate = false) => {
     if (leaveTimerRef.current !== null) {
@@ -293,6 +294,7 @@ export function ProductView({
             </div>
             <label className="ws-search">
               <input
+                ref={searchRef}
                 type="search"
                 className="ws-search-in"
                 placeholder="Search features"
@@ -319,7 +321,16 @@ export function ProductView({
           ) : (
             <div className="ws-empty-bar">
               <span>No features match “{trimmed}”.</span>
-              <button type="button" className="ws-btn-soft" onClick={() => onSearch('')}>
+              <button
+                type="button"
+                className="ws-btn-soft"
+                onClick={(event) => {
+                  onSearch('');
+                  // The button leaves with the search. A press with no pointer (detail 0) came from the keyboard or a
+                  // screen reader, which goes on from the field; a finger's would open a phone's keyboard.
+                  if (event.detail === 0) searchRef.current?.focus({ preventScroll: true });
+                }}
+              >
                 Clear search
               </button>
             </div>

@@ -272,6 +272,23 @@ describe('Workshop App', () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Engine & checks' })));
   });
 
+  it('gives the keyboard the search field when "Clear search" leaves with the search', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} />);
+    const field = screen.getByLabelText('Search features');
+    await user.type(field, 'zzz-no-such-feature');
+    screen.getByRole('button', { name: 'Clear search' }).focus();
+    await user.keyboard('{Enter}');
+    expect(field).toHaveValue('');
+    expect(document.activeElement).toBe(field);
+
+    // A press with a finger or the mouse does not open a phone's keyboard.
+    await user.type(field, 'zzz-no-such-feature');
+    await user.click(screen.getByRole('button', { name: 'Clear search' }));
+    expect(field).toHaveValue('');
+    expect(document.activeElement).not.toBe(field);
+  });
+
   it('leaves no area highlighted once the card that was clicked has gone', async () => {
     const user = userEvent.setup();
     vi.stubGlobal('scrollTo', () => {});
