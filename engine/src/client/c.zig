@@ -201,6 +201,21 @@ fn clientOptions() client_mod.Options {
     return opts;
 }
 
+/// How long a handle tries to reach another machine again after its connection dropped. Each try is
+/// an ssh session, which takes as long as the machine takes to answer or not to: as many as for an
+/// engine of this machine would keep a call waiting for minutes on a server that is gone.
+const remote_reconnect_ms = 30_000;
+
+/// How the client and the follower of a handle to the engine at `where` connect.
+fn optionsAt(where: *const Where) client_mod.Options {
+    var opts = clientOptions();
+    switch (where.*) {
+        .local => {},
+        .ssh => opts.reconnect_ms = remote_reconnect_ms,
+    }
+    return opts;
+}
+
 /// How many calls hold the handle `h` now, for tests: 0 for a handle the table does not hold.
 pub fn callsIn(h: RavineClient) u32 {
     g.mutex.lock();
@@ -676,7 +691,7 @@ pub export fn ravine_client_open_ssh_at(ssh_target: RavineStr, remote_data_dir: 
 /// Connects to the engine at `where`, whose texts it takes, and hands out its handle in `o`.
 /// Tracked in `g.draining` by `beginOpen`/`finishOpen` so `ravine_client_deinit` waits for it.
 fn openAt(ctx: OpenCtx, where: Where, o: *RavineClient) RavineStatus {
-    const client = Client.openAt(ctx.gpa, where.target(), clientOptions()) catch |err| {
+    const client = Client.openAt(ctx.gpa, where.target(), optionsAt(&where)) catch |err| {
         where.free(ctx.gpa);
         return fromError(err);
     };
@@ -1048,7 +1063,7 @@ fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *
         if (e.follower) |f| return .{ .f = f, .made = false };
     }
     if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
-    const f = try Follower.createAt(g.gpa, e.where.target(), clientOptions());
+    const f = try Follower.createAt(g.gpa, e.where.target(), optionsAt(&e.where));
     // Listed in the entry before it connects, and until it connected: a close from here on
     // cancels it, and the connection ends at once.
     var node: Connecting = .{ .f = f };

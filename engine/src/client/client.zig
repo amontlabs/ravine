@@ -99,6 +99,9 @@ pub const Options = struct {
     /// connection drops, and how many times a connection that fails to open is tried again.
     retries: u32 = 50,
     retry_delay_ms: u32 = 100,
+    /// How long connecting again is tried at the most, whatever tries are left: none begins past it.
+    /// Null for no limit but the tries.
+    reconnect_ms: ?u32 = null,
     io_timeout_ms: u32 = 30_000,
     /// The user the engine must run as; this client's own when null.
     expected_uid: ?sys.Uid = null,
@@ -463,11 +466,12 @@ pub const ReadClient = struct {
     /// its own, may name other rows by the same ids: the client works in it no more, and says so
     /// with `HistoryChanged`.
     fn reconnect(self: *ReadClient) Error!void {
+        const until: ?socket.Deadline = if (self.opts.reconnect_ms) |ms| socket.Deadline.afterMs(ms) catch null else null;
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             if (self.conn.open(&self.route, self.opts)) |_| break else |err| switch (err) {
                 // A client cancelled by a close never connects again: it stops trying at once.
-                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return error.EngineUnreachable,
+                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled() or (until != null and until.?.expired())) return error.EngineUnreachable,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
             }
             // A close on another thread ends the wait, and the client connects no more.
@@ -3351,6 +3355,25 @@ test "a line the server's shell prints for every command does not hide its engin
         defer client.close();
         try testing.expectEqual(@as(u128, 7), @backingInt(client.history()));
     }
+}
+
+test "a read from a server that went away is given up in time, however many tries are left" {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sshTestDir(&dir_buf);
+    defer sys.removeTreeQuiet(testing.allocator, dir, 2);
+    const frame = try testing.allocator.create(socket.FrameBuf);
+    defer testing.allocator.destroy(frame);
+    const welcome: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(7), .last_event = @fromBackingInt(1), .nonce = @splat(9) };
+    try sys.writeFileAtomic(dir, "welcome", socket.encodeMessage(frame, .welcome, 0, 0, &socket.no_nonce, &welcome));
+    // It is reached once. After that ssh takes its time to say that it is not.
+    var body_buf: [2 * sys.path_max + 128]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake = try remote.writeFakeSsh(dir, "ssh", try std.fmt.bufPrint(&body_buf, "cd '{s}'\nif mkdir reached 2>/dev/null; then exec cat welcome; fi\nsleep 0.3\nexit 255", .{dir}), &ssh_buf);
+    const client = try ReadClient.connectSsh(testing.allocator, "me@devbox", null, .{ .retries = 200, .retry_delay_ms = 1, .reconnect_ms = 400, .io_timeout_ms = 20_000, .ssh_path = fake });
+    defer client.close();
+    const deadline = try socket.Deadline.afterMs(20_000);
+    try testing.expectError(error.EngineUnreachable, client.readActionReplyBorrowed(.engine, .status, &{}));
+    try testing.expect(!deadline.expired());
 }
 
 test "a target or a data directory ssh or a shell would read as more than a word runs no ssh" {
