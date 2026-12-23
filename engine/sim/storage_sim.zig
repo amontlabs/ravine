@@ -24,11 +24,13 @@
 //!   and every restore, fork and drop succeeds (`*SucceedsIfNoFault`).
 //!
 //! One scripted history meets every case of the table; it is struck at every call by each crash
-//! (`lose_all`, `keep_first`, `zero_fill`, `out_of_order`) and by a full volume. After a crash the
-//! helper starts again (`HRestart`, `RRecover`, `KRecover`, `TRecover`), every law is checked on
-//! the drive's bytes, and one more checkpoint is taken and read. Random histories follow, over a
-//! range of seeds, each struck at a random call or not at all. Then each planted fault must be
-//! caught.
+//! (`lose_all`, `keep_first`, `zero_fill`, `out_of_order`) and by a full volume, and by two of them:
+//! a full volume then a crash, and a crash then another, most of which strikes the start that
+//! follows the first. After a crash the helper starts again (`HRestart`, `RRecover`, `KRecover`,
+//! `TRecover`), as often as its start is struck, every law is checked on the drive's bytes, and one
+//! more checkpoint is taken and read. Random histories follow, over a range of seeds, each struck at
+//! a random call or not at all. Then each planted fault must be caught, by its own law
+//! (`caught_by`), and each law has one.
 
 const std = @import("std");
 const storage = @import("storage");
@@ -79,11 +81,37 @@ pub const Violation = struct {
     }
 };
 
-pub const Fault = enum { none, no_fence, no_batch_wait, no_scrub, scrub_before_apply, grandchild_from_unmade, skip_crc, database_as_bytes, log_not_sealed };
+/// A fault planted to show a check catches it: in the storage, by its own `Planted`, or here, in what
+/// the simulator asks of the storage and of the machine.
+pub const Fault = enum {
+    none,
+    no_fence,
+    no_batch_wait,
+    no_scrub,
+    scrub_before_apply,
+    grandchild_from_unmade,
+    skip_crc,
+    database_as_bytes,
+    log_not_sealed,
+    /// No flush the helper makes while it starts makes anything durable.
+    start_unflushed,
+    /// A restore puts back the disk it was asked to leave.
+    restore_of_the_save,
+    /// A restore that fails leaves the checkpoint it was to put back as the live disk.
+    failed_restore_swaps,
+    /// A fork is made of another checkpoint than the one it is recorded as.
+    fork_of_another,
+    /// A fork of a fork keeps the login its parent's source held.
+    grandchild_with_the_login,
+    /// The storage is never told of a moment the engine asked for.
+    moment_not_told,
+    /// The start is told that the moments under way when the machine stopped were taken.
+    untaken_moment_kept,
+};
 
 fn plantedOf(f: Fault) Planted {
     return switch (f) {
-        .none => .{},
+        .none, .start_unflushed, .restore_of_the_save, .failed_restore_swaps, .fork_of_another, .grandchild_with_the_login, .moment_not_told, .untaken_moment_kept => .{},
         .no_fence => .{ .no_fence = true },
         .no_batch_wait => .{ .no_batch_wait = true },
         .no_scrub => .{ .no_scrub = true },
@@ -95,15 +123,32 @@ fn plantedOf(f: Fault) Planted {
     };
 }
 
-/// The laws a planted fault must break.
-fn catchers(f: Fault) []const Law {
-    return switch (f) {
-        .none => &.{},
-        .no_fence, .no_batch_wait, .skip_crc => &.{.checkpoints_read_back_as_taken},
-        .no_scrub, .scrub_before_apply => &.{ .fork_holds_no_login_of_main, .grandchild_holds_no_login_of_main },
-        .database_as_bytes, .log_not_sealed => &.{.fork_reads_mains_rows},
-        .grandchild_from_unmade => &.{ .grandchild_holds_no_login_of_main, .grandchild_holds_its_source },
-    };
+/// The law that catches each planted fault. Every law has a fault planted for it.
+pub const caught_by: std.EnumArray(Fault, ?Law) = .init(.{
+    .none = null,
+    .no_fence = .checkpoints_read_back_as_taken,
+    .no_batch_wait = .checkpoints_read_back_as_taken,
+    .skip_crc = .checkpoints_read_back_as_taken,
+    .start_unflushed = .checkpoints_read_back_as_taken,
+    .no_scrub = .fork_holds_no_login_of_main,
+    .scrub_before_apply = .fork_holds_no_login_of_main,
+    .database_as_bytes = .fork_reads_mains_rows,
+    .log_not_sealed = .fork_reads_mains_rows,
+    .grandchild_from_unmade = .grandchild_holds_its_source,
+    .restore_of_the_save = .restored_disk_is_the_checkpoint,
+    .failed_restore_swaps = .restore_swaps_only_after_its_save,
+    .fork_of_another = .fork_holds_its_source,
+    .grandchild_with_the_login = .grandchild_holds_no_login_of_main,
+    .moment_not_told = .operations_succeed_without_faults,
+    .untaken_moment_kept = .helper_starts_after_a_crash,
+});
+
+comptime {
+    for (std.enums.values(Law)) |law| {
+        for (std.enums.values(Fault)) |f| {
+            if (caught_by.get(f) == law) break;
+        } else @compileError("no fault is planted for a law: " ++ @tagName(law));
+    }
 }
 
 const Action = enum {
@@ -160,6 +205,11 @@ const World = struct {
     skip_clean_checks: bool = false,
     ever_struck: bool = false,
     checked_since_change: bool = false,
+    /// The machine's calls as `io` gives them, and whether the helper is starting.
+    machine: io.StorageIo.VTable = undefined,
+    starting: bool = false,
+    /// Starts a second crash struck.
+    starts_cut: u64 = 0,
     // The guest.
     logical: []u8,
     want: []u8,
@@ -214,7 +264,7 @@ const World = struct {
             try image.addEntry(w.logical, image.root_block, ino, name, 1);
         }
         Rows.writeDatabase(blk(w.logical, database_block), false);
-        Rows.writeLog(blk(w.logical, log_block), 1, false);
+        Rows.writeLog(blk(w.logical, log_block), 1);
         // The transcript's other name starts like a token and is none. What a longer name left after
         // it reads on as one, and a name removed further on was one.
         try image.addEntry(w.logical, image.root_block, transcript_ino, token ++ "a", 1);
@@ -224,7 +274,32 @@ const World = struct {
         w.putToken(w.logical, image.root_block, after + 100);
         @memcpy(w.want, w.logical);
         try w.sim.writeDurable(chain.disk_name, w.want);
-        w.store = try Store.init(a, w.sim.storage(), plantedOf(fault), .{});
+        w.machine = w.sim.storage().vtable.*;
+        w.machine.fullsync = fullsync;
+        w.machine.sync_dir = syncDir;
+        w.store = try Store.init(a, w.io_(), plantedOf(fault), .{});
+    }
+
+    /// The machine as the helper has it: the simulated one, whose flushes the plant
+    /// `start_unflushed` makes idle while the helper starts.
+    fn io_(w: *World) io.StorageIo {
+        return .{ .ptr = &w.sim, .vtable = &w.machine };
+    }
+
+    fn idle(ptr: *anyopaque) bool {
+        const sim: *io.SimStorageIo = @ptrCast(@alignCast(ptr));
+        const w: *World = @fieldParentPtr("sim", sim);
+        return w.starting and w.fault == .start_unflushed;
+    }
+
+    fn fullsync(ptr: *anyopaque, h: io.Handle) io.Error!void {
+        const sim: *io.SimStorageIo = @ptrCast(@alignCast(ptr));
+        if (!idle(ptr)) return sim.storage().fullsync(h);
+    }
+
+    fn syncDir(ptr: *anyopaque) io.Error!void {
+        const sim: *io.SimStorageIo = @ptrCast(@alignCast(ptr));
+        if (!idle(ptr)) return sim.storage().syncDir();
     }
 
     fn blk(buf: []u8, b: u64) *[bs]u8 {
@@ -314,7 +389,7 @@ const World = struct {
     /// A commit in the database: its log starts anew over the one before, and the row it holds has
     /// another token.
     fn commitRow(w: *World) !void {
-        Rows.writeLog(blk(w.want, log_block), Rows.commitOf(blk(w.want, log_block)) + 1, false);
+        Rows.writeLog(blk(w.want, log_block), Rows.commitOf(blk(w.want, log_block)) + 1);
         try w.queue(.write, log_block);
     }
 
@@ -427,7 +502,7 @@ const World = struct {
         const id = w.next_id;
         w.next_id += 1;
         const img = try w.liveImage();
-        w.st().moment(id) catch |err| switch (err) {
+        if (w.fault != .moment_not_told) w.st().moment(id) catch |err| switch (err) {
             error.Crashed => return error.Crashed,
             error.NoSpace, error.Paused, error.DiskUnsure => return,
             else => return w.opFailed("a moment", err),
@@ -498,7 +573,7 @@ const World = struct {
         try w.guestFlush();
         if (w.keptImage(save_id) == null) return;
         w.restoring = .{ .target = target, .save = .{ .id = save_id, .image = save_img } };
-        storage.restore.run(w.st(), target.id, save_id) catch |err| switch (err) {
+        storage.restore.run(w.st(), if (w.fault == .restore_of_the_save) save_id else target.id, save_id) catch |err| switch (err) {
             error.Crashed => return error.Crashed,
             // Committed: the engine ends the swap before the computer starts.
             error.Unfinished => storage.restore.finish(w.st()) catch |e| switch (e) {
@@ -507,6 +582,7 @@ const World = struct {
             },
             else => {
                 w.restoring = null;
+                if (w.fault == .failed_restore_swaps) try w.sim.writeDurable(chain.disk_name, target.image);
                 const live = w.sim.contents(chain.disk_name) orelse "";
                 if (!std.mem.eql(u8, live, save_img)) w.fail(.restore_swaps_only_after_its_save, "the restore of {d} failed with {s} and the live disk is not its save {d}", .{ target.id, @errorName(err), save_id });
                 return w.opFailed("a restore", err);
@@ -549,8 +625,11 @@ const World = struct {
         const c = w.kept.items[w.prng.random().uintLessThan(usize, w.kept.items.len)];
         const id = w.next_fork;
         w.next_fork += 1;
-        const job = fork.Job.start(w.st(), .{ .checkpoint = c.id }, id, &tokens) catch |err| return w.opFailed("a fork's start", err);
-        try w.forks.append(w.a, .{ .id = id, .parent = null, .pin = c.id, .job = job, .source = c.image });
+        const read = if (w.fault != .fork_of_another) c.id else for (w.kept.items) |other| {
+            if (!std.mem.eql(u8, other.image, c.image)) break other.id;
+        } else c.id;
+        const job = fork.Job.start(w.st(), .{ .checkpoint = read }, id, &tokens) catch |err| return w.opFailed("a fork's start", err);
+        try w.forks.append(w.a, .{ .id = id, .parent = null, .pin = read, .job = job, .source = c.image });
     }
 
     fn grandchildStart(w: *World) !void {
@@ -576,6 +655,11 @@ const World = struct {
                 },
                 else => return w.opFailed("a grandchild", err),
             };
+        }
+        if (w.fault == .grandchild_with_the_login) {
+            const disk = try w.a.dupe(u8, w.sim.contents(chain.fork_raw(&nb, id)) orelse "");
+            w.putToken(disk, w.login_block, 100);
+            try w.sim.writeDurable(chain.fork_raw(&nb, id), disk);
         }
         try w.forks.append(w.a, .{ .id = id, .parent = parent.id, .pin = null, .job = null, .made = true, .source = src });
     }
@@ -736,22 +820,47 @@ const World = struct {
         }
     }
 
-    /// After a crash: the helper starts again on the drive's bytes with what the engine's catalog
-    /// says, the engine settles what was under way, every law is checked, one more checkpoint is
-    /// taken and read, and the guest boots on the drive's disk. The history then goes on.
+    /// After a crash: the helper starts again, once more each time its start is struck too, until it
+    /// is up.
     fn recover(w: *World) !void {
+        while (true) {
+            w.recoverOnce() catch |err| switch (err) {
+                error.Crashed => {
+                    w.starts_cut += 1;
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+    }
+
+    /// The helper starts on the drive's bytes with what the engine's catalog says, the engine settles
+    /// what was under way, every law is checked, one more checkpoint is taken and read, and the guest
+    /// boots on the drive's disk. The history then goes on. `error.Crashed` when a second strike cuts
+    /// it: what the engine had under way is then still so.
+    fn recoverOnce(w: *World) !void {
         w.ever_struck = true;
+        const second = if (w.sim.fault2) |f| (if (f.at > w.sim.calls) f else null) else null;
         w.sim.restart();
+        w.sim.fault2 = second;
         w.store = null;
         w.inflight.clearRetainingCapacity();
         w.outbox.clearRetainingCapacity();
-        // Moments not yet taken are never taken.
-        w.pending.clearRetainingCapacity();
         var kept: std.ArrayList(u64) = .empty;
         for (w.kept.items) |c| try kept.append(w.a, c.id);
+        // Moments not yet taken are never taken.
+        var told: std.ArrayList(u64) = .empty;
+        try told.appendSlice(w.a, kept.items);
+        if (w.fault == .untaken_moment_kept) for (w.pending.items) |c| try told.append(w.a, c.id);
+        w.pending.clearRetainingCapacity();
         var made: std.ArrayList(u64) = .empty;
         for (w.forks.items) |f| if (f.made) try made.append(w.a, f.id);
-        const started = storage.startup(w.a, w.sim.storage(), plantedOf(w.fault), .{ .kept = kept.items, .forks_made = made.items }) catch |err| {
+        w.starting = true;
+        const maybe = storage.startup(w.a, w.io_(), plantedOf(w.fault), .{ .kept = told.items, .forks_made = made.items });
+        w.starting = false;
+        if (w.sim.crashed) return error.Crashed;
+        const started = maybe catch |err| {
             w.fail(.helper_starts_after_a_crash, "the helper does not start: {s}", .{@errorName(err)});
             return;
         };
@@ -760,12 +869,12 @@ const World = struct {
         if (w.restoring) |r| {
             // `RRecover`: the start says which disk is live, and it is that one.
             const done = started.restored != null or (storage.restore.finished(w.sim.storage(), r.save.id) catch false);
+            if (w.sim.crashed) return error.Crashed;
             const want = if (done) r.target.image else r.save.image;
             if (!std.mem.eql(u8, live_now, want)) {
                 w.fail(.restore_swaps_only_after_its_save, "a restore struck by a crash: the start says {s}, and the live disk is not that", .{if (done) "finished" else "not done"});
                 return;
             }
-            w.restoring = null;
         } else if (started.restored != null) {
             w.fail(.restore_swaps_only_after_its_save, "the start finished a restore no one ran", .{});
             return;
@@ -789,28 +898,35 @@ const World = struct {
         const id = w.next_id;
         w.next_id += 1;
         w.st().moment(id) catch |err| {
+            if (w.sim.crashed) return error.Crashed;
             w.fail(.helper_starts_after_a_crash, "no moment after the start: {s}", .{@errorName(err)});
             return;
         };
         const taken = w.st().flushDisk() catch |err| {
+            if (w.sim.crashed) return error.Crashed;
             w.fail(.helper_starts_after_a_crash, "no flush after the start: {s}", .{@errorName(err)});
             return;
         };
+        if (w.sim.crashed) return error.Crashed;
         if (taken.len != 1) w.fail(.operations_succeed_without_faults, "the moment after the start was not taken", .{});
         try w.kept.append(w.a, .{ .id = id, .image = live });
         // `TRecover`: a drop under way resumes once a newer moment is open, since the crash may
         // have left the dropped checkpoint's delta the newest.
         if (w.dropping) |drop_id| {
             storage.thin.drop(w.st(), drop_id) catch |err| {
+                if (w.sim.crashed) return error.Crashed;
                 w.fail(.helper_starts_after_a_crash, "the drop of {d} does not resume: {s}", .{ drop_id, @errorName(err) });
                 return;
             };
+            if (w.sim.crashed) return error.Crashed;
             w.dropping = null;
         }
+        w.restoring = null;
         w.check();
         w.checked_since_change = true;
         try w.booted(live);
-        // From here the machine runs with no fault: every operation must succeed.
+        // From here the machine runs with no fault but a second still to come: every operation must
+        // succeed until it strikes.
         w.sim.struck = false;
     }
 
@@ -929,9 +1045,7 @@ fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
         if (!image.blockUsed(out, b)) @memset(out[b * bs ..][0..bs], 0);
     }
     Rows.writeDatabase(out[database_block * bs ..][0..bs], true);
-    // A crash can have left no log.
-    const last = Rows.commitOf(source[log_block * bs ..][0..bs]);
-    if (last > 0) Rows.writeLog(out[log_block * bs ..][0..bs], last, true);
+    Rows.cleanLog(out[log_block * bs ..][0..bs], source[log_block * bs ..][0..bs]);
     return out;
 }
 
@@ -1023,25 +1137,60 @@ const Rows = struct {
         if (!clean) for (5..pages) |p| fill(out[p * page ..][0..page], 3, @intCast(p), false, 77);
     }
 
-    fn writeLog(out: *[bs]u8, commit: u32, clean: bool) void {
+    fn writeLog(out: *[bs]u8, commit: u32) void {
         @memset(out, 0);
         var sum: [2]u32 = @splat(0);
         for ([_]u32{ 0x377f0683, 3007000, page, commit, commit, 7 }, 0..) |v, i| put(out, 4 * i, u32, v);
         add(&sum, out[0..24]);
         for (sum, 0..) |v, i| put(out, 24 + 4 * i, u32, v);
         for ([_]u32{ commit, commit - 1 }, 0..) |c, i| {
-            // The old frames' sums went on from others. Their pages are emptied, and their heads stay.
+            // The old frames' sums went on from others.
             if (i == 1) sum = .{ c, 7 };
-            for ([_]Page{ table(c, clean and i == 0), further(2, c, clean and i == 0) }, [_]u32{ 2, 4 }, [_]u32{ 0, pages }, 0..) |bytes, p, end, k| {
+            for ([_]Page{ table(c, false), further(2, c, false) }, [_]u32{ 2, 4 }, [_]u32{ 0, pages }, 0..) |bytes, p, end, k| {
                 const at = out[32 + (2 * i + k) * frame ..][0..frame];
                 for ([_]u32{ p, end, c, 7 }, 0..) |v, j| put(at, 4 * j, u32, v);
                 at[24..].* = bytes;
                 add(&sum, at[0..8]);
                 add(&sum, at[24..]);
                 for (sum, 0..) |v, j| put(at, 16 + 4 * j, u32, v);
-                if (i == 1 and clean) @memset(at[24..], 0);
             }
         }
+    }
+
+    /// The log `src` as the scrub's rule leaves it, into `out`, which holds it with every token
+    /// overwritten. A power cut may have left a part of a new log over the rest of the one before:
+    /// a log whose head does not hold is no log, and stays so. Else its one commit, when both its
+    /// frames hold, is made again from its rows; every other frame keeps the head it has and loses
+    /// its page, and the sums of the frames that held go over what they hold now.
+    fn cleanLog(out: *[bs]u8, src: *const [bs]u8) void {
+        var sum: [2]u32 = @splat(0);
+        add(&sum, src[0..24]);
+        if (std.mem.readInt(u32, src[0..4], .big) != 0x377f0683 or !isSum(&sum, src[24..32])) return;
+        const commit = commitOf(src);
+        var held: usize = 0;
+        while (held < 4) : (held += 1) {
+            const at = src[32 + held * frame ..][0..frame];
+            if (!std.mem.eql(u8, at[8..16], src[16..24])) break;
+            add(&sum, at[0..8]);
+            add(&sum, at[24..]);
+            if (!isSum(&sum, at[16..24])) break;
+        }
+        const pages_clean = [_]Page{ table(commit, true), further(2, commit, true) };
+        sum = @splat(0);
+        add(&sum, src[0..24]);
+        for (0..4) |k| {
+            const at = out[32 + k * frame ..][0..frame];
+            at[0..24].* = src[32 + k * frame ..][0..24].*;
+            if (held >= 2 and k < 2) at[24..].* = pages_clean[k] else @memset(at[24..], 0);
+            if (k >= held) continue;
+            add(&sum, at[0..8]);
+            add(&sum, at[24..]);
+            for (sum, 0..) |v, j| put(at, 16 + 4 * j, u32, v);
+        }
+    }
+
+    fn isSum(sum: *const [2]u32, bytes: *const [8]u8) bool {
+        return std.mem.readInt(u32, bytes[0..4], .big) == sum[0] and std.mem.readInt(u32, bytes[4..8], .big) == sum[1];
     }
 
     /// The commit a log holds, or 0.
@@ -1128,7 +1277,7 @@ const script = [_]Action{
     .guest_flush,
 };
 
-const Outcome = struct { v: ?Violation, calls: u64 };
+const Outcome = struct { v: ?Violation, calls: u64, starts_cut: u64 };
 
 /// Runs the script on `seed`, struck as `strike` says, its call counted from the start of the
 /// history; a crash ends it and the helper starts again.
@@ -1148,9 +1297,9 @@ fn runScriptOpts(a: std.mem.Allocator, planted: Fault, seed: u64, strikes: [2]?i
             error.Crashed => try w.recover(),
             else => return err,
         };
-        if (w.violation) |v| return .{ .v = v, .calls = w.sim.calls };
+        if (w.violation != null) break;
     }
-    return .{ .v = w.violation, .calls = w.sim.calls };
+    return .{ .v = w.violation, .calls = w.sim.calls, .starts_cut = w.starts_cut };
 }
 
 fn randomAction(r: std.Random) Action {
@@ -1188,8 +1337,11 @@ fn runRandom(a: std.mem.Allocator, planted: Fault, seed: u64, steps: u64) !?Viol
         else => w.sim.fault = .{ .at = at, .effect = .no_space },
     }
     if (rr.boolean()) {
-        // A second strike a few calls later: a full volume, then a power cut.
-        w.sim.fault2 = .{ .at = at + 1 + rr.uintLessThan(u64, 16), .effect = .crash, .crash = rr.enumValue(io.Crash) };
+        // A second strike a few calls later: a full volume, then a power cut; or a power cut, then
+        // another, over the calls of a start.
+        const later = rr.uintLessThan(u64, 16);
+        const apart: u64 = if (w.sim.fault != null and w.sim.fault.?.effect == .crash) start_calls / 16 else 1;
+        w.sim.fault2 = .{ .at = at + 1 + later * apart, .effect = .crash, .crash = rr.enumValue(io.Crash) };
     }
     for (0..steps) |_| {
         w.act(randomAction(rr)) catch |err| switch (err) {
@@ -1201,13 +1353,17 @@ fn runRandom(a: std.mem.Allocator, planted: Fault, seed: u64, steps: u64) !?Viol
     return w.violation;
 }
 
-const Sweep = struct { runs: u64 = 0, crashes: u64 = 0, full: u64 = 0, twice: u64 = 0, v: ?Violation = null, strike: [2]?io.Fault = .{ null, null } };
+const Sweep = struct { runs: u64 = 0, crashes: u64 = 0, full: u64 = 0, twice: u64 = 0, starts_cut: u64 = 0, v: ?Violation = null, strike: [2]?io.Fault = .{ null, null } };
 
 const workers_max: usize = 16;
 
 fn workerCount(tasks: usize) usize {
     return sim_threads.workerCount(tasks, workers_max, 1);
 }
+
+/// The calls within which a helper that starts after a crash of the script is up, with its first
+/// checkpoint taken.
+const start_calls = 72;
 
 fn strikeOf(at: u64, k: usize) [2]?io.Fault {
     const crash_kinds = std.enums.values(io.Crash);
@@ -1224,10 +1380,18 @@ fn strikeOf(at: u64, k: usize) [2]?io.Fault {
         .{ .{ .at = at, .effect = .no_space }, second },
         .{ .{ .at = at, .effect = .fail_dropping }, second },
     };
-    return strikes[k];
+    if (k < strikes.len) return strikes[k];
+    // Struck twice by a power cut: the second falls on another call of the start for each kind of the
+    // first and each call it strikes, so that a sweep of the script meets every call of a start.
+    const pair = k - strikes.len;
+    return .{
+        .{ .at = at, .effect = .crash, .crash = crash_kinds[pair % crash_kinds.len] },
+        .{ .at = at + 1 + (at * 5 + pair * 17) % start_calls, .effect = .crash, .crash = crash_kinds[(at / start_calls + pair / crash_kinds.len) % crash_kinds.len] },
+    };
 }
 
-const strikes_per_call: usize = 9;
+const cut_starts_per_call: usize = 8;
+const strikes_per_call: usize = 9 + cut_starts_per_call;
 
 /// The script struck at every `stride`-th call by each crash and by a full volume.
 fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep {
@@ -1278,6 +1442,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
                     return;
                 };
                 self.local.runs += 1;
+                self.local.starts_cut += o.starts_cut;
                 if (f[1] != null) {
                     self.local.twice += 1;
                 } else switch (f[0].?.effect) {
@@ -1322,6 +1487,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         out.crashes += s.local.crashes;
         out.full += s.local.full;
         out.twice += s.local.twice;
+        out.starts_cut += s.local.starts_cut;
         if ((s.err != null or s.local.v != null) and s.fail_idx < best_idx) {
             best_idx = s.fail_idx;
             best_worker = i;
@@ -1343,8 +1509,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
 }
 
 fn caughtBy(f: Fault, v: Violation) bool {
-    for (catchers(f)) |law| if (law == v.law) return true;
-    return false;
+    return caught_by.get(f) == v.law;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1369,7 +1534,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("storage-sim: the script struck at call {d} by {t} {t}, then {s} at {d} by {t}, broke {t} at step {d}: {s}\n", .{ f.at, f.effect, f.crash, if (swept.strike[1] != null) "a crash" else "nothing", g.at, g.crash, v.law, v.step, v.text() });
         std.process.exit(1);
     }
-    std.debug.print("storage-sim: the script struck at every call: {d} runs, {d} crashes of each of 4 kinds, {d} full volumes, short writes and dropped flushes, {d} struck twice: every law held\n", .{ swept.runs, swept.crashes / 4, swept.full, swept.twice });
+    std.debug.print("storage-sim: the script struck at every call: {d} runs, {d} crashes of each of 4 kinds, {d} full volumes, short writes and dropped flushes, {d} struck twice, {d} starts cut: every law held\n", .{ swept.runs, swept.crashes / 4, swept.full, swept.twice, swept.starts_cut });
+    if (swept.starts_cut == 0) {
+        std.debug.print("storage-sim: no start was struck, so the run proves nothing of a crash while the helper starts\n", .{});
+        std.process.exit(1);
+    }
 
     // Random histories, parallel across seeds, reporting the earliest failing seed.
     {
@@ -1513,12 +1682,18 @@ test "a few random histories keep every law" {
 }
 
 test "the planted faults the script reaches without a crash are caught" {
-    for ([_]Fault{ .no_scrub, .scrub_before_apply, .grandchild_from_unmade, .database_as_bytes, .log_not_sealed }) |p| {
+    for ([_]Fault{ .no_scrub, .scrub_before_apply, .grandchild_from_unmade, .database_as_bytes, .log_not_sealed, .restore_of_the_save, .grandchild_with_the_login, .moment_not_told }) |p| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const o = try runScript(arena.allocator(), p, 1, .{ null, null });
-        const v = o.v orelse return error.TestUnexpectedResult;
-        try testing.expect(caughtBy(p, v));
+        const v = o.v orelse {
+            std.debug.print("{t}: not caught\n", .{p});
+            return error.TestUnexpectedResult;
+        };
+        if (!caughtBy(p, v)) {
+            std.debug.print("{t}: broke {t} at step {d}: {s}\n", .{ p, v.law, v.step, v.text() });
+            return error.TestUnexpectedResult;
+        }
     }
 }
 

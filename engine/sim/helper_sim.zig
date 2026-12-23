@@ -44,7 +44,7 @@
 //! in a history with no fault, probes: a start, a policy change, a request, a link, a sign-in and
 //! a secret's delete, each of which must complete within its number of steps.
 //!
-//! Each planted fault is shown caught by a law it breaks.
+//! Each planted fault is shown caught by a law it breaks, and each law shown to catch one.
 
 const std = @import("std");
 const hd = @import("helper_daemon");
@@ -151,6 +151,26 @@ pub const Planted = enum {
     status_older_than_a_resume_lands,
     /// The engine asks nothing of a helper it has just reached.
     new_connection_asks_nothing,
+    /// The lock of a computer is taken though another helper holds it.
+    lock_not_exclusive,
+    /// A helper boots the disk the computer was made with, whatever its lease names.
+    boots_the_first_disk,
+    /// A one-shot port whose link was let go still listens.
+    closed_port_still_listens,
+    /// The helper keeps one secret's value under another's reference.
+    values_crossed,
+    /// The helper lets a link go once it sent it, before the engine said it wrote it.
+    link_let_go_once_sent,
+    /// With no fault, the helper takes no policy it is told of.
+    policy_never_applied,
+    /// With no fault, the helper takes no change of its secrets.
+    secrets_never_read,
+    /// The helper says it took a change of its secrets, and keeps the value of a deleted one.
+    deleted_value_kept,
+    /// A control whose deadline passes ends its helper.
+    control_deadline_kills,
+    /// A policy is told done once its message is sent.
+    policy_told_on_send,
 };
 
 pub const Law = enum {
@@ -220,7 +240,24 @@ pub fn caughtBy(p: Planted) []const Law {
         .claim_holds_every_computer => &.{.no_computer_waits_for_anothers_helper},
         .status_older_than_a_resume_lands => &.{.a_status_older_than_a_resume_lands_nothing},
         .new_connection_asks_nothing => &.{.a_paused_computer_is_shown_paused},
+        .lock_not_exclusive => &.{.one_helper_holds_a_computer},
+        .boots_the_first_disk => &.{.no_helper_runs_a_replaced_disk},
+        .closed_port_still_listens => &.{.ports_belong_to_the_guest_that_asked},
+        .values_crossed => &.{.no_unauthorized_secret_swap},
+        .link_let_go_once_sent => &.{.no_link_dropped},
+        .policy_never_applied => &.{.policy_converges},
+        .secrets_never_read => &.{.secrets_delete_converges},
+        .deleted_value_kept => &.{.a_deleted_secret_is_wiped},
+        .control_deadline_kills => &.{.engine_ends_only_what_is_wanted_gone},
+        .policy_told_on_send => &.{.no_request_after_a_narrowing_is_told},
     };
+}
+
+/// The laws that say nothing while a fault is planted. A request the told policy refuses goes out
+/// only from a helper that applies an older one, which another law catches a step before: that law is
+/// silent, so that the one on the request is seen to look.
+fn silentFor(p: Planted) []const Law {
+    return if (p == .policy_told_on_send) &.{ .applied_mode_never_goes_back, .no_connection_outlives_its_policy } else &.{};
 }
 
 pub const Violation = struct {
@@ -806,6 +843,7 @@ pub const World = struct {
     }
 
     fn fail(w: *World, law: Law, ci: usize, what: []const u8) void {
+        for (silentFor(w.opts.planted)) |silent| if (silent == law) return;
         if (w.violation != null) return;
         w.violation = .{ .law = law, .seed = w.opts.seed, .step = w.step, .computer = ci, .what = what };
     }
@@ -1429,7 +1467,7 @@ pub const World = struct {
                     },
                     else => {},
                 }
-                if (c.lock_holder != null) {
+                if (c.lock_holder != null and w.opts.planted != .lock_not_exclusive) {
                     p.step = .read_before;
                     break :blk true;
                 }
@@ -1475,7 +1513,7 @@ pub const World = struct {
                 if (!p.responsive() or p.step != .holding) break :blk false;
                 c.boots[p.gen] += 1;
                 if (c.boots[p.gen] > 1) w.fail(.a_generation_boots_once, ci, "a generation booted twice");
-                p.vm_disk = p.h.leased.disk;
+                p.vm_disk = if (w.opts.planted == .boots_the_first_disk) 0 else p.h.leased.disk;
                 p.h.didBoot();
                 p.step = .booted;
                 w.startGv(ci, pi);
@@ -1503,6 +1541,10 @@ pub const World = struct {
                 if (!p.responsive() or !p.booted() or p.links_len == 0) break :blk false;
                 const k = w.r().uintLessThan(usize, p.links_len);
                 if (!c.to_e.push(.{ .kind = .link, .computer = c.id, .gen = p.gen, .link = p.links[k] })) break :blk false;
+                if (w.opts.planted == .link_let_go_once_sent) {
+                    p.links[k] = p.links[p.links_len - 1];
+                    p.links_len -= 1;
+                }
                 break :blk true;
             },
             .h_recv, .f_reorder => blk: {
@@ -1819,6 +1861,9 @@ pub const World = struct {
                     .fail_not_observed => {},
                     .give_up_start, .kill_helper, .kill_gvproxy => unreachable,
                 }
+                if (w.opts.planted == .control_deadline_kills and !c.lockFree()) {
+                    if (c.direct) w.killDirect(ci) else if (c.job != null) w.killJob(ci);
+                }
                 c.silent = c.lock_holder != null;
                 // Its connection is closed: a helper that has not begun it leaves it undone.
                 c.to_h.dropEffect(c.control.?);
@@ -2025,7 +2070,7 @@ pub const World = struct {
                 if (!p.responsive() or !p.booted()) break :blk false;
                 const ref = refs[@intCast(w.r().uintLessThan(usize, refs.len))];
                 if (p.vault.holds(ref)) break :blk false;
-                const value = valueOf(ref);
+                const value = valueOf(if (w.opts.planted == .values_crossed) ref + 1 else ref);
                 p.vault.put(&p.secrets_view, ref, &value, hd.secrets.digestOf(&value)) catch break :blk false;
                 break :blk true;
             },
@@ -2273,6 +2318,7 @@ pub const World = struct {
         c.policy_deadline.clear();
         c.policy_deadline.set(w.now, deadline_span);
         w.send(ci, .{ .kind = .policy, .computer = c.id, .gen = c.lease.generation, .epoch = c.pending_epoch.? });
+        if (w.opts.planted == .policy_told_on_send) w.tell(ci, c.pending_epoch.?, false);
     }
 
     /// The line of computer `ci`'s gvproxy is closed: it ends, and every connection with it.
@@ -2347,12 +2393,14 @@ pub const World = struct {
                 },
             },
             .policy => {
+                if (w.opts.planted == .policy_never_applied and w.faultFree()) return;
                 // The helper reads the policy from its lease file: the newest the engine wrote.
                 if (w.readLease(ci).policy.epoch >= m.epoch) w.applyPolicy(ci, i);
             },
             .secrets => {
+                if (w.opts.planted == .secrets_never_read and w.faultFree()) return;
                 p.secrets_view = w.readLease(ci);
-                _ = p.vault.retain(&p.secrets_view);
+                if (w.opts.planted != .deleted_value_kept) _ = p.vault.retain(&p.secrets_view);
                 p.secrets_effect = @max(p.secrets_effect, m.effect);
             },
             .open_port => {
@@ -2393,7 +2441,7 @@ pub const World = struct {
             .close_port => {
                 p.closed_link = @max(p.closed_link, m.effect);
                 p.asks.didClose(m.effect);
-                if (p.port_link != m.effect) return;
+                if (p.port_link != m.effect or w.opts.planted == .closed_port_still_listens) return;
                 if (p.port) |*port| {
                     port.close();
                     p.port = null;
@@ -3033,6 +3081,21 @@ fn isCaughtBy(p: Planted, law: Law) bool {
     return false;
 }
 
+/// Whether each law caught a planted fault, naming those that caught none: a law nothing shows to
+/// catch may hold because it looks at nothing.
+fn everyLawShown(results: *const [all_planted.len]?Caught) bool {
+    var all = true;
+    for (std.enums.values(Law)) |law| {
+        for (results) |r| {
+            if (r) |caught| if (caught.law == law) break;
+        } else {
+            std.debug.print("helper-sim: law {s} caught no planted fault\n", .{@tagName(law)});
+            all = false;
+        }
+    }
+    return all;
+}
+
 fn usage() noreturn {
     std.debug.print("usage: helper-sim <first seed> <seeds> <steps>\n", .{});
     std.process.exit(2);
@@ -3090,6 +3153,7 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("helper-sim: planted fault {s} caught by {s} (seed {d}, step {d})\n", .{ @tagName(p), @tagName(caught.law), caught.seed, caught.step });
     }
+    if (!everyLawShown(&planted_results)) std.process.exit(1);
 }
 
 const testing = std.testing;
@@ -3203,6 +3267,7 @@ test "every planted fault is caught by a law it is planted for" {
             return error.TestUnexpectedResult;
         }
     }
+    if (!everyLawShown(&planted_results)) return error.TestUnexpectedResult;
 }
 
 test "a history is the same for the same seed" {

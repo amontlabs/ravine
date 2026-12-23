@@ -59,6 +59,9 @@ const Pressure = struct {
     fail_at: Atomic(usize) = .init(never),
     drought: Atomic(bool) = .init(false),
     failed: Atomic(usize) = .init(0),
+    /// Of those, new blocks: a block that cannot grow in place is moved to a new one, and nothing
+    /// failed.
+    failed_new: Atomic(usize) = .init(0),
     /// Blocks taken and not given back.
     live: Atomic(usize) = .init(0),
 
@@ -71,6 +74,7 @@ const Pressure = struct {
     fn arm(p: *Pressure, at: usize, drought: bool) void {
         p.drought.store(drought, .release);
         p.failed.store(0, .release);
+        p.failed_new.store(0, .release);
         p.count.store(0, .release);
         p.fail_at.store(at, .release);
     }
@@ -101,7 +105,10 @@ const Pressure = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const p = of(ctx);
-        if (!p.grant()) return null;
+        if (!p.grant()) {
+            _ = p.failed_new.fetchAdd(1, .acq_rel);
+            return null;
+        }
         const r = p.child.rawAlloc(len, alignment, ra) orelse return null;
         _ = p.live.fetchAdd(1, .acq_rel);
         return r;
@@ -1288,8 +1295,6 @@ fn undoSecret(rig: *Rig) !void {
     try rig.drain();
 }
 
-/// Starts the engine once for every allocation it makes, that allocation failing: each start
-/// that fails for it says so and leaves nothing.
 /// Two computers with checkpoints, `side` forked from `main`, and `spare`, made with memory.
 fn twoComputers(rig: *Rig) !void {
     rig.driverHolds(false);
@@ -1363,7 +1368,11 @@ fn stepWeight(step: Step) usize {
     };
 }
 
-fn sweepStartStrided(rig: *Rig, name: []const u8, start_at: usize, stride: usize, keep_running: bool, fresh_sim: bool) !usize {
+/// Starts the engine once for every allocation a start makes, from `start_at` by `stride`, that
+/// allocation failing in `mode`: a start that failed says `OutOfMemory` and leaves nothing, and
+/// one whose request for a new block failed is never one that succeeded. Gives the number of the
+/// first allocation no start makes; that start runs on with `keep_running`.
+fn sweepStartStrided(rig: *Rig, name: []const u8, mode: Mode, start_at: usize, stride: usize, keep_running: bool, fresh_sim: bool) !usize {
     var at: usize = start_at;
     while (at < 5000) : (at += stride) {
         if (fresh_sim) {
@@ -1373,17 +1382,20 @@ fn sweepStartStrided(rig: *Rig, name: []const u8, start_at: usize, stride: usize
             rig.sim.mkdirDurable(rig.tmp.path());
         }
         rig.step = name;
-        rig.step_mode = .drought;
+        rig.step_mode = mode;
         rig.step_at = at;
-        rig.pressure.arm(at, true);
+        rig.pressure.arm(at, mode == .drought);
         const started = support.Running.start(rig.pressure.allocator(), rig.options());
         rig.pressure.relieve();
         if (started) |r| {
             rig.running = r;
             rig.fds_engine = processFds();
-            if (rig.pressure.struck()) rig.find("swallowed", "the engine started with allocation {d} failed", .{at});
-            if (!keep_running) try rig.stop();
-            return at;
+            if (!rig.pressure.struck()) {
+                if (!keep_running) try rig.stop();
+                return at;
+            }
+            if (rig.pressure.failed_new.load(.acquire) > 0) rig.find("swallowed", "the engine started with allocation {d} failed", .{at});
+            try rig.stop();
         } else |err| {
             if (err != error.OutOfMemory) rig.find("start", "a start failed {t}", .{err});
             try rig.expectNothingLeft();
@@ -1478,11 +1490,14 @@ fn runWorker(write_fd: sys.Fd, worker_idx: usize, workers: usize, steps: []const
                 }
                 rig.deinit();
             }
-            no_data_ok = sweepStartStrided(rig, "start on no data", worker_idx, workers, false, true) catch |err| blk: {
-                std.debug.print("worker {d} start-no-data failed: {t}\n", .{ worker_idx, err });
-                has_err = true;
-                break :blk 5000;
-            };
+            for ([_]Mode{ .spike, .drought }) |mode| {
+                no_data_ok = sweepStartStrided(rig, "start on no data", mode, worker_idx, workers, false, true) catch |err| {
+                    std.debug.print("worker {d} start-no-data failed: {t}\n", .{ worker_idx, err });
+                    has_err = true;
+                    no_data_ok = 5000;
+                    break;
+                };
+            }
             if (!has_err) {
                 rig.sim.deinit();
                 rig.sim = .init(tgpa, .{});
@@ -1505,13 +1520,14 @@ fn runWorker(write_fd: sys.Fd, worker_idx: usize, workers: usize, steps: []const
                     has_err = true;
                 };
             }
-            if (!has_err) {
-                data_ok = sweepStartStrided(rig, "start on data", worker_idx, workers, assigned.len > 0, false) catch |err| blk: {
+            if (!has_err) for ([_]Mode{ .spike, .drought }) |mode| {
+                data_ok = sweepStartStrided(rig, "start on data", mode, worker_idx, workers, mode == .drought and assigned.len > 0, false) catch |err| {
                     std.debug.print("worker {d} start-data failed: {t}\n", .{ worker_idx, err });
                     has_err = true;
-                    break :blk 5000;
+                    data_ok = 5000;
+                    break;
                 };
-            }
+            };
             if (!has_err) {
                 for (assigned) |task| {
                     sweep(rig, steps[task.step_idx], task.mode) catch |err| {

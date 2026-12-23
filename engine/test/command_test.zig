@@ -2009,7 +2009,7 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
         const ran = try runProgram(&.{"--version"}, null);
         defer ran.deinit();
         try ran.expectCode(0);
-        try testing.expectEqualStrings(std.fmt.comptimePrint("ravine 0.0.0, protocol {d}\n", .{api.version}), ran.out);
+        try testing.expectEqualStrings(std.fmt.comptimePrint("ravine {s}, protocol {d}\n", .{ command.manifest.version, api.version }), ran.out);
     }
     // Wrong command lines: 2, before any engine is asked.
     for ([_][]const []const u8{
@@ -6717,15 +6717,15 @@ test "ravine server check says of a service whose release cannot be read what ra
         .{ .active = "no", .served = "of mine", .found = "", .says = "Which release ravine-engine.service starts on this server could not be read" },
         .{ .active = "yes", .served = "", .found = "", .cut = "yes", .says = null },
         // Registered; it lets this machine's key in later, as the ssh here gives no `ravine`.
-        .{ .active = "yes", .served = "", .found = "ravine 0.0.0, protocol 10", .says = null, .setup = 2 },
+        .{ .active = "yes", .served = "", .found = std.fmt.comptimePrint("ravine {s}, protocol {d}", .{ command.manifest.version, api.version }), .says = null, .setup = 2 },
     }) |row| {
         var body_buf: [2048]u8 = undefined;
         var ssh_buf: sys.PathBuf = undefined;
         const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-hidden", try std.fmt.bufPrint(&body_buf,
-            \\if [ "$4" = 0.0.0 ]; then printf 'RAVINE_SEEN {0s}|yes|no|yes|{1s}|{2s}\nRAVINE_READY\n'; cat >/dev/null; exit 1; fi
+            \\if [ "$4" = {4s} ]; then printf 'RAVINE_SEEN {0s}|yes|no|yes|{1s}|{2s}\nRAVINE_READY\n'; cat >/dev/null; exit 1; fi
             \\cat >/dev/null
             \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=/home/me/d\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nravine_path=/usr/bin/ravine\nravine_version={2s}\nserved_version={1s}\nservice_active={0s}\nlib_exists=no\ncut={3s}\nRAVINE_CHECK_END\n'
-        , .{ row.active, row.served, row.found, row.cut }), &ssh_buf);
+        , .{ row.active, row.served, row.found, row.cut, command.manifest.version }), &ssh_buf);
         const checked = try runProgram(&.{ "server", "check", "me@gpu-box", "--ssh-path", ssh }, null);
         defer checked.deinit();
         const setup = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", data, "--ssh-path", ssh }, null);
@@ -6787,10 +6787,10 @@ test "ravine server setup installs on a server that runs this release with anoth
     var body_buf: [2048]u8 = undefined;
     var ssh_buf: sys.PathBuf = undefined;
     const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-other-data", try std.fmt.bufPrint(&body_buf,
-        \\if [ "$4" = 0.0.0 ]; then printf 'RAVINE_WHY busy\nRAVINE_ERR It is busy.\n'; exit 1; fi
+        \\if [ "$4" = {1s} ]; then printf 'RAVINE_WHY busy\nRAVINE_ERR It is busy.\n'; exit 1; fi
         \\cat >/dev/null
-        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=/srv/b\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nserved_path=/home/me/.local/bin/ravine\nserved_version={s}\nsame_data=no\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n'
-    , .{std.mem.trimEnd(u8, version.out, "\n")}), &ssh_buf);
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=/srv/b\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nserved_path=/home/me/.local/bin/ravine\nserved_version={0s}\nsame_data=no\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n'
+    , .{ std.mem.trimEnd(u8, version.out, "\n"), command.manifest.version }), &ssh_buf);
     const setup = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--remote-data", "/srv/b", "--data", data, "--ssh-path", ssh }, null);
     defer setup.deinit();
     try setup.expectCode(2);
@@ -6814,9 +6814,9 @@ test "ravine server setup keeps the data directory of the server's service, and 
     const left = "The computers in /srv/ravine stay on disk and are no longer listed.";
     for ([_]struct { served: []const u8, asked: ?[]const u8 = null, check: []const u8, before: []const u8 = "", last: []const u8, registered: []const u8 }{
         .{ .served = "0.0.0-rc.1", .check = "Data directory: /srv/ravine\n", .last = " and registered server devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
-        .{ .served = "0.0.0", .check = "Data directory: /srv/ravine\n", .last = "Server me@gpu-box already runs Ravine 0.0.0; registered as devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
+        .{ .served = command.manifest.version, .check = "Data directory: /srv/ravine\n", .last = "Server me@gpu-box already runs Ravine " ++ command.manifest.version ++ "; registered as devbox. Its data is in /srv/ravine, as before.\n", .registered = "/srv/ravine" },
         .{
-            .served = "0.0.0",
+            .served = command.manifest.version,
             .asked = "/srv/b",
             .check = "Service data directory: /srv/ravine\n",
             .before = "This has the service on me@gpu-box use /srv/b in place of /srv/ravine. " ++ left ++ "\nInstalled Ravine ",
@@ -6833,7 +6833,7 @@ test "ravine server setup keeps the data directory of the server's service, and 
         var ssh_buf: sys.PathBuf = undefined;
         const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-keep", try std.fmt.bufPrint(&body_buf,
             \\if [ "$1" != sh ]; then exit 1; fi
-            \\if [ "$4" = 0.0.0 ]; then
+            \\if [ "$4" = {1s} ]; then
             \\  D=${{5:-/srv/ravine}}
             \\  if [ -z "$5" ]; then printf 'RAVINE_OWN_DATA /srv/ravine\n'; fi
             \\  printf 'HOME=/home/me\nDATA=%s\nRAVINE_SEEN yes|yes|yes|no|ravine {0s}, protocol 10|\nRAVINE_READY\n' "$D"
@@ -6847,7 +6847,7 @@ test "ravine server setup keeps the data directory of the server's service, and 
             \\D=${{4:-/srv/ravine}}
             \\if [ "$D" = /srv/ravine ]; then same=yes; else same=no; fi
             \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=%s\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nserved_path=/home/me/.local/bin/ravine\nserved_version=ravine {0s}, protocol 10\nsame_data=%s\nown_data=/srv/ravine\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n' "$D" "$same"
-        , .{row.served}), &ssh_buf);
+        , .{ row.served, command.manifest.version }), &ssh_buf);
         var words: std.ArrayList([]const u8) = .empty;
         defer words.deinit(gpa);
         try words.appendSlice(gpa, &.{ "server", "check", "me@gpu-box", "--ssh-path", ssh });
@@ -6895,16 +6895,16 @@ test "ravine server update moves no data, and registers the data directory it fi
     try add.expectCode(0);
     // An update gives the directory that is registered with `keep`, so that it takes the place of none.
     var ssh_buf: sys.PathBuf = undefined;
-    const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-found",
+    const ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-found", std.fmt.comptimePrint(
         \\if [ "$1" != sh ]; then exit 1; fi
         \\case "$5 $6" in '/srv/old keep'|'/srv/ravine keep') ;; *) exit 1 ;; esac
-        \\printf 'HOME=/home/me\nDATA=/srv/ravine\nRAVINE_OWN_DATA /srv/ravine\nRAVINE_SEEN yes|yes|yes|yes|ravine 0.0.0, protocol 10|\nRAVINE_READY\n'
+        \\printf 'HOME=/home/me\nDATA=/srv/ravine\nRAVINE_OWN_DATA /srv/ravine\nRAVINE_SEEN yes|yes|yes|yes|ravine {s}, protocol 10|\nRAVINE_READY\n'
         \\while read -r line; do if [ "$line" = END ]; then break; fi; done
         \\printf 'RAVINE_STREAM\n'
         \\cat >/dev/null
         \\printf 'RAVINE_OK\n'
         \\exit 0
-    , &ssh_buf);
+    , .{command.manifest.version}), &ssh_buf);
     for ([_][]const u8{ " Its data is in /srv/ravine, as before, and devbox is registered with that now.\n", "\n" }) |last| {
         const update = try runProgram(&.{ "server", "update", "devbox", "--bundle", bundle, "--data", data, "--ssh-path", ssh }, null);
         defer update.deinit();
@@ -7046,7 +7046,7 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     try bad_inst.expectCode(2);
     try expectHolds(bad_inst.err, "ravine-helper");
     var lib_check_buf: sys.PathBuf = undefined;
-    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/0.0.0", .{srv_home})));
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/{s}", .{ srv_home, command.manifest.version })));
 
     // 2. Fresh setup on Mac A: installs 3 fixed paths, signs Mac A key via server CA, writes CertificateFile.
     const setup_a = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", mac_a, "--ssh-path", fake_ssh }, null);
@@ -7054,7 +7054,7 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     try setup_a.expectCode(0);
     try expectHolds(setup_a.out, "Signed SSH key with server CA.");
     try expectHolds(setup_a.out, "On a Linux host, the host's root user can");
-    _ = try sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/0.0.0/ravine-engine", .{srv_home}));
+    _ = try sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/{s}/ravine-engine", .{ srv_home, command.manifest.version }));
     _ = try sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/bin/ravine", .{srv_home}));
     _ = try sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user/ravine-engine.service", .{srv_home}));
     const cert_a = try sys.readFileAlloc(gpa, try sys.pathZ(&lib_check_buf, "{s}/ssh/remote/devbox/id_ed25519-cert.pub", .{mac_a}), 8192);
@@ -7112,17 +7112,17 @@ test "ravine server setup, update, and uninstall end-to-end with verified push, 
     var local_home_buf: sys.PathBuf = undefined;
     const local_home = try tmp.sub(&local_home_buf, "local-home");
     try sys.mkdirPrivate(local_home);
-    const local_sub = [_][]const u8{ ".local", ".local/bin", ".local/lib", ".local/lib/ravine", ".local/lib/ravine/0.0.0", ".local/share", ".local/share/ravine", ".config", ".config/systemd", ".config/systemd/user" };
+    const local_sub = [_][]const u8{ ".local", ".local/bin", ".local/lib", ".local/lib/ravine", ".local/lib/ravine/" ++ command.manifest.version, ".local/share", ".local/share/ravine", ".config", ".config/systemd", ".config/systemd/user" };
     for (local_sub) |sub| {
         try sys.mkdirPrivate(try sys.pathZ(&lib_check_buf, "{s}/{s}", .{ local_home, sub }));
     }
-    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/0.0.0", .{local_home}), "ravine-engine", "bin");
+    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/{s}", .{ local_home, command.manifest.version }), "ravine-engine", "bin");
     try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user", .{local_home}), "ravine-engine.service", "[Unit]\n");
     try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/share/ravine", .{local_home}), "sentinel", "keep-local\n");
     var bin_link_buf: sys.PathBuf = undefined;
     const bin_link = try sys.pathZ(&bin_link_buf, "{s}/.local/bin/ravine", .{local_home});
     var bin_target_buf: sys.PathBuf = undefined;
-    const bin_target = try sys.pathZ(&bin_target_buf, "{s}/.local/lib/ravine/0.0.0/ravine", .{local_home});
+    const bin_target = try sys.pathZ(&bin_target_buf, "{s}/.local/lib/ravine/{s}/ravine", .{ local_home, command.manifest.version });
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(bin_target.ptr, bin_link.ptr));
 
     const uninst_local = try runProgramWithHome(local_home, &.{ "server", "uninstall", "--local" });

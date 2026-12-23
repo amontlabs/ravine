@@ -36,6 +36,7 @@ import {
   runSelfCheck,
   scanZigDirectives,
 } from './cache.mjs';
+import { classifyChangedFiles } from './ci-router.mjs';
 
 const CACHE_CLI = fileURLToPath(new URL('./cache.mjs', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -920,10 +921,18 @@ pub fn build(b: *std.Build) void {
     const mod = b.createModule(.{ .root_source_file = b.path("src/drivers/driver.zig") });
     mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
     mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = shared.relay_text });
+    mod.addAnonymousImport("gvproxy_patches", .{ .root_source_file = gvproxyPatches(b) });
     _ = b.addFmt(.{
         .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("check"), b.path("sim"), b.path("test") },
         .check = true,
     });
+}
+
+fn gvproxyPatches(b: *std.Build) std.Build.LazyPath {
+    const folder = "../vm/gvproxy/patches";
+    b.dependOnDirectoryContents(b.path(folder));
+    const files = b.addWriteFiles();
+    return files.add("gvproxy_patches.zig", "pub const all = [_][]const u8{};");
 }
 
 fn linkBoundary() void {
@@ -939,6 +948,8 @@ fn linkBoundary() void {
     writeFileSync(join(repo, 'extensions/anthropic/messages.rvn'), 'rule anthropic_v1\n');
     writeFileSync(join(repo, 'extensions/local-model/manifest.json'), '{"id":"local-model"}\n');
     writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\necho setup\n');
+    mkdirSync(join(repo, 'vm/gvproxy/patches'), { recursive: true });
+    writeFileSync(join(repo, 'vm/gvproxy/patches/0001-deny.patch'), '+one\n');
 
     // Core nested `@import` chain + comment/string/char-literal decoys that must NOT fail closed.
     writeFileSync(join(repo, 'engine/src/engine.zig'), 'pub const core = @import("core/core.zig");\npub const opts = @import("build_options");\n');
@@ -968,7 +979,7 @@ const @"import" = 42;
     writeFileSync(join(repo, 'engine/src/extensions/extensions.zig'), 'pub const dec = @import("decoders");\npub const ant = @embedFile("shipped_anthropic");\n');
     writeFileSync(join(repo, 'engine/src/loop/server.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const drivers = @import("drivers");\npub const rec = @import("recorder");\npub const ext = @import("extensions");\n');
     writeFileSync(join(repo, 'engine/src/command/command.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const info = @import("build_info");\n');
-    writeFileSync(join(repo, 'engine/src/helper/boundary/boundary.zig'), 'pub const relay = @import("relay.zig");\npub const lm = @embedFile("shipped_local_model");\n');
+    writeFileSync(join(repo, 'engine/src/helper/boundary/boundary.zig'), 'pub const relay = @import("relay.zig");\npub const lm = @embedFile("shipped_local_model");\npub const patches = @import("gvproxy_patches");\n');
     writeFileSync(join(repo, 'engine/src/helper/boundary/relay.zig'), 'pub const relay_v: u32 = 1;\n');
     writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.h'), '#define TLSGLUE_V 1\n');
     writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.c'), '#include "tlsglue.h"\nint tls_v(void) { return TLSGLUE_V; }\n');
@@ -1129,6 +1140,21 @@ test('planted fault: 1-byte mutation in @embedFile, boundary C files, ravine_cli
     assert.ok(missed.has('engine-sim:loop-sim'));
     assert.ok(hit.has('engine-sim:sim'));
     writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\necho setup\n');
+
+    // A generated import of a folder's files (vm/gvproxy/patches): one changed, and one added.
+    for (const [name, text] of [['0001-deny.patch', '+two\n'], ['0002-more.patch', '+one\n']]) {
+      const path = join(repo, 'vm/gvproxy/patches', name);
+      const was = existsSync(path) ? readFileSync(path) : null;
+      writeFileSync(path, text);
+      plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+      missed = new Set(plan.misses.map((m) => m.scope));
+      hit = new Set(plan.hits.map((h) => h.scope));
+      assert.ok(missed.has('engine-test-prod:boundary'), `${name}: the boundary's tests read it`);
+      assert.ok(missed.has('engine-preflight'), name);
+      assert.ok(hit.has('engine-sim:sim') && hit.has('engine-test-prod:drivers'), name);
+      if (was === null) rmSync(path);
+      else writeFileSync(path, was);
+    }
 
     // 4. linkBoundary C header (engine/src/helper/boundary/c/tlsglue.h).
     writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.h'), '#define TLSGLUE_V 2\n');
@@ -1507,6 +1533,11 @@ test('real repository engine/build.zig parses cleanly and computes narrow granul
   assert.equal(parsed.ok, true, parsed.ok ? '' : parsed.reason);
   assert.ok(parsed.ok && parsed.modules.length > 0);
   assert.equal(parsed.fmtOk, true);
+
+  // CI runs the engine's tests on a change to any file or folder its build names by hand.
+  for (const path of [...parsed.anonymousImports.values(), ...[...parsed.folderImports.values()].map((dir) => `${dir}/a file`)]) {
+    assert.equal(classifyChangedFiles([path], 'pull_request').run_engine_tests, true, path);
+  }
 
   const plan = computeEnginePlan({
     root: REPO_ROOT,

@@ -69,6 +69,13 @@ const Raw = struct {
         self.nonce = w.nonce;
     }
 
+    /// The header of a `register` the engine takes on this connection, once it was welcomed.
+    fn registerHeader(self: *const Raw) [api.header_size]u8 {
+        var header: [api.header_size]u8 = undefined;
+        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0, .nonce = self.nonce }, &header);
+        return header;
+    }
+
     /// The kind of the next message, or null when the engine closed the connection.
     fn next(self: *Raw) !?api.Kind {
         var n: u64 = 0;
@@ -147,8 +154,8 @@ test "a frame that claims another origin is refused, and a socket of computers r
         // the header's nonce, which is then not the one the welcome gave.
         const body = "";
         var header: [api.header_size]u8 = undefined;
-        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
-        header[32] = @backingInt(api.CallerOrigin.computer);
+        api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0, .nonce = raw.nonce }, &header);
+        header[32] = raw.nonce[0] ^ (@backingInt(api.CallerOrigin.computer) | 0x80);
         try socket.sendAll(raw.fd, &header);
         try testing.expectEqual(@as(?api.ErrorCode, .unauthenticated), try raw.errorThenClose());
         try testing.expectEqual(@as(u64, 0), r.engine.state().last_input);
@@ -391,7 +398,7 @@ const Malformed = enum { bad_magic, old_version, later_version, bad_crc, oversiz
 fn sendMalformed(raw: *Raw, which: Malformed) !void {
     const body = "\x02\x01";
     var header: [api.header_size]u8 = undefined;
-    api.encodeHeader(.{ .version = api.version, .kind = .read, .body_size = body.len, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
+    api.encodeHeader(.{ .version = api.version, .kind = .read, .body_size = body.len, .body_crc = api.crc32c(body), .session = 0, .number = 0, .nonce = raw.nonce }, &header);
     var send_body: []const u8 = body;
     switch (which) {
         .bad_magic => header[0] = 'X',
@@ -399,7 +406,7 @@ fn sendMalformed(raw: *Raw, which: Malformed) !void {
         .later_version => std.mem.writeInt(u16, header[4..6], api.version + 1, .little),
         .bad_crc => header[12] ^= 0xff,
         .oversized => std.mem.writeInt(u32, header[8..12], api.body_size_max + 1, .little),
-        // A nonce that is not the one the welcome gave, or a frame before any welcome.
+        // The welcome's nonce but for one bit, its last, or a frame before any welcome.
         .nonce_not_echoed => header[63] ^= 1,
         .unknown_kind => std.mem.writeInt(u16, header[6..8], 99, .little),
         .short_body => send_body = body[0..1],
@@ -646,6 +653,10 @@ fn lastEvent(cl: *client_mod.Client) !u64 {
     };
 }
 
+/// Where a header holds its session and its number.
+const session_at = 16;
+const number_at = 24;
+
 /// Reads the engine's answer to a frame: a reply, after which the connection stays open, or an
 /// error and a close, or a close.
 fn drain(raw: *Raw) !void {
@@ -675,6 +686,25 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     // Sessions open, the client's own included: when the table is full, a new one puts out a
     // second event, for the session it evicts.
     var sessions: usize = 1;
+    // The frame changed below is refused for the change alone: as it is, it opens a session. Then
+    // each field the core alone checks, whatever the seed draws.
+    for ([_]?usize{ null, session_at, number_at }) |changed| {
+        var raw = try Raw.open(tmp.path());
+        defer raw.close();
+        try raw.hello();
+        var header = raw.registerHeader();
+        if (changed) |at| header[at] ^= 1;
+        try socket.sendAll(raw.fd, &header);
+        if (changed == null) {
+            try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
+            expected += 1;
+            sessions += 1;
+        } else {
+            // The core's own answer: a frame refused for its nonce is closed with an error.
+            try testing.expectEqual(api.Kind.reply, (try raw.next()).?);
+        }
+        try testing.expectEqual(expected, try lastEvent(cl));
+    }
     var i: usize = 0;
     while (i < 80) : (i += 1) {
         switch (rng.uintLessThan(u8, 4)) {
@@ -710,8 +740,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 var raw = try Raw.open(tmp.path());
                 defer raw.close();
                 try raw.hello();
-                var header: [api.header_size]u8 = undefined;
-                api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 }, &header);
+                var header = raw.registerHeader();
                 header[rng.uintLessThan(usize, header.len)] ^= @as(u8, 1) << rng.int(u3);
                 try socket.sendAll(raw.fd, &header);
                 try drain(&raw);

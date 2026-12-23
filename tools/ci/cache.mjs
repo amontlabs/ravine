@@ -29,7 +29,8 @@ const APP_SWIFT_TESTS_LIB = 'tools/ci/lib/swift-tests.sh';
 // `os` is the system's release: the tests reach the kernel, which an update changes under them.
 const ENGINE_TOOLCHAIN = Object.freeze(['platform', 'os', 'zigTarget', 'zig', 'cc', 'boundaryLibs']);
 const NODE_TOOLCHAIN = Object.freeze(['platform', 'node']);
-const FULL_ENGINE_FALLBACK_PATHS = Object.freeze(['engine', 'extensions', 'vm/image/guest-setup.sh', ...CI_INPUTS]);
+// The boundary's tests read what gvproxy refuses from its patches.
+const FULL_ENGINE_FALLBACK_PATHS = Object.freeze(['engine', 'extensions', 'vm/image/guest-setup.sh', 'vm/gvproxy/patches', ...CI_INPUTS]);
 const WEBSITE_FULL_PATHS = Object.freeze(['website', 'plan', 'films', 'tools/plan', 'tools/workshop', ...CI_INPUTS]);
 
 /** @type {Readonly<Record<string, { module: string, limitsProfile: 'prod' | 'tiny', optimize: 'safe' }>>} */
@@ -176,7 +177,7 @@ function scopeDirName(scope) {
  * @typedef {{
  *   ok: true, modules: EngineModuleSpec[], modulesByName: Map<string, EngineModuleSpec>,
  *   suiteImports: string[], shippedExtensions: string[], shippedFiles: { ext: string, file: string, embed: string }[],
- *   anonymousImports: Map<string, string>, fmtPaths: string[], fmtOk: boolean, fmtError?: string, boundaryCPaths: string[],
+ *   anonymousImports: Map<string, string>, folderImports: Map<string, string>, fmtPaths: string[], fmtOk: boolean, fmtError?: string, boundaryCPaths: string[],
  * } | { ok: false, reason: string }} EngineBuildGraphResult
  * @typedef {{ ok: true, files: string[] } | { ok: false, reason: string }} ZigClosureResult
  * @typedef {{
@@ -1376,6 +1377,9 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
     anonymousImports.set(f.embed, mapped);
   }
 
+  // A file the build writes from every file of a folder, by the folder.
+  /** @type {Map<string, string>} */
+  const folderImports = new Map();
   /** @type {Map<string, string>} */
   const copyFileVars = new Map();
   /** @type {string[]} */
@@ -1399,6 +1403,24 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
       return normalized ? { rel: normalized, nextIdx: idx + 6 } : null;
     }
     return null;
+  };
+
+  /**
+   * The folder whose files the function `name` of engine/build.zig writes a Zig file from: the
+   * literal `folder` it hands to `b.dependOnDirectoryContents`, or null when it does not say so.
+   * @param {string} name @returns {string | null}
+   */
+  const folderOfGenerator = (name) => {
+    const at = tokens.findIndex((t, i) => t.type === 'ident' && t.text === 'fn' && tokens[i + 1]?.text === name && tokens[i + 2]?.text === '(');
+    if (at === -1) return null;
+    const open = tokens.findIndex((t, i) => i > at && t.text === '{');
+    const close = open === -1 ? -1 : findMatching(open, '{', '}');
+    if (close === -1) return null;
+    const body = tokens.slice(open, close);
+    const said = body.findIndex((t, i) => t.text === 'const' && body[i + 1]?.text === 'folder' && body[i + 2]?.text === '=' && body[i + 3]?.type === 'str' && body[i + 4]?.text === ';');
+    const watched = ['dependOnDirectoryContents', '(', 'b', '.', 'path', '(', 'folder', ')', ')'];
+    if (said === -1 || !body.some((_, i) => watched.every((text, k) => body[i + k]?.text === text))) return null;
+    return normalizeRepoRelPath('engine', /** @type {string} */ (body[said + 3].value));
   };
 
   for (let i = 0; i < len; i += 1) {
@@ -1425,6 +1447,8 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
         const importName = nameTok.value;
         /** @type {string | undefined} */
         let resolvedTarget;
+        /** @type {string | null} */
+        let folder = null;
         for (let k = i + 3; k + 3 < closeCall; k += 1) {
           if (tokens[k].text === '.' && tokens[k + 1].text === 'root_source_file' && tokens[k + 2].text === '=') {
             const vIdx = k + 3;
@@ -1436,11 +1460,17 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
               resolvedTarget = copyFileVars.get(tokens[vIdx + 2].text);
             } else if (vIdx + 1 <= closeCall && tokens[vIdx].type === 'ident' && isEnd(vIdx + 1)) {
               resolvedTarget = copyFileVars.get(tokens[vIdx].text);
+            } else if (tokens[vIdx].type === 'ident' && tokens[vIdx + 1]?.text === '(' && tokens[vIdx + 2]?.text === 'b' && tokens[vIdx + 3]?.text === ')' && isEnd(vIdx + 4)) {
+              folder = folderOfGenerator(tokens[vIdx].text);
             }
             break;
           }
         }
-        if (!resolvedTarget) {
+        if (folder !== null && !anonymousImports.has(importName) && (folderImports.get(importName) ?? folder) === folder) {
+          folderImports.set(importName, folder);
+          continue;
+        }
+        if (!resolvedTarget || folderImports.has(importName)) {
           return finish({ ok: false, reason: `unresolved literal addAnonymousImport("${importName}") in engine/build.zig` });
         }
         const prev = anonymousImports.get(importName);
@@ -1519,6 +1549,7 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
     shippedExtensions,
     shippedFiles,
     anonymousImports,
+    folderImports,
     fmtPaths: [...new Set(fmtPaths)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     fmtOk,
     ...(fmtError ? { fmtError } : {}),
@@ -1734,6 +1765,16 @@ export function resolveZigModuleClosure({ absRoot, realRoot, buildGraph, moduleN
           return;
         }
         visitFile('engine/src/helper/daemon/gvproxy.zig', { name: '__helper_guard', imports: ['io'] });
+        continue;
+      }
+      const folder = buildGraph.folderImports.get(arg);
+      if (folder) {
+        const held = listClosureFiles(absRoot, [folder], env, session);
+        if (held.length === 0) {
+          failReason = `@import("${arg}") in ${rel} is written from ${folder}, which holds no file`;
+          return;
+        }
+        for (const f of held) files.add(f);
         continue;
       }
       const anonMapped = buildGraph.anonymousImports.get(arg);
@@ -2021,7 +2062,7 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
           ...new Set([
             'engine/build.zig', 'engine/build.zig.zon', 'engine/include', 'engine/src',
             'engine/check', 'engine/sim', 'engine/test', ...buildGraph.fmtPaths,
-            ...buildGraph.anonymousImports.values(), ...buildGraph.boundaryCPaths,
+            ...buildGraph.anonymousImports.values(), ...buildGraph.folderImports.values(), ...buildGraph.boundaryCPaths,
             'extensions', 'vm/image/guest-setup.sh', ...CI_INPUTS,
           ]),
         ];

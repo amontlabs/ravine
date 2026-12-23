@@ -15,7 +15,8 @@ usage() {
 Usage: app/Scripts/release-dmg.sh [options]
 
 Options:
-  --version <X.Y.Z>        Override CFBundleShortVersionString (default: app/Resources/Info.plist)
+  --version <X.Y.Z>        Override CFBundleShortVersionString (default: app/Resources/Info.plist).
+                           It must be .version of engine/build.zig.zon, which the programs say
   --build-number <N>       Override CFBundleVersion (default: app/Resources/Info.plist)
   --out <path.dmg>         Output DMG path (default: app/.build/Ravine-<version>-arm64.dmg)
   --identity <id|auto>     Developer ID Application identity (default: $RAVINE_SIGN_IDENTITY or auto)
@@ -149,6 +150,14 @@ else
   fi
 fi
 
+# Only a release build is held to this tree's VM runtime, server payload and version: a debug
+# bundle may lack any of them.
+configuration="$(/usr/libexec/PlistBuddy -c "Print :RavineConfiguration" "$bundle/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "$configuration" != "release" ]]; then
+  echo "release-dmg.sh: $bundle is a debug bundle, or was made before bundles said which they are: build it with app/Scripts/bundle-app.sh release, or without --skip-build" >&2
+  exit 1
+fi
+
 verify_hardened_bundle "$bundle" "release-dmg.sh"
 
 # A debug bundle may carry an offline base disk and the key that signs in to it
@@ -175,6 +184,12 @@ bundle_build="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$bundle/Con
 if [[ -n "$version" && "$version" != "$bundle_version" ]] ||
   [[ -n "$build_number" && "$build_number" != "$bundle_build" ]]; then
   echo "release-dmg.sh: $bundle is version $bundle_version ($bundle_build), not the one asked for: build it without --skip-build" >&2
+  exit 1
+fi
+# A server is updated by the version its programs and these say, not by the one in Info.plist.
+programs="$("$bundle/Contents/Helpers/ravine" --version)" || programs=""
+if [[ "$programs" != "ravine $bundle_version, protocol "* ]]; then
+  echo "release-dmg.sh: $bundle is version $bundle_version and its programs say \"$programs\": raise .version in engine/build.zig.zon and build it again" >&2
   exit 1
 fi
 arch="$(uname -m)"

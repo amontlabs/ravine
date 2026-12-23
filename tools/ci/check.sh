@@ -1659,6 +1659,13 @@ acceptance_check() {
   [ -n "$gvproxy" ] || [ ! -x "$vm_out/gvproxy" ] || gvproxy="$vm_out/gvproxy"
   [ -n "$base_disk" ] || [ ! -f "$cached_disk" ] || base_disk="$cached_disk"
 
+  # The scenarios prove this tree, so what they run must be what its vm/ builds. A program named by
+  # hand is the caller's own; one still taken from the folder beside it is then only told of.
+  if [ -z "${RAVINE_KERNEL:-}" ] || [ -z "${RAVINE_LIBKRUN:-}" ] || [ -z "${RAVINE_GVPROXY:-}" ]; then
+    "$ROOT/vm/stage.sh" --target darwin-arm64 --check --out "$vm_out" ||
+      [ -n "${RAVINE_KERNEL:-}${RAVINE_LIBKRUN:-}${RAVINE_GVPROXY:-}" ] || return 1
+  fi
+
   # Build the live engine, CLI, and hypervisor-entitled helper binaries used by the acceptance runner.
   zig_build "$zig" || return 1
   codesign --force --sign - --entitlements "$ENGINE/entitlements/ravine-helper.plist" "$ENGINE/zig-out/bin/ravine-helper" || return 1

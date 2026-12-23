@@ -50,12 +50,10 @@ const Case = struct {
     rules: usize = 0,
 };
 
-fn case(comptime name: []const u8, last_input: u64, last_event: u64, next_operation: u64, next_effect: u64, rules: usize) Case {
-    return of("log-preview-1", name, last_input, last_event, next_operation, next_effect, rules);
-}
-
-fn of(comptime build: []const u8, comptime name: []const u8, last_input: u64, last_event: u64, next_operation: u64, next_effect: u64, rules: usize) Case {
-    return .{ .bytes = @embedFile("fixtures/" ++ build ++ "/" ++ name ++ ".bin"), .last_input = last_input, .last_event = last_event, .next_operation = next_operation, .next_effect = next_effect, .rules = rules };
+/// A log by its bytes. The gate's cache reads which files a test embeds from the source, so each is
+/// named whole where it is embedded.
+fn case(bytes: []const u8, last_input: u64, last_event: u64, next_operation: u64, next_effect: u64, rules: usize) Case {
+    return .{ .bytes = bytes, .last_input = last_input, .last_event = last_event, .next_operation = next_operation, .next_effect = next_effect, .rules = rules };
 }
 
 const Reader = struct {
@@ -150,75 +148,75 @@ fn replays(c: Case) !void {
 // and joins its line, which keeps saying that no rule holds it. The answer is accepted, its
 // drivers answer, and the computer stops.
 test "a log of preview.1 with an Always deny replays to the state that build held" {
-    try replays(case("always-deny", 14, 25, 6, 6, 1));
+    try replays(case(@embedFile("fixtures/log-preview-1/always-deny.bin"), 14, 25, 6, 6, 1));
 }
 
 test "a log of preview.1 with an Allow & add replays to the state that build held" {
-    try replays(case("allow-and-add", 14, 25, 6, 6, 1));
+    try replays(case(@embedFile("fixtures/log-preview-1/allow-and-add.bin"), 14, 25, 6, 6, 1));
 }
 
 test "a log of preview.1 with an Allow once replays to the state that build held" {
-    try replays(case("allow-once", 13, 20, 5, 5, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/allow-once.bin"), 13, 20, 5, 5, 0));
 }
 
 // The other way round: a rule holds the request first and asking alone holds its copy before the
 // line is shown, so an Allow & add is refused. A pause follows.
 test "a log of preview.1 with an Allow & add it refused replays to the state that build held" {
-    try replays(case("allow-and-add-refused", 11, 16, 4, 4, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/allow-and-add-refused.bin"), 11, 16, 4, 4, 0));
 }
 
 // Told twice at one awake time, once before the line is shown and once after, then answered.
 test "a log of preview.1 with a held request told again replays to the state that build held" {
-    try replays(case("told-again", 14, 18, 5, 5, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/told-again.bin"), 14, 18, 5, 5, 0));
 }
 
 // Two more requests are told to an ask whose lines all wait, then a line is answered.
 test "a log of preview.1 with a request told to a full ask replays to the state that build held" {
     if (!limits_as_shipped) return;
-    try replays(case("full-ask", 18, 31, 6, 6, 1));
+    try replays(case(@embedFile("fixtures/log-preview-1/full-ask.bin"), 18, 31, 6, 6, 1));
 }
 
 // A callback port's bind gives up and waits to be asked again; the port finishes; the clock asks
 // the bind again; and its answer ends it. In the last two a secret is added before the answer.
 test "logs of preview.1 with a bind asked again after its port finished replay to the state that build held" {
     if (!limits_as_shipped) return;
-    try replays(case("bind-failed", 13, 20, 5, 6, 0));
-    try replays(case("bind-done", 14, 22, 5, 6, 0));
-    try replays(case("bind-gave-up", 14, 22, 5, 6, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/bind-failed.bin"), 13, 20, 5, 6, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/bind-done.bin"), 14, 22, 5, 6, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/bind-gave-up.bin"), 14, 22, 5, 6, 0));
 }
 
 // The same of the close of a callback port whose time passed.
 test "logs of preview.1 with a close asked again after its port finished replay to the state that build held" {
     if (!limits_as_shipped) return;
-    try replays(case("close-done", 17, 28, 7, 8, 0));
-    try replays(case("close-failed", 17, 28, 7, 8, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/close-done.bin"), 17, 28, 7, 8, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/close-failed.bin"), 17, 28, 7, 8, 0));
 }
 
 // An open computer with a rule that denies a host is forked. The fork is opened, or limited where it was
 // made open; a host is being allowed when it is closed. In the other, the fork is narrowed while a host is
 // being allowed: closed, or limited where it was made open.
 test "logs with a fork of an open computer replay to the state each build held, the fork in the mode it made it in" {
-    try replays(of("log-4a713b6c1", "fork", 13, 27, 8, 8, 1));
-    try replays(of("log-4a713b6c1", "fork-narrowed", 13, 26, 7, 7, 1));
-    try replays(of("log-b624ef145", "fork", 13, 27, 8, 8, 1));
-    try replays(of("log-b624ef145", "fork-narrowed", 13, 26, 7, 7, 1));
+    try replays(case(@embedFile("fixtures/log-4a713b6c1/fork.bin"), 13, 27, 8, 8, 1));
+    try replays(case(@embedFile("fixtures/log-4a713b6c1/fork-narrowed.bin"), 13, 26, 7, 7, 1));
+    try replays(case(@embedFile("fixtures/log-b624ef145/fork.bin"), 13, 27, 8, 8, 1));
+    try replays(case(@embedFile("fixtures/log-b624ef145/fork-narrowed.bin"), 13, 26, 7, 7, 1));
 }
 
 // The clock asks a bind again whose port finished, its answer ends it, and a limited computer is forked.
 test "a log of format 8 with a bind asked again after its port finished replays to the state that build held" {
     if (!limits_as_shipped) return;
-    try replays(of("log-4a713b6c1", "bind-again", 15, 26, 7, 8, 1));
+    try replays(case(@embedFile("fixtures/log-4a713b6c1/bind-again.bin"), 15, 26, 7, 8, 1));
 }
 
 // A computer is paused for a full disk and another is set up. In the first, a fork was made before and
 // nothing is saved since; in the second, the engine saved while the computer was paused.
 test "logs with a computer paused for its disk in format 8 replay to the state that build held" {
-    try replays(of("log-b624ef145", "paused", 14, 27, 7, 7, 1));
-    try replays(of("log-b624ef145", "paused-saved", 12, 23, 6, 6, 1));
+    try replays(case(@embedFile("fixtures/log-b624ef145/paused.bin"), 14, 27, 7, 7, 1));
+    try replays(case(@embedFile("fixtures/log-b624ef145/paused-saved.bin"), 12, 23, 6, 6, 1));
 }
 
 test "the build before opens a directory with a pause in format 8 once the computer goes on" {
-    for ([_]Case{ of("log-b624ef145", "paused", 14, 27, 7, 7, 1), of("log-b624ef145", "paused-saved", 12, 23, 6, 6, 1) }) |left| {
+    for ([_]Case{ case(@embedFile("fixtures/log-b624ef145/paused.bin"), 14, 27, 7, 7, 1), case(@embedFile("fixtures/log-b624ef145/paused-saved.bin"), 12, 23, 6, 6, 1) }) |left| {
         var sim: SimSys = .init(gpa, .{});
         defer sim.deinit();
         gpa.free(try lay(&sim, left));

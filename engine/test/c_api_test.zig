@@ -4363,28 +4363,25 @@ test "every allocation of ravine_extension_manifest_read failed in turn answers 
     };
     defer ravine.useAllocator(null);
     for (cases) |case| {
-        var whole: ?ManifestReply = null;
-        defer if (whole) |w| w.deinit();
-        var fail_index: usize = 0;
-        while (whole == null) : (fail_index += 1) {
-            var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        const plain = try readManifest(case.bytes);
+        defer plain.deinit();
+        // Each alone, then with every one after it.
+        for ([_]bool{ false, true }) |on| for (0..10_000) |fail_at| {
+            var failing: support.Failing = .{ .child = gpa, .on = on, .fail_at = fail_at };
             ravine.useAllocator(failing.allocator());
             const reply = try readManifest(case.bytes);
             ravine.useAllocator(null);
+            defer reply.deinit();
             try expectNoLooseBuffers();
-            if (reply.code == @backingInt(ravine.Code.out_of_memory)) {
-                reply.deinit();
-                if (fail_index > 10_000) return error.TestUnexpectedResult;
+            if (failing.failed) {
+                try testing.expectEqual(@as(i32, @backingInt(ravine.Code.out_of_memory)), reply.code);
                 continue;
             }
             // Once no allocation fails, the answer is the one memory never ran out for.
-            try testing.expect(!failing.has_induced_failure);
             try testing.expectEqual(case.code, reply.code);
-            whole = reply;
-        }
-        const plain = try readManifest(case.bytes);
-        defer plain.deinit();
-        try testing.expectEqualStrings(plain.text, whole.?.text);
+            try testing.expectEqualStrings(plain.text, reply.text);
+            break;
+        } else return error.TestUnexpectedResult;
     }
 }
 

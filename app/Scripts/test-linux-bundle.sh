@@ -165,11 +165,13 @@ printf 'x' >"$fake_vm/Image"
 
 # refused_for MESSAGE FAULT VAR=VALUE... CONFIG: bundle-app.sh must fail, and for the guard that
 # says MESSAGE: it also fails at later steps, which would hide a guard that no longer holds.
+# The version asked for is the programs' own unless the case gives another.
+engine_version="$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' "$here/../../engine/build.zig.zon")"
 refused_for() {
   local message="$1" fault="$2" config
   shift 2
   config="${!#}"
-  if env "${@:1:$#-1}" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
+  if env RAVINE_VERSION="$engine_version" "${@:1:$#-1}" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
     ! grep -q "$message" "$tmp/bundle.log"; then
     echo "test-linux-bundle.sh: bundle-app.sh $config $fault" >&2
     tail -n 5 "$tmp/bundle.log" >&2
@@ -195,7 +197,8 @@ refused_for 'disallowed dynamic dependencies' 'accepted a Linux bundle with disa
 tree="$tmp/tree"
 mkdir -p "$tree/app/Scripts" "$tree/app/Resources" "$tree/app/.vm-out" "$tree/engine" "$tree/extensions" "$tree/vm"
 cp "$here/bundle-app.sh" "$here/stage-linux-server.sh" "$here/signing-common.sh" "$tree/app/Scripts/"
-cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$tree/app/Resources/"
+cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$here/../Resources/Info.plist" "$tree/app/Resources/"
+cp "$here/../../engine/build.zig.zon" "$tree/engine/"
 cp "$here/../../vm/stage.sh" "$tree/vm/"
 cp -R "$here/../../vm/kernel" "$here/../../vm/libkrun" "$here/../../vm/gvproxy" "$tree/vm/"
 printf 'engine one\n' >"$tree/engine/source.zig"
@@ -218,8 +221,9 @@ refused_for 'was not staged from this source tree' 'took a Linux server payload 
 stamped="$tmp/stamped"
 cp -R "$valid" "$stamped"
 "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
-if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" RAVINE_LINUX_BUNDLE_DIR="$stamped" RAVINE_SKIP_ENGINE_LIB=1 \
+if RAVINE_VERSION="$engine_version" RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$stamped" RAVINE_SKIP_ENGINE_LIB=1 \
   "$bundle" release >"$tmp/bundle.log" 2>&1 || grep -q 'was not staged' "$tmp/bundle.log" ||
   ! grep -q 'run Scripts/build-engine-lib.sh' "$tmp/bundle.log"; then
   echo "test-linux-bundle.sh: bundle-app.sh release refused a payload staged from this source" >&2
@@ -233,6 +237,35 @@ refused_for 'was not staged from this source tree' 'took a payload staged before
   RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
   RAVINE_LINUX_BUNDLE_DIR="$stamped" release
 
+# The programs say the version of engine/build.zig.zon, by which a server is found to be older than
+# this Mac: a release of any other version, asked for or in Info.plist, is refused before it is
+# built, and so is one that a tag gives to another commit.
+sed -i.bak 's/^ *\.version = .*/    .version = "3.1.0",/' "$tree/engine/build.zig.zon"
+refused_for 'raise .version' 'took programs of another version than --version' RAVINE_VERSION=3.2.0 release
+refused_for 'raise .version' 'took programs of another version than Info.plist' RAVINE_VERSION= release
+sed -i.bak 's/<string>0\.1\.0</<string>3.1.0</' "$tree/app/Resources/Info.plist"
+rm "$tree/engine/build.zig.zon.bak" "$tree/app/Resources/Info.plist.bak"
+for asked in '' 3.1.0; do
+  refused_for 'missing Linux x86_64 server bundle directory' "refused its programs' own version" \
+    RAVINE_VERSION="$asked" \
+    RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+    RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+    RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+    RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" release
+done
+tree_commit() { git -C "$tree" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m "$1"; }
+tree_commit one
+git -C "$tree" -c tag.gpgsign=false tag v3.1.0
+refused_for 'missing Linux x86_64 server bundle directory' 'refused the commit its version is tagged at' \
+  RAVINE_VERSION=3.1.0 \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" release
+tree_commit two
+refused_for 'was released from another commit' 'took the version of an earlier release' \
+  RAVINE_VERSION=3.1.0 release
+
 # release-dmg.sh --skip-build packages the bundle as it is: a version or build number asked for
 # that is not the bundle's is refused. Signing and the disk image are faked, so nothing is signed;
 # reading Info.plist takes a Mac.
@@ -242,9 +275,14 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   mkdir -p "$app_bundle/Contents/Resources" "$tmp/signers"
   cp -R "$valid" "$app_bundle/Contents/Resources/linux_x86_64"
   chmod 0644 "$app_bundle/Contents/Resources/linux_x86_64/"*
-  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string></dict></plist>\n' \
+  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string><key>RavineConfiguration</key><string>release</string></dict></plist>\n' \
     >"$app_bundle/Contents/Info.plist"
-  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/codesign"
+  mkdir -p "$app_bundle/Contents/Helpers"
+  programs_of() { printf '#!/bin/sh\necho "ravine %s, protocol 10"\n' "$1" >"$app_bundle/Contents/Helpers/ravine"; }
+  programs_of 0.1.0
+  chmod +x "$app_bundle/Contents/Helpers/ravine"
+  # Asked about a program, it says what the hardened runtime, a timestamp and the entitlements say.
+  printf '#!/bin/sh\n[ "$1" != -dvv ] || printf "flags=0x10000(runtime)\\nTimestamp=now\\n"\n[ "$1" != -d ] || echo com.apple.security.hypervisor keychain-access-groups com.apple.application-identifier\n' >"$tmp/signers/codesign"
   printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/security"
   printf '#!/bin/sh\nfor last; do :; done\nprintf dmg >"$last"\n' >"$tmp/signers/hdiutil"
   chmod +x "$tmp/signers/"*
@@ -264,11 +302,58 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
     fi
     rm "$app_bundle/Contents/Resources/$extra"
   done
+  # Its programs must say its version: a server is updated by what they say. 0.1.0-rc.1 begins alike.
+  for programs in 0.0.0 0.1.0-rc.1; do
+    rm -f "$tmp/release.dmg"
+    programs_of "$programs"
+    if release || [[ -e "$tmp/release.dmg" ]] || ! grep -q 'raise .version' "$tmp/release.log"; then
+      echo "test-linux-bundle.sh: release-dmg.sh packaged version 0.1.0 with programs that say $programs" >&2
+      exit 1
+    fi
+  done
+  programs_of 0.1.0
   for asked in '--version 0.2.0' '--build-number 8'; do
     rm -f "$tmp/release.dmg"
     # shellcheck disable=SC2086
     if release $asked || [[ -e "$tmp/release.dmg" ]]; then
       echo "test-linux-bundle.sh: release-dmg.sh --skip-build packaged a bundle without the $asked asked for" >&2
+      exit 1
+    fi
+  done
+
+  # A bundle says which configuration bundle-app.sh made it with, and only one made for a release is
+  # packaged: the guards on the runtime and the payload are a release's, and a debug bundle passed
+  # none. The programs, the app and its resources are stand-ins, signed by the fake above.
+  mkdir -p "$tree/app/.zig-out/bin" "$tree/app/.zig-out/lib" "$tmp/swift/Ravine_RavineAppUI.bundle" "$tree/engine/entitlements"
+  printf '#!/bin/sh\necho "ravine 3.1.0, protocol 10"\n' >"$tree/app/.zig-out/bin/ravine"
+  for f in "$tree/app/.zig-out/bin/ravine-engine" "$tree/app/.zig-out/bin/ravine-helper" "$tree/app/.zig-out/lib/libravine_client.a" "$tmp/swift/RavineApp"; do
+    printf '%s' "${f##*/}" >"$f"
+  done
+  chmod +x "$tree/app/.zig-out/bin/"* "$tmp/swift/RavineApp"
+  printf 'x' >"$tree/app/Resources/AppIcon.icns"
+  cp "$here/../Resources/RavineEngine-Info.plist" "$tree/app/Resources/"
+  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/install_name_tool"
+  chmod +x "$tmp/signers/install_name_tool"
+  git -C "$tree" tag -d v3.1.0 >/dev/null
+  "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
+  for config in debug release; do
+    rm -f "$tmp/release.dmg"
+    PATH="$tmp/signers:$PATH" RAVINE_SIGN_IDENTITY=- RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 \
+      RAVINE_SWIFT_BIN_DIR="$tmp/swift" RAVINE_LINUX_BUNDLE_DIR="$stamped" \
+      RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+      RAVINE_BUNDLE_KERNEL="$fake_vm/Image" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
+      { echo "test-linux-bundle.sh: bundle-app.sh $config made no bundle of stand-ins" >&2; tail -n 5 "$tmp/bundle.log" >&2; exit 1; }
+    # A real Developer ID bundle holds its provisioning profile; one signed ad hoc has none.
+    printf 'x' >"$app_bundle/Contents/Helpers/RavineEngine.app/Contents/embedded.provisionprofile"
+    made=0
+    release && [[ -e "$tmp/release.dmg" ]] && made=1
+    if [[ "$config" == release && "$made" == 0 ]]; then
+      echo "test-linux-bundle.sh: release-dmg.sh --skip-build refused a release bundle" >&2
+      tail -n 5 "$tmp/release.log" >&2
+      exit 1
+    elif [[ "$config" == debug && "$made" == 1 ]] || { [[ "$config" == debug ]] && ! grep -q 'debug bundle' "$tmp/release.log"; }; then
+      echo "test-linux-bundle.sh: release-dmg.sh --skip-build packaged a debug bundle" >&2
+      tail -n 5 "$tmp/release.log" >&2
       exit 1
     fi
   done
@@ -319,7 +404,7 @@ if ZIG="$fakes/zig" "$stage" --bins-only --out "$tmp/mine" >"$tmp/mine.log" 2>&1
   exit 1
 fi
 
-# 9. bundle-app.sh release refuses a libkrun that vm/stage.sh --local-libkrun staged, and takes the
+# 11. bundle-app.sh release refuses a libkrun that vm/stage.sh --local-libkrun staged, and takes the
 # pinned one: it then stops at the missing Linux server bundle.
 for source in local pinned; do
   printf '{\n  "libkrun_source": "%s"\n}\n' "$source" >"$fake_vm/MANIFEST.json"
@@ -338,6 +423,108 @@ if ! grep -Fq 'is a local libkrun build' "$tmp/err-local"; then
 fi
 if ! grep -Fq 'missing Linux x86_64 server bundle' "$tmp/err-pinned"; then
   echo "test-linux-bundle.sh: bundle-app.sh release refused a pinned libkrun" >&2
+  exit 1
+fi
+rm -f "$fake_vm/MANIFEST.json"
+
+# The whole of a staging with nothing compiled: sources that hold one or two files each, a `zig cc`
+# that notes what it was given, a `zig ar` that lists its objects in the library, and a `zig build`
+# that installs the valid programs of above. `zig cc` fails once on the file $tmp/fail-once names.
+whole="$tmp/whole"
+mkdir -p "$whole"
+cp "$fakes/curl" "$whole/"
+# What is no pinned archive is hashed for real, so that the payload's mark is the one a release reads.
+real_sum="$(command -v sha256sum || echo "shasum -a 256")"
+cat >"$whole/sha256sum" <<SH
+#!/bin/sh
+case "\$1" in */tarballs/*) exec "$fakes/sha256sum" "\$1" ;; esac
+exec $real_sum "\$@"
+SH
+cat >"$whole/tar" <<'SH'
+#!/bin/sh
+into="$2"; name="${4##*/}"; name="${name%.tar.gz}"; mkdir -p "$into/$name"; cd "$into/$name" || exit 1
+case "$name" in
+  zlib-*) printf '#!/bin/sh\n' >configure; echo h >zlib.h; echo h >zconf.h ;;
+  brotli-*) mkdir -p c/common c/dec c/enc c/include/brotli
+    for f in common/a dec/b enc/c; do echo "$f" >"c/$f.c"; done; echo h >c/include/brotli/decode.h ;;
+  zstd-*) mkdir -p lib/common lib/decompress lib/compress
+    for f in common/one decompress/two compress/three; do echo "$f" >"lib/$f.c"; done
+    for f in zstd zstd_errors zdict; do echo h >"lib/$f.h"; done ;;
+  *) printf '#!/bin/sh\nfor a; do case "$a" in --prefix=*) echo "${a#--prefix=}" >prefix ;; esac; done\n' >Configure ;;
+esac
+for f in configure Configure; do [ ! -f "$f" ] || chmod +x "$f"; done
+SH
+cat >"$whole/make" <<'SH'
+#!/bin/sh
+case "$*" in
+  *libz.a) echo z >libz.a ;;
+  install_dev) prefix="$(cat prefix)"; mkdir -p "$prefix/include/openssl"
+    for f in include/openssl/ssl.h lib/libssl.a lib/libcrypto.a; do echo o >"$prefix/$f"; done ;;
+esac
+SH
+cat >"$whole/zig" <<SH
+#!/bin/sh
+case "\$1" in
+  version) echo 0.0.0 ;;
+  cc) while [ \$# -gt 0 ]; do case "\$1" in -c) src="\$2" ;; -o) out="\$2" ;; esac; shift; done
+    if [ -s "$tmp/fail-once" ] && [ "\${src##*/}" = "\$(cat "$tmp/fail-once")" ]; then
+      rm "$tmp/fail-once"; echo "error: No space left on device" >&2; exit 1
+    fi
+    echo "\$src" >"\$out" ;;
+  ar) shift 2; lib="\$1"; shift; for o; do echo "\${o##*/}"; done >"\$lib" ;;
+  build) for prefix; do :; done; mkdir -p "\$prefix/bin"
+    for b in ravine ravine-engine ravine-helper; do cp "$valid/\$b" "\$prefix/bin/"; done ;;
+esac
+SH
+chmod +x "$whole/"*
+staging() {
+  PATH="$whole:$PATH" ZIG="$whole/zig" RAVINE_LINUX_DEPS_CACHE="$tmp/whole-deps" \
+    "$tree/app/Scripts/stage-linux-server.sh" "$@" >"$tmp/staging.log" 2>&1
+}
+
+# 12. One compile that fails ends the build of the libraries, and nothing of it is kept: the next
+# staging builds them whole.
+echo two.c >"$tmp/fail-once"
+if staging --bins-only --out "$tmp/first"; then
+  echo "test-linux-bundle.sh: staging went on after a compile that failed" >&2
+  exit 1
+fi
+if [[ -e "$tmp/fail-once" ]] || [[ -n "$(find "$tmp/whole-deps" -name 'prefix-*')" ]]; then
+  echo "test-linux-bundle.sh: the libraries of a compile that failed were kept, or none failed" >&2
+  tail -n 5 "$tmp/staging.log" >&2
+  exit 1
+fi
+staging --bins-only --out "$tmp/first" || { tail -n 5 "$tmp/staging.log" >&2; exit 1; }
+if [[ "$(cat "$tmp/whole-deps"/prefix-*/lib/libzstd.a)" != $'1_one.o\n2_two.o\n3_three.o' ]]; then
+  echo "test-linux-bundle.sh: libzstd.a was built without one of its files" >&2
+  exit 1
+fi
+
+# 13. Only what a release ships is marked as staged from this source: programs built safe, with a VM
+# runtime of this vm/ tree. Without the mark a release refuses the payload.
+runtime="$tmp/runtime"
+mkdir -p "$runtime" "$tmp/runtime-in"
+cp "$valid/libkrun.so" "$valid/gvproxy" "$valid/vmlinux" "$tmp/runtime-in/"
+chmod +x "$tmp/runtime-in/gvproxy"
+echo config >"$tmp/runtime-in/config"
+"$tree/vm/stage.sh" --target linux-x86_64 --package "$tmp/runtime-in" "$tmp/runtime-release" >/dev/null
+tar -C "$runtime" -xJf "$tmp/runtime-release/"*.tar.xz
+old_runtime="$tmp/old-runtime"
+cp -R "$runtime" "$old_runtime"
+sed -i.bak 's/"vm_tree_hash": "[0-9a-f]*"/"vm_tree_hash": "0123456789abcdef"/' "$old_runtime/MANIFEST.json"
+# marked OPTIONS...: whether the payload staged with OPTIONS bears the mark of this source.
+marked() {
+  staging --out "$tmp/payload" "$@" || { echo "test-linux-bundle.sh: staging failed: $*" >&2; tail -n 5 "$tmp/staging.log" >&2; exit 1; }
+  [[ "$(cat "$tmp/payload/.source" 2>/dev/null)" == "$("$tree/app/Scripts/stage-linux-server.sh" --source-hash)" ]]
+}
+marked --runtime-dir "$runtime" ||
+  { echo "test-linux-bundle.sh: a payload a release ships was not marked" >&2; exit 1; }
+if marked --runtime-dir "$runtime" --optimize debug; then
+  echo "test-linux-bundle.sh: a payload of debug programs was marked as one a release ships" >&2
+  exit 1
+fi
+if marked --runtime-dir "$old_runtime"; then
+  echo "test-linux-bundle.sh: a payload with a VM runtime of another tree was marked as one of this source" >&2
   exit 1
 fi
 

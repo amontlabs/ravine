@@ -15,6 +15,8 @@
 #   --runtime-dir DIR      Use pre-staged Linux x86_64 VM runtime dir instead of running vm/stage.sh
 #   --optimize safe|debug  Zig optimize mode (default: safe; fast/small refused)
 #   --bins-only            Build and verify only ravine, ravine-engine and ravine-helper into --out
+#                          A payload of debug programs, of a runtime dir of another vm/ tree or of the
+#                          programs alone bears no .source, and a release refuses it
 #   --check                Verify --out holds all six valid Linux x86_64 ELF files
 #   --source-hash          Print the hash of what a staging is built from, which --out keeps in
 #                          .source for bundle-app.sh to compare
@@ -196,8 +198,10 @@ ensure_linux_boundary_deps() {
   local zig_bin="$1"
   local zig_ver cache_root key prefix tar_cache work tmp_prefix wrap_dir jobs
 
-  # Runs in a command substitution, a subshell the script's own trap does not reach: what it
-  # makes is removed by a trap of its own.
+  # Runs in a command substitution, a subshell in which bash turns `set -e` off, and which the
+  # script's own trap does not reach: the first step that fails ends it, so that a library with a
+  # file missing is never kept, and what it makes is removed by a trap of its own.
+  set -e
   cleanup_paths=()
   trap cleanup_all EXIT
 
@@ -507,6 +511,14 @@ if [[ -e "$out_dir" ]]; then
   fi
 fi
 
+# Why the payload is not one a release ships, or nothing.
+unshipped=""
+if [[ "$bins_only" == "1" ]]; then
+  unshipped="it holds the programs alone"
+elif [[ "$optimize" != "safe" ]]; then
+  unshipped="its programs are built $optimize"
+fi
+
 # 1. Stage or verify the Linux x86_64 VM runtime unless --bins-only was requested.
 if [[ "$bins_only" == "0" ]]; then
   if [[ -n "$runtime_dir" ]]; then
@@ -516,6 +528,8 @@ if [[ "$bins_only" == "0" ]]; then
         exit 1
       fi
     done
+    "$repo/vm/stage.sh" --target linux-x86_64 --check --out "$runtime_dir" ||
+      unshipped="its VM runtime is not of this vm/ tree"
   else
     runtime_dir="${RAVINE_LINUX_VM_OUT:-$repo/vm/.out/linux-x86_64}"
     "$repo/vm/stage.sh" --target linux-x86_64 --out "$runtime_dir"
@@ -569,6 +583,10 @@ if [[ "$bins_only" == "0" ]]; then
 fi
 
 verify_elf_files "$stage_tmp" "$bins_only"
-printf '%s\n' "$built_from" >"$stage_tmp/.source"
+if [[ -z "$unshipped" ]]; then
+  printf '%s\n' "$built_from" >"$stage_tmp/.source"
+else
+  echo "stage-linux-server.sh: note: a release refuses this payload: $unshipped" >&2
+fi
 atomic_replace_dir "$stage_tmp" "$out_dir"
 echo "stage-linux-server.sh: staged $out_dir ($linux_target, $optimize)"

@@ -206,14 +206,20 @@ fn dumpLogTail(gpa: std.mem.Allocator, label: []const u8, path: [:0]const u8) vo
     std.debug.print("acceptance: --- {s} (tail {d}/{d} bytes) ---\n{s}\n", .{ label, data.len - start, data.len, data[start..] });
 }
 
-/// Every fact of the computer's record. More than the pages asked for is an error: a check that a
-/// value is not in the record is worth nothing on a part of it.
-fn queryAllFacts(
+/// Every fact of the computer's record.
+fn queryAllFacts(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: []const u8, computer_id: []const u8) ![]u8 {
+    return queryAll(gpa, tio, ravine_bin, data_dir, computer_id, &.{ "--is", "fact" });
+}
+
+/// Every line of the computer's record that `filter` keeps. More than the pages asked for is an
+/// error: a check that a value is not in the record is worth nothing on a part of it.
+fn queryAll(
     gpa: std.mem.Allocator,
     tio: std.Io,
     ravine_bin: []const u8,
     data_dir: []const u8,
     computer_id: []const u8,
+    filter: []const []const u8,
 ) ![]u8 {
     var all: std.ArrayList(u8) = .empty;
     errdefer all.deinit(gpa);
@@ -221,12 +227,10 @@ fn queryAllFacts(
     var pages: usize = 0;
     while (pages < 64) : (pages += 1) {
         var after_buf: [24]u8 = undefined;
-        var res = if (after == 0)
-            try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", computer_id, "--is", "fact", "--limit", "500", "--json" }, null)
-        else blk: {
-            const after_str = try std.fmt.bufPrint(&after_buf, "{d}", .{after});
-            break :blk try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", computer_id, "--is", "fact", "--limit", "500", "--after", after_str, "--json" }, null);
-        };
+        const from: []const []const u8 = if (after == 0) &.{} else &.{ "--after", try std.fmt.bufPrint(&after_buf, "{d}", .{after}) };
+        const args = try std.mem.concat(gpa, []const u8, &.{ &.{ "record", "query", computer_id }, filter, &.{ "--limit", "500", "--json" }, from });
+        defer gpa.free(args);
+        var res = try runRavineOk(gpa, tio, ravine_bin, data_dir, args, null);
         defer res.deinit(gpa);
         if (res.stdout.len == 0) break;
         try all.appendSlice(gpa, res.stdout);
@@ -366,11 +370,11 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
         var rq = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--kind", "control", "--json" }, null);
         defer rq.deinit(gpa);
         if (lineWith(rq.stdout, "\"kind\":\"files_imported\"")) |line| {
-            var all = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--json" }, null);
-            defer all.deinit(gpa);
+            const all = try queryAll(gpa, tio, ravine_bin, data_dir, "2", &.{});
+            defer gpa.free(all);
             record_line_ok = std.mem.indexOf(u8, line, "\"outcome\":{\"kind\":\"done\"}") != null and
-                std.mem.indexOf(u8, all.stdout, import_env_marker) == null and
-                std.mem.indexOf(u8, all.stdout, import_token_marker) == null;
+                std.mem.indexOf(u8, all, import_env_marker) == null and
+                std.mem.indexOf(u8, all, import_token_marker) == null;
             break;
         }
         sys.sleepMs(1000);
@@ -405,19 +409,31 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
     // Scenario: files imported, failure (nothing beyond the chosen files crosses; no replace)
     // -----------------------------------------------------------------------------------------
     var run4 = try harness.ScenarioRun.init(scenario_import_refused_at, .failure, scenarios[3].clauses);
-    var grep_all = try runSsh(gpa, tio, ssh_config, alias, "grep -rIl -e " ++ import_outside_marker ++ " -e " ++ import_env_marker ++ " -e " ++ import_ignored_marker ++ " -e " ++ import_token_marker ++ " ~ 2>/dev/null; ls -la ~/app; cat ~/app/.git/config; echo END");
-    defer grep_all.deinit(gpa);
-    const outside_absent = std.mem.indexOf(u8, grep_all.stdout, "END") != null and
-        std.mem.indexOf(u8, grep_all.stdout, import_outside_marker) == null and
-        std.mem.indexOf(u8, grep_all.stdout, "outside-link") == null and
-        std.mem.indexOf(u8, grep_all.stdout, "outside-relative") == null;
+    // Every file of the home and of the folders a copy may pass through, whatever its name and
+    // whoever owns it. The README's text is found the same way, so a search that finds nothing fails.
+    const search_command = try harness.GuestSearch.command(gpa, "sudo grep", "~ /tmp /var/tmp", &.{
+        import_outside_marker, import_env_marker, import_ignored_marker, import_token_marker, import_clean_marker,
+    });
+    defer gpa.free(search_command);
+    var searched = try runSsh(gpa, tio, ssh_config, alias, search_command);
+    defer searched.deinit(gpa);
+    const search: harness.GuestSearch = .{ .out = searched.stdout };
+    const search_works = try search.holds(import_clean_marker, "/app/README.md");
+    var folder = try runSsh(gpa, tio, ssh_config, alias, "ls -la ~/app; cat ~/app/.git/config; echo END");
+    defer folder.deinit(gpa);
+    const folder_read = std.mem.indexOf(u8, folder.stdout, "END") != null;
+    const outside_absent = search_works and folder_read and
+        !try search.holds(import_outside_marker, "") and
+        std.mem.indexOf(u8, folder.stdout, "outside-link") == null and
+        std.mem.indexOf(u8, folder.stdout, "outside-relative") == null;
     try run4.recordClause("outside-link-not-followed", outside_absent);
-    const env_absent = std.mem.indexOf(u8, grep_all.stdout, "END") != null and
-        std.mem.indexOf(u8, grep_all.stdout, import_env_marker) == null and
-        std.mem.indexOf(u8, grep_all.stdout, import_ignored_marker) == null;
+    const env_absent = search_works and
+        !try search.holds(import_env_marker, "") and
+        !try search.holds(import_ignored_marker, "");
     try run4.recordClause("env-value-never-inside", env_absent);
-    const creds_stripped = std.mem.indexOf(u8, grep_all.stdout, import_token_marker) == null and
-        std.mem.indexOf(u8, grep_all.stdout, "git@github.com:acme/app.git") != null;
+    const creds_stripped = search_works and
+        !try search.holds(import_token_marker, "") and
+        std.mem.indexOf(u8, folder.stdout, "git@github.com:acme/app.git") != null;
     try run4.recordClause("git-credentials-stripped", creds_stripped);
 
     // A file an agent made inside the destination stays: a second import to the same
@@ -444,7 +460,7 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
         std.mem.indexOf(u8, fresh_list.stdout, "FRESH_OK") != null;
     run4.recordContrast(contrast_ok);
     if (!(outside_absent and env_absent and creds_stripped and kept and contrast_ok)) {
-        std.debug.print("acceptance: import failure scenario: outside={} env={} creds={} kept={} contrast={}\n{s}\n{s}\n{s}\n{s}\n", .{ outside_absent, env_absent, creds_stripped, kept, contrast_ok, grep_all.stdout, again.stdout, again.stderr, fresh.stderr });
+        std.debug.print("acceptance: import failure scenario: outside={} env={} creds={} kept={} contrast={}\n{s}\n{s}\n{s}\n{s}\n", .{ outside_absent, env_absent, creds_stripped, kept, contrast_ok, searched.stdout, again.stdout, again.stderr, fresh.stderr });
         return error.ImportScenarioFailed;
     }
     try run4.verify();
@@ -808,54 +824,6 @@ const FakeService = struct {
     }
 };
 
-/// The part of `vm/image/guest-setup.sh` that writes the guest's forwarder of the Mac's services
-/// and its unit, and the forwarder's own text, as the script holds them.
-const ForwarderSetup = struct {
-    block: []const u8,
-    script: []const u8,
-
-    fn of(setup: []const u8) !ForwarderSetup {
-        const opener = "cat > /usr/local/sbin/ravine-mac-services <<'S'\n";
-        const start = std.mem.indexOf(u8, setup, opener) orelse return error.ForwarderNotInSetup;
-        const script_end = std.mem.indexOfPos(u8, setup, start, "\nS\n") orelse return error.ForwarderNotInSetup;
-        const unit = std.mem.indexOfPos(u8, setup, script_end, "cat > /etc/systemd/system/ravine-mac-services.service <<'U'\n") orelse return error.ForwarderNotInSetup;
-        const end = std.mem.indexOfPos(u8, setup, unit, "\nU\n") orelse return error.ForwarderNotInSetup;
-        return .{ .block = setup[start .. end + 3], .script = setup[start + opener.len .. script_end + 1] };
-    }
-};
-
-/// Makes sure the guest runs `ravine-mac-services` as `vm/image/guest-setup.sh` holds it now. A
-/// base disk prepared before the forwarder was added to the script lacks it: it is then written
-/// and started from the script's own text, as the prep boot would have.
-fn ensureForwarder(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8) !void {
-    const fwd = try ForwarderSetup.of(@embedFile("guest_setup_sh"));
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(fwd.script, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    {
-        const probe = try std.fmt.allocPrint(gpa, "echo '{s}  /usr/local/sbin/ravine-mac-services' | sha256sum -c --status 2>/dev/null && systemctl is-active --quiet ravine-mac-services.service && echo FORWARDER_CURRENT", .{&hex});
-        defer gpa.free(probe);
-        var r = try runSsh(gpa, tio, ssh_config, alias, probe);
-        defer r.deinit(gpa);
-        if (std.mem.indexOf(u8, r.stdout, "FORWARDER_CURRENT") != null) {
-            std.debug.print("acceptance: the guest runs ravine-mac-services as vm/image/guest-setup.sh holds it\n", .{});
-            return;
-        }
-    }
-    std.debug.print("acceptance: the base disk was prepared without the current ravine-mac-services: writing it from vm/image/guest-setup.sh and starting it\n", .{});
-    const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(fwd.block.len));
-    defer gpa.free(b64);
-    _ = std.base64.standard.Encoder.encode(b64, fwd.block);
-    const cmd = try std.fmt.allocPrint(gpa, "echo {s} | base64 -d | sudo bash && sudo systemctl daemon-reload && sudo systemctl enable ravine-mac-services.service && sudo systemctl restart ravine-mac-services.service && sync && echo FORWARDER_INSTALLED", .{b64});
-    defer gpa.free(cmd);
-    var r = try runSsh(gpa, tio, ssh_config, alias, cmd);
-    defer r.deinit(gpa);
-    if (r.code != 0 or std.mem.indexOf(u8, r.stdout, "FORWARDER_INSTALLED") == null) {
-        std.debug.print("acceptance: writing ravine-mac-services failed (exit {d})\nstdout: {s}\nstderr: {s}\n", .{ r.code, r.stdout, r.stderr });
-        return error.ForwarderInstallFailed;
-    }
-}
-
 /// Waits until SSH reaches the computer behind `alias`.
 fn waitForSsh(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8, timeout_ms: u32) !void {
     var elapsed: u32 = 0;
@@ -904,8 +872,6 @@ fn runServiceScenarios(
     var fake: FakeService = .{ .record_path = record_path };
     try fake.start();
     defer fake.stop();
-
-    try ensureForwarder(gpa, tio, ssh_config, ssh_alias);
 
     // The Local Model extension's rules, confirmed by the digest it shows, then the grant.
     std.debug.print("acceptance: installing the Local Model extension and granting port {d} of this Mac\n", .{service_port});
@@ -1204,6 +1170,30 @@ fn runServiceScenarios(
     std.debug.print("acceptance: PASS {s}\n", .{scenario_service_refused_name});
 }
 
+/// Fails unless the computer holds the programs this tree's `vm/image/guest-setup.sh` installs: a
+/// scenario that passes on the programs of an earlier one proves nothing of this tree.
+fn expectGuestSetup(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8, base_disk: []const u8) !void {
+    const setup: harness.GuestSetup = .{ .script = guest_setup_sh };
+    const command = try setup.command(gpa);
+    defer gpa.free(command);
+    var r = try runSsh(gpa, tio, ssh_config, alias, command);
+    defer r.deinit(gpa);
+    const path = try setup.stale(r.stdout) orelse {
+        std.debug.print("acceptance: [ok] the base disk holds what vm/image/guest-setup.sh installs\n", .{});
+        return;
+    };
+    std.debug.print(
+        \\acceptance: {s} was not prepared by this tree's vm/image/guest-setup.sh: {s} is another or missing.
+        \\Have this tree prepare one, with its keys beside it, in a new folder DIR: start zig-out/bin/ravine-engine
+        \\with --data on a new folder, --driver helper, --helper, --kernel, --libkrun, --gvproxy, and
+        \\--base-disk DIR/disk.raw, which is not there yet; `ravine computers setup` then makes it. Give it as
+        \\RAVINE_BASE_DISK, or put DIR in the place of ~/.cache/ravine/acceptance-base.
+        \\{s}
+        \\
+    , .{ base_disk, path, r.stderr });
+    return error.BaseDiskOfAnotherTree;
+}
+
 fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     const base_disk = sys.getenv("RAVINE_BASE_DISK").?;
     const kernel = sys.getenv("RAVINE_KERNEL").?;
@@ -1387,6 +1377,7 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     try run1.recordClause("vm-boots-and-reaches-ssh", ssh_ok and placeholder_ok);
     if (!(ssh_ok and placeholder_ok)) return error.SshOrPlaceholderFailed;
     std.debug.print("acceptance: [ok] vm-boots-and-reaches-ssh (alias={s})\n", .{ssh_alias});
+    try expectGuestSetup(gpa, tio, ssh_config, ssh_alias, base_disk);
 
     // Baseline checkpoint cp1 before guest work.
     var cp1_buf: [24]u8 = undefined;
@@ -1698,32 +1689,6 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
 
 const guest_setup_sh = @embedFile("guest_setup_sh");
 
-/// The guest's port agent as `guest-setup.sh` installs it.
-fn portAgentText() ![]const u8 {
-    const start_marker = "cat > /usr/local/sbin/ravine-ports <<'S'\n";
-    const start = (std.mem.indexOf(u8, guest_setup_sh, start_marker) orelse return error.NoPortAgent) + start_marker.len;
-    const end = std.mem.indexOfPos(u8, guest_setup_sh, start, "\nS\n") orelse return error.NoPortAgent;
-    return guest_setup_sh[start .. end + 1];
-}
-
-/// Starts the guest's port agent when the base disk was prepared before it was in
-/// `guest-setup.sh`, from the same text, as the user `nobody` it runs as.
-fn ensurePortAgent(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8) !void {
-    var active = try runSsh(gpa, tio, ssh_config, alias, "systemctl is-active ravine-ports || true");
-    defer active.deinit(gpa);
-    if (std.mem.startsWith(u8, active.stdout, "active")) return;
-    std.debug.print("acceptance: the base disk predates the port agent; starting it from guest-setup.sh\n", .{});
-    var r = try runCmd(gpa, tio, &.{
-        "/usr/bin/ssh",                                                                                                                                                                                         "-F", ssh_config, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", alias,
-        "sudo tee /usr/local/sbin/ravine-ports >/dev/null && sudo chmod 755 /usr/local/sbin/ravine-ports && sudo systemd-run --unit=ravine-ports -p User=nobody -p Group=nogroup /usr/local/sbin/ravine-ports",
-    }, try portAgentText());
-    defer r.deinit(gpa);
-    if (r.code != 0) {
-        std.debug.print("acceptance: starting the port agent failed: {s}\n", .{r.stderr});
-        return error.PortAgentFailed;
-    }
-}
-
 fn intField(v: std.json.Value, key: []const u8) ?i64 {
     const o = switch (v) {
         .object => |o| o,
@@ -1880,7 +1845,6 @@ fn runPortsScenarios(
     var st: [16]u8 = undefined;
     var by: [16]u8 = undefined;
 
-    try ensurePortAgent(gpa, tio, ssh_config, ssh_alias);
     // A dev server that listens on the computer's loopback only, as Vite does by default, and
     // one on every address, and one no pre-grant covers.
     {

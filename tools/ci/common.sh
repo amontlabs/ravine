@@ -581,7 +581,8 @@ zig_process_running() {
 # names outputs under o/ that only Zig can tell, and Zig fails on a manifest whose output is gone,
 # so no output is removed while a manifest stays. Manifests, z/, c/ and tmp/ entries untouched for
 # more than 7 days are removed on their own. Once the total exceeds RAVINE_ZIG_CACHE_MAX_MB
-# (default 6144 = 6 GiB), every manifest goes, then every output not touched in the last hour.
+# (default 6144 = 6 GiB), every manifest goes, then every output not touched in the last hour; a
+# build that starts meanwhile ends the pruning before an output goes.
 # Uses a non-blocking lock, skips symlinked subdir roots, and re-checks lstat/mtime before deleting.
 prune_zig_cache() {
   [ -z "${CI:-}" ] || return 0
@@ -620,7 +621,14 @@ prune_zig_cache() {
     perl -MFile::Find -MFile::Path=remove_tree -e '
       use strict;
       use warnings;
-      my ($root, $max_mb, $max_age_days) = @ARGV;
+      my ($root, $max_mb, $max_age_days, $zig) = @ARGV;
+      # As zig_process_running does, whose answer from before the walk below is old by its end.
+      my $building = sub {
+        for my $name ("zig", "maker", $zig) {
+          return 1 if $name ne "" && system("sh", "-c", "pgrep -x \"\$1\" >/dev/null 2>&1", "sh", $name) == 0;
+        }
+        return 0;
+      };
       my $now = time();
       my $protect_cutoff = $now - 3600;
       my $age_cutoff = $now - ($max_age_days * 86400);
@@ -708,7 +716,7 @@ prune_zig_cache() {
         }
       }
 
-      if ($total_bytes > $max_bytes) {
+      if ($total_bytes > $max_bytes && !$building->()) {
         my $manifests = "$root/h";
         my $kept_manifests = 0;
         if (!-l $manifests && opendir(my $dh, $manifests)) {
@@ -720,13 +728,15 @@ prune_zig_cache() {
         } elsif (-l $manifests) {
           $kept_manifests = 1;
         }
-        if (!$kept_manifests) {
+        # A build that began before the last manifest went may have read one, and still needs what
+        # it names; one that begins later reads none.
+        if (!$kept_manifests && !$building->()) {
           for my $e (grep { $_->{sub} ne "h" && $_->{mtime} <= $protect_cutoff } @kept) {
             $delete_entry->($e, 0);
           }
         }
       }
-    ' "$cache_dir" "$max_mb" "$max_age_days" 2>/dev/null || true
+    ' "$cache_dir" "$max_mb" "$max_age_days" "$(basename "${ZIG:-zig}")" 2>/dev/null || true
   )
 }
 

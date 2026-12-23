@@ -278,6 +278,104 @@ pub const RealVmAssets = struct {
     }
 };
 
+/// A search of a computer's files for texts, by `command`, whose answer is read by `holds`. Each
+/// file that holds a text is named on a line of its own after the text, so that the search's
+/// answer shows what it found, which a list of file names alone does not.
+pub const GuestSearch = struct {
+    out: []const u8,
+
+    const end_mark = "SEARCHED";
+
+    /// The shell command that looks for each of `texts`, printable and with no quote in them, in
+    /// every file under `roots`, binary ones too. `grep` is the program and how it is run.
+    pub fn command(gpa: std.mem.Allocator, grep: []const u8, roots: []const u8, texts: []const []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        for (texts) |text| {
+            for (text) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.BadText;
+            try out.print(gpa, "{s} -rl -e '{s}' {s} 2>/dev/null | sed 's|^|HELD {s} |'; ", .{ grep, text, roots, text });
+        }
+        try out.appendSlice(gpa, "echo " ++ end_mark);
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Whether a file that ends with `ending` holds `text`; any file with an empty `ending`. An
+    /// answer that is not whole says nothing.
+    pub fn holds(self: GuestSearch, text: []const u8, ending: []const u8) error{NotSearched}!bool {
+        const whole = std.mem.trimEnd(u8, self.out, "\n");
+        const last = if (std.mem.lastIndexOfScalar(u8, whole, '\n')) |i| whole[i + 1 ..] else whole;
+        if (!std.mem.eql(u8, last, end_mark)) return error.NotSearched;
+        var lines = std.mem.splitScalar(u8, self.out, '\n');
+        while (lines.next()) |line| {
+            const rest = std.mem.cutPrefix(u8, line, "HELD ") orelse continue;
+            const path = std.mem.cutPrefix(u8, rest, text) orelse continue;
+            if (std.mem.startsWith(u8, path, " ") and std.mem.endsWith(u8, path, ending)) return true;
+        }
+        return false;
+    }
+};
+
+/// The files `vm/image/guest-setup.sh` writes whole into a base disk, each from a here-document
+/// with a quoted end word, and what a computer made from a disk says of them. A disk prepared
+/// before the script changed holds other programs than the tree under test.
+pub const GuestSetup = struct {
+    script: []const u8,
+
+    const File = struct { path: []const u8, text: []const u8 };
+
+    const Files = struct {
+        script: []const u8,
+        at: usize = 0,
+
+        fn next(self: *Files) ?File {
+            while (self.at < self.script.len) {
+                const line_end = std.mem.indexOfScalarPos(u8, self.script, self.at, '\n') orelse self.script.len;
+                const line = self.script[self.at..line_end];
+                self.at = @min(line_end + 1, self.script.len);
+                const rest = std.mem.cutPrefix(u8, line, "cat > ") orelse continue;
+                const path, const quoted = std.mem.cut(u8, rest, " <<'") orelse continue;
+                const word, _ = std.mem.cut(u8, quoted, "'") orelse continue;
+                const start = self.at;
+                while (self.at < self.script.len) {
+                    const from = self.at;
+                    const to = std.mem.indexOfScalarPos(u8, self.script, from, '\n') orelse self.script.len;
+                    self.at = @min(to + 1, self.script.len);
+                    if (std.mem.eql(u8, self.script[from..to], word)) return .{ .path = path, .text = self.script[start..from] };
+                }
+            }
+            return null;
+        }
+    };
+
+    /// The command that has a computer say the SHA-256 of each file.
+    pub fn command(self: GuestSetup, gpa: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        try out.appendSlice(gpa, "sudo sha256sum");
+        var files: Files = .{ .script = self.script };
+        while (files.next()) |file| try out.print(gpa, " {s}", .{file.path});
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// The first file that is not in the computer as the script holds it, by the computer's answer
+    /// `out`, or null when each is. `error.NoSetupFiles` when the script writes none.
+    pub fn stale(self: GuestSetup, out: []const u8) error{NoSetupFiles}!?[]const u8 {
+        var files: Files = .{ .script = self.script };
+        var any = false;
+        while (files.next()) |file| : (any = true) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(file.text, &digest, .{});
+            const want = std.fmt.bytesToHex(digest, .lower);
+            var lines = std.mem.splitScalar(u8, out, '\n');
+            while (lines.next()) |line| {
+                const hex, const path = std.mem.cut(u8, line, "  ") orelse continue;
+                if (std.mem.eql(u8, hex, &want) and std.mem.eql(u8, path, file.path)) break;
+            } else return file.path;
+        }
+        return if (any) null else error.NoSetupFiles;
+    }
+};
+
 test "scenario harness verifies complete use and failure runs and emits JSONL manifest" {
     var run = try ScenarioRun.init(
         "engine/test/acceptance/acceptance_runner.zig::sample failure scenario",
@@ -424,4 +522,77 @@ test "a file is said to hold no secret only once it was read whole" {
         try sys.writeAll(fd, "the-secret");
     }
     try std.testing.expect(try fileHolds(gpa, path, "the-secret"));
+}
+
+test "planted fault: a value left in a computer under any name is found, and a search cut short says nothing" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var buf: sys.PathBuf = undefined;
+    const home = try sys.pathZ(&buf, "/tmp/rvs-{x:0>16}", .{std.mem.readInt(u64, &rnd, .little)});
+    const Run = struct {
+        fn shell(argv: []const []const u8) ![]u8 {
+            const r = try std.process.run(gpa, std.testing.io, .{ .argv = argv });
+            gpa.free(r.stderr);
+            return r.stdout;
+        }
+    };
+    gpa.free(try Run.shell(&.{ "/bin/sh", "-c", "mkdir -p \"$1/app\" && printf 'read-me\\n' >\"$1/app/README.md\"", "sh", home }));
+    defer if (Run.shell(&.{ "/bin/rm", "-rf", home })) |out| gpa.free(out) else |_| {};
+
+    const texts = [_][]const u8{ "env-value", "env-value-2", "read-me" };
+    const command = try GuestSearch.command(gpa, "grep", home, &texts);
+    defer gpa.free(command);
+    {
+        const out = try Run.shell(&.{ "/bin/sh", "-c", command });
+        defer gpa.free(out);
+        const clean: GuestSearch = .{ .out = out };
+        try std.testing.expect(!try clean.holds("env-value", ""));
+        try std.testing.expect(try clean.holds("read-me", "/app/README.md"));
+        try std.testing.expect(!try clean.holds("read-me", "/app/LICENSE"));
+    }
+    // Under another name, and among bytes that are no text.
+    gpa.free(try Run.shell(&.{ "/bin/sh", "-c", "printf 'K=env-value-2\\n\\000\\001' >\"$1/app/.envrc\"", "sh", home }));
+    const out = try Run.shell(&.{ "/bin/sh", "-c", command });
+    defer gpa.free(out);
+    const planted: GuestSearch = .{ .out = out };
+    try std.testing.expect(try planted.holds("env-value-2", ""));
+    try std.testing.expect(try planted.holds("env-value", ""));
+    const cut: GuestSearch = .{ .out = out[0 .. out.len - 3] };
+    try std.testing.expectError(error.NotSearched, cut.holds("env-value", ""));
+    try std.testing.expectError(error.NotSearched, (GuestSearch{ .out = "" }).holds("env-value", ""));
+    try std.testing.expect(!try (GuestSearch{ .out = "SEARCHED\n" }).holds("env-value", ""));
+    try std.testing.expectError(error.BadText, GuestSearch.command(gpa, "grep", home, &.{"it's"}));
+}
+
+test "planted fault: a computer whose base disk was prepared by another guest setup is told by its first other file" {
+    const gpa = std.testing.allocator;
+    const setup: GuestSetup = .{ .script =
+        \\#!/bin/bash
+        \\cat > /usr/local/bin/one <<'S'
+        \\#!/bin/sh
+        \\cat > /tmp/not-of-the-setup <<'X'
+        \\X
+        \\echo one
+        \\S
+        \\chmod 755 /usr/local/bin/one
+        \\cat > /etc/two.service <<'U'
+        \\[Unit]
+        \\U
+        \\cat > /etc/profile.d/expanded.sh <<P
+        \\export A=$a
+        \\P
+        \\
+    };
+    const command = try setup.command(gpa);
+    defer gpa.free(command);
+    try std.testing.expectEqualStrings("sudo sha256sum /usr/local/bin/one /etc/two.service", command);
+    const one = "56db234139e49ba1df87cc5950c8b98353e0c92434ce96e38bacfca4ddd0ae49  /usr/local/bin/one\n";
+    const two = "ae6c63cff33bcfa3b6a2d6d0c9dd19521dedaa351146b1a642d2bfc9cf5a1e1f  /etc/two.service\n";
+    try std.testing.expectEqual(null, try setup.stale(one ++ two));
+    try std.testing.expectEqualStrings("/usr/local/bin/one", (try setup.stale(two)).?);
+    try std.testing.expectEqualStrings("/etc/two.service", (try setup.stale(one)).?);
+    try std.testing.expectEqualStrings("/etc/two.service", (try setup.stale(one ++ "00" ++ two[2..])).?);
+    try std.testing.expectEqualStrings("/usr/local/bin/one", (try setup.stale("")).?);
+    try std.testing.expectError(error.NoSetupFiles, (GuestSetup{ .script = "echo setup-done\n" }).stale(one));
 }
