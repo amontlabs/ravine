@@ -256,6 +256,21 @@ fn prepare(prep: *const Prep, disk_path: [:0]const u8) Error!void {
     const cfg = prep.cfg;
     const base_dir = prep.base_dir;
     const prep_tmp = prep.tmp;
+    // This machine's key and the one it signs others with: a server added while the image is fetched,
+    // and a machine that adds this one, ask for them, and cannot make them, the lock being held. The
+    // prep boot puts them in the image, and says it when they are damaged or could not be made.
+    var line_buf: [ssh.clients.line_len]u8 = undefined;
+    _ = ssh.clients.ensureIdentityLocked(gpa, base_dir, &line_buf) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy, error.Damaged, error.EntropyFailed, error.WriteFailed, error.NameTooLong => {},
+    };
+    if (ssh.cert.ensureCaInBaseLocked(gpa, base_dir)) |ca| {
+        var held = ca;
+        held.deinit(gpa);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy, error.Damaged, error.Untrusted, error.ImageTrustsNone, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => {},
+    }
     var rootfs_buf: sys.PathBuf = undefined;
     const rootfs_path = try pathIn(&rootfs_buf, base_dir, "rootfs.raw");
     if (!nonEmptyRegularFile(rootfs_path)) {
@@ -1337,6 +1352,8 @@ const LocalHttpFixture = struct {
     port: u16,
     body: []const u8,
     hits: std.atomic.Value(u32) = .init(0),
+    /// Called for each request before it is answered: the download waits meanwhile.
+    asked: ?*const fn () void = null,
     stop: std.atomic.Value(bool) = .init(false),
     wake: sys.Wake = undefined,
     thread: ?std.Thread = null,
@@ -1394,6 +1411,7 @@ const LocalHttpFixture = struct {
             var req: [2048]u8 = undefined;
             _ = c.read(cfd, &req, req.len);
             _ = self.hits.fetchAdd(1, .acq_rel);
+            if (self.asked) |f| f();
             var hdr: [256]u8 = undefined;
             const h = std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.body.len}) catch continue;
             sys.writeAll(cfd, h) catch |err| switch (err) {
@@ -1735,6 +1753,64 @@ test "an image prepared again signs in the key the machine has and the keys of t
     try testing.expectEqualStrings(ca_priv_before, ca_priv_after);
     var after_buf: [ssh.clients.line_len]u8 = undefined;
     try testing.expectEqualStrings(own, try ssh.clients.ensureIdentity(gpa, dir, &after_buf));
+}
+
+test "a machine whose image is still being fetched has the key another machine lets in, and the one that signs" {
+    const gpa = testing.allocator;
+    const Asks = struct {
+        var data: [:0]const u8 = "";
+        var line: [ssh.clients.line_len]u8 = undefined;
+        var identity: ssh.clients.IdentityError!void = error.WriteFailed;
+        var signing: ssh.cert.CaError!void = error.WriteFailed;
+
+        /// What a server added meanwhile, and a machine that asks this one to sign its key, ask for.
+        fn ask() void {
+            var base_buf: sys.PathBuf = undefined;
+            const base = sys.pathZ(&base_buf, "{s}/base", .{data}) catch return;
+            identity = if (ssh.clients.ensureIdentity(testing.allocator, base, &line)) |_| {} else |err| err;
+            signing = if (ssh.cert.ensureCa(testing.allocator, data)) |ca| signs: {
+                var held = ca;
+                held.deinit(testing.allocator);
+                break :signs {};
+            } else |err| err;
+        }
+    };
+    const body = "no image";
+    const srv = try LocalHttpFixture.start(body);
+    defer srv.deinit();
+    srv.asked = Asks.ask;
+    var url_buf: [64]u8 = undefined;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "/tmp/ravine-bi-key-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(data);
+    defer sys.removeTreeQuiet(gpa, data, 5);
+    Asks.data = data;
+    var disk_buf: sys.PathBuf = undefined;
+    const hex = sha256Hex(body);
+    const cfg: Config = .{
+        .base_disk_path = try sys.pathZ(&disk_buf, "{s}/base/disk.raw", .{data}),
+        .helper_bin = "/fake/ravine-helper",
+        .kernel_path = "/fake/Image",
+        .spec = .{
+            .primary_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port}),
+            .mirror_url = null,
+            .sha256_hex = &hex,
+            .expected_bytes = body.len,
+            .allow_http_loopback = true,
+        },
+        .read_env_overrides = false,
+    };
+    try testing.expectError(error.ImageRefused, ensureReady(gpa, cfg));
+    try testing.expect(srv.hits.load(.acquire) > 0);
+    try Asks.identity;
+    try Asks.signing;
+    // The next preparation keeps the pair it was given.
+    const first = Asks.line;
+    try testing.expectError(error.ImageRefused, ensureReady(gpa, cfg));
+    try Asks.identity;
+    try testing.expectEqualStrings(&first, &Asks.line);
 }
 
 test "offline failure reports image name and size in status.json and never publishes disk.raw" {
