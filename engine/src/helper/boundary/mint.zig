@@ -10,7 +10,9 @@
 //! and `keyUsage`, both critical, since Python 3.13 refuses an authority without them; a host's
 //! certificate names the host in `subjectAltName`, since Go ignores the common name, and holds
 //! the authority's key identifier, since Python 3.13 refuses one without it. Every certificate
-//! starts a day before it is made, so a computer whose clock is behind still takes it.
+//! starts a day before the authority was made. A computer's clock may stand still while the Mac
+//! sleeps or the computer is paused, for as long as that lasts, and nothing sets it afterwards: but
+//! the authority is made before the computer starts, so its clock never reads less than that.
 
 const std = @import("std");
 
@@ -190,6 +192,8 @@ pub const Authority = struct {
     /// Its name, as the issuer of what it signs. Owned.
     name: []u8,
     key_id: [Sha1.digest_length]u8,
+    /// When it was made, in seconds since 1970.
+    made: i64,
 
     /// Makes an authority from 32 secret random bytes. `now` is in seconds since 1970.
     pub fn create(gpa: std.mem.Allocator, seed: [32]u8, common_name: []const u8, now: i64, days: u32) Error!Authority {
@@ -201,7 +205,7 @@ pub const Authority = struct {
         const cert = try gpa.dupe(u8, made.cert);
         errdefer gpa.free(cert);
         const name = try gpa.dupe(u8, made.name);
-        return .{ .key = key, .cert = cert, .name = name, .key_id = keyId(key.public_key) };
+        return .{ .key = key, .cert = cert, .name = name, .key_id = keyId(key.public_key), .made = now };
     }
 
     pub fn deinit(a: *Authority, gpa: std.mem.Allocator) void {
@@ -257,7 +261,8 @@ pub fn isHostName(host: []const u8) bool {
 }
 
 /// Makes the certificate for `host`, with `leaf`'s public key, signed by the authority. `serial`
-/// is 16 random bytes. The result is DER, owned by the caller.
+/// is 16 random bytes. It holds from the day before the authority was made, or before `now` when the
+/// clock was set back since, for `days` from `now`. The result is DER, owned by the caller.
 pub fn leafCertificate(gpa: std.mem.Allocator, authority: *const Authority, leaf: Ecdsa.PublicKey, host: []const u8, serial: [16]u8, now: i64, days: u32) Error![]u8 {
     if (!isHostName(host)) return error.BadHost;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -291,7 +296,7 @@ fn makeLeaf(d: Der, authority: *const Authority, leaf: Ecdsa.PublicKey, host: []
         try d.uint(&positive),
         try d.seq(&.{try d.oid(&oid_ecdsa_sha256)}),
         authority.name,
-        try d.seq(&.{ try d.time(now - day), try d.time(now + @as(i64, days) * day) }),
+        try d.seq(&.{ try d.time(@min(now, authority.made) - day), try d.time(now + @as(i64, days) * day) }),
         subject,
         try d.publicKeyInfo(leaf),
         try d.tlv(0xa3, &.{extensions}),

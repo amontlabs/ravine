@@ -138,7 +138,8 @@ const leaf_used_days = leaf_days - 7;
 
 /// Whether a cached host leaf minted at `made` is still valid at wall-clock time `now`:
 /// not past its rotation window, and not future-dated after a wall-clock rollback (`mint.makeLeaf`
-/// sets `NotBefore = made - 24h`, so requiring `now >= made - 12h` keeps a 12-hour margin).
+/// sets `NotBefore` at least 24 h before `made`, so requiring `now >= made - 12h` keeps a 12-hour
+/// margin).
 fn leafFresh(made: i64, now: i64) bool {
     return now >= made - 12 * 3600 and now - made < leaf_used_days * 86400;
 }
@@ -12433,6 +12434,34 @@ test "a program that reads a large reply slowly gets the whole of it, as long as
             const n = try t.program.readSome(&buf);
             if (n == 0) return testing.expectEqual(head.len + coded.len, got);
             got += n;
+        }
+    }
+}
+
+test "a certificate is taken by a computer whose clock stood still through sleeps and pauses, however long" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    const now = @divTrunc(net.nowMs(), 1000);
+    // The computer started a week ago: its own clock reads no less than that.
+    const started = now - 7 * 86400;
+    h.shared.authority = try mint.Authority.create(testing.allocator, @splat(0x42), "Ravine test CA", started, authority_days);
+    defer h.shared.authority.deinit(testing.allocator);
+    h.shared.leaf_key = try mint.KeyPair.generateDeterministic(@splat(0x24));
+    const issuer = try std.crypto.Certificate.parse(.{ .buffer = h.shared.authority.cert, .index = 0 });
+
+    // A host used all week, whose certificate is due.
+    var buf: [leaf_der_max]u8 = undefined;
+    _ = try h.shared.leafFor("api.anthropic.com", &buf);
+    h.shared.leaves.items[0].made = now - leaf_used_days * 86400;
+
+    for ([_]i64{ 0, 23, 25, 62, 7 * 24 }) |hours| {
+        for ([_][]const u8{ "api.anthropic.com", "new.example" }) |host| {
+            errdefer std.debug.print("{d} h behind: {s}\n", .{ hours, host });
+            const leaf = try std.crypto.Certificate.parse(.{ .buffer = try h.shared.leafFor(host, &buf), .index = 0 });
+            // What a program inside checks, by the computer's clock.
+            try leaf.verify(issuer, now - hours * 3600);
         }
     }
 }
