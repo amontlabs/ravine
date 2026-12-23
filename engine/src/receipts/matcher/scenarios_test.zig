@@ -2665,6 +2665,39 @@ test "a raw write whose fact there was no room for does not account for the next
     try testing.expectEqual(FactOpinion{ .unattributed = .gap }, m.ofFact(hidden).?);
 }
 
+test "data a raw write may not have made is not said to be missing: a write and its sync are no lie" {
+    for ([_]bool{ false, true }) |landed| {
+        const M = match.MatcherSized(.none, .{ .reports = 64, .facts = 12, .commits = 8, .raws = 4, .skips = 4 });
+        const m = try testing.allocator.create(M);
+        defer testing.allocator.destroy(m);
+        try m.init(root_dev, vda_offset, 7);
+        try m.report(.{ .count = 0, .n = 0, .pser = 200, .body = raw(5000) });
+        // The transaction that brings it fills the table first.
+        var facts: [12]FileFact = @splat(wfact(.{ .dev = root_dev, .ino = 77, .gen = 1 }, 100));
+        facts[11] = wfact(notes, 5000);
+        try m.commit(0, 13, 1, 1, &facts);
+        try m.drained(0, 1);
+        try m.delivered(0, 13);
+        for (0..2) |_| {
+            _ = try m.decide();
+            var at = m.untaken();
+            while (m.next(&at)) |_| {}
+            m.took(at);
+            try m.letGo();
+        }
+        // Later A writes the file and syncs it, and its data lands in the block, or does not.
+        try m.commit(0, 16, 1, 20, &.{});
+        try m.report(.{ .count = 0, .n = 1, .pser = 100, .body = write(notes, 18) });
+        const written = m.nextReport() - 1;
+        try m.report(.{ .count = 0, .n = 2, .pser = 100, .body = .{ .sync = .{ .file = notes, .next_tid = 18, .head = 2 } } });
+        try m.commit(0, 18, 3, 21, if (landed) &.{wfact(notes, 5000)} else &.{});
+        try m.drained(0, 3);
+        try m.delivered(0, 18);
+        _ = try m.decide();
+        for (written..written + 2) |j| try testing.expectEqual(if (landed) ReportOpinion{ .none = .disk_gap } else .mismatch, m.ofReport(j).?);
+    }
+}
+
 /// What the landing of A's data says, after a checkpoint, once B wrote the same block raw with no room for
 /// the report of that. `lost_place`: the file gave its place to others in between.
 fn landsAfterRaw(lost_place: bool) !FactOpinion {

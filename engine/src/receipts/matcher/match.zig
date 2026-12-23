@@ -525,6 +525,9 @@ const Forgotten = struct {
     /// The numbers of the raw writes there was no room for, the first and the last: data that landed in
     /// the window of one can have been its.
     raws: ?struct { lo: Number, hi: Number } = null,
+    /// The last commit whose data was put down to a raw write that a fact left out may have spent before: it
+    /// can have been written to the file as any other. 0 for none.
+    raw_unsure: Tid = 0,
     /// A connection was let go: a packet the device reports may be one of it.
     connection: bool = false,
     /// The disk source forgot which blocks a file holds.
@@ -1552,7 +1555,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     var it = self.rawsOf(h);
                     while (it.next()) |j| {
                         const r = &self.kept[j];
-                        if (r.count == f.count and r.n < mark_n) r.closed_at = @min(r.closed_at, f.commit);
+                        if (r.count != f.count or r.n >= mark_n) continue;
+                        r.closed_at = @min(r.closed_at, f.commit);
+                        if (r.author.of == .none and r.author.of.none == .gap) self.forgotten[f.count].raw_unsure = @max(self.forgotten[f.count].raw_unsure, r.closed_at);
                     }
                 },
                 .connection, .left_out => {},
@@ -3195,6 +3200,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const unknown = self.files.unknownTo(c, key);
             if (unknown > 0 and from <= unknown +| 1) return .nothing_to_compare;
             if (self.forgotten[c].left_out) |h| if (from <= h.hi +| 1) return .disk_gap;
+            if (self.forgotten[c].raw_unsure > 0 and from <= self.forgotten[c].raw_unsure +| 1) return .disk_gap;
             if (if (self.files.find(c, key)) |x| x.short else self.files.forgotten[c].short) return .kernel_gap;
             if (self.forgotten[c].file) |f| if (from <= f.tid +| 1) return .kernel_gap;
             return null;
