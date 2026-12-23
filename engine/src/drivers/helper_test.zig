@@ -2040,9 +2040,14 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                 defer testing.allocator.free(text);
                 try testing.expect(holds(text, "\nHost fork\n"));
             }
-            // Dropped: its folder gone, and its SSH entry.
+            // Dropped: its folder gone, its sockets, left by a helper that ended, and its SSH entry.
+            const sockets: control.Sockets = .{ .data_dir = b.tmp.path(), .computer = 2 };
+            var left_buf: [socket.path_len_max + 1]u8 = undefined;
+            const left = try sockets.path(&left_buf, .ssh);
+            sys.close(try socket.listen(left));
             try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(2) } }));
             try testing.expect(!exists(fork_dir));
+            try testing.expect(!exists(left));
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));

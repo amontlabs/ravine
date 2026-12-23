@@ -1998,12 +1998,8 @@ pub const HelperDriver = struct {
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         removeTree(self.gpa, dir, 4) catch return failed;
         self.forgetStale(id);
-        var sock_buf: [socket.path_len_max + 1]u8 = undefined;
-        if (control.socketPath(&sock_buf, self.config.data_dir, id)) |p| {
-            sys.unlink(p) catch return failed;
-        } else |err| switch (err) {
-            error.PathTooLong, error.BadPath => {},
-        }
+        const sockets: control.Sockets = .{ .data_dir = self.config.data_dir, .computer = id };
+        sockets.remove() catch return failed;
         return .ok;
     }
 

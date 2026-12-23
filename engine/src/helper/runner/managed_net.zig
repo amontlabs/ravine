@@ -5,7 +5,7 @@
 //! The boundary ends every encrypted connection with a certificate its own authority signs
 //! (`ending-the-encrypted-connection-v2`), so the computer trusts that authority. Its public
 //! certificate, and only it, is written to `{computer}/authority.pem` and served to the guest on
-//! the Mac's vsock port `ca_port`, which libkrun connects to `{computer}/ca.sock`: each connection
+//! the Mac's vsock port `ca_port`, which libkrun connects to `{data}/h/<hex16>-ca`: each connection
 //! gets the PEM text and the end of it, and is closed once the guest closes its end. What the
 //! guest sends on it is dropped. The authority's key never leaves the boundary's memory, and its
 //! seed stays in `authority.seed`.
@@ -51,11 +51,11 @@ pub const ca_port: u32 = 2203;
 /// Serves only `ENV_VAR=ravine-secret-<16hex>\n` lines; never holds or transmits real secret values.
 pub const env_port: u32 = 2204;
 /// The vsock port the guest reaches the services of your Mac it is granted on
-/// (`host-service-channel`): libkrun connects to `{computer}/services.sock`, and each connection
+/// (`host-service-channel`): libkrun connects to `{data}/h/<hex16>-serv`, and each connection
 /// names its service's port in its preamble (`boundary.service`).
 pub const services_port: u32 = 2206;
 /// The vsock port the guest reads the ports it is granted from: libkrun connects to
-/// `{computer}/services-list.sock`, which writes them one per line and closes.
+/// `{data}/h/<hex16>-list`, which writes them one per line and closes.
 pub const services_list_port: u32 = 2207;
 /// What the guest has to read the authority's PEM text or placeholder env lines.
 pub const ca_send_timeout_ms = 2_000;
@@ -130,7 +130,7 @@ pub const Net = struct {
     services_running: bool = false,
     services_list: relay.HandoffListener = undefined,
     services_list_running: bool = false,
-    /// The authority's public certificate as PEM text: what `authority.pem` holds and `ca.sock`
+    /// The authority's public certificate as PEM text: what `authority.pem` holds and the `ca` socket
     /// serves.
     authority_pem: ?[]u8 = null,
     ca: CaServer = undefined,
@@ -156,7 +156,7 @@ pub const Net = struct {
     lifelines_made: u32 = 0,
     supervisor: ?Supervisor = null,
     dns_text: [32:0]u8 = @splat(0),
-    handoff_path: sys.PathBuf = @splat(0),
+    handoff_path: [io.socket.path_len_max + 1]u8 = @splat(0),
     log_path: sys.PathBuf = @splat(0),
     mutex: sys.Mutex = .{},
     /// Known subscription sign-ins for this computer, serialized into every boundary config (`B5`).
@@ -174,13 +174,14 @@ pub const Net = struct {
     /// do, until a test clears it. While it is above zero `lingering` counts it, so gvproxy
     /// stays down as after a real timeout.
     test_lingering: usize = 0,
-    /// What the guest has to read the authority's PEM text and close `ca.sock`.
+    /// What the guest has to read the authority's PEM text and close the `ca` socket.
     ca_send_timeout_ms: u32 = ca_send_timeout_ms,
 
-    /// Starts the boundary with `policy` and `secrets`, Ravine's resolver and the hand-off socket
-    /// in `dir`, and gvproxy when `gv` is given. `lifeline` is the engine's: without one, the
-    /// helper makes its own and keeps its write end for `takeLifeline`.
-    pub fn start(n: *Net, dir: []const u8, policy: *const lease.Policy, secrets: []const Secret, gv: ?Gvproxy, lifeline: ?Fd, leased: *const lease.Policy, applied: *lease.Policy) StartError!void {
+    /// Starts the boundary with `policy` and `secrets`, its files in `dir`, Ravine's resolver, the
+    /// hand-off socket and those for the guest at `sockets`, and gvproxy when `gv` is given.
+    /// `lifeline` is the engine's: without one, the helper makes its own and keeps its write end for
+    /// `takeLifeline`.
+    pub fn start(n: *Net, dir: []const u8, sockets: daemon.control.Sockets, policy: *const lease.Policy, secrets: []const Secret, gv: ?Gvproxy, lifeline: ?Fd, leased: *const lease.Policy, applied: *lease.Policy) StartError!void {
         var record_path: sys.PathBuf = undefined;
         const rp = sys.pathZ(&record_path, "{s}/boundary.log", .{dir}) catch return error.BadPath;
         n.record = boundary.record.Record.open(n.gpa, rp, &n.computer_text) catch return error.RecordFailed;
@@ -211,22 +212,22 @@ pub const Net = struct {
         shared.useHoldLog(dz) catch |err| switch (err) {
             error.Full, error.LogFailed => return error.BoundaryFailed,
         };
-        try n.publishAuthority(dir, shared.authority.cert);
+        try n.publishAuthority(sockets, shared.authority.cert);
         n.decoders = adapters.decoders_adapter.Adapter.init(n.gpa);
         shared.decoders = n.decoders.decoders();
         n.resolver = shared.resolver();
         n.dns = .{ .resolver = &n.resolver };
         n.dns.start() catch return error.ResolverFailed;
         n.dns_running = true;
-        const hp = sys.pathZ(&n.handoff_path, "{s}/handoff.sock", .{dir}) catch return error.BadPath;
+        const hp = sockets.path(&n.handoff_path, .handoff) catch return error.BadPath;
         n.handoff.start(shared, hp, .{}) catch return error.HandoffFailed;
         n.handoff_running = true;
-        var services_buf: sys.PathBuf = undefined;
-        const sp = sys.pathZ(&services_buf, "{s}/services.sock", .{dir}) catch return error.BadPath;
+        var services_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const sp = sockets.path(&services_buf, .services) catch return error.BadPath;
         boundary.service.listen(&n.services, shared, sp) catch return error.ServicesFailed;
         n.services_running = true;
-        var list_buf: sys.PathBuf = undefined;
-        const lp_list = sys.pathZ(&list_buf, "{s}/services-list.sock", .{dir}) catch return error.BadPath;
+        var list_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const lp_list = sockets.path(&list_buf, .services_list) catch return error.BadPath;
         boundary.service.listenList(&n.services_list, shared, lp_list) catch return error.ServicesFailed;
         n.services_list_running = true;
 
@@ -257,12 +258,12 @@ pub const Net = struct {
         _ = sup.start(applied, leased) catch return error.GvproxyFailed;
     }
 
-    /// Serves the authority's public certificate `der` on `{dir}/ca.sock` (no orphan file on disk).
-    fn publishAuthority(n: *Net, dir: []const u8, der: []const u8) StartError!void {
+    /// Serves the authority's public certificate `der` on its socket (no orphan file on disk).
+    fn publishAuthority(n: *Net, sockets: daemon.control.Sockets, der: []const u8) StartError!void {
         const pem = try pemOf(n.gpa, der);
         n.authority_pem = pem;
-        var sock_buf: sys.PathBuf = undefined;
-        const sp = sys.pathZ(&sock_buf, "{s}/ca.sock", .{dir}) catch return error.BadPath;
+        var sock_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const sp = sockets.path(&sock_buf, .ca) catch return error.BadPath;
         n.ca = .{
             .pem = pem,
             .listener = daemon.control.Listener.open(sp) catch return error.AuthorityFailed,
@@ -514,7 +515,7 @@ pub const Net = struct {
     }
 };
 
-/// Serves the authority's PEM text on `{computer}/ca.sock`: each connection gets the whole text and
+/// Serves the authority's PEM text on `{data}/h/<hex16>-ca`: each connection gets the whole text and
 /// the end of it, and is closed once the guest closes its end. What the guest sends is dropped
 /// unread, so nothing it sends reaches the helper this way.
 pub const CaServer = struct {
@@ -543,7 +544,7 @@ pub const CaServer = struct {
 };
 
 /// Serves the computer's attached placeholder environment variables (`ENV_VAR=ravine-secret-<16hex>\n`)
-/// on `{computer}/env.sock`, connected by libkrun to vsock port `env_port` (`B2`). No real value of
+/// on `{data}/h/<hex16>-env`, connected by libkrun to vsock port `env_port` (`B2`). No real value of
 /// a secret is ever placed in its buffer.
 pub const EnvServer = struct {
     listener: daemon.control.Listener,
@@ -940,7 +941,7 @@ test "B3: Net.start does not leak secret config when authoritySeed fails" {
     var applied = p;
     var net: Net = .{ .gpa = testing.allocator, .computer_text = "0000000000000001".*, .roots = "/etc/ssl/cert.pem" };
     defer net.stop();
-    try testing.expectError(error.BoundaryFailed, net.start(dir.path(), &p, &secrets, null, null, &p, &applied));
+    try testing.expectError(error.BoundaryFailed, net.start(dir.path(), .{ .data_dir = dir.path(), .computer = 1 }, &p, &secrets, null, null, &p, &applied));
 }
 
 test "a certificate as PEM: its base64 in lines of 64 between the two markers" {

@@ -502,6 +502,7 @@ const computer_id: u64 = 0x00000000c0ffee01;
 
 const World = struct {
     root: daemon.lock.TestDir,
+    id: u64 = computer_id,
     dir_buf: sys.PathBuf = undefined,
     dir_len: usize = 0,
 
@@ -518,13 +519,19 @@ const World = struct {
     }
 
     fn make(generation: u64, policy: lease.Policy) !World {
-        try ensureDiskTemplate();
         var w: World = .{ .root = try daemon.lock.TestDir.make() };
         errdefer removeTree(w.root.path());
+        try w.furnish(generation, policy);
+        return w;
+    }
+
+    /// The computer's folder in the data directory, with its disk and its lease.
+    fn furnish(w: *World, generation: u64, policy: lease.Policy) !void {
+        try ensureDiskTemplate();
         var b: sys.PathBuf = undefined;
         try sys.mkdirPrivate(try sys.pathZ(&b, "{s}/computers", .{w.root.path()}));
         var folder: [18]u8 = undefined;
-        const d = try sys.pathZ(&w.dir_buf, "{s}/computers/{s}", .{ w.root.path(), lease.folderName(&folder, computer_id) });
+        const d = try sys.pathZ(&w.dir_buf, "{s}/computers/{s}", .{ w.root.path(), lease.folderName(&folder, w.id) });
         w.dir_len = d.len;
         try sys.mkdirPrivate(d);
         try w.setLease(generation, policy);
@@ -532,16 +539,23 @@ const World = struct {
         const fd = try sys.open(try sys.pathZ(&db, "{s}/disk.raw", .{d}), .write_create);
         defer sys.close(fd);
         try sys.pwriteAll(fd, &disk_template, 0);
-        return w;
     }
 
     fn setLease(w: *World, generation: u64, policy: lease.Policy) !void {
-        const l: lease.Lease = .{ .computer = computer_id, .generation = generation, .run = true, .effect = generation, .policy = policy };
+        const l: lease.Lease = .{ .computer = w.id, .generation = generation, .run = true, .effect = generation, .policy = policy };
         try lease.write(w.dir(), &l);
     }
 
     fn dir(w: *const World) [:0]const u8 {
         return w.dir_buf[0..w.dir_len :0];
+    }
+
+    fn sockets(w: *const World) control.Sockets {
+        return .{ .data_dir = w.data(), .computer = w.id };
+    }
+
+    fn socketAt(w: *const World, buf: *sys.PathBuf, which: control.Socket) ![:0]const u8 {
+        return w.sockets().path(buf[0 .. io.socket.path_len_max + 1], which);
     }
 
     fn data(w: *const World) [:0]const u8 {
@@ -567,7 +581,7 @@ fn gvproxyOption() ?managed.Gvproxy {
 
 fn options(w: *const World, generation: u64) managed.Options {
     return .{
-        .computer = computer_id,
+        .computer = w.id,
         .data = w.data(),
         .generation = generation,
         .kernel = "/nowhere/Image",
@@ -630,10 +644,10 @@ const Running = struct {
         try testing.expectEqual(managed.Claimed.boot, try self.r.claim());
         try self.r.start();
         var b: sys.PathBuf = undefined;
-        self.ssh = try control.Listener.open(try sys.pathZ(&b, "{s}/ssh.sock", .{w.dir()}));
+        self.ssh = try control.Listener.open(try w.socketAt(&b, .ssh));
         errdefer self.ssh.close();
         // Started, with its sockets open: each is one the registry names.
-        try expectRegistered(w.data(), computer_id);
+        try expectRegistered(w.data(), w.id);
         self.thread = try std.Thread.spawn(.{}, runIt, .{self});
         self.done = false;
     }
@@ -814,10 +828,10 @@ fn caseManagedHelperBootsAndStops(slot: usize) !void {
     try testing.expect(std.mem.endsWith(u8, fake.disk_buf[0..fake.disk_len], "/disk.raw"));
     try testing.expectEqual(@as(u32, 1), fake.disks);
     try testing.expect(fake.write_hook != null and fake.written_hook != null and fake.done_hook != null);
-    try testing.expect(std.mem.endsWith(u8, fake.portPath(22) orelse return error.TestUnexpectedResult, "/ssh.sock"));
+    try testing.expect(std.mem.endsWith(u8, fake.portPath(22) orelse return error.TestUnexpectedResult, "-ssh"));
     try testing.expect(fake.portListens(22) orelse return error.TestUnexpectedResult);
     // The guest's BROWSER connects out to the Mac: libkrun connects to the helper's socket.
-    try testing.expect(std.mem.endsWith(u8, fake.portPath(2201) orelse return error.TestUnexpectedResult, "/signin.sock"));
+    try testing.expect(std.mem.endsWith(u8, fake.portPath(2201) orelse return error.TestUnexpectedResult, "-sign"));
     try testing.expect(!(fake.portListens(2201) orelse return error.TestUnexpectedResult));
     try testing.expect(fake.portListens(2202) orelse return error.TestUnexpectedResult);
     if (is_darwin) {
@@ -1261,7 +1275,7 @@ fn caseLinkReachesMonitors(slot: usize) !void {
     const mon = try monitor(run.r);
     defer closeClient(mon);
     var b: sys.PathBuf = undefined;
-    const links = try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()});
+    const links = try w.socketAt(&b, .signin);
     // Refused: plain http.
     {
         const fd = try io.socket.connect(links);
@@ -1324,7 +1338,7 @@ test "a link asked for and a request given up are told to each engine that asks 
     {
         var b: sys.PathBuf = undefined;
         var frame: [signin.browser.frame_max]u8 = undefined;
-        const fd = try io.socket.connect(try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()}));
+        const fd = try io.socket.connect(try w.socketAt(&b, .signin));
         defer sys.close(fd);
         try io.socket.sendAll(fd, try signin.browser.encode(&frame, "https://example.com/login"));
         // The links' thread closes its end once it is done with the frame.
@@ -2239,7 +2253,8 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     defer removeTree(dir.path());
     var server: serve.Server = undefined;
     var ports: signin_mod.Ports = undefined;
-    try ports.init(gpa, &server, dir.path());
+    var callback_buf: sys.PathBuf = undefined;
+    try ports.init(gpa, &server, try sys.pathZ(&callback_buf, "{s}/callback.sock", .{dir.path()}));
     ports.closeAll();
     const port = try freeLoopbackPort();
     var link_buf: [256]u8 = undefined;
@@ -2268,9 +2283,10 @@ const Exchange = struct {
         errdefer removeTree(e.dir.path());
         e.server = .{ .gpa = gpa, .listener = undefined, .target = undefined, .uid = sys.geteuid() };
         var b: sys.PathBuf = undefined;
-        e.listen = try io.socket.listen(try sys.pathZ(&b, "{s}/callback.sock", .{e.dir.path()}));
+        const callback = try sys.pathZ(&b, "{s}/callback.sock", .{e.dir.path()});
+        e.listen = try io.socket.listen(callback);
         errdefer sys.close(e.listen);
-        try e.ports.init(gpa, &e.server, e.dir.path());
+        try e.ports.init(gpa, &e.server, callback);
         errdefer e.ports.closeAll();
         const port = try freeLoopbackPort();
         var link: [256]u8 = undefined;
@@ -2336,7 +2352,7 @@ fn caseAuthorityServedOnCaSock(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     // The guest connects out to read it: libkrun connects to the helper's socket.
-    try testing.expect(std.mem.endsWith(u8, fake.portPath(2203) orelse return error.TestUnexpectedResult, "/ca.sock"));
+    try testing.expect(std.mem.endsWith(u8, fake.portPath(2203) orelse return error.TestUnexpectedResult, "-ca"));
     try testing.expect(!(fake.portListens(2203) orelse return error.TestUnexpectedResult));
 
     var pb: sys.PathBuf = undefined;
@@ -2344,7 +2360,7 @@ fn caseAuthorityServedOnCaSock(slot: usize) !void {
     try testing.expectError(error.NotFound, sys.stat(pem_path));
 
     var sb: sys.PathBuf = undefined;
-    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    const sock = try w.socketAt(&sb, .ca);
     var first_buf: [8192]u8 = undefined;
     const first_conn = try io.socket.connect(sock);
     const n = try io.socket.recvFull(first_conn, &first_buf);
@@ -2416,7 +2432,7 @@ fn caseLinkDelayedSender(slot: usize) !void {
     const mon = try monitor(run.r);
     defer closeClient(mon);
     var b: sys.PathBuf = undefined;
-    const links = try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()});
+    const links = try w.socketAt(&b, .signin);
     const link = "https://example.com/late";
     {
         var frame: [signin.browser.frame_max]u8 = undefined;
@@ -2441,7 +2457,7 @@ fn caseCaDelayedReader(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     var sb: sys.PathBuf = undefined;
-    const fd = try io.socket.connect(try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()}));
+    const fd = try io.socket.connect(try w.socketAt(&sb, .ca));
     defer sys.close(fd);
     sys.sleepMs(20);
     var got: [8192]u8 = undefined;
@@ -2460,7 +2476,7 @@ fn caseSigninFrameTimeout(slot: usize) !void {
     try run.startSlot(slot, &w, opts);
     defer run.end();
     var b: sys.PathBuf = undefined;
-    const links = try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()});
+    const links = try w.socketAt(&b, .signin);
     // A byte, then another before each read's time would run out: cut once the frame's time
     // in all has passed (a reset-on-byte bug would push completion past 300 + 500 = 800 ms).
     {
@@ -2518,7 +2534,7 @@ fn caseCaSockHalfClose(slot: usize) !void {
     defer run.end();
     const pem = run.r.net.authority_pem orelse return error.TestUnexpectedResult;
     var sb: sys.PathBuf = undefined;
-    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    const sock = try w.socketAt(&sb, .ca);
     {
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);
@@ -2554,7 +2570,7 @@ fn caseCaSockTimeout(slot: usize) !void {
     try run.startSlot(slot, &w, opts);
     defer run.end();
     var sb: sys.PathBuf = undefined;
-    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    const sock = try w.socketAt(&sb, .ca);
     {
         const start = try sys.tryAwakeNs();
         const fd = try io.socket.connect(sock);
@@ -3085,11 +3101,11 @@ test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking se
     try run.start(&w, 1);
     defer run.end();
 
-    try testing.expect(std.mem.endsWith(u8, Fake.portPath(2204).?, "/env.sock"));
+    try testing.expect(std.mem.endsWith(u8, Fake.portPath(2204).?, "-env"));
     try testing.expect(!Fake.portListens(2204).?);
 
     var sb: sys.PathBuf = undefined;
-    const sock = try sys.pathZ(&sb, "{s}/env.sock", .{w.dir()});
+    const sock = try w.socketAt(&sb, .env);
 
     // Empty before any secret is attached.
     {
@@ -4498,4 +4514,25 @@ test "the roots macOS ships here load whole in the boundary's own TLS context" {
     defer gpa.free(broken);
     try sys.writeFileAtomic(dir.path(), "shipped.pem", broken);
     try testing.expect(tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) == null);
+}
+
+test "a computer starts in the default data folder of a Mac's account, whatever the length of its name" {
+    // The longest is the last for which the control socket has room.
+    for ([_]usize{ 9, 13, 14, 16, 25, 37 }) |letters| {
+        errdefer std.debug.print("an account of {d} letters\n", .{letters});
+        const root = try daemon.lock.TestDir.make();
+        defer removeTree(root.path());
+        const bytes = "/Users/".len + letters + "/Library/Application Support/Ravine".len;
+        const pad: [128]u8 = @splat('a');
+        var w: World = .{ .root = .{ .buf = undefined, .len = 0 }, .id = 1 };
+        const data = try sys.pathZ(&w.root.buf, "{s}/{s}", .{ root.path(), pad[0 .. bytes - root.path().len - 1] });
+        w.root.len = data.len;
+        try testing.expectEqual(bytes, w.data().len);
+        try sys.mkdirPrivate(data);
+        try w.furnish(1, .{ .epoch = 1, .mode = .closed });
+        var run: Running = undefined;
+        try run.start(&w, 1);
+        defer run.end();
+        try run.stop();
+    }
 }

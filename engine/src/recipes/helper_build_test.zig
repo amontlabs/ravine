@@ -364,8 +364,17 @@ test "a helper that fails, cannot be handed the script, or is ended leaves no fo
         try testing.expectEqual(builder.ChildStatus.running, child.poll());
         // A second build is not started while the first runs.
         try testing.expectError(error.RunnerFailed, runner.runner().spawn(&launch));
+        // What a helper that is killed leaves of its sockets.
+        const folder = runner.folder_buf[0..runner.folder_len];
+        const sockets: helper_daemon.control.Sockets = .{ .data_dir = setup.dataDir(), .computer = try std.fmt.parseInt(u64, folder[folder.len - 16 ..], 16) };
+        var h_buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&h_buf, "{s}/h", .{setup.dataDir()}));
+        var left_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const left = try sockets.path(&left_buf, .ssh);
+        sys.close(try io.socket.listen(left));
         child.killAndWait();
         try testing.expectEqual(builder.ChildStatus.exited_failed, child.poll());
+        try testing.expect(!fixtures.exists(left));
         try testing.expectEqual(@as(usize, 0), try setup.folders());
         try testing.expect(!fixtures.exists(setup.disk()));
     }

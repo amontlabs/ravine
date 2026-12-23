@@ -17,7 +17,8 @@
 //!    callbacks on 2202, the boundary's authority on 2203, the services of your Mac on 2206 and
 //!    their ports on 2207), hvc0 on a pty read into
 //!    `console.log`, a balloon, a random number device and the stop device.
-//! 5. **Control.** `{data}/h/<hex16>.sock`, served to every connection at once (`serve.zig`).
+//! 5. **Control.** `{data}/h/<hex16>.sock`, served to every connection at once (`serve.zig`). The
+//!    computer's other sockets are beside it (`control.Socket`).
 //!
 //! From the start, the lines of the boundary, the disk tap and Ravine's kernel go to the engine's
 //! recorder on `{data}/run/record.sock`, and the matcher's opinions to
@@ -147,9 +148,9 @@ pub const Options = struct {
     names_wait_ms: u32 = 1000,
     /// The link of the computer's lines to the engine's recorder.
     record: record_mod.Options = .{},
-    /// What a `signin.sock` sender has to finish its frame.
+    /// What a sender of a sign-in link has to finish its frame.
     links_frame_timeout_ms: u32 = signin_mod.frame_timeout_ms,
-    /// What a `ca.sock` reader has to take the authority PEM and close.
+    /// What a reader of the authority has to take its PEM text and close.
     ca_send_timeout_ms: u32 = net_mod.ca_send_timeout_ms,
 };
 
@@ -358,6 +359,32 @@ pub const Runner = struct {
         return r.sock_buf[0..r.sock_len :0];
     }
 
+    /// Where the computer's other sockets are.
+    pub fn sockets(r: *const Runner) control.Sockets {
+        return .{ .data_dir = r.opts.data, .computer = r.opts.computer };
+    }
+
+    /// Makes the folder of the helpers' sockets. The computer's own folder may hold those of a helper
+    /// that kept them there: the lock is held, so none is in use.
+    fn makeSocketsFolder(r: *const Runner) !void {
+        var buf: sys.PathBuf = undefined;
+        sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/h", .{r.opts.data})) catch |err| switch (err) {
+            // There already, or not makeable: the listener says which.
+            error.WriteFailed => {},
+        };
+        for ([_][]const u8{ "ssh.sock", "signin.sock", "callback.sock", "ports.sock", "ca.sock", "env.sock", "services.sock", "services-list.sock", "handoff.sock" }) |name| {
+            const old = try r.pathIn(&buf, name);
+            const info = sys.stat(old) catch continue;
+            switch (info.kind) {
+                .socket => sys.unlink(old) catch |err| switch (err) {
+                    // It stays, unused, until the computer goes.
+                    error.WriteFailed => {},
+                },
+                .file, .directory, .symlink, .other => {},
+            }
+        }
+    }
+
     fn pathIn(r: *const Runner, buf: *sys.PathBuf, name: []const u8) error{NameTooLong}![:0]const u8 {
         return sys.pathZ(buf, "{s}/{s}", .{ r.dir(), name });
     }
@@ -384,10 +411,11 @@ pub const Runner = struct {
         if (r.opts.shipped_roots) |read| r.roots_load = mac_roots.Load.begin(r.gpa, read) catch null;
         try r.startRecord();
         try r.startStorage();
+        try r.makeSocketsFolder();
         r.useShippedRoots();
         r.net_started = true;
         r.net.hold_events = .{ .ctx = r, .held = heldEvent, .spent = spentEvent, .ended = endedEvent };
-        try r.net.start(r.dir(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
+        try r.net.start(r.dir(), r.sockets(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
         r.dropHeldRoots();
         try r.buildMachine();
         try r.startControl();
@@ -726,29 +754,29 @@ pub const Runner = struct {
         var disk_buf: sys.PathBuf = undefined;
         const disk_path = try r.pathIn(&disk_buf, storage.chain.disk_name);
         const disks = [_]krun.Disk{.{ .id = "root", .path = disk_path, .sync_mode = krun.sync_mode_full, .hook = &r.block }};
-        var ssh_buf: sys.PathBuf = undefined;
-        var links_buf: sys.PathBuf = undefined;
-        var cb_buf: sys.PathBuf = undefined;
-        var ca_buf: sys.PathBuf = undefined;
-        var env_buf: sys.PathBuf = undefined;
-        var services_buf: sys.PathBuf = undefined;
-        var services_list_buf: sys.PathBuf = undefined;
-        var agent_buf: sys.PathBuf = undefined;
+        var ssh_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var links_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var cb_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var ca_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var env_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var services_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var services_list_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var agent_buf: [io.socket.path_len_max + 1]u8 = undefined;
         const ports = [_]krun.VsockPort{
-            .{ .port = 22, .path = try r.pathIn(&ssh_buf, "ssh.sock"), .listen = true },
+            .{ .port = 22, .path = try r.sockets().path(&ssh_buf, .ssh), .listen = true },
             // The guest connects out: libkrun connects to the helper's socket.
-            .{ .port = signin_mod.browser_port, .path = try r.pathIn(&links_buf, "signin.sock"), .listen = false },
-            .{ .port = signin_mod.callback_port, .path = try r.pathIn(&cb_buf, "callback.sock"), .listen = true },
-            // The helper connects in: libkrun connects `ports.sock` to the guest's port agent.
-            .{ .port = ports_mod.agent_port, .path = try r.pathIn(&agent_buf, "ports.sock"), .listen = true },
+            .{ .port = signin_mod.browser_port, .path = try r.sockets().path(&links_buf, .signin), .listen = false },
+            .{ .port = signin_mod.callback_port, .path = try r.sockets().path(&cb_buf, .callback), .listen = true },
+            // The helper connects in: libkrun connects the `ports` socket to the guest's port agent.
+            .{ .port = ports_mod.agent_port, .path = try r.sockets().path(&agent_buf, .ports), .listen = true },
             // The guest reads the boundary's authority: libkrun connects to the helper's socket.
-            .{ .port = net_mod.ca_port, .path = try r.pathIn(&ca_buf, "ca.sock"), .listen = false },
-            // The guest reads attached placeholder env vars (never real values): libkrun connects to env.sock (`B2`).
-            .{ .port = net_mod.env_port, .path = try r.pathIn(&env_buf, "env.sock"), .listen = false },
+            .{ .port = net_mod.ca_port, .path = try r.sockets().path(&ca_buf, .ca), .listen = false },
+            // The guest reads attached placeholder env vars (never real values): libkrun connects to the `env` socket (`B2`).
+            .{ .port = net_mod.env_port, .path = try r.sockets().path(&env_buf, .env), .listen = false },
             // The guest calls the services of your Mac it is granted, and reads their ports:
             // libkrun connects to the boundary's sockets (`host-service-channel`).
-            .{ .port = net_mod.services_port, .path = try r.pathIn(&services_buf, "services.sock"), .listen = false },
-            .{ .port = net_mod.services_list_port, .path = try r.pathIn(&services_list_buf, "services-list.sock"), .listen = false },
+            .{ .port = net_mod.services_port, .path = try r.sockets().path(&services_buf, .services), .listen = false },
+            .{ .port = net_mod.services_list_port, .path = try r.sockets().path(&services_list_buf, .services_list), .listen = false },
         };
         var console: krun.Console = .log;
         if (r.opts.pty) {
@@ -801,15 +829,10 @@ pub const Runner = struct {
     }
 
     fn startControl(r: *Runner) !void {
-        var hb: sys.PathBuf = undefined;
-        const h_dir = try sys.pathZ(&hb, "{s}/h", .{r.opts.data});
-        sys.mkdirPrivate(h_dir) catch |err| switch (err) {
-            // There already, or not makeable: the listener says which.
-            error.WriteFailed => {},
-        };
-        try r.ports.init(r.gpa, &r.server, r.dir());
+        var pb: [io.socket.path_len_max + 1]u8 = undefined;
+        try r.ports.init(r.gpa, &r.server, try r.sockets().path(&pb, .callback));
         r.ports_ready = true;
-        try r.reached.init(r.gpa, &r.server, r.dir(), r.opts.computer);
+        try r.reached.init(r.gpa, &r.server, try r.sockets().path(&pb, .ports), r.opts.computer);
         r.reached_ready = true;
         r.reached.boundary = .{ .ctx = r, .connect_fn = previewConnect, .refuse_fn = previewRefuse };
         r.server = .{
@@ -820,17 +843,17 @@ pub const Runner = struct {
         };
         try r.server.start();
         r.serving = true;
-        var sb: sys.PathBuf = undefined;
+        var sb: [io.socket.path_len_max + 1]u8 = undefined;
         r.links = .{
             .server = &r.server,
             .owed = &r.owed_links,
-            .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")),
+            .listener = try control.Listener.open(try r.sockets().path(&sb, .signin)),
             .frame_timeout_ms = r.opts.links_frame_timeout_ms,
         };
         try r.links.start();
         r.links_running = true;
-        var eb: sys.PathBuf = undefined;
-        r.env_server = .{ .listener = try control.Listener.open(try r.pathIn(&eb, "env.sock")) };
+        var eb: [io.socket.path_len_max + 1]u8 = undefined;
+        r.env_server = .{ .listener = try control.Listener.open(try r.sockets().path(&eb, .env)) };
         try r.env_server.start();
         r.env_running = true;
         try r.reached.startProbe();
@@ -1486,8 +1509,8 @@ pub const Runner = struct {
     fn connect(ctx: *anyopaque, port: u16) ?Fd {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (port != 22) return null;
-        var buf: sys.PathBuf = undefined;
-        const path = r.pathIn(&buf, "ssh.sock") catch return null;
+        var buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const path = r.sockets().path(&buf, .ssh) catch return null;
         // A computer with no host key pinned, a fork at its first boot, has the guest's pinned
         // first, so the managed entry's strict check passes; one pinned is never read again.
         r.ssh_pin_mutex.lock();
@@ -1676,7 +1699,7 @@ pub const Runner = struct {
         return .ok;
     }
 
-    /// Publishes attached placeholder env vars (`ENV_VAR=ravine-secret-<16hex>\n`) on `env.sock` (`B2`).
+    /// Publishes attached placeholder env vars (`ENV_VAR=ravine-secret-<16hex>\n`) on the `env` socket (`B2`).
     /// Never writes or touches real secret values.
     fn syncEnv(r: *Runner) void {
         if (!r.env_running) return;
