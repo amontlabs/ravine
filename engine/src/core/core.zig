@@ -1651,6 +1651,9 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
         }
     }
     var version = answerVersion(state, a.computer, &state.ask_lines.items[at]);
+    // The change of the rules an Allow & add waits for. It is what the caller is told to follow: when
+    // it fails the host is not added and the request is refused, though the helper took the answer.
+    var rule_op: ?ids.OperationId = null;
     if (adds) |action| {
         const line = &state.ask_lines.items[at];
         const rule = askRule(line, action);
@@ -1667,7 +1670,8 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
             try takeRuleEdit(ctx, a.computer, &edit);
         }
         version = try commitPolicyEpoch(ctx, a.computer, narrowing);
-        _ = try startOperation(ctx, &.{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } });
+        const op = try startOperation(ctx, &.{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } });
+        if (!narrowing) rule_op = op;
     } else if (!roomForOperation(ctx)) return refuse(.table_full);
     const line = &state.ask_lines.items[at];
     line.status = .answered;
@@ -1681,7 +1685,7 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
         .action = a.action,
         .version = version,
     } });
-    return accept(.{ .op = op });
+    return accept(.{ .op = rule_op orelse op });
 }
 
 // ---------------------------------------------------------------------------------------------

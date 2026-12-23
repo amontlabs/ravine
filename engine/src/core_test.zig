@@ -3332,6 +3332,38 @@ test "an Allow & add whose rule failed is withdrawn at the helper with a Deny of
     try h.follow();
 }
 
+/// How the operation `op` ended, as the last events tell it.
+fn endOf(h: *const Harness, op: ids.OperationId) ?api.OperationOutcome {
+    var seq = h.state.ring.last;
+    while (seq > 0) : (seq -= 1) {
+        const record = h.state.ring.get(seq) orelse return null;
+        switch (record.event) {
+            .operation_finished => |*f| if (f.op == op) return f.outcome,
+            else => {},
+        }
+    }
+    return null;
+}
+
+test "an Allow & add is told failed to who asked when its rule failed, whichever of its two operations ends first" {
+    for ([_]bool{ true, false }) |answer_first| for ([_]bool{ true, false }) |rule_holds| {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "new.example", 0, 1));
+        const op = (try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add))).op;
+        const rules = rulesRow(&h) orelse return error.TestUnexpectedResult;
+        const answer = answerRow(&h) orelse return error.TestUnexpectedResult;
+        if (answer_first) try h.finish(answer, .ok);
+        try h.finish(rules, if (rule_holds) .ok else .{ .failed = .failed });
+        if (!answer_first) try h.finish(answer, .ok);
+        const told: api.OperationOutcome = if (rule_holds) .done else .{ .failed = .driver_failed };
+        try testing.expectEqualDeep(@as(?api.OperationOutcome, told), endOf(&h, op));
+        try testing.expectEqual(@as(usize, @intFromBool(rule_holds)), h.state.rules.len);
+    };
+}
+
 test "an Allow & add whose rule failed while its answer was on its way is withdrawn once that answer is done" {
     var h = try Harness.init();
     defer h.deinit();
