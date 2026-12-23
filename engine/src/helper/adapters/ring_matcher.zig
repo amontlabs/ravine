@@ -228,13 +228,11 @@ pub const Heard = struct {
 };
 const is_test = @import("builtin").is_test;
 
-/// Asks for the place the last line of the kernel's reports took in the record.
+/// Asks for the place in the record of the line that the record last read by `tap` took: 0 when it
+/// took none, or its line was dropped.
 pub const LinesAt = struct {
     ctx: *anyopaque,
-    last: *const fn (ctx: *anyopaque) Last,
-
-    /// `kept` is the place when the record kept the line, 0 when it dropped it.
-    pub const Last = struct { place: u64, kept: u64 };
+    line: *const fn (ctx: *anyopaque) u64,
 };
 
 pub const Bridge = struct {
@@ -274,10 +272,8 @@ pub const Bridge = struct {
     /// Reads every record as it is read, before the matcher hears it: the helper's lines of the
     /// kernel's reports for the record.
     tap: ?ring_drain.Sink = null,
-    /// Where the lines of the kernel's reports stand once `tap` read a record: the place the last
-    /// one took. A record that took a line moved it past the records lost before it, and one more.
+    /// Where the line of each of the kernel's reports is, once `tap` read it.
     lines_at: ?LinesAt = null,
-    last_report_line: u64 = 0,
     heard: if (is_test) ?*Heard else void = if (is_test) null else {},
 
     /// A bridge over `m`, at the count `m` has open, with the record's next fact at `first_line`.
@@ -339,7 +335,7 @@ pub const Bridge = struct {
         if (self.tap) |t| t.record(t.ctx, r);
         self.stats.records += 1;
         const ring = matcherRing(r.ring);
-        const line = self.reportLine(lossBefore(r));
+        const line = if (self.lines_at) |at| at.line(at.ctx) else 0;
         const lost = lossBefore(r) - self.takeTold(r);
         if (r.stale) {
             self.stats.stale_skipped += 1;
@@ -375,16 +371,6 @@ pub const Bridge = struct {
         const n = @min(told.*, r.gap_before);
         told.* = 0;
         return n;
-    }
-
-    /// The place of the line the record just read took, `lost` others before it; 0 when it took
-    /// none, or its line was dropped.
-    fn reportLine(self: *Bridge, lost: u64) u64 {
-        const at = self.lines_at orelse return 0;
-        const was = self.last_report_line;
-        const last = at.last(at.ctx);
-        self.last_report_line = last.place;
-        return if (last.place == was + lost + 1) last.kept else 0;
     }
 
     /// Numbers lost just before a record: what the kernel dropped, at least one more when its
@@ -790,8 +776,7 @@ pub const Bridge = struct {
     /// further than the ring holds is forged: nothing of it is waited for.
     fn headOf(reader: *const ring_drain.Reader, region: ring_drain.Region, ring: ring_drain.Ring) struct { at: u64, drops: u64 } {
         const i: usize = @backingInt(ring);
-        const word: *const u64 = @ptrCast(@alignCast(region[ring_drain.ring_ctl_off + i * ring_drain.ring_ctl_size + ring_drain.head_off ..].ptr));
-        const head = std.mem.littleToNative(u64, @atomicLoad(u64, word, .acquire));
+        const head = ring_drain.headWord(region, ring);
         const ahead = (head -% reader.cursor[i]) & ring_drain.seq_mask;
         if (ahead > reader.layout.nslots[i]) return .{ .at = reader.cursor[i], .drops = 0 };
         return .{ .at = reader.cursor[i] + ahead, .drops = (head >> 32) & ring_drain.drops_max };

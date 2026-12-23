@@ -393,6 +393,7 @@ pub const Runner = struct {
             r.helper.didBoot();
         }
         r.threads[0] = try std.Thread.spawn(.{}, tickLoop, .{r});
+        if (r.region) |region| if (r.link) |l| l.readsRings(region);
         if (r.region != null) r.threads[1] = try std.Thread.spawn(.{}, ringLoop, .{r});
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
     }
@@ -494,7 +495,7 @@ pub const Runner = struct {
     /// the file of the matcher's opinions.
     fn startRecord(r: *Runner) !void {
         var opts = r.opts.record;
-        opts.disk_moments = true;
+        opts.moments = true;
         const l = try record_mod.Link.create(r.gpa, r.opts.data, r.opts.computer, opts);
         r.link = l;
         try l.start();
@@ -840,6 +841,7 @@ pub const Runner = struct {
         // stays until its end; with none, nothing reads the rings again.
         if (r.ring_alias == null) {
             r.bridge_mutex.lock();
+            if (r.link) |l| l.readsRings(null);
             r.region = null;
             r.reader = null;
             r.letBridgeGo();
@@ -911,6 +913,7 @@ pub const Runner = struct {
         r.lastOpinions();
         // Nothing reads the rings any more: the helper's own mapping of them goes.
         r.bridge_mutex.lock();
+        if (r.link) |l| l.readsRings(null);
         r.region = null;
         r.reader = null;
         r.letBridgeGo();
@@ -1127,6 +1130,8 @@ pub const Runner = struct {
     /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
     /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
     fn drainRingsLocked(r: *Runner) void {
+        // However it ends: a mark waits for what is read here, and for a time.
+        defer if (r.link) |l| l.ringsRead(if (r.reader) |*reader| .of(reader) else null);
         const region = r.region orelse return r.bridge.ringsGone();
         if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
         const reader = if (r.reader) |*x| x else return;
