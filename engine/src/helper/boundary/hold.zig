@@ -1162,6 +1162,24 @@ pub const Table = struct {
         return .parked;
     }
 
+    /// Whether a late yes is kept whose request was not seen since the helper started: no newer
+    /// rule can decide it, so its copies are told to `decidedByRules`.
+    pub fn keepsUnseen(t: *Table) bool {
+        t.lock();
+        defer t.unlock();
+        for (t.late.items) |*l| if (l.fp == null) return true;
+        return false;
+    }
+
+    /// The rules let a request with this key through, or a rule refused it, without holding it: a
+    /// late yes for it is spent, as `admit` spends it. Taking the rule away later brings no yes
+    /// back.
+    pub fn decidedByRules(t: *Table, key: Key) void {
+        t.lock();
+        defer t.unlock();
+        while (t.lateFor(key)) |i| t.useUpLateAt(i);
+    }
+
     /// How many requests of fingerprint `key` are parked now: told with each, so a copy told
     /// again is never counted twice.
     fn copiesOf(t: *const Table, key: *const Key) u16 {
@@ -1438,7 +1456,13 @@ pub const Table = struct {
                     // The hold ended already: the yes waits for the next exact copy, unless the
                     // rules in force let that copy through (an Allow & add whose rule is in
                     // force) or deny it, when it is spent now.
-                    const f = t.seenFp(g.key) orelse return t.keepLate(late);
+                    // Of a request not seen since the helper started nothing is known but its key:
+                    // an Allow & add is spent all the same, since the version in force came with
+                    // the rule it added, and that rule decides the next copy.
+                    const f = t.seenFp(g.key) orelse return switch (g.answer) {
+                        .add => t.useUpLocked(g.key, g.gen),
+                        .once, .deny, .always => t.keepLate(late),
+                    };
                     if (t.rulesDecide(f)) return t.useUpLocked(g.key, g.gen);
                     var known = late;
                     known.fp = f.*;
@@ -1528,7 +1552,7 @@ pub const Table = struct {
         }
         // A late yes the rules now decide is spent: a deny uses it up, and an allow lets its
         // next copy through anyway. One whose request was not seen since the helper started is
-        // decided when that copy comes.
+        // decided when that copy comes (`decidedByRules`).
         i = 0;
         while (i < t.late.items.len) {
             const decided = if (t.late.items[i].fp) |*f| t.rulesDecide(f) else false;

@@ -1331,10 +1331,12 @@ const Connection = struct {
         }, Take{ .conn = self });
         switch (decision) {
             .refuse => |why| {
+                if (self.entry.refusedRule().len > 0) self.shared.holds.decidedByRules(hold.Fingerprint.ofConnection(self.host, self.port).key);
                 self.refuseWithRule(why, clienthello.alert_access_denied, &hello, self.entry.refusedRule(), self.entry.refused_version);
                 return;
             },
-            .read, .pass, .hold => {},
+            .pass => if (self.host.len > 0) self.shared.holds.decidedByRules(hold.Fingerprint.ofConnection(self.host, self.port).key),
+            .read, .hold => {},
         }
         var applied = self.applied orelse {
             self.refuse("no-policy", clienthello.alert_internal_error, &hello);
@@ -3208,6 +3210,7 @@ const Exchange = struct {
         // A request read whole before any of it is sent: one a model provider's rules hold to be
         // parsed, and one a rule holds for your answer, whose body is part of what you answer.
         const whole = hold_to_parse or held_by_rule;
+        if (!held_by_rule) self.noteDecided(head, &request);
         if (!whole) {
             try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
@@ -3411,6 +3414,7 @@ const Exchange = struct {
         var override_buf: [40]u8 = undefined;
         const override_note: []const u8 = if (by_override.any()) std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{by_override.word()}) catch "" else "";
         if (if (rule_action) |a| a.denies() else true) {
+            if (ruled.rule.len > 0) self.noteDecided(head, request);
             self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}", .{ if (ruled.rule.len > 0) "denied-by-rule" else "host-not-on-the-list", ruled.rule, ruled.version, override_note });
             const why: refusal.Why = if (!by_override.any())
                 self.whyOf(ruled.rule, text.reasonText())
@@ -3426,6 +3430,18 @@ const Exchange = struct {
             .allow, .deny => false,
         } else false;
         return .{ .held = held, .rule = ruled.rule, .version = ruled.version };
+    }
+
+    /// Says a request the rules let through or refused at once was decided by them, when a yes is
+    /// kept whose request was not seen since the helper started and may be this one. One with a
+    /// body is not told: its key is known only once its body was read, which only a hold waits for.
+    fn noteDecided(self: *Exchange, head: []const u8, request: *const http1.Request) void {
+        const shared = self.conn.shared;
+        if (request.body.hasBody() or !shared.holds.keepsUnseen()) return;
+        var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
+        b.overridesOf(request, head);
+        b.upgradeOf(request);
+        shared.holds.decidedByRules(b.finish(hold.bodyHash("")).key);
     }
 
     /// The WebSocket a request asks for, kept for the reply that confirms it.
@@ -6361,6 +6377,81 @@ test "an ask for a model call names every kind of tool the rules hold it for, si
         try testing.expect(std.mem.find(u8, try h.lines(), "\"tool\":\"" ++ k.want ++ "\"") != null);
         _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .deny, .version = 1 });
         _ = try t.program.message(&pb);
+    }
+}
+
+/// The policy of a limited computer that asks on unlisted hosts, at epoch `epoch`, with `more`, its
+/// host `new.example` on this Mac at `port`.
+fn asksPolicy(buf: []u8, epoch: u64, port: u16, more: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{{\"computer\":\"c1\",\"epoch\":{d},\"mode\":\"limited\",\"ask_unlisted\":true,\"hold_limit_ms\":300,\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]{s}}}", .{ epoch, port, more });
+}
+
+test "a yes given after a restart is spent by the rule that decides its connection, so taking the rule away asks again" {
+    const listed = ",\"rules\":[{\"id\":\"ask-1\",\"action\":\"allow\",\"host\":\"new.example\"}]";
+    const denied = ",\"rules\":[{\"id\":\"no-new\",\"action\":\"deny\",\"host\":\"new.example\"}]";
+    const Case = struct { answer: hold.Answer, rule: []const u8, connects: bool, served: u32 };
+    for ([_]Case{
+        // Allow & add: its own rule decides the host, whether or not the program came back meanwhile.
+        .{ .answer = .add, .rule = listed, .connects = true, .served = 1 },
+        .{ .answer = .add, .rule = listed, .connects = false, .served = 0 },
+        // Allow once, then a rule that lets the host through, or refuses it.
+        .{ .answer = .once, .rule = listed, .connects = true, .served = 1 },
+        .{ .answer = .once, .rule = denied, .connects = true, .served = 0 },
+    }) |k| {
+        var host: MockHost = .{};
+        try host.start();
+        defer host.stop();
+        // A helper just started, which has seen nothing of the request the yes is for.
+        var pol: [512]u8 = undefined;
+        const h = try Harness.create(try asksPolicy(&pol, 1, host.port, k.rule), null);
+        defer h.destroy();
+        h.shared.dial = .{ .test_unchecked = true };
+        h.shared.test_any_resolved = true;
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(&path_buf, "yesrule");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = k.answer, .version = 1 });
+        var buf: [4096]u8 = undefined;
+        if (k.connects) _ = handOff(path, net.Address.loopback(host.port), "new.example", &buf) catch "";
+        try testing.expectEqual(k.served, host.served.load(.acquire));
+        try testing.expect(h.shared.holds.spentYes(key, 1));
+        // The rule is taken away: the next connection waits for a new answer.
+        try h.apply(try asksPolicy(&pol, 2, host.port, ""), 2000);
+        _ = handOff(path, net.Address.loopback(host.port), "new.example", &buf) catch "";
+        try testing.expectEqual(k.served, host.served.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"kind\":\"held\""));
+    }
+}
+
+test "a yes given after a restart is spent by the rule that decides its request, so taking the rule away asks again" {
+    const get = "GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "GET", "/v1/models", hold.bodyHash("")).key;
+    for ([_]struct { rule: []const u8, reaches: bool }{
+        .{ .rule = "", .reaches = true },
+        .{ .rule = "{\"id\":\"no\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"GET\"}", .reaches = false },
+    }) |k| {
+        var pol: [2048]u8 = undefined;
+        const base = ruledPolicy("1", "");
+        const h = try Harness.create(try std.fmt.bufPrint(&pol, "{s},\"rules\":[{s}]}}", .{ base[0 .. base.len - 1], k.rule }), null);
+        defer h.destroy();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        {
+            const t = try TestConn.open(h, "api.example.com");
+            defer t.close();
+            const got = try t.once(get, &hb, &pb);
+            try testing.expectEqual(k.reaches, got.host.len > 0);
+        }
+        try testing.expect(h.shared.holds.spentYes(key, 1));
+        try h.apply(ruledPolicy("2", ",\"rules\":[{\"id\":\"all\",\"action\":\"hold\",\"host\":\"api.example.com\"}]"), 2000);
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(get);
+        try waitParked(h, 1);
     }
 }
 
