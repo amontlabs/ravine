@@ -91,7 +91,7 @@ pub const Reason = enum {
 };
 
 pub const Problem = struct {
-    /// The line of the recipe; 0 for a default or whole-recipe bound.
+    /// The line of the recipe; 0 for a bound on the whole recipe.
     line: u32,
     reason: Reason,
     subject: []const u8,
@@ -270,11 +270,16 @@ pub fn plan(recipe: *const Recipe, resolved: ?*const nix.Resolved, arch: Arch, b
         }
     }
 
-    if (out.cpus > bounds.cpus) problems.add(.{ .line = recipe.computer.cpus_line, .reason = .cpus_exceed_host, .subject = "cpus" });
-    if (out.memory_mib > bounds.memory_mib) problems.add(.{ .line = recipe.computer.memory_line, .reason = .memory_exceeds_host, .subject = "memory" });
-    if (out.disk_mib > disk_mib_max) {
-        problems.add(.{ .line = recipe.computer.disk_line, .reason = .disk_too_large, .subject = "disk" });
-    } else if (out.disk_mib > bounds.disk_mib) problems.add(.{ .line = recipe.computer.disk_line, .reason = .disk_exceeds_host, .subject = "disk" });
+    // Only what the recipe names is held to the host. A computer without a recipe is asked for with
+    // the same defaults on any host, so they refuse no recipe either.
+    const asks = &recipe.computer;
+    if (asks.cpus) |cpus| if (cpus > bounds.cpus) problems.add(.{ .line = asks.cpus_line, .reason = .cpus_exceed_host, .subject = "cpus" });
+    if (asks.memory_mib) |mib| if (mib > bounds.memory_mib) problems.add(.{ .line = asks.memory_line, .reason = .memory_exceeds_host, .subject = "memory" });
+    if (asks.disk_mib) |mib| {
+        if (mib > disk_mib_max) {
+            problems.add(.{ .line = asks.disk_line, .reason = .disk_too_large, .subject = "disk" });
+        } else if (mib > bounds.disk_mib) problems.add(.{ .line = asks.disk_line, .reason = .disk_exceeds_host, .subject = "disk" });
+    }
 
     if (problems.len != 0) return error.Refused;
     return out;
