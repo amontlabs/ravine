@@ -76,14 +76,23 @@ pub fn stripKeys(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const 
     return removed;
 }
 
-/// How the keys of known programs start.
-const key_starts = [_][]const u8{
-    "ghp_",     "gho_",     "ghu_",        "ghs_",      "ghr_",  "github_pat_", "glpat-",   "gldt-",    "glrt-",
-    "glptt-",   "gloas-",   "xoxb-",       "xoxp-",     "xoxa-", "xapp-",       "pypi-",    "npm_",     "dckr_pat_",
-    "sk-ant-",  "sk-proj-", "sk-svcacct-", "sk-admin-", "ya29.", "AIza",        "sk_live_", "rk_live_", "dop_v1_",
-    "lin_api_", "GOCSPX-",  "hf_",         "AKIA",      "ASIA",  "ATATT",       "sk_test_", "rk_test_", "dckr_oat_",
-    "ATCTT",    "atlasv1.", "shpat_",
+/// Prefixes whose real tokens are strictly alphanumeric (no `-` or `_`), so repository or branch
+/// names such as `npm_package_builder_v2_tools` and `hf_transformers_upgrade_4_40` stay untouched.
+const alnum_key_starts = [_][]const u8{
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "hf_", "AKIA", "ASIA", "ATATT", "ATCTT", "shpat_",
 };
+
+/// Prefixes whose real tokens may carry `-`, `_` or `.` inside them.
+const key_starts = [_][]const u8{
+    "github_pat_", "glpat-",   "gldt-",     "glrt-",     "glptt-",  "gloas-",   "xoxb-",     "xoxp-",
+    "xoxa-",       "xapp-",    "dckr_pat_", "dckr_oat_", "ya29.",   "AIza",     "sk_live_",  "rk_live_",
+    "sk_test_",    "rk_test_", "dop_v1_",   "lin_api_",  "GOCSPX-", "atlasv1.", "sk-or-v1-", "sk-lf-",
+    "sk-None-",
+};
+
+/// Prefixes under `sk-` whose real keys carry mixed case (or an Anthropic version tag such as
+/// `api03-`), so all-lowercase branch or repo names like `sk-admin-dashboard-redesign-2024` stay.
+const sk_sub_starts = [_][]const u8{ "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-" };
 
 /// The fewest characters of a key after its start. One of them at least is a digit: names have none.
 const key_min = 16;
@@ -91,6 +100,31 @@ const key_min = 16;
 /// Where the key that starts at `i` ends; null when none does.
 fn keyEnd(text: []const u8, i: usize) ?usize {
     if (i > 0 and std.ascii.isAlphanumeric(text[i - 1])) return null;
+    for (alnum_key_starts) |start| {
+        if (!std.mem.startsWith(u8, text[i..], start)) continue;
+        const from = i + start.len;
+        var end = from;
+        while (end < text.len and std.ascii.isAlphanumeric(text[end])) end += 1;
+        if (end - from >= key_min and (end == text.len or !isNameChar(text[end])) and
+            std.mem.indexOfAny(u8, text[from..end], "0123456789") != null) return end;
+    }
+    if (std.mem.startsWith(u8, text[i..], "pypi-")) {
+        const from = i + "pypi-".len;
+        var end = from;
+        while (end < text.len and (isNameChar(text[end]) or text[end] == '.')) end += 1;
+        const body = text[from..end];
+        if (body.len >= key_min and (std.mem.startsWith(u8, body, "AgEI") or std.mem.indexOfScalar(u8, body, '-') == null) and
+            std.mem.indexOfAny(u8, body, "0123456789") != null) return end;
+    }
+    for (sk_sub_starts) |start| {
+        if (!std.mem.startsWith(u8, text[i..], start)) continue;
+        const from = i + start.len;
+        var end = from;
+        while (end < text.len and (isNameChar(text[end]) or text[end] == '.')) end += 1;
+        const body = text[from..end];
+        if (body.len >= key_min and std.mem.indexOfAny(u8, body, "0123456789") != null and
+            (hasUpper(body) or isAnthropicKind(start, body))) return end;
+    }
     for (key_starts) |start| {
         if (!std.mem.startsWith(u8, text[i..], start)) continue;
         const from = i + start.len;
@@ -98,16 +132,31 @@ fn keyEnd(text: []const u8, i: usize) ?usize {
         while (end < text.len and (isNameChar(text[end]) or text[end] == '.')) end += 1;
         if (end - from >= key_min and std.mem.indexOfAny(u8, text[from..end], "0123456789") != null) return end;
     }
-    // Legacy OpenAI keys (`sk-<alphanumeric>`) carry no hyphens, so branch names such as
-    // `sk-refactor-2024-auth-module` stay untouched.
+    // Legacy OpenAI keys (`sk-<alphanumeric>`) carry mixed case and at least 20 alphanumeric bytes
+    // before any punctuation, so branch names such as `sk-refactor-2024-auth-module` stay untouched.
     if (std.mem.startsWith(u8, text[i..], "sk-")) {
         const from = i + 3;
         var end = from;
         while (end < text.len and std.ascii.isAlphanumeric(text[end])) end += 1;
-        if (end - from >= 20 and (end == text.len or !isNameChar(text[end])) and
-            std.mem.indexOfAny(u8, text[from..end], "0123456789") != null) return end;
+        const body = text[from..end];
+        if (body.len >= 20 and hasUpper(body) and std.mem.indexOfAny(u8, body, "0123456789") != null) return end;
     }
     return null;
+}
+
+fn hasUpper(s: []const u8) bool {
+    for (s) |ch| if (std.ascii.isUpper(ch)) return true;
+    return false;
+}
+
+fn isAnthropicKind(start: []const u8, body: []const u8) bool {
+    if (!std.mem.eql(u8, start, "sk-ant-")) return false;
+    for ([_][]const u8{ "api", "oat", "ort", "sid", "admin" }) |kind| {
+        if (body.len > kind.len + 3 and std.mem.startsWith(u8, body, kind) and
+            std.ascii.isDigit(body[kind.len]) and std.ascii.isDigit(body[kind.len + 1]) and
+            body[kind.len + 2] == '-') return true;
+    }
+    return false;
 }
 
 /// Where a value stands, and how many more secrets stand behind it in what goes with it.
@@ -207,19 +256,27 @@ test "random text loses what is planted in it, and no text without a secret chan
 test "a branch name starting with sk- stays in a reflog while real sk- keys are stripped" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const branch_line = "0000 1111 me <m@e> 1700000000 +0000\tcheckout: moving from main to sk-refactor-2024-auth-module\n";
-    const kept = try stripAll(gpa, branch_line, .log);
-    defer gpa.free(kept.text);
-    try testing.expectEqualStrings(branch_line, kept.text);
-    try testing.expectEqual(@as(u16, 0), kept.removed);
+    for ([_][]const u8{
+        "0000 1111 me <m@e> 1700000000 +0000\tcheckout: moving from main to sk-refactor-2024-auth-module\n",
+        "0000 1111 me <m@e> 1700000000 +0000\tcheckout: moving from main to sk-admin-dashboard-redesign-2024\n",
+    }) |branch_line| {
+        const kept = try stripAll(gpa, branch_line, .log);
+        defer gpa.free(kept.text);
+        try testing.expectEqualStrings(branch_line, kept.text);
+        try testing.expectEqual(@as(u16, 0), kept.removed);
+    }
 
-    const legacy = try stripAll(gpa, "commit: key sk-AbCdEf0123456789GhIjKlMnOp done\n", .log);
-    defer gpa.free(legacy.text);
-    try testing.expectEqualStrings("commit: key  done\n", legacy.text);
-    try testing.expectEqual(@as(u16, 1), legacy.removed);
-
-    const prefixed = try stripAll(gpa, "commit: key sk-ant-api03-AbCdEf0123456789GhIj done\n", .log);
-    defer gpa.free(prefixed.text);
-    try testing.expectEqualStrings("commit: key  done\n", prefixed.text);
-    try testing.expectEqual(@as(u16, 1), prefixed.removed);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "commit: key sk-AbCdEf0123456789GhIjKlMnOp done\n", "commit: key  done\n" },
+        .{ "commit: key sk-AbCdEf0123456789GhIjKl_suffix done\n", "commit: key _suffix done\n" },
+        .{ "commit: key sk-ant-api03-0123456789abcdefghij done\n", "commit: key  done\n" },
+        .{ "commit: key sk-or-v1-0123456789abcdef0123456789abcdef done\n", "commit: key  done\n" },
+        .{ "commit: key sk-lf-12345678-1234-1234-1234-123456789abc done\n", "commit: key  done\n" },
+        .{ "commit: key sk-None-AbCdEf0123456789GhIj done\n", "commit: key  done\n" },
+    }) |cs| {
+        const got = try stripAll(gpa, cs[0], .log);
+        defer gpa.free(got.text);
+        try testing.expectEqualStrings(cs[1], got.text);
+        try testing.expectEqual(@as(u16, 1), got.removed);
+    }
 }

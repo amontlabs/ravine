@@ -795,9 +795,23 @@ test "a key named as a secret goes from any section, and so do the credentials o
         "# ghp_ and sk-learn-is-a-name-of-many-words and task-0123456789abcdefghij\n" ++
         "[token \"password\"] ; git@h:x/y\n" ++
         "\ttokens = 3 # the most\n" ++
-        "\tpassphrase\n";
+        "\tpassphrase\n" ++
+        "[remote \"origin\"]\n" ++
+        "\turl = https://github.com/acme/pypi-mirror-sync-service2.git\n" ++
+        "[branch \"main\"]\n" ++
+        "\tmerge = refs/heads/npm_upgrade_to_v10_packages\n" ++
+        "[init]\n" ++
+        "\tdefaultBranch = hf_transformers_upgrade_4_40\n" ++
+        "[submodule \"cache\"]\n" ++
+        "\turl = https://github.com/acme/hf_hub_download_cache_v2\n";
     const s = try scan(gpa, kept, .{ .https_remotes = true });
     defer gpa.free(s.text);
     try testing.expectEqualStrings(kept, s.text);
     try testing.expectEqual(@as(u16, 0), s.credentials_removed);
+
+    const ssh_npm = "[remote \"origin\"]\n\turl = git@github.com:acme/npm_package_builder_v2_tools.git\n";
+    const ssh_rewritten = try scan(gpa, ssh_npm, .{ .https_remotes = true });
+    defer gpa.free(ssh_rewritten.text);
+    try testing.expectEqualStrings("[remote \"origin\"]\n\turl = https://github.com/acme/npm_package_builder_v2_tools.git\n", ssh_rewritten.text);
+    try testing.expectEqual(@as(u16, 0), ssh_rewritten.credentials_removed);
 }

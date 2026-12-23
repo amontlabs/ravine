@@ -61,8 +61,8 @@ pub const Index = struct {
         var pos: usize = header_len;
         var before: []const u8 = "";
         const path_max: usize = 4096;
-        // Cap expanded v4 path bytes so a prefix-compressed index cannot blow up memory or CPU.
-        const paths_total_max: usize = @min(64 * 1024 * 1024, @max(@as(usize, 64 * 1024), @min(bytes.len, 8 * 1024 * 1024) * 8));
+        // Cap expanded v4 path bytes and total tracked entries so a crafted index cannot blow up memory or CPU.
+        const paths_total_max: usize = @min(@as(usize, 64 * 1024 * 1024), @max(@as(usize, 64 * 1024), @as(usize, @min(bytes.len, @as(usize, 8 * 1024 * 1024))) * 8));
         var total_paths: usize = 0;
         for (0..number(bytes[8..])) |_| {
             const start = pos;
@@ -105,6 +105,7 @@ pub const Index = struct {
 
     /// Adds `path`, and each folder on its way; false when it is no path of an index.
     fn add(x: *Index, arena: std.mem.Allocator, gpa: std.mem.Allocator, spelled: *compose.Path, given: []const u8, mode: u32) compose.Error!bool {
+        const entries_max: usize = 512_000;
         var tracked: Tracked = .{ .path = null };
         switch (mode & 0o170000) {
             // A folder that a sparse checkout left out whole.
@@ -123,6 +124,7 @@ pub const Index = struct {
         const one = spelled.below(.{}).isOne();
         const composed = if (one) path else try arena.dupe(u8, spelled.below(.{}).composed);
         tracked.path = path;
+        if (x.entries.count() >= entries_max) return false;
         _ = try x.put(arena, composed, tracked);
         // The folders, the deepest first: above one that is there already, all are.
         var written = path;
@@ -130,6 +132,7 @@ pub const Index = struct {
         while (std.mem.lastIndexOfScalar(u8, key, '/')) |slash| {
             key = key[0..slash];
             written = written[0..std.mem.lastIndexOfScalar(u8, written, '/').?];
+            if (x.entries.count() >= entries_max) return false;
             if (!try x.put(arena, key, .{ .path = written, .folder = true })) break;
         }
         return true;
@@ -280,4 +283,31 @@ test "a version-4 index whose prefix compression expands past the path or total 
         defer x.deinit();
         try testing.expectEqual(@as(usize, 0), x.entries.count());
     }
+}
+
+test "a valid version-2 index of 2 MiB or more reads cleanly without overflowing the path bound" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    // 30,000 entries x 72 bytes = 2,160,032 bytes (>= 2 MiB).
+    const count: u32 = 30_000;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.ensureTotalCapacityPrecise(gpa, 12 + count * 72 + 20);
+    try buf.appendSlice(gpa, "DIRC\x00\x00\x00\x02");
+    var count_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &count_be, count, .big);
+    try buf.appendSlice(gpa, &count_be);
+    var entry: [72]u8 = @splat(0);
+    @memcpy(entry[24..28], "\x00\x00\x81\xa4");
+    std.mem.writeInt(u16, entry[60..62], 8, .big);
+    for (0..count) |k| {
+        _ = std.fmt.bufPrint(entry[62..70], "f/{d:0>6}", .{k}) catch unreachable;
+        try buf.appendSlice(gpa, &entry);
+    }
+    try buf.appendNTimes(gpa, 0, 20);
+    try testing.expect(buf.items.len >= 2 * 1024 * 1024);
+    var x = try Index.read(gpa, buf.items);
+    defer x.deinit();
+    try testing.expect(x.find("f/000000").?.file);
+    try testing.expect(x.find("f/029999").?.file);
 }
