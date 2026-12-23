@@ -586,8 +586,12 @@ public struct Rule: Hashable, Sendable, Decodable {
     /// Whether it lets every call to its service through: an allow rule that names the port and
     /// nothing else. The one rule that needs a warning.
     public var isAllCalls: Bool {
-        isServiceRule && action == .allow && method.isEmpty && path.isEmpty && field == nil
+        isServiceRule && action == .allow && method.isEmpty && Self.namesNoPath(path) && field == nil
     }
+
+    /// Whether a rule's path leaves none out. It is how a path starts, so `/` names every path, and
+    /// so do several slashes, which the boundary reads as one.
+    public static func namesNoPath(_ path: String) -> Bool { path.utf8.allSatisfy { $0 == UInt8(ascii: "/") } }
 }
 
 public struct RuleRow: Hashable, Sendable, Decodable {

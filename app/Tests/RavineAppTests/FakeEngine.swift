@@ -1547,12 +1547,12 @@ final class FakeEngine: @unchecked Sendable {
     }
 
     /// A program in computer `c` asks to open a browser sign-in link.
-    func requestLink(_ c: UInt64) -> UInt64? {
+    func requestLink(_ c: UInt64, url: String = "https://example.com/sign-in") -> UInt64? {
         locked {
             guard index(c) != nil else { return nil }
             let l = id()
             let row: [String: Any] = [
-                "id": l, "computer": c, "url": "https://example.com/sign-in", "callback_port": 8_400, "requested_awake_ns": 1,
+                "id": l, "computer": c, "url": url, "callback_port": 8_400, "requested_awake_ns": 1,
             ]
             state.links.append(Wire.decode(LinkRow.self, row))
             input([(.linkRequested, row)])

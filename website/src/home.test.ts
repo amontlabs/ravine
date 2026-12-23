@@ -746,6 +746,137 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  /** Animation frames that run one at a time, when the test asks. */
+  const steppedFrames = () => {
+    const asked = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    let now = performance.now();
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => { asked.set(++id, run); return id; });
+    vi.stubGlobal('cancelAnimationFrame', (which: number) => { asked.delete(which); });
+    return () => {
+      const due = [...asked.values()];
+      asked.clear();
+      now += 16;
+      for (const run of due) run(now);
+    };
+  };
+
+  it('keeps the sign of waiting while the sound has run dry, until data is back', () => {
+    // Before the stage, whose first frame is asked for as it mounts.
+    const nextFrame = steppedFrames();
+    const { controller, audio } = setup();
+    const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
+    let ready = 4;
+    const frames = (count: number) => Array.from({ length: count }, () => {
+      nextFrame();
+      return stage.classList.contains('is-buffering');
+    });
+    Object.defineProperty(audio, 'readyState', { configurable: true, get: () => ready });
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => false });
+    controller.play();
+    expect(frames(5)).not.toContain(true);
+
+    // Only the moment shown is there: the sound stands still, and the element says so once.
+    ready = 2;
+    audio.dispatchEvent(new Event('waiting'));
+    expect(frames(60)).not.toContain(false);
+    // A seek that lands where nothing further has loaded waits too.
+    audio.dispatchEvent(new Event('seeked'));
+    expect(frames(5)).not.toContain(false);
+
+    ready = 3;
+    audio.dispatchEvent(new Event('canplay'));
+    expect(frames(5)).not.toContain(true);
+    controller.destroy();
+  });
+
+  it('shows that it waits from Play until the sound can go on, not only until its first moment is there', () => {
+    // Before the stage, whose first frame is asked for as it mounts.
+    const nextFrame = steppedFrames();
+    const { controller, audio } = setup();
+    const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
+    let ready = 0;
+    Object.defineProperty(audio, 'readyState', { configurable: true, get: () => ready });
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => false });
+    controller.play();
+    nextFrame();
+    expect(stage.classList.contains('is-buffering')).toBe(true);
+    ready = 2;
+    nextFrame();
+    nextFrame();
+    expect(stage.classList.contains('is-buffering')).toBe(true);
+    ready = 3;
+    audio.dispatchEvent(new Event('playing'));
+    expect(stage.classList.contains('is-buffering')).toBe(false);
+    controller.destroy();
+  });
+
+  it('leaves the keys to the page when Home comes back with the film out of sight', () => {
+    // As browsers do, it reports once for a target it is newly given, and then only what changes.
+    let visible = true;
+    const watching = new Map<Element, boolean | null>();
+    let report: IntersectionObserverCallback = () => {};
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) { report = callback; }
+      observe(target: Element) { if (!watching.has(target)) watching.set(target, null); }
+      unobserve(target: Element) { watching.delete(target); }
+      disconnect() { watching.clear(); }
+    });
+    const rendered = () => {
+      for (const [target, told] of watching) {
+        if (told === visible) continue;
+        watching.set(target, visible);
+        report([{ target, isIntersecting: visible } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+      }
+    };
+    const { controller, playSpy } = setup();
+    const space = () => {
+      const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+      document.body.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    rendered();
+    controller.play();
+    controller.pause();
+    visible = false;
+    rendered();
+    playSpy.mockClear();
+    expect(space()).toBe(false);
+
+    controller.suspend();
+    rendered();
+    controller.resume();
+    rendered();
+    expect(space()).toBe(false);
+    expect(playSpy).not.toHaveBeenCalled();
+
+    // Back in sight, the keys are the film's again.
+    visible = true;
+    rendered();
+    expect(space()).toBe(true);
+    controller.destroy();
+  });
+
+  it('offers no transcript over a fullscreen film, and never keeps the height of the screen for the page', () => {
+    const { controller } = setup();
+    const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
+    const hero = stage.closest<HTMLElement>('.hero')!;
+    const transcript = document.querySelector<HTMLButtonElement>('[data-stage-transcript-btn]')!;
+    vi.spyOn(document.querySelector('.stage-frame')!, 'getBoundingClientRect')
+      .mockImplementation(() => new DOMRect(0, 0, 980, stage.classList.contains('is-fullscreen') ? 1010 : 480));
+    controller.play();
+    stage.classList.add('is-fullscreen');
+    transcript.click();
+    expect(hero.style.getPropertyValue('--stage-open-h')).toBe('');
+    transcript.click();
+    stage.classList.remove('is-fullscreen');
+    transcript.click();
+    expect(hero.style.getPropertyValue('--stage-open-h')).toBe('480px');
+    // The transcript is not shown over a fullscreen film, so neither is its button.
+    expect(css).toMatch(/\.stage\.is-fullscreen \.stage-transcript,\s*\.stage\.is-fullscreen \[data-stage-transcript-btn\]\s*\{\s*display: none;/);
+    controller.destroy();
+  });
+
   it('preserves a seek position across play() while audio metadata has not loaded yet', () => {
     const { controller, audio } = setup();
     const sub = document.querySelector<HTMLElement>('[data-stage-subtitle]')!;

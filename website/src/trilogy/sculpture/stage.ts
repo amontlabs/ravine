@@ -1433,10 +1433,11 @@ export function createSculptureStage(
     }
     opticsLoading = true;
     sizeBacking();
-    void acquireOptics(container, canvas, 'st-optics', opticsView(), onOpticsLost).then((lease) => {
+    const wanted = () => !disposed && !reduced && !suspended;
+    void acquireOptics(container, canvas, 'st-optics', opticsView(), onOpticsLost, wanted).then((lease) => {
       opticsLoading = false;
       if (!lease) return;
-      if (disposed || reduced || suspended) {
+      if (!wanted()) {
         lease.release();
         return;
       }

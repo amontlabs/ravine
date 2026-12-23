@@ -326,3 +326,71 @@ test('a title and line with quotes and markup stay inside the attributes of the 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+/** The page of a film whose timeline is a stand-in for the player's: four seconds, two scenes, paused as the player leaves it. */
+async function heldPage() {
+  const { root, films } = made();
+  const html = filmFiles(films).files.get('tiny/index.html').text;
+  rmSync(root, { recursive: true, force: true });
+  const { window } = new JSDOM('<!doctype html><body><nav><button class="pp"></button><div class="segs"><button class="seg"><i></i></button><button class="seg"><i></i></button></div><span class="time"></span></nav></body>', { url: 'http://site/films/tiny/', runScripts: 'outside-only' });
+  const { document } = window;
+  const state = { time: 0, paused: true };
+  const clock = (t) => `0:${String(Math.floor(t)).padStart(2, '0')}`;
+  // As the player draws the bar after every step.
+  const show = () => {
+    document.querySelector('.time').textContent = `${clock(state.time)} / 0:04`;
+    document.querySelectorAll('.seg').forEach((seg, k) => seg.classList.toggle('on', k === (state.time >= 2 ? 1 : 0)));
+  };
+  const seek = (t) => { state.time = Math.max(0, Math.min(t, 3.98)); show(); };
+  document.querySelector('.pp').onclick = () => { state.paused = !state.paused; show(); };
+  Object.assign(window, {
+    __timing: { scenes: [[0, 2], [2, 4]] },
+    __player: { seek },
+    __film: { timeline: { duration: () => 4, time: () => state.time, paused: () => state.paused } },
+  });
+  // The page's own script: the last one with its text in the page.
+  window.eval([...new JSDOM(html).window.document.querySelectorAll('script:not([src])')].at(-1).textContent);
+  document.body.dataset.ready = '1';
+  const settle = () => new Promise((done) => { setTimeout(done, 0); });
+  await settle();
+  return {
+    state,
+    settle,
+    time: () => document.querySelector('.time').textContent,
+    scene: () => [...document.querySelectorAll('.seg')].findIndex((seg) => seg.classList.contains('on')),
+    /** What the player does for a scene of the bar, an arrow key or a drag: it goes there, and plays or not. */
+    go: (t, play) => { state.time = t; state.paused = !play; show(); },
+    pressPlay: () => document.querySelector('.pp').click(),
+  };
+}
+
+test('a film opens on its last picture with the bar at the start, and the first Play starts it from there', async () => {
+  const page = await heldPage();
+  assert.deepEqual([page.state.time, page.time(), page.scene()], [3.98, '0:00 / 0:04', 0]);
+  page.pressPlay();
+  await page.settle();
+  assert.deepEqual(page.state, { time: 0, paused: false });
+});
+
+test('a film started from a scene of the bar shows its time and pauses where it is', async () => {
+  const page = await heldPage();
+  page.go(2, true);
+  await page.settle();
+  assert.deepEqual([page.time(), page.scene()], ['0:02 / 0:04', 1]);
+  page.go(3, true);
+  await page.settle();
+  page.pressPlay();
+  await page.settle();
+  assert.deepEqual(page.state, { time: 3, paused: true });
+  assert.equal(page.time(), '0:03 / 0:04');
+});
+
+test('a film moved by a drag along the bar shows that moment, and plays from it', async () => {
+  const page = await heldPage();
+  page.go(1, false);
+  await page.settle();
+  assert.equal(page.time(), '0:01 / 0:04');
+  page.pressPlay();
+  await page.settle();
+  assert.deepEqual(page.state, { time: 1, paused: false });
+});

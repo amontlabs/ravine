@@ -1782,7 +1782,7 @@ enum SpineAperture {
         case .live:
             return ApertureModel(
                 computer: computer, profile: store.feed(computer.id).aperture,
-                waiting: store.waitingByComputer[computer.id, default: 0])
+                waiting: store.waitingByComputer[computer.id, default: 0], connected: store.connectionState.isConnected)
         case .receipt(let span):
             let segments: [ReceiptCut.Segment]
             if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer.id, store: store) {

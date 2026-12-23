@@ -84,6 +84,7 @@ struct BoundaryServicesSection: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier(RavineAccessibilityID.boundaryServiceConfirm)
+                ServiceRulesKept(rules: store.projection?.rules ?? [], computer: computer.id, port: draft.port)
                 HStack(spacing: 6) {
                     ActionButton(title: DesignCopy.Hosts.serviceCancel, role: .secondary, size: .compact) {
                         confirming = nil
@@ -209,6 +210,43 @@ enum ServiceCopy {
         case .equals: DesignCopy.Hosts.serviceOpEquals
         case .prefix: DesignCopy.Hosts.serviceOpPrefix
         case .suffix: DesignCopy.Hosts.serviceOpSuffix
+        }
+    }
+}
+
+/// What decides the calls to a port from the moment it is granted, said before you grant it: a rule
+/// outlives the grant it was made for, and an extension brings its own.
+struct ServiceRulesKept: View {
+    let rules: [RuleRow]
+    let computer: UInt64
+    let port: UInt16
+
+    @Environment(\.palette) private var palette
+
+    /// How many rules are there, and whether one lets every call through; nil when none is.
+    static func kept(_ rules: [RuleRow], computer: UInt64, port: UInt16) -> (text: String, allCalls: Bool)? {
+        let here = ServiceRuleText.rules(of: computer, port: port, in: rules)
+        guard !here.isEmpty else { return nil }
+        return (
+            CopyTemplate.fill(DesignCopy.Hosts.serviceRulesKept, ["rules": ServiceCopy.rulesCount(here.count)]),
+            ServiceRuleText.hasAllCalls(here))
+    }
+
+    var body: some View {
+        if let kept = Self.kept(rules, computer: computer, port: port) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(kept.text)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if kept.allCalls {
+                    WorkspaceNotice(
+                        symbol: "exclamationmark.triangle", text: DesignCopy.Hosts.serviceAllCallsWarning, tone: .attention)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("service.\(port).rulesKept")
         }
     }
 }
@@ -511,6 +549,14 @@ struct ServicePresetLines: View {
     @Environment(\.palette) private var palette
     @Environment(\.fleetHost) private var fleetHost
 
+    /// The name the port is granted under: the service's id in the manifest when it is one, else the
+    /// nearest to it. An id may start with a digit and be longer, and the engine takes no such name.
+    nonisolated static func grantName(_ preset: ExtensionServicePreset) -> String {
+        if ServiceName.isValid(preset.id) { return preset.id }
+        return [preset.id, preset.name].lazy.map(ServiceName.suggested).first(where: ServiceName.isValid)
+            ?? "service-\(preset.port)"
+    }
+
     var body: some View {
         let live = store.connectionState.isLive
         let history = store.projection?.history
@@ -533,6 +579,7 @@ struct ServicePresetLines: View {
                                 .font(.ravine(.small))
                                 .foregroundStyle(palette.ink3)
                                 .fixedSize(horizontal: false, vertical: true)
+                            ServiceRulesKept(rules: store.projection?.rules ?? [], computer: computer.id, port: preset.port)
                             HStack(spacing: 6) {
                                 Spacer(minLength: 0)
                                 ActionButton(title: DesignCopy.Hosts.serviceCancel, role: .secondary, size: .compact) {
@@ -544,7 +591,7 @@ struct ServicePresetLines: View {
                                 ) {
                                     confirming = nil
                                     store.submit(
-                                        .grantService(computer: computer.id, port: preset.port, name: preset.id), history: history)
+                                        .grantService(computer: computer.id, port: preset.port, name: Self.grantName(preset)), history: history)
                                 }
                                 .disabled(!live)
                                 .accessibilityIdentifier("service.preset.\(preset.port).grant")

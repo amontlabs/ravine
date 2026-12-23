@@ -2,6 +2,7 @@
 // and decisions as a plain list inside <noscript>.
 import { buildPlan, featureBadge } from './plan';
 import type { BuildData, Row } from './plan';
+import { CodeName } from './RichText';
 
 export const NOSCRIPT_LINE = 'Searching, reading notes, and choosing a color theme need JavaScript.';
 
@@ -26,7 +27,7 @@ export function NoScript({ data }: { data: BuildData }) {
               <ul className="ws-noscript-rows">
                 {group.features.map((row) => (
                   <li key={row.key}>
-                    <code>{row.id}</code>{` ${row.name} `}<span className="ws-noscript-state">{plainStatus(row)}</span>
+                    <code>{row.id}</code>{' '}<CodeName text={row.name} />{' '}<span className="ws-noscript-state">{plainStatus(row)}</span>
                   </li>
                 ))}
               </ul>
@@ -38,7 +39,7 @@ export function NoScript({ data }: { data: BuildData }) {
               <ul className="ws-noscript-rows">
                 {group.decisions.map((row) => (
                   <li key={row.key}>
-                    <code>{row.id}</code>{` ${row.name} `}<span className="ws-noscript-state">{plainStatus(row)}</span>
+                    <code>{row.id}</code>{' '}<CodeName text={row.name} />{' '}<span className="ws-noscript-state">{plainStatus(row)}</span>
                   </li>
                 ))}
               </ul>
@@ -52,7 +53,7 @@ export function NoScript({ data }: { data: BuildData }) {
           <ul className="ws-noscript-rows">
             {wholeDecisions.map((row) => (
               <li key={row.key}>
-                <code>{row.id}</code>{` ${row.name} `}<span className="ws-noscript-state">{plainStatus(row)}</span>
+                <code>{row.id}</code>{' '}<CodeName text={row.name} />{' '}<span className="ws-noscript-state">{plainStatus(row)}</span>
               </li>
             ))}
           </ul>
@@ -64,7 +65,7 @@ export function NoScript({ data }: { data: BuildData }) {
           <ul className="ws-noscript-rows">
             {plan.guarantees.map((g) => (
               <li key={g.id}>
-                <code>{g.id}</code>{` ${g.says} `}<span className="ws-noscript-state">{g.at.length ? 'Checked' : 'Not yet checked'}</span>
+                <code>{g.id}</code>{' '}<CodeName text={g.says} />{' '}<span className="ws-noscript-state">{g.at.length ? 'Checked' : 'Not yet checked'}</span>
               </li>
             ))}
           </ul>

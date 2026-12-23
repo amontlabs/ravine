@@ -3724,7 +3724,7 @@ function secretsHTML(backTo) {
       <div class="fgrid">
         <label class="fl" for="secName">Name</label><label class="inp"><input id="secName" placeholder="github" autocomplete="off" spellcheck="false"></label>
         <label class="fl" for="secHostIn">Allowed hosts</label><label class="inp chipin">${chips}<input id="secHostIn" placeholder="${chips ? '' : 'api.github.com'}" autocomplete="off" spellcheck="false"></label>
-        ${t ? `<span class="fl"></span><div class="hint">${PRESETS.envVar} <b>${esc(t.envVar)}</b> · ${PRESETS.places} ${t.places.map(esc).join(', ')}${t.knownPrefix ? ` · ${PRESETS.prefix} <b>${esc(t.knownPrefix)}</b>` : ''}</div>` : ''}
+        ${t ? `<span class="fl"></span><div class="hint">${PRESETS.envVar} <b>${esc(t.envVar)}</b>${t.knownPrefix ? ` · ${PRESETS.prefix} <b>${esc(t.knownPrefix)}</b>` : ''}</div>` : ''}
         <label class="fl" for="secVal">Secret value</label><div class="vrow"><label class="inp"><input id="secVal" type="password" placeholder="${t && t.knownPrefix ? esc(t.knownPrefix) + '…' : 'Paste the value'}" autocomplete="off"></label><span class="nvs" title="Never shown again">Never shown</span></div>
       </div>
       <div class="fbar">${e ? `<span class="ferr" role="alert">${e}</span>` : ''}<button class="btn" data-act="sec-add" data-mut>${ic('plus')}Add secret</button></div></div></div>`;

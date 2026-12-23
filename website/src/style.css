@@ -725,7 +725,8 @@
   cursor: none;
 }
 .stage.is-fullscreen .reel-tabs,
-.stage.is-fullscreen .stage-transcript {
+.stage.is-fullscreen .stage-transcript,
+.stage.is-fullscreen [data-stage-transcript-btn] {
   display: none;
 }
 

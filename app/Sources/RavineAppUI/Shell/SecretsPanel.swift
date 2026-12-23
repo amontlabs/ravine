@@ -28,7 +28,7 @@ struct SecretsDockContent: View {
     /// The add the form sent, until the form is edited, cancelled or closed.
     @State private var mine: Submission?
     /// The secret template that filled the form, if one did: its name and hosts were put in the
-    /// fields, which stay editable, and its variable, places and beginning are shown under them.
+    /// fields, which stay editable, and its variable and beginning are shown under them.
     /// It never holds a value.
     @State private var preset: SecretPresetOption?
     @FocusState private var addNameFocused: Bool
@@ -106,8 +106,8 @@ struct SecretsDockContent: View {
         // An edit of the form clears what it said of the add before.
         .onChange(of: newName) {
             if !sendingOwn { mine = nil }
-            // A name edited away from the template's is no longer the template's: its variable,
-            // places and beginning are not said under it.
+            // A name edited away from the template's is no longer the template's: its variable
+            // and beginning are not said under it.
             if !Self.keepsTemplate(preset, name: newName) { preset = nil }
         }
         .onChange(of: hosts) { if !sendingOwn { mine = nil } }
@@ -209,7 +209,7 @@ struct SecretsDockContent: View {
         return VStack(alignment: .leading, spacing: 10) {
             WorkbenchSectionTitle(title: "Add secret") {
                 PresetChooser(
-                    options: options.map { .init(value: $0.id, title: $0.template.template, detail: $0.extensionName) },
+                    options: options.map { .init(value: $0.id, title: $0.template.template, detail: Self.presetDetail($0)) },
                     loading: store.extensionList.value == nil && store.extensionList.isLoading,
                     selection: preset?.id
                 ) { id in
@@ -378,15 +378,22 @@ struct SecretsDockContent: View {
         }
     }
 
+    /// The extension a template comes from, said to be imported when it is, before a name that the
+    /// menu may cut and that the extension chose.
+    static func presetDetail(_ option: SecretPresetOption) -> String {
+        option.origin == .imported ? "\(DesignCopy.Presets.imported) · \(option.extensionName)" : option.extensionName
+    }
+
     /// Whether the template that filled the form still names it: the name is the template's.
     static func keepsTemplate(_ preset: SecretPresetOption?, name: String) -> Bool {
         guard let preset else { return true }
         return name.trimmingCharacters(in: .whitespacesAndNewlines) == preset.template.template
     }
 
-    /// `Read as ANTHROPIC_API_KEY · Sent in header:x-api-key, authorization:Bearer · Begins with sk-ant-`
+    /// `Read as ANTHROPIC_API_KEY · Begins with sk-ant-`. The template's places are left out: a secret
+    /// has none of its own, and is swapped in at the same places of a request whatever its template.
     static func templateHint(_ draft: PresetSecretDraft) -> String {
-        var text = "\(DesignCopy.Presets.envVar) \(draft.envVar) · \(DesignCopy.Presets.places) \(draft.places.joined(separator: ", "))"
+        var text = "\(DesignCopy.Presets.envVar) \(draft.envVar)"
         if let prefix = draft.knownPrefix { text += " · \(DesignCopy.Presets.prefix) \(prefix)" }
         return text
     }
@@ -591,7 +598,7 @@ enum SecretsInlineMode: Equatable {
 
 // MARK: - One secret
 
-private struct SecretRowView: View {
+struct SecretRowView: View {
     let store: RavineStore
     let secret: SecretRow
     /// Whether this secret's delete waits for a confirmation.
@@ -660,10 +667,18 @@ private struct SecretRowView: View {
         }
         // A secret named after a template is read under the template's variable.
         if let env = ExtensionPresets.envVar(forSecretNamed: secret.name, in: store.extensionList.value) { return env }
-        let sanitized = secret.name.uppercased().map { ch -> Character in
+        return Self.envVar(named: secret.name)
+    }
+
+    /// `STRIPE_KEY` of a secret named `stripe`: a variable the engine takes (`AttachNeeds.validEnvVar`),
+    /// whatever the name starts with and however long it is.
+    static func envVar(named name: String) -> String {
+        let suffix = "_KEY"
+        let letters = name.uppercased().map { ch -> Character in
             (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "_"
         }
-        return String(sanitized) + "_KEY"
+        let start = letters.first?.isNumber == false ? "" : "_"
+        return (start + String(letters)).prefix(AttachNeeds.envVarMax - suffix.count) + suffix
     }
 
     var body: some View {
@@ -762,7 +777,8 @@ private struct SecretRowView: View {
                     .onDisappear { ShellState.releaseOrphanedResponder() }
                 if let computer = attachTo.value(in: history).flatMap({ id in free.first { $0.id == id } }) {
                     AttachNeedsBlock(
-                        needs: AttachNeeds(secret: secret, computer: computer), allow: $allowTicked, read: $readTicked)
+                        needs: AttachNeeds(secret: secret, computer: computer, rules: store.projection?.rules ?? []),
+                        allow: $allowTicked, read: $readTicked)
                 }
             }
 
