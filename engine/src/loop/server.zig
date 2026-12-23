@@ -1129,13 +1129,15 @@ pub const Engine = struct {
 
     fn extensionRemove(self: *Engine, c: *Conn, msg: *const socket.Message, history: api.HistoryId, id: *const api.ExtensionId) RunError!void {
         if (self.isFresh(msg, history)) {
-            if (self.registry.find(id.slice())) |entry| {
-                switch (entry.origin) {
-                    .shipped => return self.callRefused(c, msg, .shipped_with_ravine),
-                    .imported => {},
-                }
-                if (self.store_refused != null) return self.callRefused(c, msg, .write_failed);
-            } else if (!installedAnywhere(self.rt.store.state, id)) {
+            const found = self.registry.find(id.slice());
+            if (found) |entry| switch (entry.origin) {
+                .shipped => return self.callRefused(c, msg, .shipped_with_ravine),
+                .imported => {},
+            };
+            // While the imports cannot be read, which of them are there is not known, and none is
+            // let go.
+            if (self.store_refused != null) return self.callRefused(c, msg, .write_failed);
+            if (found == null and !installedAnywhere(self.rt.store.state, id)) {
                 // An extension the engine holds no manifest of, whose rows the state still
                 // holds, left the store by hand: the core takes its rows out, or refuses
                 // while one is enabled, and there is no manifest to let go.
@@ -9846,6 +9848,36 @@ test "a removal of an extension sent again leaves the one imported since" {
     try e.extensionRemove(&gone, &later, request.history, &acme);
     try std.testing.expect(e.reply.call == .accepted);
     try std.testing.expect(e.registry.find("acme") == null);
+}
+
+test "a removal of an extension is refused, and not said to be of none, while the imports cannot be read" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    const h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.sink = .{};
+    e.let_go = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    e.registry = .init(gpa);
+    defer e.registry.deinit();
+    const acme = try api.ExtensionId.init("acme");
+    var gone: Conn = .{};
+    for ([_]?[]const u8{ "AccessDenied", null }, [_]api.ErrorCode{ .write_failed, .unknown_extension }) |refused, code| {
+        e.store_refused = refused;
+        const msg: socket.Message = .{ .header = HostCalls.header(.request, h.session, h.number, ""), .body = "" };
+        try e.extensionRemove(&gone, &msg, e.rt.state().history, &acme);
+        try std.testing.expectEqual(code, e.reply.call.refused);
+    }
 }
 
 test "a report too long for a page of the record is said missing, and hides nothing that comes after it" {
