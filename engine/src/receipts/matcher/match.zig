@@ -1324,8 +1324,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn lost(self: *Self, c: Count, ring: types.Ring, from: Number, len: Number) Error!void {
             try self.counts.lost(c, ring, from, len);
             if (ring == .act and len > 0) {
-                if (c == self.current) self.recent.now(from +| (len - 1), .unsaid).any = true;
-                for (self.counts.lateFor(c, from)) |*p| p.any = true;
+                if (c == self.current) self.recent.now(from +| (len - 1), .unsaid).lose();
+                for (self.counts.lateFor(c, from)) |*p| p.lose();
             }
             self.unsettled = true;
         }

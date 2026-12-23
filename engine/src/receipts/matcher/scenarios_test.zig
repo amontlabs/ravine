@@ -621,6 +621,26 @@ test "after a restore, content that can hold what another wrote before its check
     }
 }
 
+test "after a restore, a loss from long before its checkpoint can have been a UDP socket's, and nothing else" {
+    for ([_]bool{ false, true }) |lost| {
+        errdefer std.debug.print("a report lost {any}\n", .{lost});
+        var w = try W.init();
+        defer w.deinit();
+        if (lost) try w.lostAct();
+        for (10..21) |t| {
+            const name = try entry(500, "x");
+            try w.rep(100, .{ .name = .{ .op = .create, .file = .{ .dev = root_dev, .ino = 3000 + t, .gen = 1 }, .tid = @intCast(t), .entry = name } });
+            _ = try w.commitAt(@intCast(t), 20 * t * second, &.{.{ .op = .create, .file = .{ .dev = root_dev, .ino = 3000 + t, .gen = 1 }, .mode = 0o644, .entry = name }});
+        }
+        try restoreTo(&w, try checkpointNow(&w, 20, 22), 20);
+        const web = ip4(1, 1, 1, 1);
+        try w.expect(try w.conn(.{ .proto = .udp, .flow = .{ .sport = 4000, .dst = web, .dport = 53 }, .boundary_n = 1 }), if (lost) gap_said else hidden_said);
+        try w.expect(try w.conn(.{ .proto = .tcp, .flow = .{ .dst = web, .dport = 443 }, .isn = 5, .boundary_n = 2 }), hidden_said);
+        const f = try w.commitAt(22, 5 * second, &.{ wfact(notes, 5000), unowned(8001) });
+        for (0..2) |k| try w.expect(f + k, hidden_said);
+    }
+}
+
 test "after a restore, a write accounts for no change of the transaction before it that another could have made" {
     for ([_]bool{ false, true }) |of_b| {
         errdefer std.debug.print("B wrote it before the checkpoint {any}\n", .{of_b});

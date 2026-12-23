@@ -46,6 +46,13 @@ pub const Past = struct {
         self.any = true;
     }
 
+    /// A report is missing. It can have been a UDP socket's, which reports once and can speak however long
+    /// after.
+    pub fn lose(self: *Past) void {
+        self.any = true;
+        self.datagram = true;
+    }
+
     pub fn add(self: *Past, hasher: Hasher, ino: u64) void {
         var h = hasher.inode(ino);
         for (0..4) |_| {
