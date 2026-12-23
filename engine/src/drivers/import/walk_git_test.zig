@@ -386,9 +386,10 @@ fn gitIgnoresFor(home: []const u8, top: []const u8, rel: []const u8) !bool {
 }
 
 /// Whether the Git of this machine reads all of `config`: one before 2.52 takes `:(optional)` for a
-/// part of the path.
+/// part of the path, and one before 2.36 takes `hasconfig` for no condition.
 fn knows(config: []const u8) !bool {
-    return std.mem.indexOf(u8, config, ":(optional)") == null or try fixture.gitSince(2, 52);
+    if (std.mem.indexOf(u8, config, ":(optional)") != null and !try fixture.gitSince(2, 52)) return false;
+    return std.mem.indexOf(u8, config, "hasconfig:") == null or try fixture.gitSince(2, 36);
 }
 
 fn saysIgnored(argv: []const []const u8, home: ?[]const u8) !bool {
