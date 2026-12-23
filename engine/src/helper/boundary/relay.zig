@@ -1415,6 +1415,14 @@ const Connection = struct {
                 // (`YesSpentOnce`). One already spent, or used up by a deny meanwhile, lets
                 // nothing through.
                 if (yes) |y| {
+                    // A connection whose program left while its host was reached goes no further,
+                    // and its yes is there for the next one.
+                    if (self.gone()) {
+                        self.giveBack(yes);
+                        self.endUpstream(false);
+                        self.refuse(self.goneWhy(), clienthello.alert_access_denied, &hello);
+                        return;
+                    }
                     const fresh = self.shared.holds.spend(y) catch |err| switch (err) {
                         error.LogFailed => {
                             self.giveBack(yes);
@@ -1646,6 +1654,11 @@ const Connection = struct {
     fn gone(self: *Connection) bool {
         if (self.entry.isCut()) return true;
         return peerGone(self.client.fd, true);
+    }
+
+    /// Why a connection that is `gone` is, for the record.
+    fn goneWhy(self: *const Connection) []const u8 {
+        return if (self.entry.isCut()) "policy-narrowed" else "program-left";
     }
 
     /// Whether the program of a held request left. A program on a plain connection may close
@@ -2929,6 +2942,13 @@ const Exchange = struct {
         // reached again uses the yes up.
         _ = self.deniedNow(fp, yes, route, method, .forward) orelse return false;
         const y = yes orelse return true;
+        // Reaching the host may take seconds. A request nobody waits for any more is not sent, and
+        // its yes is there for the copy the program sends next.
+        if (self.conn.requestGone()) {
+            shared.holds.giveBack(y, fp);
+            self.note("\"request-refused\",\"why\":\"{s}\"", .{self.conn.goneWhy()});
+            return false;
+        }
         const fresh = shared.holds.spend(y) catch |err| switch (err) {
             error.LogFailed => {
                 shared.holds.giveBack(y, fp);
@@ -6513,6 +6533,79 @@ const ReadRig = struct {
 
 const read_new = ",\"read\":[\"new.example\"]";
 const post_x = "POST /v1/x?a=1 HTTP/1.1\r\nHost: new.example\r\nContent-Length: 4\r\n\r\nbody";
+
+/// Waits until no connection is served.
+fn waitNoneLive(h: *Harness) !void {
+    const deadline = net.deadlineIn(5000);
+    while (h.shared.policies.registry.counts().live != 0) {
+        _ = net.leftMs(deadline) catch return error.StillServed;
+        pauseMs(2);
+    }
+}
+
+test "a request whose program left while its host was reached is not sent, and its yes lets the next copy go" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    const Leaves = struct {
+        fn f(ctx: *anyopaque) void {
+            const s: *net.Stream = @ptrCast(@alignCast(ctx));
+            if (s.fd >= 0) s.end(false);
+        }
+    };
+    r.h.shared.test_resolved = .{ .ctx = &p, .f = Leaves.f };
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    const key = try r.give(1, .once);
+    try waitNoneLive(r.h);
+    try testing.expect(!r.h.shared.holds.spentYes(key, 1));
+    try testing.expectEqual(@as(usize, 0), r.host.got_len);
+    try testing.expect(std.mem.find(u8, try r.h.lines(), "\"kind\":\"request-refused\",\"why\":\"program-left\"") != null);
+    // The next exact copy goes on with the yes, unasked.
+    r.h.shared.test_resolved = null;
+    var again = try r.tls.program(r.path, r.host.port);
+    defer again.end(false);
+    var buf: [4096]u8 = undefined;
+    try again.writeAll(post_x, 3000);
+    try testing.expect(std.mem.endsWith(u8, try replyOf(&again, &buf), "\r\n\r\nok"));
+}
+
+test "a connection whose program left while its host was reached is not passed on, and its yes lets the next one go" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    var cfg_buf: [512]u8 = undefined;
+    const h = try Harness.create(try ReadRig.policyText(&cfg_buf, 1, host.port, ""), null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "programleft");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    var fd = try handOffAndHold(path, net.Address.loopback(host.port), "new.example");
+    const Leaves = struct {
+        fn f(ctx: *anyopaque) void {
+            const at: *net.Fd = @ptrCast(@alignCast(ctx));
+            if (at.* >= 0) net.close(at.*);
+            at.* = -1;
+        }
+    };
+    h.shared.test_resolved = .{ .ctx = &fd, .f = Leaves.f };
+    try waitParked(h, 1);
+    const key = heldKey(h);
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try waitNoneLive(h);
+    try testing.expectEqual(@as(net.Fd, -1), fd);
+    try testing.expect(!h.shared.holds.spentYes(key, 1));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"way\":\"refused\",\"why\":\"program-left\"") != null);
+    // The next one goes on with the yes, unasked.
+    h.shared.test_resolved = null;
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.endsWith(u8, try handOff(path, net.Address.loopback(host.port), "new.example", &buf), "\r\n\r\nok"));
+}
 
 test "a read host off the list is asked about once, by its request, and is reached only after your yes, which lets one request go" {
     // Held by asking on unlisted hosts, then by a rule on the whole host.
