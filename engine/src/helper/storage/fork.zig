@@ -44,7 +44,8 @@ pub const Job = struct {
     source: Source,
     tokens: []const []const u8,
     step: Step = .clone,
-    /// Where the fork says which step failed and why, and where a private key was cut, in a line.
+    /// Where the fork says which step failed and why, where a private key was cut, and from which file on
+    /// databases were read as other files are, each in a line.
     log: ?*std.Io.Writer = null,
     where: scrub_mod.Where = .{},
 
@@ -97,8 +98,10 @@ pub const Job = struct {
         }
     }
 
-    /// Says in which file a private key was cut, when one was.
-    fn sayCut(self: *const Job, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    /// Says in which file a private key was cut, when one was, and from which on databases were read as
+    /// other files are, when there were too many.
+    fn sayFound(self: *const Job, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.where.past_aside != 0) try w.print("fork {d}: more than {d} files start as a SQLite database, its log or its journal does: from inode {d} on each was read as any other file, and one that held a login or a private key may not open\n", .{ self.id, scrub_mod.databases_max, self.where.past_aside });
         if (self.where.cut.places == 0) return;
         try w.print("fork {d}: a private key with one end missing was in ", .{self.id});
         try self.where.cut.write(w);
@@ -134,7 +137,7 @@ pub const Job = struct {
                     const h = try s.open(tmp);
                     defer s.close(h);
                     try scrub_mod.scrubSaying(store.gpa, s, h, self.tokens, &self.where, store.planted);
-                    if (self.log) |w| self.sayCut(w) catch |full| switch (full) {
+                    if (self.log) |w| self.sayFound(w) catch |full| switch (full) {
                         // The line is cut where the writer's room ends.
                         error.WriteFailed => {},
                     };
@@ -235,8 +238,8 @@ fn clone(store: *delta.Store, source: Source, tmp: []const u8) Error!void {
 pub const log_line_max = 2048;
 
 /// Makes fork `id` from `source`, scrubbed of `tokens`, every step at once. `lines` gets a line when a
-/// private key was cut, and one that says at which step and for what reason when the fork is not
-/// made, with nothing in them of the disk's text.
+/// private key was cut, one when some databases were read as other files are, and one that says at
+/// which step and for what reason when the fork is not made, with nothing in them of the disk's text.
 pub fn make(store: *delta.Store, source: Source, id: u64, tokens: []const []const u8, lines: *std.Io.Writer) Error!void {
     var job = Job.start(store, source, id, tokens) catch |err| {
         lines.print("fork {d} was not made: starting: {s}\n", .{ id, reason(err) }) catch |full| switch (full) {
@@ -358,6 +361,19 @@ test "a fork says that a key was cut only when a line of one went and an end of 
         try image.makeFile(disk, 13, 40, image.root_block, "a.txt", text);
         try testing.expectEqualStrings("", try forkLine(disk, true, &out));
     }
+}
+
+test "a fork of a disk with too many databases says from which file on they were read as other files are" {
+    var out: [log_line_max]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    var job: Job = .{ .id = 9, .source = .{ .checkpoint = 1 }, .tokens = &.{} };
+    try job.sayFound(&w);
+    try testing.expectEqualStrings("", w.buffered());
+    job.where.past_aside = 70000;
+    // The steps after it keep it.
+    job.where.enter(.whole_disk);
+    try job.sayFound(&w);
+    try testing.expectEqualStrings("fork 9: more than 65536 files start as a SQLite database, its log or its journal does: from inode 70000 on each was read as any other file, and one that held a login or a private key may not open\n", w.buffered());
 }
 
 test "a fork refused before it starts says why" {

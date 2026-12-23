@@ -62,7 +62,9 @@ pub const Recording = struct {
     /// The key the digests of names are written with (`recorder.search.Guard.digestOf`).
     name_key: ?[32]u8,
     /// The cutoffs of each computer's sources taken when an operation that takes a checkpoint
-    /// started, for the checkpoint's line: its moment is then, not when its line is written.
+    /// started, for the checkpoint's line: nearer its moment than when its line is written. They
+    /// cut the lines that name no checkpoint, those of a helper from before its lines did: the
+    /// others are put by the one they name (`receipts.tap`).
     /// Held in place, so writing a line allocates nothing; kept across a catch-up for want of
     /// memory, lost with the process.
     pending_cuts: [limits.computers]PendingCut = @splat(.{}),
@@ -495,9 +497,9 @@ pub const Recording = struct {
                 try self.used.put(self.gpa, c, self.tick);
                 if (!catching_up or scope.last_engine_event < seq) {
                     // A checkpoint's line names, for each count of its computer's sources, the
-                    // last line before its moment: a receipt cuts each source there. A line
-                    // written again after a stop names none: the counts then hold lines written
-                    // after the moment, and a receipt cuts by the line's place.
+                    // last line before its moment: a receipt cuts the lines that name no checkpoint
+                    // there. A line written again after a stop names none: the counts then hold
+                    // lines written after the moment, and a receipt cuts by the line's place.
                     var cut_buf: [recorder.counts.origins_max]recorder.counts.Cutoff = undefined;
                     const cutoffs: []const recorder.counts.Cutoff = switch (event.*) {
                         .computer_checkpoint => self.takePendingCut(c, &cut_buf) orelse

@@ -226,7 +226,7 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
         },
     };
     sys.close(started.fd);
-    const ended = (if (silent) null else io.proc.waitUntil(started.pid, deadline)) orelse {
+    const ended = (if (silent) null else remote.waitUntil(started.pid, deadline)) orelse {
         remote.reap(started.pid);
         return fail(world, switch (args.what) {
             .status => "the server stopped answering.",

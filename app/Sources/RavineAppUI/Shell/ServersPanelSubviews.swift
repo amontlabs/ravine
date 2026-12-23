@@ -65,15 +65,41 @@ enum OnboardingCopy {
         switch result.outcome {
         case .hashMismatch:
             CopyTemplate.fill(DesignCopy.Onboarding.failHashDetail, ["file": result.failedFile ?? "unknown", "host": hostName])
-        case .serviceStartFailed: "\(DesignCopy.Onboarding.failStartTitle)."
-        case .failed: result.detail.flatMap { detail in
-            // Some reasons are the script's own words, written to follow others.
-            let said = FleetStore.installFailureCopy(hostName: hostName, detail: detail).detail
-            guard let first = said.first, let last = said.last else { return nil }
-            return first.uppercased() + said.dropFirst() + (last == "." ? "" : ".")
-        }
+        case .failed where result.reason == nil && result.detail == nil: nil
+        case .serviceStartFailed where result.reason == nil && result.detail == nil: "\(DesignCopy.Onboarding.failStartTitle)."
+        case .failed, .serviceStartFailed: FleetStore.installFailureCopy(hostName: hostName, result: result).detail
         case .ok, .unreachable: nil
         }
+    }
+
+    /// What an install changes on a server whose engine has another data folder; nil for any other.
+    static func otherDataFolder(_ check: ServerCheckResult, hostName: String) -> String? {
+        guard !check.servesDataDir else { return nil }
+        return "The engine on \(hostName) uses another data folder. After this it uses \(check.dataDir), "
+            + "and the computers of the other folder stay on disk but are not listed."
+    }
+
+    /// What a refused uninstall is said with: the server's sentence tells what to do about it.
+    static func uninstallFailure(_ result: ServerUninstallResult, hostName: String) -> String {
+        let failed = "Uninstall failed on \(hostName)."
+        guard let detail = result.detail, let first = detail.first else { return failed }
+        let said = (first.uppercased() + detail.dropFirst()).replacingOccurrences(of: "this server", with: hostName)
+        return "\(failed) \(said)\(said.hasSuffix(".") ? "" : ".")"
+    }
+
+    /// The head of a plan that waits for a change on the server: what is missing, and the command when
+    /// one does all of it. Without one, nobody is told to run something as root.
+    static func rootStep(_ check: ServerCheckResult, hostName: String, version: String) -> (title: String, lines: [String], command: String?) {
+        let need = ServerNeed(check, version: version, hasServerFiles: true)
+        let missing = [need?.missing].compactMap { $0 }.filter { !$0.isEmpty }
+        guard let command = need?.command else {
+            return (
+                CopyTemplate.fill(DesignCopy.Onboarding.changeStepTitle, ["host": hostName]),
+                missing + [DesignCopy.Onboarding.changeStepThen], nil)
+        }
+        return (
+            CopyTemplate.fill(DesignCopy.Onboarding.rootStepTitle, ["host": hostName]),
+            missing + [CopyTemplate.fill(DesignCopy.Onboarding.rootStepWhy, ["host": hostName])], command)
     }
 
     static func updateFailedNote(
@@ -888,7 +914,7 @@ struct ServerDetailView: View {
                     }
                 case .failed:
                     if removeAsk == hostName {
-                        removeError = "Uninstall failed on \(hostName)."
+                        removeError = OnboardingCopy.uninstallFailure(result, hostName: hostName)
                     }
                 }
             } catch let error as RavineError {
@@ -930,7 +956,7 @@ struct AddServerView: View {
         case .target: 0
         case .checking, .planReady, .planRoot, .planInstalled, .versionMismatch, .serverNewer,
              .unsupportedPlatform, .leftAsIs, .unreachable: 1
-        case .sending, .failHash, .failStart, .failInstall: 2
+        case .sending, .failHash, .failStart, .failInstall, .installUnknown: 2
         case .live: 3
         }
     }
@@ -1107,14 +1133,10 @@ struct AddServerView: View {
             }
 
         case .planRoot(let check):
-            planHead(
-                tone: .amber,
-                title: CopyTemplate.fill(DesignCopy.Onboarding.rootStepTitle, ["host": resolvedName]),
-                lines: [
-                    CopyTemplate.fill(DesignCopy.Onboarding.rootStepWhy, ["host": resolvedName])
-                ])
-            if let cmd = check.rootCommand, !cmd.isEmpty {
-                OnboardingCmdBox(command: cmd, wrap: true)
+            let step = OnboardingCopy.rootStep(check, hostName: resolvedName, version: fleet.localVersion)
+            planHead(tone: .amber, title: step.title, lines: step.lines)
+            if let command = step.command {
+                OnboardingCmdBox(command: command, wrap: true)
             }
             checkedDisclosure(check: check, highlightFailures: true)
 
@@ -1135,8 +1157,9 @@ struct AddServerView: View {
                 lines: [
                     CopyTemplate.fill(
                         DesignCopy.Onboarding.planOtherVersionDetail,
-                        ["host": resolvedName, "localVersion": fleet.localVersion])
-                ])
+                        ["host": resolvedName, "localVersion": fleet.localVersion]),
+                    OnboardingCopy.otherDataFolder(check, hostName: resolvedName),
+                ].compactMap { $0 })
 
         case .serverNewer(let check):
             let remoteVer = check.installedVersion ?? "?"
@@ -1184,11 +1207,12 @@ struct AddServerView: View {
                         ["file": file, "host": resolvedName])
                 ])
 
-        case .failStart(let journalCmd):
+        case .failStart(let journalCmd, let said):
             planHead(
                 tone: .bad,
                 title: CopyTemplate.fill(DesignCopy.Onboarding.failStartTitle, ["host": resolvedName]),
                 lines: [
+                    said,
                     CopyTemplate.fill(DesignCopy.Onboarding.failStartDetail, ["host": resolvedName]),
                     journalCmd.isEmpty ? fleet.addServerError : nil,
                 ].compactMap { $0 })
@@ -1196,7 +1220,7 @@ struct AddServerView: View {
                 OnboardingCmdBox(command: journalCmd, wrap: true)
             }
 
-        case .leftAsIs(let title, let detail):
+        case .leftAsIs(let title, let detail), .installUnknown(let title, let detail):
             planHead(tone: .amber, title: title, lines: detail.isEmpty ? [] : [detail])
 
         case .failInstall(let title, let detail):
@@ -1262,7 +1286,7 @@ struct AddServerView: View {
                 id: RavineAccessibilityID.panelHostsInstallAndAdd
             ) { startInstall(check: check) }
 
-        case .planRoot, .unreachable, .failStart, .failInstall:
+        case .planRoot, .unreachable, .failStart, .failInstall, .installUnknown:
             planFooter(
                 title: DesignCopy.Onboarding.checkAgain,
                 id: RavineAccessibilityID.panelHostsCheckAgain

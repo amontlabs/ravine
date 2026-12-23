@@ -37,6 +37,8 @@ const token_forms = @import("scrub_tokens.zig");
 const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
 
+/// The most databases, logs and journals of a disk that are read as SQLite reads them.
+pub const databases_max = @import("scrub_groups.zig").aside_max;
 pub const prefix_max = token_forms.prefix_max;
 /// The most journal extents followed.
 const journal_extents_max = 64;
@@ -477,6 +479,7 @@ const testing = std.testing;
 
 test {
     _ = @import("scrub_fuzz_test.zig");
+    _ = @import("scrub_groups.zig");
     _ = @import("scrub_links_test.zig");
     _ = @import("scrub_names_test.zig");
     _ = @import("scrub_pem_test.zig");

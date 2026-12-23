@@ -2641,10 +2641,10 @@ pub const HelperDriver = struct {
             defer store.deinit();
             var line: [storage.fork.log_line_max]u8 = undefined;
             var why: std.Io.Writer = .fixed(&line);
-            storage.fork.make(&store, .{ .checkpoint = checkpoint_id }, fork, &scrub_tokens, &why) catch |err| {
-                helper_daemon.logLine(src, why.buffered());
-                return storageFailure(err);
-            };
+            const result = storage.fork.make(&store, .{ .checkpoint = checkpoint_id }, fork, &scrub_tokens, &why);
+            // One that is made has lines too: a key that was cut may be left in it.
+            helper_daemon.logLine(src, why.buffered());
+            result catch |err| return storageFailure(err);
         }
         var raw_tok: [8]u8 = undefined;
         sys.randomBytes(&raw_tok) catch return failed;

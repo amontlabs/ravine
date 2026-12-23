@@ -68,13 +68,15 @@ enum ImportWording {
         }
     }
 
-    /// What else the reader must not miss: a folder Git ignores that was sent, Git repositories sent
+    /// What else the reader must not miss: a folder Git ignores that was sent, a folder above it that
+    /// could not be opened, Git repositories sent
     /// with their whole history, credentials taken out of copied Git configs, SSH remotes rewritten or
     /// kept, and a try that was cut.
     static func notes(_ report: ImportReport) -> [Chip] {
         typealias C = DesignCopy.Imports
         var notes: [Chip] = []
         if report.ignoredFolder { notes.append(Chip(text: C.ignoredFolder, help: C.ignoredFolderWhy)) }
+        if let words = report.words { notes.append(Chip(text: C.folderNotOpened, help: words, warn: true)) }
         guard let s = report.summary else { return notes }
         if s.repositories > 0 {
             notes.append(Chip(text: filled(s.repositories == 1 ? C.gitOne : C.gitMany, s.repositories), help: C.gitWhy))
@@ -104,6 +106,10 @@ enum ImportWording {
     static func dest(_ spec: ImportSpec) -> String { DesignCopy.Imports.home + spec.dest }
 
     /// Why nothing was placed, or that it is not known, in one sentence naming the place.
+    static func failure(_ report: ImportReport, home: String = NSHomeDirectory()) -> String? {
+        failure(report.outcome, spec: report.spec, home: home).map { said in report.words.map { "\(said) \($0)" } ?? said }
+    }
+
     static func failure(_ outcome: ImportReport.Outcome, spec: ImportSpec, home: String = NSHomeDirectory()) -> String? {
         typealias C = DesignCopy.Imports
         let template: String
@@ -432,7 +438,7 @@ struct ImportResultLine: View {
 
     @ViewBuilder
     private func ended(_ report: ImportReport) -> some View {
-        if let failure = ImportWording.failure(report.outcome, spec: report.spec) {
+        if let failure = ImportWording.failure(report) {
             if case .unknown = report.outcome {
                 Text(verbatim: "?")
                     .font(.ravineMono(.small, weight: .semibold))

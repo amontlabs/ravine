@@ -871,7 +871,13 @@ pub const Way = enum {
 };
 
 const HandoffKind = enum { tcp, tcp_denied, udp, icmp };
-const Handoff = struct { kind: HandoffKind, address: net.Address };
+/// `from_port`: the computer's port. `isn`: the sequence number the connection's first packet
+/// began with, when the network stack gives it.
+const Handoff = struct { kind: HandoffKind, address: net.Address, from_port: u16, isn: ?u32 = null };
+
+/// What the network stack adds after a handoff's addresses: the connection's first sequence number,
+/// four bytes, of a type the PROXY protocol leaves to its users.
+const tlv_isn = 0xe1;
 
 fn readExact(s: *net.Stream, buf: []u8, deadline: i64) bool {
     var got: usize = 0;
@@ -891,6 +897,21 @@ fn handoffAddress(fam: u8, body: []const u8) ?net.Address {
     };
 }
 
+/// The first sequence number in `more`, what stands after a handoff's addresses: values each with
+/// its type and its length. One of a type not known here is passed over, and one cut short ends
+/// them: the connection is served all the same, and its line names no number.
+fn isnIn(more: []const u8) ?u32 {
+    var rest = more;
+    while (rest.len >= 3) {
+        const len = std.mem.readInt(u16, rest[1..3], .big);
+        if (len > rest.len - 3) return null;
+        const value = rest[3..][0..len];
+        if (rest[0] == tlv_isn and len == 4) return std.mem.readInt(u32, value[0..4], .big);
+        rest = rest[3 + len ..];
+    }
+    return null;
+}
+
 /// Reads the PROXY protocol header the network stack puts before a connection it hands over,
 /// and returns the address and protocol kind the computer asked for, bounded by one monotonic deadline.
 fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
@@ -903,7 +924,11 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
     const len = std.mem.readInt(u16, head[14..16], .big);
     var body: [216]u8 = undefined;
     if (len > body.len or !readExact(&s, body[0..len], deadline)) return null;
-    const address = handoffAddress(head[13] & 0xf0, body[0..len]) orelse return null;
+    const fam = head[13] & 0xf0;
+    const address = handoffAddress(fam, body[0..len]) orelse return null;
+    // The two addresses, then the two ports.
+    const addresses: usize = if (fam == 0x10) 8 else 32;
+    const from_port = std.mem.readInt(u16, body[addresses..][0..2], .big);
     const proto = head[13] & 0x0f;
     const kind: HandoffKind = if (head[12] == 0x20)
         (if (proto == 0x01) .tcp_denied else return null)
@@ -913,7 +938,7 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
         0x00 => .icmp,
         else => return null,
     };
-    return .{ .kind = kind, .address = address };
+    return .{ .kind = kind, .address = address, .from_port = from_port, .isn = isnIn(body[addresses + 4 .. len]) };
 }
 
 /// Reads what a socket holds and leaves it there. Bytes left unread keep the socket readable, so
@@ -988,6 +1013,8 @@ pub fn serve(shared: *Shared, fd: net.Fd, way: Way) void {
 pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
     var name_buf: [256]u8 = undefined;
     var asked: ?net.Address = null;
+    var from_port: u16 = 0;
+    var isn: ?u32 = null;
     var named: ?[]const u8 = null;
     var port: u16 = 443;
     switch (way) {
@@ -997,7 +1024,11 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
                 return;
             };
             switch (h.kind) {
-                .tcp => asked = h.address,
+                .tcp => {
+                    asked = h.address;
+                    from_port = h.from_port;
+                    isn = h.isn;
+                },
                 .tcp_denied, .udp, .icmp => {
                     var addr_buf: [64]u8 = undefined;
                     const id = shared.next_id.fetchAdd(1, .monotonic);
@@ -1019,7 +1050,7 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
         },
     }
     if (asked) |a| port = a.port;
-    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd, .cancel = cancel }, .asked = asked, .named = named, .port = port, .cancel = cancel };
+    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd, .cancel = cancel }, .asked = asked, .from_port = from_port, .isn = isn, .named = named, .port = port, .cancel = cancel };
     conn.run();
     conn.leave();
 }
@@ -1149,6 +1180,10 @@ const Connection = struct {
     /// Ends every wait of the connection when readable (`serveOr`); -1 for none.
     cancel: net.Fd = -1,
     asked: ?net.Address,
+    /// The computer's own port, and the sequence number its first packet began with, when the network
+    /// stack gave them: with `asked`, they name the connection as a report of the kernel's does.
+    from_port: u16 = 0,
+    isn: ?u32 = null,
     named: ?[]const u8,
     /// The port the computer asked for, by the network stack or by `CONNECT`: the port reached.
     port: u16,
@@ -1178,6 +1213,18 @@ const Connection = struct {
     fn dialedText(self: *const Connection, buf: *[64]u8) []const u8 {
         const a = self.dialed orelse return "";
         return a.written(buf);
+    }
+
+    /// What names the connection among the computer's own, as the fields that end its line: the address
+    /// it asked for, which is not the one reached when that was a placeholder, its port, and its first
+    /// sequence number. Empty for one the network stack did not hand over.
+    fn keyFields(self: *const Connection, buf: *[128]u8) []const u8 {
+        const asked = self.asked orelse return "";
+        var addr_buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(buf);
+        w.print(",\"asked\":\"{s}\",\"sport\":{d}", .{ asked.written(&addr_buf), self.from_port }) catch return "";
+        if (self.isn) |isn| w.print(",\"isn\":{d}", .{isn}) catch return "";
+        return w.buffered();
     }
 
     /// What the registry hands a connection it lets through: the policy it was decided by.
@@ -1527,9 +1574,11 @@ const Connection = struct {
         const client_conn = self.client.conn orelse return;
         var esc_buf: [300]u8 = undefined;
         var addr_buf: [64]u8 = undefined;
-        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
+        var key_buf: [128]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"{s}", .{
             self.id,                                     rec.esc(&esc_buf, self.host),               self.dialedText(&addr_buf),              self.ech,
             std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)), std.mem.span(tls.stls_cipher(up_conn)),
+            self.keyFields(&key_buf),
         });
     }
 
@@ -1732,8 +1781,10 @@ const Connection = struct {
         var esc_buf: [300]u8 = undefined;
         tunnel(&self.client, &self.upstream, self.hello_buf[0..self.hello_taken], self.shared.timeouts.idle_ms);
         var addr_buf: [64]u8 = undefined;
-        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
-            self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
+        var key_buf: [128]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}{s}", .{
+            self.id,                  rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
+            self.keyFields(&key_buf),
         });
         self.endClient(false);
         self.endUpstream(false);
@@ -1914,7 +1965,7 @@ const Flow = struct {
     }
 
     fn wrote(w: *Flow, n: usize) void {
-        if (w.frames) |f| f.wrote(n, w.tap) else w.start += n;
+        if (w.frames) |f| f.wrote(n) else w.start += n;
     }
 
     /// Reads, or writes what is held, as far as the sockets let it without waiting, one piece at
@@ -1925,6 +1976,7 @@ const Flow = struct {
         while (true) {
             const held = w.pending();
             if (held.len > 0) {
+                if (w.frames) |f| if (w.tap) |t| f.tell(t);
                 switch (w.to.tryWrite(held) catch return w.lose(.to, moved)) {
                     .moved => |n| {
                         w.wrote(n);
@@ -2109,6 +2161,8 @@ const HostFrames = struct {
     raw: ?redact.Detector = null,
     /// When the bytes being read came.
     now: i64 = 0,
+    /// How many bytes of `outgoing` the reading map was handed.
+    told: usize = 0,
 
     const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || decode.Error || error{ OutOfMemory, ValueInCompressedFrame };
 
@@ -2314,11 +2368,19 @@ const HostFrames = struct {
         return if (f.r) |r| r.ready() else f.out.items[f.out_sent..f.out_ready];
     }
 
-    /// The first `n` bytes of `outgoing` were sent. `tap` is handed them: a reply's reading map reads
-    /// its messages as the program receives them, every value of a secret in them replaced
-    /// (`reading-maps-and-provider-extensions`).
-    fn wrote(f: *HostFrames, n: usize, tap: ?*Tap) void {
-        if (tap) |t| t.bytes(f.outgoing()[0..n]);
+    /// Hands `tap` what of `outgoing` it was not handed yet, before any of it is sent: a reply's
+    /// reading map reads its messages as the program receives them, every value of a secret in them
+    /// replaced (`reading-maps-and-provider-extensions`), and the record has a tool call before the
+    /// program can act on it.
+    fn tell(f: *HostFrames, tap: *Tap) void {
+        const out = f.outgoing();
+        if (f.told < out.len) tap.bytes(out[f.told..]);
+        f.told = out.len;
+    }
+
+    /// The first `n` bytes of `outgoing` were sent.
+    fn wrote(f: *HostFrames, n: usize) void {
+        f.told -|= n;
         if (f.r) |r| {
             r.consume(n);
             return f.giveBack(r);
@@ -7715,6 +7777,87 @@ test "B4: open mode passes non-TLS TCP connections unread while limited mode ref
     try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"no-tls-hello\"") != null);
 }
 
+/// `proxyHeader`, with `more` after the addresses, as the network stack adds what else it knows.
+fn proxyHeaderWith(buf: []u8, dst: net.Address, more: []const u8) []const u8 {
+    const head = proxyHeader(dst);
+    @memcpy(buf[0..head.len], &head);
+    @memcpy(buf[head.len..][0..more.len], more);
+    std.mem.writeInt(u16, buf[14..16], @intCast(12 + more.len), .big);
+    return buf[0 .. head.len + more.len];
+}
+
+test "a connection's line says the address it asked for, its port there and the number it began with" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "key");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+
+    const asked = net.Address.loopback(host.port);
+    // One of a kind nobody knows stands before the number, and one without it says no number.
+    const unknown = "\x05\x00\x02ab";
+    for ([_]struct { more: []const u8, says: []const u8 }{
+        .{ .more = unknown ++ "\xe1\x00\x04\xfe\xdc\xba\x98", .says = "\"asked\":\"127.0.0.1:{d}\",\"sport\":50000,\"isn\":4275878552}" },
+        .{ .more = unknown, .says = "\"asked\":\"127.0.0.1:{d}\",\"sport\":50000}" },
+    }, 1..) |case, n| {
+        const fd = try connectUnix(path);
+        defer net.close(fd);
+        const p: Peer = .{ .fd = fd };
+        var head: [64]u8 = undefined;
+        try p.write(proxyHeaderWith(&head, asked, case.more));
+        try p.write("GET /plain HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        var buf: [4096]u8 = undefined;
+        while (try p.readSome(&buf) != 0) {}
+        _ = c.shutdown(fd, c.SHUT.WR);
+        const ends = std.mem.find(u8, case.says, "{d}").?;
+        var want: [128]u8 = undefined;
+        try waitRecorded(h, try std.fmt.bufPrint(&want, "{s}{d}{s}", .{ case.says[0..ends], host.port, case.says[ends + 3 ..] }));
+        try testing.expectEqual(@as(u32, @intCast(n)), host.served.load(.acquire));
+    }
+}
+
+test "what the network stack adds to a handoff gives the number, or none, and never ends the connection" {
+    const number = "\xe1\x00\x04\x00\x00\x00\x07";
+    for ([_]struct { []const u8, ?u32 }{
+        .{ "", null },
+        .{ number, 7 },
+        .{ "\x04\x00\x00" ++ number, 7 },
+        // Of another length, cut short, or after one that is: no number.
+        .{ "\xe1\x00\x03abc", null },
+        .{ number[0..6], null },
+        .{ "\xe1", null },
+        .{ "\x05\xff\xffab" ++ number, null },
+    }) |case| for ([_]bool{ false, true }) |six| {
+        var pair: [2]net.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+        defer for (pair) |fd| net.close(fd);
+        var buf: [96]u8 = undefined;
+        const head = if (six) six_head: {
+            const four = proxyHeader(net.Address.loopback(443));
+            @memcpy(buf[0..16], four[0..16]);
+            buf[13] = 0x21;
+            std.mem.writeInt(u16, buf[14..16], @intCast(36 + case[0].len), .big);
+            @memset(buf[16..48], 0x20);
+            @memcpy(buf[48..52], four[24..28]);
+            @memcpy(buf[52..][0..case[0].len], case[0]);
+            break :six_head buf[0 .. 52 + case[0].len];
+        } else proxyHeaderWith(&buf, net.Address.loopback(443), case[0]);
+        try (Peer{ .fd = pair[1] }).write(head);
+        const got = readHandoff(pair[0], -1, 1000) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(case[1], got.isn);
+        try testing.expectEqual(@as(u16, 50000), got.from_port);
+        try testing.expectEqual(@as(u16, 443), got.address.port);
+    };
+}
+
 test "B4: UDP and ICMP handoff notifications record denied-attempt facts" {
     const h = try Harness.create(
         \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
@@ -8414,7 +8557,7 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
                         w.err = e;
                         return;
                     };
-                    w.frames.wrote(ready.len, null);
+                    w.frames.wrote(ready.len);
                 }
                 w.frames.finish() catch |e| {
                     w.err = e;
@@ -8860,7 +9003,7 @@ fn heldCuts(red: *redact.Redactor, set: *const match.Set, kind: CutKind, texts: 
                 _ = frames.letGo(now + after);
                 const n = frames.outgoing().len;
                 try out.append(gpa, n);
-                frames.wrote(n, null);
+                frames.wrote(n);
             }
             now += redact.end_wait_ms;
         }
@@ -8976,7 +9119,7 @@ test "the start of a value waits at the end of a message or an event for what co
             try frames.feed(wire.items, 1000);
             _ = frames.letGo(1000 + if (i == 0) apart else redact.end_wait_ms);
             try got.appendSlice(gpa, frames.outgoing()[0..]);
-            frames.wrote(frames.outgoing().len, null);
+            frames.wrote(frames.outgoing().len);
         }
         const let_go: usize = if (apart < redact.end_wait_ms or n > 11) 0 else n;
         // Two heads of two bytes each, and the value in the two messages.
@@ -8994,7 +9137,7 @@ fn takeOutgoing(frames: *HostFrames, got: *std.ArrayList(u8)) !void {
     while (frames.outgoing().len > 0) {
         const out = frames.outgoing();
         try got.appendSlice(testing.allocator, out);
-        frames.wrote(out.len, null);
+        frames.wrote(out.len);
     }
 }
 
@@ -10047,6 +10190,90 @@ test "a WebSocket's messages are each read apart, whatever came between them cou
     // Frames that break the format stop the reading, which is said once.
     for (0..5) |_| tap.bytes("\xf3\x00");
     try testing.expectEqual(@as(u64, 2), tap.unread);
+}
+
+test "what a host says over a WebSocket is read for the record before the program can act on it, in as many pieces as it goes" {
+    const gpa = testing.allocator;
+    // Reads a reply's text, and looks whether the program has any of what it is told.
+    const Early = struct {
+        program: net.Fd,
+        text: std.ArrayList(u8) = .empty,
+        late: usize = 0,
+
+        fn plain(ptr: *anyopaque, bytes: []const u8) void {
+            const e: *@This() = @ptrCast(@alignCast(ptr));
+            var pfd = [1]c.pollfd{.{ .fd = e.program, .events = c.POLL.IN, .revents = 0 }};
+            if (c.poll(&pfd, 1, 0) > 0) e.late += 1;
+            e.text.appendSlice(testing.allocator, bytes) catch return;
+        }
+        fn endDocument(_: *anyopaque) void {}
+        fn finishRequest(_: *anyopaque) model.Unreadable!model.RequestRead {
+            return error.Unreadable;
+        }
+        fn finishReply(_: *anyopaque) model.ReplyRead {
+            return .{ .documents = 0, .unread = 0, .lone_halves = 0 };
+        }
+        fn release(_: *anyopaque) void {}
+        const vtable: model.Reader.VTable = .{ .plain = plain, .endDocument = endDocument, .finishRequest = finishRequest, .finishReply = finishReply, .release = release };
+    };
+    var host: [2]net.Fd = undefined;
+    var program: [2]net.Fd = undefined;
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &host));
+    defer for (host) |fd| net.close(fd);
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &program));
+    defer for (program) |fd| net.close(fd);
+    try net.setNonBlocking(host[0]);
+    try net.setNonBlocking(program[0]);
+    var from: net.Stream = .{ .fd = host[0] };
+    var to: net.Stream = .{ .fd = program[0] };
+    var early: Early = .{ .program = program[1] };
+    defer early.text.deinit(gpa);
+    var body: model.MaybeReader = .{ .reader = .{ .ptr = &early, .vtable = &Early.vtable } };
+    var scratch: [4096]u8 = undefined;
+    var tap: Tap = .{ .body = &body, .scratch = &scratch };
+    defer tap.deinit();
+    var frames: HostFrames = .{ .r = null, .set = null, .gpa = gpa };
+    defer frames.deinit();
+    const buf = try gpa.alloc(u8, read_max);
+    defer gpa.free(buf);
+    var down: Flow = .{ .from = &from, .to = &to, .buf = buf, .tap = &tap, .frames = &frames };
+
+    // One message, then one larger than the program's socket holds at once.
+    var said: std.ArrayList(u8) = .empty;
+    defer said.deinit(gpa);
+    const large = try gpa.alloc(u8, 12 * 1024);
+    defer gpa.free(large);
+    @memset(large, 'x');
+    // The host's end takes either whole.
+    for ([_]net.Fd{ host[1], host[0], program[0], program[1] }, [_]c_int{ 64 * 1024, 64 * 1024, 4096, 4096 }) |fd, size| {
+        for ([_]c_int{ c.SO.SNDBUF, c.SO.RCVBUF }) |which| try testing.expectEqual(@as(c_int, 0), c.setsockopt(fd, c.SOL.SOCKET, @intCast(which), &size, @sizeOf(c_int)));
+    }
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    for ([_][]const u8{ "{\"tool\":\"rm\"}", large }) |text| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        try ws.writeFrame(&wire, gpa, .text, true, false, null, text);
+        try said.appendSlice(gpa, text);
+        const peer: Peer = .{ .fd = host[1] };
+        try peer.write(wire.items);
+        const until = got.items.len + wire.items.len;
+        var steps: usize = 0;
+        while (got.items.len < until) : (steps += 1) {
+            try testing.expect(steps < 1000);
+            _ = try down.step(false);
+            // The program reads what it has before the next step.
+            var piece: [32 * 1024]u8 = undefined;
+            while (got.items.len < until) {
+                const n = c.recv(program[1], &piece, piece.len, c.MSG.DONTWAIT);
+                if (n <= 0) break;
+                try got.appendSlice(gpa, piece[0..@intCast(n)]);
+            }
+        }
+        // All of it, once, and none after the program had it.
+        try testing.expectEqualStrings(said.items, early.text.items);
+        try testing.expectEqual(@as(usize, 0), early.late);
+    }
 }
 
 test "a host whose whole reply came before the upload ended still gets the rest of the upload" {

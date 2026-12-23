@@ -52,10 +52,12 @@ pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
 /// cut inside its prefix: the prefix's own end, and enough characters after it to make a token.
 pub fn restAt(bytes: []const u8, at: usize, tokens: []const []const u8) bool {
     if (at >= bytes.len or !tokenChar(bytes[at])) return false;
-    for (tokens) |t| for (1..t.len) |cut| {
-        if (!std.mem.startsWith(u8, bytes[at..], t[cut..])) continue;
-        if (runEnd(bytes, at, token_span_max) - at + cut >= token_min) return true;
-    };
+    // With fewer characters gone than this, what follows is too short for a token.
+    const least = @max(1, token_min -| (runEnd(bytes, at, token_span_max) - at));
+    for (tokens) |t| {
+        if (least >= t.len) continue;
+        for (least..t.len) |cut| if (std.mem.startsWith(u8, bytes[at..], t[cut..])) return true;
+    }
     return false;
 }
 

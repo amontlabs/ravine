@@ -400,10 +400,15 @@ fn writeRecordLineSchema(jw: *Stringify) Error!void {
 fn writeOpinionLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
     try kv(jw, "type", "object");
-    try kv(jw, "description", "One opinion written by the matcher in opinions.jsonl, stored apart from the record. An opinion is never a fact.");
+    try kv(jw, "description", "One opinion written by the matcher in opinions.jsonl, stored apart from the record. An opinion is never a fact. It is about one line of the record: a fact's is line fact_line of count fact_count of fact_source, and a report's is line report_n of count report_count of report_source. An opinion that lacks one of the three, or whose number is 0, names no line of the record.");
     try jw.objectField("properties");
     try jw.beginObject();
-    inline for (.{ .{ "classifier", "string" }, .{ "version", "integer" }, .{ "process", "integer" } }) |f| {
+    inline for (.{
+        .{ "classifier", "string" },    .{ "version", "integer" },   .{ "process", "integer" },
+        .{ "fact_index", "integer" },   .{ "fact_line", "integer" }, .{ "fact_count", "integer" },
+        .{ "fact_source", "string" },   .{ "target", "string" },     .{ "report_index", "integer" },
+        .{ "report_count", "integer" }, .{ "report_n", "integer" },  .{ "report_source", "string" },
+    }) |f| {
         try jw.objectField(f[0]);
         try typeOnly(jw, f[1]);
     }

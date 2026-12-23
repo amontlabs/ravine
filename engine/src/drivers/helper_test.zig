@@ -1802,20 +1802,29 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));
-            // A disk the scrub refuses makes no fork, and the computer's log says why.
-            {
-                var disk_buf: sys.PathBuf = undefined;
-                const disk = try sys.open(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}), .write_existing);
-                defer sys.close(disk);
-                try sys.writeAll(disk, &@as([4096]u8, @splat('X')));
-            }
+            // A fork that is made of a disk where a private key was cut: the computer's log says so.
+            var disk_buf: sys.PathBuf = undefined;
+            const disk = try sys.open(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}), .write_existing);
+            defer sys.close(disk);
+            const image = storage.image;
+            const cut = try testing.allocator.dupe(u8, &base_disk_template);
+            defer testing.allocator.free(cut);
+            const line = "TUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUtDTUlJRXBRSUJBQUt0\n";
+            try image.makeFile(cut, 13, 30, image.root_block, "key.txt", "-----BEGIN RSA PRIVATE KEY-----\n" ++ line ++ line);
+            try sys.pwriteAll(disk, cut, 0);
             try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(9), .label = null, .trigger = .asked } }));
-            try b.world.computer(4, "refused", .setting_up, .open, 0);
-            try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(9), .fork = cid(4), .name = try api.ComputerName.init("refused") } }));
+            try b.world.computer(4, "cut", .setting_up, .open, 0);
+            try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(9), .fork = cid(4), .name = try api.ComputerName.init("cut") } }));
+            // A disk the scrub refuses makes no fork, and the log says why.
+            try sys.pwriteAll(disk, &@as([4096]u8, @splat('X')), 0);
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(10), .label = null, .trigger = .asked } }));
+            try b.world.computer(5, "refused", .setting_up, .open, 0);
+            try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(10), .fork = cid(5), .name = try api.ComputerName.init("refused") } }));
             var log_buf: sys.PathBuf = undefined;
             const said = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
             defer testing.allocator.free(said);
-            try testing.expect(holds(said, "fork 4 was not made: removing the logins: reading the filesystem's layout: NotExt4\n"));
+            try testing.expect(holds(said, "fork 5 was not made: removing the logins: reading the filesystem's layout: NotExt4\n"));
+            try testing.expect(holds(said, "fork 4: a private key with one end missing was in inode 13: "));
             try testing.expect(holds(text, "\nHost main\n"));
         }
 

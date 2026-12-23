@@ -1,5 +1,6 @@
 //! The client of the engine (`engine-client`), in Zig: the app links it through its C interface
-//! and the `ravine` command uses it as it is. It speaks protocol 2 on the engine's socket.
+//! and the `ravine` command uses it as it is. It speaks the protocol of `protocol/api.zig` on the
+//! engine's socket.
 //!
 //! A mutating call carries its session and the next number. When the connection drops before the
 //! reply, the client connects again and sends the same call with the same number: the engine,
@@ -37,8 +38,8 @@ fn mapDecodeError(err: api.DecodeError) error{ProtocolViolation} {
     };
 }
 
-/// Reads a message's body, as `kind` expects. A body that does not read is one protocol 2
-/// does not allow.
+/// Reads a message's body, as `kind` expects. A body that does not read is one the protocol does
+/// not allow.
 fn decode(comptime kind: api.Kind, msg: *const socket.Message, out: *api.Body(kind)) error{ProtocolViolation}!void {
     socket.decodeBody(kind, msg, out) catch |err| return mapDecodeError(err);
 }
@@ -66,7 +67,7 @@ pub const Error = error{
     EngineUnreachable,
     /// The engine speaks no version this client speaks.
     VersionUnsupported,
-    /// The engine sent something protocol 2 does not allow.
+    /// The engine sent something the protocol does not allow.
     ProtocolViolation,
     /// The call was sent and may or may not have been carried out: the connection dropped every
     /// time before its reply came, or the engine, when the call was sent again after a drop, had

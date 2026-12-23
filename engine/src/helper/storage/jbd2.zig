@@ -110,24 +110,24 @@ pub const Super = struct {
         return if (self.is64) 8 else 4;
     }
 
-    /// The position of the block after what `b`, at `pos`, stands before: a descriptor's copies, or
-    /// nothing for a revoke block. Null when `b` is neither.
-    pub fn after(self: *const Super, b: *const Block, pos: u32) ?u32 {
+    /// How many positions `b` takes: itself, and the copies after it when it is a descriptor. The next
+    /// block of its transaction lies after them. Null when `b` is neither that nor a revoke block.
+    pub fn takes(self: *const Super, b: *const Block) ?u32 {
         switch (be32(b, 4)) {
-            block_revoke => return self.next(pos),
+            block_revoke => return 1,
             block_descriptor => {},
             else => return null,
         }
         const tail: usize = if (self.checksummed()) 4 else 0;
-        var at = self.next(pos);
+        var n: u32 = 1;
         var o: usize = 12;
         while (o + self.tagBytes() <= block_size - tail) {
             const flags = if (self.csum_v3) be32(b, o + 4) else std.mem.readInt(u16, b[o + 6 ..][0..2], .big);
             o += self.tagBytes() + @as(usize, if (flags & flag_same_uuid == 0) 16 else 0);
-            at = self.next(at);
+            n += 1;
             if (flags & flag_last != 0) break;
         }
-        return at;
+        return n;
     }
 
     /// The checksum at the end of a descriptor or a revoke block, taken with its field zero.

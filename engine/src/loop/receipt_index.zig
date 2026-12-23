@@ -2,9 +2,8 @@
 //! `receipts.*` and `network.list_hosts` without reading the whole record for each read
 //! (`mvp-api`): the checkpoints its record shows taken, where each one's line is, where its first
 //! `computer_added` line is, the time of its first line, and the hosts its boundary's
-//! `host_reached` facts name, seen and denied, and where its disk tap's marks and gaps are. Of a
-//! line's text it keeps only those hosts, which
-//! reached the record through the secret vault's filter: a secret's value in one was replaced
+//! `host_reached` facts name, seen and denied, and where the marks and gaps of its helper's
+//! sources are. Of a line's text it keeps only those hosts, which reached the record through the secret vault's filter: a secret's value in one was replaced
 //! before it was written. It is made the first time a read needs it, then brought up to the
 //! record's last line before each read: every line is read once, through the scope's checked
 //! reader (`recorder.Scope.walk`), and read as a receipt reads it (`receipts.parseLines`).
@@ -87,8 +86,7 @@ pub const Restored = struct { checkpoint: u64, at: u64 };
 pub const Index = struct {
     /// The index holds what lines 1 to `upto` say.
     upto: u64 = 0,
-    /// Those of them that were durable when they were read, lines 1 to `durable`: a scope that goes
-    /// back keeps them.
+    /// Lines 1 to `durable` were durable when they were read: a scope that goes back keeps them.
     durable: u64 = 0,
     /// The times the scope had gone back when it was read (`recorder.Scope.backs`): lines the index
     /// read after `durable` may since be others.
@@ -108,15 +106,19 @@ pub const Index = struct {
     /// The hosts the computer reached, and those the boundary refused it.
     seen: Hosts = .{},
     denied: Hosts = .{},
-    /// What the disk tap's marks and gaps say of where each checkpoint's file changes are.
-    disk: receipts.DiskTap = .{},
+    /// What the marks and gaps of the helper's sources say of where each checkpoint's lines are.
+    taps: receipts.tap.Taps = .init(false),
+    /// The same of lines 1 to `durable`, while the index holds lines after them: one line changes
+    /// what earlier ones said, so what it said is not taken back by itself.
+    durable_taps: ?receipts.tap.Taps = null,
 
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         self.taken.deinit(gpa);
         self.restored.deinit(gpa);
         self.seen.deinit(gpa);
         self.denied.deinit(gpa);
-        self.disk.deinit(gpa);
+        self.taps.deinit(gpa);
+        self.dropDurableTaps(gpa);
         self.* = .{};
     }
 
@@ -128,18 +130,39 @@ pub const Index = struct {
             self.keepTo(gpa, self.durable);
             self.backs = scope.backs;
         }
-        defer self.durable = @min(self.upto, scope.mark.next_seq - 1);
+        const flushed = scope.mark.next_seq - 1;
+        if (self.upto <= flushed) self.dropDurableTaps(gpa);
+        defer if (self.durable_taps == null) {
+            self.durable = self.upto;
+        };
         if (self.unreadable) return;
         const head = scope.head() orelse return;
         if (head.seq <= self.upto) return;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        var reader: Reader = .{ .gpa = gpa, .arena = &arena, .index = self };
+        var reader: Reader = .{ .gpa = gpa, .arena = &arena, .index = self, .last = @min(head.seq, flushed) };
+        if (self.upto < reader.last) try scope.walk(gpa, self.upto + 1, .{}, &reader, Reader.take);
+        if (self.unreadable or head.seq <= flushed) return;
+        if (self.durable_taps == null) {
+            self.durable_taps = try self.taps.clone(gpa);
+            self.durable = self.upto;
+        }
+        reader.last = head.seq;
         try scope.walk(gpa, self.upto + 1, .{}, &reader, Reader.take);
     }
 
-    /// Forgets what the lines after `last` say.
+    fn dropDurableTaps(self: *Index, gpa: std.mem.Allocator) void {
+        if (self.durable_taps) |*t| t.deinit(gpa);
+        self.durable_taps = null;
+    }
+
+    /// Forgets what the lines after `last`, the last durable one, say.
     fn keepTo(self: *Index, gpa: std.mem.Allocator, last: u64) void {
+        if (self.durable_taps) |t| {
+            self.taps.deinit(gpa);
+            self.taps = t;
+            self.durable_taps = null;
+        }
         while (self.taken.getLastOrNull()) |t| {
             if (t.at.seq <= last) break;
             self.taken.items.len -= 1;
@@ -171,6 +194,8 @@ const Reader = struct {
     gpa: std.mem.Allocator,
     arena: *std.heap.ArenaAllocator,
     index: *Index,
+    /// The last line to read.
+    last: u64,
 
     fn take(r: *Reader, line: *const recorder.Line) recorder.QueryError!bool {
         const index = r.index;
@@ -182,15 +207,13 @@ const Reader = struct {
         }
         const interesting = std.mem.eql(u8, line.kind_name, "computer_checkpoint") or
             (!line.is_report and std.mem.eql(u8, line.kind_name, "host_reached")) or
-            (!line.is_report and receipts.DiskTap.reads(line.kind_name)) or
+            receipts.tap.Taps.reads(line.kind_name, line.is_report) or
             (index.added == null and !line.is_report and std.mem.eql(u8, line.kind_name, "computer_added"));
         if (!interesting) {
-            if (!line.is_report and (std.mem.eql(u8, line.kind_name, "file_change") or std.mem.eql(u8, line.kind_name, "disk_gap"))) {
-                if (receipts.DiskTap.sinceOf(line.bytes)) |since| try index.disk.fact(r.gpa, line.at.seq, since);
-            }
+            if (receipts.tap.Tag.of(line.bytes)) |tag| try index.taps.fact(r.gpa, line.at.seq, tag);
             if (index.first_time_ns == null) index.first_time_ns = line.time_ns;
             index.upto = line.at.seq;
-            return true;
+            return line.at.seq < r.last;
         }
         _ = r.arena.reset(.retain_capacity);
         // Room for the line's checkpoint first: a line read is noted whole, or not at all.
@@ -208,39 +231,31 @@ const Reader = struct {
             return false;
         }
         const l = &lines[0];
-        // The disk tap takes it whole or not at all, and before the index lists the checkpoint: with
-        // no memory for the line, neither has it, and the next read takes it again.
-        try index.disk.take(r.gpa, l);
         // A checkpoint's line, or a computer's first, counts only from the engine: the same kind
         // from any other source takes no checkpoint, goes back to none, and adds no computer.
-        if (receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
-            const checkpoint = receipts.intField(l.object, "checkpoint").?;
-            if (takenMark(l)) {
-                const parent = if (l.object.get("parent")) |value| switch (value) {
-                    .null => null,
-                    .integer => |n| if (n > 0) @as(u64, @intCast(n)) else {
-                        index.unreadable = true;
-                        return false;
-                    },
-                    else => {
-                        index.unreadable = true;
-                        return false;
-                    },
-                } else if (index.taken.getLastOrNull()) |previous| previous.checkpoint else null;
-                const restored = index.restored.getLastOrNull();
-                index.taken.appendAssumeCapacity(.{
-                    .checkpoint = checkpoint,
-                    .time_ns = l.time_ns,
-                    .at = line.at,
-                    .parent = parent,
-                    .restored_at = if (restored) |last| (if (parent == last.checkpoint) last.at else 0) else 0,
-                    .has_cutoffs = receipts.Cutoffs.of(l).len > 0,
-                });
-            } else {
-                index.restored.appendAssumeCapacity(.{ .checkpoint = checkpoint, .at = line.at.seq });
-            }
-        }
-        if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
+        const is_checkpoint = receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint");
+        const taken: ?Taken = if (is_checkpoint and takenMark(l)) blk: {
+            const parent = if (l.object.get("parent")) |value| switch (value) {
+                .null => null,
+                .integer => |n| if (n > 0) @as(u64, @intCast(n)) else {
+                    index.unreadable = true;
+                    return false;
+                },
+                else => {
+                    index.unreadable = true;
+                    return false;
+                },
+            } else if (index.taken.getLastOrNull()) |previous| previous.checkpoint else null;
+            const restored = index.restored.getLastOrNull();
+            break :blk .{
+                .checkpoint = receipts.intField(l.object, "checkpoint").?,
+                .time_ns = l.time_ns,
+                .at = line.at,
+                .parent = parent,
+                .restored_at = if (restored) |last| (if (parent == last.checkpoint) last.at else 0) else 0,
+                .has_cutoffs = receipts.Cutoffs.of(l).len > 0,
+            };
+        } else null;
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
             var name_buf: std.ArrayList(u8) = .empty;
             if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
@@ -248,9 +263,18 @@ const Reader = struct {
                 try list.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null);
             }
         }
+        // The taps take a line whole or not at all, last of what may fail: a line the index does not
+        // count as read is not in them, and the next read takes it once.
+        try index.taps.take(r.gpa, l);
+        if (taken) |t| {
+            index.taken.appendAssumeCapacity(t);
+        } else if (is_checkpoint) {
+            index.restored.appendAssumeCapacity(.{ .checkpoint = receipts.intField(l.object, "checkpoint").?, .at = line.at.seq });
+        }
+        if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
         if (index.first_time_ns == null) index.first_time_ns = l.time_ns;
         index.upto = line.at.seq;
-        return true;
+        return line.at.seq < r.last;
     }
 };
 
@@ -312,6 +336,8 @@ test "a checkpoint whose line was taken back is listed once, where its line then
     try index.refresh(gpa, &scope);
     try std.testing.expectEqual(@as(usize, 1), index.taken.items.len);
     try std.testing.expectEqual(@as(u64, 3), index.taken.items[0].at.seq);
+    // A receipt leaves out its checkpoint's own line where it puts the others: that one, no other.
+    try std.testing.expectEqual(@as(u64, 3), index.taps.stretchOf(7).?.seq);
     try std.testing.expectEqual(@as(u64, 1), index.added.?.seq);
 }
 
@@ -364,7 +390,7 @@ test "a scope that went back is read on from its last durable line, not again fr
 test "an index of a scope that goes back holds what one made afresh does" {
     const gpa = std.testing.allocator;
     const at = 1_764_288_000_000_000_000;
-    const Case = struct { kind: []const u8, text: []const u8, engine: bool = true };
+    const Case = struct { kind: []const u8, text: []const u8, engine: bool = true, by: recorder.Source = .{ .outside_fact = .boundary } };
     // The hosts are named as text in some lines and as the list of their bytes in others.
     const cases = [_]Case{
         .{ .kind = "computer_added", .text = "computer_id=1" },
@@ -379,6 +405,14 @@ test "an index of a scope that goes back holds what one made afresh does" {
         .{ .kind = "host_reached", .text = "host=[98]", .engine = false },
         .{ .kind = "host_reached", .text = "host=\"b\";way=\"refused\"", .engine = false },
         .{ .kind = "host_reached", .text = "host=[98];denied=true", .engine = false },
+        .{ .kind = "operation_started", .text = "op=1;operation_kind=\"create_checkpoint\"" },
+        .{ .kind = "computer_state", .text = "state=\"running\"" },
+        .{ .kind = "computer_state", .text = "state=\"stopped\"" },
+        // A source of the helper's: its count, a mark, a change, and a gap.
+        .{ .kind = "mark", .text = "mark=\"count_open\";count={\"id\":9,\"source\":{\"outside\":\"disk_tap\"}};process=7;source_version=2", .engine = false, .by = .{ .outside_fact = .recorder } },
+        .{ .kind = "control", .text = "count={\"id\":9,\"n\":1};control=\"checkpoint_moment\";since=1", .engine = false, .by = .{ .outside_fact = .disk_tap } },
+        .{ .kind = "file_change", .text = "count={\"id\":9,\"n\":2};op=\"create\";path=\"/f\";since=1", .engine = false, .by = .{ .outside_fact = .disk_tap } },
+        .{ .kind = "gap", .text = "count={\"id\":9};first=3;missing=2", .engine = false, .by = .{ .outside_fact = .recorder } },
         // A number no checkpoint has: the record does not read past it.
         .{ .kind = "computer_checkpoint", .text = "checkpoint=4;taken=true;parent=0" },
     };
@@ -416,7 +450,7 @@ test "an index of a scope that goes back holds what one made afresh does" {
                 else => {
                     // The line that does not read is a rare one.
                     const c = cases[r.uintLessThan(usize, if (r.uintLessThan(u32, 8) == 0) cases.len else cases.len - 1)];
-                    const source: recorder.Source = if (c.engine) .{ .engine_event = .{ .seq = step + 1, .history = 1 } } else .{ .outside_fact = .boundary };
+                    const source: recorder.Source = if (c.engine) .{ .engine_event = .{ .seq = step + 1, .history = 1 } } else c.by;
                     try scope.append(at + @as(i64, @intCast(step)), c.kind, source, RawText{ .text = c.text });
                 },
             }
@@ -434,8 +468,17 @@ test "an index of a scope that goes back holds what one made afresh does" {
             for (fresh.taken.items, index.taken.items) |want, got| try std.testing.expectEqual(want, got);
             try same.hosts(&fresh.seen, &index.seen);
             try same.hosts(&fresh.denied, &index.denied);
+            for (std.enums.values(receipts.tap.Which)) |w| {
+                const want = fresh.taps.of.getPtrConst(w);
+                const got = index.taps.of.getPtrConst(w);
+                try std.testing.expectEqual(want.time, got.time);
+                try std.testing.expectEqual(want.newest_mark, got.newest_mark);
+                inline for (.{ "taken", "helpers", "counts", "spans", "gaps", "unsaid" }) |list| {
+                    try std.testing.expectEqualDeep(@field(want, list).items, @field(got, list).items);
+                }
+            }
             unreadable += @intFromBool(index.unreadable);
         }
     }
-    try std.testing.expect(went_back > 300 and unreadable > 30);
+    try std.testing.expect(went_back > 300 and unreadable > 25);
 }

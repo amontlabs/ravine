@@ -393,6 +393,7 @@ pub const Runner = struct {
             r.helper.didBoot();
         }
         r.threads[0] = try std.Thread.spawn(.{}, tickLoop, .{r});
+        if (r.region) |region| if (r.link) |l| l.readsRings(region);
         if (r.region != null) r.threads[1] = try std.Thread.spawn(.{}, ringLoop, .{r});
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
     }
@@ -494,7 +495,7 @@ pub const Runner = struct {
     /// the file of the matcher's opinions.
     fn startRecord(r: *Runner) !void {
         var opts = r.opts.record;
-        opts.disk_moments = true;
+        opts.moments = true;
         const l = try record_mod.Link.create(r.gpa, r.opts.data, r.opts.computer, opts);
         r.link = l;
         try l.start();
@@ -540,9 +541,18 @@ pub const Runner = struct {
         var key: [8]u8 = undefined;
         try sys.randomBytes(&key);
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names })) |o| {
+        var first_start = false;
+        const place = r.firstPlace() catch |err| blk: {
+            switch (err) {
+                error.NotFound => first_start = true,
+                else => r.sayLine("where the disk's journal was at first is not known: {t}", .{err}),
+            }
+            break :blk null;
+        };
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = place })) |o| {
             obs.* = o;
             r.obs = obs;
+            if (first_start) if (obs.journalPlace()) |now| r.keepPlace(now);
         } else |err| {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
@@ -553,6 +563,22 @@ pub const Runner = struct {
         r.hook_ready = true;
         r.block = r.hook.blockHook();
         if (r.obs != null) r.threads[4] = try std.Thread.spawn(.{}, namesLoop, .{r});
+    }
+
+    /// Where the disk's journal was at its first start, by the file that start wrote. A guest's root can
+    /// move the journal: the log a later start finds elsewhere was followed by no run.
+    fn firstPlace(r: *Runner) !u64 {
+        var buf: sys.PathBuf = undefined;
+        const text = try sys.readFileAlloc(r.gpa, try r.pathIn(&buf, storage.chain.journal_place), 32);
+        defer r.gpa.free(text);
+        return std.fmt.parseInt(u64, std.mem.trimEnd(u8, text, "\n"), 16);
+    }
+
+    fn keepPlace(r: *Runner, place: u64) void {
+        var buf: [17]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{x:0>16}\n", .{place}) catch return;
+        sys.writeFileAtomic(r.dir(), storage.chain.journal_place, text) catch |err|
+            r.sayLine("where the disk's journal is could not be kept, for the starts after this one: {t}", .{err});
     }
 
     /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
@@ -840,6 +866,7 @@ pub const Runner = struct {
         // stays until its end; with none, nothing reads the rings again.
         if (r.ring_alias == null) {
             r.bridge_mutex.lock();
+            if (r.link) |l| l.readsRings(null);
             r.region = null;
             r.reader = null;
             r.letBridgeGo();
@@ -911,6 +938,7 @@ pub const Runner = struct {
         r.lastOpinions();
         // Nothing reads the rings any more: the helper's own mapping of them goes.
         r.bridge_mutex.lock();
+        if (r.link) |l| l.readsRings(null);
         r.region = null;
         r.reader = null;
         r.letBridgeGo();
@@ -1127,6 +1155,8 @@ pub const Runner = struct {
     /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
     /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
     fn drainRingsLocked(r: *Runner) void {
+        // However it ends: a mark waits for what is read here, and for a time.
+        defer if (r.link) |l| l.ringsRead(if (r.reader) |*reader| .of(reader) else null);
         const region = r.region orelse return r.bridge.ringsGone();
         if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
         const reader = if (r.reader) |*x| x else return;

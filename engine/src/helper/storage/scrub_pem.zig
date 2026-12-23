@@ -99,9 +99,11 @@ pub fn nextSign(b: []const u8, from: usize, starts: usize) ?struct { at: usize, 
 /// one that was cut in its label or before.
 pub fn restAt(b: []const u8, at: usize) bool {
     const line = b[@min(at, b.len)..@min(at + marker_max, b.len)];
-    const t = std.mem.indexOf(u8, line, tail) orelse return false;
-    for (line[0..t]) |c| if (!labelChar(c)) return false;
-    return true;
+    // It is asked of each byte of a journal: at most of them no label goes on, and there it ends.
+    const label = for (line, 0..) |c, i| {
+        if (!labelChar(c)) break line[0..i];
+    } else line;
+    return std.mem.indexOf(u8, label, tail) != null;
 }
 
 /// Erases every private key whose header or end line starts in `window[first..starts]`, where

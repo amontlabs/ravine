@@ -100,6 +100,10 @@ pub const Where = struct {
     ino: u32 = 0,
     /// Where private keys were found of which one end is missing.
     cut: CutKeys = .{},
+    /// The first file that starts as a database, its log or its journal does and was scrubbed as a run
+    /// of bytes, since as many as are put aside were already; 0 for none. Rows of one can be broken in
+    /// the fork: whoever keeps it is told.
+    past_aside: u32 = 0,
 
     /// What was found of a cut key is erased. The rest may lie anywhere in its file, and nothing
     /// says what it is: whoever keeps the fork is told.
@@ -127,7 +131,7 @@ pub const Where = struct {
     }
 
     pub fn enter(w: *Where, step: Step) void {
-        w.* = .{ .step = step, .cut = w.cut };
+        w.* = .{ .step = step, .cut = w.cut, .past_aside = w.past_aside };
     }
 
     /// Says where the scrub was.
@@ -903,7 +907,7 @@ pub const Fs = struct {
 
     /// Overwrites the tokens and keys in the data of regular file `inode`. Given its number `ino`, it
     /// puts the file aside, with nothing of it written, when its first bytes say that it is no run of
-    /// bytes.
+    /// bytes and there is room for one more.
     pub fn scrubFile(self: *Fs, stream: *Stream, inode: *const ext4.Inode, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged, ino: ?u32) Error!void {
         stream.start();
         if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
@@ -920,8 +924,11 @@ pub const Fs = struct {
             const n = if (new == null) 0 else @min(e.len, stream_blocks);
             try self.feedRun(stream, tokens, e.lblk, e.pblk, n);
             if (new) |i| if (e.lblk == 0 and !self.planted.database_as_bytes) if (groups.kindOf(stream.block(0))) |kind| {
-                self.held = held;
-                return self.aside.append(self.gpa, .{ .ino = i, .kind = kind });
+                if (self.aside.items.len < groups.aside_max) {
+                    self.held = held;
+                    return self.aside.append(self.gpa, .{ .ino = i, .kind = kind });
+                }
+                if (self.where.past_aside == 0) self.where.past_aside = i;
             };
             new = null;
             try self.feedRun(stream, tokens, e.lblk + n, e.pblk + n, e.len - n);
