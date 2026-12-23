@@ -6,9 +6,12 @@ import Foundation
 /// An opinion is never a fact (`never-shown-as-a-fact`): even a matched report remains unverified,
 /// and a mismatch marks a report that disagreed with the outside facts Ravine observed.
 public struct MatcherOpinion: Equatable, Hashable, Sendable {
+    /// The line of the record an opinion is about. Each source numbers its own lines, from one in
+    /// each of its counts, so only the three together name one.
     public enum Target: Equatable, Hashable, Sendable {
-        case fact(index: UInt32, line: UInt64)
-        case report(index: UInt32, count: UInt64, number: UInt64)
+        case line(source: String, count: UInt64, number: UInt64)
+        /// The opinion lacks one of the three, or its number is 0: nothing says which line it is about.
+        case none
     }
 
     public enum Verdict: Equatable, Hashable, Sendable {
@@ -33,6 +36,7 @@ public struct MatcherOpinion: Equatable, Hashable, Sendable {
     public let process: UInt64
     public let target: Target
     public let verdict: Verdict
+    /// The line as stored.
     public let raw: String
 
     public init(
@@ -51,17 +55,10 @@ public struct MatcherOpinion: Equatable, Hashable, Sendable {
         self.raw = raw
     }
 
-    /// Decodes newline-delimited JSON lines returned by `ravine_record_opinions`.
+    /// The opinions in the lines `data` holds. A line of no known shape is left out
+    /// (`OpinionPage` keeps it in its place).
     public static func decodeLines(_ data: Data) -> [MatcherOpinion] {
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return [] }
-        var out: [MatcherOpinion] = []
-        for slice in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            let line = String(slice)
-            if let parsed = decodeLine(line) {
-                out.append(parsed)
-            }
-        }
-        return out
+        OpinionPage(data).lines.compactMap(\.opinion)
     }
 
     /// Decodes one JSON line from `opinions.jsonl`. Returns nil if the line does not match a known
@@ -77,14 +74,11 @@ public struct MatcherOpinion: Equatable, Hashable, Sendable {
 
         let target: Target
         let verdict: Verdict
-        if let reportIndex = uint32(object["report_index"]),
-           let reportCount = uint64(object["report_count"]),
-           let reportN = uint64(object["report_n"]) {
-            target = .report(index: reportIndex, count: reportCount, number: reportN)
+        if uint32(object["report_index"]) != nil {
+            target = named(object["report_source"], object["report_count"], object["report_n"])
             verdict = decodeReportVerdict(opinionRaw)
-        } else if let factIndex = uint32(object["fact_index"]),
-                  let factLine = uint64(object["fact_line"]) {
-            target = .fact(index: factIndex, line: factLine)
+        } else if uint32(object["fact_index"]) != nil {
+            target = named(object["fact_source"], object["fact_count"], object["fact_line"])
             verdict = decodeFactVerdict(opinionRaw)
         } else {
             return nil
@@ -98,6 +92,11 @@ public struct MatcherOpinion: Equatable, Hashable, Sendable {
             verdict: verdict,
             raw: raw
         )
+    }
+
+    private static func named(_ source: Any?, _ count: Any?, _ number: Any?) -> Target {
+        guard let source = source as? String, let count = uint64(count), let number = uint64(number), number > 0 else { return .none }
+        return .line(source: source, count: count, number: number)
     }
 
     private static func decodeFactVerdict(_ value: Any) -> Verdict {
@@ -142,5 +141,31 @@ public struct MatcherOpinion: Equatable, Hashable, Sendable {
               num.doubleValue >= 0
         else { return nil }
         return num.uint64Value
+    }
+}
+
+/// Lines of a computer's opinions, as one read answered them: every line, one this build cannot
+/// read in its place, since a reader counts them to read on.
+public struct OpinionPage: Equatable, Sendable {
+    public struct Line: Equatable, Sendable {
+        /// The line as stored, without its newline.
+        public let text: String
+        /// Nil for a line of no shape this build knows.
+        public let opinion: MatcherOpinion?
+
+        public init(_ text: String) {
+            self.text = text
+            opinion = MatcherOpinion.decodeLine(text)
+        }
+    }
+
+    public let lines: [Line]
+
+    public init(lines: [Line]) {
+        self.lines = lines
+    }
+
+    public init(_ data: Data) {
+        lines = data.split(separator: UInt8(ascii: "\n")).map { Line(String(decoding: $0, as: UTF8.self)) }
     }
 }

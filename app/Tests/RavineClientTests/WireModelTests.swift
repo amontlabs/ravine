@@ -465,6 +465,20 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(diffs.map(\.kind) == [.added, .removed, .changed])
         #expect(diffs[0].sizeBefore == nil && diffs[0].sizeAfter == 12)
 
+        // An engine that says what a diff is missing, and one from before it could.
+        let said = try RavineJSON.decode(CheckpointDiff.self, from: json(#"""
+        {"v":10,"gaps":[{"kind":"gap","text":"{\"missing\":null,\"cause\":\"not_yet_recorded\"}"},
+         {"kind":"gap","text":"{\"count\":{\"id\":3},\"first\":4,\"missing\":2}"}],"omitted_gaps":5,
+         "rows":[{"path":"/a","kind":"added","size_before":null,"size_after":12},{"path":"/b","kind":"removed","size_before":7,"size_after":null},
+         {"path":"/a","kind":"changed","size_before":1,"size_after":2}]}
+        """#))
+        #expect(said.gaps?.count == 2 && said.omittedGaps == 5 && said.waits)
+        #expect(said.rows.map(\.path) == ["/a", "/b"] && said.rows[0].kind == .added, "a path from two readings is listed once")
+        let older = try RavineJSON.decode(CheckpointDiff.self, from: json(#"{"v":10,"rows":[]}"#))
+        #expect(older.gaps == nil && !older.waits)
+        let lost = try RavineJSON.decode(CheckpointDiff.self, from: json(#"{"v":10,"gaps":[{"kind":"gap","text":"{\"missing\":null,\"cause\":\"source_died\"}"}],"omitted_gaps":0,"rows":[]}"#))
+        #expect(!lost.waits)
+
         let links = try RavineJSON.rows(LinkRow.self, from: json(#"{"v":10,"rows":[{"id":1,"computer":2,"url":"https://x.example/a","callback_port":8976,"requested_awake_ns":5}]}"#))
         #expect(links.first?.callbackPort == 8976)
 

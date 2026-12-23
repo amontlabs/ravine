@@ -2784,12 +2784,16 @@ fn caseConnectionReadsItsReport(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     rings.syn(.{ 93, 184, 216, 34 }, 443, 77);
+    // A limited computer asks for a placeholder, and Ravine reaches the host elsewhere.
+    rings.syn(.{ 198, 18, 0, 5 }, 443, 78);
     run.r.region = rings.buf;
     const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
     const start = "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":";
     const rest = ",\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20";
     hook.line_fn(hook.ctx, start ++ "1" ++ rest ++ ",\"isn\":77}\n");
     hook.line_fn(hook.ctx, start ++ "2" ++ rest ++ "}\n");
+    hook.line_fn(hook.ctx, start ++ "3" ++ rest ++ ",\"asked\":\"198.18.0.5:443\",\"sport\":50000,\"isn\":78}\n");
+    hook.line_fn(hook.ctx, start ++ "4" ++ rest ++ ",\"sport\":50000,\"isn\":78}\n");
     // As the record does once it let its lock go.
     const after = hook.after_fn orelse return error.TestUnexpectedResult;
     after(hook.ctx);
@@ -2798,6 +2802,12 @@ fn caseConnectionReadsItsReport(slot: usize) !void {
     // The process that made it is of no run, which only its report says.
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":0,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_run\"}") != null);
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":1,\"fact_line\":3,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_key\"}") != null);
+    // Held against the address asked for: the one reached is no report's.
+    for ([_][]const u8{ "no_run", "no_report" }, 2..) |why, i| {
+        var buf: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"boundary\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 2, why });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
+    }
     try run.stop();
 }
 

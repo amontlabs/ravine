@@ -1228,14 +1228,20 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-const Told = struct { records: []const api.EventRecord, ignored: []const u64 };
+const Told = struct { records: []const api.EventRecord, ignored: []const u64, notes: []const Note };
+
+/// The words kept of the import of operation `op`, as a person reads them.
+const Note = struct { op: u64, words: []const u8 };
 
 /// What a follow hands out of `records`, with the imports among them that copied a folder Git
-/// ignores: the engine's driver leaves that beside the computer (`io.import_notes`), where only a
-/// program of the same machine reads it.
+/// ignores, and with why one stopped or what it went on without: the engine's driver leaves that
+/// beside the computer (`io.import_notes`), where only a program of the same machine reads it.
 fn eventsJson(where: Where, records: []const api.EventRecord) error{OutOfMemory}!RavineBuf {
     var ignored: std.ArrayList(u64) = .empty;
     defer ignored.deinit(g.gpa);
+    var words: std.heap.ArenaAllocator = .init(g.gpa);
+    defer words.deinit();
+    var told: std.ArrayList(Note) = .empty;
     switch (where) {
         .ssh => {},
         .local => |data| for (records) |*r| {
@@ -1243,12 +1249,20 @@ fn eventsJson(where: Where, records: []const api.EventRecord) error{OutOfMemory}
             const notes = try io.import_notes.read(g.gpa, data, line);
             defer notes.deinit(g.gpa);
             if (notes.ignored) try ignored.append(g.gpa, @backingInt(line.op));
+            if (notes.words.len == 0) continue;
+            // The words name files, whose names can be bytes that are no text.
+            var shown: std.Io.Writer.Allocating = .init(words.allocator());
+            io.printable.writeEscaped(&shown.writer, std.mem.trimEnd(u8, notes.words, "\n")) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            try told.append(words.allocator(), .{ .op = @backingInt(line.op), .words = shown.written() });
         },
     }
-    return jsonBufWith(Told{ .records = records, .ignored = ignored.items }, writeRecords);
+    return jsonBufWith(Told{ .records = records, .ignored = ignored.items, .notes = told.items }, writeRecords);
 }
 
-/// `{"v":10,"events":[...]}`, and `"ignored_folders_copied":[...]` when there is one.
+/// `{"v":10,"events":[...]}`, with `"ignored_folders_copied":[...]` and `"import_notes":[...]` when
+/// there is one.
 fn writeRecords(jw: *json.Stringify, told: Told) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -1260,6 +1274,10 @@ fn writeRecords(jw: *json.Stringify, told: Told) json.Error!void {
     if (told.ignored.len > 0) {
         try jw.objectField("ignored_folders_copied");
         try jw.write(told.ignored);
+    }
+    if (told.notes.len > 0) {
+        try jw.objectField("import_notes");
+        try jw.write(told.notes);
     }
     try jw.endObject();
 }
@@ -1793,12 +1811,68 @@ pub export fn ravine_record_verify(h: RavineClient, computer: u64, out: ?*Ravine
     return readActionJson(h, out, .record, .verify, &.{ .computer = recordOf(computer) });
 }
 
+/// How often opinions are read again whose file was cut meanwhile, before what was read of it stands.
+const opinions_tries = 3;
+
 pub export fn ravine_record_opinions(h: RavineClient, computer: u64, limit: RavineOptU32, after_line: RavineOptU64, out: ?*RavineBuf) RavineStatus {
-    return readAllLines(h, out, client_mod.OpinionsPages, .{
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const call = Call.begin(h, &st) orelse return st;
+    defer call.end();
+    const query: api.OpinionsQuery = .{
         .computer = idOf(api.ComputerId, computer),
         .limit = if (limit.present) limit.value else null,
         .after_line = if (after_line.present) after_line.value else null,
-    });
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(g.gpa);
+    for (0..opinions_tries) |_| switch (readOpinions(&call.client.reads, &query, &text) catch |err| return fromError(err)) {
+        .ok => |of_one_file| if (of_one_file) break,
+        .refused => |code| return refused(code),
+    };
+    const owned = text.toOwnedSlice(g.gpa) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return handOutOwned(o, owned);
+}
+
+/// Reads the opinions `first` asks for into `text`, page after page. The helper takes back the end of
+/// their file when it could not write it whole, and may have written others there before the next page
+/// is asked for: each page begins with the last line of the one before. False when that line is there
+/// no more; `text` then holds what came before.
+fn readOpinions(reads: *ReadClient, first: *const api.OpinionsQuery, text: *std.ArrayList(u8)) client_mod.Error!client_mod.Result(bool) {
+    text.clearRetainingCapacity();
+    var query = first.*;
+    var lines: u32 = 0;
+    // The number of the last line read, and whether the next page begins with it.
+    var last: ?u64 = null;
+    var again = false;
+    for (0..client_mod.pages_max) |_| {
+        const page = switch (client_mod.replyAs(.record_opinions, try reads.readActionReplyBorrowed(.record, .opinions, &query))) {
+            .answer => |p| p,
+            .refused => |code| return .{ .refused = code },
+            .other => return error.ProtocolViolation,
+        };
+        var got = page.lines.slice();
+        if (again) {
+            const held = text.items[if (std.mem.findScalarLast(u8, text.items[0 .. text.items.len - 1], '\n')) |nl| nl + 1 else 0..];
+            if (!std.mem.startsWith(u8, got, held)) return .{ .ok = false };
+            got = got[held.len..];
+        }
+        try text.appendSlice(g.gpa, got);
+        lines +|= @intCast(std.mem.countScalar(u8, got, '\n'));
+        const next = page.next_seq orelse return .{ .ok = true };
+        if (first.limit) |max| if (lines >= max) return .{ .ok = true };
+        // A page with room for the line before alone: the next goes on past it.
+        const stays = again and got.len == 0 and next == last.?;
+        if (next <= (last orelse first.after_line orelse 0) and !stays) return error.ProtocolViolation;
+        last = next;
+        again = !stays and text.items.len > 0;
+        query.after_line = if (again) next - 1 else next;
+        if (first.limit) |max| query.limit = max - lines + @intFromBool(again);
+    }
+    return error.ProtocolViolation;
 }
 
 // receipts -------------------------------------------------------------------------------------

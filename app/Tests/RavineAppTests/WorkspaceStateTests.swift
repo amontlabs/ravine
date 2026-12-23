@@ -51,14 +51,45 @@ import Testing
                 seq: 21, history: Wire.historyHex(1), eventSeq: 21, computer: computer, timeNs: 21, kind: "file", is: "report",
                 fields: ["op": "create", "count": ["id": 1, "n": 12]], outside: "kernel_ring"))
         }
-        let line = #"{"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"opinion":"mismatch"}"#
-        let held: [UInt64: LoadState<[MatcherOpinion]>] = [2: LoadState(value: MatcherOpinion.decodeLines(Data(line.utf8)))]
+        let line = #"{"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}"#
+        let held = [UInt64(2): LoadState(value: OpinionLog(of: line))]
         func shown(_ computer: UInt64) -> [String] {
-            let row = report(computer)
-            return WorkbenchRecordFormatter.opinionFields(for: row, opinions: WorkbenchRecordFormatter.opinions(of: row.line, held: held)).map(\.value)
+            WorkbenchRecordFormatter.opinionFields(for: report(computer), held: held).map(\.value)
         }
         #expect(shown(2) == ["MISMATCH · disagrees with facts"])
         #expect(shown(1).isEmpty)
+    }
+
+    /// Each source numbers its lines from one, and again in each of its counts: a verdict is shown on
+    /// the one line whose source, count and number it gives, and one that gives less on none.
+    @Test func anOpinionIsShownOnTheLineItNames() {
+        func row(_ seq: UInt64, _ source: String, count: Int, n: Int) -> PresentedRecordLine {
+            PresentedRecordLine(Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq),
+                kind: source == "disk_tap" ? "file_change" : "request", is: source == "kernel_ring" ? "report" : "fact",
+                fields: ["op": "create", "count": ["id": count, "n": n]], outside: source))
+        }
+        let rows = ["disk_tap", "boundary", "kernel_ring"].enumerated().flatMap { at, source in
+            [row(UInt64(2 * at + 1), source, count: 3, n: 12), row(UInt64(2 * at + 2), source, count: 4, n: 12)]
+        }
+        let head = #"{"classifier":"matcher","version":1,"process":7,"#
+        func shownOn(_ line: String) -> [UInt64] {
+            rows.filter { !shown(head + line, on: $0).isEmpty }.map(\.line.seq)
+        }
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_count":3,"fact_source":"disk_tap","opinion":{"matched":2}}"#) == [1])
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_count":4,"fact_source":"boundary","opinion":{"unattributed":"no_key"}}"#) == [4])
+        #expect(shownOn(#""target":"report","report_index":1,"report_count":4,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}"#) == [6])
+        // Lines of an older helper, and lines the record gave no number.
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"opinion":{"matched":2}}"#).isEmpty)
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_source":"disk_tap","opinion":{"matched":2}}"#).isEmpty)
+        #expect(shownOn(#""fact_index":0,"fact_line":0,"fact_count":3,"fact_source":"disk_tap","opinion":{"matched":2}}"#).isEmpty)
+        #expect(shownOn(#""target":"report","report_index":1,"report_count":3,"report_n":12,"opinion":"mismatch"}"#).isEmpty)
+        #expect(shownOn(#""target":"report","report_index":1,"report_count":0,"report_n":0,"opinion":"mismatch"}"#).isEmpty)
+    }
+
+    /// What the inspector shows of the opinions of `text`, which are computer 1's, beside `row`.
+    private func shown(_ text: String, on row: PresentedRecordLine) -> [String] {
+        WorkbenchRecordFormatter.opinionFields(for: row, held: [1: LoadState(value: OpinionLog(of: text))]).map(\.value)
     }
 
     // MARK: Files
@@ -73,7 +104,124 @@ import Testing
         #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
     }
 
+    // MARK: Lines on their way
+
+    /// Lines can come to the record between its read and the receipt's: the receipt then waits for
+    /// nothing, and the record held lacks them. It is read on after each answer of the receipt.
+    @Test func theRecordIsReadOnAfterTheReceiptIsWhole() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        #expect(await h.store.loadRecords(computer: c))
+        let before = h.engine.locked { h.engine.readLog.count }
+        await WorkspaceScoping.readReceipt(.receipt(1), store: h.store, computer: c, span: ReceiptSpan(endingAt: 1))
+        let keys = h.engine.locked { h.engine.readLog.dropFirst(before).map(\.key) }
+        let receipt = try #require(keys.lastIndex { $0.hasPrefix("receipt") }), record = keys.lastIndex { $0.hasPrefix("record") }
+        #expect(record.map { $0 > receipt } == true, "\(keys)")
+        await h.stop()
+    }
+
+    /// Trying again starts the reading that failed as it was started at first: one that then waits for
+    /// lines goes on until it is whole.
+    @Test func tryingAgainStartsTheReadingAgain() async throws {
+        let h = Harness()
+        let before = WorkspaceReload(id: 1, store: h.store)
+        #expect(WorkspaceReload(id: 1, store: h.store) == before)
+        h.store.tryAgain()
+        #expect(WorkspaceReload(id: 1, store: h.store) != before)
+    }
+
+    // MARK: Reads refused
+
+    /// The engine hands out no text that might show a secret's value, as while the Keychain is locked:
+    /// one code says so of a read and of an export, and neither is an action the person may not take.
+    @Test func aReadKeptBackForASecretSaysSo() {
+        let kept = RavineError.failed(.notAllowed, message: "not_allowed")
+        #expect(WorkspaceScoping.receiptErrorText(kept) == "Ravine does not show this: it might show a secret's value.")
+        #expect(ExportFailure.engine(kept).userMessage
+            == "Ravine does not write this: the place is in its own data or behind a link, or the text might show a secret's value.")
+        let other = RavineError.failed(.logDamaged, message: "log_damaged")
+        #expect(WorkspaceScoping.receiptErrorText(other) == other.userMessage && ExportFailure.engine(other).userMessage == other.userMessage)
+    }
+
     // MARK: Gaps
+
+    /// What a diff is missing is the engine's to say: gaps no line of the record tells, and those whose
+    /// lines the app does not hold.
+    @Test func aGapTheEngineSaysOfADiffIsListed() {
+        func fact(_ text: String) -> ReceiptFact { Wire.decode(ReceiptFact.self, ["kind": "gap", "text": text]) }
+        let line = Wire.recordLine(
+            seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: 4, kind: "gap",
+            fields: ["count": ["id": 5], "first": 4, "missing": 2], outside: "recorder")
+        let recorded = #"{"count":{"id":5},"first":4,"missing":2}"#, other = #"{"count":{"id":5},"first":9,"missing":1}"#
+        let diff = CheckpointDiff(rows: [], gaps: [
+            fact(#"{"missing":null,"cause":"not_yet_recorded"}"#), fact(#"{"missing":null,"cause":"source_died"}"#), fact(recorded), fact(other),
+        ], omittedGaps: 3)
+        let receipt = [PresentedFact(kind: .gap, factKind: .gap, text: other)]
+        let items = DiffGapItem.of(lines: [line], receiptGaps: receipt, diff: diff, computer: 1, pin: nil)
+        #expect(items.map(\.text) == [
+            "2 lines missing from the record", "1 line missing from the record", "File changes are still on their way to the record",
+            "File changes may be missing: the computer stopped before they were all in the record", "3 more gaps",
+        ])
+        // A receipt waits for each source of the computer's helper, and names it.
+        func words(_ source: String) -> String? {
+            RecordLineWords.gap(named: #"{"missing":null,"cause":"not_yet_recorded","source":\#(source)}"#)
+        }
+        #expect(words(#"{"outside":"disk_tap"}"#) == "File changes are still on their way to the record")
+        #expect(words(#"{"outside":"boundary"}"#) == "Hosts and calls are still on their way to the record")
+        #expect(words(#"{"inside":"kernel_ring"}"#) == "Reports of Ravine's kernel are still on their way to the record")
+        #expect(words(#"{"inside":"cli_report"}"#) == "Reports of programs are still on their way to the record")
+        #expect(items.map(\.seq) == [4, nil, nil, nil, nil])
+    }
+
+    /// The line that says a gap of files stands where the helper's end was read, which can be in the
+    /// next checkpoint's span: the gap is listed where the engine says it, with that line's time.
+    @Test func aGapOfFilesIsListedInTheDiffTheEngineSaysItOf() {
+        func gap(_ seq: UInt64, count: Int, first: Int) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000, kind: "gap",
+                fields: ["count": ["id": count], "first": first, "missing": 2], outside: "recorder")
+        }
+        func said(_ count: Int, _ first: Int) -> ReceiptFact {
+            Wire.decode(ReceiptFact.self, ["kind": "gap", "text": "{\"count\":{\"id\":\(count)},\"first\":\(first),\"missing\":2}"])
+        }
+        // Count 5 is the disk's, count 6 the network's. Lines 4 and 9 are the disk's; the span holds 7 to 9.
+        let disk = [gap(4, count: 5, first: 1), gap(9, count: 5, first: 8)], network = gap(8, count: 6, first: 3)
+        func listed(_ diff: CheckpointDiff?) -> [UInt64?] {
+            DiffGapItem.of(lines: [network, disk[1]], receiptGaps: [], diff: diff, fileGaps: disk, computer: 1, pin: nil).map(\.seq)
+        }
+        #expect(listed(CheckpointDiff(rows: [], gaps: [said(5, 1)])) == [8, 4])
+        #expect(listed(CheckpointDiff(rows: [], gaps: [said(5, 8)])) == [9, 8])
+        #expect(listed(CheckpointDiff(rows: [], gaps: [])) == [8], "the engine says that no file is missing")
+        // It left some out, or cannot say: the lines of the span stay.
+        #expect(listed(CheckpointDiff(rows: [], gaps: [said(5, 1)], omittedGaps: 1)) == [9, 8, 4, nil])
+        #expect(listed(CheckpointDiff(rows: [])) == [9, 8])
+        #expect(listed(nil) == [9, 8])
+        // The receipt names the same gap: it is listed once, across a fork too.
+        for acrossAFork in [false, true] {
+            let items = DiffGapItem.of(
+                lines: [network], receiptGaps: [PresentedFact(kind: .gap, factKind: .gap, text: said(5, 1).text)],
+                diff: CheckpointDiff(rows: [], gaps: [said(5, 1)]), fileGaps: disk, computer: 1, pin: nil, acrossAFork: acrossAFork)
+            #expect(items.map(\.seq) == [8, 4])
+        }
+    }
+
+    /// The Record shows a receipt's own lines, and live this computer's: a gap offers to go to its line
+    /// only where the Record then shows it.
+    @Test func aGapLeadsToItsLineOnlyWhereTheRecordShowsIt() {
+        func line(_ seq: UInt64, _ computer: UInt64 = 1) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: computer, timeNs: Int64(seq), kind: "gap",
+                fields: ["count": ["id": 5], "first": 1, "missing": 2], outside: "recorder")
+        }
+        let shown = [line(7), line(3, 2)]
+        func leads(_ to: RecordLine, live: Bool) -> Bool {
+            DiffGapItem.recordShows(to.lineID, live: live, computer: 1, receiptLines: shown)
+        }
+        #expect(leads(line(7), live: false) && leads(line(3, 2), live: false))
+        #expect(!leads(line(4), live: false), "the line is of another receipt")
+        #expect(leads(line(4), live: true) && !leads(line(3, 2), live: true))
+    }
 
     /// A gap a receipt names is left out only when its own line is listed. The engine sends the oldest
     /// facts of a receipt and the app holds the newest lines, so the two can name different gaps.
@@ -158,5 +306,13 @@ import Testing
     @Test func aFilesNameShowsWhatCannotBeSeen() {
         #expect(DiffRowText.path("a\u{202E}gpj.exe") == #"a\u{202e}gpj.exe"#)
         #expect(DiffRowText.path("/work/a b") == "/work/a b")
+    }
+}
+
+extension OpinionLog {
+    /// The opinions of `text`, the whole of their file.
+    init(of text: String) {
+        self.init()
+        append(OpinionPage(Data(text.utf8)).lines[...])
     }
 }

@@ -1496,6 +1496,80 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     try r.stop(gpa);
 }
 
+/// A computer's opinions as an engine hands them out, three lines a page, whose file the helper cuts
+/// and writes again once a page was read: what its append could not write whole is taken off.
+const CutOpinions = struct {
+    const before = [_][]const u8{ "{\"n\":1}", "{\"n\":2}", "{\"n\":3}", "{\"n\":4}" };
+    const after = [_][]const u8{ "{\"n\":1}", "{\"n\":2}", "{\"new\":3}", "{\"new\":4}", "{\"new\":5}", "{\"new\":6}", "{\"new\":7}" };
+    var asks: std.atomic.Value(usize) = .init(0);
+    /// The file is another one each time it is asked for.
+    var restless: bool = false;
+    /// Said for the line the next page starts after, in place of the last one handed out.
+    var says_next: ?u64 = null;
+
+    fn answer(call: *const api.ReadCall, out: *api.ReplyBody) bool {
+        const q = switch (call.*) {
+            .record => |r| switch (r) {
+                .opinions => |q| q,
+                else => return false,
+            },
+            else => return false,
+        };
+        const n = asks.fetchAdd(1, .monotonic);
+        const file: []const []const u8 = if (n == 0 or (restless and n % 2 == 0)) &before else &after;
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const from: usize = @intCast(q.after_line orelse 0);
+        const upto = @min(file.len, from + @min(3, q.limit orelse 3));
+        for (file[from..upto]) |l| w.print("{s}\n", .{l}) catch return false;
+        out.* = .{ .read = .{ .record_opinions = .{ .lines = api.RecordText.init(w.buffered()) catch return false, .next_seq = if (upto < file.len) says_next orelse upto else null } } };
+        return true;
+    }
+};
+
+test "opinions whose file is cut and written again between two pages are read again, never half of each" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-cut-opinions");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+    defer fake.stop();
+    fake.answer_read = CutOpinions.answer;
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    const whole = "{\"n\":1}\n{\"n\":2}\n{\"new\":3}\n{\"new\":4}\n{\"new\":5}\n{\"new\":6}\n{\"new\":7}\n";
+    for ([_]struct { limit: ?u32, want: []const u8 }{
+        .{ .limit = null, .want = whole },
+        .{ .limit = 5, .want = whole[0..std.mem.find(u8, whole, "{\"new\":6}").?] },
+        .{ .limit = 3, .want = "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n" },
+    }) |case| {
+        CutOpinions.asks.store(0, .monotonic);
+        var out: ravine.RavineBuf = undefined;
+        try expectOk(ravine.ravine_record_opinions(a, 1, .{ .present = case.limit != null, .value = case.limit orelse 0 }, .{ .present = false, .value = 0 }, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try testing.expectEqualStrings(case.want, bufText(&out));
+    }
+    // One that is never the same is read as far as it was, and no further.
+    CutOpinions.restless = true;
+    defer CutOpinions.restless = false;
+    CutOpinions.asks.store(0, .monotonic);
+    var out: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_record_opinions(a, 1, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    try testing.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n", bufText(&out));
+    try testing.expect(CutOpinions.asks.load(.monotonic) <= 16);
+    // An engine whose pages do not move on is not followed.
+    CutOpinions.restless = false;
+    defer CutOpinions.says_next = null;
+    for ([_]u64{ 0, 2 }) |next| {
+        CutOpinions.says_next = next;
+        CutOpinions.asks.store(1, .monotonic);
+        var none: ravine.RavineBuf = undefined;
+        try expectCode(h.RAVINE_PROTOCOL_VIOLATION, ravine.ravine_record_opinions(a, 1, .{ .present = false, .value = 0 }, .{ .present = true, .value = 2 }, &none));
+    }
+}
+
 test "a follow says which of the imports it tells copied a folder that Git ignores" {
     try begin();
     defer endChecked();
@@ -1520,9 +1594,11 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
         var buf: sys.PathBuf = undefined;
         try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}{s}", .{ tmp.path(), sub }));
     }
-    const Case = struct { kind: []const u8, failed: bool = false, says: bool };
+    const Case = struct { kind: []const u8, failed: bool = false, says: bool, text: []const u8 = "Git ignores this folder. It was copied because you chose it.\n", words: ?[]const u8 = null };
     const cases = [_]Case{
-        .{ .kind = "why", .says = false },
+        // A name of bytes that are no text, as a disk can hold one, is shown and spoils no answer.
+        .{ .kind = "why", .says = false, .text = "/Users/me/caf\xc3\xa9/\xff could not be opened.", .words = "/Users/me/caf\u{e9}/\\xff could not be opened." },
+        .{ .kind = "why", .failed = true, .says = false, .text = "/Users/me/a says what Git ignores here, and it cannot be read.", .words = "/Users/me/a says what Git ignores here, and it cannot be read." },
         .{ .kind = "ignored", .says = true },
         // Nothing was copied.
         .{ .kind = "ignored", .failed = true, .says = false },
@@ -1532,8 +1608,12 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
         for (0..16) |op| {
             var dir_buf: sys.PathBuf = undefined;
             var name_buf: [32]u8 = undefined;
-            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), "Git ignores this folder. It was copied because you chose it.\n");
+            try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}{s}", .{ tmp.path(), imports }), try std.fmt.bufPrint(&name_buf, "{x:0>16}.{s}", .{ op, case.kind }), case.text);
         }
+        defer for (0..16) |op| {
+            var path_buf: sys.PathBuf = undefined;
+            sys.unlink(sys.pathZ(&path_buf, "{s}{s}/{x:0>16}.{s}", .{ tmp.path(), imports, op, case.kind }) catch unreachable) catch {};
+        };
         mock.import_answer = if (case.failed) .{ .failed = .destination_exists } else null;
         gpa.free(try snapshotOf(a));
         const spec: ravine.RavineImportSpec = .{ .source = str("/Users/me/app/build"), .dest = str("build"), .include_ignored = false, .include_env = false, .https_remotes = false };
@@ -1547,6 +1627,12 @@ test "a follow says which of the imports it tells copied a folder that Git ignor
             if (f.kind != ravine.follow_events or std.mem.indexOf(u8, bufText(&f.events_json), "\"files_imported\"") == null) continue;
             const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
             defer parsed.deinit();
+            if (case.words) |words| {
+                const notes = (parsed.value.object.get("import_notes") orelse return error.TestUnexpectedResult).array.items;
+                try testing.expectEqual(@as(usize, 1), notes.len);
+                try testing.expectEqual(@as(i64, @intCast(acc.op)), notes[0].object.get("op").?.integer);
+                try testing.expectEqualStrings(words, notes[0].object.get("words").?.string);
+            } else try testing.expect(parsed.value.object.get("import_notes") == null);
             const copied = parsed.value.object.get("ignored_folders_copied") orelse break false;
             try testing.expectEqual(@as(usize, 1), copied.array.items.len);
             try testing.expectEqual(@as(i64, @intCast(acc.op)), copied.array.items[0].integer);

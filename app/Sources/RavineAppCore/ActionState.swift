@@ -168,12 +168,25 @@ public struct ActionEnded: Equatable, Sendable, Identifiable {
 
     /// What the person reads of the end: nil for `done`.
     public var text: String? {
-        // The engine has one code for a link that waited too long and for an answer given on an ask
-        // that changed since it was read.
-        if case .refused(let error) = end, error.code == .expired, kind == .answerAsk || kind == .dismissAsk {
-            return UserText.askChanged
-        }
+        if case .refused(let error) = end, let code = error.code, let own = kind.words(for: code) { return own }
         return end.text
+    }
+}
+
+extension UserAction.Kind {
+    /// What `code` means for this action, where the engine has one code for refusals of several calls
+    /// and its own words are not true of this one (`engine/src/command/failure.zig`, `own_words`).
+    func words(for code: RavineErrorCode) -> String? {
+        switch (self, code) {
+        case (.answerAsk, .expired), (.dismissAsk, .expired): UserText.askChanged
+        case (.answerAsk, .operationUnderWay): UserText.askAnsweredOrBusy
+        case (.dismissAsk, .operationUnderWay): UserText.askWaitsForAnswer
+        case (.attachSecret, .operationUnderWay), (.detachSecret, .operationUnderWay): UserText.secretOrComputerBusy
+        case (.deleteSecret, .operationUnderWay): UserText.secretBusy
+        case (.openPort, .operationUnderWay), (.closePort, .operationUnderWay): UserText.portBusy
+        case (.enableExtension, .extensionEnabled): UserText.extensionAlreadyEnabled
+        default: nil
+        }
     }
 }
 

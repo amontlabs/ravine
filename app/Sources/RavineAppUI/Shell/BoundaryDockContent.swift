@@ -664,7 +664,7 @@ private struct BoundarySeenSection: View {
             // A read that failed is said, even over the lists an older read left: those may no
             // longer stand.
             if let error = lists?.error {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadHosts(computer: computer.id) }
                 }

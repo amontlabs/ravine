@@ -508,21 +508,50 @@ fn list(world: *const World, registry: *const Registry) Error!?Failure {
         return null;
     }
     try world.out.print("NAME  SYSTEM  PACKAGES  COMMIT  CONTENT HASH  BUILT ({s})\n", .{native_arch.name()});
+    // One that cannot be read is named, and the others are listed all the same: the command then
+    // ends with what was wrong with the first.
+    var failed: ?Failure = null;
     for (names) |name| {
-        var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
-        defer loaded.deinit(world.gpa);
-        const key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
-        const built = (cacheMeta(world.gpa, registry.data_dir, &key) catch |err| return try registryFailure(err)) != null;
-        try world.out.print("{s}  {s}  {d}  {s}  {s}  {s}\n", .{
-            name,
-            loaded.recipe.system.name(),
-            loaded.recipe.packages().len,
-            loaded.pin.nixpkgs_rev[0..12],
-            loaded.content_hash[0..12],
-            if (built) "yes" else "no",
-        });
+        listOne(world, registry, name) catch |err| switch (err) {
+            error.WriteFailed => |e| return e,
+            // Taken out since the names were read.
+            error.NotFound => {},
+            error.OutOfMemory, error.BadName, error.Corrupt, error.IoFailed => |e| {
+                const why = try registryFailure(e);
+                try world.err.writeAll("Recipe ");
+                try io.printable.writeEscaped(world.err, name);
+                try world.err.writeAll(" cannot be read, and is not listed.");
+                switch (e) {
+                    // What is kept of it is damaged.
+                    error.Corrupt => {
+                        try world.err.writeAll(" ravine recipe remove ");
+                        try io.printable.writeEscaped(world.err, name);
+                        try world.err.writeAll(" takes it out.");
+                    },
+                    error.OutOfMemory, error.BadName, error.IoFailed => {},
+                }
+                try world.err.writeByte('\n');
+                failed = failed orelse why;
+            },
+        };
     }
-    return null;
+    return failed;
+}
+
+/// Writes the row of the recipe `name`, whole or not at all.
+fn listOne(world: *const World, registry: *const Registry, name: []const u8) (store.LoadError || store.PublishedError || Writer.Error)!void {
+    var loaded = try registry.load(world.gpa, name);
+    defer loaded.deinit(world.gpa);
+    const key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
+    const built = try cacheMeta(world.gpa, registry.data_dir, &key) != null;
+    try world.out.print("{s}  {s}  {d}  {s}  {s}  {s}\n", .{
+        name,
+        loaded.recipe.system.name(),
+        loaded.recipe.packages().len,
+        loaded.pin.nixpkgs_rev[0..12],
+        loaded.content_hash[0..12],
+        if (built) "yes" else "no",
+    });
 }
 
 fn cacheMeta(gpa: std.mem.Allocator, data: []const u8, key: *const store.CacheKey) store.PublishedError!?store.Meta {
@@ -670,7 +699,7 @@ fn runRemoteSsh(
         error.ReadFailed => return .{ .recipe = read_fail },
         error.TimedOut => return .server_stopped,
     });
-    const ended = io.proc.waitUntil(child.pid, deadline) orelse return .server_stopped;
+    const ended = remote.waitUntil(child.pid, deadline) orelse return .server_stopped;
     reaped = true;
     sys.close(child.fd);
     if (output_failed) return .output_failed;
@@ -734,7 +763,7 @@ fn holdsLocks(world: *const World, ssh_target: []const u8, ravine: []const u8) E
         error.ReadFailed => return .{ .failed = .host_unreachable },
         error.TimedOut => return .{ .failed = .server_stopped },
     };
-    const ended = io.proc.waitUntil(child.pid, deadline) orelse return .{ .failed = .server_stopped };
+    const ended = remote.waitUntil(child.pid, deadline) orelse return .{ .failed = .server_stopped };
     reaped = true;
     sys.close(child.fd);
     switch (ended) {

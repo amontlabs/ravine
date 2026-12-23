@@ -634,6 +634,34 @@ fn objectOfLine(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?s
     return objectOf(value);
 }
 
+/// What an opinion gives of the line it is about.
+const OpinionTarget = struct { source: ?std.json.Value, count: ?std.json.Value, number: ?std.json.Value };
+
+/// Writes which line of the record an opinion is about: its source, its count and its number, all
+/// three, or it is about none. An older helper names no source; its number is then written alone,
+/// as `old_name`, for nothing says whose it is.
+fn writeOpinionTarget(arena: std.mem.Allocator, w: *Writer, at: OpinionTarget, old_name: []const u8) (Error || error{OutOfMemory})!void {
+    const number = at.number orelse return w.writeAll("  ");
+    const none = if (countOf(number)) |n| n == 0 else false;
+    if (none or (at.source != null and at.count == null)) {
+        try w.writeAll(" (no line in the record)  ");
+        return;
+    }
+    if (stringOf(at.source)) |source| {
+        try w.writeAll(" (");
+        try writeEscaped(w, source);
+        if (at.count) |count| {
+            try w.writeAll(", count ");
+            try writeJsonValue(arena, w, count);
+        }
+        try w.writeAll(", n ");
+    } else {
+        try w.print(" ({s}=", .{old_name});
+    }
+    try writeJsonValue(arena, w, number);
+    try w.writeAll(")  ");
+}
+
 fn writeOpinionContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Error || error{OutOfMemory})!Mark {
     const obj = try objectOfLine(arena, raw) orelse {
         try writeUnread(w, raw);
@@ -642,21 +670,11 @@ fn writeOpinionContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (E
     if (obj.get("report_index")) |ri| {
         try w.writeAll("report #");
         try writeJsonValue(arena, w, ri);
-        if (obj.get("report_n")) |rn| {
-            try w.writeAll(" (n=");
-            try writeJsonValue(arena, w, rn);
-            try w.writeAll(")");
-        }
-        try w.writeAll("  ");
+        try writeOpinionTarget(arena, w, .{ .source = obj.get("report_source"), .count = obj.get("report_count"), .number = obj.get("report_n") }, "n");
     } else if (obj.get("fact_index")) |fi| {
         try w.writeAll("fact #");
         try writeJsonValue(arena, w, fi);
-        if (obj.get("fact_line")) |fl| {
-            try w.writeAll(" (line=");
-            try writeJsonValue(arena, w, fl);
-            try w.writeAll(")");
-        }
-        try w.writeAll("  ");
+        try writeOpinionTarget(arena, w, .{ .source = obj.get("fact_source"), .count = obj.get("fact_count"), .number = obj.get("fact_line") }, "line");
     }
     if (obj.get("opinion")) |op| {
         switch (op) {
@@ -1483,6 +1501,28 @@ test "a fact of a kind no reader knows is never marked as a fact" {
     try testing.expectEqual(Mark.report, markOf("fact", null, true));
     try testing.expectEqual(Mark.report, markOf("opinion", "model_call", true));
     try testing.expectEqual(Mark.report, markOf(null, "model_call", true));
+}
+
+test "an opinion says which line of the record it is about, or that it is about none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,";
+    for ([_][2][]const u8{
+        .{ "\"fact_index\":3,\"fact_line\":12,\"fact_count\":4,\"fact_source\":\"disk_tap\",\"opinion\":\"unverified_touched\"}", "fact #3 (disk_tap, count 4, n 12)  unverified_touched" },
+        .{ "\"target\":\"report\",\"report_index\":1,\"report_count\":4,\"report_n\":2,\"report_source\":\"kernel_ring\",\"opinion\":\"matched\"}", "report #1 (kernel_ring, count 4, n 2)  matched (still unverified)" },
+        // The record has no number for the line, or none whose count is known.
+        .{ "\"fact_index\":3,\"fact_line\":0,\"fact_source\":\"disk_tap\",\"opinion\":\"unverified_touched\"}", "fact #3 (no line in the record)  unverified_touched" },
+        .{ "\"fact_index\":3,\"fact_line\":12,\"fact_source\":\"disk_tap\",\"opinion\":\"unverified_touched\"}", "fact #3 (no line in the record)  unverified_touched" },
+        .{ "\"target\":\"report\",\"report_index\":1,\"report_count\":0,\"report_n\":0,\"opinion\":\"mismatch\"}", "report #1 (no line in the record)  MISMATCH (disagrees with facts)" },
+        // An older helper says no source: its number is shown as it is.
+        .{ "\"fact_index\":3,\"fact_line\":12,\"opinion\":\"unverified_touched\"}", "fact #3 (line=12)  unverified_touched" },
+        .{ "\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"matched\"}", "report #1 (n=2)  matched (still unverified)" },
+    }) |case| {
+        var aw: Writer.Allocating = .init(arena.allocator());
+        const raw = try std.mem.concat(arena.allocator(), u8, &.{ head, case[0] });
+        try testing.expectEqual(Mark.opinion, try writeOpinionContent(arena.allocator(), &aw.writer, raw));
+        try testing.expectEqualStrings(case[1], aw.written());
+    }
 }
 
 test "a line's mark reads its source: an event's name from outside the engine is not a fact" {

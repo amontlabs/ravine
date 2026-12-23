@@ -338,8 +338,10 @@ RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
 /* Waits up to timeout_ms (-1: no limit; below -1: RAVINE_INVALID_ARGUMENT) for the engine's next
  * events, and applies them. events_json is {"v":10,"events":[...]}, with
  * "ignored_folders_copied":[op,...] when imports among them, named by their operation, copied a
- * folder that Git ignores, since it was what the person chose; an engine on another machine never
- * says it. RAVINE_FOLLOW_RESYNC means the
+ * folder that Git ignores, since it was what the person chose, and "import_notes":[{"op":op,
+ * "words":"..."},...] when the engine kept words of one: which file of this Mac stopped it, or which
+ * folder it went on without, and why. An engine on another machine never says either.
+ * RAVINE_FOLLOW_RESYNC means the
  * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
  * engine, events that could not be handed out): read it again with ravine_engine_snapshot. */
 RavineStatus ravine_engine_follow(RavineClient client, int32_t timeout_ms, RavineFollow *out);
@@ -443,7 +445,7 @@ RavineStatus ravine_checkpoints_create(RavineClient client, uint64_t computer, R
 RavineStatus ravine_checkpoints_list(RavineClient client, uint64_t computer, RavineBuf *out_json);
 RavineStatus ravine_checkpoints_restore(RavineClient client, uint64_t computer, uint64_t checkpoint, RavineAccepted *out);
 RavineStatus ravine_checkpoints_fork(RavineClient client, uint64_t computer, uint64_t checkpoint, RavineStr name, RavineAccepted *out);
-/* {"v":9,"gaps":[{"kind":"gap","text":"..."}],"omitted_gaps":0,"rows":[...]}: the files that
+/* {"v":10,"gaps":[{"kind":"gap","text":"..."}],"omitted_gaps":0,"rows":[...]}: the files that
  * differ, and what the record is missing of them, each as a receipt's gap says it; a file may be
  * missing from rows when gaps is not empty. An engine from before it could say leaves out gaps and
  * omitted_gaps. */
@@ -504,7 +506,8 @@ RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBu
 RavineStatus ravine_record_disk_gap_is_loss(RavineStr reason, bool *out_loss);
 RavineStatus ravine_record_verify(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Matcher opinions for one computer, stored apart from its record (opinions.jsonl), one JSON
- * object per line. An opinion is never a fact. after_line is 1-based. */
+ * object per line. An opinion is never a fact. after_line is 1-based. The end of the file can be taken
+ * back and written again while it is read: the lines handed out are of the file as it was at one time. */
 RavineStatus ravine_record_opinions(RavineClient client, uint64_t computer, RavineOptU32 limit, RavineOptU64 after_line, RavineBuf *out_jsonl);
 
 /* receipts. A receipt is named by the checkpoint that ends it.

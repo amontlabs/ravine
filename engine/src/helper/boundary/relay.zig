@@ -871,7 +871,13 @@ pub const Way = enum {
 };
 
 const HandoffKind = enum { tcp, tcp_denied, udp, icmp };
-const Handoff = struct { kind: HandoffKind, address: net.Address };
+/// `from_port`: the computer's port. `isn`: the sequence number the connection's first packet
+/// began with, when the network stack gives it.
+const Handoff = struct { kind: HandoffKind, address: net.Address, from_port: u16, isn: ?u32 = null };
+
+/// What the network stack adds after a handoff's addresses: the connection's first sequence number,
+/// four bytes, of a type the PROXY protocol leaves to its users.
+const tlv_isn = 0xe1;
 
 fn readExact(s: *net.Stream, buf: []u8, deadline: i64) bool {
     var got: usize = 0;
@@ -891,6 +897,21 @@ fn handoffAddress(fam: u8, body: []const u8) ?net.Address {
     };
 }
 
+/// The first sequence number in `more`, what stands after a handoff's addresses: values each with
+/// its type and its length. One of a type not known here is passed over, and one cut short ends
+/// them: the connection is served all the same, and its line names no number.
+fn isnIn(more: []const u8) ?u32 {
+    var rest = more;
+    while (rest.len >= 3) {
+        const len = std.mem.readInt(u16, rest[1..3], .big);
+        if (len > rest.len - 3) return null;
+        const value = rest[3..][0..len];
+        if (rest[0] == tlv_isn and len == 4) return std.mem.readInt(u32, value[0..4], .big);
+        rest = rest[3 + len ..];
+    }
+    return null;
+}
+
 /// Reads the PROXY protocol header the network stack puts before a connection it hands over,
 /// and returns the address and protocol kind the computer asked for, bounded by one monotonic deadline.
 fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
@@ -903,7 +924,11 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
     const len = std.mem.readInt(u16, head[14..16], .big);
     var body: [216]u8 = undefined;
     if (len > body.len or !readExact(&s, body[0..len], deadline)) return null;
-    const address = handoffAddress(head[13] & 0xf0, body[0..len]) orelse return null;
+    const fam = head[13] & 0xf0;
+    const address = handoffAddress(fam, body[0..len]) orelse return null;
+    // The two addresses, then the two ports.
+    const addresses: usize = if (fam == 0x10) 8 else 32;
+    const from_port = std.mem.readInt(u16, body[addresses..][0..2], .big);
     const proto = head[13] & 0x0f;
     const kind: HandoffKind = if (head[12] == 0x20)
         (if (proto == 0x01) .tcp_denied else return null)
@@ -913,7 +938,7 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
         0x00 => .icmp,
         else => return null,
     };
-    return .{ .kind = kind, .address = address };
+    return .{ .kind = kind, .address = address, .from_port = from_port, .isn = isnIn(body[addresses + 4 .. len]) };
 }
 
 /// Reads what a socket holds and leaves it there. Bytes left unread keep the socket readable, so
@@ -988,6 +1013,8 @@ pub fn serve(shared: *Shared, fd: net.Fd, way: Way) void {
 pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
     var name_buf: [256]u8 = undefined;
     var asked: ?net.Address = null;
+    var from_port: u16 = 0;
+    var isn: ?u32 = null;
     var named: ?[]const u8 = null;
     var port: u16 = 443;
     switch (way) {
@@ -997,7 +1024,11 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
                 return;
             };
             switch (h.kind) {
-                .tcp => asked = h.address,
+                .tcp => {
+                    asked = h.address;
+                    from_port = h.from_port;
+                    isn = h.isn;
+                },
                 .tcp_denied, .udp, .icmp => {
                     var addr_buf: [64]u8 = undefined;
                     const id = shared.next_id.fetchAdd(1, .monotonic);
@@ -1019,7 +1050,7 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
         },
     }
     if (asked) |a| port = a.port;
-    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd, .cancel = cancel }, .asked = asked, .named = named, .port = port, .cancel = cancel };
+    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd, .cancel = cancel }, .asked = asked, .from_port = from_port, .isn = isn, .named = named, .port = port, .cancel = cancel };
     conn.run();
     conn.leave();
 }
@@ -1149,6 +1180,10 @@ const Connection = struct {
     /// Ends every wait of the connection when readable (`serveOr`); -1 for none.
     cancel: net.Fd = -1,
     asked: ?net.Address,
+    /// The computer's own port, and the sequence number its first packet began with, when the network
+    /// stack gave them: with `asked`, they name the connection as a report of the kernel's does.
+    from_port: u16 = 0,
+    isn: ?u32 = null,
     named: ?[]const u8,
     /// The port the computer asked for, by the network stack or by `CONNECT`: the port reached.
     port: u16,
@@ -1178,6 +1213,18 @@ const Connection = struct {
     fn dialedText(self: *const Connection, buf: *[64]u8) []const u8 {
         const a = self.dialed orelse return "";
         return a.written(buf);
+    }
+
+    /// What names the connection among the computer's own, as the fields that end its line: the address
+    /// it asked for, which is not the one reached when that was a placeholder, its port, and its first
+    /// sequence number. Empty for one the network stack did not hand over.
+    fn keyFields(self: *const Connection, buf: *[128]u8) []const u8 {
+        const asked = self.asked orelse return "";
+        var addr_buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(buf);
+        w.print(",\"asked\":\"{s}\",\"sport\":{d}", .{ asked.written(&addr_buf), self.from_port }) catch return "";
+        if (self.isn) |isn| w.print(",\"isn\":{d}", .{isn}) catch return "";
+        return w.buffered();
     }
 
     /// What the registry hands a connection it lets through: the policy it was decided by.
@@ -1527,9 +1574,11 @@ const Connection = struct {
         const client_conn = self.client.conn orelse return;
         var esc_buf: [300]u8 = undefined;
         var addr_buf: [64]u8 = undefined;
-        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
+        var key_buf: [128]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"{s}", .{
             self.id,                                     rec.esc(&esc_buf, self.host),               self.dialedText(&addr_buf),              self.ech,
             std.mem.span(tls.stls_version(client_conn)), std.mem.span(tls.stls_cipher(client_conn)), std.mem.span(tls.stls_version(up_conn)), std.mem.span(tls.stls_cipher(up_conn)),
+            self.keyFields(&key_buf),
         });
     }
 
@@ -1732,8 +1781,10 @@ const Connection = struct {
         var esc_buf: [300]u8 = undefined;
         tunnel(&self.client, &self.upstream, self.hello_buf[0..self.hello_taken], self.shared.timeouts.idle_ms);
         var addr_buf: [64]u8 = undefined;
-        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
-            self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
+        var key_buf: [128]u8 = undefined;
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}{s}", .{
+            self.id,                  rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
+            self.keyFields(&key_buf),
         });
         self.endClient(false);
         self.endUpstream(false);
@@ -7724,6 +7775,87 @@ test "B4: open mode passes non-TLS TCP connections unread while limited mode ref
     _ = try p2.readSome(&buf2);
     try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
     try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"no-tls-hello\"") != null);
+}
+
+/// `proxyHeader`, with `more` after the addresses, as the network stack adds what else it knows.
+fn proxyHeaderWith(buf: []u8, dst: net.Address, more: []const u8) []const u8 {
+    const head = proxyHeader(dst);
+    @memcpy(buf[0..head.len], &head);
+    @memcpy(buf[head.len..][0..more.len], more);
+    std.mem.writeInt(u16, buf[14..16], @intCast(12 + more.len), .big);
+    return buf[0 .. head.len + more.len];
+}
+
+test "a connection's line says the address it asked for, its port there and the number it began with" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "key");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+
+    const asked = net.Address.loopback(host.port);
+    // One of a kind nobody knows stands before the number, and one without it says no number.
+    const unknown = "\x05\x00\x02ab";
+    for ([_]struct { more: []const u8, says: []const u8 }{
+        .{ .more = unknown ++ "\xe1\x00\x04\xfe\xdc\xba\x98", .says = "\"asked\":\"127.0.0.1:{d}\",\"sport\":50000,\"isn\":4275878552}" },
+        .{ .more = unknown, .says = "\"asked\":\"127.0.0.1:{d}\",\"sport\":50000}" },
+    }, 1..) |case, n| {
+        const fd = try connectUnix(path);
+        defer net.close(fd);
+        const p: Peer = .{ .fd = fd };
+        var head: [64]u8 = undefined;
+        try p.write(proxyHeaderWith(&head, asked, case.more));
+        try p.write("GET /plain HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        var buf: [4096]u8 = undefined;
+        while (try p.readSome(&buf) != 0) {}
+        _ = c.shutdown(fd, c.SHUT.WR);
+        const ends = std.mem.find(u8, case.says, "{d}").?;
+        var want: [128]u8 = undefined;
+        try waitRecorded(h, try std.fmt.bufPrint(&want, "{s}{d}{s}", .{ case.says[0..ends], host.port, case.says[ends + 3 ..] }));
+        try testing.expectEqual(@as(u32, @intCast(n)), host.served.load(.acquire));
+    }
+}
+
+test "what the network stack adds to a handoff gives the number, or none, and never ends the connection" {
+    const number = "\xe1\x00\x04\x00\x00\x00\x07";
+    for ([_]struct { []const u8, ?u32 }{
+        .{ "", null },
+        .{ number, 7 },
+        .{ "\x04\x00\x00" ++ number, 7 },
+        // Of another length, cut short, or after one that is: no number.
+        .{ "\xe1\x00\x03abc", null },
+        .{ number[0..6], null },
+        .{ "\xe1", null },
+        .{ "\x05\xff\xffab" ++ number, null },
+    }) |case| for ([_]bool{ false, true }) |six| {
+        var pair: [2]net.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+        defer for (pair) |fd| net.close(fd);
+        var buf: [96]u8 = undefined;
+        const head = if (six) six_head: {
+            const four = proxyHeader(net.Address.loopback(443));
+            @memcpy(buf[0..16], four[0..16]);
+            buf[13] = 0x21;
+            std.mem.writeInt(u16, buf[14..16], @intCast(36 + case[0].len), .big);
+            @memset(buf[16..48], 0x20);
+            @memcpy(buf[48..52], four[24..28]);
+            @memcpy(buf[52..][0..case[0].len], case[0]);
+            break :six_head buf[0 .. 52 + case[0].len];
+        } else proxyHeaderWith(&buf, net.Address.loopback(443), case[0]);
+        try (Peer{ .fd = pair[1] }).write(head);
+        const got = readHandoff(pair[0], -1, 1000) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(case[1], got.isn);
+        try testing.expectEqual(@as(u16, 50000), got.from_port);
+        try testing.expectEqual(@as(u16, 443), got.address.port);
+    };
 }
 
 test "B4: UDP and ICMP handoff notifications record denied-attempt facts" {
