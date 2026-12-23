@@ -372,7 +372,14 @@ fi
 # that installs the valid programs of above. `zig cc` fails once on the file $tmp/fail-once names.
 whole="$tmp/whole"
 mkdir -p "$whole"
-cp "$fakes/curl" "$fakes/sha256sum" "$whole/"
+cp "$fakes/curl" "$whole/"
+# What is no pinned archive is hashed for real, so that the payload's mark is the one a release reads.
+real_sum="$(command -v sha256sum || echo "shasum -a 256")"
+cat >"$whole/sha256sum" <<SH
+#!/bin/sh
+case "\$1" in */tarballs/*) exec "$fakes/sha256sum" "\$1" ;; esac
+exec $real_sum "\$@"
+SH
 cat >"$whole/tar" <<'SH'
 #!/bin/sh
 into="$2"; name="${4##*/}"; name="${name%.tar.gz}"; mkdir -p "$into/$name"; cd "$into/$name" || exit 1
@@ -430,6 +437,34 @@ fi
 staging --bins-only --out "$tmp/first" || { tail -n 5 "$tmp/staging.log" >&2; exit 1; }
 if [[ "$(cat "$tmp/whole-deps"/prefix-*/lib/libzstd.a)" != $'1_one.o\n2_two.o\n3_three.o' ]]; then
   echo "test-linux-bundle.sh: libzstd.a was built without one of its files" >&2
+  exit 1
+fi
+
+# 12. Only what a release ships is marked as staged from this source: programs built safe, with a VM
+# runtime of this vm/ tree. Without the mark a release refuses the payload.
+runtime="$tmp/runtime"
+mkdir -p "$runtime" "$tmp/runtime-in"
+cp "$valid/libkrun.so" "$valid/gvproxy" "$valid/vmlinux" "$tmp/runtime-in/"
+chmod +x "$tmp/runtime-in/gvproxy"
+echo config >"$tmp/runtime-in/config"
+"$tree/vm/stage.sh" --target linux-x86_64 --package "$tmp/runtime-in" "$tmp/runtime-release" >/dev/null
+tar -C "$runtime" -xJf "$tmp/runtime-release/"*.tar.xz
+old_runtime="$tmp/old-runtime"
+cp -R "$runtime" "$old_runtime"
+sed -i.bak 's/"vm_tree_hash": "[0-9a-f]*"/"vm_tree_hash": "0123456789abcdef"/' "$old_runtime/MANIFEST.json"
+# marked OPTIONS...: whether the payload staged with OPTIONS bears the mark of this source.
+marked() {
+  staging --out "$tmp/payload" "$@" || { echo "test-linux-bundle.sh: staging failed: $*" >&2; tail -n 5 "$tmp/staging.log" >&2; exit 1; }
+  [[ "$(cat "$tmp/payload/.source" 2>/dev/null)" == "$("$tree/app/Scripts/stage-linux-server.sh" --source-hash)" ]]
+}
+marked --runtime-dir "$runtime" ||
+  { echo "test-linux-bundle.sh: a payload a release ships was not marked" >&2; exit 1; }
+if marked --runtime-dir "$runtime" --optimize debug; then
+  echo "test-linux-bundle.sh: a payload of debug programs was marked as one a release ships" >&2
+  exit 1
+fi
+if marked --runtime-dir "$old_runtime"; then
+  echo "test-linux-bundle.sh: a payload with a VM runtime of another tree was marked as one of this source" >&2
   exit 1
 fi
 
