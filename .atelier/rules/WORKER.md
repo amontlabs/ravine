@@ -30,8 +30,9 @@ The stop hook sends you back while a rebase is open, something is uncommitted, a
 6. Broken things outside your scope, for the orchestrator.
 
 ## Ravine
-- The plan's lists, every taken decision that is not replaced and the entries your task names bind you. `plan show <id>` prints them for one entry. Build by them. One you think should change goes in your report under 6, with your reason.
-- Never change `plan/` unless your task says so.
+- The plan's lists, every taken decision that is not replaced and the entries your task names bind you as the engineering contract. `plan show <id>` prints them for one entry. Build by them. One you think should change goes in your report under 6, with your reason.
+- Never invent user-facing product behavior, defaults, CLI commands or setup flows on your own: if a user-facing choice is missing, stop and report it for the owner rather than guessing.
+- Never change `plan/` unless your task says so. When your task changes user-facing app behavior, defaults or CLI commands, update the matching page in `docs/` in the same branch and verify examples against the built binary.
 - Use Node.js 26. Disk is tight: send long output to a log file and read the summary.
 - When changing `engine/`, follow the checking loop in `guides/engine-checks.md` (`zig build check-source`, `zig build test` in both `prod` and `-Dlimits_profile=tiny`, `zig build test-driver-contract` when touching protocol, drivers, or helper boundaries, and `sim` / `sim-tiny` / `loop-sim` when touching core, protocol, loop or storage).
 - When adding a helper output file, register it in `engine/src/helper/runner/artifacts.zig`; when adding an app action or enum case, keep `app/Tests/RavineAppTests/UIContractParityTests.swift` passing. Every new contract or check must include a planted-fault self-check (`check-must-catch-a-fault`).
