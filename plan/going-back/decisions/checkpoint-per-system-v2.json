@@ -7,5 +7,6 @@
   "replaces": [
     "checkpoint-per-system"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "checkpoint-per-system-v3"
 }

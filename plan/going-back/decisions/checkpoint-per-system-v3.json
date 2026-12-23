@@ -6,5 +6,6 @@
   ],
   "replaces": [
     "checkpoint-per-system-v2"
-  ]
+  ],
+  "verdict": "take"
 }
