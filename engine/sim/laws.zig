@@ -5627,7 +5627,7 @@ fn realisedCount(t: *const Transition, c: *const Change) usize {
 }
 
 /// `Realise`: the ports the input opened last are, in order, every pre-granted listener of a
-/// computer that listens, not passed over and with no port, while the tables have room, each at
+/// computer that listens, not passed over, that no link waits at and with no port, while the tables have room, each at
 /// the first free port of your Mac, with the open that binds it; as many as the input's events
 /// and effects still hold, and the rest due at once.
 fn realisedAs(t: *const Transition, c: *const Change) bool {
@@ -5648,6 +5648,10 @@ fn realisedAs(t: *const Transition, c: *const Change) bool {
         if (l.passed or !coveredIn(t.after.port_grants.constSlice(), l.computer, l.port)) continue;
         const owner = rowOf(&t.after.computers, l.computer) orelse return false;
         if (!moves.listens(owner.state)) continue;
+        const for_a_link = for (t.after.links.constSlice()) |*link| {
+            if (link.computer == l.computer and link.callback_port == l.port) break true;
+        } else false;
+        if (for_a_link) continue;
         var mine: usize = 0;
         var busy = false;
         for (ports[0 .. mid_ports + made]) |*p| {

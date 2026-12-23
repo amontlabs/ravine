@@ -799,6 +799,15 @@ pub fn extensionRowIndex(rows: []const api.ExtensionRow, computer: ids.ComputerI
     return null;
 }
 
+/// Whether one of `links` that waits for your yes is to come back at `port` of `computer`: what listens
+/// there is the program of that sign-in, and the port of your Mac it needs is that same one.
+pub fn signInWaits(links: []const api.LinkRow, computer: ids.ComputerId, port: u16) bool {
+    for (links) |*link| {
+        if (link.computer == computer and link.callback_port == port) return true;
+    }
+    return false;
+}
+
 pub fn coveredBy(grants: []const api.PortRange, computer: ids.ComputerId, port: u16) bool {
     for (grants) |g| {
         if (g.computer == computer and g.first <= port and port <= g.last) return true;

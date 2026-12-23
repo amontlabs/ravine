@@ -88,13 +88,16 @@ const s_last_input = 72;
 const s_last_event = 80;
 const s_body_size = 88;
 
-/// The format `state` is written in: the newest while a computer is paused for its disk, or while the
-/// close of a port makes room for a link (`ClosingPort.then`). Once no computer is paused so, a save leaves out of the ring's past events why one was. The record has their lines by then, written
+/// The format `state` is written in: the newest while a computer is paused for its disk, while the close
+/// of a port makes room for a link (`ClosingPort.then`), or while a pre-granted listener has no port
+/// because a sign-in waits for it, which a build of an older format takes for damage. Once no computer is
+/// paused so, a save leaves out of the ring's past events why one was. The record has their lines by then, written
 /// before the input after them was taken, and no client is given the events without what they said
 /// (`events.Ring.clients_from`).
 pub fn formatOf(state: *const State) u16 {
     for (state.computers.constSlice()) |*c| if (c.pause_cause != null) return state_format_version;
     for (state.operations.constSlice()) |*op| if (linkAfter(op) != null) return state_format_version;
+    for (state.listeners.constSlice()) |*l| if (leftToASignIn(state, l)) return state_format_version;
     return state_format_uncaused;
 }
 
@@ -153,6 +156,15 @@ pub fn encodeStateV12(state: *const State, save: u64, buf: []u8) api.EncodeError
     var w: api.BufferWriter = .{ .buf = buf[state_header_size..] };
     try encodeStateBodyV12(&w, state);
     return writeStateHeader(state, save, state_format_uncaused, buf, w.pos);
+}
+
+/// Whether a pre-grant covers the listener `l`, and a sign-in that waits for its port alone keeps it from
+/// having one.
+fn leftToASignIn(state: *const State, l: *const api.ListenerRow) bool {
+    if (l.passed or !state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) return false;
+    if (!state_mod.coveredBy(state.port_grants.constSlice(), l.computer, l.port)) return false;
+    for (state.ports.constSlice()) |*p| if (p.computer == l.computer and p.guest_port == l.port) return false;
+    return true;
 }
 
 /// The link the close `op` makes room for, when it is one that does.

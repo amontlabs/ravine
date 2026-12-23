@@ -5554,6 +5554,7 @@ test "a yes to a sign-in started again closes the port of the one given up, and 
     try testing.expectEqual(m.again, said.link);
     try testing.expectEqual(m.first, h.lastEffect().effect.close_port.port);
     try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+    try expectReadAtNextStart(&h);
     // It is answered: a second yes changes nothing.
     try testing.expectEqual(refused(.operation_under_way), try approveFirst(&h, m.session, m.next + 1));
     try h.run(.{ .clock = .{ .awake_ns = 1 } });
@@ -5629,4 +5630,35 @@ test "a yes to a sign-in leaves the port of another computer's, of one being bou
     try h.finish(close, .ok);
     try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 5, .{ .links = .{ .approve = .{ .link = third } } }));
     try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+}
+
+test "a pre-grant opens no port a sign-in waits for, before your yes and after it, and opens it once the link is gone" {
+    const Then = enum { approved, denied, expired };
+    for (std.enums.values(Then)) |then| {
+        errdefer std.debug.print("case {s}\n", .{@tagName(then)});
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 65535)));
+        // The program asks for its link, and the helper sees it listen within a second.
+        try h.run(try asked(m.base, signin_link ++ "first"));
+        try h.run(listening(m.base, 1, &.{ 1455, 3000 }));
+        try testing.expect(portOf(&h, m.base, 1455) == null);
+        try testing.expect(portOf(&h, m.base, 3000) != null);
+        try expectReadAtNextStart(&h);
+        // A build that opens every pre-granted listener does not read this state as its own.
+        try testing.expectEqual(core.codec.state_format_version, core.codec.formatOf(h.state));
+        try finishAll(&h, .ok);
+        switch (then) {
+            .approved => {
+                _ = (try acceptedOf(try approveFirst(&h, m.session, m.next + 1))).link_callback;
+                try testing.expectEqual(api.PortKind.oneshot_callback, portOf(&h, m.base, 1455).?.kind);
+                continue;
+            },
+            .denied => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .links = .{ .deny = .{ .link = h.state.links.items[0].id } } })),
+            .expired => try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns } }),
+        }
+        try testing.expectEqual(api.PortKind.forward, portOf(&h, m.base, 1455).?.kind);
+        try testing.expectEqual(core.codec.state_format_uncaused, core.codec.formatOf(h.state));
+    }
 }

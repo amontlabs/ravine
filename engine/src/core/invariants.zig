@@ -700,7 +700,8 @@ fn checkGrants(grants: []const api.PortRange) InvariantError!void {
 
 /// What a report and a pre-grant leave: listeners only of a computer whose run may go on; an
 /// open pre-granted port covered by a pre-grant; and a covered listener not passed over of a
-/// computer that listens has its port, unless a table is full or its opening is due.
+/// computer that listens has its port, unless a sign-in waits for that port, a table is full or its
+/// opening is due.
 fn checkReach(state: *const State) InvariantError!void {
     const ports = state.ports.constSlice();
     const grants = state.port_grants.constSlice();
@@ -731,7 +732,7 @@ fn checkReach(state: *const State) InvariantError!void {
                 break;
             }
         }
-        if (!has_row) missing_port = true;
+        if (!has_row and !state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) missing_port = true;
     }
     for (ports) |*p| {
         switch (p.state) {

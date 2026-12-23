@@ -2796,8 +2796,8 @@ fn eventsSoFar(ctx: *const Ctx) u64 {
     return range.last - range.first + 1;
 }
 
-/// Opens every pre-granted listener of a computer that listens that is not passed over and
-/// whose port has no row, lowest port first, while the tables have room (`Realise`): the only
+/// Opens every pre-granted listener of a computer that listens that is not passed over, for which no
+/// sign-in waits and whose port has no row, lowest port first, while the tables have room (`Realise`): the only
 /// way a report opens a port, and only through a pre-grant of yours
 /// (`grant-needs-a-fact-or-you`). What one input's events and effects cannot hold is opened by
 /// the next, at once (`State.realise_due`).
@@ -2823,6 +2823,7 @@ fn realise(comptime p: Planted, ctx: *Ctx) Error!void {
             if (!last_comp_listens) continue;
             const grants = !need_grant or state_mod.coveredBy(state.port_grants.constSlice(), l.computer, l.port);
             if (!grants or portBusy(state, l.computer, l.port)) continue;
+            if (state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) continue;
             if (countOf(&state.ports, l.computer) >= limits.ports_per_computer) continue;
             if (ctx.out.effects.isFull() or eventsSoFar(ctx) + limits.realised_events > limits.events_per_input_max) {
                 due = true;
