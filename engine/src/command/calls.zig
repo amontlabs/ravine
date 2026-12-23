@@ -30,6 +30,7 @@ const secret_input = @import("secret_input.zig");
 const failure = @import("failure.zig");
 const recipe = @import("recipe.zig");
 const recipes = @import("recipes");
+const ssh = @import("ssh");
 
 const api = engine.api;
 const sys = io.sys;
@@ -766,7 +767,7 @@ fn remoteComputers(gpa: std.mem.Allocator, opts: client_mod.Options, h: *const f
 fn emitComputerRows(s: *Session, t: *text.Table(table.ComputerLine), host: []const u8, rows: []const api.ComputerSummary) RunError!void {
     for (rows) |*row| {
         var alias_buf: AliasBuf = undefined;
-        const line: table.ComputerLine = .of(host, aliasFrom(&alias_buf, row.ssh_alias.slice(), host), row);
+        const line: table.ComputerLine = .of(host, sshNameOf(&alias_buf, row, host), row);
         if (s.json) try jsonl.line(s.world.out, table.ComputerLine, &line) else try t.add(&line);
     }
 }
@@ -855,16 +856,19 @@ fn fromHost(err: client_mod.Error) Failure {
     };
 }
 
-const AliasBuf = [api.SshAlias.capacity + 1 + fleet.name_max]u8;
+const AliasBuf = [ssh.names.alias_max + 1 + fleet.name_max]u8;
 
-/// What ssh is given from this machine to reach a computer its engine names `alias`: the alias
-/// itself for a computer of this machine, and `alias.host` for one of the registered host
-/// `host`, as this machine's entries name it. A computer with no alias there has none here.
-fn aliasFrom(buf: *AliasBuf, alias: []const u8, host: []const u8) []const u8 {
-    if (alias.len == 0 or std.mem.eql(u8, host, fleet.local_name)) return alias;
-    return std.fmt.bufPrint(buf, "{s}.{s}", .{ alias, host }) catch |err| switch (err) {
-        // The buffer holds the longest alias and the longest host's name.
-        error.NoSpaceLeft => alias,
+/// What ssh is given from this machine to reach the computer `row` of `host`: the alias its engine
+/// gives it for one of this machine, and `name.host` for one of a registered host, as this machine's
+/// entries name it (`ravine ssh-entries`). The alias a host's engine gives says which names that
+/// host's own ssh settings leave free there, and nothing of the names here. Empty when it has none.
+fn sshNameOf(buf: *AliasBuf, row: *const api.ComputerSummary, host: []const u8) []const u8 {
+    if (std.mem.eql(u8, host, fleet.local_name)) return row.ssh_alias.slice();
+    const name = row.name.slice();
+    if (!ssh.names.validAlias(name)) return "";
+    return std.fmt.bufPrint(buf, "{s}.{s}", .{ name, host }) catch |err| switch (err) {
+        // The buffer holds the longest of both; one past it would be no name ssh takes.
+        error.NoSpaceLeft => "",
     };
 }
 
@@ -2472,21 +2476,36 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
         };
         if (!still_limited) break;
         if (listed(&cur.hosts, h)) continue;
-        if (try inForce(s, f, .allow, computer, h)) |bad| return bad;
+        if (try inForce(s, f, .allow, computer, h)) |bad| {
+            // Attached already: this command is refused when it is run again.
+            if (first) try sayStillNeeded(s, f, computer, &hosts, false);
+            return bad;
+        }
     };
     if (read) for (hosts.constSlice()) |*h| {
         const cur = computerRow(f.view(), computer) orelse return .{ .refused = .unknown_computer };
         if (listed(&cur.read_hosts, h)) continue;
-        if (try inForce(s, f, .read, computer, h)) |bad| return bad;
+        if (try inForce(s, f, .read, computer, h)) |bad| {
+            if (first) try sayStillNeeded(s, f, computer, &hosts, allow and !initial_limited);
+            return bad;
+        }
     };
     if (!first) if (try mutate(s, &attach)) |bad| return bad;
-    const now = computerRow(f.view(), computer) orelse return null;
+    try sayStillNeeded(s, f, computer, &hosts, allow and !initial_limited);
+    return null;
+}
+
+/// Says what the hosts of a secret attached to `computer` still need for its value to reach them, each
+/// with the command that gives it. `allowed_nothing`: `--allow` was given, and the computer's network was
+/// not limited.
+fn sayStillNeeded(s: *Session, f: *const Follower, computer: api.ComputerId, hosts: *const api.SecretHosts, allowed_nothing: bool) RunError!void {
+    const now = computerRow(f.view(), computer) orelse return;
     const id = @backingInt(computer);
     switch (now.network_mode) {
         .closed => try warn(s, .network_closed, id, null, "Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.", .{id}),
         .open, .limited => {},
     }
-    if (allow and !initial_limited) {
+    if (allowed_nothing) {
         try warn(s, .allow_not_limited, id, null, "Computer {d}'s network is not limited: --allow allowed nothing.", .{id});
     }
     const now_limited = switch (now.network_mode) {
@@ -2501,7 +2520,6 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
             try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}{f}`.", .{ id, h.slice(), id, h.slice(), s.machine().flag() });
         }
     }
-    return null;
 }
 
 /// What a secret's hosts still need once it is attached, and what a computer made from a recipe
@@ -2830,14 +2848,23 @@ fn ruleOfLine(args: []const []const u8) !api.Rule {
 
 test "a computer of this machine is reached by its alias, and one of a host by alias.host" {
     var buf: AliasBuf = undefined;
-    try testing.expectEqualStrings("api", aliasFrom(&buf, "api", fleet.local_name));
-    try testing.expectEqualStrings("api.devbox", aliasFrom(&buf, "api", "devbox"));
-    try testing.expectEqualStrings("", aliasFrom(&buf, "", "devbox"));
-    // The longest alias and the longest host's name fit, whole.
-    const long_alias: [api.SshAlias.capacity]u8 = @splat('a');
+    var row: api.ComputerSummary = undefined;
+    row.name = try api.ComputerName.init("prod");
+    row.ssh_alias = try api.SshAlias.init("prod");
+    try testing.expectEqualStrings("prod", sshNameOf(&buf, &row, fleet.local_name));
+    try testing.expectEqualStrings("prod.devbox", sshNameOf(&buf, &row, "devbox"));
+    // Set aside by its engine, for a host of the same name in that machine's own ssh settings.
+    row.ssh_alias = .{};
+    try testing.expectEqualStrings("", sshNameOf(&buf, &row, fleet.local_name));
+    try testing.expectEqualStrings("prod.devbox", sshNameOf(&buf, &row, "devbox"));
+    // A name ssh is not given.
+    row.name = try api.ComputerName.init("localhost");
+    try testing.expectEqualStrings("", sshNameOf(&buf, &row, "devbox"));
+    // The longest name and the longest host's name fit, whole.
+    const long_name: [ssh.names.alias_max]u8 = @splat('a');
     const long_host: [fleet.name_max]u8 = @splat('h');
-    const longest = aliasFrom(&buf, &long_alias, &long_host);
-    try testing.expectEqual(@as(usize, buf.len), longest.len);
+    row.name = try api.ComputerName.init(&long_name);
+    try testing.expectEqual(@as(usize, buf.len), sshNameOf(&buf, &row, &long_host).len);
 }
 
 test "a rule on a service names its port, and its field with one kind of match and each value" {

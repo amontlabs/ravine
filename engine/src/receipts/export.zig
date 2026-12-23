@@ -530,7 +530,7 @@ pub const Outcome = enum {
 /// The boundary ends every connection that goes nowhere in one way, `refused`, and says why
 /// (`helper/boundary/relay.zig`). These are no refusal; the app holds the same list
 /// (`HostOutcome.swift`).
-const failures = [_][]const u8{ "host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time" };
+const failures = [_][]const u8{ "host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time", "program-left" };
 
 /// How the connection of the `host_reached` line `l` went.
 pub fn connectionOutcome(l: *const Line) Outcome {
@@ -3070,6 +3070,8 @@ test "a connection nobody refused is no refusal and no host reached: the host di
         .{ .why = "name-not-found", .outcome = .failed },
         .{ .why = "closed-before-hello", .outcome = .failed },
         .{ .why = "no-hello-in-time", .outcome = .failed },
+        // Its program left after your yes, while its host was reached.
+        .{ .why = "program-left", .outcome = .failed },
         .{ .why = "denied-by-rule", .outcome = .refused },
         .{ .why = "outbound-denied", .outcome = .refused },
         .{ .why = "destination-is-a-private-address", .outcome = .refused },

@@ -302,6 +302,8 @@ pub const Around = struct {
     len: usize,
     /// Where in the file the first part that was not given begins.
     unread: ?u64 = null,
+    /// How many parts were asked for by themselves and not given.
+    unread_parts: usize = 0,
 };
 
 /// The size of the parts a disk gives or does not give, each by itself.
@@ -319,9 +321,8 @@ pub fn readAround(ops: *const sys.Sys, fd: sys.Fd, buf: []u8, offset: u64, secto
     }
     const there = buf[0..@intCast(@min(buf.len, (try ops.fstat(fd)).size -| offset))];
     var got: Around = .{ .len = 0 };
-    var unread: usize = 0;
     while (got.len < there.len) {
-        if (unread == unread_max) {
+        if (got.unread_parts == unread_max) {
             @memset(there[got.len..], 0);
             got.len = there.len;
             break;
@@ -332,7 +333,7 @@ pub fn readAround(ops: *const sys.Sys, fd: sys.Fd, buf: []u8, offset: u64, secto
         const len = ops.preadFull(fd, part, at) catch ops.preadFull(fd, part, at) catch |err| switch (err) {
             error.ReadFailed => blk: {
                 @memset(part, 0);
-                unread += 1;
+                got.unread_parts += 1;
                 if (got.unread == null) got.unread = at;
                 break :blk part.len;
             },

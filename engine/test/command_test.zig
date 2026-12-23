@@ -7586,3 +7586,74 @@ test "an export too large to print is refused with the flag that writes it" {
         if (std.meta.eql(code, .source_full)) break;
     } else return error.RefusalNotListed;
 }
+
+test "secrets attach that went first says what the hosts still need when one is refused" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-attach-left");
+    defer e.stop();
+    const data = e.tmp.path();
+    for ([_][]const u8{ "first", "second" }) |name| {
+        var fds: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+        defer sys.close(fds[0]);
+        try sys.writeAll(fds[1], "tok_0123456789\n");
+        sys.close(fds[1]);
+        var host_buf: [32]u8 = undefined;
+        const added = try runIn(data, &.{ "secrets", "add", name, "--host", try std.fmt.bufPrint(&host_buf, "{s}.example", .{name}), "--value-stdin" }, .{ .stdin = fds[0] });
+        defer added.deinit();
+        try added.expectCode(0);
+    }
+    try support.waitIdle(data);
+    e.setMode(.hold);
+    for ([_][]const []const u8{ &.{ "secrets", "attach", "1", "api", "FIRST" }, &.{ "network", "allow-host", "api", "third.example" } }) |before| {
+        const other = try runIn(data, before, .{});
+        defer other.deinit();
+        try other.expectCode(0);
+    }
+    // Both stay under way: the attach is sent first and taken, and its host is refused.
+    e.setMode(.complete);
+    const ran = try runIn(data, &.{ "secrets", "attach", "2", "api", "SECOND", "--allow", "--read" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    try expectHolds(ran.out, "sees secret 2");
+    try expectHolds(ran.err, "operation_under_way");
+    try expectHolds(ran.err, "ravine network allow-host 1 second.example");
+    try expectHolds(ran.err, "ravine network read-host 1 second.example");
+    _ = e.mock.release(.ok);
+    try support.waitIdle(data);
+}
+
+test "a secret's value that is not UTF-8 is refused with a word on it" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-latin-1");
+    defer e.stop();
+    // One line of nine letters, the last of them as Latin-1 writes it.
+    const ran = try runProgram(&.{ "--data", e.tmp.path(), "secrets", "add", "db", "--host", "db.example.com", "--value-stdin" }, "touchont\xe9");
+    defer ran.deinit();
+    try ran.expectCode(1);
+    try expectHolds(ran.err, "invalid_input");
+    try expectHolds(ran.err, "UTF-8");
+    try expectLacks(ran.err, "touchont");
+}
+
+test "computers list gives a host's computer the name ssh reaches it by from this machine, whatever that host's own ssh settings leave it" {
+    var fleet: Fleet = .{ .local = undefined, .remote = undefined };
+    try fleet.start();
+    var stopped = false;
+    errdefer if (!stopped) fleet.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Neither engine gives an alias: on both, the person's own settings hold a host of that name.
+    for ([_][]const u8{ "prod", "prod.devbox" }) |name| (try fleet.ran(&.{ "computers", "setup", name, "limited" }, 0)).deinit();
+    try support.waitIdle(fleet.local.path());
+    try support.waitIdle(fleet.remote.path());
+    const rows = try fleet.lines(arena, &.{ "computers", "list", "--json" });
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqualStrings("local", str(rows[0], "host"));
+    try testing.expectEqualStrings("", str(rows[0], "ssh_alias"));
+    try testing.expectEqualStrings("devbox", str(rows[1], "host"));
+    try testing.expectEqualStrings("prod.devbox", str(rows[1], "ssh_alias"));
+    stopped = true;
+    try fleet.stop();
+}

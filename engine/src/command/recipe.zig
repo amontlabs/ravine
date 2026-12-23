@@ -117,7 +117,7 @@ fn registryFailure(err: (store.RegisterError || store.LoadError || store.RemoveE
 }
 
 /// Why the registered recipe `name` could not be read. Of one an earlier Ravine registered it says
-/// where its text is, which may be the only copy: with it the recipe is registered again.
+/// where its text is, which may be the only copy, and how the recipe is registered again.
 fn loadFailure(world: *const World, registry: *const Registry, name: []const u8, err: store.LoadError) Error!Failure {
     switch (err) {
         error.Older => try sayOlder(world, registry, name, "."),
@@ -126,23 +126,44 @@ fn loadFailure(world: *const World, registry: *const Registry, name: []const u8,
     return registryFailure(err);
 }
 
-fn sayOlder(world: *const World, registry: *const Registry, name: []const u8, so: []const u8) Writer.Error!void {
+/// Says that an earlier Ravine registered the recipe `name`, and how it is registered again: with its
+/// kept text when `add` takes it as it is. That Ravine read what this one refuses, such as `[agents]`:
+/// what to change is then said, for a copy, since the kept text is Ravine's own.
+fn sayOlder(world: *const World, registry: *const Registry, name: []const u8, so: []const u8) Error!void {
     try world.err.writeAll("Recipe ");
     try io.printable.writeEscaped(world.err, name);
     try world.err.writeAll(" was registered by an earlier Ravine");
     try world.err.writeAll(so);
     var buf: sys.PathBuf = undefined;
-    if (registry.textPath(&buf, name)) |path| {
+    const path = registry.textPath(&buf, name) catch |err| switch (err) {
+        // Too long to name: the failure says how it is registered again.
+        error.IoFailed => {
+            try world.err.writeByte('\n');
+            return world.err.flush();
+        },
+    };
+    const report = try world.gpa.create(preflight.Report);
+    defer world.gpa.destroy(report);
+    const source: ?[]u8 = readSource(world.gpa, path) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.SourceUnreadable, error.SourceTooLarge => null,
+    };
+    defer if (source) |s| world.gpa.free(s);
+    const taken = if (source) |s| readEither(report, s, null) != null else false;
+    if (taken) {
         try world.err.writeAll(" Its text is kept: ravine recipe add ");
         try io.printable.writeEscaped(world.err, name);
         try world.err.writeByte(' ');
         try text.writeQuoted(world.err, path);
-        try world.err.writeAll(" registers it again.");
-    } else |err| switch (err) {
-        // Too long to name: the failure says how it is registered again.
-        error.IoFailed => {},
+        try world.err.writeAll(" registers it again.\n");
+    } else {
+        try world.err.writeAll(" Its text is kept in ");
+        try text.writeQuoted(world.err, path);
+        try world.err.writeAll(". Copy it, change the copy, and register that: ravine recipe add ");
+        try io.printable.writeEscaped(world.err, name);
+        try world.err.writeAll(" <file.toml>\n");
+        if (source != null) try report.writeText(world.err);
     }
-    try world.err.writeByte('\n');
     try world.err.flush();
 }
 
@@ -212,10 +233,16 @@ fn sayPreflight(world: *const World, report: *const preflight.Report, json: bool
 /// The recipe's plan for this machine, or for the other architecture when it only fits there.
 /// Null when it gives neither: `report` then holds why not here, and it is said.
 fn planForEither(world: *const World, report: *preflight.Report, source: []const u8, resolved: ?*const nix.Resolved) Writer.Error!?*const preflight.Plan {
+    if (readEither(report, source, resolved)) |plan| return plan;
+    try sayPreflight(world, report, false);
+    return null;
+}
+
+/// `planForEither`, with nothing said.
+fn readEither(report: *preflight.Report, source: []const u8, resolved: ?*const nix.Resolved) ?*const preflight.Plan {
     if (readPreflight(report, source, resolved, native_arch)) |plan| return plan;
     if (readPreflight(report, source, resolved, otherArch(native_arch))) |plan| return plan;
     _ = readPreflight(report, source, resolved, native_arch);
-    try sayPreflight(world, report, false);
     return null;
 }
 
@@ -328,6 +355,7 @@ fn askInComputer(world: *const World, data: []const u8, commits: []const nix.Nix
         .ok => |v| v,
         .failed => |f| return f,
     };
+    if (vm.noRoom()) |failed| return failed;
     var local_vm: LocalVm = undefined;
     local_vm.init(world, &vm);
     const cfg = local_vm.config(data, world, &vm);
@@ -981,6 +1009,18 @@ const LocalVmPaths = struct {
     kernel_path: []const u8,
     libkrun_path: []const u8,
     gvproxy_path: []const u8,
+
+    /// Why no build computer can start, or null: the socket its helper would listen on is in the build
+    /// data directory, whose path is longer than the engine's, and has no room there. The helper would
+    /// end, and only its log would say why.
+    fn noRoom(vm: *const LocalVmPaths) ?Failure {
+        var buf: [io.socket.path_len_max + 1]u8 = undefined;
+        // Every id is as long as any other in the path.
+        _ = io.socket.helperSocketPath(&buf, vm.build_data, 1) catch |err| switch (err) {
+            error.PathTooLong, error.BadPath => return .socket_path_too_long,
+        };
+        return null;
+    }
 };
 
 fn locateLocalVmPaths(arena: std.mem.Allocator, world: *const World, data: []const u8, paths: parse.RecipePaths) error{OutOfMemory}!union(enum) { ok: LocalVmPaths, failed: Failure } {
@@ -1071,12 +1111,15 @@ fn resolveLocal(
     };
     var local_vm: LocalVm = undefined;
     local_vm.init(world, &vm);
-    const cfg = local_vm.config(data, world, &vm);
+    var cfg = local_vm.config(data, world, &vm);
+    // A recipe whose lock holds all it names is resolved with no computer.
+    if (vm.noRoom() != null) cfg.runner.spawn_fn = refuseBuild;
     var vm_resolver: resolve.VmResolver = .{ .cfg = &cfg };
     if (world.building_recipe) |building| building.store(true, .release);
     defer if (world.building_recipe) |building| building.store(false, .release);
     const resolved = vm_resolver.resolver().resolve(world.gpa, recipe, previous, mode, scope, report) catch |err| {
         if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .failed = .{ .recipe = .recipe_cancelled } };
+        if (vm.noRoom()) |failed| return .{ .failed = failed };
         return .{ .failed = try resolveFailure(world, err, report) };
     };
     return .{ .ok = resolved };
@@ -1126,6 +1169,7 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
         error.IoFailed => return .{ .recipe = .recipe_io_failed },
     };
     if (!kept_already) {
+        if (vm.noRoom()) |failed| return failed;
         if (try holdToBranch(world, data, resolved, .elsewhere, paths, askInComputer)) |failed| return failed;
     }
     var report: builder.Report = .{};
@@ -1152,7 +1196,8 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
     return null;
 }
 
-/// A builder that only copies kept disks: it is asked for no build.
+/// Starts no build computer: for a builder that only copies kept disks, and for a data directory with no
+/// room for one (`LocalVmPaths.noRoom`).
 fn refuseBuild(_: *anyopaque, _: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
     return error.RunnerFailed;
 }
@@ -1802,5 +1847,90 @@ test "a recipe an earlier Ravine registered is never called damaged: each door s
         try std.testing.expect(std.mem.indexOf(u8, said, again) != null);
         try std.testing.expect(std.mem.indexOf(u8, said, "remove") == null);
         try std.testing.expectEqualStrings("recipe_lock_older", @tagName(failed.recipe));
+    }
+}
+
+test "the command named for a recipe an earlier Ravine registered is one this Ravine takes" {
+    const gpa = std.testing.allocator;
+    const agents = "\n[agents]\nclaude-code = { version = \"2.1.345\", sha256_arm64 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\", sha256_x86_64 = \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\" }\n";
+    const Case = struct { text: []const u8, says: ?[]const u8 };
+    for ([_]Case{
+        .{ .text = LockFromElsewhere.recipe_text, .says = null },
+        // Read then, and by this one only as `[packages]`.
+        .{ .text = LockFromElsewhere.recipe_text ++ agents, .says = "[agents] is replaced by [packages]" },
+        // Read by both, and past the most this one makes.
+        .{ .text = LockFromElsewhere.recipe_text ++ "\n[computer]\ndisk = \"102400M\"\n", .says = "a computer's disk is at most" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.says orelse "none"});
+        var l: LockFromElsewhere = undefined;
+        try l.make();
+        defer l.deinit();
+        const world = l.world();
+        const registry = l.registry();
+        var diag: toml.Diagnostic = .{};
+        _ = try registry.register(gpa, "demo", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try sys.pathZ(&dir_buf, "{s}/recipes/definitions/demo", .{l.dir});
+        // What v0.1.0-preview.1 kept of a recipe: its own text, and a lock of the first form.
+        try sys.writeFileAtomic(dir, "recipe.toml", case.text);
+        try sys.writeFileAtomic(dir, "lock.json", "{\"lock_version\":1,\"system\":\"ubuntu-26.04\",\"nix_version\":\"2.31.3\",\"nixpkgs_rev\":\"" ++ LockFromElsewhere.rev_a ++ "\",\"packages\":[],\"agents\":[]}\n");
+        try std.testing.expectEqual(RecipeFailure.recipe_lock_older, (try show(&world, &registry, "demo")).?.recipe);
+        const said = l.err.written();
+        var path_buf: sys.PathBuf = undefined;
+        const path = try registry.textPath(&path_buf, "demo");
+        try std.testing.expect(std.mem.indexOf(u8, said, path) != null);
+        try std.testing.expectEqual(case.says == null, std.mem.indexOf(u8, said, "registers it again") != null);
+        if (case.says) |why| {
+            try std.testing.expect(std.mem.indexOf(u8, said, why) != null);
+            // The command it does not name is refused before anything is asked or built.
+            try std.testing.expectEqual(RecipeFailure.recipe_preflight_refused, (try add(&world, &registry, "demo", path, null, true, .{}, FakeAsk.ask)).?.recipe);
+            try std.testing.expectEqual(@as(usize, 0), FakeAsk.asked);
+        }
+    }
+}
+
+test "a data directory with no room for the socket of a build computer is refused by name, and only when one would start" {
+    const gpa = std.testing.allocator;
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const world = l.world();
+    const registry = l.registry();
+    var diag: toml.Diagnostic = .{};
+    const paths: parse.RecipePaths = .{ .base_disk = l.source, .helper = "/nonexistent", .kernel = "/nonexistent", .libkrun = "/nonexistent", .gvproxy = "/nonexistent" };
+    _ = try registry.register(gpa, "demo", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
+    var registered = try registry.load(gpa, "demo");
+    defer registered.deinit(gpa);
+    const lock = &registered.resolved.value;
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    const plan = readPreflight(report, registered.source, lock, native_arch).?;
+    var real_buf: sys.PathBuf = undefined;
+    const real = try sys.realpath(l.dir, &real_buf);
+    const too_long: Failure = .socket_path_too_long;
+    // The engine takes a directory of up to 79 bytes, and the build computer's own is in it, at `rb`.
+    for ([_]usize{ 76, 77, 79 }) |len| {
+        errdefer std.debug.print("a directory of {d} bytes\n", .{len});
+        const name: [79]u8 = @splat('d');
+        var data_buf: sys.PathBuf = undefined;
+        const data = try sys.pathZ(&data_buf, "{s}/{s}", .{ real, name[0 .. len - real.len - 1] });
+        try sys.mkdirExclusive(data);
+        const asked = (try askInComputer(&world, data, lock.nixpkgs, paths)).?;
+        try std.testing.expectEqual(len > 76, std.meta.eql(too_long, asked));
+        // A lock that holds every package of the recipe already needs no computer.
+        var why: resolve.Report = .{};
+        switch (try resolveLocal(&world, data, registered.recipe, lock, .add, .all, paths, &why)) {
+            .ok => |r| {
+                var kept = r;
+                kept.deinit();
+            },
+            .failed => return error.TestUnexpectedResult,
+        }
+        if (len == 76) continue;
+        switch (try resolveLocal(&world, data, registered.recipe, lock, .update, .all, paths, &why)) {
+            .ok => return error.TestUnexpectedResult,
+            .failed => |f| try std.testing.expectEqual(too_long, f),
+        }
+        try std.testing.expectEqual(too_long, (try buildHere(&world, data, plan, lock, registered.content_hash, paths)).?);
     }
 }

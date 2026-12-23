@@ -1584,7 +1584,8 @@ const LinePageKind = enum { record_query, record_opinions };
 
 /// Line-paged reads (`record.query` and `record.opinions`), page after page, advancing the cursor
 /// after each page until EOF or `limit` is reached. A record has no greatest size, so neither has
-/// the number of pages (`pages_max` is for lists of rows): each page must go past the one before.
+/// the number of pages (`pages_max` is for lists of rows): each page must go past the one before, and
+/// hold a line, so a read with a limit ends within as many pages as lines.
 pub fn LinePages(comptime kind: LinePageKind) type {
     const action: std.meta.Tag(api.RecordRead) = switch (kind) {
         .record_query => .query,
@@ -1627,7 +1628,8 @@ pub fn LinePages(comptime kind: LinePageKind) type {
                 .other => return error.ProtocolViolation,
             };
             const text = page.lines.slice();
-            self.lines += std.mem.count(u8, text, "\n");
+            const held = std.mem.count(u8, text, "\n");
+            self.lines += held;
             const n = page.next_seq orelse {
                 self.ended = true;
                 return .{ .ok = text };
@@ -1638,6 +1640,9 @@ pub fn LinePages(comptime kind: LinePageKind) type {
                     return .{ .ok = text };
                 }
             }
+            // An engine names a page after this one only when this one holds a line. Pages that hold none
+            // would go on for ever, whatever the limit.
+            if (held == 0) return error.ProtocolViolation;
             const cursor = &@field(self.query, cursor_field);
             if (cursor.*) |before| {
                 if (n <= before) return error.ProtocolViolation;
@@ -2254,6 +2259,8 @@ const RebuiltEngine = struct {
     refuse_registers: u32 = 0,
     /// The lines of every record, each answered as a page of its own.
     record_lines: u64 = 0,
+    /// The text of each of those pages.
+    record_page: []const u8 = "x\n",
     counts: Counts = .{},
 
     fn historyId(n: u64) api.HistoryId {
@@ -2619,8 +2626,8 @@ const RebuiltEngine = struct {
     fn sendLine(self: *RebuiltEngine, fd: sys.Fd, seq: u64) bool {
         self.reply.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = if (seq < self.record_lines) seq else null } } };
         const page = &self.reply.read.record_query;
-        page.lines.len = 2;
-        page.lines.bytes[0..2].* = "x\n".*;
+        page.lines.len = @intCast(self.record_page.len);
+        @memcpy(page.lines.bytes[0..self.record_page.len], self.record_page);
         socket.sendMessage(fd, self.buf, .reply, 0, 0, &socket.no_nonce, self.reply) catch return false;
         return true;
     }
@@ -3684,4 +3691,15 @@ test "appendChunk rejects mixed chunk stream kinds with ProtocolViolation" {
     var index: u16 = 0;
     try testing.expectEqual(@as(?[]u8, null), try appendChunk(testing.allocator, &out, &stream, &expected, &index, .state, .{ .index = 0, .count = 2, .bytes = "ab" }));
     try testing.expectError(error.ProtocolViolation, appendChunk(testing.allocator, &out, &stream, &expected, &index, .panels_list, .{ .index = 1, .count = 2, .bytes = "cd" }));
+}
+
+test "a page of a record that holds no line and says there is more ends the read" {
+    var fake: RebuiltEngine = .{ .record_lines = std.math.maxInt(u64), .record_page = "x" };
+    try fake.start();
+    defer fake.stop();
+    const reader = try fake.openReader(0);
+    defer reader.close();
+    var pages: RecordPages = .init(reader, .{ .computer = @fromBackingInt(1), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = 3, .after_seq = null });
+    defer pages.deinit();
+    try testing.expectError(error.ProtocolViolation, pages.next());
 }

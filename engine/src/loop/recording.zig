@@ -280,11 +280,18 @@ pub const Recording = struct {
             defer ops.close(fd);
             var kept: usize = 0;
             var offset: u64 = 0;
+            // Of the parts the disk does not give, this many more are asked for one by one: past them each
+            // stretch of the file is asked for once, whole, for what the disk does give of it.
+            var ask_left: usize = recorder.unread_max_default;
             while (true) {
                 // One set aside for a part its disk does not give is searched in all the others.
                 const got = switch (which) {
                     .every_file => try ops.preadFull(fd, buf[kept..][0..chunk], offset),
-                    .set_aside => (try recorder.readAround(ops, fd, buf[kept..][0..chunk], offset, recorder.sector_size_default, recorder.unread_max_default)).len,
+                    .set_aside => around: {
+                        const around = try recorder.readAround(ops, fd, buf[kept..][0..chunk], offset, recorder.sector_size_default, ask_left);
+                        ask_left -= around.unread_parts;
+                        break :around around.len;
+                    },
                 };
                 if (got == 0) break;
                 const part = buf[0 .. kept + got];

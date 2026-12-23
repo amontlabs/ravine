@@ -412,7 +412,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
             .invalid_input = "The secret is not attached to this computer.",
         }),
         .secrets_add = words(.{
-            .invalid_input = "The engine does not take this secret as it is, and it was not kept. Check the name, the hosts and the value given: a value is one line of at least 8 bytes.",
+            .invalid_input = "The engine does not take this secret as it is, and it was not kept. Check the name, the hosts and the value given: a value is one line of UTF-8 text, at least 8 bytes long.",
         }),
         .network_add_rule = words(.{
             .invalid_input = not_taken ++ "Check the id, the host and the values given. A path is the part of an address before the ?, with no space and no accent, and a % in it is written %25.",

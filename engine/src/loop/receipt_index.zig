@@ -23,15 +23,15 @@ pub const Taken = struct {
     has_cutoffs: bool = false,
 };
 
-/// The most hosts kept seen, and denied: of those past them it is only known that there are more.
+/// The most hosts kept seen, and denied: of those let go it is only known that there are more.
 pub const hosts_max = 4096;
 
-/// Hosts, each once, in the order the record first names them, each the key of its name
+/// Hosts, each once, in the order the record first names those it keeps, each the key of its name
 /// (`recorder.named`).
 pub const Hosts = struct {
     /// The hosts by their keys, which it owns.
     items: std.StringArrayHashMapUnmanaged(Host) = .empty,
-    /// The first line that names a host not kept, null when every host is.
+    /// The last line that made hosts go (`dropOldest`), null when every host is kept.
     past_at: ?u64 = null,
 
     pub const Host = struct {
@@ -40,6 +40,10 @@ pub const Hosts = struct {
         /// The first line that holds its name as text, null when every one holds only the list of
         /// its bytes.
         text_at: ?u64,
+        /// The last line that names it.
+        last: u64,
+        /// The last of those the record keeps when it goes back (`Index.durable`).
+        last_durable: u64,
     };
 
     pub fn deinit(self: *Hosts, gpa: std.mem.Allocator) void {
@@ -51,33 +55,67 @@ pub const Hosts = struct {
         return self.items.contains(host);
     }
 
-    /// Keeps `host`, which line `at` names, when it is new and there is room.
-    fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8, at: u64, as_text: bool) error{OutOfMemory}!void {
+    /// Keeps `host`, which line `at` names; the lines up to `durable` stay when the record goes back.
+    /// When there is no room for a new one, a quarter of the hosts go, those not named for the longest:
+    /// a program that names one host after another has them all looked at once in a thousand lines.
+    fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8, at: u64, as_text: bool, durable: u64) error{OutOfMemory}!void {
         const text_at = if (as_text) at else null;
         if (self.items.getPtr(host)) |h| {
             h.text_at = h.text_at orelse text_at;
+            if (h.last <= durable) h.last_durable = h.last;
+            h.last = at;
             return;
         }
         if (self.items.count() >= hosts_max) {
-            self.past_at = self.past_at orelse at;
-            return;
+            try self.dropOldest(gpa, hosts_max / 4);
+            self.past_at = at;
         }
         try self.items.ensureUnusedCapacity(gpa, 1);
-        self.items.putAssumeCapacityNoClobber(try gpa.dupe(u8, host), .{ .at = at, .text_at = text_at });
+        self.items.putAssumeCapacityNoClobber(try gpa.dupe(u8, host), .{ .at = at, .text_at = text_at, .last = at, .last_durable = at });
     }
 
-    /// Forgets what the lines after `last` say.
+    /// Lets go of the `n` hosts not named for the longest, of more than `n`.
+    fn dropOldest(self: *Hosts, gpa: std.mem.Allocator, n: usize) error{OutOfMemory}!void {
+        const lasts = try gpa.alloc(u64, self.items.count());
+        defer gpa.free(lasts);
+        for (lasts, self.items.values()) |*l, h| l.* = h.last;
+        std.mem.sort(u64, lasts, {}, std.sort.asc(u64));
+        var kept: std.StringArrayHashMapUnmanaged(Host) = .empty;
+        try kept.ensureTotalCapacity(gpa, hosts_max);
+        // A line names one host, so no two hosts have one last line.
+        for (self.items.keys(), self.items.values()) |key, h| {
+            if (h.last >= lasts[n]) kept.putAssumeCapacityNoClobber(key, h) else gpa.free(key);
+        }
+        self.items.deinit(gpa);
+        self.items = kept;
+    }
+
+    /// The places in `items` of the hosts, the one named last first.
+    pub fn newestFirst(self: *const Hosts, gpa: std.mem.Allocator) error{OutOfMemory}![]usize {
+        const order = try gpa.alloc(usize, self.items.count());
+        for (order, 0..) |*o, i| o.* = i;
+        std.mem.sort(usize, order, self.items.values(), struct {
+            fn later(hosts: []const Host, a: usize, b: usize) bool {
+                return hosts[a].last > hosts[b].last;
+            }
+        }.later);
+        return order;
+    }
+
+    /// Forgets what the lines after `last`, the last durable one, say. None of them made a host go
+    /// (`Index.refresh`).
     fn keepTo(self: *Hosts, gpa: std.mem.Allocator, last: u64) void {
-        if (self.past_at) |at| if (at > last) {
-            self.past_at = null;
-        };
+        std.debug.assert(self.past_at orelse 0 <= last);
         while (self.items.count() > 0) {
             if (self.items.values()[self.items.count() - 1].at <= last) break;
             gpa.free(self.items.pop().?.key);
         }
-        for (self.items.values()) |*h| if (h.text_at) |at| if (at > last) {
-            h.text_at = null;
-        };
+        for (self.items.values()) |*h| {
+            if (h.text_at) |at| if (at > last) {
+                h.text_at = null;
+            };
+            if (h.last > last) h.last = h.last_durable;
+        }
     }
 };
 
@@ -125,10 +163,11 @@ pub const Index = struct {
 
     /// Reads the lines of `scope` the index does not hold yet. A read that fails part way keeps
     /// the lines read before it, each whole. Of a scope that went back since, the lines that were
-    /// not durable are read again.
+    /// not durable are read again, or every line when one of them made a host go, which lines before
+    /// it name.
     pub fn refresh(self: *Index, gpa: std.mem.Allocator, scope: *const recorder.Scope) recorder.QueryError!void {
         if (scope.backs != self.backs) {
-            self.keepTo(gpa, self.durable);
+            if (@max(self.seen.past_at orelse 0, self.denied.past_at orelse 0) > self.durable) self.startOver(gpa) else self.keepTo(gpa, self.durable);
             self.backs = scope.backs;
         }
         const flushed = scope.mark.next_seq - 1;
@@ -150,6 +189,12 @@ pub const Index = struct {
         }
         reader.last = head.seq;
         try scope.walk(gpa, self.upto + 1, .{}, &reader, Reader.take);
+    }
+
+    fn startOver(self: *Index, gpa: std.mem.Allocator) void {
+        const expected = self.taps.of.values[0].expected;
+        self.deinit(gpa);
+        self.taps = .init(expected);
     }
 
     fn dropDurableTaps(self: *Index, gpa: std.mem.Allocator) void {
@@ -267,7 +312,7 @@ const Reader = struct {
                     // Nobody refused it, and it was not reached.
                     .failed => null,
                 };
-                if (list) |of| try of.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null);
+                if (list) |of| try of.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null, index.durable);
             };
         }
         // The taps take a line whole or not at all, last of what may fail: a line the index does not
@@ -419,7 +464,11 @@ test "an index of a scope that goes back holds what one made afresh does" {
             try std.testing.expectEqual(want.past_at, got.past_at);
             try std.testing.expectEqual(want.items.count(), got.items.count());
             for (want.items.keys(), got.items.keys()) |w, g| try std.testing.expectEqualStrings(w, g);
-            for (want.items.values(), got.items.values()) |w, g| try std.testing.expectEqual(w, g);
+            for (want.items.values(), got.items.values()) |w, g| {
+                try std.testing.expectEqual(w.at, g.at);
+                try std.testing.expectEqual(w.text_at, g.text_at);
+                try std.testing.expectEqual(w.last, g.last);
+            }
         }
     };
     var went_back: u64 = 0;
@@ -480,27 +529,56 @@ test "an index of a scope that goes back holds what one made afresh does" {
     try std.testing.expect(went_back > 300 and unreadable > 25);
 }
 
-test "of the hosts past the most kept it is known that there are more, until the record goes back before them" {
+test "past the most hosts kept, those named last stay, and it is known that there are more" {
     const gpa = std.testing.allocator;
     var hosts: Hosts = .{};
     defer hosts.deinit(gpa);
     var buf: [32]u8 = undefined;
-    for (1..hosts_max + 3) |at| {
-        try std.testing.expectEqual(at > hosts_max + 1, hosts.past_at != null);
-        try hosts.note(gpa, try std.fmt.bufPrint(&buf, "h{d}.example", .{at}), at, true);
-    }
-    try std.testing.expectEqual(hosts_max, hosts.items.count());
-    try std.testing.expect(!hosts.has("h4097.example"));
-    try std.testing.expectEqual(hosts_max + 1, hosts.past_at.?);
+    for (1..hosts_max + 1) |at| try hosts.note(gpa, try std.fmt.bufPrint(&buf, "h{d}.example", .{at}), at, true, 0);
+    try std.testing.expectEqual(null, hosts.past_at);
     // Named again, one that is kept is not one more.
-    try hosts.note(gpa, "h1.example", hosts_max + 3, true);
-    hosts.keepTo(gpa, hosts_max + 1);
-    try std.testing.expectEqual(hosts_max + 1, hosts.past_at.?);
-    hosts.keepTo(gpa, hosts_max);
+    try hosts.note(gpa, "h1.example", hosts_max + 1, true, 0);
     try std.testing.expectEqual(null, hosts.past_at);
     try std.testing.expectEqual(hosts_max, hosts.items.count());
-    hosts.keepTo(gpa, 2);
-    try std.testing.expectEqual(2, hosts.items.count());
-    try hosts.note(gpa, "h5000.example", 3, true);
-    try std.testing.expect(hosts.has("h5000.example"));
+    // One more has a quarter of them go: the first, but for the one named again since.
+    try hosts.note(gpa, "one-more.example", hosts_max + 2, true, 0);
+    try std.testing.expectEqual(hosts_max + 2, hosts.past_at.?);
+    try std.testing.expectEqual(hosts_max - hosts_max / 4 + 1, hosts.items.count());
+    try std.testing.expect(hosts.has("h1.example") and hosts.has("one-more.example"));
+    try std.testing.expect(!hosts.has("h2.example") and !hosts.has("h1025.example") and hosts.has("h1026.example"));
+    const order = try hosts.newestFirst(gpa);
+    defer gpa.free(order);
+    for ([_][]const u8{ "one-more.example", "h1.example", "h4096.example" }, order[0..3]) |want, at| {
+        try std.testing.expectEqualStrings(want, hosts.items.keys()[at]);
+    }
+}
+
+test "a host that a line since taken back made go is in the list again" {
+    const gpa = std.testing.allocator;
+    const at = 1_764_288_000_000_000_000;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try recorder.Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+    defer scope.close();
+    var index: Index = .{ .taps = .init(true) };
+    defer index.deinit(gpa);
+    var buf: [64]u8 = undefined;
+    for (0..hosts_max) |i| try scope.append(at, "host_reached", .{ .outside_fact = .boundary }, RawText{ .text = try std.fmt.bufPrint(&buf, "host=\"h{d}.example\"", .{i}) });
+    try scope.commit();
+    try index.refresh(gpa, &scope);
+    try std.testing.expect(index.seen.has("h0.example"));
+    // Named again by the line that is taken back too.
+    for ([_][]const u8{ "host=\"h2000.example\"", "host=\"one-more.example\"" }) |text| try scope.append(at, "host_reached", .{ .outside_fact = .boundary }, RawText{ .text = text });
+    try index.refresh(gpa, &scope);
+    try std.testing.expect(!index.seen.has("h0.example") and index.seen.has("one-more.example"));
+    sim.fault = .{ .at = sim.op_calls.get(.flush) + 1, .op = .flush, .effect = .fail };
+    try std.testing.expectError(error.WriteFailed, scope.commit());
+    try index.refresh(gpa, &scope);
+    try std.testing.expectEqual(null, index.seen.past_at);
+    try std.testing.expectEqual(hosts_max, index.seen.items.count());
+    try std.testing.expect(index.seen.has("h0.example") and !index.seen.has("one-more.example"));
+    try std.testing.expectEqual(2001, index.seen.items.get("h2000.example").?.last);
+    try std.testing.expect(index.taps.of.values[0].expected);
 }

@@ -338,7 +338,7 @@ pub const Runtime = struct {
             // another secret, whose item then takes its place. It stays under this name: the state
             // may be an earlier copy, and the secret one a later state holds.
             if (id) |own| if (@backingInt(own) >= st.next.secret) {
-                rt.setAside(item.value);
+                _ = rt.setAside(item.value);
                 id = null;
             };
             if (id) |own| if (digestOf(st, own)) |recorded| {
@@ -369,7 +369,9 @@ pub const Runtime = struct {
 
     /// Looks for the value of secret `id`, which has none under its name, among `items`: a start on
     /// an earlier copy of the state takes a later secret's for one never added, and sets it aside.
-    /// The state's own digest says whether a value is this secret's.
+    /// The state's own digest says whether a value is this secret's. An item under its name that does not
+    /// hold it is another secret's, as one added on a copy of the state under the same number: its value,
+    /// which may be nowhere else, is set aside before the item is written over.
     fn takeBack(rt: *Runtime, id: api.SecretId, items: []const keychain.Item) error{ OutOfMemory, KeychainUnavailable }!void {
         if (rt.item_digest_only) return;
         const recorded = digestOf(rt.store.state, id) orelse return;
@@ -380,6 +382,13 @@ pub const Runtime = struct {
             rt.vault.put(id, item.value) catch |err| switch (err) {
                 error.Full, error.TooLong => return error.KeychainUnavailable,
             };
+            var acc_buf: [keychain.account_max]u8 = undefined;
+            const account = rt.accountOf(&acc_buf, id);
+            for (items) |under_name| {
+                if (!std.mem.eql(u8, under_name.account, account)) continue;
+                const other = secret_vault.decodeItem(under_name.data) orelse return;
+                if (other.value.len > 0 and !rt.setAside(other.value)) return;
+            }
             rt.keepFirst(id, item.value) catch |err| switch (err) {
                 // It is found again at the next start.
                 error.Locked, error.Unavailable => {},
@@ -388,17 +397,18 @@ pub const Runtime = struct {
         }
     }
 
-    /// Writes an item of the value `v` under the name `asideAccount` gives it. A Keychain that refuses
-    /// changes nothing: the value is searched for all the same, from the vault.
-    fn setAside(rt: *Runtime, v: []const u8) void {
+    /// Writes an item of the value `v` under the name `asideAccount` gives it, and says whether it did.
+    /// The value is searched for all the same when the Keychain refuses, from the vault.
+    fn setAside(rt: *Runtime, v: []const u8) bool {
         var acc_buf: [keychain.account_max]u8 = undefined;
         const aside = secret_vault.asideAccount(&acc_buf, @backingInt(rt.store.state.history), v);
         var buf: [secret_vault.item_max]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
         const digest = secret_vault.itemDigest(&rt.seal_key, aside, v);
         rt.keychain.put(aside, secret_vault.encodeItem(&buf, .tombstone, &digest, v)) catch |err| switch (err) {
-            error.Locked, error.Unavailable => {},
+            error.Locked, error.Unavailable => return false,
         };
+        return true;
     }
 
     /// Refuses the lines of computers' sources while the vault is not complete (`VaultGate`).
@@ -687,7 +697,7 @@ pub const Runtime = struct {
         // land in whatever is there now, perhaps another engine's files.
         try rt.dir.checkInPlace();
         sink.applied(st);
-        const wall_ns = try rt.store.append(&in.body);
+        const wall_ns = try rt.store.append(&in.body, rt.outputs.by_new_rule);
         rt.stats.inputs_flushed += 1;
         if (rt.crash_after_flushes) |n| {
             if (rt.stats.inputs_flushed >= n) return error.Crashed;
@@ -2115,6 +2125,104 @@ test "a start on an earlier copy of the whole data directory leaves the secrets 
     try testing.expectEqualStrings("value-of-tuesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
 }
 
+test "a secret that takes its value back leaves the value another copy of the data has under its number" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var was = try copiedBefore(c);
+    defer was.copy.deinit();
+    const open = struct {
+        fn open(caller: *Caller) !void {
+            try caller.rt.open(testing.allocator, &caller.ops, .{ .data = "/data", .keychain = &caller.kc_iface });
+        }
+    }.open;
+    // On the copy, a secret of its own takes the number of the later one.
+    std.mem.swap(SimSys, &c.sim, &was.copy);
+    try open(c);
+    defer c.close();
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    c.session = @backingInt(c.answered.?.registered);
+    c.number = 1;
+    try testing.expectEqual(was.later, (try c.accepted(try addSecret("own", &.{"api.example.com"}, "value-of-wednesday"))).secret.secret);
+    // Today's data, twice.
+    c.rt.close(.clean);
+    std.mem.swap(SimSys, &c.sim, &was.copy);
+    for (0..2) |n| {
+        if (n > 0) c.rt.close(.clean);
+        try open(c);
+    }
+    const searched = c.rt.vault.appearsIn("value-of-wednesday");
+    try testing.expectEqualStrings("value-of-tuesday", c.rt.vault.value(was.later).?);
+    // The copy again.
+    c.rt.close(.clean);
+    std.mem.swap(SimSys, &c.sim, &was.copy);
+    try open(c);
+    try testing.expectEqualStrings("value-of-wednesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
+    try testing.expect(searched);
+}
+
+/// A machine whose disk gives nothing of one file, and counts how often it is asked.
+const NothingGiven = struct {
+    var under: sys.Sys = undefined;
+    var vtable: sys.Sys.VTable = undefined;
+    var ino: u64 = 0;
+    var asked: u64 = 0;
+
+    fn over(machine: sys.Sys, path: [:0]const u8) !sys.Sys {
+        under = machine;
+        vtable = machine.vtable.*;
+        vtable.readFull = readFull;
+        vtable.preadFull = preadFull;
+        ino = (try machine.stat(path)).ino;
+        asked = 0;
+        return .{ .ctx = machine.ctx, .vtable = &vtable };
+    }
+
+    fn refused(fd: sys.Fd) bool {
+        if ((under.fstat(fd) catch return false).ino != ino) return false;
+        asked += 1;
+        return true;
+    }
+
+    fn readFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8) sys.ReadError!usize {
+        return if (refused(fd)) error.ReadFailed else under.vtable.readFull(ctx, fd, buf);
+    }
+
+    fn preadFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8, offset: u64) sys.ReadError!usize {
+        return if (refused(fd)) error.ReadFailed else under.vtable.preadFull(ctx, fd, buf, offset);
+    }
+};
+
+test "a new secret asks a disk that gives nothing of a file set aside a few times, whatever its size" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    const Text = struct {
+        pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+            try jw.objectField("note");
+            try jw.print("\"{s}\"", .{&@as([16_000]u8, @splat('x'))});
+        }
+    };
+    const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+    for (0..256) |_| try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Text{});
+    try scope.commit();
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/c{d}/000001.ravinerec", .{ c.rt.recording.rootZ(), @backingInt(main) });
+    c.rt.close(.clean);
+    const size = c.sim.contents(path).?.len;
+    c.ops = try NothingGiven.over(c.sim.ops(), path);
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    const at_start = NothingGiven.asked;
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+    c.session = @backingInt(c.answered.?.registered);
+    c.number = 1;
+    _ = try c.accepted(try addSecret("tok", &.{"api.example.com"}, "of-no-record-9"));
+    const asked = NothingGiven.asked - at_start;
+    try testing.expect(asked <= 33 + size / (1 << 20) + 1);
+}
+
 test "a start refused on an earlier engine/ leaves the secrets added since their values" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);
@@ -2143,7 +2251,7 @@ test "a secret whose value was set aside under another name has it back at the n
     const id = (try c.accepted(try addSecret("key", &.{"api.example.com"}, "value-set-aside"))).secret.secret;
     const other = (try c.accepted(try addSecret("other", &.{"api.example.com"}, "value-of-another"))).secret.secret;
     // As an engine started on an earlier copy of the state left it.
-    c.rt.setAside("value-set-aside");
+    try testing.expect(c.rt.setAside("value-set-aside"));
     var acc_buf: [keychain.account_max]u8 = undefined;
     try c.kc_iface.remove(c.rt.accountOf(&acc_buf, id));
     for (0..2) |_| {
