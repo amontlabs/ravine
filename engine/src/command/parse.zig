@@ -450,7 +450,7 @@ pub const ProxyArgs = struct {
     computer: u64,
     /// The registered host the computer is on; null for a computer of this machine.
     host: ?[]const u8 = null,
-    allow_env: [allow_env_max][]const u8 = undefined,
+    allow_env: [allow_env_max][]const u8 = @splat(""),
     allow_env_len: u8 = 0,
 
     /// The variables the user allowed, beyond the locale and git's protocol.
@@ -1200,9 +1200,33 @@ fn parseAlone(args: []const []const u8) ?Request {
     return req;
 }
 
+/// A recipe usage error uses JSON if the command line asks for it before `--`.
+fn recipeWantsJson(args: []const []const u8) bool {
+    var i: usize = 0;
+    words: while (i < args.len) : (i += 1) {
+        const word = args[i];
+        if (std.mem.eql(u8, word, "--")) return false;
+        if (std.mem.eql(u8, word, "--json")) return true;
+        inline for (.{ "--data", "--host", "--server", "--lock", "--helper", "--base-disk", "--kernel", "--libkrun", "--gvproxy", "--arch", "--disk-mib" }) |flag| {
+            if (std.mem.eql(u8, word, flag)) {
+                i += 1;
+                continue :words;
+            }
+        }
+    }
+    return false;
+}
+
 /// Reads the command line, without the program's name.
 pub fn parse(args: []const []const u8) Request {
-    if (recipeGroup(args)) |group| return parseRecipe(args, group);
+    if (recipeGroup(args)) |group| {
+        var req = parseRecipe(args, group);
+        switch (req.what) {
+            .usage => req.json = recipeWantsJson(args),
+            .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => {},
+        }
+        return req;
+    }
     if (parseAlone(args)) |req| return req;
     var req: Request = .{ .json = false, .data = null, .what = .version };
     var named: Hosts = .{};

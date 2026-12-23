@@ -653,8 +653,23 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     /// A line of a service has no host, and is answered only Allow once or Deny.
     public let service: UInt16
 
+    /// Whether the line is answered for this request alone, by Allow once or Deny: no rule comes of it.
+    public var isAnsweredOnce: Bool { isServiceCall || !hostTakesARule }
+
     /// Whether the line holds a call to a service on your Mac.
     public var isServiceCall: Bool { service != 0 }
+
+    /// Whether a rule can name its host. One such as `my_app.example.com` can be in none, so its
+    /// line is answered only Allow once or Deny, as the engine holds it (`input.validHost`).
+    public var hostTakesARule: Bool {
+        let labels = host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+        guard labels.count >= 2, let first = labels.last?.first, (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(first) else { return false }
+        let hyphen = UInt8(ascii: "-")
+        return labels.allSatisfy { label in
+            !label.isEmpty && label.first != hyphen && label.last != hyphen
+                && label.allSatisfy { $0 == hyphen || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+        }
+    }
 
     /// Whether the line holds a whole connection, whose requests Ravine does not read. The method says
     /// so, and not the port, which a request Ravine read can have too.
@@ -866,10 +881,11 @@ public struct CheckpointDiff: Hashable, Sendable, Decodable {
     private enum Keys: String, CodingKey { case rows, gaps, omittedGaps }
 
     /// The rows of an answer come in pages, which two readings of the record can have made: of two
-    /// with one path, the first is kept.
+    /// with one path, the first is kept. A path is its bytes, as the computer's files have it: two
+    /// that differ only in how an accent is written are one `String` and two files.
     public init(rows: [DiffRow], gaps: [ReceiptFact]? = nil, omittedGaps: UInt32 = 0) {
-        var paths = Set<String>()
-        self.rows = rows.filter { paths.insert($0.path).inserted }
+        var paths = Set<[UInt8]>()
+        self.rows = rows.filter { paths.insert(Array($0.path.utf8)).inserted }
         self.gaps = gaps
         self.omittedGaps = omittedGaps
     }

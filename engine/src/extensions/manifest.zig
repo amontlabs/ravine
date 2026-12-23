@@ -1118,6 +1118,9 @@ const Reader = struct {
             const r = try self.object(item, "");
             try self.only(r, &.{ "id", "when", "action", "ask" });
             const id = try self.ident(try self.need(r, "id"), "id");
+            // The engine adds a rule of such a name for each answer to an ask, and takes none from
+            // elsewhere: no computer could ever have it.
+            if (!self.kept and std.mem.startsWith(u8, id, ask_rule_prefix)) return self.fail(error.BadId, "id", .{});
             for (out[0..i]) |earlier| {
                 if (std.mem.eql(u8, earlier.id, id)) return self.fail(error.DuplicateEntry, "id", .{});
             }
@@ -1163,6 +1166,9 @@ const Reader = struct {
                 if (when.get("path")) |pv| {
                     const given = try self.string(pv, "path");
                     if (!validPrefixPath(given)) return self.fail(error.BadRule, "path", .{});
+                    // A `?` or a `#` ends a request's path, and a `%` begins an escape there: an allow
+                    // on any other path would match none, and a deny could match them all.
+                    if (!self.kept and (std.mem.findAny(u8, given, "?#") != null or !escapesWhole(given))) return self.fail(error.BadRule, "path", .{});
                     path = try self.a.dupe(u8, given);
                 }
                 if (when.get("field")) |fv| field_match = try self.field(fv);
@@ -1295,6 +1301,10 @@ fn withinDepth(v: std.json.Value, depth: usize) bool {
     }
     return true;
 }
+
+/// How the name of a rule that an answer to an ask adds begins: `core.input.ask_rule_prefix`,
+/// which this module cannot import.
+pub const ask_rule_prefix = "ask-";
 
 /// An id: `[a-z0-9]`, with `-` between, up to `limits.id_bytes`.
 pub fn validId(s: []const u8) bool {
@@ -1485,6 +1495,15 @@ pub fn validFieldText(s: []const u8) bool {
     if (s.len == 0 or s.len > limits.field_bytes) return false;
     for (s) |c| {
         if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    }
+    return true;
+}
+
+/// Whether each `%` of `path` is followed by two hexadecimal digits.
+fn escapesWhole(path: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, path, i, '%')) |at| : (i = at + 3) {
+        if (path.len - at < 3 or !std.ascii.isHex(path[at + 1]) or !std.ascii.isHex(path[at + 2])) return false;
     }
     return true;
 }

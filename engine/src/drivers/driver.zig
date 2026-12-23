@@ -373,8 +373,9 @@ pub const Driver = struct {
     /// How a Mac reaches computer `computer`, named `name`, over SSH: null when its name is no
     /// alias ssh takes. A driver with no SSH has none, and the engine says it is not supported.
     ssh_info_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo = null,
-    /// The alias alone, as `ssh_info_fn` gives it, read from nothing but the name: what every
-    /// computer's summary holds.
+    /// What `ssh` alone reaches the computer by, which every computer's summary holds: the alias
+    /// `ssh_info_fn` gives, and null too when that one needs the file its command names. It is asked
+    /// for each computer of a list, and reads no file.
     ssh_alias_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias = null,
     /// The engine has what a helper said, or will never take it: called on the engine's thread once
     /// that is safe. A driver whose helpers say nothing again has none.

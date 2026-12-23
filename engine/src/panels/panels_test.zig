@@ -520,6 +520,27 @@ test "a call split past the calls kept open keeps the format its request line na
     try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"In\",\"value\":5}") != null);
 }
 
+test "each turn of a WebSocket is a call with the format of the request that opened it" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.requestLine("c1", 1, 1, "/v1/chat/completions", "openai-chat", "api.openai.com");
+    try r.fact("c1", 1, 1, "reply", "tokens.input=1");
+    // The second request of the connection opens a WebSocket: the turns after it have no request line.
+    try r.requestLine("c1", 1, 2, "/v1/responses", "openai-responses", "api.openai.com");
+    for ([_][]const u8{ "tokens.input=12000", "tokens.input=12500", "tokens.input=13000" }, 2..) |tokens, request| {
+        // Enough other requests that the socket's would be forgotten if no turn used it.
+        for (0..eval.requests_max - 1) |i| try r.requestLine("c1", request * 1000 + i, 1, "/v1/messages", "anthropic-messages", "api.anthropic.com");
+        try r.fact("c1", 1, request, "reply", tokens);
+    }
+    // A call of another connection takes nothing from it.
+    try r.fact("c1", 2, 5, "reply", "tokens.input=7");
+    const got = try show(
+        \\{"id":"p","title":"T","where":"traffic","from":{"format":"openai-responses"},"widgets":[{"kind":"summary","items":[{"label":"Calls","value":{"op":"count"}},{"label":"In","value":{"op":"sum","field":"tokens.input"}}]}]}
+    , r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"Calls\",\"value\":3},{\"label\":\"In\",\"value\":37500}") != null);
+}
+
 test "a request line with no fact after it is no call, and a model line may name its own format" {
     var r: Record = .{};
     defer r.deinit();

@@ -16,6 +16,10 @@ pub const file_name = "hosts.json";
 /// The lock file beside `hosts.json`, held exclusively around load-modify-save by both `ravine`
 /// and the Mac app so concurrent writers never overwrite one another's changes.
 pub const lock_file_name = ".hosts.json.lock";
+/// The start of the name of the file a new list is written in before it is renamed to `file_name`. An
+/// engine that starts removes the new files of its own from the data directory (`sys.removeNewFiles`),
+/// while another process may be saving the list: this one is not of those.
+const new_file_prefix = ".hosts.json.new-";
 /// The name this machine has in a list of hosts. No host is registered under it.
 pub const local_name = "local";
 
@@ -340,7 +344,8 @@ pub const Registry = struct {
 
     /// Writes the list as `hosts.json` of `data`, in place of any older one: a new file beside
     /// it, private to the user, flushed, then renamed over it. The directory is made, private to
-    /// the user, when it is not there; its parent must be.
+    /// the user, when it is not there; its parent must be. The caller holds `Lock`: a new file that
+    /// is there already was left by a save that was stopped, and is removed.
     pub fn save(self: *const Registry, gpa: std.mem.Allocator, data: []const u8) SaveError!void {
         return self.saveWith(&sys.real, gpa, data);
     }
@@ -361,7 +366,13 @@ pub const Registry = struct {
             error.WriteFailed => return error.OutOfMemory,
         };
         try ops.mkdirPrivate(dir);
-        try ops.replaceFile(dir, file_name, aw.written());
+        ops.removeNewFilesOf(gpa, new_file_prefix, dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NameTooLong => return error.NameTooLong,
+            // One that stays is read by nobody.
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.WriteFailed => {},
+        };
+        try ops.replaceFileThrough(new_file_prefix, dir, file_name, aw.written());
         ops.flushDir(dir) catch |err| switch (err) {
             error.WriteFailed => return error.NotFlushed,
         };
@@ -519,6 +530,7 @@ test "a list whose save fails is the old one, but for a flush of the directory, 
         try reg.add(.{ .name = "mini", .ssh_target = "h", .added_at_ns = 2 });
         const calls = sim.calls;
         var unflushed: u32 = 0;
+        var passed_over: u32 = 0;
         var at: u64 = 1;
         while (true) : (at += 1) {
             var tried = try sim.clone(gpa);
@@ -532,7 +544,11 @@ test "a list whose save fails is the old one, but for a flush of the directory, 
                 try saved;
                 break;
             }
-            if (tried.op_calls.get(.flush_dir) > flushes) {
+            if (saved) |_| {
+                // The look for a file a stopped save left: the list does not wait for it.
+                passed_over += 1;
+                try testing.expect(holds_new);
+            } else |_| if (tried.op_calls.get(.flush_dir) > flushes) {
                 unflushed += 1;
                 try testing.expectError(error.NotFlushed, saved);
                 try testing.expect(holds_new);
@@ -541,12 +557,13 @@ test "a list whose save fails is the old one, but for a flush of the directory, 
                 tried.crash();
                 tried.restart();
                 try testing.expect(std.mem.indexOf(u8, tried.contents("/data/" ++ file_name).?, "mini") != null);
-            } else if (saved) |_| {} else |err| {
-                try testing.expectEqual(error.WriteFailed, err);
+            } else {
+                try testing.expectError(error.WriteFailed, saved);
                 try testing.expect(!holds_new);
             }
         }
         try testing.expectEqual(@as(u32, 1), unflushed);
+        try testing.expectEqual(@as(u32, 1), passed_over);
     }
 }
 
@@ -653,4 +670,49 @@ test "the lock serializes concurrent load-modify-save writers so no added host i
     var final = try Registry.load(testing.allocator, dir);
     defer final.deinit();
     try testing.expectEqual(@as(usize, 16), final.hosts.items.len);
+}
+
+test "an engine that starts while the list is saved takes nothing from it, and a new file a stop left is taken by the next save" {
+    var td = try testdir.make();
+    defer td.remove();
+    const EngineStarts = struct {
+        /// What an engine does with the data directory once it holds its lock, as another process
+        /// is about to rename its new list.
+        fn rename(ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) sys.WriteError!void {
+            var buf: sys.PathBuf = undefined;
+            const dir = sys.pathZ(&buf, "{s}", .{std.fs.path.dirname(to).?}) catch return error.WriteFailed;
+            sys.real.removeNewFiles(testing.allocator, dir) catch return error.WriteFailed;
+            return sys.real.vtable.rename(ctx, from, to);
+        }
+        fn stopped(_: *anyopaque, _: [:0]const u8, _: [:0]const u8) sys.WriteError!void {
+            return error.WriteFailed;
+        }
+        fn kept(_: *anyopaque, _: [:0]const u8) sys.WriteError!void {
+            return error.WriteFailed;
+        }
+    };
+    var vtable = sys.real.vtable.*;
+    vtable.rename = EngineStarts.rename;
+    const machine: sys.Sys = .{ .ctx = sys.real.ctx, .vtable = &vtable };
+    var r: Registry = .init(testing.allocator);
+    defer r.deinit();
+    try r.add(.{ .name = "devbox", .ssh_target = "me@devbox", .added_at_ns = 1 });
+    try r.saveWith(&machine, testing.allocator, td.path());
+
+    // A command stopped between the two leaves its new file.
+    vtable.rename = EngineStarts.stopped;
+    const unlink = vtable.unlink;
+    vtable.unlink = EngineStarts.kept;
+    try testing.expectError(error.WriteFailed, r.saveWith(&machine, testing.allocator, td.path()));
+    try testing.expectEqual(@as(usize, 2), try filesIn(td.path()));
+    vtable.unlink = unlink;
+    vtable.rename = EngineStarts.rename;
+    try r.saveWith(&machine, testing.allocator, td.path());
+    try testing.expectEqual(@as(usize, 1), try filesIn(td.path()));
+}
+
+fn filesIn(dir: [:0]const u8) !usize {
+    const names = try sys.listDir(testing.allocator, dir);
+    defer sys.freeNames(testing.allocator, names);
+    return names.len;
 }

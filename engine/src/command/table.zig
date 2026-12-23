@@ -449,7 +449,7 @@ pub const specs = [_]Spec{
             .{ .name = "host", .value = .{ .text = api.Host.capacity }, .flag = false, .required = false, .rule = .host, .about = "A host name, such as pypi.org." },
             flag("service", .{ .number = .{ .min = 1, .max = std.math.maxInt(u16) } }, "A port of your Mac's loopback the computer is granted, from 1024, in place of the host."),
             flag("method", .{ .text = api.RuleMethod.capacity }, "Only requests of this method, in capital letters, such as POST."),
-            flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: no ;, escaped slash, or . or .. segment."),
+            flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: the part before the ?, with no space, ;, escaped slash, or . or .. segment."),
             flag("field", .{ .text = api.FieldKey.capacity }, "For a service: the top-level key of the JSON body to match, such as model. It needs one of --equals, --prefix and --suffix."),
             list("equals", .{ .text = api.FieldValue.capacity }, false, api.field_values_max, "The field's whole value is this one, or another of those given."),
             list("prefix", .{ .text = api.FieldValue.capacity }, false, api.field_values_max, "The field's value starts with this one, or another of those given, such as llama3:."),
@@ -573,8 +573,8 @@ pub const specs = [_]Spec{
             arg("secret", .{ .id = .secret }, "The secret's id."),
             computer,
             textArg("env_var", api.EnvVar.capacity, .env_var, "The environment variable that holds the placeholder: uppercase letters, digits and _, not starting with a digit."),
-            on("read", "Turns reading on for each of the secret's hosts the computer does not read yet, before the secret is attached: Ravine puts the value in place only in traffic it reads."),
-            on("allow", "Allows each of the secret's hosts a limited computer does not allow yet, before the secret is attached."),
+            on("read", "Turns reading on for each of the secret's hosts the computer does not read yet, before the secret is attached, or right after when another change of secrets is under way: Ravine puts the value in place only in traffic it reads."),
+            on("allow", "Allows each of the secret's hosts a limited computer does not allow yet, before the secret is attached, or right after when another change of secrets is under way."),
         },
         .shape = .accepted,
         .refusals = &.{ .unknown_secret, .unknown_computer, .invalid_input },
@@ -745,7 +745,7 @@ pub const specs = [_]Spec{
         .forms = receipt_forms,
         .needs = &.{.{ .choice = "format", .word = "bundle", .needs = "dest_path", .why = "A bundle is several files" }},
         .shape = .export_text,
-        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed },
+        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed, .source_full },
     },
     // extensions
     .{

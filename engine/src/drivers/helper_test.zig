@@ -312,6 +312,25 @@ fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
     return error.TestUnexpectedResult;
 }
 
+/// The outcomes of `rows`, which the driver answers in any order.
+fn outcomesOf(sink: *Sink, rows: *const [2]EffectRow, seen: *Seen) ![2]Outcome {
+    var out: [2]?Outcome = @splat(null);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (out[0] == null or out[1] == null) {
+        while (sink.take()) |p| switch (p) {
+            .driver => |d| for (rows, &out) |*row, *one| if (d.effect == row.id) {
+                one.* = d.outcome;
+            },
+            .said => {},
+            .observation => |o| seen.add(o),
+        };
+        if (waited_us >= patience_ms * 1000) return error.TestUnexpectedResult;
+        waited_us += backoffUs(&step_us, 2_000);
+    }
+    return .{ out[0].?, out[1].? };
+}
+
 /// Waits until `want` holds of what the sink handed out, taking every observation into `seen`.
 fn isPaused(s: *const Seen) bool {
     return s.pausedOf(1) != null;
@@ -1112,6 +1131,7 @@ const Bench = struct {
         self.driver = try HelperDriver.init(testing.allocator, config);
         self.driver.driver().attach(self.sink);
         self.driver.driver().setView(self.world.view());
+        self.driver.finishSshStart();
     }
 
     fn deinit(self: *Bench) void {
@@ -1305,6 +1325,8 @@ const KeptDisk = struct {
 
     const text = "a recipe's kept disk";
     const base_id = "the base";
+    /// The CPUs and the memory its recipe asks for.
+    const machine: recipes.machine.Machine = .{ .cpus = 8, .memory_mib = 16 * 1024 };
 
     fn publish(k: *const KeptDisk, b: *Bench) !void {
         var buf: sys.PathBuf = undefined;
@@ -1329,7 +1351,7 @@ const KeptDisk = struct {
             .base_id = base_id,
             .runner = .{ .ctx = @constCast(k), .spawn_fn = refuse },
         };
-        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, 1, 0);
+        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, .{ .disk_mib = 1, .machine = machine }, 0);
     }
 };
 
@@ -1349,6 +1371,50 @@ fn launchdStarted(b: *Bench, f: *Fake) !void {
     errdefer f.stop();
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
     try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+}
+
+test "a computer starts with the CPUs and the memory its recipe asks for, and a fork has those of its source" {
+    if (!spawns_helpers) return;
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var text_buf: [512]u8 = undefined;
+    try writeTestFile(b.tmp.path(), "ravine-helper", try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()}), 0o700);
+    var script_buf: sys.PathBuf = undefined;
+    b.driver.config.helper_bin = try b.tmp.sub(&script_buf, "ravine-helper");
+    var args_buf: sys.PathBuf = undefined;
+    const args_path = try b.tmp.sub(&args_buf, "args");
+    const kept: KeptDisk = .{};
+    try kept.publish(&b);
+    var claim = try kept.claim(&b, "web");
+    defer claim.release(testing.allocator);
+    try b.setUp(1, "web", .limited);
+    try b.setUp(2, "plain", .limited);
+    for ([_]u64{ 1, 2 }, [_]bool{ true, false }) |id, asks| {
+        b.computerRow(id - 1).state = .starting;
+        var f: Fake = .{ .data = b.tmp.path(), .id = id, .relaunch = true, .needs = args_path, .needs_generation = true };
+        try f.loop();
+        defer f.stop();
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(id), .helper_gen = 1, .policy_epoch = 1 } }));
+        const args = try readAll(args_path);
+        defer testing.allocator.free(args);
+        try testing.expectEqual(asks, holds(args, " --cpus 8 --mem 16384"));
+        try testing.expectEqual(asks, holds(args, "--cpus") or holds(args, "--mem"));
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(id) } }));
+        sys.unlink(args_path) catch return error.TestUnexpectedResult;
+    }
+
+    // Forks of a stopped computer that says them, and of the same one when it says none.
+    var dir_buf: sys.PathBuf = undefined;
+    const source = try computerDir(&dir_buf, b.tmp.path(), 2);
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(2), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+    for ([_]u64{ 3, 4 }, [_]?recipes.machine.Machine{ null, KeptDisk.machine }) |id, want| {
+        if (want) |m| try recipes.machine.write(&sys.real, source, m);
+        try b.world.computer(id, "fork", .setting_up, .open, 0);
+        try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(2), .checkpoint = @fromBackingInt(7), .fork = cid(id), .name = try api.ComputerName.init("fork") } }));
+        var fork_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(want, try recipes.machine.read(&sys.real, try computerDir(&fork_buf, b.tmp.path(), id)));
+    }
 }
 
 /// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
@@ -1580,6 +1646,230 @@ test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting
     try testing.expect(b.driver.ssh_failures.load(.acquire) > 0);
 }
 
+/// The file `name` of the SSH entries of `b`, whose text the caller frees.
+fn entriesFile(b: *Bench, name: []const u8) ![]u8 {
+    var buf: sys.PathBuf = undefined;
+    return readAll(try sys.pathZ(&buf, "{s}/ssh/{s}", .{ b.tmp.path(), name }));
+}
+
+/// Has the driver write the SSH entries again, as any change of the computers does: computer 1, named
+/// `main`, is set up once more.
+fn writeEntriesAgain(b: *Bench) !void {
+    try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(1), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
+}
+
+/// Whether computer `id`, named `name`, has its entry in the file the user's settings include, or in
+/// the one set aside for `ssh -F`, and what is said of how to reach it agrees with that.
+fn expectEntry(b: *Bench, id: u64, name: []const u8, comptime where: enum { included, aside }) !void {
+    var line_buf: [64]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buf, "\nHost {s}\n", .{name});
+    const included = try entriesFile(b, "config");
+    defer testing.allocator.free(included);
+    const is_included = switch (where) {
+        .included => true,
+        .aside => false,
+    };
+    try testing.expectEqual(is_included, holds(included, line));
+    const d = b.driver.driver();
+    // Another machine writes its own entry from these, whatever this one's user has a host named.
+    const info = d.ssh_info_fn.?(d.ctx, cid(id), name).?;
+    try testing.expectEqualStrings(name, info.ssh_alias.slice());
+    const alias = d.ssh_alias_fn.?(d.ctx, cid(id), name);
+    if (is_included) return testing.expectEqualStrings(name, alias.?.slice());
+    try testing.expect(alias == null and !info.config_installed);
+    var cmd_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&cmd_buf, "ssh -F \"{s}/ssh/aside.conf\" {s}", .{ b.tmp.path(), name }), info.ssh_command.slice());
+    const aside = try entriesFile(b, "aside.conf");
+    defer testing.allocator.free(aside);
+    try testing.expect(holds(aside, line));
+    // No settings that include Ravine's come to the entry set aside.
+    const ravine_conf = try entriesFile(b, "ravine.conf");
+    defer testing.allocator.free(ravine_conf);
+    try testing.expect(!holds(ravine_conf, "aside.conf"));
+}
+
+test "a computer named as a host of the user costs no other its entry, and is not said to answer ssh by its name" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_cfg_buf: sys.PathBuf = undefined;
+    b.driver.config.user_ssh_config = try b.tmp.sub(&user_cfg_buf, "user_ssh_config");
+    var text_buf: [sys.path_max + 128]u8 = undefined;
+    const included = try std.fmt.bufPrint(&text_buf, "Include \"{s}/ssh/ravine.conf\"\nHost prod\n  HostName prod.example.com\n", .{b.tmp.path()});
+    try writeTestFile(b.tmp.path(), "user_ssh_config", included, 0o600);
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "prod", .limited);
+    try b.setUp(3, "try-bun", .limited);
+    try expectEntry(&b, 1, "main", .included);
+    try expectEntry(&b, 2, "prod", .aside);
+    try expectEntry(&b, 3, "try-bun", .included);
+
+    // Once the user's host has another name, the next change gives the computer its own back.
+    try writeTestFile(b.tmp.path(), "user_ssh_config", "Host production\n", 0o600);
+    try writeEntriesAgain(&b);
+    for ([_][]const u8{ "main", "prod", "try-bun" }, 1..) |name, id| try expectEntry(&b, id, name, .included);
+    const aside = try entriesFile(&b, "aside.conf");
+    defer testing.allocator.free(aside);
+    try testing.expect(!holds(aside, "\nHost "));
+}
+
+test "a computer named as the address of a server leaves that name to the server" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "mini", .limited);
+    try expectEntry(&b, 2, "mini", .included);
+    var list: io.hosts.Registry = .init(testing.allocator);
+    defer list.deinit();
+    try list.add(.{ .name = "studio", .ssh_target = "me@Mini", .added_at_ns = 1 });
+    try list.add(.{ .name = "main", .ssh_target = "main.example.com", .added_at_ns = 2 });
+    try list.save(testing.allocator, b.tmp.path());
+    try writeEntriesAgain(&b);
+    try expectEntry(&b, 1, "main", .included);
+    try expectEntry(&b, 2, "mini", .aside);
+}
+
+test "SSH settings others can write take no name, and every computer has an entry to be reached by" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_cfg_buf: sys.PathBuf = undefined;
+    const user_cfg = try b.tmp.sub(&user_cfg_buf, "user_ssh_config");
+    b.driver.config.user_ssh_config = user_cfg;
+    try writeTestFile(b.tmp.path(), "user_ssh_config", "Host prod\n", 0o600);
+    // As an editor makes it where the group of a user is the user's own (umask 002).
+    try sys.chmod(user_cfg, 0o664);
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "prod", .limited);
+    try expectEntry(&b, 1, "main", .aside);
+    try expectEntry(&b, 2, "prod", .aside);
+    try sys.chmod(user_cfg, 0o600);
+    try writeEntriesAgain(&b);
+    try expectEntry(&b, 1, "main", .included);
+    try expectEntry(&b, 2, "prod", .aside);
+}
+
+/// The names of the `Host` lines of the SSH entries of `b`, each followed by a space.
+fn entryNames(b: *Bench, out: *[256]u8) ![]const u8 {
+    const text = try entriesFile(b, "config");
+    defer testing.allocator.free(text);
+    var w: std.Io.Writer = .fixed(out);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "Host ")) try w.print("{s} ", .{line["Host ".len..]});
+    return w.buffered();
+}
+
+/// Waits until the SSH entries of `b` are of the computers `want`, as `entryNames` gives them.
+fn waitEntries(b: *Bench, want: []const u8) !void {
+    var out: [256]u8 = undefined;
+    errdefer std.debug.print("the entries are of: {s}\n", .{entryNames(b, &out) catch "(none read)"});
+    const Wanted = struct {
+        b: *Bench,
+        names: []const u8,
+
+        fn there(w: @This()) bool {
+            var names: [256]u8 = undefined;
+            const got = entryNames(w.b, &names) catch return false;
+            return std.mem.eql(u8, got, w.names);
+        }
+    };
+    try waitFor(Wanted{ .b = b, .names = want }, Wanted.there);
+}
+
+test "the SSH entries are written as the engine starts: they name the ravine that runs, and every computer it holds" {
+    var b: Bench = undefined;
+    try b.make(.{ .ravine_bin = "/Users/x/Downloads/Ravine.app/Contents/Helpers/ravine" });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "try-bun", .limited);
+    for (0..2) |i| b.computerRow(i).state = .stopped;
+    // The app is moved while it does not run, and an entry is lost, as when a drive was full.
+    const d = b.driver.driver();
+    d.setView(null);
+    d.attach(null);
+    var next = b.driver.config;
+    b.driver.deinit();
+    try writeTestFile(b.tmp.path(), "ssh/config", "", 0o600);
+    next.ravine_bin = "/Applications/Ravine.app/Contents/Helpers/ravine";
+    b.driver = try HelperDriver.init(testing.allocator, next);
+    b.driver.driver().attach(b.sink);
+    b.driver.driver().setView(b.world.view());
+    try waitEntries(&b, "main try-bun ");
+    const text = try entriesFile(&b, "config");
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "  ProxyCommand \"/Applications/Ravine.app/Contents/Helpers/ravine\" proxy "));
+}
+
+test "computers made and dropped at one time leave an entry for each one that is there, whichever job ends last" {
+    const Case = enum {
+        /// Two are dropped.
+        both_dropped,
+        /// The drop of one fails: it is still there.
+        one_drop_fails,
+        /// One is made while the other's making fails.
+        one_setup_fails,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const first_dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+        if (case == .one_setup_fails) {
+            // The disk of the first cannot be made: a folder stands where it is first written.
+            var disk_buf: sys.PathBuf = undefined;
+            for ([_][]const u8{ "", "/disk.raw.tmp" }) |sub| try sys.mkdirPrivate(try sys.pathZ(&disk_buf, "{s}{s}", .{ first_dir, sub }));
+            try b.world.computer(2, "fork-a", .setting_up, .limited, 0);
+            try b.world.computer(3, "fork-b", .setting_up, .limited, 0);
+        } else {
+            try b.setUp(2, "fork-a", .limited);
+            try b.setUp(3, "fork-b", .limited);
+            for (1..3) |i| b.computerRow(i).state = .dropping;
+        }
+        if (case == .one_drop_fails) try sys.chmod(first_dir, 0o500);
+        defer sys.chmod(first_dir, 0o700) catch {};
+        // Both are asked before either ends: each job knows the computers of that time.
+        var rows: [2]EffectRow = undefined;
+        for (&rows, [_][]const u8{ "fork-a", "fork-b" }, 2..) |*row, name, id| {
+            row.* = rowOf(if (case == .one_setup_fails)
+                .{ .setup_computer = .{ .computer = cid(id), .name = try api.ComputerName.init(name), .network_mode = .limited } }
+            else
+                .{ .drop_computer = .{ .computer = cid(id) } });
+            b.driver.driver().issue(row, b.sink);
+        }
+        const outcomes = try outcomesOf(b.sink, &rows, &b.seen);
+        try testing.expectEqual(ok, outcomes[1]);
+        try testing.expectEqual(case == .both_dropped, outcomes[0] == .ok);
+        var out: [256]u8 = undefined;
+        try testing.expectEqualStrings(switch (case) {
+            .both_dropped => "main ",
+            .one_drop_fails => "main fork-a ",
+            .one_setup_fails => "main fork-b ",
+        }, try entryNames(&b, &out));
+    }
+}
+
+test "a computer is made of a base disk that was moved to another drive, with a link left in its place" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var moved_buf: sys.PathBuf = undefined;
+    const moved = try b.tmp.sub(&moved_buf, "moved.raw");
+    var base_buf: sys.PathBuf = undefined;
+    const base = try b.tmp.sub(&base_buf, "base.raw");
+    try sys.rename(base, moved);
+    try testing.expectEqual(@as(c_int, 0), c.symlink(moved.ptr, base.ptr));
+    try b.setUp(1, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try sys.stat(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{try computerDir(&dir_buf, b.tmp.path(), 1)}));
+    try testing.expectEqual(.file, disk.kind);
+    try testing.expectEqual(@as(u64, base_disk_template.len), disk.size);
+}
+
 test "setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys" {
     const tf = base_image.test_fixtures;
     const ext4_bytes = try tf.makeExt4(testing.allocator);
@@ -1804,9 +2094,14 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                 defer testing.allocator.free(text);
                 try testing.expect(holds(text, "\nHost fork\n"));
             }
-            // Dropped: its folder gone, and its SSH entry.
+            // Dropped: its folder gone, its sockets, left by a helper that ended, and its SSH entry.
+            const sockets: control.Sockets = .{ .data_dir = b.tmp.path(), .computer = 2 };
+            var left_buf: [socket.path_len_max + 1]u8 = undefined;
+            const left = try sockets.path(&left_buf, .ssh);
+            sys.close(try socket.listen(left));
             try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(2) } }));
             try testing.expect(!exists(fork_dir));
+            try testing.expect(!exists(left));
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));
@@ -2327,6 +2622,13 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try b.world.state.secrets.append(.{ .id = @fromBackingInt(10), .name = try api.SecretName.init("gone"), .hosts = .{} });
             try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(10), .computer = cid(1), .env_var = try api.EnvVar.init("GONE") }, .epoch = 3 } }));
             try testing.expect(!(try b.leaseOf(1)).attaches(10));
+            // One whose value no frame can hold, kept by an engine that took it, was not sent: it is
+            // refused, and leased to nothing.
+            try b.world.secret(11, "latin", "caf\xe9-pass", "api.anthropic.com");
+            const sent = f1.asked(.attach_secret);
+            try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(11), .computer = cid(1), .env_var = try api.EnvVar.init("LATIN") }, .epoch = 3 } }));
+            try testing.expectEqual(sent, f1.asked(.attach_secret));
+            try testing.expect(!(try b.leaseOf(1)).attaches(11));
             // Detached: out of the lease, and the helper told with its epoch.
             try testing.expectEqual(ok, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 4 } }));
             try testing.expect(!(try b.leaseOf(1)).attaches(9));
@@ -3665,6 +3967,11 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqualStrings("main", info.ssh_alias.slice());
             try testing.expectEqualStrings("ravine", info.user.slice());
             try testing.expect(!info.config_installed);
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}/ssh/ravine.conf\" main", .{b.tmp.path()}), info.ssh_command.slice());
+            // Without the file that includes them, the entries themselves are named.
+            var ravine_buf: sys.PathBuf = undefined;
+            try sys.unlink(try b.tmp.sub(&ravine_buf, "ssh/ravine.conf"));
+            info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
             try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{entries}), info.ssh_command.slice());
 
             // Included, but after a host: it does not apply to every host.
@@ -3872,6 +4179,70 @@ const Stubborn = struct {
     }
 };
 
+test "a helper started as the engine's child says in helper.log why it did not start" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 2_000 });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "ravine-helper");
+    try writeTestFile(b.tmp.path(), "ravine-helper", "#!/bin/sh\necho 'ravine-helper: no disk' >&2\necho out\nexit 1\n", 0o700);
+    b.driver.config.helper_bin = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // What it said before is kept.
+    try writeTestFile(dir, "helper.log", "earlier\n", 0o600);
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const text = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("earlier\nravine-helper: no disk\nout\n", text);
+}
+
+extern "c" fn waitid(idtype: c_uint, id: c_uint, info: *anyopaque, options: c_int) c_int;
+
+/// Whether child `pid` of this process ended and was waited for, up to ten seconds from now. It
+/// only looks: a child that nobody waited for is left as it was.
+pub fn collected(pid: c.pid_t) bool {
+    const by_pid = 1;
+    const wnohang = 1;
+    const wexited = 4;
+    const wnowait = if (sys.is_darwin) 0x20 else 0x0100_0000;
+    for (0..10_000) |_| {
+        var info: [256]u8 align(16) = @splat(0);
+        if (waitid(by_pid, @intCast(pid), &info, wnohang | wexited | wnowait) != 0) return true;
+        sleepUs(1_000);
+    }
+    return false;
+}
+
+test "a helper killed for a start that took too long leaves no dead process behind" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 1_000 });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    try writeTestFile(b.tmp.path(), "ravine-helper", "#!/bin/sh\necho $$ >&2\nexec sleep 600\n", 0o700);
+    b.driver.config.helper_bin = try b.tmp.sub(&script_buf, "ravine-helper");
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // The computer's lock is held all along, as by a helper that hangs once it took it.
+    var lock_buf: sys.PathBuf = undefined;
+    var held = (try lock_mod.tryTake(try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_mod.file_name }))) orelse return error.TestUnexpectedResult;
+    defer held.release();
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const said = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(said);
+    try testing.expect(collected(try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10)));
+}
+
 test "a helper that outlived the engine which started it and ignores stop is killed, and its computer is stopped, then dropped" {
     if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
@@ -3993,6 +4364,25 @@ test "a secret its helper refused is not left in the lease, for the next engine 
     f.attach_reply = .{ .err = .{ .code = .refused } };
     try testing.expectEqual(failed, try b.run(attach));
     try testing.expect((try b.leaseOf(1)).attaches(9));
+}
+
+test "a start that fails for a secret its helper cannot be given says which one in helper.log" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    try b.world.secret(9, "latin", "caf\xe9-pass", "api.anthropic.com");
+    try b.world.attach(9, 1);
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 2, .policy_epoch = 1 } }));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    var log_buf: sys.PathBuf = undefined;
+    const text = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("ravine-engine: the secret latin could not be handed to the computer, which is not started: detach it, or add it again\n", text);
 }
 
 test "a setup and a fork that fail leave no folder, and one of another computer's is not theirs to remove" {
@@ -5533,24 +5923,6 @@ test "no status is asked while a resume is out, and one is asked once it is answ
     try testing.expectEqual(api.PauseCause.disk_full, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
 }
 
-/// The outcomes of both rows, whichever comes first.
-fn outcomesOf(b: *Bench, rows: [2]*const EffectRow) ![2]Outcome {
-    var out: [2]?Outcome = @splat(null);
-    const begun = try sys.tryAwakeNs();
-    while (out[0] == null or out[1] == null) {
-        if (try msSince(begun) > patience_ms) return error.TimedOut;
-        while (b.sink.take()) |p| switch (p) {
-            .driver => |d| for (rows, &out) |row, *o| {
-                if (d.effect == row.id) o.* = d.outcome;
-            },
-            .said => {},
-            .observation => |o| b.seen.add(o),
-        };
-        sleepUs(500);
-    }
-    return .{ out[0].?, out[1].? };
-}
-
 test "a secret being attached when a start or a restore is asked is in the computer once both are done, and one that is refused is not" {
     if (!spawns_helpers) return error.SkipZigTest;
     const Case = enum { start, start_refused, restore, restore_refused };
@@ -5596,7 +5968,7 @@ test "a secret being attached when a start or a restore is asked is in the compu
         else
             .{ .start_computer = .{ .computer = cid(1), .helper_gen = gen, .policy_epoch = 1 } } };
         b.driver.driver().issue(&next, b.sink);
-        const said = try outcomesOf(&b, .{ &attach, &next });
+        const said = try outcomesOf(b.sink, &.{ attach, next }, &b.seen);
         try testing.expectEqual(if (refused) failed else ok, said[0]);
         try testing.expectEqual(ok, said[1]);
         try testing.expect(f.isUp());

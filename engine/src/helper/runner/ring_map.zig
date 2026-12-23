@@ -1,9 +1,11 @@
-//! The report rings as the helper reads them, in memory of its own. libkrun lays the rings in
-//! shared guest memory and unmaps it when its loop ends, while the helper's loops may still read
-//! them. On macOS (`mach_vm_remap`) and Linux (`mremap` with `old_size = 0` on `MAP_SHARED` pages)
-//! the helper maps the same pages a second time, shared and not inherited across fork: what the
-//! guest writes shows there at once, and the helper writes there how far it has read. The mapping
-//! stays when libkrun's goes, and the helper unmaps it once nothing reads it.
+//! The report rings as the helper reads them. libkrun lays the rings in the guest's memory and
+//! unmaps it when its loop ends, while the helper's loops may still read them. On macOS the helper
+//! maps the same pages a second time, shared and not inherited across fork (`mach_vm_remap` with no
+//! copy): what the guest writes shows there at once, and the helper writes there how far it has read.
+//! That mapping stays when libkrun's goes, and the helper unmaps it once nothing reads it. On Linux
+//! libkrun's memory is private and anonymous, which nothing maps a second time (`mremap` with an old
+//! size of 0 takes shared pages only): the helper reads libkrun's own mapping, and stops when
+//! libkrun's loop returns.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,7 +15,7 @@ const Region = daemon.ring_drain.Region;
 
 /// Whether the helper keeps the rings mapped itself, past the end of libkrun's loop.
 pub const owned = switch (builtin.os.tag) {
-    .macos, .linux => true,
+    .macos => true,
     else => false,
 };
 
@@ -44,10 +46,8 @@ extern "c" fn mach_vm_remap(
 ) c_int;
 extern "c" fn mach_vm_deallocate(target: std.c.mach_port_t, address: u64, size: u64) c_int;
 
-const madv_dontfork: u32 = 10;
-
 /// Maps the pages holding `ring` a second time, shared, readable and not inherited by a child
-/// process; null when the system refuses, and the helper then reads no ring.
+/// process; null when the system refuses, or has no way to (`owned`).
 pub fn alias(ring: Region) ?Alias {
     if (!owned) return null;
     const page: u64 = std.heap.pageSize();
@@ -69,19 +69,6 @@ pub fn alias(ring: Region) ?Alias {
             const ptr: [*]align(8) u8 = @ptrFromInt(at + (start - base));
             return .{ .base = at, .len = len, .region = ptr[0..ring.len] };
         },
-        .linux => {
-            const linux = std.os.linux;
-            const base_usize = std.math.cast(usize, base) orelse return null;
-            const len_usize = std.math.cast(usize, len) orelse return null;
-            const rc = linux.mremap(@ptrFromInt(base_usize), 0, len_usize, .{ .MAYMOVE = true }, null);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {},
-                else => return null,
-            }
-            _ = linux.madvise(@ptrFromInt(rc), len_usize, madv_dontfork);
-            const ptr: [*]align(8) u8 = @ptrFromInt(rc + @as(usize, @intCast(start - base)));
-            return .{ .base = rc, .len = len, .region = ptr[0..ring.len] };
-        },
         else => return null,
     }
 }
@@ -90,11 +77,6 @@ pub fn alias(ring: Region) ?Alias {
 pub fn unmap(a: Alias) void {
     switch (builtin.os.tag) {
         .macos => _ = mach_vm_deallocate(std.c.mach_task_self(), a.base, a.len),
-        .linux => {
-            const base = std.math.cast(usize, a.base) orelse return;
-            const len = std.math.cast(usize, a.len) orelse return;
-            _ = std.c.munmap(@ptrFromInt(base), len);
-        },
         else => {},
     }
 }
@@ -103,7 +85,7 @@ test "the alias shows what is written to the rings and outlives their own mappin
     if (!owned) return;
     const page = std.heap.pageSize();
     const len = 4 * page;
-    const raw = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    const raw = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     try std.testing.expect(raw != std.c.MAP_FAILED);
     const mem: [*]align(8) u8 = @ptrCast(@alignCast(raw));
     // A ring that does not start on a page, as libkrun's need not.

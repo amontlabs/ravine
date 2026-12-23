@@ -84,6 +84,9 @@ pub const Projection = struct {
         Gap,
         /// The event names a row this client does not hold.
         UnknownRow,
+        /// The event adds a row whose id does not come after those of its table: the engine gives
+        /// each id once, in rising order, and `state.indexOf` finds a row by that order.
+        IdNotNew,
         TableFull,
     };
 
@@ -109,7 +112,7 @@ pub const Projection = struct {
                 comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 17) {
                     @compileError("update computer_added in-place init for ComputerRow fields");
                 };
-                if (self.computers.isFull()) return error.TableFull;
+                try roomFor(&self.computers, e.computer);
                 const row = &self.computers.items[self.computers.len];
                 row.id = e.computer;
                 row.name = e.name;
@@ -162,7 +165,7 @@ pub const Projection = struct {
                 comptime if (@typeInfo(api.SecretRow).@"struct".field_names.len != 3) {
                     @compileError("update secret_added in-place init for SecretRow fields");
                 };
-                if (self.secrets.isFull()) return error.TableFull;
+                try roomFor(&self.secrets, e.secret);
                 const row = &self.secrets.items[self.secrets.len];
                 row.id = e.secret;
                 row.name = e.name;
@@ -186,15 +189,22 @@ pub const Projection = struct {
                 }
                 rows.finish();
             },
-            .link_requested => |*e| try appendPtr(&self.links, e),
+            .link_requested => |*e| {
+                try roomFor(&self.links, e.id);
+                try appendPtr(&self.links, e);
+            },
             .link_resolved => |e| try remove(&self.links, e.link),
-            .port_opening => |e| try append(&self.ports, e),
+            .port_opening => |e| {
+                try roomFor(&self.ports, e.id);
+                try append(&self.ports, e);
+            },
             .port_state => |e| {
                 const i = state_mod.indexOf(&self.ports, e.port) orelse return error.UnknownRow;
                 self.ports.items[i].state = e.state;
             },
             .port_closed => |e| try remove(&self.ports, e.port),
             .operation_started => |e| {
+                try roomFor(&self.operations, e.op);
                 try append(&self.operations, .{ .id = e.op, .computer = e.computer, .kind = e.kind });
                 if (e.holds_computer) {
                     if (e.computer) |id| (try self.computer(id)).op = e.op;
@@ -347,7 +357,7 @@ pub const Follower = struct {
         var caught_up = true;
         for (self.staged.constSlice()) |*staged| {
             shown.apply(staged) catch |err| switch (err) {
-                error.Gap, error.UnknownRow, error.TableFull => {
+                error.Gap, error.UnknownRow, error.IdNotNew, error.TableFull => {
                     caught_up = false;
                     break;
                 },
@@ -357,6 +367,13 @@ pub const Follower = struct {
         self.synced = caught_up;
     }
 };
+
+/// Fails unless a row of `id` may be added last to `list`, a table whose rows have ids.
+fn roomFor(list: anytype, id: anytype) Projection.ApplyError!void {
+    const last = if (list.len == 0) 0 else ids.raw(list.items[list.len - 1].id);
+    if (ids.raw(id) <= last) return error.IdNotNew;
+    if (list.isFull()) return error.TableFull;
+}
 
 fn append(list: anytype, item: @TypeOf(list.*).Item) Projection.ApplyError!void {
     list.append(item) catch |err| switch (err) {

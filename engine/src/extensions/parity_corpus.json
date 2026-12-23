@@ -492,6 +492,13 @@
    "at": "kind"
   },
   {
+   "name": "a rule under a name Ravine keeps for the rules answers add",
+   "from": "\"id\":\"hold-acme-delete\"",
+   "to": "\"id\":\"ask-acme-delete\"",
+   "refused": "badId",
+   "at": "rules[0].id"
+  },
+  {
    "name": "an id that leaves its folder",
    "from": "\"id\":\"acme\"",
    "to": "\"id\":\"Acme/../x\"",

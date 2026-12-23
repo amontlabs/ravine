@@ -256,15 +256,34 @@ fn prepare(prep: *const Prep, disk_path: [:0]const u8) Error!void {
     const cfg = prep.cfg;
     const base_dir = prep.base_dir;
     const prep_tmp = prep.tmp;
+    // This machine's key and the one it signs others with: a server added while the image is fetched,
+    // and a machine that adds this one, ask for them, and cannot make them, the lock being held. The
+    // prep boot puts them in the image, and says it when they are damaged or could not be made.
+    var line_buf: [ssh.clients.line_len]u8 = undefined;
+    _ = ssh.clients.ensureIdentityLocked(gpa, base_dir, &line_buf) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy, error.Damaged, error.EntropyFailed, error.WriteFailed, error.NameTooLong => {},
+    };
+    if (ssh.cert.ensureCaInBaseLocked(gpa, base_dir)) |ca| {
+        var held = ca;
+        held.deinit(gpa);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy, error.Damaged, error.Untrusted, error.ImageTrustsNone, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => {},
+    }
+    const digest = download.parseHexSha256(prep.spec.sha256_hex) orelse return prep.failed(error.Offline, "The Linux image's SHA-256 checksum is not 64 hexadecimal digits.");
+    const rootfs_name = convertedName(&digest);
     var rootfs_buf: sys.PathBuf = undefined;
-    const rootfs_path = try pathIn(&rootfs_buf, base_dir, "rootfs.raw");
+    const rootfs_path = try pathIn(&rootfs_buf, base_dir, &rootfs_name);
     if (!nonEmptyRegularFile(rootfs_path)) {
+        // One made from another image is of no use to this one, and takes the room it needs.
+        removeConverted(gpa, base_dir);
         var img_buf: sys.PathBuf = undefined;
         const img_path = try pathIn(&img_buf, base_dir, "ubuntu.img");
         try prep.fetchImage();
         if (isStopped(cfg.stopping)) return error.Cancelled;
         try prep.convertImage(img_path, rootfs_path);
-        // Now that `rootfs.raw` is durable, reclaim space from the qcow2 archive.
+        // Now that the converted image is durable, reclaim space from the qcow2 archive.
         unlinkQuiet(img_path);
     }
     if (isStopped(cfg.stopping)) return error.Cancelled;
@@ -280,7 +299,7 @@ fn prepare(prep: *const Prep, disk_path: [:0]const u8) Error!void {
     try prep.verifyDisk();
     try prep.publish(&host_key, disk_path);
 
-    // `FinishCleanup`: remove temporary prep artifacts & intermediate rootfs.raw.
+    // `FinishCleanup`: remove temporary prep artifacts & the converted image.
     cleanupTransientFiles(gpa, base_dir);
     prep.status(.ready, prep.spec.expected_bytes, prep.spec.expected_bytes, "Base Linux image is ready.");
 }
@@ -422,7 +441,7 @@ const Prep = struct {
         // and never overwritten; its public key is trusted by every computer built from this image.
         var user_ca = ssh.cert.ensureCaInBaseLocked(gpa, p.base_dir) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Busy, error.Damaged, error.Untrusted, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => return p.failed(error.PrepFailed, "user_ca beside the base image is damaged or could not be created."),
+            error.Busy, error.Damaged, error.Untrusted, error.ImageTrustsNone, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => return p.failed(error.PrepFailed, "user_ca beside the base image is damaged or could not be created."),
         };
         defer user_ca.deinit(gpa);
 
@@ -430,7 +449,7 @@ const Prep = struct {
         try writePrivateFileFlushed(try pathIn(&buf, p.tmp, ssh.clients.identity_name), keypair.private_pem, 0o600);
         try writePrivateFileFlushed(try pathIn(&buf, p.tmp, ssh.clients.public_name), keypair.public_line, 0o644);
 
-        // Clone/copy `rootfs.raw` -> `prep.tmp/disk.raw` and grow sparsely to `prepared_disk_bytes`.
+        // Clone/copy the converted image -> `prep.tmp/disk.raw` and grow sparsely to `prepared_disk_bytes`.
         const disk = try pathIn(&buf, p.tmp, disk_name);
         try cloneOrCopyFile(rootfs_path, disk);
         if (p.spec.prepared_disk_bytes > 0) try growSparseIfSmaller(disk, p.spec.prepared_disk_bytes);
@@ -877,13 +896,37 @@ fn sendShutdownLine(ctl_sock: [:0]const u8) Error!void {
     }
 }
 
+const converted_prefix = "rootfs-";
+const converted_suffix = ".raw";
+
+/// The file that the converted image is in until it is prepared, named by the checksum of the
+/// image it was made from: another image's is never taken for it.
+fn convertedName(digest: *const [32]u8) [converted_prefix.len + download.sha256_hex_len + converted_suffix.len]u8 {
+    return (converted_prefix ++ std.fmt.bytesToHex(digest, .lower) ++ converted_suffix).*;
+}
+
+/// Removes every converted image in `base_dir`, whatever it was made from: `rootfs.raw` is one
+/// whose image nothing says.
+fn removeConverted(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
+    const names = sys.listDir(gpa, base_dir) catch return;
+    defer sys.freeNames(gpa, names);
+    for (names) |name| {
+        const hex_len = name.len -| (converted_prefix.len + converted_suffix.len);
+        const named = hex_len == download.sha256_hex_len and std.mem.startsWith(u8, name, converted_prefix) and std.mem.endsWith(u8, name, converted_suffix);
+        if (!named and !std.mem.eql(u8, name, "rootfs.raw")) continue;
+        var buf: sys.PathBuf = undefined;
+        unlinkQuiet(pathIn(&buf, base_dir, name) catch continue);
+    }
+}
+
 fn cleanupTransientFiles(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
     var buf: sys.PathBuf = undefined;
     // A path too long to name is one nothing was made at.
     if (pathIn(&buf, base_dir, "prep.tmp")) |p| removeTmp(gpa, p) else |err| switch (err) {
         error.IoFailed => {},
     }
-    for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log", "status.json.tmp" }) |name| {
+    removeConverted(gpa, base_dir);
+    for ([_][]const u8{ "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log", "status.json.tmp" }) |name| {
         unlinkQuiet(pathIn(&buf, base_dir, name) catch continue);
     }
 }
@@ -1337,6 +1380,8 @@ const LocalHttpFixture = struct {
     port: u16,
     body: []const u8,
     hits: std.atomic.Value(u32) = .init(0),
+    /// Called for each request before it is answered: the download waits meanwhile.
+    asked: ?*const fn () void = null,
     stop: std.atomic.Value(bool) = .init(false),
     wake: sys.Wake = undefined,
     thread: ?std.Thread = null,
@@ -1394,6 +1439,7 @@ const LocalHttpFixture = struct {
             var req: [2048]u8 = undefined;
             _ = c.read(cfd, &req, req.len);
             _ = self.hits.fetchAdd(1, .acq_rel);
+            if (self.asked) |f| f();
             var hdr: [256]u8 = undefined;
             const h = std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.body.len}) catch continue;
             sys.writeAll(cfd, h) catch |err| switch (err) {
@@ -1573,8 +1619,10 @@ test "ensureReady downloads, converts, preps offline, publishes keys before disk
     defer gpa.free(host_pub);
     try testing.expect(std.mem.startsWith(u8, host_pub, "ssh-ed25519 "));
 
-    // Verify transient files (`prep.tmp`, `rootfs.raw`, `ubuntu.img`) were cleaned up.
-    try testing.expect(!nonEmptyRegularFile(try sys.pathZ(&priv_buf, "{s}/rootfs.raw", .{dir})));
+    // Verify transient files (`prep.tmp`, the converted image, `ubuntu.img`) were cleaned up.
+    const names = try sys.listDir(gpa, dir);
+    defer sys.freeNames(gpa, names);
+    for (names) |name| try testing.expect(!std.mem.startsWith(u8, name, "rootfs"));
     try testing.expect(!nonEmptyRegularFile(try sys.pathZ(&priv_buf, "{s}/ubuntu.img", .{dir})));
 
     // Calling ensureReady again is an instant no-op that never re-runs download or prep.
@@ -1607,7 +1655,7 @@ test "helper crash aborts prep without publishing disk.raw, and retry recovers f
     const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});
 
     // Attempt 1: prep helper crashes immediately -> returns PrepFailed, disk.raw NOT published,
-    // `rootfs.raw` kept durable for recovery!
+    // the converted image kept durable for recovery!
     var crashing: FakePrepHelper = .{ .gpa = gpa, .crash_early = true };
     const cfg_crash: Config = .{
         .base_disk_path = disk_path,
@@ -1737,6 +1785,64 @@ test "an image prepared again signs in the key the machine has and the keys of t
     try testing.expectEqualStrings(own, try ssh.clients.ensureIdentity(gpa, dir, &after_buf));
 }
 
+test "a machine whose image is still being fetched has the key another machine lets in, and the one that signs" {
+    const gpa = testing.allocator;
+    const Asks = struct {
+        var data: [:0]const u8 = "";
+        var line: [ssh.clients.line_len]u8 = undefined;
+        var identity: ssh.clients.IdentityError!void = error.WriteFailed;
+        var signing: ssh.cert.CaError!void = error.WriteFailed;
+
+        /// What a server added meanwhile, and a machine that asks this one to sign its key, ask for.
+        fn ask() void {
+            var base_buf: sys.PathBuf = undefined;
+            const base = sys.pathZ(&base_buf, "{s}/base", .{data}) catch return;
+            identity = if (ssh.clients.ensureIdentity(testing.allocator, base, &line)) |_| {} else |err| err;
+            signing = if (ssh.cert.ensureCa(testing.allocator, data)) |ca| signs: {
+                var held = ca;
+                held.deinit(testing.allocator);
+                break :signs {};
+            } else |err| err;
+        }
+    };
+    const body = "no image";
+    const srv = try LocalHttpFixture.start(body);
+    defer srv.deinit();
+    srv.asked = Asks.ask;
+    var url_buf: [64]u8 = undefined;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "/tmp/ravine-bi-key-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(data);
+    defer sys.removeTreeQuiet(gpa, data, 5);
+    Asks.data = data;
+    var disk_buf: sys.PathBuf = undefined;
+    const hex = sha256Hex(body);
+    const cfg: Config = .{
+        .base_disk_path = try sys.pathZ(&disk_buf, "{s}/base/disk.raw", .{data}),
+        .helper_bin = "/fake/ravine-helper",
+        .kernel_path = "/fake/Image",
+        .spec = .{
+            .primary_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port}),
+            .mirror_url = null,
+            .sha256_hex = &hex,
+            .expected_bytes = body.len,
+            .allow_http_loopback = true,
+        },
+        .read_env_overrides = false,
+    };
+    try testing.expectError(error.ImageRefused, ensureReady(gpa, cfg));
+    try testing.expect(srv.hits.load(.acquire) > 0);
+    try Asks.identity;
+    try Asks.signing;
+    // The next preparation keeps the pair it was given.
+    const first = Asks.line;
+    try testing.expectError(error.ImageRefused, ensureReady(gpa, cfg));
+    try Asks.identity;
+    try testing.expectEqualStrings(&first, &Asks.line);
+}
+
 test "offline failure reports image name and size in status.json and never publishes disk.raw" {
     const gpa = testing.allocator;
     var rnd: [8]u8 = undefined;
@@ -1822,7 +1928,7 @@ const Converted = struct {
         self.dir_len = made.len;
         try sys.mkdirExclusive(made);
         self.disk_len = (try sys.pathZ(&self.disk_buf, "{s}/disk.raw", .{made})).len;
-        try sys.writeFileAtomic(made, "rootfs.raw", rootfs);
+        try sys.writeFileAtomic(made, &convertedName(&download.parseHexSha256(host_image.sha256_hex).?), rootfs);
         writeStatus(made, .converting, 1, 2, "an image", converting_message);
     }
 
@@ -2065,4 +2171,54 @@ test "an image given in place of the pinned one is not held to the pinned one's 
     try testing.expectEqualStrings(host_image.mirror_url, elsewhere.mirror_url.?);
     var buf: [320]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, formatOfflineMessage(&buf, own), "MB") == null);
+}
+
+test "an image left converted is not prepared for another checksum" {
+    const gpa = testing.allocator;
+    const ext4_bytes = try makeSyntheticExt4(gpa);
+    defer gpa.free(ext4_bytes);
+    const qcow2_bytes = try wrapInGptQcow2(gpa, ext4_bytes);
+    defer gpa.free(qcow2_bytes);
+    const own_hex = sha256Hex(qcow2_bytes);
+    const srv = try LocalHttpFixture.start(qcow2_bytes);
+    defer srv.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port});
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-bi-other-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(dir);
+    defer sys.removeTreeQuiet(gpa, dir, 5);
+    var disk_buf: sys.PathBuf = undefined;
+    const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});
+
+    // An image of the person's own, whose preparation does not end well.
+    var crashing: FakePrepHelper = .{ .gpa = gpa, .crash_early = true };
+    var cfg: Config = .{
+        .base_disk_path = disk_path,
+        .helper_bin = "/fake/ravine-helper",
+        .kernel_path = "/fake/Image",
+        .spec = .{
+            .primary_url = url,
+            .mirror_url = null,
+            .sha256_hex = &own_hex,
+            .expected_bytes = qcow2_bytes.len,
+            .prepared_disk_bytes = ext4_bytes.len,
+            .allow_http_loopback = true,
+        },
+        .read_env_overrides = false,
+        .prep_timeout_ms = 5_000,
+        .shutdown_timeout_ms = 2_000,
+        .poll_ms = 2,
+        .prep_runner = crashing.runner(),
+    };
+    try testing.expectError(error.PrepFailed, ensureReady(gpa, cfg));
+
+    // The pinned image is asked for again: nothing here has its checksum.
+    var healthy: FakePrepHelper = .{ .gpa = gpa };
+    cfg.prep_runner = healthy.runner();
+    cfg.spec.sha256_hex = pinnedImage(.aarch64).sha256_hex;
+    try testing.expectError(error.ChecksumMismatch, ensureReady(gpa, cfg));
+    try testing.expect(!nonEmptyRegularFile(disk_path));
 }

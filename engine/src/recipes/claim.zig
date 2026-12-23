@@ -7,7 +7,7 @@
 //!
 //! ```
 //! {data}/recipes/claims/<name>.lock      makers of one name take turns: held by the one at work
-//! {data}/recipes/claims/<name>/          the stamp: disk.raw and fork.token (`builder.stamp`)
+//! {data}/recipes/claims/<name>/          the stamp: disk.raw, machine.json and fork.token (`builder.stamp`)
 //! {data}/recipes/claims/<name>/held      made last and locked by the maker: the stamp is live
 //! {data}/recipes/claims/<name>/asked     the computer whose setup the engine took for it
 //! {data}/recipes/claims/.taken-<hex16>/  a stamp on its way into computer <hex16>'s folder
@@ -29,8 +29,8 @@
 //!
 //! **A setup takes a claim in one step.** `take` renames the stamp's folder to the computer's
 //! number. From that step on the setup is one from a recipe whatever stops the machine: run
-//! again, it finds the folder under its number and finishes, token first, then the disk, as
-//! `builder.stamp` orders them. Before that step the maker still has its stamp, and removes it
+//! again, it finds the folder under its number and finishes, the CPUs and the memory first, then
+//! the token, then the disk, as `builder.stamp` orders them. Before that step the maker still has its stamp, and removes it
 //! when the setup is refused.
 //!
 //! **The maker checks what its computer was given.** A computer of the name can be set up by
@@ -46,6 +46,7 @@ const io = @import("io");
 const helper_daemon = @import("helper_daemon");
 const builder = @import("builder.zig");
 const store = @import("store.zig");
+const machine = @import("machine.zig");
 
 const sys = io.sys;
 const Sys = sys.Sys;
@@ -140,11 +141,10 @@ pub const Claim = struct {
     pub const turn_wait_ms: u32 = 2000;
 
     /// Lays the claim of the computer `name`, which the engine holds no computer of: a copy of
-    /// the kept disk of `key`, `disk_mib` large when the kept disk is smaller, with a token of
-    /// its own. A stamp already under the name goes: with no computer of the name, no setup
+    /// the kept disk of `key`, with what else is `asked` and a token of its own (`builder.stamp`). A stamp already under the name goes: with no computer of the name, no setup
     /// waits for it. `Busy` when another `ravine` is still making a computer of that name after
     /// `wait_ms`.
-    pub fn make(gpa: std.mem.Allocator, cfg: *const builder.Config, key: *const store.CacheKey, name: []const u8, disk_mib: u64, wait_ms: u32) Error!Claim {
+    pub fn make(gpa: std.mem.Allocator, cfg: *const builder.Config, key: *const store.CacheKey, name: []const u8, asked_for: builder.Asked, wait_ms: u32) Error!Claim {
         const s = cfg.s;
         if (!store.validName(name)) return error.IoFailed;
         var recipes_buf: sys.PathBuf = undefined;
@@ -175,7 +175,7 @@ pub const Claim = struct {
             // What is left is removed by the next maker of this name, at its turn.
             error.IoFailed, error.OutOfMemory => {},
         };
-        claim.stamped = try builder.stamp(gpa, cfg, key, dir, disk_mib);
+        claim.stamped = try builder.stamp(gpa, cfg, key, dir, asked_for);
 
         // `held` is locked before it has its name: nobody finds it there and free.
         var new_buf: [64]u8 = undefined;
@@ -339,8 +339,7 @@ fn whole(s: *const Sys, taken: [:0]const u8, computer_dir: [:0]const u8) error{I
 }
 
 /// For the setup of computer `computer`, named `name`, whose folder `computer_dir` is there
-/// and holds no disk: puts the stamp of a claim of that name in the folder, the token before
-/// the disk, when the claim is live or was asked for this computer; or finishes doing so for a
+/// and holds no disk: puts the stamp of a claim of that name in the folder, the disk last, when the claim is live or was asked for this computer; or finishes doing so for a
 /// setup that took one before the machine stopped.
 pub fn take(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, name: []const u8, computer: u64, computer_dir: [:0]const u8) error{ IoFailed, OutOfMemory }!Found {
     var taken_buf: sys.PathBuf = undefined;
@@ -370,6 +369,13 @@ pub fn take(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, name: [
 
     var from_buf: sys.PathBuf = undefined;
     var to_buf: sys.PathBuf = undefined;
+    // Before the token, whose flush makes it durable too. A `ravine` that keeps no CPUs and memory
+    // lays none.
+    if (try kindIn(s, taken, machine.file_name) == .file) {
+        const from = sys.pathZ(&from_buf, "{s}/{s}", .{ taken, machine.file_name }) catch return error.IoFailed;
+        const to = sys.pathZ(&to_buf, "{s}/{s}", .{ computer_dir, machine.file_name }) catch return error.IoFailed;
+        s.rename(from, to) catch return error.IoFailed;
+    }
     if (try kindIn(s, taken, builder.fork_token_file) == .file) {
         const from = sys.pathZ(&from_buf, "{s}/{s}", .{ taken, builder.fork_token_file }) catch return error.IoFailed;
         const to = sys.pathZ(&to_buf, "{s}/{s}", .{ computer_dir, builder.fork_token_file }) catch return error.IoFailed;
