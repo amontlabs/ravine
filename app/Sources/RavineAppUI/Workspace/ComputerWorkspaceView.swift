@@ -1087,6 +1087,8 @@ struct WorkspaceSpan {
     let gapCount: Int
     /// The lines in the span the app cannot read, oldest first: shown apart from every kind.
     var unreadable: [PresentedUnreadableLine] = []
+    /// A computer this one was forked from whose lines the receipt holds, and whose record is not read.
+    var notRead: UInt64?
     /// How many facts the receipt read left out, when it left any out: the record shown may then lack what the receipt holds, so an empty list says nothing about what the record holds.
     let receiptLeftOut: Int?
     let isConnected: Bool
@@ -1221,6 +1223,11 @@ enum WorkspaceScoping {
             receiptLeftOut: leftOut, isConnected: store.connectionState.isLive,
             receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
         span.unreadable = unreadable(store: store, computer: computer, window: window)
+        // Until it is read, the lines shown are this computer's alone.
+        if case .receipt(let receiptSpan) = scope, !window.bySeq,
+           case .needsRecord(let above) = ReceiptCut.of(span: receiptSpan, computer: computer, store: store), above != computer {
+            span.notRead = above
+        }
         return span
     }
 
@@ -1356,6 +1363,7 @@ enum SpanWholenessBadge: Equatable, Sendable {
             }
             if whole.receiptLeftOut != nil { parts.append("some receipt facts were left out") }
             if whole.isStale { parts.append("the record could not be read again") }
+            if whole.lacksRecord { parts.append("the record of a computer it was forked from is not read") }
             if parts.isEmpty { return "This total may be short" }
             return "Partial total: \(parts.joined(separator: "; "))"
         }
@@ -1393,7 +1401,9 @@ struct WorkspaceSpanNotices: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty || span.staleError != nil {
+        // One being read for the first time says so by its totals alone.
+        let missing = span.notRead.flatMap { above in store.recordsByComputer[above]?.error.map { (above, $0) } }
+        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty || span.staleError != nil || missing != nil {
             VStack(spacing: 0) {
                 if let error = span.staleError {
                     RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
@@ -1419,6 +1429,24 @@ struct WorkspaceSpanNotices: View {
                     .padding(.horizontal, WorkspaceMetrics.gutter)
                     .frame(minHeight: Metrics.rowHeight + 4)
                     .background(palette.amberWash)
+                    .accessibilityElement(children: .combine)
+                }
+                if let (above, error) = missing {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.crimsonText)
+                            .frame(width: EpistemicRailGeometry.width)
+                            .accessibilityHidden(true)
+                        Text(verbatim: "The lines of \(store.recordName(.computer(above))) are not read. \(error.readMessage)")
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, WorkspaceMetrics.gutter)
+                    .frame(minHeight: Metrics.rowHeight + 4)
+                    .background(palette.crimsonWash)
                     .accessibilityElement(children: .combine)
                 }
                 if span.isCut {

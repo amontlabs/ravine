@@ -114,6 +114,42 @@ import Testing
         #expect(SpanWholeness(span(.seq(after: nil, through: 1), error: damaged)).count(3) == "3", "it ends at a line held")
     }
 
+    /// A receipt that begins on the computer this one was forked from holds lines of it: while its record is
+    /// not read, the lines shown are not said to be all.
+    @Test func aReceiptSaysThatTheRecordAboveIsNotRead() async throws {
+        let h = Harness()
+        try await h.start()
+        let main = try await h.setUpComputer("main")
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.createCheckpoint(computer: main))
+        await h.store.submitAnswered(.createCheckpoint(computer: main))
+        _ = await h.store.loadCheckpoints(computer: main)
+        let taken = (h.store.checkpointsByComputer[main]?.value ?? []).map(\.id).sorted()
+        await h.store.submitAnswered(.fork(computer: main, checkpoint: taken[1], name: "fork"))
+        try await h.converge("fork")
+        let fork = try #require(h.store.projection?.computers.first { $0.name == "fork" }?.id)
+        await h.store.submitAnswered(.createCheckpoint(computer: fork))
+        try await h.converge("checkpoint")
+        _ = await h.store.loadCheckpoints(computer: fork)
+        let last = try #require(h.store.checkpointsByComputer[fork]?.value?.last?.id)
+        // The app starts again, and only the fork's record can be read.
+        await h.stop()
+        h.engine.locked { h.engine.failComputerRecords = true }
+        let next = Harness(engine: h.engine)
+        try await next.start()
+        try await next.eventually("records failed") { [main, fork].allSatisfy { next.store.recordsByComputer[$0]?.error != nil } }
+        h.engine.locked { h.engine.failComputerRecords = false }
+        #expect(await next.store.loadRecords(computer: fork, full: true))
+        for c in [main, fork] { _ = await next.store.loadCheckpoints(computer: c) }
+        let span = { WorkspaceScoping.span(store: next.store, computer: fork, scope: .receipt(ReceiptSpan(from: taken[0], to: last))) }
+        #expect(span().isRead && span().notRead == main)
+        #expect(SpanWholeness(span()).count(3) == "≥3" && SpanWholenessBadge.of(SpanWholeness(span())) == .partial)
+        #expect(await next.store.loadRecords(computer: main, full: true))
+        #expect(span().notRead == nil && span().window.ancestors.map(\.computer) == [main])
+        #expect(!SpanWholeness(span()).mayLackLines)
+        await next.stop()
+    }
+
     /// Verify reads the whole record, however little of it the app holds.
     @Test func verifyingCountsTheLinesOfTheRecord() async throws {
         let (h, c) = try await afterARestore()

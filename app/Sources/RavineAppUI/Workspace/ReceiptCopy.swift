@@ -135,13 +135,19 @@ struct SpanWholeness: Equatable {
     var receiptLeftOut: Int?
     /// The record goes on and could not be read again: newer lines are missing.
     var isStale = false
+    /// The record of a computer this one was forked from is not read, and the span holds lines of it.
+    var lacksRecord = false
 
-    init(gapCount: Int = 0, isCut: Bool = false, unreadableCount: Int = 0, receiptLeftOut: Int? = nil, isStale: Bool = false) {
+    init(
+        gapCount: Int = 0, isCut: Bool = false, unreadableCount: Int = 0, receiptLeftOut: Int? = nil, isStale: Bool = false,
+        lacksRecord: Bool = false
+    ) {
         self.gapCount = gapCount
         self.isCut = isCut
         self.unreadableCount = unreadableCount
         self.receiptLeftOut = receiptLeftOut
         self.isStale = isStale
+        self.lacksRecord = lacksRecord
     }
 
     init(_ span: WorkspaceSpan) {
@@ -149,11 +155,11 @@ struct SpanWholeness: Equatable {
             gapCount: span.gapCount, isCut: span.isCut, unreadableCount: span.unreadable.count,
             receiptLeftOut: span.receiptLeftOut,
             // A receipt cut by line ends at a line held.
-            isStale: span.staleError != nil && !span.window.bySeq)
+            isStale: span.staleError != nil && !span.window.bySeq, lacksRecord: span.notRead != nil)
     }
 
     /// The span may hold lines its totals do not count.
-    var mayLackLines: Bool { gapCount > 0 || isCut || unreadableCount > 0 || receiptLeftOut != nil || isStale }
+    var mayLackLines: Bool { gapCount > 0 || isCut || unreadableCount > 0 || receiptLeftOut != nil || isStale || lacksRecord }
 
     /// `≥` before a total that may be short, else nothing.
     func prefix(_ isZero: Bool) -> String { mayLackLines && !isZero ? "≥" : "" }
