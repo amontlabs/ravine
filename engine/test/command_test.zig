@@ -3626,6 +3626,79 @@ test "no text a server says over ssh reaches the terminal raw, whatever command 
     }
 }
 
+/// This process's standard error, held in a pipe until `end`.
+const HeldStderr = struct {
+    own: sys.Fd,
+    read_end: sys.Fd,
+
+    fn begin() !HeldStderr {
+        const read_end, const write_end = try sys.pipe();
+        defer sys.close(write_end);
+        const own = std.c.dup(std.c.STDERR_FILENO);
+        try testing.expect(own >= 0 and std.c.dup2(write_end, std.c.STDERR_FILENO) >= 0);
+        return .{ .own = own, .read_end = read_end };
+    }
+
+    /// What was written there so far; nothing written after is waited for.
+    fn end(self: *const HeldStderr, buf: []u8) ![]const u8 {
+        try testing.expect(std.c.dup2(self.own, std.c.STDERR_FILENO) >= 0);
+        sys.close(self.own);
+        defer sys.close(self.read_end);
+        try sys.setNonBlocking(self.read_end);
+        const n = std.c.read(self.read_end, buf.ptr, buf.len);
+        return buf[0..@intCast(@max(n, 0))];
+    }
+};
+
+/// How many descriptors this process holds, of the first ones.
+fn openFds() usize {
+    var n: usize = 0;
+    for (0..512) |fd| if (std.c.fcntl(@intCast(fd), std.c.F.GETFD) >= 0) {
+        n += 1;
+    };
+    return n;
+}
+
+test "what ssh says as a server's command ends is printed whole before the command is over" {
+    var tmp = try support.TmpDir.make("cmd-ssh-says");
+    defer tmp.remove();
+    const data = tmp.path();
+    try knowTestCommits(data);
+    try sys.writeFileAtomic(data, "tools.toml", recipe_source);
+    const lock = try makeTestLockText(recipe_source);
+    defer gpa.free(lock);
+    try sys.writeFileAtomic(data, "tools.lock.json", lock);
+    var file_buf: sys.PathBuf = undefined;
+    var lock_buf: sys.PathBuf = undefined;
+    for ([_][]const []const u8{
+        &.{ "host", "add", "devbox", "me@devbox" },
+        &.{ "recipe", "add", "tools", try tmp.sub(&file_buf, "tools.toml"), "--lock", try tmp.sub(&lock_buf, "tools.lock.json"), "--yes" },
+    }) |args| {
+        const ran = try runIn(data, args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+    }
+    var ssh_buf: sys.PathBuf = undefined;
+    // Its words end inside a character: the last byte is printed once the session is known to be over.
+    const ssh = try io.remote.writeFakeSsh(data, "ssh", "printf 'Permission denied\\303' >&2\nexit 255", &ssh_buf);
+    for ([_][]const []const u8{
+        &.{ "store", "status", "--server", "devbox" },
+        &.{ "computers", "setup", "new", "open", "--recipe", "tools", "--server", "devbox" },
+    }) |args| {
+        const before = openFds();
+        const held = try HeldStderr.begin();
+        const ran = runIn(data, args, .{ .ssh = ssh });
+        var buf: [512]u8 = undefined;
+        const said = try held.end(&buf);
+        const got = try ran;
+        defer got.deinit();
+        try got.expectCode(3);
+        try testing.expectEqualStrings("Permission denied\\xc3", std.mem.trimEnd(u8, said, "\n"));
+        // Nothing of the session is left open.
+        try testing.expectEqual(before, openFds());
+    }
+}
+
 test "an import no longer waited for says so, with --json as a line of JSON" {
     var tmp = try support.TmpDir.make("cmd-import-left");
     defer tmp.remove();

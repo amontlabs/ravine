@@ -670,7 +670,7 @@ fn runRemoteSsh(
         error.ReadFailed => return .{ .recipe = read_fail },
         error.TimedOut => return .server_stopped,
     });
-    const ended = io.proc.waitUntil(child.pid, deadline) orelse return .server_stopped;
+    const ended = remote.waitUntil(child.pid, deadline) orelse return .server_stopped;
     reaped = true;
     sys.close(child.fd);
     if (output_failed) return .output_failed;
@@ -734,7 +734,7 @@ fn holdsLocks(world: *const World, ssh_target: []const u8, ravine: []const u8) E
         error.ReadFailed => return .{ .failed = .host_unreachable },
         error.TimedOut => return .{ .failed = .server_stopped },
     };
-    const ended = io.proc.waitUntil(child.pid, deadline) orelse return .{ .failed = .server_stopped };
+    const ended = remote.waitUntil(child.pid, deadline) orelse return .{ .failed = .server_stopped };
     reaped = true;
     sys.close(child.fd);
     switch (ended) {
