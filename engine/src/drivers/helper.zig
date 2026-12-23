@@ -2009,19 +2009,7 @@ pub const HelperDriver = struct {
             .stopped => {},
             .still_running => return .gave_up,
         }
-        if (readLease(dir)) |current| {
-            var l = current;
-            l.run = false;
-            self.writeLeaseCurrent(id, dir, &l) catch return .gave_up;
-        } else |err| switch (err) {
-            error.NotFound, error.Damaged, error.VersionNewer => return .gave_up,
-        }
-        const sink = self.sink orelse return .gave_up;
-        sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
-            // An exit always has its place.
-            error.Full => return .gave_up,
-        };
-        return .ok;
+        return self.restoredStopped(dir, id, gen);
     }
 
     /// Gives up a start (rule 10): the fence is flushed, then the lock read. A free lock fails
@@ -2544,7 +2532,7 @@ pub const HelperDriver = struct {
             if (self.heldIn(id)) |*held| if (cannotRestore(held, @backingInt(e.checkpoint))) |why| return .{ .failed = why };
         }
         const outcome = try self.restoreLocked(client, job, e);
-        // Its helper was stopped first, whatever failed after.
+        // Its helper was stopped first, whatever failed after: its disk did not change.
         switch (outcome) {
             .failed => self.sayStopped(id, ended),
             .ok, .gave_up => {},
@@ -2570,20 +2558,13 @@ pub const HelperDriver = struct {
         }
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
-        var l = readLease(dir) catch return failed;
         const effect: u64 = @backingInt(job.row.id);
         const save: u64 = @backingInt(e.save);
         // The swap is this effect's own: once the lease holds it, it ran. Between the swap and
         // the lease, the marker says whose swap it is, so that a restart does not run it again.
-        if (l.disk != effect) {
-            const mine = if (readRestoreMark(dir)) |mark| mark.effect == effect and mark.save == save else false;
-            if (!mine) markRestore(dir, effect, save) catch return failed;
-            const swapped = self.swap(dir, @backingInt(e.checkpoint), save, mine);
-            switch (swapped) {
-                .ok => {},
-                .failed, .gave_up => return swapped,
-            }
-        }
+        const mine = if (readRestoreMark(dir)) |mark| mark.effect == effect and mark.save == save else false;
+        var l = readLease(dir) catch return if (mine) self.restoredUnsure(job, id, e.helper_gen) else failed;
+        const ran = l.disk == effect;
         l.disk = effect;
         l.effect = @max(l.effect, effect);
         l.generation = e.helper_gen;
@@ -2592,39 +2573,105 @@ pub const HelperDriver = struct {
             .none => false,
             .run, .pause => true,
         };
-        self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch return failed;
-        self.leaseSecrets(&l, job.snap.secrets) catch return failed;
+        // What the lease cannot hold is met before the disk is changed.
+        const fits = fits: {
+            self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch break :fits false;
+            self.leaseSecrets(&l, job.snap.secrets) catch break :fits false;
+            break :fits true;
+        };
+        if (!fits) return if (ran or mine) self.restoredUnsure(job, id, e.helper_gen) else failed;
+        if (!ran) {
+            if (!mine) markRestore(dir, effect, save) catch return failed;
+            switch (self.swap(dir, @backingInt(e.checkpoint), save, mine)) {
+                .ran => {},
+                .refused => |why| return why,
+                .unsure => return self.restoredUnsure(job, id, e.helper_gen),
+            }
+        }
+        // The disk is the checkpoint's: from here on nothing answers `failed`, which would say that
+        // the computer is where it was.
         self.unmarkAttached(id, job.snap.secrets);
-        self.writeLeaseCurrent(id, dir, &l) catch return failed;
+        self.writeLeaseCurrent(id, dir, &l) catch return self.restoredUnsure(job, id, e.helper_gen);
         var mark_buf: sys.PathBuf = undefined;
-        const mark = sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name }) catch return failed;
-        sys.unlink(mark) catch return failed;
-        return switch (job.snap.restart) {
-            .none => .ok,
-            .run, .pause => self.bootAndHand(client, job, dir, &l, effect, job.snap.restart),
+        if (sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name })) |mark| {
+            // The lease says whose swap it is now. One that stays is of an effect that ended.
+            sys.unlink(mark) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        } else |err| switch (err) {
+            error.NameTooLong => {},
+        }
+        switch (job.snap.restart) {
+            .none => return .ok,
+            .run, .pause => {},
+        }
+        return switch (try self.bootAndHand(client, job, dir, &l, effect, job.snap.restart)) {
+            .ok => .ok,
+            .failed => self.restoredStopped(dir, id, e.helper_gen),
+            // Its helper was killed: once its lock is free, it is gone.
+            .gave_up => if (try self.waitGone(id, self.config.cmd_timeout_ms)) self.restoredStopped(dir, id, e.helper_gen) else .gave_up,
         };
     }
 
-    /// Swaps the disk for checkpoint `target`. `mine`: this effect marked the swap before a
-    /// restart, so a swap of `save` that committed, finished now or before, is its own.
-    fn swap(self: *HelperDriver, dir: [:0]const u8, target: u64, save: u64, mine: bool) Outcome {
-        var posix = storage.io.PosixStorageIo.init(dir) catch return failed;
-        defer posix.deinit();
-        const s = posix.storage();
-        const recovered = storage.restore.recover(s) catch |err| return storageFailure(err);
-        if (mine) {
-            if (recovered) |r| if (r == save) return .ok;
-            if (storage.restore.finished(s, save) catch |err| return storageFailure(err)) return .ok;
+    /// Ends a restore whose swap ran and whose new helper, of generation `gen`, is gone: its lease
+    /// lets that one run no more, and its exit reaches the sink before the restore's result, so
+    /// that the core lands the computer stopped, at the checkpoint.
+    fn restoredStopped(self: *HelperDriver, dir: [:0]const u8, id: u64, gen: u32) Outcome {
+        if (readLease(dir)) |current| {
+            var l = current;
+            l.run = false;
+            self.writeLeaseCurrent(id, dir, &l) catch return .gave_up;
+        } else |err| switch (err) {
+            error.NotFound, error.Damaged, error.VersionNewer => return .gave_up,
         }
-        const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
-        if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .failed = .unknown_checkpoint };
-        var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
-        defer store.deinit();
-        storage.restore.run(&store, target, save) catch |err| switch (err) {
-            error.Unfinished => storage.restore.finish(&store) catch |e| return storageFailure(e),
-            else => return storageFailure(err),
+        const sink = self.sink orelse return .gave_up;
+        sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
+            // An exit always has its place.
+            error.Full => return .gave_up,
         };
         return .ok;
+    }
+
+    /// Ends a restore whose swap ran or may have, and whose computer cannot be started: whether it
+    /// went back is not known to the core. No helper runs, and one that ran before has its
+    /// successor's exit said, so that the computer is shown stopped.
+    fn restoredUnsure(self: *HelperDriver, job: *const Job, id: u64, gen: u32) Outcome {
+        switch (job.snap.restart) {
+            .none => {},
+            .run, .pause => self.sayStopped(id, .{ gen, null }),
+        }
+        return .gave_up;
+    }
+
+    const Swapped = union(enum) {
+        ran,
+        /// Nothing changed: the disk is the one that was saved.
+        refused: Outcome,
+        /// It committed, or may have, and was not seen to end.
+        unsure,
+    };
+
+    /// Swaps the disk for checkpoint `target`. `mine`: this effect marked the swap before a
+    /// restart, so a swap of `save` that committed, finished now or before, is its own.
+    fn swap(self: *HelperDriver, dir: [:0]const u8, target: u64, save: u64, mine: bool) Swapped {
+        // What a swap marked before a restart came to is not known until its folder is read.
+        const unread: Swapped = if (mine) .unsure else .{ .refused = failed };
+        var posix = storage.io.PosixStorageIo.init(dir) catch return unread;
+        defer posix.deinit();
+        const s = posix.storage();
+        const recovered = storage.restore.recover(s) catch |err| return if (mine) .unsure else .{ .refused = storageFailure(err) };
+        if (mine) {
+            if (recovered) |r| if (r == save) return .ran;
+            if (storage.restore.finished(s, save) catch return .unsure) return .ran;
+        }
+        const chain = storage.chain.Chain.load(s) catch |err| return .{ .refused = storageFailure(err) };
+        if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .refused = .{ .failed = .unknown_checkpoint } };
+        var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return .{ .refused = storageFailure(err) };
+        defer store.deinit();
+        return switch (storage.restore.swap(&store, target, save) catch |err| return .{ .refused = storageFailure(err) }) {
+            .ran => .ran,
+            .unsure => .unsure,
+        };
     }
 
     fn forkComputer(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.ForkComputer) Stopping!Outcome {

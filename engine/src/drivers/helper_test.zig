@@ -4122,6 +4122,96 @@ test "a restore that cannot be is refused at its save, with why, and the compute
     }
 }
 
+/// Writes `fill` over the first block of the stopped computer's disk in `dir`, through its store as
+/// a guest's write goes.
+fn guestWrites(dir: [:0]const u8, fill: u8) !void {
+    var posix = try storage.io.PosixStorageIo.init(dir);
+    defer posix.deinit();
+    const s = posix.storage();
+    const chain = try storage.chain.Chain.load(s);
+    var store = try storage.Store.init(testing.allocator, s, .{}, .{ .kept = chain.deltaIds() });
+    defer store.deinit();
+    _ = try store.submit(1, .write, 0, storage.image.block_size);
+    try store.flushBatch();
+    try store.land(1, &@as([storage.image.block_size]u8, @splat(fill)));
+    _ = try store.flushDisk();
+}
+
+/// The first byte of the disk of the computer in `dir`.
+fn firstByte(dir: [:0]const u8) !u8 {
+    var buf: sys.PathBuf = undefined;
+    const fd = try sys.open(try sys.pathZ(&buf, "{s}/{s}", .{ dir, storage.chain.disk_name }), .read);
+    defer sys.close(fd);
+    var b: [1]u8 = undefined;
+    if (try sys.preadFull(fd, &b, 0) != 1) return error.TestUnexpectedResult;
+    return b[0];
+}
+
+/// Computer 1, set up and stopped, is being restored from checkpoint 5, whose disk starts with
+/// 0x55, to checkpoint 4, whose disk starts with 0x44; it was `before`. Its swap is `swapOf4`.
+fn restoringTo4(b: *Bench, dir_buf: *sys.PathBuf, before: api.ComputerState) ![:0]const u8 {
+    try b.setUp(1, "main", .limited);
+    const dir = try computerDir(dir_buf, b.tmp.path(), 1);
+    try guestWrites(dir, 0x44);
+    try testing.expectEqual(ok, try b.run(checkpointOf(4, .asked)));
+    try guestWrites(dir, 0x55);
+    try testing.expectEqual(ok, try b.run(checkpointOf(5, .before_restore)));
+    b.computerRow(0).state = .restoring;
+    b.computerRow(0).helper_gen = 3;
+    try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = before, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
+    b.driver.driver().setView(b.world.view());
+    b.sink.setLive(&.{cid(1)});
+    return dir;
+}
+
+const swap_of_4: EffectRow = .{ .id = @fromBackingInt(70), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } } };
+
+test "a restore whose disk went back and whose computer does not come up says it went back, and that the computer stopped" {
+    for ([_]api.ComputerState{ .running, .paused }) |before| {
+        errdefer std.debug.print("before: {t}\n", .{before});
+        var b: Bench = undefined;
+        try b.make(.{ .start_timeout_ms = 200 });
+        defer b.deinit();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try restoringTo4(&b, &dir_buf, before);
+        // The helper it launches ends at once.
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+        try testing.expectEqual(@as(u8, 0x44), try firstByte(dir));
+        try testing.expect(b.seen.exited(1, 4));
+        try testing.expect(!(try b.leaseOf(1)).run);
+        // Asked again, as by an engine that ended before it had the answer, it is the same.
+        b.seen = .{};
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+        try testing.expectEqual(@as(u8, 0x44), try firstByte(dir));
+        try testing.expect(b.seen.exited(1, 4));
+    }
+}
+
+extern "c" fn chflags(path: [*:0]const u8, flags: c_uint) c_int;
+
+test "a restore whose disk went back and whose lease cannot be written is never said to have changed nothing" {
+    // The lease is locked as the Finder locks a file, which only a Mac has: it reads, and nothing
+    // takes its place.
+    if (!sys.is_darwin) return error.SkipZigTest;
+    for ([_]api.ComputerState{ .running, .stopped }) |before| {
+        errdefer std.debug.print("before: {t}\n", .{before});
+        var b: Bench = undefined;
+        try b.make(.{ .start_timeout_ms = 200 });
+        defer b.deinit();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try restoringTo4(&b, &dir_buf, before);
+        var lease_buf: sys.PathBuf = undefined;
+        const lease = try sys.pathZ(&lease_buf, "{s}/lease", .{dir});
+        const uf_immutable: c_uint = 2;
+        try testing.expectEqual(@as(c_int, 0), chflags(lease.ptr, uf_immutable));
+        defer _ = chflags(lease.ptr, 0);
+        try testing.expectEqual(Outcome.gave_up, try b.runRow(&swap_of_4));
+        try testing.expectEqual(@as(u8, 0x44), try firstByte(dir));
+        // No helper runs, and the engine is told so of one that ran.
+        try testing.expectEqual(before == .running, b.seen.exited(1, 4));
+    }
+}
+
 test "a checkpoint past the most a computer holds says so, and one taken already is taken" {
     var b: Bench = undefined;
     try b.make(.{});
@@ -4781,7 +4871,7 @@ test "a stop, a restore and a drop asked again by the engine started next, which
     }
 }
 
-test "a stop and a restore asked again say the exit of the generation the engine has, and of the lease's when it says none" {
+test "a stop and a restore asked again say the exit of the generation the engine takes, and of the lease's when it says none" {
     const Case = enum {
         /// The restore's first try wrote its own generation in the lease; the engine has the one
         /// before.
@@ -4814,9 +4904,10 @@ test "a stop and a restore asked again say the exit of the generation the engine
             .restore => {
                 try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
                 const again: EffectRow = .{ .id = @fromBackingInt(71), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } } };
-                // Its swap ran; the helper it starts then does not come.
-                try testing.expectEqual(failed, try b.runRow(&again));
-                try testing.expect(b.seen.exited(1, 3));
+                // Its swap ran; the helper it starts then does not come, and the exit that counts is
+                // of the generation the swap gave.
+                try testing.expectEqual(ok, try b.runRow(&again));
+                try testing.expect(b.seen.exited(1, 4));
             },
             .stop => {
                 b.driver.driver().setView(null);

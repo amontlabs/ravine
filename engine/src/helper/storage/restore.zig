@@ -69,15 +69,53 @@ pub fn run(store: *delta.Store, target: u64, save: u64) Error!void {
         abandon(s) catch |e| return e;
         return err;
     };
-    const swapped = commit(s, save) catch |err| switch (err) {
+    const live = commit(s, save) catch |err| switch (err) {
         error.Crashed => return err,
         error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return error.Unfinished,
     };
-    if (!swapped) return error.Damaged;
+    if (!live) return error.Damaged;
     reopen(store) catch |err| switch (err) {
         error.Crashed => return err,
         else => return error.Unfinished,
     };
+}
+
+/// How a restore asked of `swap` stands when it is not said to have failed.
+pub const Swapped = enum {
+    /// The restored disk is live.
+    ran,
+    /// The restore committed, or may have, and its swap was not seen to end: what opens the folder
+    /// next ends it, or removes it (`recover`).
+    unsure,
+};
+
+/// Restores checkpoint `target` as `run` does, and ends one that stopped part way. An error says
+/// that the disk is the one `save` was taken of, now and after any `recover`.
+pub fn swap(store: *delta.Store, target: u64, save: u64) Error!Swapped {
+    run(store, target, save) catch |err| {
+        switch (err) {
+            error.Unfinished => finish(store) catch |e| switch (e) {
+                error.Crashed => return e,
+                // The folder says below how far it came.
+                else => {},
+            },
+            error.Crashed => return err,
+            else => {},
+        }
+        // A marker that could be neither flushed nor removed is whole all the same, and commits the
+        // restore once the folder is opened: what is there says what happened, not the error.
+        const marked = markedSave(store.s) catch return .unsure;
+        if (marked == save) return .unsure;
+        const away = swapped(store.s, save) catch return .unsure;
+        return if (away) .ran else err;
+    };
+    return .ran;
+}
+
+/// Whether the disk that the restore with save `save` replaced is put away: its swap began.
+fn swapped(s: StorageIo, save: u64) io_mod.Error!bool {
+    var nb: [io_mod.name_max]u8 = undefined;
+    return s.exists(chain_mod.base_name(&nb, save));
 }
 
 /// Ends a restore that committed and stopped part way, as a start does.
@@ -160,9 +198,8 @@ pub fn recover(s: StorageIo) io_mod.Error!?u64 {
 /// Whether the restore with save `save` finished its swap: the engine's question after a start
 /// that found no marker, since a restore that finished removed its own.
 pub fn finished(s: StorageIo, save: u64) io_mod.Error!bool {
-    var nb: [io_mod.name_max]u8 = undefined;
     if (try markedSave(s) != null) return false;
-    return s.exists(chain_mod.base_name(&nb, save));
+    return swapped(s, save);
 }
 
 /// The save a whole marker names, or null when there is none or it is torn.
@@ -246,6 +283,63 @@ test "a crash at every call of a restore leaves the save or the target, never ha
         defer testing.allocator.free(saved);
         try testing.expectEqualSlices(u8, two, saved);
     } else return error.TestUnexpectedResult;
+}
+
+test "a restore said to have failed changed nothing, whichever two of its calls fail" {
+    const bs = index.block_size;
+    // The second call to fail is counted from the first; 0 is none, as for a fault that passes.
+    for ([_]u64{ 0, 1, 2, 3, 4 }) |gap| {
+        var ran: usize = 0;
+        var unsure: usize = 0;
+        var failed: usize = 0;
+        var call: u64 = 1;
+        while (true) : (call += 1) {
+            errdefer std.debug.print("calls {d} and {d} after it fail\n", .{ call, gap });
+            var sim = io_mod.SimStorageIo.init(testing.allocator, call);
+            defer sim.deinit();
+            try delta.testDisk(&sim, 4);
+            var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+            defer store.deinit();
+            try store.moment(1);
+            _ = try store.flushDisk();
+            const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+            defer testing.allocator.free(one);
+            _ = try store.submit(1, .write, 0, bs);
+            try store.flushBatch();
+            try store.land(1, &@as([bs]u8, @splat(0xA1)));
+            try store.moment(2);
+            _ = try store.flushDisk();
+            const two = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+            defer testing.allocator.free(two);
+            sim.fault = .{ .at = sim.calls + call, .effect = .no_space };
+            if (gap != 0) sim.fault2 = .{ .at = sim.calls + call + gap, .effect = .no_space };
+            const said: ?Swapped = swap(&store, 1, 2) catch null;
+            const struck = sim.struck;
+            sim.fault = null;
+            sim.fault2 = null;
+            if (said == .ran) try testing.expectEqualSlices(u8, one, sim.contents(chain_mod.disk_name).?);
+            // What a start of the computer does before its machine has the disk.
+            _ = try recover(sim.storage());
+            const live = sim.contents(chain_mod.disk_name).?;
+            if (said) |s| switch (s) {
+                .ran => {
+                    ran += 1;
+                    try testing.expectEqualSlices(u8, one, live);
+                },
+                .unsure => {
+                    unsure += 1;
+                    try testing.expect(std.mem.eql(u8, live, one) or std.mem.eql(u8, live, two));
+                },
+            } else {
+                failed += 1;
+                try testing.expectEqualSlices(u8, two, live);
+            }
+            if (!struck) break;
+        }
+        // Each end is met: one failure alone always leaves an answer.
+        try testing.expect(ran > 0 and failed > 0);
+        try testing.expectEqual(gap == 0, unsure == 0);
+    }
 }
 
 test "a marker with neither the restored disk nor the base is no finished restore" {
