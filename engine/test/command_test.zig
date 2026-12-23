@@ -7132,6 +7132,28 @@ test "a setup from a recipe stopped before the engine is asked makes no computer
     try expectHolds(again.out, "its disk is kept");
 }
 
+test "a setup from a recipe whose host cannot be allowed says so in JSON lines alone with --json" {
+    var data = try RecipeData.make("cmd-recipe-host");
+    defer data.tmp.remove();
+    // The recipe takes a last label that begins with a digit, and the engine does not.
+    const source = try std.mem.replaceOwned(u8, gpa, recipe_source, "\"github.com\"", "\"mirror.9z\"");
+    defer gpa.free(source);
+    _ = try data.keep("tools", source);
+    var engine_at: StampingEngine = undefined;
+    try engine_at.start(&data);
+    defer engine_at.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const ran = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools", "--json" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    const said = try jsonLines(arena_state.allocator(), ran.err);
+    try testing.expectEqual(@as(usize, 2), said.len);
+    try testing.expectEqualStrings("host_not_allowed", str(said[0], "warning"));
+    try testing.expectEqualStrings("mirror.9z", str(said[0], "host"));
+    try testing.expectEqualStrings("invalid_host", str(said[1], "error"));
+}
+
 /// `computers setup --recipe` run on a thread of its own, while its engine ends.
 const SetupAside = struct {
     data: []const u8,

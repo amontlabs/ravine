@@ -2177,7 +2177,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
             error.TooLong => return notTaken(.network_allow_host, .invalid_host),
         };
         if (try inForce(s, f, .allow, made.computer, &host)) |bad| {
-            try world.err.print("Computer {d} is made from recipe {s}, but {s} is not allowed yet: ravine network allow-host {d} {s} allows it.\n", .{ id, recipe_name, host.slice(), id, host.slice() });
+            try warn(s, .host_not_allowed, id, &host, "Computer {d} is made from recipe {s}, but {s} is not allowed yet: ravine network allow-host {d} {s} allows it.", .{ id, recipe_name, host.slice(), id, host.slice() });
             return bad;
         }
     }
