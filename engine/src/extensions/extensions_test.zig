@@ -520,6 +520,8 @@ const refused = [_]struct { from: []const u8, to: []const u8, err: anyerror }{
     .{ .from = "\"acme.rvn\"", .to = "\"/etc/acme.rvn\"", .err = error.BadPath },
     .{ .from = "\"acme.rvn\"", .to = "\"sub/acme.rvn\"", .err = error.BadPath },
     .{ .from = "\"acme-calls.json\"", .to = "\"../../acme-calls.json\"", .err = error.BadPath },
+    // A rule under a name the engine keeps for the rules an answer to an ask adds.
+    .{ .from = "\"id\":\"hold-acme-delete\"", .to = "\"id\":\"ask-web-fetch\"", .err = error.BadId },
     // Hosts that are not public DNS names.
     .{ .from = "\"cdn.acme.dev\"", .to = "\"printer.local\"", .err = error.BadHost },
     .{ .from = "\"cdn.acme.dev\"", .to = "\"localhost\"", .err = error.BadHost },

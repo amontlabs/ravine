@@ -748,6 +748,54 @@ pub const Names = struct {
         }
     };
 
+    /// The entries known that name inode `ino`, one at a time: first the one `of` gives.
+    pub fn named(self: *const Names, ino: u32) ByInode {
+        return .{ .names = self, .ino = ino, .pair = self.pairs.head(ino).* };
+    }
+
+    pub const ByInode = struct {
+        names: *const Names,
+        ino: u32,
+        /// The next pair to look at, the block being read, and the place in it.
+        pair: u32,
+        blk: u32 = none,
+        at: usize = 0,
+        /// The blocks read: one that names the inode twice has two pairs.
+        read: [links_max]u32 = undefined,
+        read_len: usize = 0,
+
+        pub fn next(self: *ByInode) ?Found {
+            while (true) {
+                if (self.blk != none) {
+                    const b = &self.names.blks.items[self.blk];
+                    var it: Kept = .{ .bytes = self.names.listOf(b), .at = self.at };
+                    while (it.next()) |e| {
+                        if (e.ino != self.ino) continue;
+                        self.at = it.at;
+                        return .{ .parent = self.names.dirs.items[b.dir].ino, .name = e.name };
+                    }
+                }
+                self.blk = self.nextBlk() orelse return null;
+                self.at = 0;
+            }
+        }
+
+        fn nextBlk(self: *ByInode) ?u32 {
+            for (0..self.names.pairs.items.len) |_| {
+                if (self.pair == none) return null;
+                const p = &self.names.pairs.items[self.pair];
+                self.pair = p.next;
+                if (p.ino != self.ino) continue;
+                if (std.mem.indexOfScalar(u32, self.read[0..self.read_len], p.blk) != null) continue;
+                if (self.read_len == self.read.len) return null;
+                self.read[self.read_len] = p.blk;
+                self.read_len += 1;
+                return p.blk;
+            }
+            return null;
+        }
+    };
+
     /// The entry that names inode `ino`, or null when none known does. Of several, the newest.
     pub fn of(self: *const Names, ino: u32) ?Found {
         const b = &self.blks.items[self.pairs.items[self.pairs.find(ino) orelse return null].blk];
@@ -825,6 +873,25 @@ test "an inode is named while an entry names it, by whichever of its names is le
     dir(&n, 12, 20, &.{.{ .ino = 13, .name = "x", .file_type = 1 }});
     n.take(12, .{ .blocks = .{ .gen = 2, .exts = &.{.{ .lblk = 0, .pblk = 20, .len = 1 }} } });
     try testing.expect(n.of(13) == null);
+}
+
+test "each name an inode has is given once, the one it goes by first" {
+    var n = try Names.init(testing.allocator, small, 1000);
+    defer n.deinit(testing.allocator);
+    dir(&n, 2, 10, &.{ .{ .ino = 11, .name = "a", .file_type = 1 }, .{ .ino = 12, .name = "d" }, .{ .ino = 11, .name = "b", .file_type = 1 } });
+    dir(&n, 12, 20, &.{ .{ .ino = 13, .name = "x", .file_type = 1 }, .{ .ino = 11, .name = "c", .file_type = 1 } });
+    var it = n.named(11);
+    const first = it.next() orelse return error.NoName;
+    const goes_by = n.of(11) orelse return error.NoName;
+    try testing.expectEqualStrings(goes_by.name, first.name);
+    for ([_]Found{ .{ .parent = 12, .name = "c" }, .{ .parent = 2, .name = "a" }, .{ .parent = 2, .name = "b" } }, 0..) |want, i| {
+        const got = if (i == 0) first else it.next() orelse return error.NoName;
+        try testing.expectEqual(want.parent, got.parent);
+        try testing.expectEqualStrings(want.name, got.name);
+    }
+    try testing.expect(it.next() == null);
+    var nobody = n.named(99);
+    try testing.expect(nobody.next() == null);
 }
 
 test "what is not read yet is given once, directories first, and names nothing until then" {

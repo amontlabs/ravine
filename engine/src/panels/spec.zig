@@ -131,17 +131,21 @@ pub const Error = error{
     BadLimit,
 };
 
-/// A short text kept in place. What does not fit is cut at a character's start, and says so.
+/// A short text kept in place. What does not fit is cut at a character's start, and says so; two
+/// cut texts are the same only when the whole of both was.
 pub const Str = struct {
     buf: [str_max]u8 = undefined,
     len: u8 = 0,
     cut: bool = false,
+    /// The hash of the whole text, of a cut one only.
+    whole: [16]u8 = @splat(0),
 
     pub fn of(text: []const u8) Str {
         var s: Str = .{};
         var n = @min(text.len, str_max);
         if (n < text.len) {
             s.cut = true;
+            std.crypto.hash.Blake3.hash(text, &s.whole, .{});
             // Back to the start of a character, so that what is kept is still UTF-8.
             while (n > 0 and text[n] & 0xc0 == 0x80) n -= 1;
         }
@@ -155,7 +159,8 @@ pub const Str = struct {
     }
 
     pub fn eql(a: *const Str, b: *const Str) bool {
-        return a.cut == b.cut and std.mem.eql(u8, a.slice(), b.slice());
+        if (a.cut != b.cut or !std.mem.eql(u8, a.slice(), b.slice())) return false;
+        return !a.cut or std.mem.eql(u8, &a.whole, &b.whole);
     }
 };
 
@@ -198,7 +203,8 @@ pub const Scalar = union(enum) {
     }
 
     /// The order a table sorts values in: numbers, then strings by their bytes, then booleans,
-    /// false first, then nothing.
+    /// false first, then nothing. Texts cut to the same bytes come after a whole one of them, in an
+    /// order of their own that is the same each time.
     pub fn order(a: *const Scalar, b: *const Scalar) std.math.Order {
         const rank = struct {
             fn of(s: *const Scalar) u2 {
@@ -216,7 +222,10 @@ pub const Scalar = union(enum) {
         return switch (a.*) {
             .num => |x| orderNum(x, b.num),
             .str => |*x| switch (std.mem.order(u8, x.slice(), b.str.slice())) {
-                .eq => std.math.order(@intFromBool(x.cut), @intFromBool(b.str.cut)),
+                .eq => if (x.cut and b.str.cut)
+                    std.mem.order(u8, &x.whole, &b.str.whole)
+                else
+                    std.math.order(@intFromBool(x.cut), @intFromBool(b.str.cut)),
                 .lt => .lt,
                 .gt => .gt,
             },

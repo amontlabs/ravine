@@ -647,7 +647,39 @@ RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, Ravi
 
 /* server setup. Probes, installs/updates, or uninstalls Ravine on a remote Linux server over SSH.
  * Needs no engine, no handle and no ravine_client_init. Empty optional strings ({ NULL, 0 }) use
- * built-in defaults (build version, default data dir, /usr/bin/ssh). */
+ * built-in defaults (build version, default data dir, /usr/bin/ssh).
+ *
+ * ravine_server_check: "installed_version" is the release of the engine that the server's
+ * ravine-engine.service starts, or of the first ravine in its path when that one is newer or the
+ * service tells none; "tells_running_engine" is false in that last case, and what is installed is
+ * then no ground to update the server. "installed_ravine_path" is where the ravine of that release
+ * is. "engine_unknown" is true when that release cannot be read, of an engine that runs or of one
+ * that says something else of itself: an install then refuses. "serves_data_dir" is false when the service's engine has another data directory than
+ * remote_data_dir, or than the default when that is empty: a server that is "installed" does not then
+ * run what is asked for, and an install has it do so. "relation" is "older", "same" or "newer" than this library,
+ * or null when nothing is installed or the engine that runs tells no release. "cut_install" is true
+ * when an install was cut there: the next one ends it, or puts back what ran before, and until then a
+ * server that is "installed" or "newer_installed" is said to be "older_installed".
+ *
+ * ravine_server_install installs nothing over a newer release, judged before the files are sent and
+ * once more before they are put in place. "outcome" is "ok" also when the server runs this release
+ * already, with remote_data_dir. Otherwise "detail" is a sentence for a person, and "reason", null or one of these, names
+ * it: "newer_installed" ("found_version" is that release), "engine_unknown" (which release
+ * the service starts cannot be read, or a drop-in names its engine), "changed_meanwhile" (the server has another release than before the files were sent),
+ * "busy" (another install or uninstall is still finishing there), "no_flock" and "no_systemd" (the
+ * server lacks it, or it does not answer), "wrong_files" (the bundle is not that version's),
+ * "file_in_way" (something no install made is at ~/.local/bin/ravine), "disk_full", "tar_failed" (the files did not
+ * unpack), "bad_manifest" (the list of them did not arrive whole), "missing_args" (the home folder is not known),
+ * "went_back" (the engine did not start and "found_version" runs there again) and "none_runs" (it did
+ * not start and no other runs), both with "outcome" "service_start_failed", "systemd_failed" (the user's
+ * systemd did not do a step, and what ran before runs on or the next install ends this one; with that
+ * "outcome" when the engine did not start either), "still_starting" (its
+ * engine runs and does not answer yet),
+ * "unfinished" (the install may still be going on there) and "putting_back" (what ran before is
+ * being put back there), both with "outcome" "failed".
+ *
+ * ravine_server_uninstall: when "outcome" is "failed", "detail" is the server's sentence of it or null,
+ * and "reason" is "busy", "no_flock" or null. */
 typedef void (*RavineProgressCb)(void *ctx, const char *phase, uint64_t bytes_sent, uint64_t bytes_total);
 RavineStatus ravine_server_check(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr local_version, RavineStr ssh_path, RavineBuf *out_json);
 RavineStatus ravine_server_install(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr version, RavineStr bundle_dir,

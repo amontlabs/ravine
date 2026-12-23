@@ -92,7 +92,7 @@ public struct ServerNeed: Equatable, Sendable {
     public let command: String?
 
     /// Nil for a server that needs nothing.
-    init?(_ check: ServerCheckResult, version: String, hasServerFiles: Bool) {
+    public init?(_ check: ServerCheckResult, version: String, hasServerFiles: Bool) {
         if check.platform == .mac {
             missing = "Ravine updates no Mac over ssh. Install Ravine \(version) there."
             command = nil
@@ -139,8 +139,11 @@ public enum AddServerStage: Equatable, Sendable {
     case unreachable(target: String)
     case sending(ServerInstallProgress)
     case failHash(file: String)
-    case failStart(journalCommand: String)
+    /// `detail` is what runs there instead, when the server said it.
+    case failStart(journalCommand: String, detail: String? = nil)
     case failInstall(title: String, detail: String)
+    /// The files are there, and whether their engine runs is not known yet.
+    case installUnknown(title: String, detail: String)
     case live(serverName: String)
 }
 
@@ -357,10 +360,13 @@ public final class FleetStore {
     @ObservationIgnored private var syncDirty: Set<String> = []
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
-    /// The installs of each remote host cut in a row while its files were sent, and how many end in
-    /// a failed update.
+    /// The installs of each remote host in a row that were cut while its files were sent, or whose end
+    /// is not known, and how many end in a failed update.
     @ObservationIgnored private var cutInstalls: [String: Int] = [:]
     private static let cutInstallsMax = 3
+    /// The servers whose update began and whose end is not known, each with the task that asks it again
+    /// once every `recheckAfter` until it is.
+    @ObservationIgnored private var updateFollowUps: [String: Task<Void, Never>] = [:]
     /// How many times each remote host was reached.
     @ObservationIgnored private var timesReached: [String: UInt64] = [:]
     /// Until when each remote host that cannot connect is not asked for its version again: one that
@@ -762,7 +768,7 @@ public final class FleetStore {
         updateTasks.removeValue(forKey: name)?.cancel()
         attemptedAutoUpdateVersions.removeValue(forKey: name)
         timesReached.removeValue(forKey: name)
-        cutInstalls.removeValue(forKey: name)
+        updateEndKnown(name)
         versionProbeTasks.removeValue(forKey: name)?.cancel()
         nextVersionChecks.removeValue(forKey: name)
         sshSyncErrors[host] = nil
@@ -976,15 +982,45 @@ public final class FleetStore {
         return (8...9).contains(installedProtocol)
     }
 
-    public nonisolated static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
-        switch detail {
-        case "file_in_way": ("File in the way on \(hostName)", "An existing file is in the way on \(hostName). Move or remove ~/.local/bin/ravine or ~/.local/lib/ravine and try again.")
-        case "tar_failed": ("Could not unpack files on \(hostName)", "Unpacking the server files failed on \(hostName). Check free disk space and permissions in ~/.local.")
-        case "bad_manifest", "truncated_manifest": ("Incomplete install manifest", "The server received an incomplete manifest. Try installing again.")
-        case "missing_args": ("Install failed on \(hostName)", "Install arguments were missing. Try installing again.")
-        case let reason? where !reason.isEmpty: ("Install failed on \(hostName)", reason)
-        default: ("Install failed on \(hostName)", "Install failed on \(hostName).")
+    private nonisolated static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
+        let title = "Install failed on \(hostName)"
+        guard let detail, !detail.isEmpty else { return (title, title + ".") }
+        // One word is a name of the script's, and no sentence.
+        return (title, detail.contains(" ") ? sentence(detail, hostName: hostName) : "\(title) (\(detail)).")
+    }
+
+    /// What the library says of "this server", as a sentence of its own that names `hostName`: here
+    /// there can be several.
+    private nonisolated static func sentence(_ said: String, hostName: String) -> String {
+        let named = (said.prefix(1).uppercased() + said.dropFirst()).replacingOccurrences(of: "this server", with: hostName)
+        return named.hasSuffix(".") ? named : named + "."
+    }
+
+    /// The words for an install that did not do what it was asked. The title of a reason says it alone
+    /// when no sentence came with it.
+    public nonisolated static func installFailureCopy(hostName: String, result: ServerInstallResult) -> (title: String, detail: String) {
+        guard let reason = result.reason else { return installFailureCopy(hostName: hostName, detail: result.detail) }
+        let title = switch reason {
+        case .newerInstalled: "\(hostName) runs a newer Ravine"
+        case .engineUnknown: "Ravine on \(hostName) is left as it is"
+        case .changedMeanwhile: "Ravine on \(hostName) changed meanwhile"
+        case .busy: "Another install is finishing on \(hostName)"
+        case .noFlock: "flock is missing on \(hostName)"
+        case .noSystemd: "systemctl --user does not answer on \(hostName)"
+        case .wrongFiles: "The server files are not of this release"
+        case .fileInWay: "File in the way on \(hostName)"
+        case .diskFull: "The disk of \(hostName) is full"
+        case .tarFailed: "Could not unpack files on \(hostName)"
+        case .badManifest: "The list of files did not reach \(hostName) whole"
+        case .missingArgs: "The home folder on \(hostName) is not known"
+        case .wentBack, .noneRuns: "Ravine did not start on \(hostName)"
+        case .systemdFailed: "systemd did not do as asked on \(hostName)"
+        case .stillStarting: "Ravine on \(hostName) is still starting"
+        case .unfinished: "The install on \(hostName) may still be finishing"
+        case .puttingBack: "Ravine on \(hostName) is being put back"
         }
+        guard let said = result.detail, !said.isEmpty else { return (title, title + ".") }
+        return (title, sentence(said, hostName: hostName))
     }
 
     private func validateAddInputs(target: String, name: String?, remoteDataDir: String?) -> Result<HostEntry, HostRegistryError> {
@@ -1032,7 +1068,7 @@ public final class FleetStore {
                     : "the name of the home folder there cannot be used: only a path of letters, digits, ., _, - and / can."))
         case .newerInstalled, .unreachable, .unsupportedPlatform: return nil
         }
-        guard check.hidesRunningEngine else { return nil }
+        guard check.hidesEngine else { return nil }
         // The one that runs can be newer than this Mac's: an update is asked for only of an older one.
         let next = check.installedVersion.map {
             "The ravine found there is \($0). If that is the release that runs, update Ravine there to \(localVersion). "
@@ -1040,7 +1076,7 @@ public final class FleetStore {
         } ?? "Put the ravine of the release that runs there in ~/.local/bin, then check again."
         return .leftAsIs(
             title: "Ravine on \(name) is left as it is",
-            detail: "ravine-engine.service runs there, and which release it starts could not be read. " + next)
+            detail: "ravine-engine.service \(check.serviceActive ? "runs" : "is set up") there, and which release it starts could not be read. " + next)
     }
 
     /// Probes a remote server over SSH without changing anything on it.
@@ -1080,7 +1116,7 @@ public final class FleetStore {
         switch result.outcome {
         case .ready: addServerLastCheck = result; stage = .planReady(result)
         case .rootNeeded: addServerLastCheck = result; stage = .planRoot(result)
-        case .installed: addServerLastCheck = result; stage = .planInstalled(result)
+        case .installed: addServerLastCheck = result; stage = result.runsAsAsked ? .planInstalled(result) : .versionMismatch(result)
         case .olderInstalled:
             addServerLastCheck = result
             if result.platform == .mac {
@@ -1129,7 +1165,7 @@ public final class FleetStore {
             addServerStage = left
             return left
         }
-        let skipsLinuxInstall = check.outcome == .installed
+        let skipsLinuxInstall = check.runsAsAsked
             || (check.platform == .mac && check.outcome == .olderInstalled && Self.isProtocolCompatible(check.installedProtocol))
         if skipsLinuxInstall {
             do {
@@ -1174,7 +1210,7 @@ public final class FleetStore {
         case .newerInstalled:
             addServerStage = .serverNewer(now)
             return addServerStage
-        case .installed:
+        case .installed where now.runsAsAsked:
             do {
                 try await finishAddHost(
                     candidate: candidate, check: now, remoteRavinePath: now.installedRavinePath,
@@ -1190,7 +1226,7 @@ public final class FleetStore {
         case .unsupportedPlatform:
             addServerStage = .unsupportedPlatform(os: now.os, arch: now.arch)
             return addServerStage
-        case .ready, .olderInstalled, .unreachable: break
+        case .ready, .installed, .olderInstalled, .unreachable: break
         }
         let reportProgress: @Sendable (ServerInstallProgress) -> Void = { [weak self] progress in
             Task { @MainActor [weak self] in
@@ -1222,11 +1258,24 @@ public final class FleetStore {
             }
         case .hashMismatch: addServerStage = .failHash(file: result.failedFile ?? "unknown")
         case .serviceStartFailed:
-            addServerStage = .failStart(journalCommand: result.journalCommand ?? "journalctl --user -u ravine-engine -n 50 --no-pager")
+            addServerStage = .failStart(
+                journalCommand: result.journalCommand ?? "journalctl --user -u ravine-engine -n 50 --no-pager",
+                detail: result.reason == nil && result.detail == nil
+                    ? nil : Self.installFailureCopy(hostName: resolvedName, result: result).detail)
         case .unreachable: addServerError = result.detail; addServerStage = .unreachable(target: trimmedTarget)
         case .failed:
-            let (title, detail) = Self.installFailureCopy(hostName: resolvedName, detail: result.detail)
-            addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
+            let (title, detail) = Self.installFailureCopy(hostName: resolvedName, result: result)
+            switch result.reason {
+            // Another Mac updated it, or an install that was cut had: this one changed nothing.
+            case .newerInstalled:
+                let newer = now.newer(result.foundVersion)
+                addServerLastCheck = newer; addServerStage = .serverNewer(newer)
+            case .engineUnknown: addServerStage = .leftAsIs(title: title, detail: detail)
+            case .unfinished, .puttingBack, .stillStarting: addServerStage = .installUnknown(title: title, detail: detail)
+            case .busy, .changedMeanwhile, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .diskFull, .tarFailed, .badManifest, .missingArgs,
+                 .wentBack, .noneRuns, .systemdFailed, nil:
+                addServerError = detail; addServerStage = .failInstall(title: title, detail: detail)
+            }
         }
         return addServerStage
     }
@@ -1263,7 +1312,7 @@ public final class FleetStore {
 
     /// Whether a server may be updated without a word: it is known to run an older release.
     private static func isUpdatable(_ check: ServerCheckResult) -> Bool {
-        check.outcome == .olderInstalled && check.platform == .linux && check.tellsRunningEngine
+        check.outcome == .olderInstalled && check.platform == .linux && check.runsOlder
     }
 
     private var hasServerFiles: Bool { hasCustomServerInstaller || bundleDirectoryProvider() != nil }
@@ -1272,8 +1321,29 @@ public final class FleetStore {
         nextVersionChecks[hostName] = ContinuousClock.now + recheckAfter
     }
 
+    /// Asks a server again about its update once every `recheckAfter`, whether it is connected or not,
+    /// until `updateEndKnown`.
+    private func followUpdate(_ hostName: String) {
+        guard updateFollowUps[hostName] == nil else { return }
+        let wait = recheckAfter
+        updateFollowUps[hostName] = Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(for: wait)
+                guard !Task.isCancelled, let self else { return }
+                await self.updateServer(hostName)
+            }
+        }
+    }
+
+    /// Ends the following of an update, and the count of its installs.
+    private func updateEndKnown(_ hostName: String) {
+        cutInstalls[hostName] = nil
+        updateFollowUps.removeValue(forKey: hostName)?.cancel()
+    }
+
     /// Shows a server that is not updated, by what `check` said of it.
     private func showUnupdated(_ hostName: String, _ check: ServerCheckResult) {
+        updateEndKnown(hostName)
         checkVersionLater(hostName)
         let host = HostID.remote(hostName)
         if remoteStores[hostName]?.connectionState.isLive == true {
@@ -1282,7 +1352,7 @@ public final class FleetStore {
         } else if check.outcome == .newerInstalled {
             remoteVersions[host] = check.installedVersion
             serverUpdateState[host] = .newer(remoteVersion: check.installedVersion)
-        } else if check.runsOlder(than: localVersion) {
+        } else if check.runsOlder {
             remoteVersions[host] = check.installedVersion
             // A later check of a server whose update failed says no more of why it did.
             let why: ServerInstallResult? = if case .updateFailed(_, _, _, let said) = serverUpdateState[host] { said } else { nil }
@@ -1301,6 +1371,7 @@ public final class FleetStore {
     private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
         let host = HostID.remote(hostName)
         guard nextVersionChecks[hostName].map({ ContinuousClock.now >= $0 }) ?? true, versionProbeTasks[hostName] == nil,
+              updateFollowUps[hostName] == nil,
               hasCustomServerChecker || transports[hostName] is SSHRelayTransport,
               let hostEntry = entry(for: host) else { return }
         // Asked no more often when it does not answer either.
@@ -1356,6 +1427,8 @@ public final class FleetStore {
             if let installed = check.installedVersion { self.remoteVersions[host] = installed }
             if Self.isUpdatable(check) {
                 await self.performInPlaceUpdate(hostName: hostName, entry: hostEntry, fromVersion: check.installedVersion)
+            } else {
+                self.updateEndKnown(hostName)
             }
         }
     }
@@ -1375,13 +1448,16 @@ public final class FleetStore {
         if !task.isCancelled { updateTasks.removeValue(forKey: name) }
     }
 
-    /// An update began and the server did not answer: nothing was learned, and it is asked again at its
-    /// next connection, or try at one. `before` is what was known of it.
-    private func updateUnanswered(_ hostName: String, fromVersion: String?, before: ServerVersionState?) {
+    /// An update began and nothing was learned of how it stands. A server that cannot connect is asked
+    /// again at its next try to; one that is connected, or that `mayBeDoneLater`, by `followUpdate`.
+    /// `before` is what was known of it.
+    private func updateUnanswered(_ hostName: String, fromVersion: String?, before: ServerVersionState?, mayBeDoneLater: Bool = false) {
         let host = HostID.remote(hostName)
+        let live = remoteStores[hostName]?.connectionState.isLive == true
         attemptedAutoUpdateVersions[hostName] = nil
         nextVersionChecks[hostName] = nil
-        if remoteStores[hostName]?.connectionState.isLive == true {
+        if live || mayBeDoneLater { followUpdate(hostName) }
+        if live {
             serverUpdateState[host] = .same
         } else if case .newer = before {
             serverUpdateState[host] = before
@@ -1395,8 +1471,8 @@ public final class FleetStore {
         let bundleURL = bundleDirectoryProvider()
         guard bundleURL != nil || hasCustomServerInstaller else { return }
         let host = HostID.remote(hostName), targetVersion = localVersion, before = serverUpdateState[host]
-        serverUpdateState[host] = .updating(from: fromVersion, to: targetVersion)
-        // Another Mac can have updated it since it was last asked.
+        // Another Mac can have updated it since it was last asked. It is shown as updating only once it
+        // is known to be: a connected server takes no action meanwhile.
         let checker = serverChecker
         let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion) }
         guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
@@ -1416,6 +1492,7 @@ public final class FleetStore {
             }
             return
         }
+        serverUpdateState[host] = .updating(from: check.installedVersion, to: targetVersion)
         let installer = serverInstaller, bundlePath = bundleURL?.path ?? ""
         let sent = Mutex(false)
         let result = await Self.runBlockingIO {
@@ -1433,7 +1510,23 @@ public final class FleetStore {
                 return
             }
         }
-        cutInstalls[hostName] = nil
+        switch result?.reason {
+        case .newerInstalled:
+            // Another Mac updated it meanwhile, past this one's release: nothing was changed.
+            serverUpdateState[host] = .same
+            showUnupdated(hostName, check.newer(result?.foundVersion))
+            return
+        case .unfinished, .puttingBack, .stillStarting, .busy, .changedMeanwhile:
+            // It may be done in a while, and the server is asked then. One that never is, is given up on.
+            cutInstalls[hostName, default: 0] += 1
+            if cutInstalls[hostName, default: 0] < Self.cutInstallsMax {
+                updateUnanswered(hostName, fromVersion: check.installedVersion, before: before, mayBeDoneLater: true)
+                return
+            }
+        case .engineUnknown, .noFlock, .noSystemd, .wrongFiles, .fileInWay, .diskFull, .tarFailed, .badManifest, .missingArgs,
+             .wentBack, .noneRuns, .systemdFailed, nil: break
+        }
+        updateEndKnown(hostName)
         if result?.outcome == .ok {
             if let newPath = result?.remoteRavinePath, !newPath.isEmpty {
                 if let idx = remoteHosts.firstIndex(where: { $0.name == hostName }), remoteHosts[idx].remoteRavinePath != newPath {
@@ -1646,6 +1739,8 @@ public final class FleetStore {
         syncDirty.removeAll()
         for (_, task) in updateTasks { task.cancel() }
         updateTasks.removeAll()
+        for (_, task) in updateFollowUps { task.cancel() }
+        updateFollowUps.removeAll()
         attemptedAutoUpdateVersions.removeAll()
         for (_, task) in versionProbeTasks { task.cancel() }
         versionProbeTasks.removeAll()

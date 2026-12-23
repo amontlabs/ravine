@@ -223,6 +223,7 @@ Ravine refuses a manifest that:
 - puts a secret anywhere but the boundary's places: `header:<name>`, `authorization:<scheme>`,
   `query:<name>`, `cookie:<name>`, `basic-password` or `path-segment`;
 - gives a rule an action other than `allow`, `hold` or `deny`, or an `ask` where it does not hold;
+- gives a rule an id that begins with `ask-`, which Ravine keeps for the rules your answers add;
 - asks a question that holds a double quote or a backslash, or names a tool's kind longer than 64
   characters;
 - points a decoder or panel at anything but a plain file name beside it, so neither `..` nor `/`;

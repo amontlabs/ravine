@@ -2248,6 +2248,8 @@ test "counts on a scope: a secret's value is taken out of a name held as its byt
         .{ "{\"o\":{\"path\":[104,117,110,116,101,114,50]}}", "\"o\":{\"path\":\"PLACE\",\"path_escaped\":true}}" },
         // Escaped by the helper: the value is there as it is, or only as the bytes it stands for.
         .{ "{\"path\":\"/hunter2\\\\xff\",\"path_escaped\":true}", "\"path\":\"/PLACE\\\\xff\",\"path_escaped\":true}" },
+        // The other names of a file that has several.
+        .{ "{\"also\":[{\"path\":\"/a\"},{\"path\":\"/hunter2\\\\xff\",\"path_escaped\":true}]}", "\"also\":[{\"path\":\"/a\"},{\"path\":\"/PLACE\\\\xff\",\"path_escaped\":true}]}" },
         .{ "{\"path\":\"/k\\\\xfe\\\\\\\\y\",\"path_escaped\":true}", "\"path\":\"/PLACE\",\"path_escaped\":true}" },
         .{ "{\"path\":\"/hunter2k\\\\xfe\\\\\\\\y\",\"path_escaped\":true}", "\"path\":\"/PLACEPLACE\",\"path_escaped\":true}" },
         // No value in it, and numbers that are no text.

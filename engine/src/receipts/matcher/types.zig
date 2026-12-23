@@ -280,7 +280,7 @@ pub const FileFact = struct {
     mode: u16 = 0,
     size: u64 = 0,
     /// How many names the file has by its inode, once the transaction is applied; one for a directory,
-    /// whose inode counts those in it. Null when the disk source does not say it. For the matcher alone.
+    /// whose inode counts those in it. Null when the disk source does not say it.
     links: ?u16 = null,
     /// The name made (`create`, `link`, `rename`'s new one) or removed (`unlink`).
     entry: ?Entry = null,

@@ -573,8 +573,8 @@ pub const specs = [_]Spec{
             arg("secret", .{ .id = .secret }, "The secret's id."),
             computer,
             textArg("env_var", api.EnvVar.capacity, .env_var, "The environment variable that holds the placeholder: uppercase letters, digits and _, not starting with a digit."),
-            on("read", "Turns reading on for each of the secret's hosts the computer does not read yet, before the secret is attached: Ravine puts the value in place only in traffic it reads."),
-            on("allow", "Allows each of the secret's hosts a limited computer does not allow yet, before the secret is attached."),
+            on("read", "Turns reading on for each of the secret's hosts the computer does not read yet, before the secret is attached, or right after when another change of secrets is under way: Ravine puts the value in place only in traffic it reads."),
+            on("allow", "Allows each of the secret's hosts a limited computer does not allow yet, before the secret is attached, or right after when another change of secrets is under way."),
         },
         .shape = .accepted,
         .refusals = &.{ .unknown_secret, .unknown_computer, .invalid_input },
@@ -745,7 +745,7 @@ pub const specs = [_]Spec{
         .forms = receipt_forms,
         .needs = &.{.{ .choice = "format", .word = "bundle", .needs = "dest_path", .why = "A bundle is several files" }},
         .shape = .export_text,
-        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed },
+        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed, .source_full },
     },
     // extensions
     .{
