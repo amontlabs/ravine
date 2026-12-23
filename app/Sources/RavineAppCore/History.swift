@@ -216,6 +216,8 @@ public enum HistoryBuilder {
         var states: [UInt64: ComputerState] = [:]
         var ports: [UInt64: Port] = [:]
 
+        /// The yes each line of an ask was given last, until a request is held on it again or it ends.
+        var yeses: [UInt32: (computer: UInt64, answer: AskAction)] = [:]
         /// The lines of asks told held: no other line gets the number of one, on any computer.
         var heldLines: Set<UInt32> = []
 
@@ -237,7 +239,19 @@ public enum HistoryBuilder {
         mutating func forget(except keep: Set<UInt64>) {
             states = states.filter { keep.contains($0.key) }
             modes = modes.filter { keep.contains($0.key) }
+            // A request may have been held in between.
+            yeses = yeses.filter { keep.contains($0.value.computer) }
             for (id, port) in ports where port.isOpen == false && !keep.contains(port.computer) { ports[id]!.isOpen = nil }
+        }
+
+        /// The yes the Deny of `row` takes back, noting what `row` says of its line. To use up a yes that no
+        /// request came for, the engine puts a Deny in the line of its own; it takes no second answer of
+        /// yours on one line unless a request was held on it in between.
+        private mutating func takenBack(by row: AskLineRow) -> AskAction? {
+            let yes = yeses.removeValue(forKey: row.line)?.answer
+            guard row.status == .answered, let answer = row.answer else { return nil }
+            if answer == .allowOnce || answer == .allowAndAdd { yeses[row.line] = (row.computer, answer) }
+            return answer == .deny ? yes : nil
         }
 
         func name(_ c: UInt64) -> String { names[c] ?? "computer #\(c)" }
@@ -384,16 +398,18 @@ public enum HistoryBuilder {
             case .askUnlisted(let c, let on):
                 return make(.boundary, c, on ? "Turned asking on unlisted hosts on for \(name(c))" : "Turned asking on unlisted hosts off for \(name(c))")
             case .askLine(let row) where row.isServiceCall:
+                let takenBack = takenBack(by: row)
                 switch row.status {
                 case .held where heldLines.insert(row.line).inserted:
                     return make(.boundary, row.computer, "Held a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
-                    return make(.boundary, row.computer, "\(answer.title) for a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer))")
+                    return make(.boundary, row.computer, "\(takenBack.map { "Took back \($0.title)" } ?? answer.title) for a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }
             case .askLine(let row):
+                let takenBack = takenBack(by: row)
                 // A line is told once when it is first held, with all the copies that came by then, and
                 // once when it is answered; the copies that come later and the steps between are not.
                 switch row.status {
@@ -402,11 +418,11 @@ public enum HistoryBuilder {
                 case .answered:
                     guard let answer = row.answer else { return nil }
                     // An answer that adds a rule is about the host, whatever port was asked for.
-                    let place = switch answer {
+                    let place = switch takenBack ?? answer {
                     case .allowAndAdd, .alwaysDeny: row.host
                     case .allowOnce, .deny: row.destination
                     }
-                    return make(.boundary, row.computer, "\(answer.title) for \(place) on \(name(row.computer))")
+                    return make(.boundary, row.computer, "\(takenBack.map { "Took back \($0.title)" } ?? answer.title) for \(place) on \(name(row.computer))")
                 case .held, .notAnswered:
                     return nil
                 }

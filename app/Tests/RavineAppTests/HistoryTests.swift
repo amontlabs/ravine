@@ -191,6 +191,27 @@ import Testing
         #expect(Wire.event(.askLine, Self.ask(1, "held", copies: 4).1).affectsHistory)
     }
 
+    /// To use up a yes that was kept, the engine puts a Deny in its line: nobody denied anything.
+    @Test func aYesTakenBackIsNotADenial() {
+        func titles(_ list: [(RavineEventKind, [String: Any])]) -> [String] {
+            Self.build([Self.added(1, "web", state: "running")] + list).dropFirst().map(\.title)
+        }
+        let held = "Held a request to api.example.com on web for your answer"
+        #expect(titles([Self.ask(1, "held"), Self.ask(1, "answered", answer: "allow_once"), Self.ask(1, "answered", answer: "deny")])
+            == [held, "Allow once for api.example.com on web", "Took back Allow once for api.example.com on web"])
+        #expect(titles([Self.ask(1, "held"), Self.ask(1, "answered", answer: "allow_and_add"), Self.ask(1, "answered", answer: "deny")])
+            == [held, "Allow & add for api.example.com on web", "Took back Allow & add for api.example.com on web"])
+        // Asked again after the yes, and denied: that is an answer.
+        #expect(titles([
+            Self.ask(1, "held"), Self.ask(1, "answered", answer: "allow_once"), Self.ask(1, "held", copies: 2), Self.ask(1, "answered", answer: "deny", copies: 2),
+        ]).last == "Deny for api.example.com on web")
+        #expect(titles([Self.ask(1, "held"), Self.ask(1, "answered", answer: "deny")]).last == "Deny for api.example.com on web")
+        #expect(titles([Self.ask(1, "answered", answer: "allow_once"), Self.ask(2, "answered", answer: "deny")]).last == "Deny for api.example.com on web")
+        #expect(titles([
+            Self.ask(1, "answered", answer: "allow_once", service: 11434), Self.ask(1, "answered", answer: "deny", service: 11434),
+        ]).last == "Took back Allow once for a call to port 11434 on this Mac for web")
+    }
+
     /// A port is said open once it is: one another program holds never was.
     @Test func aPortThatNeverOpenedIsNotSaidOpened() {
         func opening(_ id: Int, _ port: Int, kind: String = "forward") -> (RavineEventKind, [String: Any]) {

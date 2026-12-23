@@ -197,16 +197,24 @@ enum RecordLineWords {
         }
     }
 
+    /// `Took back Allow once for a request to api.example.com`, for the line whose Deny takes back `yes`.
+    static func takenBack(_ yes: AskAction, by line: RecordLine, on host: HostID) -> RecordPhrase? {
+        guard case .askLine(let row)? = try? line.engineEvent() else { return nil }
+        return "Took back \(yes.title) for \(asked(row, "a", on: host))"
+    }
+
+    private static func asked(_ row: AskLineRow, _ article: String, on host: HostID) -> RecordPhrase {
+        row.isServiceCall
+            ? "\(article) call to port \(UInt64(row.service)) on \(place(of: host))" : "\(article) request to \(name: row.destination)"
+    }
+
     private static func decoded(_ event: RavineEvent, on host: HostID) -> RecordPhrase? {
-        let place = place(of: host)
         switch event {
         case .ruleAdded(let row): return "Added a rule that \(row.rule.action.verb) \(row.rule.matched(on: host))"
         case .portGranted(let range): return "Pre-granted \(range.text)"
         case .portRevoked(let range): return "Removed the pre-grant of \(range.text)"
         case .askLine(let row):
-            func what(_ article: String) -> RecordPhrase {
-                row.isServiceCall ? "\(article) call to port \(UInt64(row.service)) on \(place)" : "\(article) request to \(name: row.destination)"
-            }
+            func what(_ article: String) -> RecordPhrase { asked(row, article, on: host) }
             switch row.status {
             case .held: return "Held \(what("a")) for your answer" + (row.copies > 1 ? " · \(UInt64(row.copies)) copies" : "")
             case .notAnswered: return "\(what("A")) ended without your answer"

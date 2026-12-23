@@ -388,8 +388,9 @@ enum WorkbenchRecordFormatter {
     }
 
     /// The words of a row, with the names in them.
-    static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?) -> RecordPhrase {
+    static func phrase(_ row: PresentedRecordLine, on host: HostID, port: OpenedPort?, takenBack: AskAction? = nil) -> RecordPhrase {
         let line = row.line
+        if let takenBack, let words = RecordLineWords.takenBack(takenBack, by: line, on: host) { return words }
         let f = line.fields
         let words = WorkspaceRecordText.phrase(line, on: host)
         /// ` request 2`, for a line of a model call that says which.
@@ -446,6 +447,7 @@ enum WorkbenchRecordFormatter {
         _ row: PresentedRecordLine,
         on host: HostID = .local,
         port: OpenedPort? = nil,
+        takenBack: AskAction? = nil,
         sans: NSFont,
         sansMedium: NSFont,
         sansItalic: NSFont,
@@ -468,6 +470,11 @@ enum WorkbenchRecordFormatter {
 
         let line = row.line
         let f = line.fields
+
+        if let takenBack, let words = RecordLineWords.takenBack(takenBack, by: line, on: host) {
+            for piece in words.pieces { append(piece.text, font: piece.isName ? mono : sans, color: ink) }
+            return out
+        }
 
         /// `text`, with the names in it set as those of files are when it is the line's own words.
         func appendWords(_ text: String) {
@@ -1272,6 +1279,41 @@ struct OpenedPorts: Sendable {
     }
 }
 
+/// The lines of the records held whose Deny takes back a yes, by the yes: to use up one that no request
+/// came for, the engine puts a Deny in its line of the ask. It takes no second answer of a person's on a
+/// line unless a request was held on it in between.
+struct AnswersTakenBack: Sendable {
+    private struct Asked: Hashable {
+        let scope: RecordScope
+        let line: UInt64
+    }
+
+    private var answers: [RecordLineID: AskAction] = [:]
+
+    init(_ records: [[RecordLine]]) {
+        var yeses: [Asked: AskAction] = [:]
+        for line in records.joined() where line.is == .fact && line.kind == .event(.askLine) {
+            guard let number = line.fields["line"]?.uint64Value else { continue }
+            let asked = Asked(scope: line.computer, line: number)
+            let yes = yeses.removeValue(forKey: asked)
+            guard let answer = Self.answer(of: line) else { continue }
+            if answer == .deny { answers[line.lineID] = yes }
+            if answer == .allowOnce || answer == .allowAndAdd { yeses[asked] = answer }
+        }
+    }
+
+    private static func answer(of line: RecordLine) -> AskAction? {
+        guard line.fields["status"]?.stringValue == AskLineStatus.answered.rawValue else { return nil }
+        return line.fields["answer"]?.stringValue.flatMap(AskAction.init(rawValue:))
+    }
+
+    static func mayTakeBack(_ line: RecordLine) -> Bool {
+        line.is == .fact && line.kind == .event(.askLine) && answer(of: line) == .deny
+    }
+
+    func yes(takenBackBy line: RecordLine) -> AskAction? { answers[line.lineID] }
+}
+
 /// What the rows on show were worked out from.
 struct RecorderKey: Hashable, Sendable {
     let count: Int
@@ -1346,6 +1388,8 @@ struct RecorderModel: Sendable {
         let host: HostID
         /// The port the line is about, when it names one by its row alone.
         let port: OpenedPort?
+        /// The yes its Deny takes back.
+        let takenBack: AskAction?
 
         var id: RecordLineID { row.id }
         var kind: EpistemicKind { row.kind }
@@ -1354,7 +1398,7 @@ struct RecorderModel: Sendable {
         var summary: String { WorkspaceRecordText.summary(line, on: host) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
         /// Its words, which the filter looks in.
-        var phrase: RecordPhrase { WorkbenchRecordFormatter.phrase(row, on: host, port: port) }
+        var phrase: RecordPhrase { WorkbenchRecordFormatter.phrase(row, on: host, port: port, takenBack: takenBack) }
         /// The same as VoiceOver reads them.
         var plainText: String { phrase.text }
 
@@ -1362,14 +1406,15 @@ struct RecorderModel: Sendable {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
         }
 
-        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil) {
+        nonisolated init(_ row: PresentedRecordLine, on host: HostID = .local, port: OpenedPort? = nil, takenBack: AskAction? = nil) {
             self.row = row
             self.host = host
             self.port = port
+            self.takenBack = takenBack
         }
 
         static func == (lhs: DisplayRow, rhs: DisplayRow) -> Bool {
-            lhs.id == rhs.id && lhs.port == rhs.port && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
+            lhs.id == rhs.id && lhs.port == rhs.port && lhs.takenBack == rhs.takenBack && RecorderModel.sameBytes(lhs.line.raw, rhs.line.raw)
         }
     }
 
@@ -1734,6 +1779,7 @@ struct RecorderModel: Sendable {
         built.reserveCapacity(lines.count)
         if query.isEmpty, allowedKinds == nil, key.pill == .all { rows.reserveCapacity(lines.count) }
         var openedPorts: OpenedPorts?
+        var answersTakenBack: AnswersTakenBack?
         for (index, line) in lines.enumerated() {
             if index & 255 == 0, Task.isCancelled { return nil }
             let id = RecordLineID(scope: line.computer, seq: line.seq)
@@ -1744,7 +1790,13 @@ struct RecorderModel: Sendable {
                 port = openedPorts?.port(of: line)
                 if port != nil { kept = nil }
             }
-            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port)
+            var takenBack: AskAction?
+            if AnswersTakenBack.mayTakeBack(line), kept?.takenBack == nil {
+                if answersTakenBack == nil { answersTakenBack = AnswersTakenBack(held.isEmpty ? [lines] : held) }
+                takenBack = answersTakenBack?.yes(takenBackBy: line)
+                if takenBack != nil { kept = nil }
+            }
+            let display = kept ?? DisplayRow(PresentedRecordLine(line), on: key.host, port: port, takenBack: takenBack)
             if !query.isEmpty {
                 let rawMatches = line.raw.localizedStandardContains(query)
                 if !rawMatches && !display.phrase.holds(query) {
@@ -3011,7 +3063,7 @@ final class FlightRecorderRowView: NSView {
             WorkbenchFormat.recordMetric(for: item.line)
         }
         let summaryAttr = WorkbenchRecordFormatter.attributedSummary(
-            item.row, on: item.host, port: item.port,
+            item.row, on: item.host, port: item.port, takenBack: item.takenBack,
             sans: Self.summarySansFont,
             sansMedium: Self.summarySansMediumFont,
             sansItalic: Self.summaryReportFont,

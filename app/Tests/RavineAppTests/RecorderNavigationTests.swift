@@ -97,6 +97,25 @@ import Testing
         #expect(try await words([lines[2]], held: [opening(1, 4, port: 8080, computer: 2)]) == ["Closed the port opened as #4"], "another computer's")
     }
 
+    // MARK: Answers
+
+    /// A Deny the engine puts in a line whose yes was kept takes the yes back, and says so.
+    @Test func aDenyThatTakesBackAYesSaysSo() async throws {
+        func ask(_ seq: UInt64, _ status: String, _ answer: String? = nil, line: Int = 1) -> RecordLine {
+            var fields = HistoryTests.ask(line, status, answer: answer).1
+            fields["computer"] = nil
+            fields["computer_id"] = 1
+            return Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000, kind: "ask_line", fields: fields)
+        }
+        let taken = "Took back Allow once for a request to api.example.com", denied = "Deny for a request to api.example.com"
+        #expect(try await Self.model([ask(1, "held"), ask(2, "answered", "allow_once"), ask(3, "answered", "deny")]).rows.last?.plainText == taken)
+        #expect(try await Self.model([ask(1, "held"), ask(2, "answered", "deny")]).rows.last?.plainText == denied)
+        #expect(try await Self.model([
+            ask(1, "answered", "allow_once"), ask(2, "held"), ask(3, "answered", "deny"), ask(4, "answered", "allow_once"), ask(5, "answered", "deny", line: 2),
+        ]).rows.filter { $0.plainText == denied }.map(\.line.seq) == [3, 5])
+    }
+
     // MARK: The filter
 
     /// The filter finds a name as a person types it, though its row shows what cannot be seen in it.
