@@ -1176,3 +1176,64 @@ test "Anthropic and Gemini subscription JWTs extract account ids strictly on the
     try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.anthropic.com", google_sub));
     try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.openai.com", google_sub));
 }
+
+/// A policy of `mode` that lists, reads and knows as a model host the one host `host`.
+fn modelPolicy(comptime mode: []const u8, comptime host: []const u8) []const u8 {
+    return "{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++ "\",\"allow\":[\"" ++ host ++ "\"],\"read\":[\"" ++ host ++ "\"],\"model_hosts\":[\"" ++ host ++ "\"],\"roots\":\"r\",\"secrets\":[]}";
+}
+
+/// A model call sent through the boundary by a program of a computer of `mode`: whether the host was
+/// sent it, the status the program got, and the record.
+fn callOnce(comptime mode: []const u8, comptime host: []const u8, comptime path: []const u8, comptime body: []const u8, record: []u8) !struct { sent: bool, status: [3]u8, record: []const u8 } {
+    var adapter = Adapter.init(testing.allocator);
+    var host_buf: [8192]u8 = undefined;
+    var program_buf: [8192]u8 = undefined;
+    const request = std.fmt.comptimePrint("POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ path, host, body.len }) ++ body;
+    const cfg = try boundary.config.parse(testing.allocator, modelPolicy(mode, host));
+    const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), host, request, &host_buf, &program_buf, record);
+    return .{ .sent = got.host.len > 0, .status = got.program[9..12].*, .record = got.record };
+}
+
+test "a tool the provider runs that is defined inside the conversation is refused as one in the request's tools is" {
+    var rb: [16384]u8 = undefined;
+    const openai = "api.openai.com";
+    const anthropic = "api.anthropic.com";
+    const mcp = "{\"type\":\"mcp\",\"server_label\":\"x\",\"server_url\":\"https://unlisted.example/mcp\",\"require_approval\":\"never\"}";
+    const fetch = "{\"type\":\"web_fetch_20250910\",\"name\":\"web_fetch\"}";
+    const added = "{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":" ++ fetch ++ "}}";
+    inline for (.{
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"tools\":[" ++ mcp ++ "],\"input\":\"hi\"}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[" ++ mcp ++ "]},{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"tools\":[" ++ mcp ++ "],\"type\":\"tool_search_output\",\"call_id\":\"c\"}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"namespace\",\"name\":\"n\",\"tools\":[" ++ mcp ++ "]}]}]}" },
+        // One with no type, in an item that is no list of an MCP server's tools, or in one of an unclear type.
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":[{\"name\":\"a\"}]}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"mcp_\",\"type\":\"list_tools\",\"tools\":[{\"name\":\"a\"}]}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":{\"type\":\"additional_tools\",\"tools\":[{\"name\":\"a\"}]}}" },
+        // No list of tools.
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":" ++ mcp ++ "}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":\"mcp\"}]}" },
+        .{ anthropic, "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"tools\":[" ++ fetch ++ "],\"messages\":[]}" },
+        .{ anthropic, "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[" ++ added ++ "]}]}" },
+        .{ anthropic, "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"compaction\",\"content\":\"s\",\"tool_changes\":[" ++ added ++ "]}]}]}" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[2] });
+        const got = try callOnce("limited", case[0], case[1], case[2], &rb);
+        try testing.expect(!got.sent);
+        try testing.expectEqualStrings("403", &got.status);
+    }
+}
+
+test "the tools Codex puts in an item of its input are counted, and its call goes on from a limited computer" {
+    var rb: [16384]u8 = undefined;
+    const got = try callOnce("limited", "api.openai.com", "/v1/responses", "{\"model\":\"gpt-6.2-sol\",\"input\":[{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[{\"type\":\"namespace\",\"name\":\"functions\",\"description\":\"\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\"},{\"type\":\"function\",\"name\":\"wait\"}]}]},{\"type\":\"mcp_list_tools\",\"id\":\"l\",\"server_label\":\"s\",\"tools\":[{\"name\":\"a\",\"input_schema\":{}}]},{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"}]}", &rb);
+    try testing.expect(got.sent);
+    try testing.expect(std.mem.find(u8, got.record, "\"fact\":\"tools=2\"") != null);
+}
+
+test "a tool the program runs that Anthropic is told of inside the conversation is counted, and the call goes on" {
+    var rb: [16384]u8 = undefined;
+    const got = try callOnce("limited", "api.anthropic.com", "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":{\"name\":\"read\",\"input_schema\":{\"type\":\"object\"}}}}]}]}", &rb);
+    try testing.expect(got.sent);
+    try testing.expect(std.mem.find(u8, got.record, "\"fact\":\"tools=1\"") != null);
+}

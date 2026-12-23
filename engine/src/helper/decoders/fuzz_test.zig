@@ -351,6 +351,16 @@ const responses_tools = [_]Written{
     .{ .text = "{\"name\":\"no_type\"}", .count = .{ .unknown = 1 } },
     .{ .text = "{\"type\":\"functions\"}", .count = .{ .unknown = 1 } },
 };
+/// What an item of the input may list besides: namespaces, each a list of the program's own tools.
+const responses_namespaces = [_]Written{
+    .{ .text = "{\"type\":\"namespace\",\"name\":\"n\",\"tools\":[{\"type\":\"function\",\"name\":\"a\"},{\"type\":\"custom\",\"name\":\"b\"}]}", .count = .{ .program = 2 } },
+    .{ .text = "{\"tools\":[{\"name\":\"a\",\"type\":\"functi\\u006fn\"}],\"type\":\"namespace\"}", .count = .{ .program = 1 } },
+    .{ .text = "{\"type\":\"namespace\",\"name\":\"n\",\"tools\":[]}", .count = .{} },
+    .{ .text = "{\"type\":\"namespace\",\"tools\":[{\"type\":\"mcp\",\"server_url\":\"https://s\"},{\"name\":\"no_type\"},\"mcp\",null]}", .count = .{ .unknown = 4 } },
+    .{ .text = "{\"type\":\"namespace\",\"tools\":[{\"type\":\"namespace\",\"tools\":[{\"type\":\"mcp\"}]}]}", .count = .{ .unknown = 1 } },
+    .{ .text = "{\"type\":\"namespace\",\"tools\":{\"type\":\"function\"}}", .count = .{ .unknown = 1 } },
+    .{ .text = "{\"type\":\"namespace\",\"type\":\"mcp\",\"tools\":[]}", .count = .{ .unknown = 1 } },
+};
 const chat_tools = [_]Written{
     .{ .text = "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}", .count = .{ .program = 1 } },
     .{ .text = "{\"type\":\"custom\",\"custom\":{\"name\":\"c\"}}", .count = .{ .program = 1 } },
@@ -369,6 +379,10 @@ const gemini_tools = [_]Written{
     .{ .text = "{\"newThing\":{}}", .count = .{ .unknown = 1 } },
     .{ .text = "\"googleSearch\"", .count = .{ .unknown = 1 } },
 };
+
+/// Where a request writes its tools: in its own `tools`, or inside the conversation, in the
+/// formats that have a place for them there.
+const Place = enum { request, conversation };
 
 fn writtenOf(format: Format) []const Written {
     return switch (format) {
@@ -413,6 +427,37 @@ fn writeRequest(format: Format, list: []const Written, split: usize, out: *std.A
     try out.append(gpa, '}');
 }
 
+/// `writeRequest`, the tools inside the conversation: in items of the input that list tools, or each
+/// in a block that adds it.
+fn writeConversation(format: Format, list: []const Written, split: usize, out: *std.ArrayList(u8)) error{OutOfMemory}!void {
+    out.clearRetainingCapacity();
+    switch (format) {
+        .openai_responses => {
+            try out.appendSlice(gpa, "{\"model\":\"m\",\"input\":[");
+            for ([2][]const Written{ list[0..split], list[split..] }, [2][]const u8{ "additional_tools", "tool_search_output" }) |part, kind| {
+                try out.print(gpa, "{{\"type\":\"{s}\",\"tools\":[", .{kind});
+                for (part, 0..) |w, i| {
+                    if (i > 0) try out.append(gpa, ',');
+                    try out.appendSlice(gpa, w.text);
+                }
+                try out.appendSlice(gpa, "]},");
+            }
+            try out.appendSlice(gpa, "{\"type\":\"mcp_list_tools\",\"tools\":[{\"name\":\"listed\"}]}]}");
+        },
+        .anthropic_messages => {
+            try out.appendSlice(gpa, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}");
+            for (list[0..split]) |w| try out.print(gpa, ",{{\"type\":\"tool_addition\",\"tool\":{{\"type\":\"tool_definition\",\"definition\":{s}}}}}", .{w.text});
+            try out.appendSlice(gpa, ",{\"type\":\"compaction\",\"content\":\"s\",\"tool_changes\":[");
+            for (list[split..], 0..) |w, i| {
+                if (i > 0) try out.append(gpa, ',');
+                try out.print(gpa, "{{\"type\":\"tool_addition\",\"tool\":{{\"type\":\"tool_definition\",\"definition\":{s}}}}}", .{w.text});
+            }
+            try out.appendSlice(gpa, "]}]}]}");
+        },
+        .openai_chat, .gemini => unreachable,
+    }
+}
+
 /// How a request's tools are counted: by the decoders, or broken on purpose by a planted test.
 const CountTools = *const fn (format: Format, request: []const u8, rnd: std.Random) anyerror!decoders.Count;
 
@@ -434,19 +479,33 @@ fn countByDecoder(format: Format, request: []const u8, rnd: std.Random) anyerror
 /// Random lists of tools, each read one tool more at a time, in random pieces, and checked
 /// against the model after every step.
 fn checkTools(seed: u64, rounds: usize, count: CountTools) anyerror!void {
+    for (std.enums.values(Place)) |place| try checkToolsAt(place, seed, rounds, count);
+}
+
+fn checkToolsAt(place: Place, seed: u64, rounds: usize, count: CountTools) anyerror!void {
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(gpa);
     var list: [10]Written = undefined;
     for (0..rounds) |_| {
-        const format: Format = @fromBackingInt(@intCast(rnd.uintLessThan(u8, 4)));
+        const format: Format = @fromBackingInt(@intCast(switch (place) {
+            .request => rnd.uintLessThan(u8, 4),
+            .conversation => @backingInt(if (rnd.boolean()) Format.openai_responses else Format.anthropic_messages),
+        }));
         const written = writtenOf(format);
         const n = rnd.uintAtMost(usize, list.len);
-        for (list[0..n]) |*w| w.* = written[rnd.uintLessThan(usize, written.len)];
+        for (list[0..n]) |*w| {
+            const namespaces: []const Written = if (place == .conversation and format == .openai_responses) &responses_namespaces else &.{};
+            const at = rnd.uintLessThan(usize, written.len + namespaces.len);
+            w.* = if (at < written.len) written[at] else namespaces[at - written.len];
+        }
         for (0..n + 1) |step| {
             const split = rnd.uintAtMost(usize, step);
-            try writeRequest(format, list[0..step], split, &request);
+            switch (place) {
+                .request => try writeRequest(format, list[0..step], split, &request),
+                .conversation => try writeConversation(format, list[0..step], split, &request),
+            }
             const want = modelCount(list[0..step]);
             const got = try count(format, request.items, rnd);
             try testing.expectEqual(want, got);
