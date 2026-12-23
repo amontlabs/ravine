@@ -250,9 +250,9 @@ public final class RavineStore {
     @ObservationIgnored let session: EngineSessionController
     /// The events `follow` delivered in this history, for History until the record holds them.
     @ObservationIgnored private var liveEvents: [EventRecord] = []
-    /// Events of this history went by that `liveEvents` does not hold: more came than it keeps,
-    /// or a state read again skipped some.
-    @ObservationIgnored private var liveEventsSkipped = false
+    /// The last event of this history that went by and that `liveEvents` does not hold: more came than it
+    /// keeps, or a state read again skipped some. Nil when none did.
+    @ObservationIgnored private var liveEventsSkippedTo: UInt64?
     /// History's events miss something the shown state holds: a secret whose adding is in no
     /// event read, or a dropped computer whose record was never read and whose setup is in no
     /// event read.
@@ -615,7 +615,7 @@ public final class RavineStore {
             wipeHistory(for: snapshot.history)
         } else if let p = projection {
             // The events between the two states were not delivered one by one.
-            if snapshot.seq > p.seq { liveEventsSkipped = true }
+            if snapshot.seq > p.seq { liveEventsSkippedTo = snapshot.seq }
             forgetLastEnds(changedFrom: p, to: snapshot)
         }
         if let status { fleetRecorderStatus = status }
@@ -808,7 +808,7 @@ public final class RavineStore {
         if extensionImport != .importing { extensionImport = .idle }
         completedOpsInHistory = CompletedOps(); importsByComputer = [:]
         observedComputerNames = [:]; historyComputerNames = [:]; historyEntries = []
-        historyGeneration += 1; liveEvents = []; liveEventsSkipped = false; historyLacksEvents = false
+        historyGeneration += 1; liveEvents = []; liveEventsSkippedTo = nil; historyLacksEvents = false
         recordItemsByComputer = [:]; engineRecordItems = []; recordReadings = [:]
         scopeByComputer = [:]; lensByComputer = [:]; historyFilter = nil; historyComputers = []
         activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
@@ -2141,9 +2141,19 @@ public final class RavineStore {
         return historyEntries.filter { $0.computer == filter }
     }
 
+    /// Whether the engine's own record, which holds every event, was read past those `liveEvents` lacks.
+    private var engineRecordHoldsSkipped: Bool {
+        guard let last = liveEventsSkippedTo else { return true }
+        for line in (engineRecord.value?.lines ?? []).reversed() {
+            guard case .engineEvent(let seq, let history) = line.source else { continue }
+            return history == projection?.history && seq >= last
+        }
+        return false
+    }
+
     public var historyIsPartial: Bool {
         guard let p = projection else { return true }
-        if liveEventsSkipped || historyLacksEvents { return true }
+        if !engineRecordHoldsSkipped || historyLacksEvents { return true }
         func partial(_ state: LoadState<RecordLog>?) -> Bool {
             guard let state, let log = state.value else { return true }
             return state.error != nil || state.unsupportedReason != nil || log.mayLackLines
@@ -2252,15 +2262,18 @@ extension RavineStore: EngineSessionDelegate {
         noteOperations(fresh)
         liveEvents.append(contentsOf: fresh)
         var evictedLive = false
-        if liveEvents.count > Self.liveEventsCapacity {
-            liveEvents.removeFirst(liveEvents.count - Self.liveEventsCapacity)
-            liveEventsSkipped = true
+        let over = liveEvents.count - Self.liveEventsCapacity
+        if over > 0 {
+            liveEventsSkippedTo = liveEvents[over - 1].seq
+            liveEvents.removeFirst(over)
             evictedLive = true
         }
         forgetLastEnds(changedFrom: p, to: snapshot)
         show(snapshot, after: fresh)
         settleActions()
         refresh(after: fresh)
+        // Those let go are in the engine's own record: read once for as many as are kept.
+        if evictedLive, !engineRecordHoldsSkipped { refresh(.engineRecord) }
         projectionChanged(rebuildHistory: evictedLive || fresh.contains { $0.event.affectsHistory })
     }
 

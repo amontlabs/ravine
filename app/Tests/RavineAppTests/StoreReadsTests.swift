@@ -110,6 +110,57 @@ import Testing
     }
 
     // -----------------------------------------------------------------------------------------
+    // "May be incomplete"
+    // -----------------------------------------------------------------------------------------
+
+    /// The engine's own record holds every event: once it was read past those that went by while the app
+    /// was away, History lacks nothing.
+    @Test func aReconnectionLeavesHistoryWhole() async throws {
+        let (h, c) = try await running()
+        #expect(!h.store.historyIsPartial)
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        h.engine.restart()
+        try await h.converge("back")
+        try await settled(h, c)
+        #expect(!h.store.historyIsPartial)
+        // While that record cannot be read, nothing says what went by.
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        h.engine.locked { h.engine.failEngineRecord = true }
+        h.engine.restart()
+        try await h.converge("back")
+        try await settled(h, c)
+        #expect(h.store.historyIsPartial)
+        await h.stop()
+    }
+
+    /// More events than the app keeps of those it follows: the engine's own record is read for those let
+    /// go, once and not at each event that follows.
+    @Test func eventsLetGoAreReadInTheEnginesOwnRecord() async throws {
+        let (h, c) = try await running()
+        func follow(_ hundreds: Int) async throws {
+            for _ in 0..<hundreds {
+                h.engine.locked {
+                    h.engine.input((0..<100).map { _ in (.sessionRegistered, ["session": h.engine.id()]) })
+                }
+                try await h.converge("events")
+            }
+            try await settled(h, c)
+        }
+        let before = reads(h, "engineRecord")
+        try await follow(RavineStore.liveEventsCapacity / 100 + 1)
+        #expect(!h.store.historyIsPartial)
+        let after = reads(h, "engineRecord")
+        #expect(after > before)
+        try await follow(5)
+        #expect(!h.store.historyIsPartial)
+        #expect(reads(h, "engineRecord") == after, "those let go since are among the lines read")
+        #expect(h.store.historyEntries.map(\.title) == ["Started web", "Set up web"])
+        await h.stop()
+    }
+
+    // -----------------------------------------------------------------------------------------
     // A long record
     // -----------------------------------------------------------------------------------------
 
