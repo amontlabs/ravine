@@ -1,5 +1,6 @@
 //! The client of the engine (`engine-client`), in Zig: the app links it through its C interface
-//! and the `ravine` command uses it as it is. It speaks protocol 2 on the engine's socket.
+//! and the `ravine` command uses it as it is. It speaks the protocol of `protocol/api.zig` on the
+//! engine's socket.
 //!
 //! A mutating call carries its session and the next number. When the connection drops before the
 //! reply, the client connects again and sends the same call with the same number: the engine,
@@ -37,8 +38,8 @@ fn mapDecodeError(err: api.DecodeError) error{ProtocolViolation} {
     };
 }
 
-/// Reads a message's body, as `kind` expects. A body that does not read is one protocol 2
-/// does not allow.
+/// Reads a message's body, as `kind` expects. A body that does not read is one the protocol does
+/// not allow.
 fn decode(comptime kind: api.Kind, msg: *const socket.Message, out: *api.Body(kind)) error{ProtocolViolation}!void {
     socket.decodeBody(kind, msg, out) catch |err| return mapDecodeError(err);
 }
@@ -66,7 +67,7 @@ pub const Error = error{
     EngineUnreachable,
     /// The engine speaks no version this client speaks.
     VersionUnsupported,
-    /// The engine sent something protocol 2 does not allow.
+    /// The engine sent something the protocol does not allow.
     ProtocolViolation,
     /// The call was sent and may or may not have been carried out: the connection dropped every
     /// time before its reply came, or the engine, when the call was sent again after a drop, had
@@ -233,6 +234,9 @@ const Conn = struct {
         if (c.fd >= 0) _ = std.c.shutdown(c.fd, std.c.SHUT.RDWR);
     }
 
+    /// The one version the engine of v0.1.0-preview.1 reads in a header.
+    const preview1_version: u16 = 9;
+
     /// The words `ravine engine relay` is run with on the other machine.
     fn relayCommand(buf: *[5][]const u8, ravine: []const u8, data: []const u8) []const []const u8 {
         buf[0..3].* = .{ if (ravine.len == 0) "ravine" else ravine, "engine", "relay" };
@@ -295,7 +299,12 @@ const Conn = struct {
             };
             if (v > highest_offered) highest_offered = v;
         }
-        const hello_header_ver: u16 = if (highest_offered > 0) highest_offered else api.version;
+        // The version of the hello's header says nothing of what is offered: an engine chooses
+        // from the list. Those built since take any there; that of v0.1.0-preview.1 reads no
+        // header but version 9's, and refuses any other before it reads the list.
+        const hello_header_ver: u16 = if (std.mem.indexOfScalar(u16, offered, preview1_version) != null)
+            preview1_version
+        else if (highest_offered > 0) highest_offered else api.version;
         socket.sendMessageVersioned(c.fd, c.buf, hello_header_ver, .hello, 0, 0, &socket.no_nonce, &hello) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
@@ -1416,7 +1425,7 @@ fn stopEngineOn(
 // Reads answered a page at a time
 // ---------------------------------------------------------------------------------------------
 
-/// The most pages one paged read takes. Each page is also held to be a step past the one
+/// The most pages a read of a list's rows takes. Each page is also held to be a step past the one
 /// before, so the pages end; this bounds an engine that would hand out pages for ever.
 pub const pages_max = 1 << 16;
 
@@ -1563,7 +1572,8 @@ pub fn diffGaps(reads: *ReadClient, d: *const api.Diff) Error!Result(?*const api
 const LinePageKind = enum { record_query, record_opinions };
 
 /// Line-paged reads (`record.query` and `record.opinions`), page after page, advancing the cursor
-/// after each page until EOF or `limit` is reached.
+/// after each page until EOF or `limit` is reached. A record has no greatest size, so neither has
+/// the number of pages (`pages_max` is for lists of rows): each page must go past the one before.
 pub fn LinePages(comptime kind: LinePageKind) type {
     const action: std.meta.Tag(api.RecordRead) = switch (kind) {
         .record_query => .query,
@@ -1586,7 +1596,6 @@ pub fn LinePages(comptime kind: LinePageKind) type {
         query: Query,
         limit: ?u32,
         lines: u64 = 0,
-        pages: usize = 0,
         ended: bool = false,
 
         pub fn init(reads: *ReadClient, query: Query) Self {
@@ -1597,8 +1606,6 @@ pub fn LinePages(comptime kind: LinePageKind) type {
 
         pub fn next(self: *Self) Error!?Result([]const u8) {
             if (self.ended) return null;
-            if (self.pages == pages_max) return error.ProtocolViolation;
-            self.pages += 1;
             const r = try self.reads.readActionReplyBorrowed(.record, action, &self.query);
             const page = switch (replyAs(reply_tag, r)) {
                 .answer => |p| p,
@@ -1846,8 +1853,9 @@ pub const Follower = struct {
             const staged = self.following.staged.len;
             self.following.receive(self.events.history, record) catch |err| switch (err) {
                 // An event of another history, one that does not follow the last, one about a
-                // row the follower does not hold, or more events than an input has.
-                error.HistoryMismatch, error.Gap, error.UnknownRow, error.TableFull => return self.lost(),
+                // row the follower does not hold, one that adds a row under an id given before, or
+                // more events than an input has.
+                error.HistoryMismatch, error.Gap, error.UnknownRow, error.IdNotNew, error.TableFull => return self.lost(),
             };
             // The input's events are still where they were staged, this one after them.
             if (record.ends_input) self.applied.appendSliceAssumeCapacity(self.following.staged.items[0 .. staged + 1]);
@@ -2154,6 +2162,8 @@ const RebuiltEngine = struct {
     faults: [faults_max]Fault = @splat(.none),
     /// How many of the next registers are answered by closing the connection.
     refuse_registers: u32 = 0,
+    /// The lines of every record, each answered as a page of its own.
+    record_lines: u64 = 0,
     counts: Counts = .{},
 
     fn historyId(n: u64) api.HistoryId {
@@ -2507,8 +2517,22 @@ const RebuiltEngine = struct {
                 } }),
                 .snapshot => self.sendWhole(fd, historyId(h)),
             },
-            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels, .extensions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
+            .record => |r| switch (r) {
+                .query => |q| self.sendLine(fd, (q.after_seq orelse 0) + 1),
+                .head, .verify, .opinions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
+            },
+            .computers, .network, .secrets, .checkpoints, .links, .ports, .receipts, .panels, .extensions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
         };
+    }
+
+    /// Answers a record query with its line `seq` alone.
+    fn sendLine(self: *RebuiltEngine, fd: sys.Fd, seq: u64) bool {
+        self.reply.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = if (seq < self.record_lines) seq else null } } };
+        const page = &self.reply.read.record_query;
+        page.lines.len = 2;
+        page.lines.bytes[0..2].* = "x\n".*;
+        socket.sendMessage(fd, self.buf, .reply, 0, 0, &socket.no_nonce, self.reply) catch return false;
+        return true;
     }
 
     /// A header the protocol refuses, its reserved bytes not zero, whose body is a whole frame:
@@ -3287,7 +3311,7 @@ const VersionListener = struct {
     dir: sys.PathBuf = undefined,
     dir_len: usize = 0,
     listen_fd: sys.Fd = -1,
-    reply_mode: enum { welcome_v8, future_header_v11, error_version_unsupported },
+    reply_mode: enum { welcome_v8, released_v9, future_header_v11, error_version_unsupported },
     seen_header_version: u16 = 0,
     seen_versions: api.List(u16, 8) = .{},
 
@@ -3319,6 +3343,17 @@ const VersionListener = struct {
                 socket.decodeBody(.hello, &msg, &hello) catch return;
                 self.seen_versions = hello.versions;
                 switch (self.reply_mode) {
+                    // The engine of v0.1.0-preview.1: it reads no header of a version but 9, that of a
+                    // hello included, and answers such a hello before it reads what it offers.
+                    .released_v9 => {
+                        if (msg.header.version != 9 or std.mem.indexOfScalar(u16, hello.versions.constSlice(), 9) == null) {
+                            const em: api.ErrorMsg = .{ .code = .version_unsupported };
+                            socket.sendMessageVersioned(fd, buf, 9, .error_msg, 0, 0, &socket.no_nonce, &em) catch return;
+                            return;
+                        }
+                        const w: api.Welcome = .{ .version = 9, .history = @fromBackingInt(77), .last_event = @fromBackingInt(0), .nonce = @splat(0x33) };
+                        socket.sendMessageVersioned(fd, buf, 9, .welcome, 0, 0, &socket.no_nonce, &w) catch return;
+                    },
                     .welcome_v8 => {
                         const w: api.Welcome = .{
                             .version = 8,
@@ -3369,7 +3404,7 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
         });
         defer rc.close();
         thread.join();
-        try testing.expectEqual(api.version, listener.seen_header_version);
+        try testing.expectEqual(@as(u16, 9), listener.seen_header_version);
         try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
         try testing.expectEqual(@as(u16, 8), rc.negotiatedVersion());
     }
@@ -3397,6 +3432,78 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
         thread.join();
         try testing.expectEqual(@as(u16, 11), listener.seen_header_version);
     }
+}
+
+test "an engine of the released preview.1, which reads version 9 headers only, welcomes this client" {
+    var listener: VersionListener = .{ .reply_mode = .released_v9 };
+    const thread = try listener.start();
+    defer listener.stop();
+    const opened = ReadClient.open(testing.allocator, listener.dir[0..listener.dir_len], .{ .retries = 0, .io_timeout_ms = 2000 });
+    thread.join();
+    const rc = try opened;
+    defer rc.close();
+    try testing.expectEqual(@as(u16, 9), rc.negotiatedVersion());
+    // What it offers still ends with the newest, so an engine that speaks it chooses it.
+    try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
+}
+
+test "an event of a row the client holds already is not followed, and nothing of it is shown" {
+    const gpa = testing.allocator;
+    const state = try gpa.create(core.State);
+    defer gpa.destroy(state);
+    core.invariants.fixture(state);
+    const whole = try gpa.create(Projection);
+    defer gpa.destroy(whole);
+    whole.fill(state);
+    const f = try Follower.create(gpa, "/nowhere", .{});
+    defer f.close();
+    f.following.resetTo(whole);
+    const row = &whole.computers.items[0];
+    const sent = try gpa.create(api.Events);
+    defer gpa.destroy(sent);
+    sent.history = whole.history;
+    sent.records.len = 0;
+    try sent.records.append(.{
+        .seq = @fromBackingInt(@backingInt(whole.seq) + 1),
+        .ends_input = true,
+        .event = .{ .computer_added = .{
+            .computer = row.id,
+            .name = row.name,
+            .state = .running,
+            .network_mode = row.network_mode,
+            .parent_computer = null,
+            .parent_checkpoint = null,
+            .op = null,
+        } },
+    });
+    const buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(buf);
+    const frame = socket.encodeMessage(buf, .events, 0, 0, &socket.no_nonce, sent);
+    const body = buf[api.header_size..frame.len];
+    const got = f.receive(&.{
+        .header = .{ .version = api.version, .kind = .events, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = 0, .number = 0 },
+        .body = body,
+    });
+    try testing.expectError(error.ProtocolViolation, got);
+    try testing.expectEqual(@as(usize, 0), f.applied.items.len);
+    try testing.expectEqual(whole.computers.len, f.view().computers.len);
+    try testing.expect(core.invariants.projectionHolds(f.view()));
+}
+
+test "a record of more pages than a list of rows may have is read to its end" {
+    var fake: RebuiltEngine = .{ .record_lines = pages_max + 10 };
+    try fake.start();
+    defer fake.stop();
+    const reader = try fake.openReader(0);
+    defer reader.close();
+    var pages: RecordPages = .init(reader, .{ .computer = @fromBackingInt(1), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null });
+    defer pages.deinit();
+    var read: u64 = 0;
+    while (try pages.next()) |page| switch (page) {
+        .ok => read += 1,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(fake.record_lines, read);
 }
 
 test "appendChunk rejects mixed chunk stream kinds with ProtocolViolation" {

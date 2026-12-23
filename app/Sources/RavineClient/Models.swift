@@ -864,6 +864,41 @@ public struct DiffRow: Hashable, Sendable, Decodable {
     public let sizeAfter: UInt64?
 }
 
+/// The files that changed between two checkpoints, and what the record is missing of them: the
+/// engine reads them from the record, whose lines about files come late or not at all.
+public struct CheckpointDiff: Hashable, Sendable, Decodable {
+    /// Each path once.
+    public let rows: [DiffRow]
+    /// The gaps that may hide a file, the oldest first; empty when nothing is missing. Nil from an
+    /// engine that cannot say.
+    public let gaps: [ReceiptFact]?
+    /// How many more gaps there are than `gaps` holds.
+    public let omittedGaps: UInt32
+
+    /// Lines about files of the span are on their way to the record.
+    public var waits: Bool { gaps?.contains(where: \.waits) ?? false }
+
+    private enum Keys: String, CodingKey { case rows, gaps, omittedGaps }
+
+    /// The rows of an answer come in pages, which two readings of the record can have made: of two
+    /// with one path, the first is kept. A path is its bytes, as the computer's files have it: two
+    /// that differ only in how an accent is written are one `String` and two files.
+    public init(rows: [DiffRow], gaps: [ReceiptFact]? = nil, omittedGaps: UInt32 = 0) {
+        var paths = Set<[UInt8]>()
+        self.rows = rows.filter { paths.insert(Array($0.path.utf8)).inserted }
+        self.gaps = gaps
+        self.omittedGaps = omittedGaps
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        self.init(
+            rows: try c.decode([DiffRow].self, forKey: .rows),
+            gaps: try c.decodeIfPresent([ReceiptFact].self, forKey: .gaps),
+            omittedGaps: try c.decodeIfPresent(UInt32.self, forKey: .omittedGaps) ?? 0)
+    }
+}
+
 public struct RecordHead: Hashable, Sendable, Decodable {
     public let seq: UInt64
     /// 64 lowercase hex digits.
@@ -917,6 +952,13 @@ public enum ReceiptFactKind: String, Codable, Sendable, CaseIterable {
 public struct ReceiptFact: Hashable, Sendable, Decodable {
     public let kind: ReceiptFactKind
     public let text: String
+
+    /// Whether it says that lines about files are on their way to the record: a gap that is not
+    /// one yet, which goes once they have come.
+    public var waits: Bool {
+        guard kind == .gap, case .object(let fields)? = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) else { return false }
+        return fields["cause"]?.stringValue == "not_yet_recorded"
+    }
 }
 
 /// A receipt: the facts Ravine saw, oldest first, as many as one answer holds.
@@ -925,6 +967,9 @@ public struct ReceiptDetail: Hashable, Sendable, Decodable {
     public let facts: [ReceiptFact]
     /// How many facts of the receipt come after `facts`: an export holds them all.
     public let omittedFacts: UInt32
+
+    /// Lines about files of the span are on their way to the record. The engine says so first.
+    public var waits: Bool { facts.contains(where: \.waits) }
 }
 
 public enum ExportFormat: String, Sendable, CaseIterable {

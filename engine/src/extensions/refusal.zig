@@ -306,6 +306,19 @@ pub fn checkPanel(gpa: Allocator, text: []const u8) Oom!?Refused {
         r.say("{s}", .{panelWords(err)});
         return r;
     };
+    // The panels' reader takes a character that is not seen, since a panel kept from before may hold
+    // one. A new panel with one in a text a person reads could show as something else.
+    var seen = manifest.validText(panel.title.slice(), panels.spec.str_max);
+    for (panel.widgets[0..panel.n_widgets]) |*w| {
+        for (w.items[0..w.n_items]) |*item| {
+            if (!manifest.validText(item.label.slice(), panels.spec.str_max)) seen = false;
+        }
+    }
+    if (!seen) {
+        var r: Refused = .of(reasonOf(@as(panels.spec.Error, error.BadString)), null);
+        r.say("{s}", .{panelWords(error.BadString)});
+        return r;
+    }
     return null;
 }
 
@@ -361,7 +374,10 @@ fn sayManifest(r: *Refused, err: manifest.Error) void {
         error.WrongType => r.say("this has to be {s}", .{jsonType(r.field())}),
         error.BadVersion => r.say("\"v\" has to be {d}, the only version of a manifest this Ravine reads", .{manifest.version}),
         error.UnsupportedKind => r.say("\"kind\" has to be \"declarative\": this Ravine imports no other kind of extension", .{}),
-        error.BadId => r.say("this has to be 1 to {d} small letters, digits and dashes, with no dash at either end", .{l.id_bytes}),
+        error.BadId => r.say("this has to be 1 to {d} small letters, digits and dashes, with no dash at either end{s}", .{
+            l.id_bytes,
+            if (std.mem.startsWith(u8, r.field(), "rules[")) ", and can't begin with " ++ manifest.ask_rule_prefix ++ ", which Ravine keeps for the rules your answers add" else "",
+        }),
         error.BadText => r.say("this text is empty, is longer than {d} bytes, or holds a character that can't be seen{s}", .{
             textMost(r.field()),
             if (std.mem.eql(u8, lastName(r.field()).name, "ask")) ", a double quote or a backslash" else "",
@@ -475,7 +491,7 @@ pub fn panelWords(err: panels.spec.Error) []const u8 {
         error.MissingMember => "the panel leaves out something it has to give, such as \"id\", \"title\", \"where\", \"widgets\", or an \"id\", a \"label\" or an \"op\" inside one",
         error.BadId => print("an \"id\" has to be 1 to {d} small letters, digits, dashes and underscores", .{s.str_max}),
         error.DuplicateId => "two widgets, or two items of one widget, have the same \"id\"",
-        error.BadString => print("a title, a label or a value is empty, is longer than {d} bytes, or holds a control character", .{s.str_max}),
+        error.BadString => print("a title, a label or a value is empty, is longer than {d} bytes, or holds a character that can't be seen", .{s.str_max}),
         error.BadWhere => "\"where\" has to be \"traffic\", \"computer\" or \"overview\"",
         error.BadRows => "\"rows\" has to be \"calls\" or \"lines\"",
         error.BadFormat => "\"format\" in \"from\" has to be the name of a reading map, such as anthropic-messages",

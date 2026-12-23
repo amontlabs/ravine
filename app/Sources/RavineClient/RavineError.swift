@@ -233,7 +233,7 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         case .changedSinceShown: "This extension changed since its grants were shown. Read what it grants again, then confirm."
         case .unknownExtension: "No extension has this ID."
         case .shippedWithRavine: "This extension ships with Ravine. It cannot be removed, and its ID cannot be used by another."
-        case .extensionEnabled: "This extension is enabled on a computer. Disable it there first."
+        case .extensionEnabled: "This extension is enabled on a computer, or being changed there. Disable it there first."
         case .manifestRefused: "Ravine refused this extension's manifest. Fix what it names, then import it again."
         case .alreadyImported: "An extension with this ID is already imported."
         case .extensionInstalled: "This extension is already installed on the computer. Enable it instead."
@@ -297,6 +297,13 @@ public enum RavineError: Error, LocalizedError, Sendable, Equatable {
         case .unsupportedVersion(let v): "Ravine's engine answered in form \(v), which this app cannot read. Install the same release of both."
         case .stillStarting: "Ravine's engine is starting. The first start after an update can take longer."
         }
+    }
+
+    /// `userMessage`, of a read. The engine hands out no text that might show a secret's value, nor
+    /// any while it does not know the value of each secret, and has one code for that and for a call
+    /// that is not the person's to make.
+    public var readMessage: String {
+        code == .notAllowed ? "Ravine does not show this: it might show a secret's value." : userMessage
     }
 
     public var errorDescription: String? { userMessage }

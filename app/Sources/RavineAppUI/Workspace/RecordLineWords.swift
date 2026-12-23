@@ -223,34 +223,69 @@ enum RecordLineWords {
         }
     }
 
+    /// What a gap says that the engine gives as its fields alone, in JSON: those of the line of the
+    /// record that says it, or of none. Nil for a text cut to fit, and for fields no gap has.
+    static func gap(named text: String) -> String? {
+        guard let f = try? JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8)) else { return nil }
+        return (f["reason"] == nil ? missing(f) : diskGap(f))?.text
+    }
+
+    private static func missing(_ f: [String: JSONValue]) -> RecordPhrase? {
+        if let missing = f["missing"]?.whole ?? f["dropped"]?.whole {
+            let lines: RecordPhrase = "\(WorkbenchFormat.number(missing)) \(missing == 1 ? "line" : "lines")"
+            // Said by a start that found the record incomplete. Lines after the lost ones are
+            // counted too, whole or not, and so are those the same start then writes again.
+            func lost(_ why: RecordPhrase) -> RecordPhrase {
+                lines + (missing == 1 ? " was" : " were") + " lost here because part of the record " + why
+                    + ". Ravine wrote again what it still knew."
+            }
+            switch f["cause"]?.stringValue {
+            case "not_on_disk": return lost("never reached the disk")
+            case "changed": return lost("was changed or taken away on the disk")
+            default: return lines + " missing from the record"
+            }
+        }
+        guard let after = f["after"]?.whole else {
+            // What no line of the record says (`engine/src/receipts/export.zig`, `unsaidTexts`).
+            switch f["cause"]?.stringValue {
+            case "not_yet_recorded": return "\(lacking(f["source"])) are still on their way to the record"
+            case "source_died":
+                return "\(lacking(f["source"])) may be missing: the computer stopped before they were all in the record"
+            default: return nil
+            }
+        }
+        return "Lines missing from the record after a source's line \(WorkbenchFormat.number(after))"
+            + why(f["cause"]?.stringValue)
+    }
+
+    /// What is missing when lines of a source are, as an engine's receipt says it (`Which.lacks` in
+    /// `engine/src/receipts/tap.zig`). An engine that names no source speaks of files alone.
+    private static func lacking(_ source: JSONValue?) -> String {
+        guard case .object(let named)? = source else { return "File changes" }
+        return switch named["outside"]?.stringValue ?? named["inside"]?.stringValue {
+        case "disk_tap": "File changes"
+        case "boundary": "Hosts and calls"
+        case "kernel_ring": "Reports of Ravine's kernel"
+        case "cli_report": "Reports of programs"
+        default: "Lines"
+        }
+    }
+
+    private static func diskGap(_ f: [String: JSONValue]) -> RecordPhrase {
+        "Changes on the disk may be missing" + why(f["reason"]?.stringValue)
+    }
+
     // MARK: The recorder and the disk tap
 
     private static func recorder(_ line: RecordLine) -> RecordPhrase? {
         let f = line.fields
         switch line.kind {
-        case .gap:
-            if let missing = f["missing"]?.whole ?? f["dropped"]?.whole {
-                let lines: RecordPhrase = "\(WorkbenchFormat.number(missing)) \(missing == 1 ? "line" : "lines")"
-                // Said by a start that found the record incomplete. Lines after the lost ones are
-                // counted too, whole or not, and so are those the same start then writes again.
-                func lost(_ why: RecordPhrase) -> RecordPhrase {
-                    lines + (missing == 1 ? " was" : " were") + " lost here because part of the record " + why
-                        + ". Ravine wrote again what it still knew."
-                }
-                switch f["cause"]?.stringValue {
-                case "not_on_disk": return lost("never reached the disk")
-                case "changed": return lost("was changed or taken away on the disk")
-                default: return lines + " missing from the record"
-                }
-            }
-            guard let after = f["after"]?.whole else { return nil }
-            return "Lines missing from the record after a source's line \(WorkbenchFormat.number(after))"
-                + why(f["cause"]?.stringValue)
+        case .gap: return missing(f)
         case .diskGap:
             guard line.isLoss else {
                 return "The computer's disk was left with changes in its log; they were written in place at its start"
             }
-            return "Changes on the disk may be missing" + why(f["reason"]?.stringValue)
+            return diskGap(f)
         case .silence:
             guard let after = f["after"]?.whole else { return "A source said nothing for longer than it should" }
             return "A source said nothing after its line \(WorkbenchFormat.number(after)) for longer than it should"

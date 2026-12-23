@@ -343,8 +343,7 @@ struct ComputerWorkspaceView: View {
         }
         .task(id: WorkspaceReload(id: receiptKey, store: store)) {
             guard case .receipt(let span) = scope, let receiptKey, store.connectionState.isLive else { return }
-            await store.loadReceipt(receiptKey)
-            await WorkspaceScoping.loadRecordsOfCut(store: store, computer: computerId, span: span)
+            await WorkspaceScoping.readReceipt(receiptKey, store: store, computer: computerId, span: span)
         }
         .task(id: RecordFollow(
             computer: computerId, isLive: scope.isLive, connected: store.connectionState.isLive,
@@ -516,7 +515,7 @@ final class WorkspaceSpanCache {
         StateStamp(
             isLoading: state?.isLoading == true,
             hasValue: state?.value != nil,
-            errorMessage: state?.error?.userMessage,
+            errorMessage: state?.error?.readMessage,
             unsupportedReason: state?.unsupportedReason)
     }
 
@@ -569,7 +568,7 @@ final class WorkspaceLensCountCache {
         let pair = ReceiptWay(store: store, computer: computerId).compared(scope)
         // Live with no two checkpoints to compare, the Diff lens lists nothing.
         let diffRowCount = pair == nil && scope.isLive
-            ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
+            ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.rows.count }
         let key = Key(
             window: span.window,
             recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
@@ -718,15 +717,18 @@ struct LensKeyMonitor: View {
     }
 }
 
-/// What a one-shot read is keyed on: the thing read, and the connection it is read on.
+/// What a one-shot read is keyed on: the thing read, the connection it is read on, and the person's
+/// asking to try again.
 struct WorkspaceReload<ID: Hashable>: Hashable {
     let id: ID
     let epoch: UInt64
     let isLive: Bool
+    let triesAgain: UInt64
 
     @MainActor
     init(id: ID, store: RavineStore) {
         self.id = id
+        triesAgain = store.triesAgain
         epoch = store.epoch
         isLive = store.connectionState.isLive
     }
@@ -1010,6 +1012,8 @@ struct WorkspaceWindow: Hashable, Sendable {
     let isResolved: Bool
     /// For a receipt that starts on a computer this one was forked from: the lines of each computer on the way, oldest first, which come before this computer's own.
     var ancestors: [ReceiptCut.Segment] = []
+    /// This computer's own lines of a receipt cut from its record.
+    var own: ReceiptCut.Segment?
 
     static let live = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: true)
     static let unresolved = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: false)
@@ -1023,6 +1027,7 @@ struct WorkspaceWindow: Hashable, Sendable {
         guard let own = cut.segments.last else { return nil }
         var window = seq(after: own.afterSeq, through: own.throughSeq)
         window.ancestors = Array(cut.segments.dropLast())
+        window.own = own
         return window
     }
 
@@ -1130,6 +1135,27 @@ enum WorkspaceScoping {
         }
     }
 
+    /// Reads a receipt, and after it the records its lines are in: what the receipt no longer waits for
+    /// is then among the lines held.
+    static func readReceipt(_ key: ReceiptKey, store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
+        await store.readReceiptUntilWhole(key) {
+            await loadRecordsOfCut(store: store, computer: computer, span: span)
+            await readRecordsOfCutOn(store: store, computer: computer, span: span)
+        }
+    }
+
+    /// Reads on the record of each computer whose lines the receipt holds.
+    static func readRecordsOfCutOn(store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
+        var computers = [computer]
+        if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer, store: store) {
+            for segment in cut.segments where !computers.contains(segment.computer) { computers.append(segment.computer) }
+        }
+        for c in computers {
+            guard !Task.isCancelled, store.connectionState.isLive else { return }
+            await store.loadRecords(computer: c)
+        }
+    }
+
     /// `receiptShown`: the receipt strip is on screen and reads the receipt of `scope`.
     static func span(store: RavineStore, computer: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
         let state = store.recordsByComputer[computer]
@@ -1138,11 +1164,10 @@ enum WorkspaceScoping {
         let receiptLines: [RecordLine]
         if window.isLive {
             receiptLines = own
+        } else if let segment = window.own, !window.ancestors.isEmpty {
+            receiptLines = withoutMarks(ReceiptCut.lines(of: window.ancestors + [segment]) { store.recordsByComputer[$0]?.value })
         } else {
-            let above = window.ancestors.flatMap { segment in
-                withoutMarks(sliceSegment(store.recordsByComputer[segment.computer]?.value, segment: segment))
-            }
-            receiptLines = above.isEmpty ? own : (above + own)
+            receiptLines = own
         }
         let feed = store.feed(computer)
         var gaps: Int
@@ -1241,7 +1266,7 @@ enum WorkspaceScoping {
 
     /// What the engine's refusal of a receipt means.
     static func receiptErrorText(_ error: RavineError) -> String {
-        error.userMessage
+        error.readMessage
     }
 
     /// `lines` without the marks Ravine writes to itself (`RecordLine.isMomentMark`).
@@ -1255,19 +1280,13 @@ enum WorkspaceScoping {
         let lines = log.lines
         if window.isLive { return lines }
         guard window.isResolved, !lines.isEmpty else { return [] }
+        if let own = window.own { return Array(log.lines(in: own)) }
         if window.bySeq {
             let lo = window.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
             let hi = window.throughSeq.map { upperBoundSeq(lines, after: $0) } ?? lines.count
             return lo < hi ? Array(lines[lo..<hi]) : []
         }
         return lines.filter(window.contains)
-    }
-
-    private static func sliceSegment(_ log: RecordLog?, segment: ReceiptCut.Segment) -> [RecordLine] {
-        guard let lines = log?.lines, !lines.isEmpty else { return [] }
-        let lo = segment.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
-        let hi = upperBoundSeq(lines, after: segment.throughSeq)
-        return lo < hi ? Array(lines[lo..<hi]) : []
     }
 
     private static func upperBoundSeq(_ lines: [RecordLine], after target: UInt64) -> Int {
@@ -1519,7 +1538,7 @@ struct WorkspaceRecordState: View {
             WorkspaceNotice(symbol: "info.circle", text: reason)
         } else if let error = span.error {
             VStack(spacing: 8) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadRecords(computer: computerId, full: true) }
                 }
@@ -1535,7 +1554,7 @@ struct WorkspaceRecordState: View {
                     if span.isConnected {
                         ActionButton(title: "Try again", role: .secondary, size: .compact) {
                             Task {
-                                if let key = span.receiptKey { await store.loadReceipt(key) }
+                                store.tryAgain()
                                 for computer in span.boundsComputers { await store.loadCheckpoints(computer: computer) }
                             }
                         }

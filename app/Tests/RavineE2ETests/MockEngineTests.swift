@@ -566,7 +566,7 @@ extension RavineE2ETests {
                 }
                 #expect(cut.segments.map(\.computer) == [base, fork])
                 let cutLines = cut.segments.flatMap { segment in
-                    (store.recordsByComputer[segment.computer]?.value?.lines ?? []).filter(segment.contains).map(\.raw)
+                    store.recordsByComputer[segment.computer]?.value.map { $0.lines(in: segment).map(\.raw) } ?? []
                 }
                 let jsonl = try inline(await store.exportReceiptBetween(computer: fork, from: cp0, to: forkCp, format: .jsonl))
                 let jsonlLines = jsonl.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
@@ -599,6 +599,29 @@ extension RavineE2ETests {
                 #expect(after == cut)
                 _ = try await env.checkpoint(fork, label: "fork-later")
                 #expect(store.recordsByComputer[base]?.value != nil, "the dropped base's record was let go")
+                #expect(env.errorToasts.isEmpty)
+            }
+        }
+
+        /// The lines of a helper's sources come to the record late, twice, or after the computer went back:
+        /// the app puts each in the receipt the engine puts it in, whatever two checkpoints it is between.
+        /// What is missing of them is the engine's to say, and is left out of both sides here.
+        /// `RAVINE_TAP_HISTORIES` is how many histories to make, for a longer run.
+        @MainActor @Test func theAppAndTheEnginePutEachLineInTheSameReceipt() async throws {
+            let histories = ProcessInfo.processInfo.environment["RAVINE_TAP_HISTORIES"].flatMap(UInt64.init) ?? 3
+            try await E2EEnvironment.run(.mock) { env in
+                let seeds = Array(1...histories)
+                for start in stride(from: 0, to: seeds.count, by: 10) {
+                    // Each on computers of its own.
+                    let made = seeds[start..<min(start + 10, seeds.count)].map { seed in
+                        Task {
+                            var history = TapHistory(seed: seed, env: env)
+                            try await history.run(steps: 22)
+                            try await history.compare()
+                        }
+                    }
+                    for history in made { try await history.value }
+                }
                 #expect(env.errorToasts.isEmpty)
             }
         }
@@ -989,7 +1012,7 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult {
         try inner.checkpointsFork(computer: computer, checkpoint: checkpoint, name: name)
     }
-    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] {
+    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff {
         try inner.checkpointsDiff(computer: computer, from: from, to: to)
     }
     func linksListPending() throws(RavineError) -> [LinkRow] { try inner.linksListPending() }
@@ -1013,7 +1036,7 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     }
     func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try inner.recordHead(computer: computer) }
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try inner.recordVerify(computer: computer) }
-    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
+    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage {
         try inner.recordOpinions(computer: computer, limit: limit, afterLine: afterLine)
     }
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] {
@@ -1085,5 +1108,237 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
     case .success(.written(let at)): #expect(at == path)
     case .success(.inlineText): throw E2EFailure("the export was handed back, not written to \(path)")
     case .failure(let f): throw E2EFailure("the export to \(path) failed: \(f)")
+    }
+}
+
+/// A computer whose acts, checkpoints, restores and helpers are made at random, and at times a fork of
+/// it. Its helpers' sources send their lines as the real ones do (`managed_record.zig`): a mark before
+/// the first line after each checkpoint, each line with the newest checkpoint the disk held, some of it
+/// late, and again when the recorder may not have taken it. Each source by itself.
+@MainActor private struct TapHistory {
+    private enum Line {
+        case moment(UInt64)
+        case change(UInt64, String)
+    }
+
+    private nonisolated static let sources = ["boundary", "disk_tap", "kernel_ring", "program_account"]
+
+    private struct Source {
+        /// A count is open; the lines it may not have sent, and those the recorder may not have
+        /// acknowledged among those it did.
+        var isOpen = false
+        var waiting: [Line] = []
+        var sent: [Line] = []
+    }
+
+    private struct Machine {
+        let id: UInt64
+        /// The newest checkpoint its disk holds.
+        var newest: UInt64
+        var process = 0
+        var sources = Array(repeating: Source(), count: TapHistory.sources.count)
+        var runs = false
+        /// The checkpoints taken on it.
+        var taken: [UInt64] = []
+    }
+
+    private var random: SeededNumbers
+    private let env: E2EEnvironment
+    private let seed: UInt64
+    private var machines: [Machine] = []
+    private var processes = 0
+    private var files = 0
+    private var labels = 0
+
+    init(seed: UInt64, env: E2EEnvironment) {
+        random = .init(state: seed &* 0x9E37_79B9)
+        self.seed = seed
+        self.env = env
+    }
+
+    private mutating func below(_ n: Int) -> Int { Int.random(in: 0..<n, using: &random) }
+
+    mutating func run(steps: Int) async throws {
+        machines = [Machine(id: try await env.setUp("tap-\(seed)"), newest: 0)]
+        for _ in 0..<steps {
+            let at = below(machines.count)
+            switch below(16) {
+            case 0...4: for _ in 0...below(3) { change(at) }
+            case 5...7: for _ in 0..<2 { try send(at, below(4), below(6)) }
+            case 8...10: try await checkpoint(at)
+            case 11: try await power(at)
+            case 12: try lose(at, below(4))
+            case 13, 14: try await restore(at)
+            default: if machines.count == 1, !machines[at].taken.isEmpty { try await fork(at) }
+            }
+            if !machines[at].runs, below(2) == 0 { try await power(at) }
+        }
+        for at in machines.indices { for source in Self.sources.indices { try send(at, source, .max) } }
+    }
+
+    private mutating func change(_ at: Int) {
+        guard machines[at].runs else { return }
+        files += 1
+        machines[at].sources[below(4)].waiting.append(.change(machines[at].newest, "/f\(files)"))
+    }
+
+    /// The recorder takes the next `most` lines of a source, once a count is open.
+    private mutating func send(_ at: Int, _ source: Int, _ most: Int) throws {
+        guard machines[at].process > 0, !machines[at].sources[source].waiting.isEmpty, most > 0 else { return }
+        let tap = "tap \(machines[at].id) \(Self.sources[source])"
+        if !machines[at].sources[source].isOpen {
+            try tell("\(tap) open \(machines[at].process)")
+            machines[at].sources[source].isOpen = true
+        }
+        for line in machines[at].sources[source].waiting.prefix(most) {
+            switch line {
+            case .moment(let since): try tell("\(tap) moment \(since)")
+            case .change(let since, let path): try tell("\(tap) line \(since) \(path)")
+            }
+            machines[at].sources[source].sent.append(line)
+        }
+        machines[at].sources[source].waiting.removeFirst(min(most, machines[at].sources[source].waiting.count))
+    }
+
+    private func tell(_ line: String) throws {
+        let answer = try env.command(line)
+        guard answer == "ok" else { throw E2EFailure("\(line): \(answer)") }
+    }
+
+    private mutating func moment(_ at: Int, _ id: UInt64) {
+        machines[at].newest = id
+        machines[at].taken.append(id)
+        guard machines[at].runs else { return }
+        for source in Self.sources.indices { machines[at].sources[source].waiting.append(.moment(id)) }
+    }
+
+    private mutating func checkpoint(_ at: Int) async throws {
+        labels += 1
+        let id = try await env.checkpoint(machines[at].id, label: "s\(seed)-\(labels)")
+        moment(at, id)
+    }
+
+    /// A helper starts, and says first where the disk is; or it is gone, with what it had not sent.
+    private mutating func power(_ at: Int) async throws {
+        let id = machines[at].id
+        let runs = !machines[at].runs
+        try await env.act(runs ? .start(computer: id) : .stop(computer: id), "power") { env.computer(id)?.state == (runs ? .running : .stopped) }
+        machines[at].runs = runs
+        runs ? helper(at) : gone(at)
+    }
+
+    private mutating func helper(_ at: Int) {
+        processes += 1
+        machines[at].process = processes
+        machines[at].sources = Array(repeating: Source(waiting: [.moment(machines[at].newest)]), count: Self.sources.count)
+    }
+
+    private mutating func gone(_ at: Int) {
+        machines[at].process = 0
+        machines[at].sources = Array(repeating: Source(), count: Self.sources.count)
+    }
+
+    /// The link is cut: the count ends, and the lines not acknowledged come again in another.
+    private mutating func lose(_ at: Int, _ source: Int) throws {
+        guard machines[at].sources[source].isOpen else { return }
+        try tell("tap \(machines[at].id) \(Self.sources[source]) lost")
+        machines[at].sources[source].isOpen = false
+        let again = machines[at].sources[source].sent.suffix(below(4))
+        machines[at].sources[source].waiting.insert(contentsOf: again, at: 0)
+        machines[at].sources[source].sent.removeLast(again.count)
+    }
+
+    /// The disk is saved as the helper runs, then goes back; the helper writes on until it is stopped.
+    private mutating func restore(_ at: Int) async throws {
+        guard let target = machines[at].taken.randomElement(using: &random), env.computer(machines[at].id)?.op == nil else { return }
+        let id = machines[at].id
+        try await env.act(.restoreCheckpoint(computer: id, checkpoint: target), "restore") {
+            env.computer(id)?.lastCheckpoint == target && env.computer(id)?.op == nil
+        }
+        #expect(await env.store.loadCheckpoints(computer: id))
+        guard let saved = env.store.checkpointsByComputer[id]?.value?.map(\.id).max(), saved > (machines[at].taken.max() ?? 0) else {
+            throw E2EFailure("the restore took no save")
+        }
+        moment(at, saved)
+        guard machines[at].runs else { return }
+        for _ in 0..<below(5) { change(at) }
+        for source in Self.sources.indices { try send(at, source, below(6)) }
+        helper(at)
+    }
+
+    private mutating func fork(_ at: Int) async throws {
+        guard let from = machines[at].taken.randomElement(using: &random) else { return }
+        let name = "tap-\(seed)-fork"
+        try await env.act(.fork(computer: machines[at].id, checkpoint: from, name: name), "fork") {
+            env.computer(named: name)?.state == .stopped
+        }
+        machines.append(Machine(id: try #require(env.computer(named: name)).id, newest: from))
+    }
+
+    /// Holds the app's cut to the engine's export, between every two checkpoints.
+    mutating func compare() async throws {
+        let store = env.store
+        for machine in machines { #expect(await store.loadRecords(computer: machine.id, full: true)) }
+        let starts = machines.flatMap(\.taken).map(Optional.some) + [nil]
+        try env.withOwnClient { client in
+            for machine in machines {
+                for to in machine.taken {
+                    for from in starts where from.map({ $0 < to }) ?? true {
+                        guard let wrong = try difference(client, machine.id, from, to) else { continue }
+                        Issue.record("history \(seed), computer \(machine.id) from #\(from ?? 0) to #\(to): \(wrong)")
+                        return
+                    }
+                }
+            }
+        }
+        // The computers of a history make room for the next.
+        for at in machines.indices.reversed() {
+            if machines[at].runs { try await power(at) }
+            let machine = machines[at]
+            try await env.act(.drop(computer: machine.id), "drop") { env.computer(machine.id) == nil }
+        }
+    }
+
+    /// What one side puts in the receipt and the other does not; nil when they agree.
+    private func difference(_ client: LiveRavineClient, _ computer: UInt64, _ from: UInt64?, _ to: UInt64) throws -> String? {
+        let store = env.store
+        let span = from.map { ReceiptSpan(from: $0, to: to) } ?? ReceiptSpan(endingAt: to)
+        let mine: [String]? = if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer, store: store) {
+            cut.segments.flatMap { segment in
+                store.recordsByComputer[segment.computer]?.value.map { $0.lines(in: segment).map(\.raw) } ?? []
+            }
+        } else { nil }
+        let its: [String]?
+        do {
+            let output: ExportOutput = if let from {
+                try client.receiptsExportBetween(
+                    computer: computer, from: from, to: to, format: .jsonl, includeRecord: true, includeDiffs: true, destPath: nil)
+            } else {
+                try client.receiptsExport(receipt: to, format: .jsonl, includeRecord: true, includeDiffs: true, destPath: nil)
+            }
+            guard case .inlineText(let text) = output else { throw E2EFailure("the engine wrote the export") }
+            its = text.split(separator: "\n").dropFirst().dropLast().map(String.init)
+        } catch RavineError.failed(.unknownCheckpoint, _) {
+            its = nil
+        }
+        guard let mine, let its else { return mine == nil && its == nil ? nil : "only \(mine == nil ? "the engine" : "the app") cuts it" }
+        func placed(_ lines: [String]) -> Set<String> {
+            Set(lines.filter { !$0.contains(#""kind":"gap""#) && !$0.contains(#""control":"checkpoint_moment""#) })
+        }
+        let more = placed(mine).subtracting(placed(its)).sorted(), less = placed(its).subtracting(placed(mine)).sorted()
+        return more.isEmpty && less.isEmpty ? nil : "the app alone has \(more), the engine alone \(less)"
+    }
+}
+
+/// The same numbers on each run (SplitMix64).
+private struct SeededNumbers: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
 }
