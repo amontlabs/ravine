@@ -495,6 +495,12 @@ import Testing
         #expect(try #require(Self.conversations([asked]).first).requests.map(\.modelAsked) == ["gemini-4"])
     }
 
+    /// A source's last number says what is missing of it, not that nothing is.
+    @Test func aSourceThatEndedIsNotSaidToBeWhole() {
+        #expect(Self.words("mark", ["mark": "count_end", "count": ["id": 7, "n": 12_400]], outside: "recorder")
+            == "A source ended, after its line \(WorkbenchFormat.number(12_400))")
+    }
+
     @Test func aLookupSaysOnlyWhatHappened() {
         func lookup(_ name: String, _ answer: String) -> String {
             Self.words("lookup", ["name": name, "type": 0, "answer": answer], outside: "boundary")

@@ -307,7 +307,7 @@ enum RecordLineWords {
                 return "The \(plain(name)) began to report"
             case "count_end":
                 guard let last = count["n"]?.whole else { return nil }
-                return "A source ended whole, after its line \(WorkbenchFormat.number(last))"
+                return "A source ended, after its line \(WorkbenchFormat.number(last))"
             default: return nil
             }
         case .caller:
