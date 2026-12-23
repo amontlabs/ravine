@@ -98,8 +98,8 @@ pub const Limits = struct {
 pub const GapReason = enum {
     /// The journal's superblock or the journal inode cannot be read, or nothing of the filesystem: nothing
     /// is followed. Or the journal or the filesystem's tables were moved, by `Gap.block`: nothing is until
-    /// the next start. Or nobody followed the log a start found, in the journal from `Gap.block` on
-    /// (`journal_place.zig`).
+    /// the next start. Or nobody followed the log a start found, in the journal from `Gap.block` on, or
+    /// whether anybody did could not be read or kept (`journal_place.zig`).
     journal,
     /// A transaction the reader refuses (a checksum, a block type, a count), or one whose blocks
     /// never all came.
@@ -985,7 +985,8 @@ pub const Observer = struct {
         const k = keeper orelse return;
         self.keeper = k;
         var buf: journal_place.Text = .{};
-        const followed = switch (k.last(&buf)) {
+        const said = k.last(&buf);
+        const followed = if (said) |l| switch (l) {
             .none => true,
             .nobody => blk: {
                 self.kept = false;
@@ -997,21 +998,22 @@ pub const Observer = struct {
                 self.kept = true;
                 break :blk true;
             },
-        };
-        if (!followed and self.tail.pos != 0) {
-            self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
-            self.unfollowed = self.tail;
-        }
-        self.keepPlace();
+        } else false;
+        const found = self.tail.pos != 0;
+        if (!followed and found) self.unfollowed = self.tail;
+        const doubt = said == null or (!followed and found);
+        if (doubt) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
+        if (!self.keepPlace() and !doubt) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
     }
 
     /// Keeps for the next start whether this run follows the log, once that is not what the file says.
-    fn keepPlace(self: *Observer) void {
-        const k = self.keeper orelse return;
+    /// False when it could not be written.
+    fn keepPlace(self: *Observer) bool {
+        const k = self.keeper orelse return true;
         const here = if (self.elsewhere == null and self.unfollowed == null) self.journalPlace() else null;
-        if (self.kept == (here != null)) return;
+        if (self.kept == (here != null)) return true;
         self.kept = here != null;
-        k.keep(if (here) |*runs| runs else null);
+        return k.keep(if (here) |*runs| runs else null);
     }
 
     /// A call of the write hook begins: all that is written until `endCall` has one budget.
@@ -1247,7 +1249,7 @@ pub const Observer = struct {
         self.elsewhere = b;
         self.gap(.{ .reason = .journal, .block = b });
         self.lose();
-        self.keepPlace();
+        if (!self.keepPlace()) self.gap(.{ .reason = .journal, .block = b });
     }
 
     // --- The log.
@@ -1628,7 +1630,7 @@ pub const Observer = struct {
         const x: Place = .{ .pos = s.start, .seq = s.sequence };
         if (self.unfollowed) |found| if (!x.eql(found)) {
             self.unfollowed = null;
-            self.keepPlace();
+            if (!self.keepPlace()) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
         };
         switch (self.following) {
             .off => return,
@@ -7550,6 +7552,60 @@ test "a journal nobody could read for a run: the log the next start finds in its
         defer obs.deinit();
         try testing.expectEqual(@as(usize, if (run == 0) 0 else 1), r.gapsOf(.journal));
     }
+}
+
+test "a place that cannot be read, or kept, is a gap at that start, and the next goes by what it finds" {
+    const jb = image.journal_block;
+    for ([_]enum { unread, first, later, moved }{ .unread, .first, .later, .moved }) |what| for ([_]bool{ false, true }) |waits| {
+        errdefer std.debug.print("{t}, a log waits: {}\n", .{ what, waits });
+        const r = try movableRig();
+        defer r.deinit();
+        const s = &r.folder;
+        if (waits) {
+            var j: image.Journal = .{};
+            try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+        }
+        switch (what) {
+            .unread => {
+                try s.writeDurable("journal.place", "7+16\n");
+                s.unreadable = .{ .name = "journal.place", .off = 0, .len = 1 };
+            },
+            .first => s.fault = .{ .at = 1, .op = .rename, .effect = .no_space },
+            .later => {
+                try s.writeDurable("journal.place", "40+16\n");
+                s.fault = .{ .at = 1, .op = .rename, .effect = .no_space };
+            },
+            .moved => {},
+        }
+        {
+            var obs = try r.next();
+            defer obs.deinit();
+            try testing.expectEqual(@as(usize, if (what == .moved) 0 else 1), r.gapsOf(.journal));
+            try r.readNames(&obs);
+            if (what == .moved) {
+                // One gap for the move, and one that says that the next start may not know of it.
+                s.fault = .{ .at = s.op_calls[@backingInt(io.Op.rename)] + 1, .op = .rename, .effect = .no_space };
+                r.disk[1024 + 0xE0] = 12;
+                r.land(&obs, 0);
+                try testing.expectEqual(@as(usize, 2), r.gapsOf(.journal));
+                continue;
+            }
+            // The kernel is done with the log it found, and leaves one of its own.
+            r.write(&obs, jb, &logFrom(r, jb, 2, 0));
+            r.sync();
+            var j: image.Journal = .{ .seq = 2 };
+            try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+        }
+        // A disk that failed once does not go on failing.
+        s.unreadable = null;
+        s.restart();
+        var again = try r.next();
+        defer again.deinit();
+        // What could not be written stands where the run had no more to write.
+        const stale = what == .later and !waits;
+        try testing.expectEqual(@as(usize, if (stale) 1 else 0), r.gapsOf(.journal));
+    };
 }
 
 test "the place kept is the journal's runs in the order of its log" {

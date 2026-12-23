@@ -551,7 +551,8 @@ pub const Runner = struct {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
             onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
-            place.keep(null);
+            // What cannot be kept is one with the gap just said.
+            _ = place.keep(null);
             if (r.link) |l| l.diskUnread();
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };

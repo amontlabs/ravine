@@ -22,6 +22,9 @@
 //! 4. A run whose observer does not start, or cannot read the journal, writes `nobody` before the guest runs.
 //!
 //! So a move is said by the run that sees it and by the next start that finds a log, and by none after it.
+//!
+//! A file that cannot be read says nothing of any log: the start says the gap whatever log it finds. One
+//! that cannot be written is a gap too, as the next start may believe what it said before.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
@@ -95,17 +98,22 @@ pub const Keeper = struct {
     /// Hears why the file could not be read, or written.
     failed: *const fn (*anyopaque, what: []const u8, err: Error) void,
 
-    /// What the file says, its runs in `text`.
-    pub fn last(k: *const Keeper, text: *Text) Last {
+    /// What the file says, its runs in `text`; null when it cannot be read.
+    pub fn last(k: *const Keeper, text: *Text) ?Last {
         return read(k.s, text) catch |err| {
             k.failed(k.ctx, "read", err);
-            return .none;
+            return null;
         };
     }
 
     /// Writes that the log of the journal of these runs is followed, or with null that nobody follows one.
-    pub fn keep(k: *const Keeper, runs: ?*const Text) void {
-        k.write(runs) catch |err| k.failed(k.ctx, "written", err);
+    /// False when it could not.
+    pub fn keep(k: *const Keeper, runs: ?*const Text) bool {
+        k.write(runs) catch |err| {
+            k.failed(k.ctx, "written", err);
+            return false;
+        };
+        return true;
     }
 
     fn write(k: *const Keeper, runs: ?*const Text) Error!void {
