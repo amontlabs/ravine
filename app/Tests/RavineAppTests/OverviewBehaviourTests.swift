@@ -308,6 +308,42 @@ import Testing
         await h.stop()
     }
 
+    /// The question a row asked before a restore is answered once the restore is done: it does not come back
+    /// when the row can offer the restore again.
+    @MainActor
+    @Test func aRestoreThatIsDoneIsNotAskedAgain() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        h.engine.autoFinish = true
+        for _ in 0..<2 { await h.store.submitAnswered(.createCheckpoint(computer: c)) }
+        try await h.converge("two checkpoints")
+        _ = await h.store.loadCheckpoints(computer: c)
+        let first = try #require(h.store.checkpointsByComputer[c]?.value?.map(\.id).min())
+        let hosted = HostedView(OverviewContainerView(store: h.store, onOpenNewComputer: {}), width: 1_100, height: 760)
+        await hosted.settle { hosted.reads("Restore #\(first)…") }
+        let question = "Restore web to #\(first)?"
+        #expect(hosted.press("Restore #\(first)…"))
+        await hosted.settle { hosted.reads(question) }
+        #expect(hosted.reads(question))
+        h.engine.autoFinish = false
+        #expect(hosted.press("Restore"))
+        try await h.eventually("the restore runs") { h.store.projection?.computer(c)?.op != nil }
+        await hosted.settle { !hosted.reads(question) }
+        #expect(!hosted.reads(question), "the row offers none while it runs")
+        h.engine.finishAll()
+        try await h.converge("restored")
+        await hosted.settle(for: 6)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.createCheckpoint(computer: c))
+        try await h.converge("another checkpoint")
+        await hosted.settle { hosted.reads("Restore #\(first)…") }
+        #expect(hosted.reads("Restore #\(first)…"), "the row can offer it again")
+        #expect(!hosted.reads(question))
+        hosted.close()
+        await h.stop()
+    }
+
     // MARK: The way
 
     /// The Mac's clock went back between #1 and #2: #1 is still on the way to #2.
