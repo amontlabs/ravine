@@ -59,7 +59,7 @@ public enum UserAction: Sendable {
     case revokeService(computer: UInt64, port: UInt16)
     /// Adds a rule of a service: `rule.service` is its port, and it names no host.
     case addServiceRule(computer: UInt64, rule: Rule)
-    /// Removes a rule of a service by its id.
+    /// Removes a rule by its id: one of a service, or one that decides a host.
     case removeServiceRule(computer: UInt64, id: String)
 
     /// Which action it is, without any value it carries.
@@ -118,7 +118,7 @@ public enum UserAction: Sendable {
 
     public var ghostIntent: GhostIntent? { ghostIntent(closingGuestPort: nil) }
 
-    func ghostIntent(closingGuestPort: UInt16?) -> GhostIntent? {
+    func ghostIntent(closingGuestPort: UInt16?, revokedHost: String? = nil) -> GhostIntent? {
         switch self {
         case .setNetworkMode(_, let mode): .setNetworkMode(mode)
         case .allowHost(_, let host): .allowHost(host)
@@ -142,7 +142,7 @@ public enum UserAction: Sendable {
         case .grantService(_, let port, let name): .grantService(port: port, name: name)
         case .revokeService(_, let port): .revokeService(port: port)
         case .addServiceRule(_, let rule): .addServiceRule(rule)
-        case .removeServiceRule(_, let id): .removeServiceRule(id: id)
+        case .removeServiceRule(_, let id): .removeServiceRule(id: id, host: revokedHost)
         case .start, .stop, .pause, .resume, .drop: .lifecycle(kind)
         case .approveLink, .denyLink, .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension,
              .disableExtension, .removeExtension, .importFiles: nil
@@ -366,7 +366,7 @@ extension UserAction.Kind {
         case .grantService: "Grant service"
         case .revokeService: "Revoke service"
         case .addServiceRule: "Add service rule"
-        case .removeServiceRule: "Remove service rule"
+        case .removeServiceRule: "Remove rule"
         }
     }
 
@@ -409,7 +409,7 @@ extension UserAction.Kind {
         case .grantService: "Granting service"
         case .revokeService: "Revoking service"
         case .addServiceRule: "Adding service rule"
-        case .removeServiceRule: "Removing service rule"
+        case .removeServiceRule: "Removing rule"
         }
     }
 }

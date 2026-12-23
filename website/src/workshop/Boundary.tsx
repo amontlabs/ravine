@@ -2,6 +2,7 @@ import { Component } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
 import { buildPlan, featureBadge } from './plan';
 import type { BuildData, Row } from './plan';
+import { CodeName } from './RichText';
 
 /** If the Workshop fails to render, the plan stays readable from the data built into the page. */
 export class Boundary extends Component<{ data: BuildData; children: ReactNode }, { failed: boolean }> {
@@ -32,7 +33,7 @@ function PlainList({ rows }: { rows: Row[] }) {
     <ul>
       {rows.map((row) => (
         <li key={row.key}>
-          {row.name} <small>({row.of === 'decision' ? 'decision' : 'feature'}, {plainState(row)})</small>
+          <CodeName text={row.name} /> <small>({row.of === 'decision' ? 'decision' : 'feature'}, {plainState(row)})</small>
         </li>
       ))}
     </ul>

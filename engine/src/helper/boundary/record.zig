@@ -223,6 +223,11 @@ pub const Record = struct {
         return r.line(true, fmt, args);
     }
 
+    /// Says that a line is missing, for `why`: nobody read what it would have told.
+    pub fn missed(r: *Record, comptime why: []const u8) void {
+        _ = r.emit(wallMs(), .{ .gap = .{ .why = why, .bytes = 0 } }, false);
+    }
+
     fn line(r: *Record, must: bool, comptime fmt: []const u8, args: anytype) bool {
         const ms = wallMs();
         var buf: [8192]u8 = undefined;

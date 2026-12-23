@@ -109,6 +109,8 @@ pub const Stress = enum {
     /// A checkpoint was taken of a computer that had gone back to an older one: its parent is
     /// the one restored.
     checkpoint_after_restore,
+    /// A drop went on without the checkpoint it takes first, which could not be taken.
+    drop_without_its_checkpoint,
     /// A fork's first checkpoint: its parent is the one the fork was made from.
     fork_first_checkpoint,
     /// A setup's copy-in went on, through its start, to its import.
@@ -337,6 +339,7 @@ pub const Coverage = struct {
                             .gave_up => .gave_up,
                         };
                         cov.works.getPtr(std.meta.activeTag(op.work)).getPtr(outcome).* += 1;
+                        if (laws.unsavedDrop(op, d.outcome) != null) cov.met(.drop_without_its_checkpoint);
                         break :blk op;
                     }
                 }
@@ -709,7 +712,7 @@ test "a bucket no history can meet is not tracked" {
     meetAll(&cov);
     // A failure the core never refuses a call with, and a cell the core never reads.
     cov.refused.getPtr(.engine_unreachable).* = 0;
-    cov.failed.getPtr(.table_full).* = 0;
+    cov.failed.getPtr(.unknown_link).* = 0;
     cov.cells.getPtr(.start).getPtr(.forked).getPtr(.setting_up).getPtr(.refused).* = 0;
     cov.cells.getPtr(.start).getPtr(.forked).getPtr(.stopped).getPtr(.refused).* = 0;
     try testing.expectEqual(@as(usize, 0), cov.holes().count);

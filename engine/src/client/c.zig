@@ -201,6 +201,21 @@ fn clientOptions() client_mod.Options {
     return opts;
 }
 
+/// How long a handle tries to reach another machine again after its connection dropped. Each try is
+/// an ssh session, which takes as long as the machine takes to answer or not to: as many as for an
+/// engine of this machine would keep a call waiting for minutes on a server that is gone.
+const remote_reconnect_ms = 30_000;
+
+/// How the client and the follower of a handle to the engine at `where` connect.
+fn optionsAt(where: *const Where) client_mod.Options {
+    var opts = clientOptions();
+    switch (where.*) {
+        .local => {},
+        .ssh => opts.reconnect_ms = remote_reconnect_ms,
+    }
+    return opts;
+}
+
 /// How many calls hold the handle `h` now, for tests: 0 for a handle the table does not hold.
 pub fn callsIn(h: RavineClient) u32 {
     g.mutex.lock();
@@ -676,7 +691,7 @@ pub export fn ravine_client_open_ssh_at(ssh_target: RavineStr, remote_data_dir: 
 /// Connects to the engine at `where`, whose texts it takes, and hands out its handle in `o`.
 /// Tracked in `g.draining` by `beginOpen`/`finishOpen` so `ravine_client_deinit` waits for it.
 fn openAt(ctx: OpenCtx, where: Where, o: *RavineClient) RavineStatus {
-    const client = Client.openAt(ctx.gpa, where.target(), clientOptions()) catch |err| {
+    const client = Client.openAt(ctx.gpa, where.target(), optionsAt(&where)) catch |err| {
         where.free(ctx.gpa);
         return fromError(err);
     };
@@ -1048,7 +1063,7 @@ fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *
         if (e.follower) |f| return .{ .f = f, .made = false };
     }
     if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
-    const f = try Follower.createAt(g.gpa, e.where.target(), clientOptions());
+    const f = try Follower.createAt(g.gpa, e.where.target(), optionsAt(&e.where));
     // Listed in the entry before it connects, and until it connected: a close from here on
     // cancels it, and the connection ends at once.
     var node: Connecting = .{ .f = f };
@@ -1143,17 +1158,9 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     // the reads. Under `wait_mutex`, the follower is this call's alone.
     if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
     const got = followerOf(e) catch |err| return fromError(err);
-    if (!got.made) {
-        if (got.f.waitFd()) |wfd| {
-            // What the wait found is read below by the follower's own poll, which finds a
-            // connection that cannot be waited on broken and starts again from the whole state.
-            _ = io.socket.pollReadable(wfd, timeout_ms) catch |err| switch (err) {
-                error.PollFailed => false,
-                // Refused above: nothing is waited for.
-                error.InvalidTimeout => false,
-            };
-        }
-    }
+    // What the wait found is read below by the follower's own poll, which finds a connection that is
+    // broken, or was given up, and starts again from the whole state.
+    if (!got.made) got.f.wait(timeout_ms);
 
     // A close on another thread woke the wait: the call ends with it.
     if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
@@ -2692,6 +2699,8 @@ pub export fn ravine_server_check(ssh_target: RavineStr, remote_data_dir: Ravine
         .tells_running_engine = res.tells_running_engine,
         .engine_unknown = res.engine_unknown,
         .serves_data_dir = res.serves_data_dir,
+        .kept_data_dir = res.kept_data_dir,
+        .left_data_dir = res.left_data_dir,
         .relation = if (res.relation) |relation| @tagName(relation) else null,
         .cut_install = res.cut_install,
         .install_paths = .{
@@ -2740,6 +2749,7 @@ pub export fn ravine_server_install(ssh_target: RavineStr, remote_data_dir: Ravi
         .outcome = serverOutcomeStr(res.outcome),
         .remote_ravine_path = res.remote_ravine_path,
         .remote_data_dir = res.remote_data_dir,
+        .kept_data_dir = res.kept_data_dir,
         .failed_file = res.failed_file,
         .journal_command = res.journal_command,
         .detail = res.detail,

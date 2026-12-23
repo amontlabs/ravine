@@ -56,6 +56,9 @@ comptime {
 const Scratch = [scratch_size]u8;
 /// The longest path of a helper's socket: what a Unix socket takes on macOS.
 pub const socket_path_max = socket.helper_path_max;
+/// The callback ports of sign-ins a helper holds at once: as many as the engine opens of one computer
+/// (`drivers/helper.zig` holds the two together).
+pub const sign_in_ports_max = 8;
 /// The longest link a `open_port` names, and the longest directory a `fork` names.
 pub const text_max = 4096;
 
@@ -65,6 +68,64 @@ pub const text_max = 4096;
 pub fn socketPath(buf: *[socket.path_len_max + 1]u8, data_dir: []const u8, computer: u64) error{ PathTooLong, BadPath }![:0]const u8 {
     return socket.helperSocketPath(buf, data_dir, computer);
 }
+
+/// The sockets a computer's helper and libkrun open for the guest and for gvproxy, each beside the
+/// control socket: `{data_dir}/h/<hex16>-<name>`. No name is longer than `.sock`, so where the control
+/// socket has room these have too. In the computer's own folder, whose path is longer, a Unix socket
+/// has no room under the home of many an account.
+pub const Socket = enum {
+    ssh,
+    signin,
+    callback,
+    ports,
+    ca,
+    env,
+    services,
+    services_list,
+    handoff,
+
+    pub fn name(s: Socket) []const u8 {
+        return switch (s) {
+            .ssh => "ssh",
+            .signin => "sign",
+            .callback => "call",
+            .ports => "port",
+            .ca => "ca",
+            .env => "env",
+            .services => "serv",
+            .services_list => "list",
+            .handoff => "hand",
+        };
+    }
+};
+comptime {
+    for (std.enums.values(Socket)) |s| {
+        if (1 + s.name().len > ".sock".len) @compileError("a socket's name is longer than the control socket's");
+    }
+}
+
+/// Where the sockets of one computer are.
+pub const Sockets = struct {
+    data_dir: []const u8,
+    computer: u64,
+
+    pub fn path(s: Sockets, buf: *[socket.path_len_max + 1]u8, which: Socket) error{ PathTooLong, BadPath }![:0]const u8 {
+        const main = try socketPath(buf, s.data_dir, s.computer);
+        const at = main.len - ".sock".len;
+        const end = std.fmt.bufPrintSentinel(buf[at..], "-{s}", .{which.name()}, 0) catch |err| switch (err) {
+            error.NoSpaceLeft => return error.PathTooLong,
+        };
+        return buf[0 .. at + end.len :0];
+    }
+
+    /// Removes the socket files left of a computer whose helper ended, the control socket too.
+    pub fn remove(s: Sockets) error{WriteFailed}!void {
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        // With no room for a path, none was made.
+        try sys.unlink(socketPath(&buf, s.data_dir, s.computer) catch return);
+        for (std.enums.values(Socket)) |which| try sys.unlink(s.path(&buf, which) catch return);
+    }
+};
 
 /// The longest rule as a frame carries it, each tab written `\t`, with its quotes and a comma:
 /// a tool rule's eight texts at their longest, or a service rule's at its longest, which names
@@ -411,8 +472,8 @@ pub const Reply = union(enum) {
     /// reconnects.
     held: Held,
     /// The yes of ask line `line` was spent: written durably before its request went on, or
-    /// used up by a deny.
-    yes_spent: struct { fingerprint: []const u8, line: u32 },
+    /// used up by a deny. `n` is as `link_requested`'s.
+    yes_spent: struct { fingerprint: []const u8, line: u32, n: u64 = 0 },
     /// A held request ended without going on: `how` says why (`limit`, `closed`, `stopped`,
     /// `rule`, `you`, `other_copy`). Its ask line stays open. `n` is as `link_requested`'s.
     hold_ended: struct { fingerprint: []const u8, how: []const u8, n: u64 = 0 },
@@ -429,8 +490,8 @@ pub const Reply = union(enum) {
     pub fn numbered(r: Reply, n: u64) Reply {
         var out = r;
         switch (out) {
-            inline .link_requested, .hold_ended => |*e| e.n = n,
-            .ok, .err, .status, .port_finished, .paused_by_fault, .held, .yes_spent, .listeners, .preview_opened => {},
+            inline .link_requested, .held, .yes_spent, .hold_ended => |*e| e.n = n,
+            .ok, .err, .status, .port_finished, .paused_by_fault, .listeners, .preview_opened => {},
         }
         return out;
     }
@@ -457,6 +518,8 @@ pub const Held = struct {
     /// The port of the service of your Mac a held call goes to; 0 for a request on the network.
     /// A held call to a service names no host.
     service: u16 = 0,
+    /// As `link_requested`'s.
+    n: u64 = 0,
 };
 
 /// What serves a helper's commands.
@@ -1047,6 +1110,17 @@ test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot 
     try testing.expectEqual(@as(usize, 103), (try socketPath(&buf, dir[0..79], std.math.maxInt(u64))).len);
     try testing.expectError(error.PathTooLong, socketPath(&buf, &dir, 1));
     try testing.expect(socket.path_len_max >= socket_path_max);
+    // The computer's other sockets have room wherever that one has.
+    const longest: [79]u8 = @splat('d');
+    const others: Sockets = .{ .data_dir = &longest, .computer = std.math.maxInt(u64) };
+    for (std.enums.values(Socket)) |which| {
+        const at = try others.path(&buf, which);
+        try testing.expect(at.len <= socket_path_max);
+        try testing.expect(std.mem.endsWith(u8, at, which.name()));
+    }
+    try testing.expectEqualStrings("/data/h/00000000c0ffee01-list", try (Sockets{ .data_dir = "/data", .computer = 0xc0ffee01 }).path(&buf, .services_list));
+    const too_long: [80]u8 = @splat('d');
+    try testing.expectError(error.PathTooLong, (Sockets{ .data_dir = &too_long, .computer = 1 }).path(&buf, .ca));
 }
 
 test "a status names a fault only when there is one, and is today's line when there is none" {

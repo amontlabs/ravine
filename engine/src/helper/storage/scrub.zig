@@ -709,6 +709,39 @@ test "the scrub empties the blocks of files on the orphan list" {
     try testing.expect(std.mem.indexOf(u8, out, "orphansecret") == null);
 }
 
+/// A file of 9 blocks that starts with `head`: it wrote its first, and was given the others by
+/// `fallocate` and never wrote them, one of which held an earlier login file.
+fn neverWritten(head: []const u8) !void {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    image.writeInodeExtents(d, 26, 0x8180, 9 * block_size, 1, &.{ .{ 50, 1 }, .{ 51, 32768 + 8 } }, 1);
+    image.setInodeUsed(d, 26, true);
+    for (50..59) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "system.journal", 1);
+    @memcpy(d[50 * block_size ..][0..head.len], head);
+    @memcpy(d[53 * block_size ..][0..21], "{\"r\":\"earliersecret\"}");
+    // One in a free block goes with the punch of free blocks.
+    @memcpy(d[60 * block_size ..][0..17], "{\"r\":\"freesecret\"");
+    const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
+    try testing.expect(std.mem.indexOf(u8, out, "freesecret") == null);
+    try testing.expectEqualStrings(head, out[50 * block_size ..][0..head.len]);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, out, "earliersecret"));
+}
+
+test "what a block held before a file was given it goes, when the file never wrote it" {
+    try neverWritten("LPKSHHRH-is a log");
+}
+
+test "what a block held before a database was given it goes, when the database never wrote it" {
+    var head: [100]u8 = @splat(0);
+    @memcpy(head[0..16], "SQLite format 3\x00");
+    @memcpy(head[16..24], &[_]u8{ 0x10, 0, 1, 1, 0, 64, 32, 32 });
+    head[31] = 9;
+    try neverWritten(&head);
+}
+
 test "a journal that replays a broken superblock fails the scrub, and frees what it held once" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();

@@ -249,7 +249,9 @@ private struct Table: NSViewRepresentable {
                 table.backgroundColor = next.palette.nsE1
                 table.focusColor = next.palette.nsFocusRing
             }
-            if before?.reveal != next.reveal || (before != nil && selectedLine != next.selection && next.selection != nil) {
+            // The selection can be any line of a run: it is another one only when it is in another row.
+            let isElsewhere = next.selection.map { shown.entryIndex(for: $0) != table.selectedRow } ?? false
+            if before?.reveal != next.reveal || (before != nil && isElsewhere) {
                 revealPending = true
             }
             var flushedDuringDeactivation = false

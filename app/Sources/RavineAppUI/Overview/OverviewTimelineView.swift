@@ -362,6 +362,7 @@ private struct OverviewLaneRowView: View {
                     feed: store.feed(cid),
                     summary: summary,
                     waiting: lane.heldRequestCount + lane.waitingLinkCount,
+                    connected: store.connectionState.isConnected,
                     hovered: apertureHovered,
                     onJumpToLine: { seq in onJumpToLine(cid, seq) },
                     onFilterKind: { kind in onFilterKind(cid, kind) }
@@ -421,6 +422,7 @@ private struct OverviewLaneApertureCell: View {
     let feed: ComputerFeed
     let summary: FleetComputerSummary
     let waiting: Int
+    let connected: Bool
     let hovered: Bool
     let onJumpToLine: @MainActor (UInt64) -> Void
     let onFilterKind: @MainActor (ApertureParticleKind) -> Void
@@ -432,7 +434,7 @@ private struct OverviewLaneApertureCell: View {
             RoundedRectangle(cornerRadius: Metrics.Radius.apertureButton, style: .continuous)
                 .fill(hovered ? palette.e4 : .clear)
             ContainmentApertureView(
-                model: ApertureModel(summary: summary, profile: feed.aperture, waiting: waiting),
+                model: ApertureModel(summary: summary, profile: feed.aperture, waiting: waiting, connected: connected),
                 size: DesignGeometry.Aperture.overviewLaneSize,
                 pulseToken: feed.pulseToken,
                 pulseStratum: feed.pulseStratum,
@@ -534,9 +536,11 @@ struct OverviewTimeRange: Equatable, Sendable {
     private enum Step {
         case minutes(Int), days(Int), months(Int), years(Int)
 
-        static let all: [Step] = [1, 5, 10, 15, 30, 60, 120, 240, 360, 720].map(Step.minutes)
-            + [1, 2, 7, 14].map(Step.days) + [1, 2, 3, 6].map(Step.months)
-            + [1, 2, 5, 10, 20, 50, 100, 200, 500].map(Step.years)
+        /// Every step, the shortest first: these many minutes, then days, months and years.
+        static func all(minutes: [Int]) -> [Step] {
+            minutes.map(Step.minutes) + [1, 2, 7, 14].map(Step.days) + [1, 2, 3, 6].map(Step.months)
+                + [1, 2, 5, 10, 20, 50, 100, 200, 500].map(Step.years)
+        }
 
         /// The least time between two marks of this step, in minutes.
         var leastMinutes: Double {
@@ -555,8 +559,17 @@ struct OverviewTimeRange: Equatable, Sendable {
     /// as `HH:MM`.
     func ticks(width: CGFloat, calendar: Calendar = WorkbenchFormat.calendar()) -> [Tick] {
         let usable = Double(max(1, width - Self.leftMargin - Self.rightMargin))
-        let pointsPerMinute = usable / max(1, spanNs / Double(Self.minuteNs))
-        let step = Step.all.first { $0.leastMinutes * pointsPerMinute >= 70 } ?? .years(500)
+        return ticks(
+            pointsPerMinute: usable / max(1, spanNs / Double(Self.minuteNs)), least: 70,
+            minutes: [1, 5, 10, 15, 30, 60, 120, 240, 360, 720], calendar: calendar)
+    }
+
+    /// The same for an axis of its own scale: marks at least `least` points apart, on `minutes` of the
+    /// clock while they fit, each a divisor of a day.
+    func ticks(
+        pointsPerMinute: Double, least: Double, minutes: [Int], calendar: Calendar = WorkbenchFormat.calendar()
+    ) -> [Tick] {
+        let step = Step.all(minutes: minutes).first { $0.leastMinutes * pointsPerMinute >= least } ?? .years(500)
         let start = Date(timeIntervalSince1970: Double(t0Ns) / 1_000_000_000)
         let end = Date(timeIntervalSince1970: Double(t1Ns) / 1_000_000_000)
 
@@ -723,7 +736,8 @@ struct OverviewWorkbenchModel: Equatable {
             let firstCpNs = cps.first?.createdAtNs
             let lastCpNs = cps.last?.createdAtNs
 
-            let candidatesStart = [firstLineNs, firstCpNs].compactMap { $0 }
+            // What the app lets go of a long record does not move the start of its computer.
+            let candidatesStart = [feed.grain.firstNs, firstLineNs, firstCpNs].compactMap { $0 }
             let startNs = candidatesStart.min() ?? (nowNs - 5 * OverviewTimeRange.minuteNs)
             startByComputer[row.id] = startNs
 
@@ -890,18 +904,22 @@ struct OverviewWorkbenchModel: Equatable {
         lane(for: key.lane)?.checkpoints.first { $0.id == key.checkpoint }
     }
 
-    /// Validates whether two checkpoints form a causal span along one computer or through a fork
-    /// lineage (`validSpan` in `design/workbench/index.html`).
+    /// The receipt between two checkpoints, along one computer or through the forks it came by
+    /// (`validSpan` in `design/workbench/index.html`); nil when neither is on the way to the other. A way
+    /// that goes on through a computer not shown, one dropped since, is the engine's to follow: it keeps
+    /// that computer's record, and says so when there is no such receipt.
     func causalSpan(between a: TimelineNodeKey, and b: TimelineNodeKey) -> TimelineSpan? {
         guard a != b, a.checkpoint != b.checkpoint, checkpoint(a) != nil, checkpoint(b) != nil else { return nil }
         // Which comes first is what their parents say: the Mac's clock may have gone back between them.
-        for (from, to) in [(a, b), (b, a)] where isCausalAncestor(from, of: to) {
-            return TimelineSpan(computer: to.lane, span: ReceiptSpan(from: from.checkpoint, to: to.checkpoint))
-        }
-        return nil
+        let ways = [(a, b), (b, a)].map { from, to in (from: from, to: to, isOnTheWay: isCausalAncestor(from, of: to)) }
+        // Checkpoints are numbered in the order they are taken.
+        let way = ways.first { $0.isOnTheWay == true }
+            ?? ways.first { $0.isOnTheWay == nil && $0.from.checkpoint < $0.to.checkpoint }
+        return way.map { TimelineSpan(computer: $0.to.lane, span: ReceiptSpan(from: $0.from.checkpoint, to: $0.to.checkpoint)) }
     }
 
-    private func isCausalAncestor(_ ancestor: TimelineNodeKey, of descendant: TimelineNodeKey) -> Bool {
+    /// Nil when the way back from `descendant` leaves the computers shown before it reaches `ancestor`.
+    private func isCausalAncestor(_ ancestor: TimelineNodeKey, of descendant: TimelineNodeKey) -> Bool? {
         var currentLaneId: UInt64? = descendant.lane
         var currentCpId: UInt64? = descendant.checkpoint
         var steps = 0
@@ -909,7 +927,7 @@ struct OverviewWorkbenchModel: Equatable {
         while let laneId = currentLaneId, let cpId = currentCpId, steps < 4096 {
             steps += 1
             if laneId == ancestor.lane && cpId == ancestor.checkpoint { return true }
-            guard let currentLane = lane(for: laneId) else { return false }
+            guard let currentLane = lane(for: laneId) else { return nil }
             if let cp = currentLane.checkpoints.first(where: { $0.id == cpId }) {
                 if let parent = cp.parent {
                     if currentLane.checkpoints.contains(where: { $0.id == parent }) {

@@ -385,7 +385,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const setTranscriptOpen = (next: boolean) => {
     if (!transcriptEl || transcriptOpen === next) return;
     transcriptOpen = next;
-    if (transcriptOpen && stagePanel && hero) {
+    // The page keeps the frame's height beside the transcript. In fullscreen the frame has the screen's.
+    if (transcriptOpen && stagePanel && hero && !stage.classList.contains('is-fullscreen')) {
       const currentH = stagePanel.getBoundingClientRect().height;
       if (currentH > 0) hero.style.setProperty('--stage-open-h', `${Math.round(currentH)}px`);
     }
@@ -768,12 +769,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       lastAmbientPerf = Number.NaN;
       if (startingFromIdle) {
         startingFromIdle = false;
-        setBuffering(false);
         if (audioT !== null) syncAnchor(audioT);
       }
 
       const audioAdvancing = !audio.paused && audio.readyState >= 2;
-      if (audioAdvancing) setBuffering(false);
+      // With only the moment shown at hand (readyState 2) the sound stands still, though it is not paused.
+      if (audioAdvancing && audio.readyState >= 3) setBuffering(false);
       visualTime = clock.step(now, rate, audioAdvancing ? audioT : null, audioAdvancing);
 
       const total = duration();
@@ -1322,7 +1323,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       flushDeferredAudioSeek();
       return;
     }
-    setBuffering(false);
+    // The place is there, but maybe nothing after it: `canplay` or `playing` tells when the sound can go on.
+    if (state !== 'playing' || audio.readyState >= 3) setBuffering(false);
     const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
     syncAnchor(t);
     if (state !== 'idle') {
@@ -1822,6 +1824,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (destroyed) return;
       suspended = false;
       inView = true;
+      // An observer reports changes only: a stage as far out of sight as it was before would never be heard of.
+      // Watched anew, it is always reported once.
+      intersectionObserver?.unobserve(stage);
+      intersectionObserver?.observe(stage);
       invalidateRects();
       engine.setTheme(activeTheme());
       updateScale();

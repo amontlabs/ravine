@@ -223,21 +223,41 @@ struct MachinedMenuPicker<Value: Hashable>: View {
     }
 }
 
-/// The opaque list a `MachinedMenuPicker` opens.
-private struct MachinedMenuList<Value: Hashable>: View {
+/// The opaque list a `MachinedMenuPicker` opens: as high as its rows up to `visibleRows`, and
+/// scrolled past that, following the row the arrows are on.
+struct MachinedMenuList<Value: Hashable>: View {
+    static var visibleRows: Int { 12 }
+
     let items: [MachinedMenuPicker<Value>.Item]
     let selection: Value?
     let onPick: (Value) -> Void
     let onClose: () -> Void
 
     @State private var cursor: Int?
+    @State private var arrowMoves = 0
     @FocusState private var focused: Bool
     @Environment(\.palette) private var palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                row(item, index: index)
+        ScrollViewReader { scroller in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        row(item, index: index)
+                            .id(index)
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicatorsFlash(onAppear: true)
+            .frame(height: CGFloat(min(items.count, Self.visibleRows)) * DesignTokens.Layout.rowHeight)
+            // The arrows alone reach a row that is not in view: one under the pointer is, and a list
+            // that moved with the pointer would take it from under it.
+            .onChange(of: arrowMoves) {
+                if let cursor { scroller.scrollTo(cursor) }
+            }
+            .onAppear {
+                if let at = items.firstIndex(where: { $0.value == selection }) { scroller.scrollTo(at) }
             }
         }
         .padding(5)
@@ -309,15 +329,16 @@ private struct MachinedMenuList<Value: Hashable>: View {
         guard !items.isEmpty else { return }
         let start = cursor ?? (step > 0 ? -1 : items.count)
         cursor = min(max(start + step, 0), items.count - 1)
+        arrowMoves += 1
     }
 }
 
 // MARK: - Segmented control with a pending choice
 
 /// A recessed segmented control, such as `closed | limited | open`. The knob sits on what the
-/// engine says (`active`), never on what was asked: a choice that was sent and is not done yet
-/// (`pending`) shows as a dashed ghost knob with a spinner, and the real knob moves only when
-/// the engine confirms it.
+/// engine says (`active`), never on what was asked. A choice that was sent and is not done yet
+/// (`pending`) shows as a dashed ghost knob with a spinner, also on the knob itself: the engine
+/// says a narrower choice at once, before it is in force.
 struct SegmentedGhostControl<Option: Hashable>: View {
     let options: [Option]
     /// What the engine says now.
@@ -335,10 +356,14 @@ struct SegmentedGhostControl<Option: Hashable>: View {
 
     private let padding: CGFloat = 2
 
+    /// Where the knob is, and the dashes and the spinner of a choice under way.
+    var places: (active: Int?, pending: Int?) {
+        (options.firstIndex(of: active), pending.flatMap { options.firstIndex(of: $0) })
+    }
+
     var body: some View {
         let height: CGFloat = compact ? 26 : 30
-        let activeIndex = options.firstIndex(of: active)
-        let pendingIndex = pending.flatMap { p in p == active ? nil : options.firstIndex(of: p) }
+        let (activeIndex, pendingIndex) = places
         HStack(spacing: 0) {
             ForEach(Array(options.enumerated()), id: \.offset) { index, option in
                 segment(option, isActive: index == activeIndex, isPending: index == pendingIndex)
@@ -467,7 +492,8 @@ struct AlertChip: View {
     }
 }
 
-/// A host in a list of hosts, in mono, with a button to take it out when `onRemove` is set.
+/// A host in a list of hosts, in mono, with a button to take it out when `onRemove` is set. As wide
+/// as its host, and no wider than its place: a longer host is cut in its middle, before the button.
 struct MachinedHostChip: View {
     let host: String
     var onRemove: (() -> Void)?
@@ -501,7 +527,7 @@ struct MachinedHostChip: View {
         .background {
             MachinedBackground(fill: palette.e3, layers: palette.shadow(.lip), radius: 10)
         }
-        .fixedSize()
+        .help(host)
     }
 }
 

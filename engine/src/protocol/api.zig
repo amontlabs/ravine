@@ -1067,6 +1067,8 @@ pub const StoredKind = enum {
     host_reconnected,
     /// A host the boundary could not reach for a request it let through, and why.
     host_not_reached,
+    /// A request whose body stopped on its way to its host, and why.
+    request_cut,
     /// A host the boundary reached, as records of the first version name it.
     network,
     /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
@@ -1079,6 +1081,8 @@ pub const StoredKind = enum {
     header_set,
     /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
     header_removed,
+    /// A service of your Mac the boundary connected to again for a call: it had closed its side.
+    service_reconnected,
     /// A `disk_gap` line whose reason is no loss (`diskGapIsLoss`): the log a kernel found at its start
     /// and wrote back.
     log_written_back,
@@ -1095,8 +1099,8 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => return k,
-            .service, .service_call, .header_set, .header_removed => return k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => return k,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => return k,
             // These name no stored kind: a line that writes them is read as any other name.
             .log_written_back, .event, .other => return .other,
         };
@@ -1123,8 +1127,8 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back, .event, .other => k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => k,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => k,
-            .service, .service_call, .header_set, .header_removed => k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => k,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => k,
         };
     }
 
@@ -1149,8 +1153,8 @@ pub const StoredKind = enum {
             .log_written_back => .control,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .control,
-            .service, .service_call, .header_set, .header_removed => .control,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .control,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .control,
         };
     }
 
@@ -1165,8 +1169,8 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back => .fact,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .fact,
-            .service, .service_call, .header_set, .header_removed => .fact,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .fact,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
         };
@@ -1747,12 +1751,19 @@ pub const HostLists = struct {
     /// The ports of your Mac the computer is granted, each on its own channel: the port, the
     /// label you gave it and the grant's id.
     services: List(ServiceGrant, services_max) = .{},
+    /// `seen` and `denied` hold the hosts the record names last. At least this many more are in the
+    /// record alone, of each.
+    seen_left_out: u32 = 0,
+    denied_left_out: u32 = 0,
 };
 pub const SecretSummary = struct {
     id: SecretId,
     name: SecretName,
     allowed_hosts: SecretHosts,
     attached_computers: List(ComputerId, 32),
+    /// The engine no longer has the secret's value, as after a move to another Mac: until it is deleted,
+    /// or its value is there again, nothing that might show a value is handed out, of any computer.
+    value_missing: bool = false,
 };
 /// A page of rows; `next` is what to pass as `after` for the next page, when there is one.
 pub const SecretList = struct { rows: List(SecretSummary, 16), next: ?SecretId };
@@ -2149,7 +2160,7 @@ pub fn encodeToBuffer(comptime T: type, value: *const T, buf: []u8) EncodeError!
 // and by v8's: what version 10 added, neither has
 // ---------------------------------------------------------------------------------------------
 
-/// The one field version 10 added, to the rows that hold a computer's state and to its event.
+/// The field version 10 added to the rows that hold a computer's state and to its event.
 const v10_field = "pause_cause";
 
 /// Encodes a value of a type that has a `pause_cause` in protocol v9 / state v12 layout: without it.
@@ -2181,6 +2192,49 @@ pub fn decodeListUncaused(r: *Reader, out: anytype) DecodeError!void {
     if (count > List_.capacity) return error.TooLong;
     out.len = count;
     for (out.items[0..count]) |*item| try decodeUncaused(List_.Item, r, item);
+}
+
+/// Whether version 10 added field `name` to `HostLists`.
+fn hostListsSinceV10(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "seen_left_out") or std.mem.eql(u8, name, "denied_left_out");
+}
+
+/// Encodes `lists` in the layout of protocols 8 and 9, which do not say how many hosts are left out.
+fn encodeHostListsV9(w: anytype, lists: *const HostLists) EncodeError!void {
+    inline for (@typeInfo(HostLists).@"struct".field_names, @typeInfo(HostLists).@"struct".field_types) |name, F| {
+        if (comptime !hostListsSinceV10(name)) try encode(w, F, &@field(lists, name));
+    }
+}
+
+fn decodeHostListsV9(r: *Reader, out: *HostLists) DecodeError!void {
+    inline for (@typeInfo(HostLists).@"struct".field_names, @typeInfo(HostLists).@"struct".field_types) |name, F| {
+        if (comptime hostListsSinceV10(name)) @field(out, name) = 0 else try decodeInto(F, r, &@field(out, name));
+    }
+}
+
+const secret_v10_field = "value_missing";
+
+/// Encodes `list` in the layout of protocols 8 and 9, which do not say that a value is missing.
+fn encodeSecretListV9(w: anytype, list: *const SecretList) EncodeError!void {
+    try writeInt(w, u16, list.rows.len);
+    for (list.rows.constSlice()) |*row| {
+        inline for (@typeInfo(SecretSummary).@"struct".field_names, @typeInfo(SecretSummary).@"struct".field_types) |name, F| {
+            if (comptime !std.mem.eql(u8, name, secret_v10_field)) try encode(w, F, &@field(row, name));
+        }
+    }
+    try encode(w, ?SecretId, &list.next);
+}
+
+fn decodeSecretListV9(r: *Reader, out: *SecretList) DecodeError!void {
+    const count = try r.int(u16);
+    if (count > @TypeOf(out.rows).capacity) return error.TooLong;
+    out.rows.len = count;
+    for (out.rows.items[0..count]) |*row| {
+        inline for (@typeInfo(SecretSummary).@"struct".field_names, @typeInfo(SecretSummary).@"struct".field_types) |name, F| {
+            if (comptime std.mem.eql(u8, name, secret_v10_field)) @field(row, name) = false else try decodeInto(F, r, &@field(row, name));
+        }
+    }
+    try decodeInto(?SecretId, r, &out.next);
 }
 
 /// The state `ev` says a computer is in now; null of any other event.
@@ -2368,14 +2422,16 @@ fn eventV8Kind(tag: std.meta.Tag(Event)) EventV8Kind {
 }
 
 /// The replies whose layout an older protocol has otherwise, each by itself.
-const ReadReplyOlderKind = enum { ports_list, computers_list, computers_get, common };
+const ReadReplyOlderKind = enum { ports_list, computers_list, computers_get, network_list_hosts, secrets_list, common };
 
 fn readReplyOlderKind(tag: std.meta.Tag(ReadReply)) ReadReplyOlderKind {
     return switch (tag) {
         .ports_list => .ports_list,
         .computers_list => .computers_list,
         .computers_get => .computers_get,
-        .engine_status, .ports_preview_key, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
+        .network_list_hosts => .network_list_hosts,
+        .secrets_list => .secrets_list,
+        .engine_status, .ports_preview_key, .computers_ssh_info, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
     };
 }
 
@@ -2479,6 +2535,16 @@ fn encodeReplyBodyOlder(comptime older: u16, body: *const ReplyBody, buf: []u8) 
                     try writeInt(&w, u8, @backingInt(RTag.computers_get));
                     try encodeUncaused(&w, ComputerSummary, constCaseOf(ReadReply, "computers_get", read_reply));
                 },
+                .network_list_hosts => {
+                    try writeInt(&w, u8, @backingInt(Tag.read));
+                    try writeInt(&w, u8, @backingInt(RTag.network_list_hosts));
+                    try encodeHostListsV9(&w, constCaseOf(ReadReply, "network_list_hosts", read_reply));
+                },
+                .secrets_list => {
+                    try writeInt(&w, u8, @backingInt(Tag.read));
+                    try writeInt(&w, u8, @backingInt(RTag.secrets_list));
+                    try encodeSecretListV9(&w, constCaseOf(ReadReply, "secrets_list", read_reply));
+                },
                 .common => try encode(&w, ReplyBody, body),
             }
         },
@@ -2526,6 +2592,14 @@ fn decodeReplyBodyOlder(comptime older: u16, bytes: []const u8, out: *ReplyBody)
                 .computers_get => {
                     rr.* = .{ .computers_get = undefined };
                     try decodeUncaused(ComputerSummary, &r, caseOf(ReadReply, "computers_get", rr));
+                },
+                .network_list_hosts => {
+                    rr.* = .{ .network_list_hosts = undefined };
+                    try decodeHostListsV9(&r, caseOf(ReadReply, "network_list_hosts", rr));
+                },
+                .secrets_list => {
+                    rr.* = .{ .secrets_list = undefined };
+                    try decodeSecretListV9(&r, caseOf(ReadReply, "secrets_list", rr));
                 },
                 .common => {
                     try decodeUnionPayload(ReadReply, rtag, &r, rr);
@@ -2935,6 +3009,62 @@ test "protocol 9 has every word of why a computer is paused left out, and nothin
             try testing.expectEqual(null, row.pause_cause);
             try testing.expect(row.name.eql(&summary.name));
         }
+    }
+}
+
+test "an older protocol is sent the hosts of a computer without how many are left out" {
+    const gpa = testing.allocator;
+    const body = try gpa.create(ReplyBody);
+    defer gpa.destroy(body);
+    const back = try gpa.create(ReplyBody);
+    defer gpa.destroy(back);
+    const size = comptime maxEncodedSize(ReplyBody);
+    const bufs = try gpa.alloc(u8, 3 * size);
+    defer gpa.free(bufs);
+    body.* = .{ .read = .{ .network_list_hosts = .{ .allowed = .{}, .read = .{}, .seen = .{}, .denied = .{}, .seen_left_out = 210, .denied_left_out = 3 } } };
+    const lists = &body.read.network_list_hosts;
+    try lists.seen.append(try Host.init("pypi.org"));
+    try lists.denied.append(try Host.init("evil.example"));
+    try lists.services.append(.{ .port = 5432, .name = try ServiceName.init("db"), .grant = 1 });
+    const whole = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    try decodeAll(ReplyBody, whole, back);
+    try testing.expectEqualSlices(u8, whole, try encodeToBuffer(ReplyBody, back, bufs[size..][0..size]));
+    lists.seen_left_out = 0;
+    lists.denied_left_out = 0;
+    const unsaid = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    inline for (.{ encodeReplyBodyV9, encodeReplyBodyV8 }, .{ decodeReplyBodyV9, decodeReplyBodyV8 }) |encodeOlder, decodeOlder| {
+        const bytes = try encodeOlder(body, bufs[size..][0..size]);
+        try testing.expectEqual(unsaid.len - 2 * 4, bytes.len);
+        try decodeOlder(bytes, back);
+        try testing.expectEqualSlices(u8, unsaid, try encodeToBuffer(ReplyBody, back, bufs[2 * size ..]));
+    }
+}
+
+test "an older protocol is sent the secrets without which of them has no value" {
+    const gpa = testing.allocator;
+    const body = try gpa.create(ReplyBody);
+    defer gpa.destroy(body);
+    const back = try gpa.create(ReplyBody);
+    defer gpa.destroy(back);
+    const size = comptime maxEncodedSize(ReplyBody);
+    const bufs = try gpa.alloc(u8, 3 * size);
+    defer gpa.free(bufs);
+    body.* = .{ .read = .{ .secrets_list = .{ .rows = .{}, .next = ids.make(SecretId, 2) } } };
+    const rows = &body.read.secrets_list.rows;
+    for ([_][]const u8{ "github", "openai" }, 1..) |name, id| {
+        try rows.append(.{ .id = ids.make(SecretId, id), .name = try SecretName.init(name), .allowed_hosts = .{}, .attached_computers = .{}, .value_missing = id == 1 });
+        try rows.items[id - 1].allowed_hosts.append(try Host.init("api.example.com"));
+    }
+    const whole = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    try decodeAll(ReplyBody, whole, back);
+    try testing.expect(back.read.secrets_list.rows.items[0].value_missing);
+    rows.items[0].value_missing = false;
+    const unsaid = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    inline for (.{ encodeReplyBodyV9, encodeReplyBodyV8 }, .{ decodeReplyBodyV9, decodeReplyBodyV8 }) |encodeOlder, decodeOlder| {
+        const bytes = try encodeOlder(body, bufs[size..][0..size]);
+        try testing.expectEqual(unsaid.len - 2, bytes.len);
+        try decodeOlder(bytes, back);
+        try testing.expectEqualSlices(u8, unsaid, try encodeToBuffer(ReplyBody, back, bufs[2 * size ..]));
     }
 }
 

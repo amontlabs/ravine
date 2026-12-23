@@ -4912,6 +4912,30 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
         try testing.expectEqualStrings("~/.config/systemd/user/ravine-engine.service", paths.get("service_unit").?.string);
     }
 
+    // The data directory of the service is the one an install keeps, or the one it leaves for the one given.
+    {
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake_ssh = try io.remote.writeFakeSsh(root, "ssh-own-data",
+            \\cat >/dev/null
+            \\if [ -n "$4" ]; then data=$4; same=no; else data=/srv/ravine; same=yes; fi
+            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\nhome=/home/me\ndata_dir=%s\nkvm_state=ok\ncow_state=ok\nlinger_state=on\nserved_path=/home/me/.local/bin/ravine\nserved_version=ravine 0.2.0, protocol 10\nsame_data=%s\nown_data=/srv/ravine\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n' "$data" "$same"
+        , &ssh_buf);
+        for ([_]?[]const u8{ null, "/srv/b" }) |asked| {
+            var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+            try expectOk(ravine.ravine_server_check(str("me@gpu-box"), if (asked) |dir| str(dir) else no_str, str("0.2.0"), str(fake_ssh), &out));
+            defer _ = ravine.ravine_buf_free(&out);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            try testing.expectEqualStrings("installed", obj.get("outcome").?.string);
+            try testing.expectEqualStrings(asked orelse "/srv/ravine", obj.get("data_dir").?.string);
+            try testing.expectEqual(asked == null, obj.get("serves_data_dir").?.bool);
+            const named, const other = if (asked == null) .{ "kept_data_dir", "left_data_dir" } else .{ "left_data_dir", "kept_data_dir" };
+            try testing.expectEqualStrings("/srv/ravine", obj.get(named).?.string);
+            try testing.expect(obj.get(other).? == .null);
+        }
+    }
+
     // 2. Check: invalid ssh_target is refused before running ssh.
     {
         var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
@@ -4944,6 +4968,22 @@ test "ravine_server_check, install and uninstall work against fake ssh scripts" 
         try testing.expect(progress.saw_programs and progress.programs_done == progress.programs_total);
         try testing.expect(progress.saw_runtime and progress.runtime_done == progress.runtime_total);
         try testing.expect(progress.saw_service and progress.service_done == 1);
+        try testing.expect(obj.get("kept_data_dir").? == .null);
+    }
+
+    // The service it has keeps its data directory when the next install is given none.
+    var other_buf: sys.PathBuf = undefined;
+    const other = try sys.pathZ(&other_buf, "{s}/other", .{fake_home});
+    for ([_]?[]const u8{ other, null }) |asked| {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_server_install(str("me@gpu-box"), if (asked) |dir| str(dir) else no_str, str("0.2.0"), str(bundle), str(fake_ssh), null, null, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqualStrings("ok", obj.get("outcome").?.string);
+        try testing.expectEqualStrings(other, obj.get("remote_data_dir").?.string);
+        if (asked == null) try testing.expectEqualStrings(other, obj.get("kept_data_dir").?.string) else try testing.expect(obj.get("kept_data_dir").? == .null);
     }
 
     // Create sentinel in data dir before uninstall.

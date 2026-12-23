@@ -15,8 +15,10 @@
 //!   restore it comes after, never at that checkpoint's line, to its mark; it reaches back to the
 //!   earliest report that accounts for the fact when that report came before the moment. A gap of
 //!   the act ring in it makes the fact unattributed: gap, since the lost report could have been
-//!   any run's. A gap outside it reaches nothing. A gap of the lifecycle ring before a report
-//!   makes what the report's process is unknown: a fork or a `ptrace` attach may be lost.
+//!   any run's. A gap outside it reaches nothing, but for a fact no report accounts for that can show
+//!   an act of before the moment: data lands up to a write's minute after it, and a UDP socket reports
+//!   its first send alone. A gap of the lifecycle ring before a report makes what the report's process
+//!   is unknown: a fork or a `ptrace` attach may be lost.
 //! - Name reports account for the facts of names in their transaction; attribute reports for
 //!   the changes of mode or size in theirs. Both are folded per transaction and held against the
 //!   names made and removed and the state the disk shows after it.
@@ -28,6 +30,14 @@
 //!   lands. What no report is about, such as an extended attribute, has none.
 //! - An inode freed is its last remover's, in the commit of the removal or in a later one: what is
 //!   said of the last name removed is said of it. When that was let go, it is a gap.
+//! - A restore or a fork leaves the reports from before its checkpoint in the count they were made in,
+//!   and a checkpoint keeps none of them, since it can be gone back to long after they were let go: it keeps
+//!   which inodes those of the last minutes named (`past.zig`). An act of just before it can still land in
+//!   the new count: its transaction was under way, its data waited in memory, its packet goes out again.
+//!   Where one could be what no report of the new count accounts for, the fact is a gap and not a hidden
+//!   act (`couldBeOlder`). So is content that can hold some of before the checkpoint beside what a report of
+//!   the new count says (`holdsOlder`). A name, a mode, a time or a cut is that of whoever set it last, and
+//!   stays its run's.
 //! - A change of the time of access alone, or of a block of the filesystem's own, names nothing a
 //!   report could be held against (`no_key`).
 //! - A write report accounts for its file's changes of time, size or blocks in its own
@@ -35,7 +45,16 @@
 //!   content up to the first commit, from its transaction on, that lands the file's data and is
 //!   not wholly a raw write: within `write_window_ns` of its transaction's commit, or up to the
 //!   transaction a sync of the file after it made commit, and never past it. A truncate to zero,
-//!   or an unlink of the file's last name, ends that account.
+//!   or an unlink of the file's last name, ends that account. A write of the next transaction,
+//!   reported by then, can have landed in place while the one before was being committed: a gap,
+//!   unless what lands is said to be the same run's without it.
+//! - Linux writes a file back in parts, and a commit can fall between two. What lands within a
+//!   write's reach after the commit that ended its account, that no report accounts for, is a gap:
+//!   it can be the rest of it. The making of a file stands for a write there too. Of what was
+//!   written before a cut, or before the last name was removed, nothing is left to land.
+//! - A size set to another length than nothing accounts for one block of data written in place in
+//!   its transaction: the kernel zeroes the rest of the block the file ends in from now on, or the
+//!   one it ended in before it grew, and writes it before the transaction commits.
 //! - A file's creating report accounts for the first landing of its data within
 //!   `create_window` commits, so overlayfs copy-up, which writes a file's data with no write
 //!   report, is its creator's. A hard link creates no data.
@@ -80,6 +99,7 @@ const counts_mod = @import("counts.zig");
 const procs_mod = @import("procs.zig");
 const files_mod = @import("files.zig");
 const lists_mod = @import("lists.zig");
+const past_mod = @import("past.zig");
 
 const Count = types.Count;
 const Number = types.Number;
@@ -96,7 +116,7 @@ const limits = types.limits;
 const Author = procs_mod.Author;
 const Change = files_mod.Change;
 const List = lists_mod.List;
-const Ended = lists_mod.Ended;
+const Ended = files_mod.Ended;
 const Fold = lists_mod.Fold;
 
 pub const Error = types.Error || error{
@@ -114,6 +134,9 @@ pub const Error = types.Error || error{
 pub const write_window_ns: u64 = 60 * std.time.ns_per_s;
 /// The same bound in commits, for commits whose time is not known.
 pub const write_commits: Tid = 64;
+/// How long after its first packet a TCP socket sends it again: 67 s for the last of Linux's six times
+/// (`tcp_syn_retries`), and a little more.
+pub const packet_window_ns: u64 = 70 * std.time.ns_per_s;
 /// How many commits after a file's creation the first landing of its data is its creator's.
 pub const create_window: Tid = 2;
 
@@ -147,6 +170,20 @@ pub const Planted = enum {
     names_left_ignored,
     /// With no place left for the runs of a file's writes, the question is refused.
     full_table_stops,
+    /// What was reported before the checkpoint a count starts from is taken for never reported.
+    older_is_hidden,
+    /// Content that can hold some of before the checkpoint a count starts from is of who wrote it since.
+    older_is_the_next_ones,
+    /// A report lost before a checkpoint is of no fact after it.
+    loss_ends_at_checkpoint,
+    /// Data that lands while the transaction before that of its write is being committed is of nobody.
+    ahead_is_hidden,
+    /// What lands of a file after the first part did is of nobody.
+    rest_is_hidden,
+    /// The block a file is cut in, whose rest the kernel zeroes, is of nobody.
+    zeroed_is_hidden,
+    /// Data written in place is dated by the commit it is counted with.
+    landing_waits_for_commit,
 };
 
 pub const Size = types.Size;
@@ -161,8 +198,9 @@ const never: Tid = std.math.maxInt(Tid);
 const unmarked: Number = std.math.maxInt(Number);
 
 /// A commit the disk source delivered, with the helper's mark and its time, on a clock that never
-/// goes back, when the helper read one.
-const CommitSeen = struct { count: Count, commit: Tid, mark: Number, time: ?u64 };
+/// goes back, when the helper read one. `landed` is when the first of the data written in place that is
+/// counted with it landed: no transaction has to run for that, so the commit can come any time later.
+const CommitSeen = struct { count: Count, commit: Tid, mark: Number, time: ?u64, landed: ?u64 = null };
 
 /// What a change of an inode can change: each part has its own report.
 const Parts = packed struct(u8) {
@@ -192,6 +230,10 @@ const Parts = packed struct(u8) {
 
     fn meets(a: Parts, b: Parts) bool {
         return a.bits() & b.bits() != 0;
+    }
+
+    fn covers(a: Parts, b: Parts) bool {
+        return b.less(a).isNone();
     }
 
     fn less(a: Parts, b: Parts) Parts {
@@ -325,7 +367,9 @@ const HeldFile = struct {
         accessed: bool,
         /// Its inode was freed, and was not this file's before the transaction either.
         unused: bool,
-        _pad: u7 = 0,
+        /// Its blocks may be a file's.
+        unsure: bool,
+        _pad: u6 = 0,
     },
     range_count: u8,
     ranges: [limits.ranges_per_fact]types.Blocks,
@@ -366,6 +410,7 @@ const HeldFile = struct {
                 .freed = f.op == .change and f.beside.freed,
                 .accessed = f.op == .change and f.beside.accessed,
                 .unused = f.op == .change and f.beside.unused,
+                .unsure = f.op == .unowned and f.beside.unsure,
             },
             .range_count = f.range_count,
             .ranges = f.ranges,
@@ -389,6 +434,7 @@ const HeldFile = struct {
         switch (self.op) {
             .create => {
                 names.whole = true;
+                names.made_at = commit;
                 if (!self.change.isNone()) names.make(self.made_in, commit);
             },
             .link => names.make(self.made_in, commit),
@@ -413,6 +459,8 @@ pub const KeptFact = struct {
     mark: Number = unmarked,
     /// Its commit; 0 for a connection, and for data written in place until a commit follows.
     commit: Tid = 0,
+    /// It was given with no commit.
+    in_place: bool = false,
     next: u32 = nil,
     opinion: ?FactOpinion = null,
     /// It has its opinion before its turn: a fact given before it asked for it.
@@ -421,6 +469,8 @@ pub const KeptFact = struct {
     /// known once it is decided.
     raw_only: bool = false,
     ends: bool = false,
+    /// A raw write that touches its blocks may have been spent before, on a fact left out.
+    raw_unsure: bool = false,
     /// It ended that of the reports of its own transaction numbered below this alone: the cut that
     /// it shows came before the others.
     ends_below: Number = std.math.maxInt(Number),
@@ -504,6 +554,9 @@ const Forgotten = struct {
     /// The numbers of the raw writes there was no room for, the first and the last: data that landed in
     /// the window of one can have been its.
     raws: ?struct { lo: Number, hi: Number } = null,
+    /// The last commit whose data was put down to a raw write that a fact left out may have spent before: it
+    /// can have been written to the file as any other. 0 for none.
+    raw_unsure: Tid = 0,
     /// A connection was let go: a packet the device reports may be one of it.
     connection: bool = false,
     /// The disk source forgot which blocks a file holds.
@@ -646,7 +699,7 @@ const Answered = struct {
     sum: Summary,
 
     /// All that an answer hangs on beside the file and the commit.
-    const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u16, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool };
+    const Says = struct { mark: Number, op: types.FileOp, parts: u8, is: u16, raw_only: bool, needs: u8, any: bool, gap: bool, told: bool, nameless: bool, in_place: bool };
 };
 
 /// What writes of one file that lie together, in the order of their transactions, have in common: a
@@ -781,6 +834,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Something a report's opinion can hang on changed since reports were last settled.
         unsettled: bool,
         current: Count,
+        /// The latest time given in it: the comparer gives a commit back after later ones.
+        clock: ?u64,
+        /// When the first data written in place since the last commit landed.
+        landed_at: ?u64,
+        /// What was reported in it lately, and what was before the checkpoint it starts from.
+        recent: past_mod.Recent,
+        past: past_mod.Past,
         /// The computer stopped for good: what is still open gets no opinion.
         finished: bool,
 
@@ -791,8 +851,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// matcher: it is what no guest can know of where its tables put a key.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64, secret: u128) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
-            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 54);
-            comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 58);
+            comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 8);
             // A last row for each source.
             comptime std.debug.assert(size.skips >= 2);
             self.root_dev = root_dev;
@@ -839,6 +899,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.unsettled = false;
             self.current = 0;
             self.finished = false;
+            self.clock = null;
+            self.landed_at = null;
+            self.recent.begin(null, 0);
+            self.past.clear();
             self.current = try self.counts.open(null, 0, 0);
         }
 
@@ -1076,6 +1140,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         }
 
         fn leave(self: *Self, j: u32) void {
+            const r = &self.kept[j];
+            if (r.count == self.current and !self.finished) if (self.lastWrite(j)) |w| {
+                const x = &self.files.get(r.count, r.body.file().?).last_write;
+                if (x.* == null or x.*.?.isBefore(w.tid, w.n)) x.* = w;
+            };
             self.flags[j].gone = true;
             self.report_live -= 1;
             if (self.classes[j] == .sync) self.sync_live -= 1;
@@ -1089,6 +1158,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn report(self: *Self, r: Report) Error!void {
             if (r.count >= self.counts.len) return error.UnknownCount;
             self.unsettled = true;
+            self.remember(r.count, r.n, &r.body);
             const at: procs_mod.At = .{ .count = r.count, .n = r.n };
             switch (r.body) {
                 .fork => |f| if (!f.thread) self.procs.fork(at, r.pser, f.child),
@@ -1222,6 +1292,36 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
         }
 
+        /// Keeps what report `n` names for the checkpoints to come, and for one it came before.
+        fn remember(self: *Self, c: Count, n: Number, body: *const types.Body) void {
+            const of: past_mod.Recent.Of = switch (body.*) {
+                .name => |*x| .{ .joined = x.tid },
+                .setattr => |*x| .{ .joined = x.tid },
+                // It names the transaction that last changed the file's inode, which can be an older one.
+                .write => |*x| .{ .names = x.tid },
+                .blkwrite, .tcp_syn, .udp_send => .unsaid,
+                .fork, .exec, .exit, .sync, .egress, .connect, .touch => return,
+            };
+            if (c == self.current) self.noteIn(self.recent.now(n, of), body);
+            for (self.counts.lateFor(c, n)) |*p| self.noteIn(p, body);
+        }
+
+        fn noteIn(self: *const Self, p: *past_mod.Past, body: *const types.Body) void {
+            switch (body.*) {
+                .name => |*nm| {
+                    p.add(self.hasher, nm.file.ino);
+                    p.add(self.hasher, nm.entry.parent);
+                    if (nm.old) |*o| p.add(self.hasher, o.parent);
+                },
+                .setattr => |*x| p.add(self.hasher, x.file.ino),
+                .write => |*x| p.add(self.hasher, x.file.ino),
+                .blkwrite => p.raw = true,
+                .tcp_syn => p.packet = true,
+                .udp_send => p.datagram = true,
+                .fork, .exec, .exit, .sync, .egress, .connect, .touch => {},
+            }
+        }
+
         /// A report of a file whose transaction is settled already: what its fact asked was
         /// answered without it. A name or an attribute has nothing left to be held against; a
         /// write's account is over when the file's content was seen to land since.
@@ -1233,9 +1333,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
             if (tid > s) return;
             if (class == .write) {
-                const opened = if (self.counts.infos[k.count].parent) |p| p.commit else 0;
-                if (tid <= opened) {
-                    // The checkpoint the count started from holds its data.
+                const held = if (self.counts.infos[k.count].parent) |p| p.held else 0;
+                if (tid <= held) {
+                    // The checkpoint the count started from holds that transaction: no commit of the count
+                    // is held against it.
                     k.closed_at = tid;
                 } else if (self.commitSeen(k.count, tid) == null) {
                     // How long ago it was is not known: its commit was let go.
@@ -1262,6 +1363,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// matcher of a loss before it says the ring is drained past it.
         pub fn lost(self: *Self, c: Count, ring: types.Ring, from: Number, len: Number) Error!void {
             try self.counts.lost(c, ring, from, len);
+            if (ring == .act and len > 0) {
+                if (c == self.current) self.recent.now(from +| (len - 1), .unsaid).lose();
+                for (self.counts.lateFor(c, from)) |*p| p.lose();
+            }
             self.unsettled = true;
         }
 
@@ -1301,6 +1406,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// A mark. With the table full the oldest goes: a packet drained before it is never called
         /// a mismatch.
         pub fn mark(self: *Self, m: Mark) Error!void {
+            // A connection begun after it is of no packet from before the checkpoint its count starts from.
+            const info = try self.counts.info(m.count);
+            if (info.parent) |*p| if (p.packets_to == null) if (p.time) |from| if (self.clock) |now| {
+                if (m.count == self.current and now -| from > packet_window_ns) p.packets_to = m.boundary;
+            };
             if (self.mark_len == size.marks) {
                 std.mem.copyForwards(Mark, self.marks[0 .. size.marks - 1], self.marks[1..]);
                 self.mark_len -= 1;
@@ -1322,9 +1432,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
             // The end of the table is kept for the rows of facts left out.
             if (self.fact_len + self.pending >= size.facts - size.skips or self.past_rows[1]) return self.leaveOut(c, line, tid, true);
-            self.facts[size.facts - 1 - self.pending] = .{ .line = line, .count = c, .commit = tid, .body = .{ .file = .of(f) } };
+            self.facts[size.facts - 1 - self.pending] = .{ .line = line, .count = c, .commit = tid, .in_place = tid == 0, .body = .{ .file = .of(f) } };
             if (line > 0) self.last_line[1] = line;
             self.pending += 1;
+        }
+
+        /// Data is being written in place at `time`, on the clock of `flush`: the facts of it come next, with
+        /// no transaction. The earliest since the last commit counts, for all that the next is the first to hold.
+        pub fn landsAt(self: *Self, time: ?u64) void {
+            if (planted != .landing_waits_for_commit) self.landed_at = self.landed_at orelse time;
         }
 
         /// Notes the line of a fact there is no room for. It joins the last row of the same source
@@ -1360,7 +1476,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Transaction `tid` was applied, with every fact given of it: the data written in place
         /// before it is on the disk by it.
         pub fn applied(self: *Self, c: Count, tid: Tid) Error!void {
-            const info = try self.counts.info(c);
+            try self.counts.applied(c, tid);
+            const at_place = self.landed_at;
+            self.landed_at = null;
             for (self.pending_closed..self.pending) |i| {
                 const f = &self.facts[size.facts - 1 - i];
                 if (f.commit == 0) f.commit = tid;
@@ -1373,7 +1491,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 s.closed = true;
                 self.leftOut(c, tid);
             }
-            if (tid > info.commit) info.commit = tid;
             if (self.commit_len == size.commits) self.dropCommits();
             if (self.commit_len == size.commits) {
                 // Its names are never compared, and its facts are a gap.
@@ -1383,10 +1500,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const at = self.commitPlace(c, tid);
             if (at < self.commit_len and self.commits[at].count == c and self.commits[at].commit == tid) {
                 self.commits[at].mark = unmarked;
+                if (at_place) |t| self.commits[at].landed = @min(self.commits[at].landed orelse t, t);
                 return;
             }
             std.mem.copyBackwards(CommitSeen, self.commits[at + 1 .. self.commit_len + 1], self.commits[at..self.commit_len]);
-            self.commits[at] = .{ .count = c, .commit = tid, .mark = unmarked, .time = null };
+            self.commits[at] = .{ .count = c, .commit = tid, .mark = unmarked, .time = null, .landed = at_place };
             self.commit_len += 1;
         }
 
@@ -1415,6 +1533,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (s.count != c or s.mark != unmarked or s.commit > through) continue;
                 s.mark = mark_n;
                 s.time = time;
+            }
+            if (time) |t| {
+                self.clock = @max(self.clock orelse 0, t);
+                self.recent.pass(through, t, write_window_ns / 2, @max(write_window_ns, packet_window_ns));
+                try self.counts.timed(c, through, t);
             }
             // The facts applied are the first given of those pending, so the last of the table, the
             // first at its very end: turned around and put before the others, they go down to the
@@ -1612,7 +1735,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// A checkpoint's line, with its moment.
         pub fn checkpoint(self: *Self, m: Moment) Error!void {
-            try self.counts.addMoment(m);
+            const past = try self.counts.addMoment(m, if (m.count == self.current) self.clock else null);
+            if (m.count == self.current) self.recent.all(past) else past.setUnknown();
         }
 
         /// A restore to the checkpoint whose moment is `to`, or a fork from it: a new count,
@@ -1621,8 +1745,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// The old count's open reports then get their last opinion from what it holds.
         /// The restored guest starts from the checkpoint's disk and memory: no dirty page of the
         /// count it leaves survives into the new one, so no write report of the old count can
-        /// land there, and the new count's facts are matched only with its own reports. Its files
-        /// are as files from before the first commit: nothing is known of them.
+        /// land there, and the new count's facts are matched only with its own reports. What the
+        /// checkpoint's own memory still held lands there, and is a gap. Its files are as files from before
+        /// the first commit: nothing is known of them.
         pub fn restore(self: *Self, to: Moment, ring_head: Number, disk_head: Tid) Error!Count {
             const info = try self.counts.infoConst(self.current);
             if (info.drained < ring_head) return error.RingNotDrained;
@@ -1633,8 +1758,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             // forgot is kept for the open count alone: all that waits is decided first. It can be, with the
             // ring drained and the disk delivered.
             _ = try self.decide();
-            self.current = try self.counts.open(to.count, to.kernel, to.commit);
-            self.settled[self.current] = to.commit;
+            self.current = try self.counts.openAt(to);
+            self.clock = null;
+            self.landed_at = null;
+            if (self.counts.pastOf(&to)) |p| self.past = p.* else {
+                self.past.setUnknown();
+                self.forgotten[self.current].room = true;
+            }
+            self.recent.begin(&self.past, to.commit);
+            self.settled[self.current] = to.held();
             if (!self.procs.restored(&self.counts, self.current)) {
                 self.forgotten[self.current].room = true;
                 try self.counts.lost(self.current, .lifecycle, to.kernel, 1);
@@ -1724,6 +1856,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return (self.commitSeen(c, tid) orelse return null).time;
         }
 
+        /// When what fact `f` shows was done, at the latest, when that is known.
+        fn timeOfFact(self: *const Self, f: *const KeptFact) ?u64 {
+            const s = self.commitSeen(f.count, f.commit) orelse return null;
+            return if (f.in_place) s.landed orelse s.time else s.time;
+        }
+
         /// Whether a landing in commit `c` is within a write's reach from its transaction `tid`
         /// with no sync to bound it: by the commits' times, or by `write_commits` without them.
         fn inWriteReach(self: *const Self, cnt: Count, tid: Tid, tid_time: ?u64, c: Tid, c_time: ?u64) bool {
@@ -1747,6 +1885,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             switch (f.body) {
                 .file => |*h| {
                     f.raw_only = self.rawOnly(f, h);
+                    f.raw_unsure = f.raw_only and self.isRawUnsure(f, h);
+                    if (f.raw_unsure) self.forgotten[f.count].raw_unsure = @max(self.forgotten[f.count].raw_unsure, f.commit);
                     if (h.file) |key| {
                         const l = self.listOf(f.count, key);
                         f.ends = !self.couldBeRaw(f, f.raw_only) and endsAccount(h, f.raw_only, if (h.op == .unlink) self.leftUpTo(l, f.commit) else .before);
@@ -1778,7 +1918,184 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 }
                 return .{ .unattributed = .gap };
             }
-            return sum.opinion();
+            const said = sum.opinion();
+            const older = if (said.eql(.{ .unattributed = .no_report }))
+                self.couldBeRest(i, &sum) or try self.couldBeOlder(i, &sum, place, lo)
+            else if (said.eql(.{ .unattributed = .no_key })) false else try self.holdsOlder(i);
+            return if (older) .{ .unattributed = .gap } else said;
+        }
+
+        /// Whether the content fact `i` shows can hold some that was written before the checkpoint its count
+        /// starts from, by whoever: then the reports known are not of all of it.
+        fn holdsOlder(self: *Self, i: u32) Error!bool {
+            const p = self.counts.infos[self.facts[i].count].parent orelse return false;
+            if (planted == .older_is_the_next_ones) return false;
+            return self.isInPast(i) and try self.landsOlder(i, p.commit, p.time);
+        }
+
+        /// Whether fact `i` is of a transaction under way at the checkpoint its count starts from, that a report
+        /// of before it can be of too.
+        fn isCut(self: *const Self, i: u32) bool {
+            const f = &self.facts[i];
+            const p = self.counts.infos[f.count].parent orelse return false;
+            return f.commit <= p.commit and self.isInPast(i);
+        }
+
+        /// Whether what fact `i` shows can be what a report from the minutes before the checkpoint its count
+        /// starts from was of.
+        fn isInPast(self: *const Self, i: u32) bool {
+            const f = &self.facts[i];
+            // All that waited was decided as the count closed.
+            if (f.count != self.current) return true;
+            const p = &self.past;
+            return p.any or switch (f.body) {
+                .file => |*h| (h.range_count > 0 and p.raw) or (if (h.file) |key| p.has(self.hasher, key.ino) else false),
+                .connection => |*k| switch (k.proto) {
+                    .tcp => p.packet,
+                    .udp => p.datagram,
+                },
+                .left_out => true,
+            };
+        }
+
+        /// Whether a report that is not known, from before the fact's window (`lo`), could account for what no
+        /// report known does: one the act ring lost before a checkpoint the fact could show an act of before,
+        /// or any from before the checkpoint its count starts from.
+        fn couldBeOlder(self: *Self, i: u32, sum: *const Summary, place: Counts.Place, lo: Number) Error!bool {
+            const c = self.facts[i].count;
+            const info = &self.counts.infos[c];
+            const lossy = planted != .loss_ends_at_checkpoint and self.counts.gapIn(c, info.start, lo);
+            if (info.parent == null and !lossy) return false;
+            // The older a checkpoint, the fewer facts can show an act of before it.
+            var at = self.counts.moment_len;
+            while (at > 0) {
+                at -= 1;
+                const m = &self.counts.moments[at];
+                if (m.count != c or !place.isAfter(m)) continue;
+                const from = if (planted == .window_at_line) m.kernel_at_line else m.kernel;
+                if (!try self.reachesBack(i, sum, m.commit, self.counts.times[at], false)) return lossy and self.counts.gapIn(c, from, lo);
+            }
+            if (planted != .older_is_hidden) if (info.parent) |p| if (self.isInPast(i) and try self.reachesBack(i, sum, p.commit, p.time, true)) return true;
+            return lossy;
+        }
+
+        /// Whether an act from before a moment can be what fact `i` shows: `begun` is the last transaction
+        /// begun by then, `time` that of the first commits from it on. `restored`: the count starts there, and
+        /// a packet the boundary saw before is new to it.
+        fn reachesBack(self: *Self, i: u32, sum: *const Summary, begun: Tid, time: ?u64, restored: bool) Error!bool {
+            const f = &self.facts[i];
+            const h = switch (f.body) {
+                .file => |*x| x,
+                .connection => |*k| return switch (k.proto) {
+                    .tcp => restored and k.boundary_n <= (self.counts.infos[f.count].parent.?.packets_to orelse return true),
+                    // A UDP socket reports its first send alone, and can speak again however long after.
+                    .udp => true,
+                },
+                .left_out => return false,
+            };
+            // Past the transactions under way then, only data written before it can land.
+            return f.commit <= begun or (landedBy(h).covers(sum.needs) and try self.landsOlder(i, begun, time));
+        }
+
+        /// What data that lands after its write changes: no time, which is a later write's.
+        fn landedBy(h: *const HeldFile) Parts {
+            return if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
+        }
+
+        /// Whether data written before its commit can be what fact `i` shows. Of a file made since, or cut, none
+        /// is.
+        fn canLand(self: *Self, i: u32) bool {
+            const f = &self.facts[i];
+            const h = switch (f.body) {
+                .file => |*x| x,
+                .connection, .left_out => return false,
+            };
+            if (h.op == .create or h.is.truncate or h.is.freed) return false;
+            if (h.is.content or h.op == .unowned) return true;
+            // The inode's own change, beside the data.
+            const key = h.file orelse return false;
+            return h.op == .change and h.parts.rest and self.lists.inCommit(self.listOf(f.count, key), f.commit).?.lands;
+        }
+
+        /// Whether what fact `i` shows, beside what the reports of `sum` account for, can be the rest of data
+        /// some of which landed before.
+        fn couldBeRest(self: *Self, i: u32, sum: *const Summary) bool {
+            const f = &self.facts[i];
+            const h = switch (f.body) {
+                .file => |*x| x,
+                .connection, .left_out => return false,
+            };
+            const key = h.file orelse return false;
+            if (planted == .rest_is_hidden or !landedBy(h).covers(sum.needs) or !self.canLand(i)) return false;
+            const l = self.listOf(f.count, key);
+            const here = self.lists.inCommit(l, f.commit).?;
+            if (here.rest) |x| if (x.mark == f.mark and x.in_place == f.in_place) return x.lands;
+            const lands = self.restLands(l, f);
+            here.rest = .{ .mark = f.mark, .in_place = f.in_place, .lands = lands };
+            return lands;
+        }
+
+        /// Whether the last write of the file given by fact `f` reaches its commit, with nothing between that
+        /// leaves none of it to land. What can be of an earlier write can be of that one.
+        fn restLands(self: *Self, l: *List, f: *const KeptFact) bool {
+            const c = f.commit;
+            const known = self.files.find(l.count, l.key);
+            var w = if (known) |x| x.last_write else self.files.forgotten[l.count].last_write;
+            // Let go for want of room, one from after the fact took the place of those from before it.
+            if (w) |x| if (x.tid > c) return true;
+            const ids = self.lists.idsOf(l.writes_by_tid);
+            var at = if (c == never) ids.len else self.tidPlace(ids, c + 1);
+            while (at > 0 and !inWindow(&self.kept[ids[at - 1]], f)) : (at -= 1) self.walked(1);
+            const made = if (l.making != nil and inWindow(&self.kept[l.making], f) and self.tids[l.making] <= c) l.making else nil;
+            for ([_]u32{ made, if (at > 0) ids[at - 1] else nil }) |j| {
+                if (j == nil) continue;
+                const x = self.lastWrite(j) orelse continue;
+                if (w == null or w.?.isBefore(x.tid, x.n)) w = x;
+            }
+            const x = w orelse return false;
+            const cut: Ended = if (self.lists.upTo(l, c -| 1)) |y| y.cut else if (known) |y| y.cut else .{};
+            if (cut.ends(x.tid, x.n)) return false;
+            self.joinSyncs(l, f.mark);
+            const reach = @min(x.reach, self.lists.leastPast(l, x.n) orelse never);
+            if (reach != never) return c <= reach;
+            return self.inWriteReach(l.count, x.tid, x.time, c, self.timeOfFact(f));
+        }
+
+        /// Report `j` as a write whose data can land; null when it is none, or names a transaction that the
+        /// checkpoint its count starts from holds. Overlayfs copies a file up with no write report: its making
+        /// is one, for as many commits as a making accounts for with no times.
+        fn lastWrite(self: *const Self, j: u32) ?files_mod.Last {
+            const r = &self.kept[j];
+            const tid = self.tids[j];
+            if (self.counts.infos[r.count].parent) |p| if (tid <= p.held) return null;
+            const time = self.timeOf(r.count, tid);
+            return switch (r.body) {
+                .write => |*w| .{ .tid = tid, .n = r.n, .time = w.time orelse time },
+                .name => |*nm| if (creates(nm.op)) .{ .tid = tid, .n = r.n, .time = time, .reach = if (time == null) tid +| create_window else never } else null,
+                .setattr, .sync, .blkwrite, .tcp_syn, .udp_send, .egress, .plain => null,
+            };
+        }
+
+        /// Whether data written before a moment, as `reachesBack` has it, can be of the content fact `i` shows.
+        fn landsOlder(self: *Self, i: u32, begun: Tid, time: ?u64) Error!bool {
+            if (!self.canLand(i)) return false;
+            const f = &self.facts[i];
+            const c = f.commit;
+            if (c <= begun) return true;
+            const of = f.body.file.file;
+            if (of) |key| {
+                const l = self.listOf(f.count, key);
+                const names = if (self.lists.upTo(l, c)) |x| x.known else files_mod.Names{};
+                if (names.whole and names.made_at > begun) return false;
+            }
+            if (self.inWriteReach(f.count, begun, time, c, self.timeOfFact(f))) return true;
+            // Later, a sync brings what was still waiting, once.
+            const key = of orelse return false;
+            const l = self.listOf(f.count, key);
+            if (self.lists.endedBefore(l, c)) |e| if (e.at > begun) return false;
+            if (self.files.find(f.count, key)) |x| if (x.ended_at > begun) return false;
+            self.joinSyncs(l, f.mark);
+            return l.joined > 0 and l.latest >= c;
         }
 
         /// Whether a fact of the disk's or a report of a file that is not there could change what is said of
@@ -1796,7 +2113,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Whether a report let go for want of room could have accounted for the fact.
         fn couldBeForgotten(self: *const Self, f: *const KeptFact) bool {
             const r = self.forgotten[f.count].file orelse return false;
-            return f.commit +| 1 >= r.lo and (f.commit < r.tid or self.inWriteReach(f.count, r.tid, r.time, f.commit, self.timeOf(f.count, f.commit)));
+            return f.commit +| 1 >= r.lo and (f.commit < r.tid or self.inWriteReach(f.count, r.tid, r.time, f.commit, self.timeOfFact(f)));
         }
 
         /// Report `j` accounts for `covers` of the fact being decided, when it is of what the fact
@@ -1835,6 +2152,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             } else try self.fold(r.count, r.body.file().?, tid, f.mark);
             switch (result) {
                 .matched, .nothing => self.account(sum, j, says, covers),
+                // A name no report says can be one its maker gave it in hiding.
+                .made_unsaid => if (!of_name or sum.told) self.account(sum, j, says, covers),
                 // The report lost could be another run's, of the same act.
                 .kernel_gap => sum.gap = true,
                 .matched_seen => if (!of_name or self.isNameSeen(j)) {
@@ -1878,8 +2197,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (h.is.own and !sum.any) sum.reason = .no_key;
                 // It may be a file's whose blocks the disk source forgot.
                 if (!h.is.own and !sum.any and self.forgotten[f.count].blocks and (f.count != self.current or self.blind.any(c))) sum.gap = true;
+                if (h.is.unsure and !sum.any) sum.gap = true;
                 return;
             };
+            const here = self.lists.inCommit(self.listOf(f.count, key), c).?;
             const says: Answered.Says = .{
                 .mark = f.mark,
                 .op = h.op,
@@ -1889,11 +2210,13 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .needs = sum.needs.bits(),
                 .any = sum.any,
                 .gap = sum.gap,
-                // A name in a directory whose blocks are forgotten is not seen: which are said matters.
-                .told = !h.is.name or !self.forgotten[f.count].blocks or self.isNameTold(f, key),
+                // A name in a directory whose blocks are forgotten is not seen, nor who gave a file those it
+                // was made with: which are said matters.
+                .told = !h.is.name or !(self.forgotten[f.count].blocks or here.made) or self.isNameTold(f, key),
                 .nameless = h.change.isNone(),
+                .in_place = f.in_place,
             };
-            var answers = self.lists.answersOf(self.lists.inCommit(self.listOf(f.count, key), c).?);
+            var answers = self.lists.answersOf(here);
             while (answers.next()) |x| {
                 self.walked(1);
                 if (std.meta.eql(x.says, says)) return sum.merge(&x.sum);
@@ -1922,7 +2245,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (h.is.freed) return self.accountsFreeing(i, l, sum);
             const ended = self.lists.endedBefore(l, c);
             const data = h.is.content and !f.raw_only and !h.is.truncate;
-            const c_time = self.timeOf(f.count, c);
+            const c_time = self.timeOfFact(f);
             if (h.is.name or data) for (self.within(l.names, if (data) c -| create_window else c, c)) |j| {
                 const r = &self.kept[j];
                 if (!inWindow(r, f)) continue;
@@ -1942,6 +2265,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (h.op == .change) for (self.within(l.attributes, c, c)) |j| {
                 if (inWindow(&self.kept[j], f)) try self.accountFolded(sum, j, f, self.kept[j].body.setattr.sets);
             };
+            const is_block = h.range_count == 1 and h.ranges[0].len == 1;
+            if (h.op == .write and is_block) for (self.within(l.attributes, c, c)) |j| {
+                if (inWindow(&self.kept[j], f) and self.zeroesRest(j)) try self.accountFolded(sum, j, f, .all);
+            };
             if (!f.raw_only) {
                 // Data that lands after its write moves no time: that is a later write's.
                 const landed: Parts = if (h.op == .change) .{ .size = true, .blocks = true, .rest = true } else .all;
@@ -1951,7 +2278,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (data) try self.accountsOpen(sum, i, l, ended, c_time, landed);
                 // One `write(2)` can change the time in one transaction and the size in the next: the
                 // report names the last, and accounts for a change of time or size alone in the one
-                // before. Its data, and blocks allocated for it, never land before it.
+                // before, unless one from before a checkpoint can be of that. Its data, and blocks allocated
+                // for it, never land before it.
                 const near: Parts = switch (h.op) {
                     .change => if (h.is.truncate) .{} else .content,
                     .write => .all,
@@ -1960,12 +2288,35 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (!near.isNone()) for (self.within(l.writes_by_tid, c, c)) |j| {
                     if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, near);
                 };
-                if (h.op == .change and !h.is.truncate and !h.parts.blocks and c < never) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
+                if (h.op == .change and !h.is.truncate and !h.parts.blocks and c < never and !self.isCut(i)) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
                     if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, .{ .size = true, .time = true });
                 };
+                if (h.op == .write and !raw and c < never) {
+                    var beside: Summary = .{};
+                    // One transaction runs while the one before it is being committed. Data synced in place
+                    // then is counted with the first and its report names the second.
+                    if (planted != .ahead_is_hidden) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
+                        if (inWindow(&self.kept[j], f)) beside.add(self.kept[j].author, self.kept[j].n, .all);
+                    };
+                    // The block a size set zeroes the rest of can be one of several, and land as early.
+                    for (self.within(l.attributes, c, c + 1)) |j| {
+                        if (self.tids[j] == c and is_block) continue;
+                        if (inWindow(&self.kept[j], f) and self.zeroesRest(j)) beside.add(self.kept[j].author, self.kept[j].n, .all);
+                    }
+                    var both = sum.*;
+                    both.addAll(&beside, .all);
+                    if (!both.opinion().eql(sum.opinion())) sum.gap = true;
+                }
             }
             if (data and !sum.gap and self.couldWait(l, f, key)) sum.gap = true;
             if (!sum.needs.isNone() and !sum.gap and h.op == .change) try self.accountsEffect(i, l, sum, c_time, ended);
+        }
+
+        /// Whether attribute report `j` sets a size inside a block, or can: the kernel zeroes the rest of the
+        /// block the file ends in, or ended in before it grew. Nothing is left to zero of one cut to nothing.
+        fn zeroesRest(self: *const Self, j: u32) bool {
+            const x = &self.kept[j].body.setattr;
+            return planted != .zeroed_is_hidden and x.sets.size and x.size != 0;
         }
 
         /// Whether a report says that the file was made in the fact's transaction.
@@ -1995,7 +2346,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 n += 1;
                 switch (self.classes[j]) {
                     .write => writes += 1,
-                    .name => names += 1,
+                    .name => {
+                        names += 1;
+                        if (creates(self.kept[j].body.name.op) and (l.making == nil or self.tids[l.making] <= self.tids[j])) l.making = j;
+                    },
                     .attribute => attributes += 1,
                     .sync, .plain, .raw, .connection => {},
                 }
@@ -2069,6 +2423,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .doubt_at = if (known) |x| x.doubt_at else self.files.forgotten[l.count].doubt_at,
                 .state = if (known) |x| x.state else null,
                 .state_at = if (known) |x| x.state_at else 0,
+                .cut = if (known) |x| x.cut else .{},
             };
             const names = self.lists.idsOf(l.names);
             // What those up to the facts let go made is noted, and some of them are gone.
@@ -2079,6 +2434,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 last.commit = commit_n;
                 last.names = .{};
                 last.named = false;
+                last.made = false;
                 last.lands = false;
                 last.did = .{};
                 last.taken = .{};
@@ -2092,6 +2448,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     self.countNames(l.count, h, &last.known, commit_n);
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
+                    if (h.op == .create or h.is.unused) last.made = true;
                     if (h.is.lands) last.lands = true;
                     links = h.links orelse links;
                     if ((h.op == .change and !h.is.freed and !h.is.accessed) or h.op == .create) changed = true;
@@ -2134,6 +2491,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                         const below = if (g.opinion != null) g.ends_below else self.endsBelow(l, g);
                         last.did.end(below);
                         if (taken) last.taken.end(below);
+                        if (!h.is.lands) last.cut = last.cut.later(.{ .at = commit_n, .below = below });
                     }
                 }
                 if (last.did.ends) last.last_end = here;
@@ -2437,7 +2795,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     continue;
                 };
                 switch (try self.fold(f.count, nm.file, c, f.mark)) {
-                    .matched, .cancelled_out, .nothing => self.account(sum, j, h.parts, .content),
+                    .matched, .cancelled_out, .nothing, .made_unsaid => self.account(sum, j, h.parts, .content),
                     // Another name could have been made in a directory whose names are not seen.
                     .matched_seen => if (self.isBlind(f.count, key.ino, c)) {
                         sum.gap = true;
@@ -2628,9 +2986,22 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return true;
         }
 
+        /// Whether a raw write that covers blocks of a fact may have been spent before it, on a fact left out.
+        fn isRawUnsure(self: *const Self, f: *const KeptFact, h: *const HeldFile) bool {
+            if (self.forgotten[f.count].left_out == null) return false;
+            var it = self.rawsOf(h);
+            while (it.next()) |j| {
+                const r = &self.kept[j];
+                if (inWindow(r, f) and r.closed_at >= f.commit and r.author.of == .none and r.author.of.none == .gap) return true;
+            }
+            return false;
+        }
+
         /// Whether the data a fact shows landed could be that of a raw write there was no room for, in the
-        /// fact's window: then what was written to the file before can still land.
+        /// fact's window, or of one that may have been spent before: then what was written to the file before
+        /// can still land.
         fn couldBeRaw(self: *const Self, f: *const KeptFact, raw_only: bool) bool {
+            if (raw_only and (f.raw_unsure or (f.opinion == null and self.isRawUnsure(f, &f.body.file)))) return true;
             const x = self.forgotten[f.count].raws orelse return false;
             if (raw_only or !f.body.file.is.lands or x.lo >= f.mark) return false;
             return x.hi >= self.counts.windowStart(f.count, .{ .commit = f.commit }, false) catch |err| switch (err) {
@@ -2777,7 +3148,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (made and told.isNone() and shown.isNone()) return .cancelled_out;
             const all = told.eql(shown);
-            if (!all and !told_seen.eql(shown)) {
+            const unsaid = !made and if (here) |x| x.made else false;
+            if (!all and !told_seen.eql(shown) and !unsaid) {
                 // The names of a file from before anything was seen are not known: nor is that the
                 // disk still shows the one said removed.
                 if (only_removed and !seen and self.leftUpTo(l, tid) == .before) return .nothing;
@@ -2785,7 +3157,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (attributes and st == null and !names) return .nothing;
             if (mode == .not_shown or (length == .not_shown and !wrote)) return .mismatch;
-            return if (all) .matched else .matched_seen;
+            if (all) return .matched;
+            return if (unsaid) .made_unsaid else .matched_seen;
         }
 
         // --- the reports' own opinions ----------------------------------------------------
@@ -2857,6 +3230,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .{ .none = .kernel_gap }
                 else
                     .mismatch,
+                .made_unsaid => .{ .none = if (try self.lostFellow(j, seen.mark)) .kernel_gap else .nothing_to_compare },
                 .cancelled_out => .{ .none = .cancelled_out },
                 .kernel_gap => .{ .none = .kernel_gap },
                 .nothing => .{ .none = .nothing_to_compare },
@@ -2865,10 +3239,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// Whether another report of the file and transaction of report `j` can have been lost: by the
         /// ring, since the moment the transaction comes after and up to its commit's mark, or let go for
-        /// room. What those kept come to is then no lie.
+        /// room; or be of the count a restore left. What those kept come to is then no lie.
         fn lostFellow(self: *const Self, j: u32, below: Number) Error!bool {
             const c = self.kept[j].count;
             const tid = self.tids[j];
+            // One from before the checkpoint the count starts from.
+            if (self.counts.infos[c].parent) |p| if (tid <= p.commit) return true;
             if (self.forgotten[c].file) |x| if (tid >= x.lo and tid <= x.tid) return true;
             return self.counts.gapIn(c, try self.counts.windowStart(c, .{ .commit = tid }, false), below);
         }
@@ -2991,6 +3367,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const unknown = self.files.unknownTo(c, key);
             if (unknown > 0 and from <= unknown +| 1) return .nothing_to_compare;
             if (self.forgotten[c].left_out) |h| if (from <= h.hi +| 1) return .disk_gap;
+            if (self.forgotten[c].raw_unsure > 0 and from <= self.forgotten[c].raw_unsure +| 1) return .disk_gap;
             if (if (self.files.find(c, key)) |x| x.short else self.files.forgotten[c].short) return .kernel_gap;
             if (self.forgotten[c].file) |f| if (from <= f.tid +| 1) return .kernel_gap;
             return null;
@@ -3228,6 +3605,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             if (f.ends) {
                 x.ended_at = @max(x.ended_at, c);
                 if (c >= x.waiting) x.waiting = 0;
+                if (!h.is.lands) x.cut = x.cut.later(.{ .at = c, .below = f.ends_below });
             }
             if (content) x.content_at = @max(x.content_at, c);
         }
@@ -3286,6 +3664,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                             if (self.settlesKept(j)) continue;
                             const x = self.files.get(r.count, r.body.sync.file);
                             x.synced_below = @max(x.synced_below, r.body.sync.head);
+                            // Those of the writes before it: it goes after them.
+                            if (x.last_write) |*w| if (w.n < r.body.sync.head) {
+                                w.reach = @min(w.reach, tid);
+                            };
                         },
                         .raw => if (r.closed_at > s) continue,
                         // A second line of the same connection finds its socket again.

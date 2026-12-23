@@ -2,7 +2,7 @@
 //! sends, and the one-shot callback ports the engine opens on the Mac.
 //!
 //! - **Links.** The guest's `BROWSER` connects to the Mac's vsock port `browser_port`, which
-//!   libkrun connects to `{computer}/signin.sock`, and writes one `SILK` frame. The link is read
+//!   libkrun connects to `{data}/h/<hex16>-sign`, and writes one `SILK` frame. The link is read
 //!   again here (`signin.browser.decode`) and only a link that reads is sent to the monitors as
 //!   `link_requested`, and kept until an engine has it (`owed`). Nothing is opened here: the engine
 //!   asks the owner first.
@@ -13,7 +13,10 @@
 //!   bytes, most significant first, then the browser's request, ends its side, and reads the reply
 //!   to its end. No byte of it reaches the browser, which `signin.listener` answers. When the
 //!   forward is done, `port_finished` goes to the monitors, or as the port closes when none came,
-//!   and again each time an engine asks again while the port is still open here.
+//!   and again each time an engine asks again while the port is still open here. The engine closes
+//!   the port once it has that; until then it answers that the sign-in ended, and gives its place to
+//!   the next sign-in that needs it. A port once closed is never bound again: an open read after its
+//!   close would bind one that nobody closes (`BindOnce`).
 
 const std = @import("std");
 const io = @import("io");
@@ -34,14 +37,14 @@ pub const browser_port: u32 = 2201;
 /// The vsock port in the guest that passes a callback to the program waiting on its loopback.
 pub const callback_port: u32 = 2202;
 /// The callback ports open at once.
-pub const ports_max = 4;
+pub const ports_max = control.sign_in_ports_max;
 /// What a forward's exchange takes in all: a guest that sends its reply a byte at a time never
 /// holds the port's one thread longer.
 const exchange_total_ms = 15_000;
 /// What a link's sender has to write its frame.
 pub const frame_timeout_ms = 2_000;
 
-/// The links sent by the guest's `BROWSER`, read off `{computer}/signin.sock`.
+/// The links sent by the guest's `BROWSER`, read off `{data}/h/<hex16>-sign`.
 pub const Links = struct {
     server: *serve.Server,
     /// The links the engine has not said it has.
@@ -204,12 +207,16 @@ pub const Ports = struct {
     callback_len: usize = 0,
     mutex: sys.Mutex = .{},
     slots: [ports_max]?*Port = @splat(null),
+    /// The ids closed, each never bound from then on.
+    ended: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// An id closed could not be kept for want of memory: nothing opens any more.
+    forgot: bool = false,
     /// `closeAll` began: no port opens any more, so none outlives the ports.
     closed: bool = false,
 
-    pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, dir: []const u8) error{NameTooLong}!void {
+    pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, callback: []const u8) error{NameTooLong}!void {
         p.* = .{ .gpa = gpa, .server = server };
-        const path = try sys.pathZ(&p.callback_buf, "{s}/callback.sock", .{dir});
+        const path = try sys.pathZ(&p.callback_buf, "{s}", .{callback});
         p.callback_len = path.len;
     }
 
@@ -219,22 +226,39 @@ pub const Ports = struct {
 
     pub const OpenError = error{ BadLink, BadId, InUse, Full, OpenFailed, OutOfMemory, ThreadFailed, Closed };
 
-    /// Opens the callback port `link_text`'s `redirect_uri` names, as port `id`.
+    /// Opens the callback port `link_text`'s `redirect_uri` names, as port `id`. One not closed yet
+    /// whose sign-in is done goes for it, when it holds that port of the Mac or the last place. Asked
+    /// again for a port it opened, by an engine that did not hear so, it says so again.
     pub fn open(p: *Ports, id: u64, link_text: []const u8) OpenError!void {
         const link = signin.url.parse(link_text) catch return error.BadLink;
         const id32 = std.math.cast(u32, id) orelse return error.BadId;
+        var ended: ?u64 = null;
+        // Said again once the lock is let go: the engine may not have heard it.
+        defer if (ended) |e| p.server.push(.{ .port_finished = .{ .port_id = e } });
         p.mutex.lock();
         defer p.mutex.unlock();
-        if (p.closed) return error.Closed;
+        if (p.closed or p.forgot or p.ended.contains(id)) return error.Closed;
         var free: ?usize = null;
+        var done: ?usize = null;
+        var holds_port = false;
         for (p.slots, 0..) |slot, i| {
             const s = slot orelse {
                 if (free == null) free = i;
                 continue;
             };
-            if (s.id == id) return error.InUse;
+            if (s.id == id) return if (s.port.matchesLink(&link)) {} else error.InUse;
+            if (!s.finished.load(.acquire)) continue;
+            const same = s.port.port == link.port;
+            if (done == null or same) done = i;
+            holds_port = holds_port or same;
         }
-        const at = free orelse return error.Full;
+        const at = (if (holds_port) done else free orelse done) orelse return error.Full;
+        if (p.slots[at]) |old| {
+            ended = old.id;
+            p.slots[at] = null;
+            p.remember(old.id);
+            p.end(old);
+        }
         const port = try p.gpa.create(Port);
         errdefer p.gpa.destroy(port);
         port.* = .{ .ports = p, .id = id, .wake = sys.Wake.init() catch return error.OpenFailed };
@@ -245,12 +269,21 @@ pub const Ports = struct {
         p.slots[at] = port;
     }
 
+    /// The mutex is held.
+    fn remember(p: *Ports, id: u64) void {
+        if (p.closed) return;
+        p.ended.put(p.gpa, id, {}) catch |err| switch (err) {
+            error.OutOfMemory => p.forgot = true,
+        };
+    }
+
     /// Closes port `id`: its thread ends and its sockets close. A port that never forwarded is
-    /// finished now. A port not open is closed already.
+    /// finished now. A port not open is closed already, and is not opened any more.
     pub fn close(p: *Ports, id: u64) void {
         const port = blk: {
             p.mutex.lock();
             defer p.mutex.unlock();
+            p.remember(id);
             for (&p.slots) |*slot| {
                 const s = slot.* orelse continue;
                 if (s.id != id) continue;
@@ -303,6 +336,8 @@ pub const Ports = struct {
     pub fn closeAll(p: *Ports) void {
         p.mutex.lock();
         p.closed = true;
+        p.ended.deinit(p.gpa);
+        p.ended = .empty;
         p.mutex.unlock();
         for (0..ports_max) |i| {
             const port = blk: {

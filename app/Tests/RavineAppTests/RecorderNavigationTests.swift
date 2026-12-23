@@ -17,7 +17,7 @@ import Testing
     static func model(_ lines: [RecordLine], only kinds: Set<RecordKindFilter>? = nil) async throws -> RecorderModel {
         let key = RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
-            versions: [1], epoch: 1, window: .live, pill: .all, search: "", allowedKinds: kinds)
+            versions: [1], window: .live, pill: .all, search: "", allowedKinds: kinds)
         return try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
     }
 
@@ -50,6 +50,32 @@ import Testing
         #expect(RecorderModel.wanted(2, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 2))
         #expect(RecorderModel.wanted(3, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(9), seq: 3))
         #expect(RecorderModel.wanted(8, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 8))
+    }
+
+    /// A line older than those the app holds is not in the list: the jump goes to the oldest there is, and
+    /// only when lines were let go.
+    @Test func aJumpToALineLetGoGoesToTheOldestHeld() {
+        let lines = [Self.line(5, computer: 9), Self.line(500), Self.line(501)]
+        func held(_ seq: UInt64, of computer: UInt64 = 1, isCut: Bool = true, unreadable: [PresentedUnreadableLine] = []) -> UInt64 {
+            RecorderModel.oldestHeld(
+                RecordLineID(scope: .computer(computer), seq: seq), in: lines, unreadable: unreadable, isCut: isCut).seq
+        }
+        #expect(held(412) == 500 && held(501) == 501 && held(900) == 900)
+        #expect(held(2, of: 9) == 5 && held(2, of: 7) == 2, "each computer numbers its own")
+        #expect(held(412, isCut: false) == 412)
+        let bad = PresentedUnreadableLine(UnreadableRecordLine(seq: 499, after: nil, raw: "{", reason: "cut"), scope: .computer(1))
+        #expect(held(499, unreadable: [bad]) == 499, "held, and shown apart")
+    }
+
+    /// The spine draws activity whose lines were let go: a click on it opens the oldest line held.
+    @Test func aClickOnActivityLetGoOpensTheOldestLineHeld() {
+        let lines = [Self.line(500), Self.line(501)]
+        func opened(_ seconds: Int64, isCut: Bool = true) -> UInt64? {
+            SpineBench.oldestHeld(after: seconds * 1_000_000_000, in: lines, isCut: isCut)?.seq
+        }
+        #expect(opened(10) == 500 && opened(499) == 500)
+        #expect(opened(500) == nil && opened(900) == nil, "the nearest line is held")
+        #expect(opened(10, isCut: false) == nil && SpineBench.oldestHeld(after: 1, in: [], isCut: true) == nil)
     }
 
     // MARK: Steps
@@ -86,15 +112,34 @@ import Testing
         func words(_ shown: [RecordLine], held: [RecordLine]) async throws -> [String] {
             let key = RecorderKey(
                 count: shown.count, firstSeq: shown.first?.seq, lastSeq: shown.last?.seq, shown: shown.count,
-                versions: [1], epoch: 1, window: .live, pill: .all, search: "")
+                versions: [1], window: .live, pill: .all, search: "")
             return try #require(await RecorderModel.build(lines: shown, key: key, version: 1, held: [held])).rows.map(\.plainText)
         }
         #expect(try await words(lines, held: lines) == [
-            "Opened port 3000 · forward · #4", "Port 3000 is open", "Closed port 3000", "Opened the preview · #5", "Closed the preview",
+            "Opening port 3000 · forward · #4", "Port 3000 is open", "Closed port 3000", "Opening the preview · #5", "Closed the preview",
         ])
         #expect(try await words([lines[2]], held: lines) == ["Closed port 3000"], "opened before the span shown")
         #expect(try await words([lines[1], lines[2]], held: [lines[1], lines[2]]) == ["The port opened as #4 is open", "Closed the port opened as #4"])
         #expect(try await words([lines[2]], held: [opening(1, 4, port: 8080, computer: 2)]) == ["Closed the port opened as #4"], "another computer's")
+    }
+
+    // MARK: Answers
+
+    /// A Deny the engine puts in a line whose yes was kept takes the yes back, and says so.
+    @Test func aDenyThatTakesBackAYesSaysSo() async throws {
+        func ask(_ seq: UInt64, _ status: String, _ answer: String? = nil, line: Int = 1) -> RecordLine {
+            var fields = HistoryTests.ask(line, status, answer: answer).1
+            fields["computer"] = nil
+            fields["computer_id"] = 1
+            return Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq) * 1_000_000_000, kind: "ask_line", fields: fields)
+        }
+        let taken = "Took back Allow once for a request to api.example.com", denied = "Deny for a request to api.example.com"
+        #expect(try await Self.model([ask(1, "held"), ask(2, "answered", "allow_once"), ask(3, "answered", "deny")]).rows.last?.plainText == taken)
+        #expect(try await Self.model([ask(1, "held"), ask(2, "answered", "deny")]).rows.last?.plainText == denied)
+        #expect(try await Self.model([
+            ask(1, "answered", "allow_once"), ask(2, "held"), ask(3, "answered", "deny"), ask(4, "answered", "allow_once"), ask(5, "answered", "deny", line: 2),
+        ]).rows.filter { $0.plainText == denied }.map(\.line.seq) == [3, 5])
     }
 
     // MARK: The filter
@@ -109,7 +154,7 @@ import Testing
         #expect(lines[0].fields["path"]?.stringValue == name)
         for query in [name, "write \(name)", ShownText.escaped(name)] {
             let key = RecorderKey(
-                count: 1, firstSeq: 1, lastSeq: 1, shown: 1, versions: [1], epoch: 1, window: .live, pill: .all, search: query)
+                count: 1, firstSeq: 1, lastSeq: 1, shown: 1, versions: [1], window: .live, pill: .all, search: query)
             #expect(try #require(await RecorderModel.build(lines: lines, key: key, version: 1)).rows.count == 1, "\(query)")
         }
         let report = Wire.recordLine(
@@ -168,6 +213,20 @@ import Testing
         #expect(headers.map(\.spanDetail) == ["after #1 → #2 · forked to c2", "from fork at #2 → #6"])
     }
 
+    /// The line of the checkpoint a receipt begins at can be older than those held: it is named all the same.
+    @Test func aReceiptCutShortNamesWhereItBegins() {
+        let cut: [ReceiptCut.Segment] = [
+            .init(computer: 1, afterSeq: nil, throughSeq: 499), .init(computer: 1, afterSeq: 610, throughSeq: 700),
+            .init(computer: 2, afterSeq: nil, throughSeq: 5),
+        ]
+        func details(from: UInt64?) -> [String] {
+            RecorderSegmentMeta.of(
+                cut, from: from, name: { "c\($0)" }, checkpoint: { [1: [700: 4], 2: [5: 9]][$0]?[$1] }, forkedAt: { [2: 4][$0] }).map(\.spanDetail)
+        }
+        #expect(details(from: 1) == ["after #1 → #4 · forked to c2", "from fork at #4 → #9"])
+        #expect(details(from: nil).first == "from start → #4 · forked to c2")
+    }
+
     /// A receipt that begins at a restore begins after the checkpoint restored.
     @Test func aStretchThatBeginsAtARestoreNamesItsCheckpoint() {
         let cut: [ReceiptCut.Segment] = [.init(computer: 1, afterSeq: 8, throughSeq: 12)]
@@ -175,6 +234,71 @@ import Testing
     }
 
     // MARK: Hosts
+
+    /// A host that is down, a name that is nowhere and a program that left are no refusal: the
+    /// computer neither reached the host nor was kept from it.
+    @Test(arguments: ["host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time"])
+    func aConnectionThatFailedIsNotRefused(_ why: String) {
+        func ended(_ seq: UInt64, _ why: String) -> RecordLine {
+            Self.line(seq, ["id": seq, "host": "db.example.com", "address": "203.0.113.9:443", "way": "refused", "why": why, "denied": true])
+        }
+        let entry = NetworkHostTally.of([ended(1, why), ended(2, why), ended(3, "outbound-denied")]).first
+        #expect(entry?.refused == 1 && entry?.reaches == 0 && entry?.lines.count == 3)
+        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(ended(1, why))).hasPrefix("Did not reach db.example.com: "))
+        #expect(WorkbenchRecordFormatter.plainText(PresentedRecordLine(ended(3, "outbound-denied"))) == "db.example.com refused")
+        let profile = StratumProfile(log: RecordLog(lines: [ended(1, why), ended(3, "outbound-denied")]), nowNs: 4_000_000_000)
+        #expect(profile.refusedCount == 1 && profile.hostCount == 0)
+        let seen = BoundarySeenHost.build(lists: nil, lines: [ended(1, why)], allowed: [])
+        #expect(seen.allSatisfy { !$0.summary.contains("refused") && !$0.summary.contains("reached") })
+    }
+
+    /// A host reached and then refused is said to have been both.
+    @Test func aHostReachedAndRefusedSaysBoth() {
+        let reached = (1...12).map { Self.line(UInt64($0), ["id": $0, "host": "paste.example", "way": "ended"]) }
+        let refused = Self.line(13, ["id": 13, "host": "paste.example", "way": "refused", "why": "outbound-denied", "denied": true])
+        func summary(_ lines: [RecordLine]) -> [String] { BoundarySeenHost.build(lists: nil, lines: lines, allowed: []).map(\.summary) }
+        #expect(summary(reached + [refused]) == ["reached 12× · refused 1×"])
+        #expect(summary(reached) == ["reached 12×"] && summary([refused]) == ["refused 1×"])
+    }
+
+    /// A connection Ravine reads has two lines, which do not both say that a host was reached.
+    @Test func theTwoLinesOfAConnectionAreToldApart() {
+        func line(_ fields: [String: Any]) -> String { NetworkHostTally.word(Self.line(1, fields.merging(["host": "a.example", "id": 1]) { a, _ in a })) }
+        #expect(line(["way": "ended"]) == "reached" && line(["way": "closed", "bytes_out": 1, "bytes_in": 1]) == "ended")
+        #expect(line(["way": "passed", "bytes_out": 1, "bytes_in": 1]) == "reached" && line([:]) == "reached")
+        #expect(line(["way": "refused", "why": "outbound-denied", "denied": true]) == "refused")
+    }
+
+    /// The bytes of a connection Ravine reads are told when it ends: until then they are not zero.
+    @Test func theBytesOfAnOpenConnectionAreNotSaidToBeNone() throws {
+        func opened(_ seq: UInt64, _ id: Int) -> RecordLine { Self.line(seq, ["id": id, "host": "api.example.com", "way": "ended"]) }
+        func closed(_ seq: UInt64, _ id: Int) -> RecordLine {
+            Self.line(seq, ["id": id, "host": "api.example.com", "way": "closed", "bytes_out": 10_000, "bytes_in": 20_000])
+        }
+        func columns(_ lines: [RecordLine]) throws -> [String] {
+            let columns = NetworkColumns(try #require(NetworkHostTally.of(lines).first), whole: SpanWholeness(gapCount: 0, isCut: false, unreadableCount: 0, receiptLeftOut: nil))
+            return [columns.reaches, columns.bytesOut, columns.bytesIn]
+        }
+        #expect(try columns([opened(1, 1)]) == ["1", "—", "—"])
+        #expect(try columns([opened(1, 1), closed(2, 1)]) == ["1", "10 KB", "20 KB"])
+        #expect(try columns([opened(1, 1), closed(2, 1), opened(3, 2)]) == ["2", "≥10 KB", "≥20 KB"])
+    }
+
+    /// Two computers of one receipt number their connections alike, and so do two runs of one: each is a
+    /// connection of its own.
+    @Test func connectionsOfOneNumberAreToldApart() throws {
+        func line(_ seq: UInt64, _ way: String, computer: UInt64 = 1) -> RecordLine {
+            var fields: [String: Any] = ["id": 7, "host": "api.example.com", "way": way]
+            if way == "closed" { fields.merge(["bytes_out": 1_000, "bytes_in": 2_000]) { a, _ in a } }
+            return Self.line(seq, computer: computer, fields)
+        }
+        // Computer 9's goes on; computer 1's began before the span.
+        let across = try #require(NetworkHostTally.of([line(1, "ended", computer: 9), line(2, "closed")]).first)
+        #expect(across.reaches == 2 && across.uncounted == 1)
+        // The first run ended with its helper.
+        let runs = try #require(NetworkHostTally.of([line(1, "ended"), line(2, "ended"), line(3, "closed")]).first)
+        #expect(runs.reaches == 2 && runs.uncounted == 1 && runs.bytesOut == 1_000)
+    }
 
     /// A connection refused before its host is known has only an address: it is named by it.
     @Test func aConnectionWithoutAHostIsNamedByItsAddress() {

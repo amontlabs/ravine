@@ -67,6 +67,10 @@ public enum UserText {
     public static let connectionReplacedForAction = "The connection changed before this action was sent. Nothing was changed."
     /// An action ended without the app knowing whether the engine carried it out.
     public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
+    /// The link is gone once approved, and the program that asked still waits.
+    public static func linkNotOpened(in computer: String?) -> String {
+        "The sign-in page did not open in your browser. Start the sign-in again in \(computer ?? "the computer")."
+    }
     /// An answer given on an ask that changed since it was read.
     public static let askChanged = "The ask changed since you read it: read it again and answer."
     public static let askAnsweredOrBusy = "This request is already answered, or its computer is busy."
@@ -103,6 +107,8 @@ public enum UserText {
     public static let exportFolderMissing = "The folder for the export does not exist. Choose another one."
     public static let exportFileIsLink = "The export would be written through a link. Choose another file name."
 
+    public static let exportOnServer = "Only for computers on this Mac."
+
     /// A secret was added or attached: what the computer sees in its place.
     public static func placeholderReady(name: String?) -> String {
         if let name {
@@ -129,6 +135,12 @@ public enum UserText {
         }
     }
 
+    /// Making a computer from a recipe failed for `why`, as `ravine` said it. The computer may be there, with
+    /// less than its recipe has.
+    public static func recipeFailed(_ computer: String, from recipe: String, _ why: String) -> String {
+        "Making \(computer) from \(recipe) failed. \(why)"
+    }
+
     public static func outcomeUnknown(_ error: RavineError) -> String {
         "\(error.userMessage) The app is reading the current state again."
     }
@@ -146,10 +158,11 @@ public enum UserText {
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
             attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
             exportWritten, exportCopied, exportNotAllowed,
-            exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
+            exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink, exportOnServer,
             placeholderReady(name: "github"), placeholderReady(name: nil),
             why(.diskFull), why(.diskFailed),
             paused("web", for: .diskFull, on: .local), paused("web", for: .diskFailed, on: .local),
+            recipeFailed("web", from: "dev", "The recipe's disk was not built."),
             outcomeUnknown(.failed(.outcomeUnknown, message: "outcome_unknown")),
         ]
     }

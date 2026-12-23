@@ -19,7 +19,8 @@ struct BoundaryDockContent: View {
         // The row as the engine has it now: the dock stays open while the computer changes.
         let row = store.projection?.computer(computer.id) ?? computer
         let ports = (store.projection?.ports ?? []).filter { $0.computer == row.id }.sorted { $0.guestPort < $1.guestPort }
-        let ghosts = BoundaryGhosts(actions: store.actions.underWay, computer: row.id, ports: ports)
+        let ghosts = BoundaryGhosts(
+            actions: store.actions.underWay, computer: row.id, ports: ports, operations: store.projection?.operations ?? [])
         let held = store.computerIsHeld(row.id)
         let highlightedHost = shell.highlightedBoundaryHost(for: row.id)
 
@@ -120,10 +121,15 @@ struct BoundaryGhosts: Equatable {
 
     /// The mode asked, while it is under way.
     var mode: NetworkMode?
+    /// What makes the boundary narrower and was not asked here, but with the command or before the app was
+    /// opened. The engine tells its kind, and not the host or the secret.
+    var elsewhere: Set<OperationKind> = []
     /// The mode change may or may not have been carried out.
     var modeIsUnknown = false
     var allowing: [String] = []
     var revoking: [String] = []
+    /// The hosts being revoked by taking back the rule that let them through.
+    var revokedByRule: [String] = []
     var reading: [String] = []
     var unreading: [String] = []
     var opening: [OpenPort] = []
@@ -146,23 +152,34 @@ struct BoundaryGhosts: Equatable {
     /// A host change under way that shows as a pending row of the host list.
     struct PendingHost: Hashable {
         let progress: String
-        let host: String
+        /// Nil for a change that was not asked here.
+        let host: String?
     }
 
     /// The pending rows under the host list: a host being allowed or read that is not on the
     /// list yet; a host being unread that left it, as unread takes the host off the read list
-    /// when it is called, and stays shown until the helper confirms; and a host being revoked
-    /// while it is still allowed.
-    func pendingHostRows(listed: Set<String>, allowed: Set<String>) -> [PendingHost] {
+    /// when it is called, and stays shown until the helper confirms; and a host being revoked, which
+    /// leaves it in the same way. One still listed shows the change on its own row.
+    func pendingHostRows(listed: Set<String>) -> [PendingHost] {
         allowing.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.allow, host: $0) }
             + reading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.read, host: $0) }
             + unreading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.unread, host: $0) }
-            + revoking.filter { allowed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+            + Set(revoking + revokedByRule).subtracting(listed).sorted().map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+            + (elsewhere.contains(.unreadHost) ? [PendingHost(progress: DesignCopy.Progress.unread, host: nil)] : [])
+            + (elsewhere.contains(.revokeHost) ? [PendingHost(progress: DesignCopy.Progress.revoke, host: nil)] : [])
     }
 
+    /// The mode the control shows as on its way. One asked elsewhere shows on the knob: the engine puts a
+    /// narrower mode there at the call, and does not tell where a wider one goes.
+    func pendingMode(on mode: NetworkMode) -> NetworkMode? { self.mode ?? (elsewhere.contains(.setMode) ? mode : nil) }
+
+    /// The secrets being taken from the computer that the engine lists on it no more: one still listed shows
+    /// it on its own row.
+    func pendingDetaches(attached: Set<UInt64>) -> [UInt64] { detaching.filter { !attached.contains($0) } }
+
     /// `ports` are this computer's open ports: a close names its port by the engine's number,
-    /// which only they tie to the computer.
-    init(actions: [ActionUnderWay], computer: UInt64, ports: [PortRow]) {
+    /// which only they tie to the computer. `operations` are the engine's, whoever asked for them.
+    init(actions: [ActionUnderWay], computer: UInt64, ports: [PortRow], operations: [OperationRow] = []) {
         let portIds = Set(ports.filter { $0.computer == computer }.map(\.id))
         for action in actions {
             let ours: Bool = if case .port(let id) = action.key { portIds.contains(id) } else { action.key.computer == computer }
@@ -182,13 +199,120 @@ struct BoundaryGhosts: Equatable {
             case .detachSecret(let secret): detaching.append(secret)
             case .grantService(let port, let name): granting.append(Granting(port: port, name: name))
             case .revokeService(let port): revokingServices.append(port)
-            case .addServiceRule, .removeServiceRule: continue
+            case .removeServiceRule(_, let host): if let host { revokedByRule.append(host) }
+            case .addServiceRule: continue
             // A pre-grant being removed shows on its own row, which is still listed.
             case .revokePorts, .addSecret, .deleteSecret, .setUpComputer, .forkComputer, .createCheckpoint, .restoreCheckpoint,
                  .lifecycle:
                 continue
             }
         }
+        let asked: [(OperationKind, Int)] = [
+            (.setMode, mode == nil ? 0 : 1), (.revokeHost, revoking.count), (.unreadHost, unreading.count),
+            (.detachSecret, detaching.count), (.revokeService, revokingServices.count),
+        ]
+        for (kind, own) in asked where operations.count(where: { $0.computer == computer && $0.kind == kind }) > own {
+            elsewhere.insert(kind)
+        }
+    }
+}
+
+// MARK: - The host list
+
+/// One host of a computer as its host list shows it: on the list of allowed hosts, let through
+/// whole by a rule of the computer (Allow & add makes one), or read. The list and such a rule each
+/// let the host through alone, so the row says it is allowed for either, and its x takes both back.
+/// A rule that denies the host whole (Always deny makes one) wins over both: the row says the host
+/// is always denied, and its x takes that rule back.
+struct BoundaryHostRow: Equatable, Identifiable {
+    let host: String
+    /// On the computer's list of allowed hosts.
+    var onList = false
+    var isRead = false
+    /// The ids of the rules that let the whole host through.
+    var allowRules: [String] = []
+    /// The ids of the rules that deny the whole host.
+    var denyRules: [String] = []
+
+    var id: String { host }
+    var isDenied: Bool { !denyRules.isEmpty }
+    var isAllowed: Bool { onList || !allowRules.isEmpty }
+
+    /// The hosts of `computer` by name, from its row and the rules among `rules` that name one of
+    /// them and nothing else.
+    static func rows(of computer: ComputerRow, rules: [RuleRow]) -> [BoundaryHostRow] {
+        var byHost: [String: BoundaryHostRow] = [:]
+        for host in computer.hosts { byHost[host, default: BoundaryHostRow(host: host)].onList = true }
+        for host in computer.readHosts { byHost[host, default: BoundaryHostRow(host: host)].isRead = true }
+        for row in rules where row.computer == computer.id && row.rule.namesWholeHost {
+            let host = row.rule.host
+            switch row.rule.action {
+            case .allow: byHost[host, default: BoundaryHostRow(host: host)].allowRules.append(row.rule.id)
+            case .deny: byHost[host, default: BoundaryHostRow(host: host)].denyRules.append(row.rule.id)
+            case .hold: break
+            }
+        }
+        return byHost.values.sorted { $0.host < $1.host }
+    }
+
+    /// What its x sends, one step after the other: off the list, then each rule that lets it
+    /// through; for a host denied, each rule that denies it, and what lets it through stays.
+    func revoke(computer: UInt64) -> [UserAction] {
+        if isDenied { return denyRules.map { .removeServiceRule(computer: computer, id: $0) } }
+        return (onList ? [.revokeHost(computer: computer, host: host)] : [])
+            + allowRules.map { .removeServiceRule(computer: computer, id: $0) }
+    }
+}
+
+/// A rule of the computer's own that decides less than every request to its host, or holds them: on
+/// some tools, a method or a path. It lists no host, and is shown on a row of its own to be seen and
+/// taken back. Always deny of a model call held for its tool makes one, `ravine network add-rule` any.
+/// The rules an extension brought go with the extension.
+struct BoundaryRuleRow: Equatable, Identifiable {
+    let rule: Rule
+
+    var id: String { rule.id }
+
+    /// What of its host it decides: a tool the provider runs, or the start of a request; empty for all
+    /// of it.
+    var what: String {
+        switch rule.tool {
+        case .equals(let kind): kind
+        case .versionedPrefix(let prefix): "\(prefix)…"
+        case .any: DesignCopy.Hosts.everyTool
+        case .none: [rule.method, rule.path].filter { !$0.isEmpty }.joined(separator: " ")
+        }
+    }
+
+    static func rows(of computer: UInt64, rules: [RuleRow]) -> [BoundaryRuleRow] {
+        rules.lazy.filter { $0.computer == computer }.map(\.rule)
+            .filter { !$0.isServiceRule && $0.extension.isEmpty && !($0.namesWholeHost && $0.action != .hold) }
+            .map(BoundaryRuleRow.init)
+            .sorted { ($0.rule.host, $0.what, $0.id) < ($1.rule.host, $1.what, $1.id) }
+    }
+}
+
+extension AttachNeeds {
+    /// The same with the hosts a rule of the computer lets through whole counted as allowed.
+    init(secret: SecretRow, computer: ComputerRow, rules: [RuleRow]) {
+        self.init(
+            secretHosts: secret.hosts, mode: computer.networkMode,
+            allowed: BoundaryHostRow.rows(of: computer, rules: rules).filter(\.isAllowed).map(\.host),
+            readHosts: computer.readHosts)
+    }
+}
+
+extension RavineStore {
+    /// Whether one of `steps` is under way, or waits for the one before it.
+    func isUnderWay(anyOf steps: [UserAction]) -> Bool {
+        func matches(_ kind: UserAction.Kind, _ key: ActionKey) -> Bool { steps.contains { $0.kind == kind && $0.key == key } }
+        return steps.contains { actions[$0.key]?.kind == $0.kind }
+            || sequences.values.contains { $0.isBusy && zip($0.kinds, $0.keys).contains(where: matches) }
+    }
+
+    /// Why the last of `steps` that was not done was not, while none is under way.
+    func lastProblem(of steps: [UserAction]) -> String? {
+        steps.lazy.compactMap { self.lastProblem($0.key) }.first
     }
 }
 
@@ -210,10 +334,11 @@ struct BoundarySeenHost: Equatable, Identifiable {
 
     var isRefused: Bool { refused > 0 || listedRefused }
 
-    /// `refused 3×`, `reached 2×`, or `refused` or `seen` when the record held has no line of it.
+    /// `refused 3×`, `reached 2×`, both when it was both, or `refused` or `seen` when the record held has no
+    /// line that says either.
     var summary: String {
-        if refused > 0 { return "refused \(refused)×" }
-        if reached > 0 { return "reached \(reached)×" }
+        let counted = [reached > 0 ? "reached \(reached)×" : nil, refused > 0 ? "refused \(refused)×" : nil].compactMap { $0 }
+        if !counted.isEmpty { return counted.joined(separator: " · ") }
         return listedRefused ? "refused" : "seen"
     }
 
@@ -311,12 +436,15 @@ struct BoundaryRemoveButton: View {
     let action: @MainActor () -> Void
 
     @State private var hovering = false
+    @State private var clicks = UUID()
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.palette) private var palette
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-        Button(action: action) {
+        Button {
+            if ClickSeries.takesEvent(by: clicks) { action() }
+        } label: {
             Image(systemName: "xmark")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(hovering && isEnabled ? palette.ink : palette.ink3)
@@ -348,7 +476,7 @@ private struct BoundaryModeSection: View {
         VStack(alignment: .leading, spacing: 8) {
             BoundarySectionTitle("Network mode")
             SegmentedGhostControl(
-                options: [.closed, .limited, .open], active: computer.networkMode, pending: ghosts.mode,
+                options: [.closed, .limited, .open], active: computer.networkMode, pending: ghosts.pendingMode(on: computer.networkMode),
                 title: \.rawValue, compact: false,
                 pendingText: ghosts.modeIsUnknown ? "Outcome unknown" : DesignCopy.Progress.mode
             ) { mode in
@@ -406,10 +534,11 @@ private struct BoundaryAskUnlistedSection: View {
     }
 }
 
-/// The computer's one host list: each host allowed or read. Whether a host is allowed counts
-/// only in limited mode, where a host that is read but not allowed says so and is not reached.
-/// Reading is a switch of its own on every row, off unless the host is marked read, in every
-/// mode. In open mode the field adds a host with reading on; otherwise it allows the host.
+/// The computer's one host list: each host allowed, by the list or by a rule, or read. Whether a
+/// host is allowed counts only in limited mode, where a host that is read but not allowed says so
+/// and is not reached. Reading is a switch of its own on every row, off unless the host is marked
+/// read, in every mode. In open mode the field adds a host with reading on; otherwise it allows
+/// the host.
 private struct BoundaryHostsSection: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -429,15 +558,16 @@ private struct BoundaryHostsSection: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let allowed = Set(computer.hosts)
-        let read = Set(computer.readHosts)
-        let listed = allowed.union(read).sorted()
+        let rules = store.projection?.rules ?? []
+        let listed = BoundaryHostRow.rows(of: computer, rules: rules)
+        let ruleRows = BoundaryRuleRow.rows(of: computer.id, rules: rules)
         let limited = computer.networkMode == .limited
         let closed = computer.networkMode == .closed
         let addsRead = computer.networkMode == .open
         let live = store.connectionState.isLive
         let history = store.projection?.history
         let sent = store.sent(mine)
+        let pendingRows = ghosts.pendingHostRows(listed: Set(listed.map(\.host)))
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle(title: DesignCopy.Hosts.title, count: listed.count) {
                 if !listed.isEmpty {
@@ -453,19 +583,21 @@ private struct BoundaryHostsSection: View {
                 }
             }
             VStack(alignment: .leading, spacing: 0) {
-                if listed.isEmpty && ghosts.allowing.isEmpty && ghosts.reading.isEmpty && ghosts.unreading.isEmpty {
+                if listed.isEmpty && ruleRows.isEmpty && pendingRows.isEmpty {
                     Text(limited ? DesignCopy.Hosts.emptyLimited : DesignCopy.Hosts.empty)
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
                         .padding(.vertical, 2)
                 }
-                ForEach(listed, id: \.self) { host in
+                ForEach(listed) { row in
+                    let host = row.host
                     let key = ActionKey.host(computer: computer.id, host: host)
                     let underWay = store.actions[key]
                     let bare = BoundarySeenHost.bare(host)
                     let lit = highlightedHost != nil && highlightedHost == bare
-                    let isAllowed = allowed.contains(host)
-                    let isRead = read.contains(host)
+                    let isAllowed = row.isAllowed
+                    let isRead = row.isRead
+                    let revoke = row.revoke(computer: computer.id)
                     BoundaryRow(isLit: lit) {
                         Text(host)
                             .font(RavineFonts.monoFont(size: 12))
@@ -475,7 +607,13 @@ private struct BoundaryHostsSection: View {
                             .textSelection(.enabled)
                     } trailing: {
                         HStack(spacing: 8) {
-                            if limited && !isAllowed {
+                            if row.isDenied {
+                                // Before the list and the switch: neither lets a request through.
+                                Text(DesignCopy.Hosts.alwaysDenied)
+                                    .font(RavineFonts.monoFont(size: 11, weight: .medium))
+                                    .foregroundStyle(palette.carmine)
+                                    .lineLimit(1)
+                            } else if limited && !isAllowed {
                                 Text(DesignCopy.Hosts.notAllowed)
                                     .font(RavineFonts.monoFont(size: 11))
                                     .foregroundStyle(palette.amberText)
@@ -509,14 +647,24 @@ private struct BoundaryHostsSection: View {
                                 }
                                 .disabled(!live || underWay != nil || closed)
                             }
-                            if !isAllowed {
+                            if ghosts.revoking.contains(host) || ghosts.revokedByRule.contains(host) {
+                                // The row stays for what else lists it.
+                                BusySpinner(size: 11, color: palette.ink3)
+                                    .frame(width: 22, height: 22)
+                                    .help(DesignCopy.Progress.revoke)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(DesignCopy.Progress.revoke)
+                            } else if revoke.isEmpty {
                                 Color.clear.frame(width: 22, height: 22)
-                            } else if underWay?.kind == .revokeHost {
+                            } else if store.isUnderWay(anyOf: revoke) {
                                 BusySpinner(size: 11, color: palette.ink3)
                                     .frame(width: 22, height: 22)
                             } else {
-                                BoundaryRemoveButton(title: "Revoke \(host)") {
-                                    store.submit(.revokeHost(computer: computer.id, host: host), history: history)
+                                BoundaryRemoveButton(
+                                    title: row.isDenied
+                                        ? CopyTemplate.fill(DesignCopy.Hosts.removeDeny, ["what": host]) : "Revoke \(host)"
+                                ) {
+                                    store.submitInOrder(revoke, history: history)
                                 }
                                 .disabled(!live || underWay != nil)
                             }
@@ -533,9 +681,12 @@ private struct BoundaryHostsSection: View {
                             .disabled(!live)
                             .padding(.top, 4)
                     }
-                    ActionProblem(store.lastProblem(key), top: 4)
+                    ActionProblem(store.lastProblem(key) ?? store.lastProblem(of: revoke), top: 4)
                 }
-                ForEach(ghosts.pendingHostRows(listed: Set(listed), allowed: allowed), id: \.self) { row in
+                ForEach(ruleRows) { row in
+                    ruleRow(row, live: live, history: history)
+                }
+                ForEach(pendingRows, id: \.self) { row in
                     GhostPendingRow(progress: row.progress, subject: row.host)
                         .padding(.top, 2)
                 }
@@ -602,6 +753,39 @@ private struct BoundaryHostsSection: View {
         .onChange(of: newHost) { mine = nil }
     }
 
+    /// A rule as the rules of a service are shown: what it does, to what, and an x.
+    @ViewBuilder
+    private func ruleRow(_ row: BoundaryRuleRow, live: Bool, history: String?) -> some View {
+        let key = ActionKey.serviceRule(computer: computer.id, id: row.rule.id)
+        let whole = [row.rule.host, row.what].filter { !$0.isEmpty }.joined(separator: " ")
+        BoundaryRow {
+            HStack(spacing: 6) {
+                RuleActionTag(action: row.rule.action)
+                Text(row.rule.host)
+                    .foregroundStyle(palette.ink)
+                    .truncationMode(.middle)
+                Text(row.what)
+                    .foregroundStyle(palette.ink3)
+                    .truncationMode(.tail)
+            }
+            .font(RavineFonts.monoFont(size: 12))
+            .lineLimit(1)
+            .help(whole)
+            .accessibilityElement(children: .combine)
+        } trailing: {
+            if store.actions[key] != nil {
+                BusySpinner(size: 11, color: palette.ink3)
+                    .frame(width: 22, height: 22)
+            } else {
+                BoundaryRemoveButton(title: "\(DesignCopy.Hosts.serviceRemoveRule) \(row.rule.action.rawValue) \(whole)") {
+                    store.submit(.removeServiceRule(computer: computer.id, id: row.rule.id), history: history)
+                }
+                .disabled(!live)
+            }
+        }
+        ActionProblem(store.lastProblem(key), top: 4)
+    }
+
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// The host typed carries a subscription's sign-in and adding it would read it.
@@ -643,11 +827,11 @@ private struct BoundarySeenSection: View {
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
         let feed = store.feed(computer.id)
-        // A host on the list, allowed or read, is not "not on the list".
+        // A host with a row of its own in the host list is not "not on the list".
         let seen = cache.entries(
             computerId: computer.id, logVersion: feed.logVersion,
             lists: lists?.value, lines: feed.log.lines,
-            allowed: computer.hosts, readHosts: computer.readHosts)
+            listed: BoundaryHostRow.rows(of: computer, rules: store.projection?.rules ?? []).map(\.host))
         let history = store.projection?.history
         let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
         let referenceNs: Int64 = if let latest = feed.log.lines.last?.timeNs {
@@ -751,8 +935,7 @@ private final class BoundarySeenCache {
         let computerId: UInt64
         let logVersion: UInt64
         let lists: HostLists?
-        let allowed: [String]
-        let readHosts: [String]
+        let listed: [String]
     }
 
     private var cachedKey: Key?
@@ -760,11 +943,11 @@ private final class BoundarySeenCache {
 
     func entries(
         computerId: UInt64, logVersion: UInt64, lists: HostLists?, lines: [RecordLine],
-        allowed: [String], readHosts: [String]
+        listed: [String]
     ) -> [BoundarySeenHost] {
-        let key = Key(computerId: computerId, logVersion: logVersion, lists: lists, allowed: allowed, readHosts: readHosts)
+        let key = Key(computerId: computerId, logVersion: logVersion, lists: lists, listed: listed)
         if cachedKey == key { return cachedEntries }
-        let next = BoundarySeenHost.build(lists: lists, lines: lines, allowed: allowed + readHosts)
+        let next = BoundarySeenHost.build(lists: lists, lines: lines, allowed: listed)
         cachedKey = key
         cachedEntries = next
         return next
@@ -791,11 +974,13 @@ private struct BoundarySecretsSection: View {
         let attachments = (store.projection?.attachments ?? []).filter { $0.computer == computer.id }
         let attachedIds = Set(attachments.map(\.secret))
         let pendingIds = Set(ghosts.attaching.map(\.secretId))
+        let detaching = ghosts.pendingDetaches(attached: attachedIds)
+        let detachedElsewhere = ghosts.elsewhere.contains(.detachSecret)
         let free = secrets.filter { !attachedIds.contains($0.id) && !pendingIds.contains($0.id) }.sorted { $0.name < $1.name }
         let history = store.projection?.history
         let chosen = pick(in: free, history: history)
         let sent = mine.flatMap { store.sequences[$0] }
-        let needs = chosen.flatMap { id in secrets.first { $0.id == id } }.map { AttachNeeds(secret: $0, computer: computer) }
+        let needs = chosen.flatMap { id in secrets.first { $0.id == id } }.map { AttachNeeds(secret: $0, computer: computer, rules: store.projection?.rules ?? []) }
         let name: (UInt64) -> String = { id in secrets.first { $0.id == id }?.name ?? "#\(id)" }
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle(title: "Secrets attached", count: attachments.count) {
@@ -809,7 +994,7 @@ private struct BoundarySecretsSection: View {
                 .focusEffectDisabled()
             }
             VStack(alignment: .leading, spacing: 0) {
-                if attachments.isEmpty && ghosts.attaching.isEmpty {
+                if attachments.isEmpty && ghosts.attaching.isEmpty && detaching.isEmpty && !detachedElsewhere {
                     Text("None")
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
@@ -846,8 +1031,13 @@ private struct BoundarySecretsSection: View {
                     GhostPendingRow(progress: DesignCopy.Progress.attach, subject: "\(name(attach.secretId)) → \(attach.envVar)")
                         .padding(.top, 2)
                 }
-                ForEach(ghosts.detaching.filter { attachedIds.contains($0) }, id: \.self) { secret in
+                // The engine takes it off the list at the call, before it is taken from the computer.
+                ForEach(detaching, id: \.self) { secret in
                     GhostPendingRow(progress: DesignCopy.Progress.detach, subject: name(secret))
+                        .padding(.top, 2)
+                }
+                if detachedElsewhere {
+                    GhostPendingRow(progress: DesignCopy.Progress.detach)
                         .padding(.top, 2)
                 }
                 // The steps before the attach: what is under way of them, in the place the

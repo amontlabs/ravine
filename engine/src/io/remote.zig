@@ -25,7 +25,7 @@ pub const ssh_default: [:0]const u8 = "/usr/bin/ssh";
 
 /// The options of every session, before the target: no terminal, no prompt, no agent or port
 /// forwarded whatever the user's settings say, and a session that ends once the other machine
-/// stops answering.
+/// stops answering, unless it goes through a connection the user shares (`Pulse`).
 ///
 /// They hold for the session to the target alone. A jump host on the way (`ProxyJump`) is reached by
 /// an ssh of its own, which the first one starts with the user's settings for that host and none of
@@ -117,6 +117,18 @@ fn arguments(out: *[argv_max][]const u8, newer: bool, target: []const u8, comman
     for (command) |word| {
         if (!safeWord(word)) return error.BadWord;
     }
+    var n = try sessionOptions(out, newer, connect_timeout_s, timeout_buf);
+    out[n] = target;
+    n += 1;
+    for (command) |word| {
+        out[n] = word;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Writes the options of a session into `out`, and returns how many words they are.
+fn sessionOptions(out: *[argv_max][]const u8, newer: bool, connect_timeout_s: u16, timeout_buf: *[32]u8) error{BadWord}!usize {
     var n: usize = 0;
     for ([_][]const []const u8{ &fixed_options, if (newer) &newer_options else &.{} }) |options| {
         for (options) |o| {
@@ -128,13 +140,7 @@ fn arguments(out: *[argv_max][]const u8, newer: bool, target: []const u8, comman
     out[n + 1] = std.fmt.bufPrint(timeout_buf, "ConnectTimeout={d}", .{connect_timeout_s}) catch |err| switch (err) {
         error.NoSpaceLeft => return error.BadWord,
     };
-    out[n + 2] = target;
-    n += 3;
-    for (command) |word| {
-        out[n] = word;
-        n += 1;
-    }
-    return out[0..n];
+    return n + 2;
 }
 
 fn buildArgv(argv: *Argv, ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) error{BadWord}!void {
@@ -337,6 +343,245 @@ pub fn reap(pid: Pid) void {
     proc.reap(pid, stop_wait_ms, false);
     endTalk(pid);
 }
+
+/// The most a shell of the other machine may print of its own before the command it was given: its
+/// settings may greet every session, or set a terminal's title.
+pub const greeting_max = 64 * 1024;
+
+/// Reads past what the shell of the other machine printed before the command's own first word,
+/// which is `word`, and leaves that to be read. False when it does not come: the session ended, or
+/// `wait_ms` passed, or more than `greeting_max` bytes came before it.
+pub fn passGreeting(fd: Fd, word: []const u8, wait_ms: u32) bool {
+    const deadline = socket.Deadline.afterMs(wait_ms) catch return false;
+    var passed: usize = 0;
+    var over_already = false;
+    var buf: [512]u8 = undefined;
+    std.debug.assert(word.len > 0);
+    std.debug.assert(word.len < buf.len);
+    while (true) {
+        const seen = peek(fd, &buf, deadline) orelse return false;
+        const at = std.mem.indexOf(u8, seen, word);
+        // The start of `word` at the end of what came may be its beginning.
+        const before = at orelse seen.len - startOf(word, seen);
+        passed += before;
+        if (passed > greeting_max) return false;
+        if (before > 0 and (sys.readFull(fd, buf[0..before]) catch return false) != before) return false;
+        if (at != null) return true;
+        if (before > 0) continue;
+        // That start is still there, and would end the next wait at once. Once the session is over it
+        // is all there ever is, but for what came since it was seen.
+        if (over_already) return false;
+        var fds = [_]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
+        _ = socket.pollMany(&fds, 0) catch return false;
+        over_already = fds[0].revents & (socket.poll_hup | socket.poll_err) != 0;
+        if (!over_already) sys.sleepMs(1);
+    }
+}
+
+/// How many bytes at the end of `text` are the start of `word` and not the whole of it.
+fn startOf(word: []const u8, text: []const u8) usize {
+    var n = @min(word.len - 1, text.len);
+    while (n > 0 and !std.mem.endsWith(u8, text, word[0..n])) n -= 1;
+    return n;
+}
+
+/// Waits for the session to bring something, and gives what is there without taking it. Null when it
+/// ended, or `deadline` passed first.
+fn peek(fd: Fd, buf: []u8, deadline: socket.Deadline) ?[]const u8 {
+    while (true) {
+        const left_ms = deadline.remainingMs() catch return null;
+        if (left_ms == 0) return null;
+        if (!(socket.pollReadable(fd, left_ms) catch return null)) return null;
+        const got = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
+        if (got > 0) return buf[0..@intCast(got)];
+        if (got == 0) return null;
+        switch (c.errno(got)) {
+            .INTR, .AGAIN => {},
+            else => return null,
+        }
+    }
+}
+
+/// What a command printed, from its own first words `words` on, without what the shell of its machine
+/// printed before them; all of it when they are not there.
+pub fn afterGreeting(said: []const u8, words: []const u8) []const u8 {
+    return said[std.mem.indexOf(u8, said, words) orelse 0 ..];
+}
+
+/// What a session came to first.
+pub const First = enum {
+    /// Bytes, which are left to be read: its machine was reached.
+    said,
+    /// Its end, or the deadline.
+    nothing,
+    /// The machine `pulse` follows gave no sign of life.
+    gone,
+};
+
+/// Waits until a session brings something, until `deadline`, and for as long as `pulse` beats.
+pub fn first(fd: Fd, deadline: socket.Deadline, pulse: *Pulse) First {
+    while (true) {
+        const left_ms = deadline.remainingMs() catch return .nothing;
+        if (left_ms == 0) return .nothing;
+        const beat_ms = pulse.waitMs();
+        var fds = [_]socket.PollFd{
+            .{ .fd = fd, .events = socket.poll_in, .revents = 0 },
+            .{ .fd = pulse.waitFd(), .events = socket.poll_in, .revents = 0 },
+        };
+        _ = socket.pollMany(&fds, if (beat_ms < 0) left_ms else @min(left_ms, beat_ms)) catch return .nothing;
+        if (fds[0].revents != 0) {
+            var one: [1]u8 = undefined;
+            return if (peek(fd, &one, deadline) != null) .said else .nothing;
+        }
+        if (!pulse.beats()) return .gone;
+    }
+}
+
+/// Sees that the machine at the other end of a session is still there when nothing comes from it.
+///
+/// ssh asks that itself on a connection it makes (`fixed_options`), and ends the session with it. Over
+/// a connection the user shares (`ControlMaster`) the session has none of its own: it is for the
+/// user's settings to ask there, and they do not unless told to, so that a machine that died is seen
+/// after hours. There the machine is asked to run a command that does nothing, which takes no
+/// sign-in, once the session was silent for `Times.quiet_ms`. Any answer will do, a refusal too.
+///
+/// The caller polls `waitFd` for as long as `waitMs`, says `heard` when the session brought
+/// something, and looks at `beats` after each wait. It keeps what `start` was given until `end`.
+pub const Pulse = struct {
+    ssh_path: [:0]const u8,
+    target: []const u8,
+    connect_timeout_s: u16,
+    times: Times,
+    asked: ?Question = null,
+    /// When the silence, or the question under way, has lasted long enough. Null for a session with
+    /// a connection of its own, which is asked nothing here.
+    until: ?socket.Deadline = null,
+
+    pub const Times = struct {
+        /// How long the session is silent before the machine is asked.
+        quiet_ms: u32 = 60_000,
+        /// How long the machine has to answer: a busy one takes its time to start a shell.
+        answer_ms: u32 = 60_000,
+    };
+
+    /// A question to ssh: the program that asks it, and a pipe that ends with it.
+    const Question = struct {
+        what: enum {
+            /// Asked of this machine's ssh alone: whether a shared connection to the target is open.
+            shared,
+            /// Asked of the machine, over that connection.
+            life,
+        },
+        pid: Pid,
+        fd: Fd,
+    };
+
+    /// The pulse of a session to `target`, just started.
+    pub fn start(ssh_path: [:0]const u8, target: []const u8, connect_timeout_s: u16, times: Times) Pulse {
+        var self: Pulse = .{ .ssh_path = ssh_path, .target = target, .connect_timeout_s = connect_timeout_s, .times = times };
+        self.asked = self.ask(.shared);
+        if (self.asked != null) self.wait(ask_wait_ms);
+        return self;
+    }
+
+    /// Takes back a question under way.
+    pub fn end(self: *Pulse) void {
+        const q = self.asked orelse return;
+        self.asked = null;
+        sys.close(q.fd);
+        proc.reap(q.pid, 0, false);
+    }
+
+    /// What to poll for an answer; below 0, which `poll` passes over, when nothing is asked.
+    pub fn waitFd(self: *const Pulse) Fd {
+        return if (self.asked) |q| q.fd else -1;
+    }
+
+    /// How long the caller may wait before it looks again; -1 for as long as it likes.
+    pub fn waitMs(self: *const Pulse) i32 {
+        const until = self.until orelse return -1;
+        return until.remainingMs() catch |err| switch (err) {
+            error.ClockFailed => 0,
+        };
+    }
+
+    /// The session brought something: the machine is there.
+    pub fn heard(self: *Pulse) void {
+        if (self.until == null) return;
+        if (self.asked) |q| {
+            if (q.what == .shared) return;
+            self.end();
+        }
+        self.wait(self.times.quiet_ms);
+    }
+
+    /// False once the machine left a question unanswered: the session is over, whatever its ssh does.
+    pub fn beats(self: *Pulse) bool {
+        const until = self.until orelse return true;
+        const q = self.asked orelse {
+            if (!until.expired()) return true;
+            self.asked = self.ask(.life);
+            // One that cannot be asked now is asked later.
+            self.wait(if (self.asked != null) self.times.answer_ms else self.times.quiet_ms);
+            return true;
+        };
+        const said = socket.pollReadable(q.fd, 0) catch true;
+        if (said) switch (q.what) {
+            .shared => {
+                // Its output is closed a moment before it is gone.
+                const ended = proc.waitUntil(q.pid, socket.Deadline.afterMs(20) catch .{ .end_ns = 0 }) orelse return true;
+                sys.close(q.fd);
+                self.asked = null;
+                if (std.meta.eql(ended, Ended{ .exited = 0 })) self.wait(self.times.quiet_ms) else self.until = null;
+                return true;
+            },
+            // Its end, or a word of a shell that greets every command.
+            .life => {
+                self.end();
+                self.wait(self.times.quiet_ms);
+                return true;
+            },
+        };
+        if (!until.expired()) return true;
+        self.end();
+        self.until = null;
+        // An ssh that does not say whether it shares a connection says nothing of the machine.
+        return q.what == .shared;
+    }
+
+    fn wait(self: *Pulse, ms: u32) void {
+        self.until = socket.Deadline.afterMs(ms) catch |err| switch (err) {
+            // Without a clock nothing can be said to have taken too long.
+            error.ClockFailed => null,
+        };
+    }
+
+    /// Asks, or null when no program could be started for it.
+    fn ask(self: *const Pulse, what: @FieldType(Question, "what")) ?Question {
+        if (!hosts.validSshTarget(self.target)) return null;
+        var words: [argv_max][]const u8 = undefined;
+        var timeout_buf: [32]u8 = undefined;
+        var n = sessionOptions(&words, knowsNewerOptions(self.ssh_path), self.connect_timeout_s, &timeout_buf) catch return null;
+        const rest: []const []const u8 = switch (what) {
+            .shared => &.{ "-O", "check", self.target },
+            // Were the shared connection full or no longer shared, ssh would make one of its own: it
+            // signs in to none for this, and an answer that it may not is one.
+            .life => &.{ "-o", "PreferredAuthentications=none", self.target, "true" },
+        };
+        @memcpy(words[n..][0..rest.len], rest);
+        n += rest.len;
+        var argv: Argv = .{};
+        argv.push(self.ssh_path) catch return null;
+        for (words[0..n]) |word| argv.push(word) catch return null;
+        const read_end, const write_end = sys.pipe() catch return null;
+        defer sys.close(write_end);
+        const pid = proc.spawn(.{ .path = self.ssh_path, .argv = argv.ptr(), .stdin = .dev_null, .stdout = .{ .fd = write_end }, .stderr = .dev_null }) catch {
+            sys.close(read_end);
+            return null;
+        };
+        return .{ .what = what, .pid = pid, .fd = read_end };
+    }
+};
 
 /// Options for `runBounded`.
 pub const BoundedOpts = struct {
@@ -643,6 +888,8 @@ const fake_ssh_preamble =
     "  case \"$1\" in\n" ++
     // Whether it knows an option: it does.
     "    -G) exit 0 ;;\n" ++
+    // Whether it shares a connection: it does with a file of its name and `.shared` beside it.
+    "    -O) [ -e \"$0.shared\" ] && exit 0; exit 255 ;;\n" ++
     "    -T) shift ;;\n" ++
     "    -o) shift 2 ;;\n" ++
     "    *) break ;;\n" ++
@@ -914,4 +1161,145 @@ test "concurrent writeFakeSsh and spawn never race on writable script descriptor
             }
         }
     }.run);
+}
+
+/// A stand-in ssh that shares a connection once the test says so, and passes a command on to the
+/// machine, which answers while the file `alive` is there.
+const SharedSsh = struct {
+    td: testdir.TestDir,
+    path_buf: sys.PathBuf = undefined,
+    path: [:0]const u8 = undefined,
+
+    fn make(self: *SharedSsh) !void {
+        self.* = .{ .td = try testdir.make() };
+        errdefer self.td.remove();
+        const body =
+            \\cd '{s}'
+            \\echo "$RAVINE_TARGET $*" >> asked
+            \\[ -e alive ] || exec sleep 600
+            \\exit "$(cat alive)"
+        ;
+        var body_buf: [sys.path_max + 256]u8 = undefined;
+        self.path = try writeFakeSsh(self.td.path(), "ssh", try std.fmt.bufPrint(&body_buf, body, .{self.td.path()}), &self.path_buf);
+    }
+
+    fn asked(self: *const SharedSsh, buf: []u8) ![]const u8 {
+        var path_buf: sys.PathBuf = undefined;
+        const fd = try sys.open(try sys.pathZ(&path_buf, "{s}/asked", .{self.td.path()}), .read);
+        defer sys.close(fd);
+        return buf[0..try sys.readFull(fd, buf)];
+    }
+
+    /// Follows `pulse` as a caller does, until it was asked `turns` more things or it beats no more.
+    fn follow(pulse: *Pulse, turns: usize) !bool {
+        var left = turns;
+        while (true) {
+            var fds = [_]socket.PollFd{.{ .fd = pulse.waitFd(), .events = socket.poll_in, .revents = 0 }};
+            _ = try socket.pollMany(&fds, pulse.waitMs());
+            const was = pulse.asked != null;
+            if (!pulse.beats()) return false;
+            if (was and pulse.asked == null) {
+                left -= 1;
+                if (left == 0) return true;
+            }
+        }
+    }
+};
+
+test "what the other machine's shell prints before a command's first word is passed over, however it is cut" {
+    const Case = struct { pieces: []const []const u8, left: ?[]const u8 };
+    const long: [greeting_max]u8 = @splat('R');
+    for ([_]Case{
+        .{ .pieces = &.{"RAVN1"}, .left = "RAVN1" },
+        .{ .pieces = &.{"Welcome to devbox\nRAVN1"}, .left = "RAVN1" },
+        // No end of line, and a start of the word that is not one.
+        .{ .pieces = &.{ "\x1b]0;RA\x07RAV", "N1" }, .left = "RAVN1" },
+        .{ .pieces = &.{ "R", "A", "V", "RAVN", "1" }, .left = "RAVN1" },
+        .{ .pieces = &.{ &long, "RAVN1" }, .left = "RAVN1" },
+        .{ .pieces = &.{ &long, "RRAVN1" }, .left = null },
+        // The session ends first.
+        .{ .pieces = &.{ "no such command\n", "RAV" }, .left = null },
+        .{ .pieces = &.{}, .left = null },
+    }) |case| {
+        const ends = try makeSocketPair();
+        defer sys.close(ends[0]);
+        const talk = try std.Thread.spawn(.{}, struct {
+            fn go(fd: Fd, pieces: []const []const u8) void {
+                defer sys.close(fd);
+                for (pieces) |piece| {
+                    sys.writeAll(fd, piece) catch return;
+                    sys.sleepMs(3);
+                }
+            }
+        }.go, .{ ends[1], case.pieces });
+        defer talk.join();
+        const deadline = try socket.Deadline.afterMs(20_000);
+        try testing.expectEqual(case.left != null, passGreeting(ends[0], "RAVN", 60_000));
+        // The end of a session is not waited out.
+        try testing.expect(!deadline.expired());
+        const left = case.left orelse {
+            // A session given up is closed, which ends whoever still writes to it.
+            _ = c.shutdown(ends[0], c.SHUT.RDWR);
+            continue;
+        };
+        var buf: [16]u8 = undefined;
+        try testing.expectEqualStrings(left, buf[0..try sys.readFull(ends[0], &buf)]);
+    }
+    // One that says nothing at all is waited for no longer than asked.
+    const ends = try makeSocketPair();
+    defer for (ends) |end| sys.close(end);
+    try testing.expect(!passGreeting(ends[0], "RAVN", 20));
+    try sys.writeAll(ends[1], "RAV");
+    try testing.expect(!passGreeting(ends[0], "RAVN", 20));
+}
+
+test "a machine behind a connection the user shares is asked for a sign of life, and is gone once it gives none" {
+    var ssh: SharedSsh = undefined;
+    try ssh.make();
+    defer ssh.td.remove();
+    try testdir.writeFile(ssh.td.path(), "ssh.shared", "");
+    // A machine that refuses the session is there: it has as many as it takes.
+    for ([_][]const u8{ "0", "255" }) |code| {
+        try testdir.writeFile(ssh.td.path(), "alive", code);
+        var pulse = Pulse.start(ssh.path, "me@devbox", 5, .{ .quiet_ms = 1, .answer_ms = 60_000 });
+        defer pulse.end();
+        try testing.expect(try SharedSsh.follow(&pulse, 3));
+    }
+    var buf: [1024]u8 = undefined;
+    const one = "me@devbox true\nme@devbox true\n";
+    try testing.expectEqualStrings(one ++ one, try ssh.asked(&buf));
+    // It answers no more: whoever follows is told, and the question is taken back.
+    var alive_buf: sys.PathBuf = undefined;
+    try sys.unlink(try sys.pathZ(&alive_buf, "{s}/alive", .{ssh.td.path()}));
+    var pulse = Pulse.start(ssh.path, "me@devbox", 5, .{ .quiet_ms = 1, .answer_ms = 100 });
+    defer pulse.end();
+    try testing.expect(!try SharedSsh.follow(&pulse, 9));
+    try testing.expect(pulse.asked == null);
+}
+
+test "what a session brings stands for an answer, and a session with a connection of its own is asked nothing" {
+    var ssh: SharedSsh = undefined;
+    try ssh.make();
+    defer ssh.td.remove();
+    var pulse = Pulse.start(ssh.path, "me@devbox", 5, .{ .quiet_ms = 1, .answer_ms = 1 });
+    defer pulse.end();
+    try testing.expect(try SharedSsh.follow(&pulse, 1));
+    // Nothing is waited for from here on.
+    try testing.expectEqual(@as(i32, -1), pulse.waitMs());
+    try testing.expect(pulse.waitFd() < 0);
+
+    try testdir.writeFile(ssh.td.path(), "ssh.shared", "");
+    var shared = Pulse.start(ssh.path, "me@devbox", 5, .{ .quiet_ms = 1, .answer_ms = 60_000 });
+    defer shared.end();
+    try testing.expect(try SharedSsh.follow(&shared, 1));
+    while (shared.asked == null) {
+        _ = try socket.pollMany(&.{}, shared.waitMs());
+        try testing.expect(shared.beats());
+    }
+    // The machine is not asked again before the session is silent once more.
+    shared.times.quiet_ms = 60_000;
+    shared.heard();
+    try testing.expect(shared.asked == null);
+    try testing.expect(shared.beats());
+    try testing.expect(shared.waitMs() > 30_000);
 }

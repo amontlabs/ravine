@@ -6,8 +6,11 @@ import type { Row } from './plan';
 /** The repository's page on GitHub. */
 export const REPO_URL = repoAddress();
 
-/** A new issue that already carries the feature proposal label. */
-export const PROPOSE_URL = `${REPO_URL}/issues/new?labels=${encodeURIComponent(SUGGESTION_LABEL)}`;
+/**
+ * A new issue that carries the feature proposal label, whoever opens it: the label comes from the template
+ * (.github/ISSUE_TEMPLATE/feature-proposal.md). A `labels` parameter only works for people who may label.
+ */
+export const PROPOSE_URL = `${REPO_URL}/issues/new?template=feature-proposal.md`;
 
 /** The open feature proposals, where they are discussed and upvoted. */
 export const PROPOSALS_URL = `${REPO_URL}/issues?q=${['is:issue', 'is:open', `label:${SUGGESTION_LABEL}`].map(encodeURIComponent).join('+')}`;

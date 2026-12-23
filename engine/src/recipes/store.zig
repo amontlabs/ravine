@@ -164,6 +164,8 @@ pub const RegisterError = error{
     /// The lock given with the recipe is not this recipe's (`nix.verifyLock`).
     BadLock,
     LockMismatch,
+    /// The lock given with the recipe is one an earlier Ravine made (`nix.olderForm`).
+    Older,
     Busy,
     IoFailed,
     OutOfMemory,
@@ -174,6 +176,9 @@ pub const LoadError = error{
     NotFound,
     /// What is stored is no recipe, or its lock is not its own: neither is given.
     Corrupt,
+    /// An earlier Ravine registered it, with a lock of a form this one does not read
+    /// (`nix.olderForm`). Its text is whole (`Registry.textPath`): the recipe is registered again.
+    Older,
     IoFailed,
     OutOfMemory,
 };
@@ -259,7 +264,7 @@ pub const Registry = struct {
         toml.parseInto(recipe, source, diag) catch return error.Unreadable;
         var held = nix.verifyLock(gpa, recipe, lock_text) catch |err| switch (err) {
             error.TooLarge, error.BadLock => return error.BadLock,
-            error.LockMismatch => return error.LockMismatch,
+            error.LockMismatch, error.Older => |e| return e,
             error.OutOfMemory => return error.OutOfMemory,
         };
         defer held.deinit();
@@ -384,15 +389,23 @@ pub const Registry = struct {
         };
         errdefer gpa.free(lock_text);
 
+        // Asked before the text is read: a recipe of then may be one this Ravine does not read.
+        if (try nix.olderForm(gpa, lock_text)) return error.Older;
+
         const recipe = try gpa.create(toml.Recipe);
         errdefer gpa.destroy(recipe);
         var diag: toml.Diagnostic = .{};
         toml.parseInto(recipe, source, &diag) catch return error.Corrupt;
         const held = nix.verifyLock(gpa, recipe, lock_text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Older => |e| return e,
             error.TooLarge, error.BadLock, error.LockMismatch => return error.Corrupt,
         };
         return .{ .source = source, .lock_text = lock_text, .recipe = recipe, .resolved = held.resolved, .pin = held.pin, .content_hash = held.content_hash };
+    }
+
+    /// Where the text of the recipe registered under `name` is kept.
+    pub fn textPath(r: *const Registry, buf: *sys.PathBuf, name: []const u8) error{IoFailed}![:0]const u8 {
+        return sys.pathZ(buf, "{s}/recipes/definitions/{s}/{s}", .{ r.data_dir, name, recipe_file }) catch return error.IoFailed;
     }
 
     /// Removes the recipe registered under `name`. The disks built from it stay: a computer
@@ -588,9 +601,11 @@ pub fn nonEmptyFile(s: *const Sys, path: [:0]const u8) bool {
 pub const PublishedError = error{ IoFailed, OutOfMemory };
 
 /// Whether the entry of `key` is published for the base system `base_id`: its disk is there,
-/// of the size its `meta.json` says, and its `meta.json` names this recipe, this architecture
-/// and this base.
-pub fn published(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, key: *const CacheKey, base_id: []const u8) PublishedError!bool {
+/// of the size its `meta.json` says and `disk_min` bytes at least, and its `meta.json` names this
+/// recipe, this architecture and this base. A disk's file system is as large as the disk was when
+/// it was built: an older Ravine built every disk at the size of the base system's, and one of
+/// those smaller than its recipe asks for is not kept for it.
+pub fn published(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, key: *const CacheKey, base_id: []const u8, disk_min: u64) PublishedError!bool {
     var dir_buf: sys.PathBuf = undefined;
     const dir = cachePath(&dir_buf, data_dir, key, "") catch return error.IoFailed;
     var disk_buf: sys.PathBuf = undefined;
@@ -608,8 +623,17 @@ pub fn published(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, ke
         error.IoFailed => return error.IoFailed,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    if (info.size == 0 or info.size != meta.disk_bytes) return false;
+    if (info.size == 0 or info.size != meta.disk_bytes or info.size < disk_min) return false;
     if (meta.key.arch != key.arch) return false;
     if (!std.mem.eql(u8, &meta.key.content_hash, &key.content_hash)) return false;
-    return std.mem.eql(u8, meta.baseId(), base_id);
+    return sameBase(meta.baseId(), base_id);
+}
+
+/// Whether `kept`, which a `meta.json` holds, names the base system `asked`: its inode, its size
+/// and its time. One of four parts, as an older Ravine wrote it, has the number of its volume
+/// before those, which is another one once the volume was mounted again.
+fn sameBase(kept: []const u8, asked: []const u8) bool {
+    if (std.mem.eql(u8, kept, asked)) return true;
+    if (std.mem.countScalar(u8, kept, ':') != 3 or std.mem.countScalar(u8, asked, ':') != 2) return false;
+    return std.mem.eql(u8, kept[std.mem.indexOfScalar(u8, kept, ':').? + 1 ..], asked);
 }

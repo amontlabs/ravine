@@ -105,6 +105,8 @@ pub const RecipeFailure = enum {
     recipe_source_too_large,
     recipe_preflight_refused,
     recipe_lock_invalid,
+    /// The lock is of a form an earlier Ravine wrote and this one does not read.
+    recipe_lock_older,
     recipe_registry_busy,
     recipe_io_failed,
     recipe_transfer_invalid,
@@ -150,6 +152,7 @@ pub const RecipeFailure = enum {
             .recipe_source_too_large,
             .recipe_preflight_refused,
             .recipe_lock_invalid,
+            .recipe_lock_older,
             .recipe_registry_busy,
             .recipe_transfer_invalid,
             .recipe_base_missing,
@@ -193,6 +196,7 @@ pub const RecipeFailure = enum {
             .recipe_source_too_large => "The recipe TOML file exceeds the parser's size limit.",
             .recipe_preflight_refused => "The recipe failed preflight.",
             .recipe_lock_invalid => "The recipe lock is damaged or does not match the recipe.",
+            .recipe_lock_older => "An earlier Ravine made this recipe's lock, in a form this one does not read. Nothing is damaged. Register the recipe again with this Ravine: ravine recipe add <name> <file.toml>, without --lock.",
             .recipe_registry_busy => "Another operation holds the recipe's lock.",
             .recipe_io_failed => "Ravine could not read or write the recipe files or the computer's disk.",
             .recipe_transfer_invalid => "The recipe transfer on standard input is incomplete or invalid.",
@@ -231,7 +235,7 @@ pub fn saidOnServer(f: Failure) bool {
     return switch (f) {
         .recipe => |r| switch (r) {
             .recipe_host_setup_refused, .recipe_host_setup_failed => true,
-            .invalid_recipe_name, .recipe_not_found, .recipe_source_unreadable, .recipe_source_too_large, .recipe_preflight_refused, .recipe_lock_invalid, .recipe_registry_busy, .recipe_io_failed, .recipe_transfer_invalid, .recipe_transfer_failed, .recipe_base_missing, .recipe_build_failed, .recipe_build_timed_out, .recipe_disk_refused, .recipe_not_built, .recipe_disk_exists, .recipe_no_space, .recipe_cancelled, .recipe_remote_refused, .recipe_remote_failed, .recipe_claim_busy, .recipe_not_stamped, .recipe_not_stamped_kept, .recipe_package_not_found, .recipe_pin_unsatisfied, .recipe_ambiguous_asset, .recipe_unstated_downloads, .recipe_resolve_failed, .recipe_not_approved, .recipe_branch_unverified, .recipe_branch_unasked, .recipe_nix_untrusted, .recipe_server_outdated => false,
+            .invalid_recipe_name, .recipe_not_found, .recipe_source_unreadable, .recipe_source_too_large, .recipe_preflight_refused, .recipe_lock_invalid, .recipe_lock_older, .recipe_registry_busy, .recipe_io_failed, .recipe_transfer_invalid, .recipe_transfer_failed, .recipe_base_missing, .recipe_build_failed, .recipe_build_timed_out, .recipe_disk_refused, .recipe_not_built, .recipe_disk_exists, .recipe_no_space, .recipe_cancelled, .recipe_remote_refused, .recipe_remote_failed, .recipe_claim_busy, .recipe_not_stamped, .recipe_not_stamped_kept, .recipe_package_not_found, .recipe_pin_unsatisfied, .recipe_ambiguous_asset, .recipe_unstated_downloads, .recipe_resolve_failed, .recipe_not_approved, .recipe_branch_unverified, .recipe_branch_unasked, .recipe_nix_untrusted, .recipe_server_outdated => false,
         },
         .refused, .in_the_way, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .usage, .secret_value_empty, .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on, .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed, .unknown_host, .host_unreachable, .server_stopped, .hosts_unreadable, .path_on_another_host => false,
     };
@@ -402,6 +406,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
         .computers_setup = words(.{ .invalid_input = not_taken ++ "Check the name, and the paths of an import." }),
         .secrets_attach = words(.{
             .invalid_input = not_taken ++ "Check the variable given.",
+            .table_full = std.fmt.comptimePrint("There is no room for it: a computer holds at most {d} secrets, and all the computers of one engine {d}. Detach one with ravine secrets detach{{server}}. If the computers hold fewer, too much is under way at once: try again in a moment.", .{ engine.core.limits.secrets_per_computer, engine.core.limits.secret_attachments }),
         }),
         .secrets_detach = words(.{
             .invalid_input = "The secret is not attached to this computer.",

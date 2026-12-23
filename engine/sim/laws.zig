@@ -235,12 +235,15 @@ fn importOnlyAsked(t: *const Transition, its_case: *bool) ?[]const u8 {
 }
 
 /// How a copy-in whose setup or start ended with no next step is told: nothing was copied, so a
-/// step done, or one whose outcome is not known, is told `invalid_state`; any other failure as
-/// the step failed.
+/// step done, one whose outcome is not known, or one that failed with nothing more to say, is told
+/// `invalid_state`; any other failure as the step failed.
 fn copyInTold(finished: api.OperationOutcome) api.OperationOutcome {
     return switch (finished) {
         .done => .{ .failed = .invalid_state },
-        .failed => |code| if (code == .outcome_unknown) .{ .failed = .invalid_state } else finished,
+        .failed => |code| switch (code) {
+            .outcome_unknown, .driver_failed => .{ .failed = .invalid_state },
+            else => finished,
+        },
     };
 }
 
@@ -718,7 +721,7 @@ pub const reach: std.EnumArray(api.ErrorCode, Reach) = .init(.{
     .number_too_low = .{ .reply = true },
     .content_differs = .{ .reply = true },
     .source_full = .{ .outside = "the loop, when an answer is too large to send" },
-    .table_full = .{ .reply = true },
+    .table_full = .{ .reply = true, .operation = true },
     .record_behind = .{ .outside = "the loop, of the record" },
     .outcome_unknown = .{ .operation = true },
     .not_allowed = .{ .reply = true },
@@ -1326,6 +1329,8 @@ fn nextStep(t: *const Transition, was: *const Operation) Operation {
         },
         .control => |*w| if (w.save) |*save| if (ok) {
             save.taken = true;
+        } else if (unsavedDrop(was, result.outcome) != null) {
+            w.save = null;
         },
         .set_mode => |*w| waits(&w.retry, t.before.awake_ns),
         .revoke_host => |*w| waits(&w.retry, t.before.awake_ns),
@@ -1374,9 +1379,11 @@ fn bindWanted(before: *const Before, w: *const core.Binding) bool {
 }
 
 /// Whether the driver's answer to `op`, in the state before it, moves it to a next step rather
-/// than ending it: a save taken; a narrowing while a helper may run, or a deletion, that failed;
-/// a bind still wanted that failed, within its tries.
-pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcome) bool {
+/// than ending it: a save taken, or one a drop goes on without; a narrowing while a helper may
+/// run, or a deletion, that failed; a bind still wanted that failed, within its tries.
+pub fn goesOn(before: *const Before, op: *const Operation, result: *const core.effects.DriverResult) bool {
+    if (unsavedDrop(op, result.outcome) != null) return true;
+    const outcome = outcomeOf(result.*);
     const failed = outcome != .done;
     return switch (op.work) {
         .restore => |w| !w.save.taken and outcome == .done,
@@ -1395,6 +1402,20 @@ pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcom
         .setup, .fork, .allow_host, .read_host, .attach_secret, .grant_service => false,
         .create_checkpoint, .open_link, .open_port, .import_files => false,
         .answer_ask => |*w| outcome == .gave_up and w.retry.tries < limits.retries_max and answerResent(before, w),
+    };
+}
+
+/// The checkpoint that `outcome` says cannot be taken before the drop `op`, which goes on without
+/// it: only a failure of that name does so, and only of a drop whose save is still to be taken.
+pub fn unsavedDrop(op: *const Operation, outcome: core.effects.DriverOutcome) ?ids.CheckpointId {
+    switch (outcome) {
+        .failed => |f| if (f != .cannot_save) return null,
+        .ok, .gave_up => return null,
+    }
+    return switch (op.work) {
+        .control => |w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
+        .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => null,
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => null,
     };
 }
 
@@ -1431,7 +1452,7 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
     const advanced = advancedOperation(t);
     if (answeredOperation(t)) |op| {
         const result = resultOf(t) orelse return null;
-        if (goesOn(t.before, op, outcomeOf(result)) != (advanced != null)) return "an operation went on to a next step, or ended, against what its work and its driver's answer say";
+        if (goesOn(t.before, op, &result) != (advanced != null)) return "an operation went on to a next step, or ended, against what its work and its driver's answer say";
     }
     var at_once: usize = 0;
     if (advanced) |op| {
@@ -1848,8 +1869,10 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
     // The checkpoints the core remembers failed: only a creation that failed adds one.
     const failed_now = t.after.failed_checkpoints.constSlice();
     const failed_creation: ?ids.CheckpointId = blk: {
-        const op = ended orelse break :blk null;
         const result = resultOf(t) orelse break :blk null;
+        // The save a drop goes on without.
+        if (advancedOperation(t)) |op| break :blk unsavedDrop(op, result.outcome);
+        const op = ended orelse break :blk null;
         switch (result.outcome) {
             .ok => break :blk null,
             .failed, .gave_up => {},
@@ -2019,7 +2042,7 @@ fn portsAreUniqueAndNoneLeaks(t: *const Transition, its_case: *bool) ?[]const u8
             .register, .driver, .observation, .clock, .extension_part => null,
         };
         switch (p.granted_by) {
-            .link => if (call == null or call.?.* != .links_approve) return "a link's port was opened by another input than its approval",
+            .link => if ((call == null or call.?.* != .links_approve) and !madeRoomFor(t, p)) return "a link's port was opened by another input than its approval, or the end of the close it waited for",
             .you => if (call == null or call.?.* != .ports_open) return "a port of yours was opened by another input than `ports.open`",
             .pre_grant => {},
         }
@@ -3522,8 +3545,10 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             if (beingMadeOrDropped(before, link.computer)) return true;
             for (ops) |*op| switch (op.work) {
                 .bind_callback => |*w| if (w.link.link == a.link) return true,
+                // Nor one that waits for the port before it to close.
+                .close_port => |*w| if (w.then == a.link) return true,
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
             };
             return false;
         },
@@ -3739,6 +3764,8 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
         },
         .links_approve => |a| {
             const link = rowOf(&before.links, a.link) orelse return false;
+            // The port of a sign-in given up only closes: its row makes room for the new one's.
+            if (link.callback_port) |callback| if (openCallbackBefore(before, link.computer, callback) != null) return no_operation;
             return (link.callback_port != null and (before.ports.len == limits.ports or portsOf(before, link.computer) >= limits.ports_per_computer)) or no_operation;
         },
         // A denial starts no operation.
@@ -4070,6 +4097,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .links_approve => |a| {
                 const link = rowOf(&before.links, a.link) orelse return false;
                 const callback = link.callback_port orelse return false;
+                if (openCallbackBefore(before, link.computer, callback) != null) return false;
                 if (servicePortHeld(before, callback)) return true;
                 for (before.ports.constSlice()) |*p| {
                     if (p.host_port == callback or (p.computer == link.computer and p.guest_port == callback)) return true;
@@ -4806,7 +4834,12 @@ fn initAskModel(m: *AskModel, t: *const Transition, c: *const Change) void {
                 },
                 .not_answered, .answered => {},
             },
-            .rule, .you, .other_copy => {},
+            // What a rule decides is asked about no more.
+            .rule => switch (m.lines.items[at].status) {
+                .held => m.close(at),
+                .not_answered, .answered => {},
+            },
+            .you, .other_copy => {},
         },
     }
 }
@@ -5594,7 +5627,7 @@ fn realisedCount(t: *const Transition, c: *const Change) usize {
 }
 
 /// `Realise`: the ports the input opened last are, in order, every pre-granted listener of a
-/// computer that listens, not passed over and with no port, while the tables have room, each at
+/// computer that listens, not passed over, that no link waits at and with no port, while the tables have room, each at
 /// the first free port of your Mac, with the open that binds it; as many as the input's events
 /// and effects still hold, and the rest due at once.
 fn realisedAs(t: *const Transition, c: *const Change) bool {
@@ -5615,6 +5648,10 @@ fn realisedAs(t: *const Transition, c: *const Change) bool {
         if (l.passed or !coveredIn(t.after.port_grants.constSlice(), l.computer, l.port)) continue;
         const owner = rowOf(&t.after.computers, l.computer) orelse return false;
         if (!moves.listens(owner.state)) continue;
+        const for_a_link = for (t.after.links.constSlice()) |*link| {
+            if (link.computer == l.computer and link.callback_port == l.port) break true;
+        } else false;
+        if (for_a_link) continue;
         var mine: usize = 0;
         var busy = false;
         for (ports[0 .. mid_ports + made]) |*p| {
@@ -5830,9 +5867,10 @@ fn tells(t: *const Transition, c: *const Change, ask: ?*const AskModel) bool {
             } }) else told.as_told = false;
         } else told.as_told = false;
     }
+    // A port closed makes room for the one added.
+    if (c.port_closed) |closed| told.next(.{ .port_closed = closed });
     if (c.port_added) |new| told.next(.{ .port_opening = new });
     if (c.port_state) |changed| told.next(.{ .port_state = changed });
-    if (c.port_closed) |closed| told.next(.{ .port_closed = closed });
     // An answer's line is told before the answer starts, after the rule it adds.
     if (c.also_started == null) if (ask) |m| for (m.events[0..m.told]) |event| told.next(event);
     // An operation an ending one leads to starts once that one is told finished.
@@ -5914,6 +5952,36 @@ fn tells(t: *const Transition, c: *const Change, ask: ?*const AskModel) bool {
         told.next(.{ .operation_started = .{ .op = op.id, .computer = op.computer(), .kind = op.kind(), .holds_computer = false } });
     }
     return told.as_told and told.events.next() == null;
+}
+
+/// Starts the bind of `link`'s callback port `callback` in `c`, for the helper of generation
+/// `helper_gen`, and returns the port.
+fn bindsLink(before: *const Before, c: *Change, link: *const api.LinkRow, callback: u16, helper_gen: u32) core.effects.OpenPort {
+    const port: core.effects.OpenPort = .{
+        .port = ids.make(ids.PortId, before.next.port),
+        .computer = link.computer,
+        .guest_port = callback,
+        .host_port = callback,
+        .kind = .oneshot_callback,
+        .helper_gen = helper_gen,
+    };
+    c.port_added = openingPort(port, before.awake_ns +| limits.link_ttl_ns);
+    c.started = .{ .bind_callback = .{
+        .link = .{ .link = link.id, .computer = link.computer, .url = link.url },
+        .port = port,
+        .requested_awake_ns = link.requested_awake_ns,
+        .port_finished = false,
+        .helper_gen = helper_gen,
+    } };
+    return port;
+}
+
+/// The open port of `computer` that waits at `callback` for the browser of a sign-in.
+fn openCallbackBefore(before: *const Before, computer: ids.ComputerId, callback: u16) ?ids.PortId {
+    for (before.ports.constSlice()) |*p| {
+        if (p.computer == computer and p.guest_port == callback and p.kind == .oneshot_callback and p.state == .open) return p.id;
+    }
+    return null;
 }
 
 /// The row of a port being opened as `port` says.
@@ -6151,7 +6219,8 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             return .{ .op = op };
         },
         // An answer starts on its way; Allow & add and Always deny first add the rule for the
-        // line's host, and the answer carries that rule's number.
+        // line's host, and the answer carries that rule's number. An Allow & add answers with the
+        // operation of its rule, which may fail; the rule of an Always deny is in force already.
         .network_answer_ask => |*a| {
             const was = rowOf(&before.computers, a.computer) orelse return null;
             const line = answeredLine(before, a) orelse return null;
@@ -6173,7 +6242,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
                         c.mark = mark;
                     }
                     c.started = .{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } };
-                    answer_op = ids.make(ids.OperationId, before.next.operation + 1);
+                    if (narrowing) answer_op = ids.make(ids.OperationId, before.next.operation + 1);
                 },
             }
             const work: core.Work = .{ .answer_ask = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line, .action = a.action, .version = version } };
@@ -6252,16 +6321,13 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             // A callback takes its own number on your Mac; its link waits until it is bound.
             if (link.callback_port) |callback| {
                 const owner = rowOf(&before.computers, link.computer) orelse return null;
-                const port: core.effects.OpenPort = .{
-                    .port = ids.make(ids.PortId, before.next.port),
-                    .computer = link.computer,
-                    .guest_port = callback,
-                    .host_port = callback,
-                    .kind = .oneshot_callback,
-                    .helper_gen = owner.helper_gen,
-                };
-                c.port_added = openingPort(port, link.requested_awake_ns +| limits.link_ttl_ns);
-                c.started = .{ .bind_callback = .{ .link = open, .port = port, .requested_awake_ns = link.requested_awake_ns, .port_finished = false, .helper_gen = owner.helper_gen } };
+                // The port of a sign-in of this computer given up closes first.
+                if (openCallbackBefore(before, link.computer, callback)) |given_up| {
+                    c.port_state = .{ .port = given_up, .state = .closing, .computer = link.computer };
+                    c.started = .{ .close_port = .{ .port = given_up, .computer = link.computer, .port_finished = false, .helper_gen = owner.helper_gen, .must = true, .then = link.id } };
+                    return .{ .link = .{ .op = op, .link = a.link } };
+                }
+                const port = bindsLink(before, c, link, callback, owner.helper_gen);
                 return .{ .link_callback = .{ .op = op, .link = a.link, .port = port.port, .host_port = port.host_port } };
             }
             c.link = .{ .link = a.link, .outcome = .approved, .computer = link.computer };
@@ -6488,7 +6554,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
     const result: core.effects.DriverResult = .{ .effect = op.effect, .op = op.id, .outcome = outcome, .summary = summary };
     const moved = outcomeOf(result);
     const done = moved == .done;
-    if (goesOn(before, op, moved)) {
+    if (goesOn(before, op, &result)) {
         c.went_on = op.*;
         const next = &c.went_on.?;
         next.effect = ids.make(ids.EffectId, before.next.effect);
@@ -6508,7 +6574,10 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                     c.mark = mark;
                 }
             },
-            .control => |*w| if (w.save) |*save| {
+            .control => |*w| if (unsavedDrop(op, outcome)) |checkpoint| {
+                w.save = null;
+                c.checkpoint_failed = checkpoint;
+            } else if (w.save) |*save| {
                 save.taken = true;
                 c.computer = w.computer;
                 c.checkpoint = save.checkpoint;
@@ -6585,7 +6654,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         .fork => |*w| madeOrGone(c, w.fork, done),
         .control => |w| {
             if (rowOf(&before.computers, w.computer) == null) return false;
-            // A drop whose save was not taken drops nothing.
+            // A drop whose save was not taken, and that did not go on without it, drops nothing.
             if (w.save) |save| if (!save.taken) {
                 c.checkpoint_failed = save.checkpoint;
             };
@@ -6802,6 +6871,11 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             const listening = if (rowOf(&before.computers, w.computer)) |row| row.helper_gen == w.helper_gen and moves.listens(row.state) else false;
             if (done or w.port_finished or !listening) {
                 c.port_closed = .{ .port = w.port, .computer = w.computer };
+                // The link it made room for has its port bound now, while it waits and the run goes on.
+                if (w.then) |then| if (rowOf(&before.links, then)) |link| {
+                    const open = if (rowOf(&before.computers, w.computer)) |row| row.network_mode != .closed else false;
+                    if (listening and open and !due(before.awake_ns, link)) _ = bindsLink(before, c, link, link.callback_port orelse return false, w.helper_gen);
+                };
             } else {
                 c.port_state = .{ .port = w.port, .state = .open, .computer = w.computer };
             }
@@ -7911,12 +7985,27 @@ fn reportAloneOpensNothing(t: *const Transition, its_case: *bool) ?[]const u8 {
     return null;
 }
 
+/// Whether the input ended the close of the port that held `p`'s place, which the link of `p` you had
+/// approved waited for.
+fn madeRoomFor(t: *const Transition, p: *const api.PortRow) bool {
+    for (t.before.operations.constSlice()) |*op| switch (op.work) {
+        .close_port => |*w| {
+            const link = rowOf(&t.before.links, w.then orelse continue) orelse continue;
+            const was = rowOf(&t.before.ports, w.port) orelse continue;
+            if (link.computer != p.computer or link.callback_port != p.guest_port) continue;
+            if (was.computer == p.computer and was.guest_port == p.guest_port and rowOf(&t.after.operations, op.id) == null) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
 /// What is wrong with the port `p` that `t`'s input opened, when its input is not what opens a
 /// port of its kind.
 fn openedWithoutCause(t: *const Transition, call: ?*const input.Call, p: *const api.PortRow) ?[]const u8 {
     switch (p.granted_by) {
         .you => return if (call != null and call.?.* == .ports_open) null else "a port of yours was opened by another input than `ports.open`",
-        .link => return if (call != null and call.?.* == .links_approve) null else "a link's port was opened by another input than its approval",
+        .link => return if ((call != null and call.?.* == .links_approve) or madeRoomFor(t, p)) null else "a link's port was opened by another input than its approval, or the end of the close it waited for",
         .pre_grant => {},
     }
     if (!coveredIn(t.after.port_grants.constSlice(), p.computer, p.guest_port)) return "a port was opened that no pre-grant covers";

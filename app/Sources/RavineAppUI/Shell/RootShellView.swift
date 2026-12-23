@@ -68,6 +68,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     /// Where the traffic lights end, as the window reports it.
     @State private var leadingChromeInset = TopBar.defaultLeadingInset
     @State private var windowWidth: CGFloat = 1260
+    @State private var windowHeight: CGFloat = 760
     @Environment(\.palette) private var palette
     @Environment(\.fleet) private var fleet
 
@@ -102,7 +103,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
                 .zIndex(0)
             ShellHealthStrip(store: store, shell: shell)
                 .zIndex(0)
-            ShellWaitingAsksStrip(store: store, narrow: isNarrow)
+            ShellWaitingAsksStrip(store: store, narrow: isNarrow, maxHeight: ShellWaitingAsksStrip.maxHeight(window: windowHeight))
                 .zIndex(0)
 
             HStack(spacing: 0) {
@@ -118,10 +119,9 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.e1)
         .coordinateSpace(name: ShellSpace.name)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            if width > 0, abs(width - windowWidth) > 0.5 {
-                windowWidth = width
-            }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            if size.width > 0, abs(size.width - windowWidth) > 0.5 { windowWidth = size.width }
+            if size.height > 0, abs(size.height - windowHeight) > 0.5 { windowHeight = size.height }
         }
         .overlay(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
@@ -151,13 +151,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .onExitCommand { handleEscape() }
         .onAppear { KeyboardFocusTracker.shared.install() }
         .task(id: FleetPollKey(epoch: store.epoch, isLive: store.connectionState.isLive)) {
-            guard store.connectionState.isLive else { return }
-            while !Task.isCancelled && store.connectionState.isLive {
-                if FleetFollow.isVisible {
-                    await store.pollFleetRecords(activeOnly: true)
-                }
-                do { try await Task.sleep(for: .seconds(FleetFollow.pollSeconds)) } catch { return }
-            }
+            await FleetFollow.follow(store: store) { FleetFollow.isVisible }
         }
         .onChange(of: store.visibleDockHost, initial: true) { _, host in
             AppKitTracerBridge.shared.noteDockHostChanged(host)
@@ -246,15 +240,19 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         shell.unwindEscape(in: store)
     }
 
-    private struct FleetPollKey: Equatable {
-        let epoch: UInt64
-        let isLive: Bool
-    }
 }
 
-/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from
-/// `RootShellView.body` so decay ticks never rebuild the shell.
-private struct FleetApertureClockObserver: View {
+/// A connection: what reads on a timer starts again with each.
+struct FleetPollKey: Equatable {
+    let epoch: UInt64
+    let isLive: Bool
+    /// Whether what shows the reads is on screen.
+    var isShown = true
+}
+
+/// Keeps every computer's aperture decaying across Overview, Workspace and the menu bar panel,
+/// isolated from the view it is behind so decay ticks never rebuild it.
+struct FleetApertureClockObserver: View {
     let store: RavineStore
 
     var body: some View {
@@ -275,8 +273,17 @@ private struct FleetApertureClockObserver: View {
 }
 
 @MainActor
-private enum FleetFollow {
+enum FleetFollow {
     static let pollSeconds: Double = 4
+
+    /// Reads what is new in the records of the computers of `store` that run, at once and every few
+    /// seconds while `isShown`, until the task is cancelled or the engine is gone.
+    static func follow(store: RavineStore, while isShown: @MainActor () -> Bool) async {
+        while !Task.isCancelled && store.connectionState.isLive {
+            if isShown() { await store.pollFleetRecords(activeOnly: true) }
+            do { try await Task.sleep(for: .seconds(pollSeconds)) } catch { return }
+        }
+    }
 
     struct ClockEntry: Equatable {
         let id: UInt64
@@ -470,12 +477,14 @@ private struct TopBar: View {
     }
 
     private func sshCopyButton(computer: FleetComputerSummary, alias: String) -> some View {
-        // `ssh api` on this Mac, `ssh api.devbox` for a computer of a remote server.
-        // Enabled, a click copies the short command; until then, a click opens SSH details.
-        let shortCommand = "ssh \(fleetHost.host.qualifiedName(alias))"
+        // `ssh api` on this Mac, `ssh api.devbox` for a computer of a remote server, and a longer one for
+        // a computer whose name a host of the person's own SSH settings has.
+        // Enabled, a click copies the command; until then, a click opens SSH details.
+        let ref = FleetComputerRef(host: fleetHost.host, computer: computer.id)
+        let shortCommand = fleetStore?.sshCommandOnceEnabled(ref) ?? "ssh \(fleetHost.host.qualifiedName(alias))"
         let sshEnabled = fleetStore?.localSshInclude.isEnabled ?? true
         let showsPopoverMode = fleetStore != nil && !sshEnabled
-        let command = fleetStore?.sshCommandFor(host: fleetHost.host, bareAlias: alias) ?? shortCommand
+        let command = fleetStore?.sshCommand(ref) ?? shortCommand
         let copyDisabled = !showsPopoverMode && computer.state != .running
 
         return HStack(spacing: 0) {
@@ -505,11 +514,14 @@ private struct TopBar: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.ink2)
                         .accessibilityHidden(true)
-                    Text(verbatim: showsPopoverMode ? shortCommand : command)
+                    let shown = showsPopoverMode ? shortCommand : command
+                    Text(verbatim: shown)
                         .font(RavineFonts.monoFont(size: 12, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        // One that names a file is as long as its path: the bar has other things to show.
+                        .frame(maxWidth: shown.count > 44 ? 300 : nil)
                     Image(systemName: showsPopoverMode ? "chevron.down" : "doc.on.doc")
                         .font(.system(size: showsPopoverMode ? 9.5 : 10.5, weight: showsPopoverMode ? .semibold : .medium))
                         .foregroundStyle(palette.ink3)
@@ -1047,10 +1059,12 @@ private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: Vie
 
 /// What waits for the owner: requests a limited computer held for an answer, then browser
 /// sign-in links. Global on Overview and scoped to the active computer in Workspace. Capped at
-/// 3 visible rows with an expand row for the rest.
-private struct ShellWaitingAsksStrip: View {
+/// 3 visible rows with an expand row for the rest, and at a third of the window, past which they
+/// scroll: programs choose how many wait and how long each is, and the screen under them stays.
+struct ShellWaitingAsksStrip: View {
     let store: RavineStore
     let narrow: Bool
+    let maxHeight: CGFloat
 
     @State private var showAll = false
     @State private var expandedIds: Set<UInt64> = []
@@ -1058,6 +1072,8 @@ private struct ShellWaitingAsksStrip: View {
     @Environment(\.palette) private var palette
 
     private static let maxCollapsed = 3
+
+    static func maxHeight(window: CGFloat) -> CGFloat { max((window / 3).rounded(), 120) }
 
     /// One row of the strip: a line of a computer's ask, or a sign-in link.
     enum WaitingItem: Hashable, Identifiable {
@@ -1087,7 +1103,7 @@ private struct ShellWaitingAsksStrip: View {
 
         CollapsibleStrip(isOpen: !current.isEmpty) {
             VStack(spacing: 0) {
-                ForEach(shown) { item in
+                ScrollView(.vertical) { VStack(spacing: 0) { ForEach(shown) { item in
                     switch item {
                     case .held(let row):
                         HeldRequestRow(store: store, row: row, narrow: narrow)
@@ -1105,11 +1121,14 @@ private struct ShellWaitingAsksStrip: View {
                             }
                         }
                     }
-                }
+                } } }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: maxHeight)
+                .fixedSize(horizontal: false, vertical: true)
                 if remaining > 0 {
-                    WaitingAsksMoreRow(remaining: remaining) {
-                        showAll = true
-                    }
+                    WaitingAsksMoreRow(title: "\(remaining) more waiting", symbol: "chevron.down") { showAll = true }
+                } else if rendered.count > Self.maxCollapsed {
+                    WaitingAsksMoreRow(title: "Show fewer", symbol: "chevron.up") { showAll = false }
                 }
             }
             .background(palette.e1, ignoresSafeAreaEdges: [])
@@ -1312,6 +1331,7 @@ private struct HeldRequestRow: View {
                 }
             }
             .fixedSize()
+            .clicksOnceStanding()
         }
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
@@ -1381,6 +1401,10 @@ private struct WaitingAskRow: View {
     @Environment(\.palette) private var palette
     @Environment(\.fleetHost) private var fleetHost
 
+    /// The most of a link, or of its query, written whole that shows at once: a program may give one of
+    /// 3,072 characters, and the answers stay on screen under any.
+    private static let wholeTextHeight: CGFloat = 120
+
     private var computerName: String {
         store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
     }
@@ -1423,20 +1447,24 @@ private struct WaitingAskRow: View {
                 }
 
                 if let query, !query.decoded.isEmpty {
-                    Text(verbatim: query.decoded)
+                    let text = Text(verbatim: query.decoded)
                         .font(RavineFonts.monoFont(size: 11.5))
                         .foregroundStyle(palette.ink2)
-                        .lineLimit(expanded || host == nil ? nil : 2)
-                        .truncationMode(.tail)
                         .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if expanded || host == nil {
+                        CappedScroll(maxHeight: Self.wholeTextHeight) { text.fixedSize(horizontal: false, vertical: true) }
+                    } else {
+                        text.lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 HStack(alignment: .top, spacing: 4) {
                     Group {
                         if host == nil || expanded {
-                            Text(verbatim: link.url)
-                                .fixedSize(horizontal: false, vertical: true)
+                            CappedScroll(maxHeight: Self.wholeTextHeight) {
+                                Text(verbatim: link.url)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         } else {
                             Text(verbatim: link.url)
                                 .lineLimit(1)
@@ -1497,6 +1525,7 @@ private struct WaitingAskRow: View {
                 }
             }
             .frame(minWidth: 214, alignment: .trailing)
+            .clicksOnceStanding()
         }
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
@@ -1580,7 +1609,8 @@ private struct AskExpandButtonStyle: ButtonStyle {
 }
 
 private struct WaitingAsksMoreRow: View {
-    let remaining: Int
+    let title: String
+    let symbol: String
     let action: @MainActor () -> Void
 
     @State private var hovering = false
@@ -1589,9 +1619,9 @@ private struct WaitingAsksMoreRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.down")
+                Image(systemName: symbol)
                     .font(.system(size: 9, weight: .semibold))
-                Text(verbatim: "\(remaining) more waiting")
+                Text(verbatim: title)
                     .font(.ravine(.small, weight: .medium))
                 Spacer(minLength: 0)
             }
@@ -1616,6 +1646,25 @@ private struct WaitingAsksMoreRow: View {
 
 // MARK: - Engine wait
 
+/// Why there is no state of an engine to show yet.
+enum EngineWait: Equatable {
+    /// This Mac's engine is slow to start.
+    case starting
+    /// This Mac's engine does not run.
+    case notRunning
+    /// The server does not answer. Starting an engine on this Mac would change nothing.
+    case outOfReach(String)
+    case failed(String)
+
+    static func of(_ error: RavineError?, on host: HostID) -> EngineWait {
+        if error == .stillStarting { return .starting }
+        switch error {
+        case nil, .failed(.engineUnreachable, _)?: return host.isRemote ? .outOfReach(host.displayName) : .notRunning
+        case let error?: return .failed(error.userMessage)
+        }
+    }
+}
+
 /// The stage before the engine's first state arrives.
 private struct WaitingForEngineView: View {
     let store: RavineStore
@@ -1628,25 +1677,18 @@ private struct WaitingForEngineView: View {
             switch store.connectionState {
             case .disconnected(let error):
                 VStack(spacing: 6) {
-                    if error == .stillStarting {
-                        Text("Ravine's engine is starting.")
-                            .font(.ravine(.title, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                        Text("The first start after an update can take longer. The app connects once it answers.")
-                            .font(.ravine(.body))
-                            .foregroundStyle(palette.ink2)
-                    } else if Self.engineNotRunning(error) {
-                        Text("Ravine is waiting for the engine.")
-                            .font(.ravine(.title, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                        Text("Start \(Text("ravine-engine").font(.ravineMono(.body))) to connect automatically.")
-                            .font(.ravine(.body))
-                            .foregroundStyle(palette.ink2)
-                    } else if let error {
-                        Text(error.userMessage)
-                            .font(.ravine(.title, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .frame(maxWidth: 460)
+                    switch EngineWait.of(error, on: store.host) {
+                    case .starting:
+                        title("Ravine's engine is starting.")
+                        detail(Text("The first start after an update can take longer. The app connects once it answers."))
+                    case .notRunning:
+                        title("Ravine is waiting for the engine.")
+                        detail(Text("Start \(Text("ravine-engine").font(.ravineMono(.body))) to connect automatically."))
+                    case .outOfReach(let server):
+                        title("\(server) is out of reach.")
+                        detail(Text("Ravine tries again on its own."))
+                    case .failed(let why):
+                        title(why).frame(maxWidth: 460)
                     }
                 }
                 .multilineTextAlignment(.center)
@@ -1667,9 +1709,15 @@ private struct WaitingForEngineView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private static func engineNotRunning(_ error: RavineError?) -> Bool {
-        guard let error else { return true }
-        if case .failed(.engineUnreachable, _) = error { return true }
-        return false
+    private func title(_ words: String) -> some View {
+        Text(verbatim: words)
+            .font(.ravine(.title, weight: .semibold))
+            .foregroundStyle(palette.ink)
+    }
+
+    private func detail(_ words: Text) -> some View {
+        words
+            .font(.ravine(.body))
+            .foregroundStyle(palette.ink2)
     }
 }

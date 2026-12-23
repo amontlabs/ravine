@@ -103,10 +103,10 @@ enum RecordLineWords {
             let old = line.fields["old_path"]?.stringValue
             return "\(plain(line.fields["op"]?.stringValue ?? "change"))\(cuts): \(old.map { "\(name: $0) → " } ?? "")\(name: path)"
         case .hostReached, .control, .report, .other, .network: return nil
-        case .service, .serviceCall, .headerSet, .headerRemoved: return service(line)
+        case .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected: return service(line)
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
-             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached:
+             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut:
             return boundary(line, on: host)
         }
     }
@@ -197,16 +197,24 @@ enum RecordLineWords {
         }
     }
 
+    /// `Took back Allow once for a request to api.example.com`, for the line whose Deny takes back `yes`.
+    static func takenBack(_ yes: AskAction, by line: RecordLine, on host: HostID) -> RecordPhrase? {
+        guard case .askLine(let row)? = try? line.engineEvent() else { return nil }
+        return "Took back \(yes.title) for \(asked(row, "a", on: host))"
+    }
+
+    private static func asked(_ row: AskLineRow, _ article: String, on host: HostID) -> RecordPhrase {
+        row.isServiceCall
+            ? "\(article) call to port \(UInt64(row.service)) on \(place(of: host))" : "\(article) request to \(name: row.destination)"
+    }
+
     private static func decoded(_ event: RavineEvent, on host: HostID) -> RecordPhrase? {
-        let place = place(of: host)
         switch event {
         case .ruleAdded(let row): return "Added a rule that \(row.rule.action.verb) \(row.rule.matched(on: host))"
         case .portGranted(let range): return "Pre-granted \(range.text)"
         case .portRevoked(let range): return "Removed the pre-grant of \(range.text)"
         case .askLine(let row):
-            func what(_ article: String) -> RecordPhrase {
-                row.isServiceCall ? "\(article) call to port \(UInt64(row.service)) on \(place)" : "\(article) request to \(name: row.destination)"
-            }
+            func what(_ article: String) -> RecordPhrase { asked(row, article, on: host) }
             switch row.status {
             case .held: return "Held \(what("a")) for your answer" + (row.copies > 1 ? " · \(UInt64(row.copies)) copies" : "")
             case .notAnswered: return "\(what("A")) ended without your answer"
@@ -299,7 +307,7 @@ enum RecordLineWords {
                 return "The \(plain(name)) began to report"
             case "count_end":
                 guard let last = count["n"]?.whole else { return nil }
-                return "A source ended whole, after its line \(WorkbenchFormat.number(last))"
+                return "A source ended, after its line \(WorkbenchFormat.number(last))"
             default: return nil
             }
         case .caller:
@@ -404,6 +412,7 @@ enum RecordLineWords {
         case .yesNotKept: return "Your yes was not used: it stays for the same request"
         case .hostReconnected: return host.map { "Connected to \($0) again" }
         case .hostNotReached: return host.map { "Did not reach \($0)\(reason)" }
+        case .requestCut: return host.map { "Cut a request to \($0)\(reason)" }
         default: return nil
         }
     }
@@ -454,6 +463,7 @@ enum RecordLineWords {
             let what = [text("method"), text("path")].compactMap { $0 }.joined(separator: " ")
             out = out + asking(f) + pathCut(f, text("path") ?? "")
             return what.isEmpty ? out : out + ": \(name: what)"
+        case .serviceReconnected: return "Connected to \(port) again"
         case .headerSet:
             guard let call = f["call"]?.whole else { return nil }
             return "\((text("name") ?? "header").capitalized) set on call \(call) to \(port)" + (text("was").map { " (was \(name: $0))" } ?? "")

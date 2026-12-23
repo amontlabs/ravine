@@ -1,7 +1,7 @@
 //! The channel to a service of your Mac (`host-service-channel`, `operation-of-a-request`).
 //!
 //! You grant a computer one TCP port of your Mac's loopback, with a label you choose. The guest
-//! reaches it over a vsock port of its own, which libkrun connects to `{computer}/services.sock`:
+//! reaches it over a vsock port of its own, which libkrun connects to `{data}/h/<hex16>-serv`:
 //! each connection starts with `RVHS` and the port, two bytes big-endian, then plain HTTP/1.1.
 //! The computer is known from the socket, never from the bytes; the port is a claim, decided
 //! against the grant the policy in force holds. A port with no grant is closed and recorded.
@@ -61,15 +61,15 @@ const read_max = 64 * 1024;
 const client_slot: u1 = 0;
 const upstream_slot: u1 = 1;
 
-/// Serves `services.sock` on `path`: each connection a guest opens to a service of your Mac.
+/// Serves the `services` socket on `path`: each connection a guest opens to a service of your Mac.
 pub fn listen(l: *relay.HandoffListener, shared: *relay.Shared, path: []const u8) !void {
     try l.start(shared, path, .{ .max_workers = workers_max, .serve = serve });
 }
 
-/// Serves `services-list.sock` on `path`: each connection is told the ports the policy in force
+/// Serves the `services_list` socket on `path`: each connection is told the ports the policy in force
 /// grants, one decimal number per line, and closed. It reads nothing the guest sends.
 pub fn listenList(l: *relay.HandoffListener, shared: *relay.Shared, path: []const u8) !void {
-    try l.start(shared, path, .{ .max_workers = 4, .serve = serveList });
+    try l.start(shared, path, .{ .max_workers = 4, .serve = serveList, .recorded = false });
 }
 
 /// Tells one connection the ports granted, and closes it.
@@ -1208,7 +1208,7 @@ pub fn pathRefusal(path: []const u8) ?[]const u8 {
     return null;
 }
 
-// Tests: real calls through `services.sock`, the boundary and a fake service on this Mac's
+// Tests: real calls through the `services` socket, the boundary and a fake service on this Mac's
 // loopback.
 
 const testing = std.testing;
@@ -1519,7 +1519,7 @@ const local_rules =
     \\{"id":"cloud","action":"deny","host":"","service":PORT,"method":"POST","field":{"key":"model","op":"suffix","values":["-cloud",":cloud"]}}
 ;
 
-/// The channel of one test computer: its boundary, `services.sock`, and a fake service.
+/// The channel of one test computer: its boundary, its `services` socket, and a fake service.
 const Bench = struct {
     h: *relay.Harness,
     l: relay.HandoffListener = undefined,

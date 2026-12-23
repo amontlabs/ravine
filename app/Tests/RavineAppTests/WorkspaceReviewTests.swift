@@ -69,7 +69,7 @@ import Testing
     static func key(_ lines: [RecordLine], search: String = "", pill: RecordPill = .all, version: UInt64 = 1) -> RecorderKey {
         RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
-            versions: [version], epoch: 1, window: .live,
+            versions: [version], window: .live,
             pill: pill, search: search)
     }
 

@@ -167,7 +167,13 @@ final class FakeEngine: @unchecked Sendable {
     /// The number of the last line of an ask, across computers, as the core's `next_ask_line`.
     private var nextAskLine: UInt32 = 0
     private(set) var running: [UInt64: Running] = [:]
-    private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
+    var checkpoints: [UInt64: [Checkpoint]] = [:]
+    /// The lines of this history's events already made, by record and number: a long record is asked for
+    /// many times.
+    private var writtenLines: [UInt64?: [UInt64: RecordLine]] = [:]
+    /// The records, by computer or nil for the engine's own, that a start of the engine mended: each holds
+    /// these lines and none else.
+    var mendedRecords: [UInt64?: [RecordLine]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
     /// What every diff answers; nil for an engine that has none.
@@ -223,6 +229,8 @@ final class FakeEngine: @unchecked Sendable {
     var inputsPerFollow = Int.max
     /// The last event of this history the store showed, as `Harness` tells it.
     private var shownSeq: UInt64 = 0
+    /// How many of the newest events are not in the record yet.
+    var recorderBehind: UInt64 = 0
     /// Whether this fake engine was launched with `--managed-by-app`.
     var managedByApp = true
     /// Set to `true` once `stopEngine` accepts a stop request.
@@ -236,6 +244,9 @@ final class FakeEngine: @unchecked Sendable {
     var unreadableRecordLineAt: UInt64?
     /// The same, in the engine's own record.
     var unreadableEngineRecordLineAt: UInt64?
+    /// The lines of a computer's record it says yes to are handed out as text in which the client reads not
+    /// even a number.
+    var numberlessRecordLines: ((UInt64) -> Bool)?
     /// Reads of every computer's own record fail.
     var failComputerRecords = false
     /// A record read page by page hands out this many lines a page; nil is one page.
@@ -414,6 +425,7 @@ final class FakeEngine: @unchecked Sendable {
             running = [:]
             ring = []
             eventData = [:]
+            writtenLines = [:]
             shownSeq = 0
             var next = state
             next.history = Wire.historyHex(generation)
@@ -924,6 +936,24 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// The helper of computer `c` is gone and nobody asked for that: as the core, the computer is stopped
+    /// at once, by no operation. With `gap`, the recorder first says in its record that lines are missing,
+    /// as it does when a helper's link closes.
+    func exit(_ c: UInt64, gap: Bool = false) {
+        locked {
+            guard let i = index(c), [.running, .paused, .notObserved].contains(state.computers[i].state) else { return }
+            if gap {
+                // Its line takes the number of an event that no computer's record holds.
+                input([(.sessionRegistered, ["session": id()])])
+                extraRecordLines[c, default: []].append(Wire.recordLine(
+                    seq: state.seq, history: state.history, eventSeq: 0, computer: c,
+                    timeNs: 1_764_000_000_000_000_000 + Int64(state.seq) * 1_000_000, kind: "gap",
+                    fields: ["cause": "source_died"], outside: "recorder"))
+            }
+            input([setState(c, .stopped)])
+        }
+    }
+
     private func tick() -> Int64 {
         clock += 1_000_000_000
         return clock
@@ -1012,12 +1042,19 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// As the core: a narrower mode is in the row at the call, before the helper confirms it; a wider one once
+    /// it does.
     func setMode(_ c: UInt64, _ mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
         let row = try idle(c)
         if row.networkMode == mode { return RavineAcceptedResult() }
         let widening = !Self.narrows(row.networkMode, mode)
         if widening && wideningUnderWay(c) { throw .failed(.operationUnderWay, message: "") }
-        let op = start(.setMode, computer: c, holds: false, widening: widening) { e, outcome in
+        if !widening, let i = index(c) {
+            state.computers[i].networkMode = mode
+            let op = start(.setMode, computer: c, holds: false, first: [(.networkMode, ["computer": c, "mode": mode.rawValue])]) { _, _ in [] }
+            return RavineAcceptedResult(op: op, computer: c)
+        }
+        let op = start(.setMode, computer: c, holds: false, widening: true) { e, outcome in
             guard outcome == .done, let i = e.index(c) else { return [] }
             e.state.computers[i].networkMode = mode
             return [(.networkMode, ["computer": c, "mode": mode.rawValue])]
@@ -1092,14 +1129,12 @@ final class FakeEngine: @unchecked Sendable {
         return RavineAcceptedResult(op: op, computer: c)
     }
 
+    /// Like `unreadHost`: off the list at the call.
     func revokeHost(_ c: UInt64, _ host: String) throws(RavineError) -> RavineAcceptedResult {
         let row = try computer(c)
-        guard row.hosts.contains(host) else { return RavineAcceptedResult() }
-        let op = start(.revokeHost, computer: c, holds: false) { e, outcome in
-            guard outcome == .done, let i = e.index(c), let h = e.state.computers[i].hosts.firstIndex(of: host) else { return [] }
-            e.state.computers[i].hosts.remove(at: h)
-            return [(.hostRevoked, ["computer": c, "host": host])]
-        }
+        guard let at = row.hosts.firstIndex(of: host), let i = index(c) else { return RavineAcceptedResult() }
+        state.computers[i].hosts.remove(at: at)
+        let op = start(.revokeHost, computer: c, holds: false, first: [(.hostRevoked, ["computer": c, "host": host])]) { _, _ in [] }
         return RavineAcceptedResult(op: op, computer: c)
     }
 
@@ -1174,30 +1209,31 @@ final class FakeEngine: @unchecked Sendable {
         return RavineAcceptedResult(op: op, computer: c, secret: s, secretDetails: details)
     }
 
+    /// As the core: the secret is off the computer's list at the call.
     func detach(_ s: UInt64, _ c: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        guard state.attachments.contains(where: { $0.secret == s && $0.computer == c }) else {
+        guard let at = state.attachments.firstIndex(where: { $0.secret == s && $0.computer == c }) else {
             throw .failed(.unknownSecret, message: "")
         }
         if running.values.contains(where: { $0.kind == .attachSecret || $0.kind == .detachSecret || $0.kind == .deleteSecret }) {
             throw .failed(.operationUnderWay, message: "")
         }
-        let op = start(.detachSecret, computer: c, holds: false) { e, outcome in
-            guard outcome == .done, let i = e.state.attachments.firstIndex(where: { $0.secret == s && $0.computer == c }) else { return [] }
-            e.state.attachments.remove(at: i)
-            return [(.secretDetached, ["secret": s, "computer": c])]
-        }
+        state.attachments.remove(at: at)
+        let op = start(.detachSecret, computer: c, holds: false, first: [(.secretDetached, ["secret": s, "computer": c])]) { _, _ in [] }
         return RavineAcceptedResult(op: op, computer: c, secret: s)
     }
 
+    /// As the core: from the call on the secret is attached nowhere; it goes once every helper wiped it.
     func deleteSecret(_ s: UInt64) throws(RavineError) -> RavineAcceptedResult {
         guard state.secrets.contains(where: { $0.id == s }) else { throw .failed(.unknownSecret, message: "") }
         if running.values.contains(where: { $0.kind == .attachSecret || $0.kind == .detachSecret || $0.kind == .deleteSecret }) {
             throw .failed(.operationUnderWay, message: "")
         }
-        let op = start(.deleteSecret, computer: nil, holds: false) { e, outcome in
+        let detached: [(RavineEventKind, [String: Any])] = state.attachments.filter { $0.secret == s }
+            .map { (.secretDetached, ["secret": s, "computer": $0.computer]) }
+        state.attachments.removeAll { $0.secret == s }
+        let op = start(.deleteSecret, computer: nil, holds: false, first: detached) { e, outcome in
             guard outcome == .done, e.state.secrets.contains(where: { $0.id == s }) else { return [] }
             e.state.secrets.removeAll { $0.id == s }
-            e.state.attachments.removeAll { $0.secret == s }
             return [(.secretDeleted, ["secret": s])]
         }
         return RavineAcceptedResult(op: op, secret: s)
@@ -1545,12 +1581,12 @@ final class FakeEngine: @unchecked Sendable {
     }
 
     /// A program in computer `c` asks to open a browser sign-in link.
-    func requestLink(_ c: UInt64) -> UInt64? {
+    func requestLink(_ c: UInt64, url: String = "https://example.com/sign-in") -> UInt64? {
         locked {
             guard index(c) != nil else { return nil }
             let l = id()
             let row: [String: Any] = [
-                "id": l, "computer": c, "url": "https://example.com/sign-in", "callback_port": 8_400, "requested_awake_ns": 1,
+                "id": l, "computer": c, "url": url, "callback_port": 8_400, "requested_awake_ns": 1,
             ]
             state.links.append(Wire.decode(LinkRow.self, row))
             input([(.linkRequested, row)])
@@ -1668,8 +1704,9 @@ final class FakeEngine: @unchecked Sendable {
 
     func engineStatusRow() -> EngineStatus {
         Wire.decode(EngineStatus.self, [
-            "v": 7, "version": 4, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
-            "recorder_state": "running", "computers_count": state.computers.count,
+            "v": 7, "version": 4, "history": state.history, "event_seq": state.seq,
+            "recorder_acked_seq": state.seq - min(state.seq, recorderBehind),
+            "recorder_state": recorderBehind > 0 ? "behind" : "running", "computers_count": state.computers.count,
         ] as [String: Any])
     }
 
@@ -1714,9 +1751,11 @@ final class FakeEngine: @unchecked Sendable {
     /// The record of computer `c`: one line for each event of this history that names it. The
     /// engine's own record, for a nil `c`, holds every event.
     func recordLines(_ c: UInt64?) -> [RecordLine] {
-        eventData.keys.sorted().compactMap { seq -> RecordLine? in
+        if let mended = mendedRecords[c] { return mended }
+        let lines = eventData.keys.sorted().compactMap { seq -> RecordLine? in
             guard let (kind, data) = eventData[seq] else { return nil }
             if let c, (data["computer"] as? UInt64) != c { return nil }
+            if let written = writtenLines[c, default: [:]][seq] { return written }
             var fields: [String: Any] = [:]
             for (k, v) in data {
                 switch k {
@@ -1725,10 +1764,14 @@ final class FakeEngine: @unchecked Sendable {
                 default: fields[k] = v
                 }
             }
-            return Wire.recordLine(
+            let line = Wire.recordLine(
                 seq: seq, history: state.history, eventSeq: seq, computer: c,
                 timeNs: 1_764_000_000_000_000_000 + Int64(seq) * 1_000_000, kind: kind.rawValue, fields: fields)
-        } + (c.flatMap { extraRecordLines[$0] } ?? [])
+            writtenLines[c, default: [:]][seq] = line
+            return line
+        }
+        guard let extra = c.flatMap({ extraRecordLines[$0] }), !extra.isEmpty else { return lines }
+        return (lines + extra).sorted { $0.seq < $1.seq }
     }
 }
 
@@ -1919,15 +1962,18 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
         ) { e throws(RavineError) in
             if query.computer == nil, e.failEngineRecord { throw .failed(.logDamaged, message: "log_damaged") }
             if query.computer != nil, e.failComputerRecords { throw .failed(.logDamaged, message: "log_damaged") }
-            let lines = e.recordLines(query.computer).filter { line in
+            let matching = e.recordLines(query.computer).filter { line in
                 (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
             }
+            let lines = Array(matching.prefix(query.limit.map(Int.init) ?? matching.count))
             e.recordAnswers[key, default: []].append(lines.map(\.seq))
             let bad = query.computer == nil ? e.unreadableEngineRecordLineAt : e.unreadableRecordLineAt
-            guard bad != nil else { return lines.map(RecordEntry.line) }
+            let numberless = query.computer == nil ? nil : e.numberlessRecordLines
+            guard bad != nil || numberless != nil else { return lines.map(RecordEntry.line) }
             // The answer goes through the client's own reading of the text the engine hands out.
             let text = lines.map { line in
-                line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
+                if numberless?(line.seq) == true { return #"{"v":1}"# }
+                return line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
             }.joined(separator: "\n")
             return RecordLine.decodeEntries(Data(text.utf8), after: query.afterSeq)
         }

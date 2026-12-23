@@ -152,9 +152,9 @@ pub fn probe(path: []const u8) !void {
     try expectAnswer(path, .{ .apply_policy = .{ .epoch = 5, .mode = .limited, .hosts = &.{"not a host"} } }, .bad_command);
     try expectAnswer(path, .{ .open_port = .{ .port_id = 7, .link_url = "https://a.example/\x01" } }, .bad_command);
 
-    // Held by its state: a checkpoint's id is newer than the last.
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .ok);
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .failed);
+    // Held by its state: a checkpoint's id is newer than the last. Asked again for one it made, by an
+    // engine that did not hear so, it says so again.
+    for (0..2) |_| try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .ok);
     try expectAnswer(path, .{ .checkpoint = .{ .id = 39 } }, .failed);
     // A policy older than the one applied: a widening fails, a narrowing is already in force.
     try expectAnswer(path, .{ .apply_policy = .{ .epoch = 50, .mode = .limited } }, .ok);
@@ -171,11 +171,15 @@ pub fn probe(path: []const u8) !void {
     const port = try anyPort();
     var link_buf: [128]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb", .{port});
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .ok);
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .refused);
+    // Asked again for one it opened, it says so again; for another link, or once closed, it does not.
+    for (0..2) |_| try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .ok);
+    var other_buf: [128]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb2", .{port});
+    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = other } }, .refused);
     try expectAnswer(path, .{ .open_port = .{ .port_id = 42, .link_url = "not a link" } }, .refused);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
+    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .refused);
     // A forward or a preview out of its bounds; one of another generation, and one of an id
     // closed before, which no helper binds (`GenFence`, `Tombstone`). None of them binds a port.
     try expectAnswer(path, .{ .open_forward = .{ .port_id = 0, .guest_port = 3000, .host_port = 49152, .helper_gen = 1 } }, .bad_command);
@@ -211,8 +215,7 @@ pub fn probeStopped(path: []const u8) !void {
     const port = try anyPort();
     var link_buf: [128]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb", .{port});
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 43, .link_url = link } }, .ok);
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 43, .link_url = link } }, .refused);
+    for (0..2) |_| try expectAnswer(path, .{ .open_port = .{ .port_id = 43, .link_url = link } }, .ok);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 43 } }, .ok);
     try expectAnswer(path, .pause, .refused);
     try expectAnswer(path, .@"resume", .refused);

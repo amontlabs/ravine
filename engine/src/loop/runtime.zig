@@ -334,16 +334,19 @@ pub const Runtime = struct {
             var id: ?api.SecretId = if (secret_vault.parseAccount(it.account)) |a| (if (a.history == history) a.id else null) else null;
             // A number the state has not given yet: an add whose item was written and whose
             // slot was not. Its value is searched for, and its item set aside under a name of
-            // its own, so that the secret the state next gives that number is the only one its
-            // name ever holds.
+            // its own too, so that it is still searched for once the state gives that number to
+            // another secret, whose item then takes its place. It stays under this name: the state
+            // may be an earlier copy, and the secret one a later state holds.
             if (id) |own| if (@backingInt(own) >= st.next.secret) {
-                rt.setAside(it.account, item.value);
+                rt.setAside(item.value);
                 id = null;
             };
             if (id) |own| if (digestOf(st, own)) |recorded| {
                 const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value)) and
                     (rt.item_digest_only or secret_vault.coreRecorded(&rt.seal_key, recorded, item.value));
                 if (own_value and !rt.vault.has(own)) {
+                    // The items read before this one may have taken every place.
+                    try rt.vault.reserve();
                     rt.vault.put(own, item.value) catch |err| switch (err) {
                         error.Full, error.TooLong => return error.KeychainUnavailable,
                     };
@@ -358,22 +361,42 @@ pub const Runtime = struct {
             };
             rt.stats.searched_at_start += 1;
         }
-        for (st.secrets.constSlice()) |*row| rt.stats.missing_at_start += @intFromBool(!rt.vault.has(row.id));
+        for (st.secrets.constSlice()) |*row| {
+            if (!rt.vault.has(row.id)) try rt.takeBack(row.id, items);
+            rt.stats.missing_at_start += @intFromBool(!rt.vault.has(row.id));
+        }
     }
 
-    /// Moves the item `account` to the name `asideAccount` gives its value. A Keychain that
-    /// refuses leaves it: the value is searched for all the same, from the vault.
-    fn setAside(rt: *Runtime, account: []const u8, v: []const u8) void {
+    /// Looks for the value of secret `id`, which has none under its name, among `items`: a start on
+    /// an earlier copy of the state takes a later secret's for one never added, and sets it aside.
+    /// The state's own digest says whether a value is this secret's.
+    fn takeBack(rt: *Runtime, id: api.SecretId, items: []const keychain.Item) error{ OutOfMemory, KeychainUnavailable }!void {
+        if (rt.item_digest_only) return;
+        const recorded = digestOf(rt.store.state, id) orelse return;
+        for (items) |it| {
+            const item = secret_vault.decodeItem(it.data) orelse continue;
+            if (item.value.len == 0 or !secret_vault.coreRecorded(&rt.seal_key, recorded, item.value)) continue;
+            try rt.vault.reserve();
+            rt.vault.put(id, item.value) catch |err| switch (err) {
+                error.Full, error.TooLong => return error.KeychainUnavailable,
+            };
+            rt.keepFirst(id, item.value) catch |err| switch (err) {
+                // It is found again at the next start.
+                error.Locked, error.Unavailable => {},
+            };
+            return;
+        }
+    }
+
+    /// Writes an item of the value `v` under the name `asideAccount` gives it. A Keychain that refuses
+    /// changes nothing: the value is searched for all the same, from the vault.
+    fn setAside(rt: *Runtime, v: []const u8) void {
         var acc_buf: [keychain.account_max]u8 = undefined;
         const aside = secret_vault.asideAccount(&acc_buf, @backingInt(rt.store.state.history), v);
         var buf: [secret_vault.item_max]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
         const digest = secret_vault.itemDigest(&rt.seal_key, aside, v);
         rt.keychain.put(aside, secret_vault.encodeItem(&buf, .tombstone, &digest, v)) catch |err| switch (err) {
-            error.Locked, error.Unavailable => return,
-        };
-        rt.keychain.remove(account) catch |err| switch (err) {
-            // Both names hold the value: the next add under the old one writes over it.
             error.Locked, error.Unavailable => {},
         };
     }
@@ -479,6 +502,7 @@ pub const Runtime = struct {
         if (is_request and inputs.refused(rt.store.state, &rt.vault, &in, secret_value)) {
             return rt.refuse(.invalid_input, sink);
         }
+        if (is_request) if (inputs.pastShare(rt.store.state, &in)) |code| return rt.refuse(code, sink);
         if (secret_value) |value| {
             if (inputs.isFreshRequest(rt.store.state, &in)) {
                 const present = rt.recording.holdsValue(value) catch |err| switch (err) {
@@ -746,6 +770,17 @@ const Caller = struct {
         c.kc.deinit();
     }
 
+    /// Starts the engine again after a stop. When it does not start, `running` is cleared and what
+    /// `close` gives back is given back here: there is no engine to close.
+    fn startAgain(c: *Caller, running: *bool) !void {
+        c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface }) catch |err| {
+            running.* = false;
+            c.sim.deinit();
+            c.kc.deinit();
+            return err;
+        };
+    }
+
     fn sink(c: *Caller) Sink {
         return .{ .c = c };
     }
@@ -873,6 +908,48 @@ test "a secret whose value is already in text the state holds is refused" {
     // A value in no text of the state is kept.
     _ = try c.accepted(try addSecret("s", &.{"api.example.com"}, "hunter88"));
     try testing.expectEqual(@as(usize, 2), c.rt.vault.count());
+}
+
+test "a secret past those one computer holds is refused by its limit, before the call reaches the log" {
+    // The tiny limits hold fewer secrets than one computer may.
+    if (core.limits.secrets <= core.limits.secrets_per_computer) return;
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    const other = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    var secrets: [core.limits.secrets_per_computer + 1]api.SecretId = undefined;
+    var buf: [24]u8 = undefined;
+    for (&secrets, 0..) |*id, i| id.* = (try c.accepted(try addSecret(try std.fmt.bufPrint(&buf, "s{d}", .{i}), &.{"api.example.com"}, try std.fmt.bufPrint(buf[8..], "value-{d:0>4}", .{i})))).secret.secret;
+    const attach = struct {
+        fn call(secret: api.SecretId, computer: api.ComputerId, n: usize) !api.MutationCall {
+            var name: [8]u8 = undefined;
+            return .{ .secrets = .{ .attach = .{ .secret = secret, .computer = computer, .env_var = try api.EnvVar.init(try std.fmt.bufPrint(&name, "K{d}", .{n})) } } };
+        }
+    }.call;
+    const last = secrets.len - 1;
+    for (secrets[0..last], 0..) |id, i| {
+        _ = try c.accepted(try attach(id, main, i));
+        // The last one that fits is still under way: it takes its place all the same.
+        if (i + 1 < last) try c.drive();
+    }
+    for (0..2) |_| {
+        const inputs_before = c.rt.state().last_input;
+        try testing.expectEqualDeep(Answer{ .refused = .table_full }, try c.send(try attach(secrets[last], main, last)));
+        try testing.expectEqual(inputs_before, c.rt.state().last_input);
+        try c.drive();
+    }
+    // A call refused for another reason says that one.
+    try testing.expectEqualDeep(Answer{ .reply = .{ .refused = .invalid_input } }, try c.send(try attach(secrets[0], main, 0)));
+    try testing.expectEqualDeep(Answer{ .reply = .{ .refused = .unknown_secret } }, try c.send(try attach(@fromBackingInt(999), main, last)));
+    // The limit is each computer's own, and a secret detached leaves its place.
+    _ = try c.accepted(try attach(secrets[last], other, last));
+    _ = try c.accepted(.{ .secrets = .{ .detach = .{ .secret = secrets[0], .computer = main } } });
+    try c.drive();
+    _ = try c.accepted(try attach(secrets[last], main, last));
 }
 
 test "a value only the engine's own words hold is kept" {
@@ -1272,6 +1349,122 @@ test "a start goes on without the lines a power cut took from a record, for the 
             c.rt.close(.crash);
         }
         try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    }
+}
+
+/// A machine with a part of one file its disk does not give, by whatever name the file has then.
+/// Every other call is the simulated machine's.
+const BadSector = struct {
+    var under: sys.Sys = undefined;
+    var vtable: sys.Sys.VTable = undefined;
+    var ino: u64 = 0;
+    var from: u64 = 0;
+    /// Where the next `readFull` of each file reads.
+    var places: std.AutoArrayHashMapUnmanaged(sys.Fd, u64) = .empty;
+
+    const size = 4096;
+
+    /// The sector `at` is in, of the file at `path`, is not given by the machine returned.
+    fn over(machine: sys.Sys, path: [:0]const u8, at: u64) !sys.Sys {
+        under = machine;
+        vtable = machine.vtable.*;
+        vtable.close = close;
+        vtable.readFull = readFull;
+        vtable.preadFull = preadFull;
+        ino = (try machine.stat(path)).ino;
+        from = at - at % size;
+        return .{ .ctx = machine.ctx, .vtable = &vtable };
+    }
+
+    fn deinit() void {
+        places.deinit(testing.allocator);
+        places = .empty;
+    }
+
+    fn hits(fd: sys.Fd, at: u64, len: usize) bool {
+        if (at >= from + size or at + len <= from) return false;
+        return (under.fstat(fd) catch return false).ino == ino;
+    }
+
+    fn close(ctx: *anyopaque, fd: sys.Fd) void {
+        _ = places.swapRemove(fd);
+        under.vtable.close(ctx, fd);
+    }
+
+    fn readFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8) sys.ReadError!usize {
+        const got = try under.vtable.readFull(ctx, fd, buf);
+        const place = places.getOrPutValue(testing.allocator, fd, 0) catch return error.ReadFailed;
+        const at = place.value_ptr.*;
+        place.value_ptr.* += got;
+        return if (hits(fd, at, got)) error.ReadFailed else got;
+    }
+
+    fn preadFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8, offset: u64) sys.ReadError!usize {
+        const got = try under.vtable.preadFull(ctx, fd, buf, offset);
+        return if (hits(fd, offset, got)) error.ReadFailed else got;
+    }
+};
+
+test "a start goes on though the disk does not give a part of one computer's record, there or removed, and the record says so" {
+    defer BadSector.deinit();
+    for ([_]bool{ false, true }) |removed| {
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        var running = true;
+        defer if (running) c.close();
+        const main = try setupMain(c);
+        const Text = struct {
+            n: usize,
+            pub fn writeFields(t: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("path");
+                try jw.print("\"/work/file-{d:0>3}\"", .{t.n});
+            }
+        };
+        {
+            const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+            for (0..200) |n| try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Text{ .n = n });
+            try scope.commit();
+        }
+        _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } });
+        try c.drive();
+        if (removed) {
+            _ = try c.accepted(.{ .computers = .{ .drop = .{ .computer = main } } });
+            while (c.rt.state().operations.len > 0) try c.drive();
+        }
+        var buf: sys.PathBuf = undefined;
+        const path = try sys.pathZ(&buf, "{s}/c{d}/000001.ravinerec", .{ c.rt.recording.rootZ(), @backingInt(main) });
+        c.rt.close(.clean);
+        const whole = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+        defer testing.allocator.free(whole);
+        c.ops = try BadSector.over(c.sim.ops(), path, whole.len / 2);
+
+        for (0..2) |_| {
+            try c.startAgain(&running);
+            const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+            try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            _ = try recorder.queryWithSys(testing.allocator, &c.ops, scope.dirZ(), scope.computer, .{}, &out);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\"cause\":\"unreadable\""));
+            // The lines before that part are there, and those after it are set aside with it.
+            try testing.expect(std.mem.indexOf(u8, out.items, "/work/file-050") != null);
+            try testing.expect(std.mem.indexOf(u8, out.items, "/work/file-150") == null);
+            var kept_buf: sys.PathBuf = undefined;
+            const at = std.mem.indexOf(u8, out.items, "\"kept\":\"").? + "\"kept\":\"".len;
+            const name = out.items[at..][0..std.mem.indexOfScalar(u8, out.items[at..], '"').?];
+            try testing.expectEqualStrings(whole, c.sim.contents(try sys.pathZ(&kept_buf, "{s}/{s}", .{ scope.dirZ(), name })).?);
+            // Secrets are added as ever, but for one whose value is in what is read of that file.
+            try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+            c.session = @backingInt(c.answered.?.registered);
+            c.number = 1;
+            try c.expectRefused(try addSecret("late", &.{"api.example.com"}, "/work/file-199"));
+            const added = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "of-no-record-9"))).secret.secret;
+            _ = try c.accepted(.{ .secrets = .{ .delete = .{ .secret = added } } });
+            try c.drive();
+            c.rt.close(.crash);
+        }
+        try c.startAgain(&running);
     }
 }
 
@@ -1846,4 +2039,168 @@ test "an operation that ends while a checkpoint is being taken leaves the checkp
     // The host's operation ends first.
     try c.drive();
     try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
+}
+
+/// A token renewed `times` times, each value deleted before the next is added: the engine starts
+/// again, and hands out the value of the one that is left.
+fn startsAfterRenewals(times: usize) !void {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var running = true;
+    defer if (running) c.close();
+    var buf: [32]u8 = undefined;
+    for (0..times) |i| {
+        const old = (try c.accepted(try addSecret("token", &.{"api.example.com"}, try std.fmt.bufPrint(&buf, "short-lived-{d:0>4}", .{i})))).secret.secret;
+        _ = try c.accepted(.{ .secrets = .{ .delete = .{ .secret = old } } });
+        try c.drive();
+    }
+    const live = (try c.accepted(try addSecret("token", &.{"api.example.com"}, "the-token-of-today"))).secret.secret;
+    try testing.expect(c.rt.vaultComplete());
+    c.sim.crash();
+    c.rt.close(.crash);
+    c.sim.restart();
+    try c.startAgain(&running);
+    try testing.expectEqualStrings("the-token-of-today", c.rt.vault.value(live).?);
+    // Every value deleted is still searched for.
+    try testing.expectEqual(times + 1, c.rt.vault.searched());
+    for (0..times) |i| try testing.expect(c.rt.vault.appearsIn(try std.fmt.bufPrint(&buf, "short-lived-{d:0>4}", .{i})));
+}
+
+test "the engine starts however many values were deleted before" {
+    for ([_]usize{ core.limits.secrets - 1, core.limits.secrets, core.limits.secrets + 1, 3 * core.limits.secrets }) |times| try startsAfterRenewals(times);
+}
+
+const engine_files = [_][]const u8{ "/data/engine/state.a", "/data/engine/state.b", "/data/engine/log", "/data/engine/seal.key" };
+
+/// A Mac whose data was copied after its first secret was added, and then given a second one:
+/// returns the copy, and the second secret.
+fn copiedBefore(c: *Caller) !struct { copy: SimSys, later: api.SecretId } {
+    _ = try c.accepted(try addSecret("first", &.{"api.example.com"}, "value-of-monday"));
+    var copy = try c.sim.clone(testing.allocator);
+    errdefer copy.deinit();
+    copy.crash();
+    copy.restart();
+    const later = (try c.accepted(try addSecret("later", &.{"api.example.com"}, "value-of-tuesday"))).secret.secret;
+    c.sim.crash();
+    c.rt.close(.crash);
+    c.sim.restart();
+    return .{ .copy = copy, .later = later };
+}
+
+test "a start on an earlier copy of the whole data directory leaves the secrets added since their values" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var was = try copiedBefore(c);
+    defer was.copy.deinit();
+    {
+        const other = try testing.allocator.create(Runtime);
+        defer testing.allocator.destroy(other);
+        const copy_ops = was.copy.ops();
+        try other.open(testing.allocator, &copy_ops, .{ .data = "/data", .keychain = &c.kc_iface });
+        defer other.close(.clean);
+        // There, the value belongs to no secret yet, and is searched for all the same.
+        try testing.expect(!other.vault.has(was.later));
+        try testing.expect(other.vault.appearsIn("value-of-tuesday"));
+    }
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    defer c.close();
+    try testing.expectEqualStrings("value-of-tuesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
+}
+
+test "a start refused on an earlier engine/ leaves the secrets added since their values" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var was = try copiedBefore(c);
+    defer was.copy.deinit();
+    var now: [engine_files.len]?[]u8 = @splat(null);
+    defer for (now) |b| if (b) |bytes| testing.allocator.free(bytes);
+    for (engine_files, 0..) |path, i| {
+        if (c.sim.contents(path)) |b| now[i] = try testing.allocator.dupe(u8, b);
+        if (was.copy.contents(path)) |b| c.sim.writeDurable(path, b) else if (now[i] != null) c.sim.removeDurable(path);
+    }
+    try testing.expectError(error.RecordAheadOfEngine, c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface }));
+    for (engine_files, 0..) |path, i| {
+        if (now[i]) |b| c.sim.writeDurable(path, b) else if (c.sim.contents(path) != null) c.sim.removeDurable(path);
+    }
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    defer c.close();
+    try testing.expectEqualStrings("value-of-tuesday", c.rt.vault.value(was.later) orelse return error.TestUnexpectedResult);
+}
+
+test "a secret whose value was set aside under another name has it back at the next start" {
+    var c: Caller = undefined;
+    try c.open();
+    defer c.close();
+    const id = (try c.accepted(try addSecret("key", &.{"api.example.com"}, "value-set-aside"))).secret.secret;
+    const other = (try c.accepted(try addSecret("other", &.{"api.example.com"}, "value-of-another"))).secret.secret;
+    // As an engine started on an earlier copy of the state left it.
+    c.rt.setAside("value-set-aside");
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    try c.kc_iface.remove(c.rt.accountOf(&acc_buf, id));
+    for (0..2) |_| {
+        c.rt.close(.clean);
+        try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+        try testing.expectEqualStrings("value-set-aside", c.rt.vault.value(id) orelse return error.TestUnexpectedResult);
+        try testing.expectEqualStrings("value-of-another", c.rt.vault.value(other).?);
+        try testing.expect(c.rt.vaultComplete());
+    }
+    // One whose value is nowhere has none.
+    try c.kc_iface.remove(c.rt.accountOf(&acc_buf, other));
+    c.rt.close(.clean);
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    try testing.expect(!c.rt.vault.has(other));
+}
+
+test "a checkpoint written again after a record was mended keeps the time it was taken at" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = try setupMain(c);
+    var times: [3]i64 = undefined;
+    for (&times) |*t| {
+        c.sim.advance(3_600_000_000_000);
+        _ = try c.accepted(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+        try c.drive();
+        t.* = c.sim.wall_ns;
+    }
+    c.sim.advance(600_000_000_000);
+    try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}", .{c.rt.recording.existingScope(@backingInt(main)).?.dirZ()});
+    c.rt.close(.clean);
+    // One line before the first checkpoint's does not read any more.
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/000001.ravinerec", .{dir});
+    const bytes = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+    defer testing.allocator.free(bytes);
+    var frames: recorder.segment.Frames = .{ .bytes = bytes };
+    var before = frames.next().line.bytes;
+    while (true) {
+        const at = frames.next().line.bytes;
+        if (std.mem.indexOf(u8, at, "\"kind\":\"computer_checkpoint\"") != null) break;
+        before = at;
+    }
+    @constCast(before)[before.len / 2] ^= 1;
+    c.sim.writeDurable(path, bytes);
+
+    try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &c.ops, dir, @backingInt(main), .{}, &out);
+    var it = std.mem.tokenizeScalar(u8, out.items, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"kind\":\"computer_checkpoint\"") == null) continue;
+        var time_buf: [30]u8 = undefined;
+        const taken = io.json.rfc3339(&time_buf, times[n]);
+        const at = std.mem.indexOf(u8, line, "\"time\":\"").? + 8;
+        try testing.expectEqualStrings(taken, line[at..][0..30]);
+        n += 1;
+    }
+    try testing.expectEqual(times.len, n);
 }

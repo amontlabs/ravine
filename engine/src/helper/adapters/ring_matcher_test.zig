@@ -890,6 +890,34 @@ test "a restore refused leaves the old guest's reserved slots pinned before the 
     try testing.expectEqual(gen, r.reader.generation);
 }
 
+test "after a restore, a transaction under way at the checkpoint is judged once it commits" {
+    // Taken after a commit, or before any was seen: which transactions were under way is not known then.
+    for ([_]bool{ true, false }) |seen| {
+        var r: Rig = undefined;
+        try r.init();
+        defer r.deinit();
+        const value = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+        try r.m.procs.launch(1, "A", value);
+        r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
+        r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+        if (seen) r.b.onDiskEvent(.{ .commit = 4 });
+        r.drain();
+        r.b.flushFacts();
+        r.b.checkpoint(0);
+        const moment = r.m.counts.moments[0];
+        _ = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4 * @as(types.Tid, @intFromBool(seen)));
+        // The restored guest goes on in the transaction it was in, and no other follows.
+        r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+        r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+        r.b.onDiskEvent(.{ .commit = 5 });
+        r.drain();
+        r.b.flushFacts();
+        _ = try r.m.decide();
+        const opinion = r.m.ofFact(0) orelse return error.NotJudged;
+        try testing.expect(opinion.eql(.{ .matched = 1 }));
+    }
+}
+
 test "a restore after any number of quiet commits is not refused for them" {
     var r: Rig = undefined;
     try r.init();
@@ -1223,6 +1251,58 @@ test "a process that starts and writes while the rings are read is known by its 
     try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
 }
 
+/// Has the guest start a process and write from it while a file report is read, `left` times over.
+const Starter = struct {
+    k: *Kernel,
+    left: u32,
+
+    fn sink(s: *Starter) ring_drain.Sink {
+        return .{ .ctx = s, .record = record_ };
+    }
+
+    fn record_(ctx: *anyopaque, rec: *const ring_drain.Record) void {
+        const s: *Starter = @ptrCast(@alignCast(ctx));
+        switch (rec.ring) {
+            .file => if (s.left == 0) return,
+            .proc => return,
+        }
+        s.left -= 1;
+        s.k.emit(proc, .{ .kind = kind(.fork), .pser = 300 + s.left, .tid = 100 });
+        s.k.emit(file, .{ .kind = kind(.write), .pser = 300 + s.left, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    }
+};
+
+test "a process is known by its fork before its first write, also while a slot passed over is awaited" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // A process report reserved and never written is passed over, and its slot awaited from then on.
+    const at: usize = @intCast(rd(u64, r.k.buf, 56) + (r.k.seq[proc] % Kernel.n0) * ring_drain.rec_size);
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 200, .tid = 100 });
+    wr(u64, r.k.buf, at, 0);
+    for (0..ring_drain.stall_drains_max) |_| r.drain();
+    try testing.expectEqual(@as(u64, 1), r.reader.stats.evicted);
+    var starter: Starter = .{ .k = &r.k, .left = 4 };
+    r.b.tap = starter.sink();
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 10, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    r.drain();
+    var forked: [4]bool = @splat(false);
+    var writes: u32 = 0;
+    for (r.reports()) |*rep| switch (rep.body) {
+        .fork => |f| if (f.child >= 300) {
+            forked[f.child - 300] = true;
+        },
+        .write => if (rep.pser >= 300) {
+            writes += 1;
+            try testing.expect(forked[rep.pser - 300]);
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(u32, 4), writes);
+}
+
 test "reports the full ring dropped are a gap before any later record says so, and are counted once" {
     var r: Rig = undefined;
     try r.init();
@@ -1266,6 +1346,25 @@ test "a write's data that lands 20 s later is the writer's, however many commits
     while (tid < 405) : (tid += 1) try databaseSyncs(&r, tid, 100 * second + @as(u64, tid - 5) * second / 20);
     r.b.onDiskEvent(ev(405, fileFact(.write, 11, 30)));
     try databaseSyncs(&r, 405, 120 * second);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
+
+test "data written back in place after 33 s is its writer's, when the next commit comes minutes later" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const second = std.time.ns_per_s;
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 100 * second, .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    // Programs come and go for two minutes, and change no file.
+    try databaseSyncs(&r, 5, 100 * second);
+    for (0..24) |k| {
+        const i: u32 = @intCast(k);
+        r.k.emit(proc, .{ .kind = kind(.fork), .ts = (105 + 5 * k) * second, .pser = 900 + i, .tid = 100 });
+        r.drain();
+        if (i == 6) r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
+    }
+    try databaseSyncs(&r, 6, 225 * second);
     try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
 }
 
@@ -1420,4 +1519,44 @@ test "a file made in a directory the disk source forgot is a gap, not a hidden a
     _ = try r.m.decide();
     try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(0).?);
     try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(1).?);
+}
+
+/// What came of one pass over both rings while the process ring holds a fork whose slot is reserved
+/// and not written yet, and `writes` file reports wait behind it; the fork is written after that pass,
+/// as its vCPU goes on.
+fn stalledFork(writes: usize) !struct { evicted: u64, fork_heard: bool, lost: usize, author_unknown: bool } {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const at: usize = @intCast(rd(u64, r.k.buf, 56) + (r.k.seq[proc] % Kernel.n0) * ring_drain.rec_size);
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 300, .tid = 100 });
+    const commit = rd(u64, r.k.buf, at);
+    wr(u64, r.k.buf, at, 0);
+    for (0..writes) |i| r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 10 + i, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    wr(u64, r.k.buf, at, commit);
+    r.drain();
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 301, .tid = 100 });
+    r.drain();
+    var heard = false;
+    for (r.reports()) |*rep| switch (rep.body) {
+        .fork => |f| if (f.child == 300) {
+            heard = true;
+        },
+        else => {},
+    };
+    const info = try r.m.counts.infoConst(r.b.count);
+    return .{ .evicted = r.reader.stats.evicted, .fork_heard = heard, .lost = r.gaps().len, .author_unknown = info.lifecycle_gap != null };
+}
+
+test "a process report still being written during one pass is read by the next, however many file reports wait behind it" {
+    for ([_]usize{ 0, 6, 7, 60 }) |writes| {
+        const got = try stalledFork(writes);
+        errdefer std.debug.print("{d} file reports: {any}\n", .{ writes, got });
+        try testing.expect(got.fork_heard);
+        try testing.expectEqual(@as(u64, 0), got.evicted);
+        try testing.expectEqual(@as(usize, 0), got.lost);
+        try testing.expect(!got.author_unknown);
+    }
 }

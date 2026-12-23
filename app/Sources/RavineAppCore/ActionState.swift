@@ -123,7 +123,8 @@ public enum GhostIntent: Equatable, Sendable {
     case grantService(port: UInt16, name: String)
     case revokeService(port: UInt16)
     case addServiceRule(Rule)
-    case removeServiceRule(id: String)
+    /// `host` is the host the rule let through whole, when it did: the engine drops such a rule at the call.
+    case removeServiceRule(id: String, host: String? = nil)
 }
 
 /// An action the store sent and that has not ended. The state shown never changes for it: only
@@ -176,7 +177,7 @@ public struct ActionEnded: Equatable, Sendable, Identifiable {
 extension UserAction.Kind {
     /// What `code` means for this action, where the engine has one code for refusals of several calls
     /// and its own words are not true of this one (`engine/src/command/failure.zig`, `own_words`).
-    func words(for code: RavineErrorCode) -> String? {
+    public func words(for code: RavineErrorCode) -> String? {
         switch (self, code) {
         case (.answerAsk, .expired), (.dismissAsk, .expired): UserText.askChanged
         case (.answerAsk, .operationUnderWay): UserText.askAnsweredOrBusy

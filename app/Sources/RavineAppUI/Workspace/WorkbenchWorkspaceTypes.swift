@@ -59,7 +59,7 @@ enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
         case .event, .control, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved: return .control
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network, .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected: return .control
         }
     }
 }
@@ -75,7 +75,8 @@ struct SelectedRecordTimeSpan: Equatable, Sendable {
 /// Live counts shown beside the four tabs of the single 36pt Workspace Lens Bar.
 struct LensCounts: Equatable, Sendable {
     var record: Int = 0
-    var diff: Int = 0
+    /// Nil while nothing read says how many files there are.
+    var diff: Int? = 0
     var network: Int = 0
     var traffic: Int = 0
 }
@@ -237,10 +238,15 @@ enum WorkbenchFormat {
     /// another (`4 Dec 14:02:11`), and with its year too in another year.
     static func moment(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs(), seconds: Bool = true) -> String {
         let clock = seconds ? clock(ns: ns) : hourMinute(ns: ns)
+        return dayUnlessToday(ns: ns, nowNs: nowNs).map { "\($0) \(clock)" } ?? clock
+    }
+
+    /// The date of a moment, with its year when that is another; nil on the day of `nowNs`.
+    static func dayUnlessToday(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs()) -> String? {
         let (then, _) = localParts(ns: ns)
         let (now, _) = localParts(ns: nowNs)
-        if then.tm_year == now.tm_year, then.tm_yday == now.tm_yday { return clock }
-        return "\(date(then, withYear: then.tm_year != now.tm_year)) \(clock)"
+        if then.tm_year == now.tm_year, then.tm_yday == now.tm_yday { return nil }
+        return date(then, withYear: then.tm_year != now.tm_year)
     }
 
     /// Right-aligned per-line metric matching `lineMetric(l)` in `design/workbench/index.html`.
@@ -287,8 +293,12 @@ enum WorkbenchFormat {
         switch line.kind {
         case .hostReached:
             let host = line.reachedHost ?? ""
-            let denied = f["denied"]?.boolValue == true
-            return host.isEmpty ? nil : "h|\(host)|\(denied)"
+            let how = switch line.hostOutcome {
+            case .reached: "false"
+            case .refused: "true"
+            case .failed(let why): why
+            }
+            return host.isEmpty ? nil : "h|\(host)|\(how)"
         case .toolCall:
             let tool = f["tool"]?.stringValue ?? ""
             let side = f["side"]?.stringValue ?? ""
@@ -369,6 +379,47 @@ struct SpanLinesKey: Equatable {
         window = span.window
         versions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
         lineCount = span.receiptLines.count
+    }
+}
+
+/// What a lens says when its list is empty. Under a filter the span can hold what the filter hides.
+enum LensEmptyText {
+    static func diff(filtered: Bool) -> String { filtered ? "No files match" : "No changes on disk" }
+    static func network(filtered: Bool) -> String { filtered ? "No hosts match" : "No host reached" }
+    static func traffic(filtered: Bool) -> String { filtered ? "No calls match" : "No calls recorded" }
+}
+
+// MARK: - A list that follows its selection
+
+/// A row a list brings into view: the one a key moved to, or that another lens asked for. A click asks for
+/// none, since its row is in view. Each has its own `id`, so the same row can be asked for again.
+struct RowReveal<Row: Hashable>: Equatable {
+    let id = UUID()
+    let row: Row
+    /// The row above, brought into view first: a header that stays at the top of the list covers the row under it.
+    var above: Row?
+
+    /// The reveal of `row` among `rows`, in the order they are shown.
+    init(_ row: Row, among rows: [Row] = []) {
+        self.row = row
+        above = rows.firstIndex(of: row).flatMap { $0 > 0 ? rows[$0 - 1] : nil }
+    }
+}
+
+/// Scrolls the list in `content` as little as it takes to show the row asked for, at once when the list
+/// comes after the request.
+struct RevealingList<Row: Hashable, Content: View>: View {
+    let reveal: RowReveal<Row>?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            content.onChange(of: reveal, initial: true) { _, reveal in
+                guard let reveal else { return }
+                if let above = reveal.above { proxy.scrollTo(above) }
+                proxy.scrollTo(reveal.row)
+            }
+        }
     }
 }
 

@@ -120,6 +120,39 @@ import Testing
         }
     }
 
+    /// A computer whose first checkpoint is two weeks old, and one of a year and a half: every mark
+    /// under the spine is told from the others, and is a date.
+    @Test func theSpineSaysTheDay() throws {
+        var calendar = WorkbenchFormat.calendar()
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Paris"))
+        func ns(_ year: Int, _ month: Int, _ day: Int, _ hour: Int) throws -> Int64 {
+            Int64(try #require(calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour)))
+                .timeIntervalSince1970) * 1_000_000_000
+        }
+        // The bench of a window 1,260 points wide. The clock is put back on 25 October.
+        func texts(_ t0: Int64, _ t1: Int64) -> [String] {
+            SpineAxis(t0: t0, t1: t1, width: 1_260 - 158 - 420).ticks(calendar: calendar).map(\.text)
+        }
+        let twoWeeks = texts(try ns(2026, 10, 14, 9), try ns(2026, 10, 28, 9))
+        #expect(twoWeeks.count >= 6 && Set(twoWeeks).count == twoWeeks.count, "\(twoWeeks)")
+        #expect(twoWeeks.allSatisfy { $0.hasSuffix(" Oct") }, "\(twoWeeks)")
+        let long = texts(try ns(2025, 4, 3, 9), try ns(2026, 10, 14, 9))
+        #expect(long.contains("Jan 2026") && Set(long).count >= 4, "\(long)")
+        // Within a day the marks are the clock's, and the day's first is its date.
+        #expect(texts(try ns(2026, 10, 14, 20), try ns(2026, 10, 15, 4)).contains("15 Oct"))
+        #expect(texts(try ns(2026, 10, 14, 9), try ns(2026, 10, 14, 10)).contains("09:30"))
+    }
+
+    /// What the pointer reads names the day of a moment that is not today.
+    @Test func aReadoutOfAnotherDaySaysIt() throws {
+        let day: Int64 = 86_400_000_000_000
+        let now = GrainBenchClock.nowNs()
+        #expect(OpticalSpineReadout.at(now, title: "Checkpoint", value: "#12 · 14:02", nowNs: now).title == "Checkpoint")
+        let old = OpticalSpineReadout.at(now - 14 * day, title: "Checkpoint", value: "#12 · 14:02", nowNs: now)
+        #expect(old.title == "\(try #require(WorkbenchFormat.dayUnlessToday(ns: now - 14 * day, nowNs: now))) · Checkpoint")
+        #expect(old.value == "#12 · 14:02")
+    }
+
     /// The backdrop, five strata and the chrome.
     static let everyImage = 7
 

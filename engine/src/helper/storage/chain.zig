@@ -7,8 +7,8 @@
 //!   save. The deltas up to ID were taken over that disk: a restore starts a new segment.
 //! - `restore.tmp` and `restore.marker`: a restore under way (`restore.zig`).
 //! - `fork-ID.tmp` and `fork-ID.raw`: a fork's disk being made, and made (`fork.zig`).
-//! - `journal.place`: where the disk's journal was at its first start (`observer.zig`). A restore keeps
-//!   it, and a fork begins with an empty log and one of its own.
+//! - `journal.place`, and `journal.tmp` as it is written: whether the log on the disk was followed
+//!   (`journal_place.zig`). A fork begins with an empty log and one of its own.
 //!
 //! Checkpoint k reads as its segment's disk (the base that ends the segment, or `disk.raw` for the
 //! last) with every delta of the segment from k on laid over it, the oldest winning for each block.
@@ -27,6 +27,7 @@ pub const disk_name = "disk.raw";
 pub const restore_tmp = "restore.tmp";
 pub const restore_marker = "restore.marker";
 pub const journal_place = "journal.place";
+pub const journal_place_tmp = "journal.tmp";
 
 /// The most deltas a folder holds.
 pub const deltas_max = 256;
@@ -37,7 +38,7 @@ pub const forks_max = 128;
 
 comptime {
     // Every file a folder within these bounds holds fits in one listing of it.
-    if (2 * deltas_max + bases_max + 2 * forks_max + 3 > io_mod.names_max) @compileError("a folder's listing is too small for its bounds");
+    if (2 * deltas_max + bases_max + 2 * forks_max + 5 > io_mod.names_max) @compileError("a folder's listing is too small for its bounds");
 }
 /// The largest disk, in blocks: 64 GiB.
 pub const disk_blocks_max = 1 << 24;
@@ -71,9 +72,11 @@ pub const fork_raw = Fmt("fork-{d:0>12}.raw").name;
 
 /// The number in `name` between `prefix` and `suffix`, or null when it is not such a name.
 pub fn idOf(name: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
-    if (name.len != prefix.len + 12 + suffix.len) return null;
+    if (name.len < prefix.len + 12 + suffix.len) return null;
     if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) return null;
-    const digits = name[prefix.len .. prefix.len + 12];
+    const digits = name[prefix.len .. name.len - suffix.len];
+    // The writer pads to at least twelve digits. Longer IDs have no padding.
+    if (digits.len > 12 and digits[0] == '0') return null;
     for (digits) |d| if (d < '0' or d > '9') return null;
     return std.fmt.parseInt(u64, digits, 10) catch |err| switch (err) {
         error.Overflow, error.InvalidCharacter => null,
@@ -423,6 +426,22 @@ test "names and ids" {
     try std.testing.expectEqual(@as(?u64, 42), idOf("ckpt-000000000042.idx", "ckpt-", ".idx"));
     try std.testing.expectEqual(@as(?u64, null), idOf("ckpt-00000000004x.idx", "ckpt-", ".idx"));
     try std.testing.expectEqual(@as(?u64, null), idOf("ckpt-42.idx", "ckpt-", ".idx"));
+    try std.testing.expectEqual(@as(?u64, null), idOf("ckpt-0000000000042.idx", "ckpt-", ".idx"));
+    try std.testing.expectEqual(@as(?u64, null), idOf("ckpt-18446744073709551616.idx", "ckpt-", ".idx"));
+}
+
+test "the chain opens checkpoint and base files whose IDs have more than twelve digits" {
+    var sim = io_mod.SimStorageIo.init(std.testing.allocator, 1);
+    defer sim.deinit();
+    const ids = [_]u64{ 999_999_999_999, 1_000_000_000_000, std.math.maxInt(u64) };
+    var name: [io_mod.name_max]u8 = undefined;
+    for (ids) |id| {
+        try sim.writeDurable(idx_name(&name, id), "");
+        try sim.writeDurable(base_name(&name, id), "");
+    }
+    const chain = try Chain.load(sim.storage());
+    try std.testing.expectEqualSlices(u64, &ids, chain.deltaIds());
+    try std.testing.expectEqualSlices(u64, &ids, chain.baseIds());
 }
 
 test "a checkpoint reads from its segment" {

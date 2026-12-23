@@ -107,9 +107,13 @@ test "v2 lock round-trips through verifyLock and refuses v1, tampered URLs, unme
     try testing.expectEqualStrings(fixtures.rev_a, &verified.pin.nixpkgs_rev);
     try testing.expectEqual(@as(usize, 6), verified.resolved.value.packages.len);
 
-    // v1 lock is refused as BadLock.
+    // A v1 lock is refused by name: it is whole, and of a form this Ravine does not read.
     const v1_lock = "{\"lock_version\":1,\"system\":\"ubuntu-26.04\",\"nix_version\":\"2.31.3\",\"nixpkgs_rev\":\"" ++ fixtures.rev_a ++ "\",\"packages\":[],\"agents\":[],\"recipe_sha256\":\"" ++ fixtures.sha_a ++ "\",\"content_hash\":\"" ++ fixtures.sha_b ++ "\"}\n";
-    try testing.expectError(error.BadLock, nix.verifyLock(gpa, recipe, v1_lock));
+    try testing.expectError(error.Older, nix.verifyLock(gpa, recipe, v1_lock));
+    // One of no form, or of one not made yet, is no older one.
+    for ([_][]const u8{ "{\"lock_version\":0}", "{\"lock_version\":3}", "{}", "{\"lock_version\":1" }) |other| {
+        try testing.expectError(error.BadLock, nix.verifyLock(gpa, recipe, other));
+    }
 
     // Flipping one byte of a SHA-256 fails LockMismatch.
     const tampered_sha = try std.mem.replaceOwned(u8, gpa, lock.text, fixtures.sha_b, fixtures.sha_c);
@@ -164,6 +168,10 @@ test "the build script installs Nix, builds pure, puts ~/.local/bin before the p
     defer gpa.free(script);
 
     try expectHolds(script, "stage='network'");
+    // A server that goes silent does not hold the build to its end: before anything is downloaded,
+    // each curl is told to give one up, and one that is only slow is not.
+    const limits = std.mem.indexOf(u8, script, "printf 'connect-timeout = 20\\nspeed-limit = 1\\nspeed-time = 60\\n' > \"$dir/.curlrc\"\nexport CURL_HOME=\"$dir\"\n") orelse return error.TestUnexpectedResult;
+    try testing.expect(limits < std.mem.indexOf(u8, script, "  curl --proto").?);
     try expectHolds(script, "--pure-eval");
     try expectHolds(script, "--no-write-lock-file");
     try expectHolds(script, "export PATH=\"$HOME/.local/bin:/nix/var/nix/profiles/ravine/bin:$PATH\"");

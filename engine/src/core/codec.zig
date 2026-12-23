@@ -43,7 +43,8 @@ pub const state_format_uncaused: u16 = 12;
 pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// The newest format of a slot of the log this build writes, and the ones it reads. An input that
 /// needs nothing of version 8 is written in version 7.
-/// Version 8: the observation of a computer its helper holds paused. Version 7: calls that open a
+/// Version 8: the observation of a computer its helper holds paused, and a driver that says the
+/// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can. Version 7: calls that open a
 /// forward or a preview and pre-grant or revoke ports, and the observation of a computer's
 /// listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
@@ -87,12 +88,16 @@ const s_last_input = 72;
 const s_last_event = 80;
 const s_body_size = 88;
 
-/// The format `state` is written in. Its computers alone decide: once none is paused for its disk, a
-/// save leaves out of the ring's past events why one was. The record has their lines by then, written
+/// The format `state` is written in: the newest while a computer is paused for its disk, while the close
+/// of a port makes room for a link (`ClosingPort.then`), or while a pre-granted listener has no port
+/// because a sign-in waits for it, which a build of an older format takes for damage. Once no computer is
+/// paused so, a save leaves out of the ring's past events why one was. The record has their lines by then, written
 /// before the input after them was taken, and no client is given the events without what they said
 /// (`events.Ring.clients_from`).
 pub fn formatOf(state: *const State) u16 {
     for (state.computers.constSlice()) |*c| if (c.pause_cause != null) return state_format_version;
+    for (state.operations.constSlice()) |*op| if (linkAfter(op) != null) return state_format_version;
+    for (state.listeners.constSlice()) |*l| if (leftToASignIn(state, l)) return state_format_version;
     return state_format_uncaused;
 }
 
@@ -153,10 +158,69 @@ pub fn encodeStateV12(state: *const State, save: u64, buf: []u8) api.EncodeError
     return writeStateHeader(state, save, state_format_uncaused, buf, w.pos);
 }
 
+/// Whether a pre-grant covers the listener `l`, and a sign-in that waits for its port alone keeps it from
+/// having one.
+fn leftToASignIn(state: *const State, l: *const api.ListenerRow) bool {
+    if (l.passed or !state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) return false;
+    if (!state_mod.coveredBy(state.port_grants.constSlice(), l.computer, l.port)) return false;
+    for (state.ports.constSlice()) |*p| if (p.computer == l.computer and p.guest_port == l.port) return false;
+    return true;
+}
+
+/// The link the close `op` makes room for, when it is one that does.
+fn linkAfter(op: *const state_mod.Operation) ?ids.LinkId {
+    return switch (op.work) {
+        .close_port => |*w| w.then,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => null,
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .import_files => null,
+    };
+}
+
+const closing_v12 = [_][]const u8{ "port", "computer", "port_finished", "helper_gen", "must", "retry" };
+
+/// The operations as format 12 holds them: a close does not say which link it makes room for.
+fn encodeOperationsV12(w: anytype, state: *const State) api.EncodeError!void {
+    try api.encode(w, u16, &state.operations.len);
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .close_port => |*cp| {
+            try api.encode(w, ids.OperationId, &op.id);
+            try api.encode(w, ids.EffectId, &op.effect);
+            const tag: u8 = @backingInt(std.meta.Tag(state_mod.Work).close_port);
+            try api.encode(w, u8, &tag);
+            try encodeFields(w, state_mod.ClosingPort, cp, &closing_v12);
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => try api.encode(w, state_mod.Operation, op),
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .import_files => try api.encode(w, state_mod.Operation, op),
+    };
+}
+
+fn decodeOperationsV12(r: *api.Reader, out: *State) api.DecodeError!void {
+    const len = try r.int(u16);
+    if (len > limits.operations) return error.TooLong;
+    out.operations.len = len;
+    const Tag = std.meta.Tag(state_mod.Work);
+    for (out.operations.items[0..len]) |*op| {
+        try api.decodeInto(ids.OperationId, r, &op.id);
+        try api.decodeInto(ids.EffectId, r, &op.effect);
+        const tag = std.enums.fromInt(Tag, try r.int(u8)) orelse return error.InvalidTag;
+        switch (tag) {
+            .close_port => {
+                op.work = .{ .close_port = undefined };
+                const cp = api.caseOf(state_mod.Work, "close_port", &op.work);
+                try decodeFields(r, state_mod.ClosingPort, cp, &closing_v12);
+                cp.then = null;
+            },
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => try api.decodeUnionPayload(state_mod.Work, tag, r, &op.work),
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .import_files => try api.decodeUnionPayload(state_mod.Work, tag, r, &op.work),
+        }
+    }
+}
+
 fn encodeStateBodyV12(w: anytype, state: *const State) api.EncodeError!void {
     inline for (@typeInfo(State).@"struct".field_names, @typeInfo(State).@"struct".field_types) |name, F| {
         switch (comptime sinceV12(name)) {
             .computers => try api.encodeListUncaused(w, &state.computers),
+            .operations => try encodeOperationsV12(w, state),
             .ring => try state.ring.encodeWireWith(w, api.encodeEventRecordV9),
             .same => try api.encode(w, F, &@field(state, name)),
         }
@@ -177,11 +241,17 @@ pub fn keptDigest(state: *const State) [32]u8 {
 fn encodeKept(w: anytype, state: *const State) api.EncodeError!void {
     try encodeStateBodyV12(w, state);
     for (state.computers.constSlice()) |*c| try api.encode(w, ?api.PauseCause, &c.pause_cause);
+    for (state.operations.constSlice()) |*op| {
+        const link = linkAfter(op);
+        try api.encode(w, ?ids.LinkId, &link);
+    }
 }
 
-/// What format 13 changed of a state's field `name`: a computer's row, and the events of the ring.
-fn sinceV12(comptime name: []const u8) enum { computers, ring, same } {
+/// What format 13 changed of a state's field `name`: a computer's row, the close of a port, and the
+/// events of the ring.
+fn sinceV12(comptime name: []const u8) enum { computers, operations, ring, same } {
     if (std.mem.eql(u8, name, "computers")) return .computers;
+    if (std.mem.eql(u8, name, "operations")) return .operations;
     if (std.mem.eql(u8, name, "ring")) return .ring;
     return .same;
 }
@@ -192,6 +262,7 @@ fn decodeStateBodyV12(body: []const u8, out: *State) api.DecodeError!void {
     inline for (@typeInfo(State).@"struct".field_names, @typeInfo(State).@"struct".field_types) |name, F| {
         switch (comptime sinceV12(name)) {
             .computers => try api.decodeListUncaused(&r, &out.computers),
+            .operations => try decodeOperationsV12(&r, out),
             .ring => try out.ring.decodeWireWith(&r, api.decodeEventRecordV9),
             .same => try api.decodeInto(F, &r, &@field(out, name)),
         }
@@ -215,7 +286,7 @@ const v8_proj_head = [_][]const u8{ "history", "seq" };
 const v8_proj_mid = [_][]const u8{ "secrets", "attachments", "links" };
 const v8_proj_tail = [_][]const u8{ "operations", "rules", "ask_lines", "extensions" };
 
-fn encodeFields(w: *api.BufferWriter, comptime T: type, value: *const T, comptime fields: []const []const u8) api.EncodeError!void {
+fn encodeFields(w: anytype, comptime T: type, value: *const T, comptime fields: []const []const u8) api.EncodeError!void {
     inline for (fields) |name| try api.encode(w, @FieldType(T, name), &@field(value, name));
 }
 
@@ -316,6 +387,7 @@ fn decodeOperationV11(r: *api.Reader, out: *state_mod.Operation) api.DecodeError
             const cp = api.caseOf(state_mod.Work, "close_port", &out.work);
             try decodeFields(r, state_mod.ClosingPort, cp, &closing_v11_head);
             cp.must = false;
+            cp.then = null;
             try api.decodeInto(effects.Retry, r, &cp.retry);
         },
         .common => try api.decodeUnionPayload(state_mod.Work, tag, r, &out.work),
@@ -541,7 +613,15 @@ fn encodeSlotVersion(slot: Slot, body: *const input.Body, out: *[limits.log_slot
 
 fn slotBodyIsV7(body: *const input.Body) bool {
     return switch (body.*) {
-        .register, .request, .driver, .clock, .extension_part => true,
+        .register, .request, .clock, .extension_part => true,
+        .driver => |*d| switch (d.outcome) {
+            .ok, .gave_up => true,
+            .failed => |f| switch (f) {
+                .cannot_save, .checkpoints_full => false,
+                .failed, .disk_too_small, .unknown_checkpoint, .port_busy => true,
+                .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => true,
+            },
+        },
         .observation => |*obs| switch (obs.*) {
             .computer_paused => false,
             .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => true,
@@ -551,7 +631,8 @@ fn slotBodyIsV7(body: *const input.Body) bool {
 
 fn slotBodyIsV6(body: *const input.Body) bool {
     return switch (body.*) {
-        .register, .driver, .clock, .extension_part => true,
+        .driver => slotBodyIsV7(body),
+        .register, .clock, .extension_part => true,
         .request => |*req| switch (req.call) {
             .ports_grant, .ports_revoke => false,
             .ports_open => |*o| api.portKindIsV8(o.kind),
@@ -1027,6 +1108,38 @@ test "a state of format 12 is read, and a computer it holds paused does not say 
     }
 }
 
+test "a close that makes room for a link is saved with it, and format 12 holds the close alone" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    const p = &st.ports.items[0];
+    p.state = .closing;
+    try st.operations.append(.{
+        .id = ids.make(ids.OperationId, st.next.operation),
+        .effect = ids.make(ids.EffectId, st.next.effect),
+        .work = .{ .close_port = .{ .port = p.id, .computer = p.computer, .port_finished = false, .helper_gen = 1, .must = true } },
+    });
+    st.next.operation += 1;
+    st.next.effect += 1;
+    const close = api.caseOf(state_mod.Work, "close_port", &st.operations.items[st.operations.len - 1].work);
+    try testing.expectEqual(state_format_uncaused, formatOf(st));
+    const kept = keptDigest(st);
+    close.then = st.links.items[0].id;
+    try st.check();
+    try testing.expect(!std.mem.eql(u8, &kept, &keptDigest(st)));
+
+    try testing.expectEqual(state_format_version, (try decodeState(try encodeState(st, 3, buf), back)).format_version);
+    try testing.expectEqualSlices(u8, &api.digest(State, st), &api.digest(State, back));
+
+    try testing.expectEqual(state_format_uncaused, (try decodeState(try encodeStateV12(st, 3, buf), back)).format_version);
+    close.then = null;
+    try testing.expectEqualSlices(u8, &api.digest(State, st), &api.digest(State, back));
+}
+
 /// The sum of what the build before why a computer is paused (0df8edb4d) wrote for the state and the
 /// inputs of the test below, which was run in it.
 const uncaused_sum = "ee765375f509e4c774cfdfbd4c88156954adad5920d63a9056fd6349cb9e2313";
@@ -1070,6 +1183,21 @@ test "a slot of an older format is read, and never with an observation that form
     try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 6), &body));
     try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, &buf), &body)).format_version);
     try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
+}
+
+test "a driver's word that a drop goes on without its checkpoint, or that a computer holds all it can, is in the newest format alone" {
+    var buf: [limits.log_slot_size]u8 = undefined;
+    var body: input.Body = undefined;
+    const slot: Slot = .{ .input = 6, .save = 3, .history = ids.make(ids.HistoryId, 7), .wall_ns = 1, .awake_ns = 1 };
+    for (std.enums.values(effects.DriverFailure)) |failure| {
+        const said: input.Body = .{ .driver = .{ .effect = @fromBackingInt(4), .op = @fromBackingInt(2), .outcome = .{ .failed = failure } } };
+        const newest = failure == .cannot_save or failure == .checkpoints_full;
+        try testing.expectEqual(if (newest) slot_format_version else slot_format_plain, (try decodeSlot(try encodeSlot(slot, &said, &buf), &body)).format_version);
+        for ([_]u16{ 6, 7 }) |format| {
+            const read = decodeSlot(try encodeSlotVersion(slot, &said, &buf, format), &body);
+            if (newest) try testing.expectError(error.LogDamaged, read) else _ = try read;
+        }
+    }
 }
 
 test "v11 state and v8 projection with legacy 49152 forward host_port migrate and pass invariants" {

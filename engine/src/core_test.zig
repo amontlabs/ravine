@@ -545,6 +545,41 @@ test "a restore and a drop each take a checkpoint first, and swap or drop only o
     try h.follow();
 }
 
+test "a computer whose last checkpoint cannot be taken is dropped without it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    const cp = (try acceptedOf(try h.call(s, 2, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
+    try h.driverOk();
+    // A log of an engine before this failure had a name says the save of a drop failed in other
+    // words, and the computer stayed.
+    for ([_]core.effects.DriverFailure{ .failed, .disk_too_small }, 3..) |failure, n| {
+        _ = try acceptedOf(try h.call(s, n, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+        try h.finish(h.lastEffect(), .{ .failed = failure });
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try testing.expectEqual(api.ComputerState.stopped, h.state.computers.items[0].state);
+    }
+    _ = try acceptedOf(try h.call(s, 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+    const save = h.lastEffect();
+    try h.finish(save, .{ .failed = .cannot_save });
+    // The computer is not said to be at a checkpoint that was not taken, and nobody forks it.
+    try testing.expectEqual(api.ComputerState.dropping, h.state.computers.items[0].state);
+    try testing.expectEqual(@as(?ids.CheckpointId, cp), h.state.computers.items[0].last_checkpoint);
+    try testing.expectEqual(save.effect.create_checkpoint.checkpoint, h.state.failed_checkpoints.items[h.state.failed_checkpoints.len - 1]);
+    const dropped = h.lastEffect();
+    try testing.expectEqual(m.base, dropped.effect.drop_computer.computer);
+    try testing.expect(dropped.id != save.id);
+    // Said again, the answer to the save changes nothing.
+    try h.finish(save, .{ .failed = .cannot_save });
+    try testing.expectEqual(api.ComputerState.dropping, h.state.computers.items[0].state);
+    try h.finish(dropped, .ok);
+    try testing.expectEqual(@as(u16, 0), h.state.computers.len);
+    const record = h.state.ring.get(h.state.ring.last).?;
+    try testing.expectEqualDeep(api.OperationOutcome.done, record.event.operation_finished.outcome);
+    try h.follow();
+}
+
 test "a callback port is held by one computer of your Mac at a time" {
     var h = try Harness.init();
     defer h.deinit();
@@ -3332,6 +3367,38 @@ test "an Allow & add whose rule failed is withdrawn at the helper with a Deny of
     try h.follow();
 }
 
+/// How the operation `op` ended, as the last events tell it.
+fn endOf(h: *const Harness, op: ids.OperationId) ?api.OperationOutcome {
+    var seq = h.state.ring.last;
+    while (seq > 0) : (seq -= 1) {
+        const record = h.state.ring.get(seq) orelse return null;
+        switch (record.event) {
+            .operation_finished => |*f| if (f.op == op) return f.outcome,
+            else => {},
+        }
+    }
+    return null;
+}
+
+test "an Allow & add is told failed to who asked when its rule failed, whichever of its two operations ends first" {
+    for ([_]bool{ true, false }) |answer_first| for ([_]bool{ true, false }) |rule_holds| {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "new.example", 0, 1));
+        const op = (try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add))).op;
+        const rules = rulesRow(&h) orelse return error.TestUnexpectedResult;
+        const answer = answerRow(&h) orelse return error.TestUnexpectedResult;
+        if (answer_first) try h.finish(answer, .ok);
+        try h.finish(rules, if (rule_holds) .ok else .{ .failed = .failed });
+        if (!answer_first) try h.finish(answer, .ok);
+        const told: api.OperationOutcome = if (rule_holds) .done else .{ .failed = .driver_failed };
+        try testing.expectEqualDeep(@as(?api.OperationOutcome, told), endOf(&h, op));
+        try testing.expectEqual(@as(usize, @intFromBool(rule_holds)), h.state.rules.len);
+    };
+}
+
 test "an Allow & add whose rule failed while its answer was on its way is withdrawn once that answer is done" {
     var h = try Harness.init();
     defer h.deinit();
@@ -4063,7 +4130,9 @@ test "a copy-in whose setup or start fails, gives up, or leaves its computer sto
     const Case = struct { setup: core.effects.DriverOutcome, start: ?core.effects.DriverOutcome, exit: bool, told: api.ErrorCode };
     const cases = [_]Case{
         .{ .setup = .{ .failed = .disk_too_small }, .start = null, .exit = false, .told = .disk_too_small },
-        .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .driver_failed },
+        // The start failed, not a copy: none was tried.
+        .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .invalid_state },
+        .{ .setup = .{ .failed = .failed }, .start = null, .exit = false, .told = .invalid_state },
         // A setup or start whose outcome is not known issued no import: nothing was copied, so
         // the copy-in is never told as one that may be in place.
         .{ .setup = .gave_up, .start = null, .exit = false, .told = .invalid_state },
@@ -4872,6 +4941,16 @@ test "what a helper says until it is told is taken now, later or never, as the c
         const ended = try input.validate(&.{ .observation = .{ .hold_ended = .{ .computer = b.computer, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
         const end_want: core.Fate = if (newer < 0) .settled else if (newer > 0) .later else .now;
         try testing.expectEqual(end_want, core.fateOf(b.h.state, &ended.body.observation));
+        const spent = try input.validate(&.{ .observation = .{ .yes_spent = .{ .computer = b.computer, .helper_gen = gen, .fingerprint = @splat(1), .line = 1 } } });
+        try testing.expectEqual(end_want, core.fateOf(b.h.state, &spent.body.observation));
+        // A request held for you is taken as a link is, and joins its line when it comes again.
+        const held = try heldOf(b.computer, gen, 1, "api.example.com", 1, 1);
+        const held_in = try input.validate(&held);
+        try testing.expectEqual(want, core.fateOf(b.h.state, &held_in.body.observation));
+        const lines = linesOf(&b.h, b.computer);
+        try b.h.run(held);
+        try testing.expectEqual(lines + @intFromBool(want == .now), linesOf(&b.h, b.computer));
+        try testing.expectEqual(want, core.fateOf(b.h.state, &held_in.body.observation));
         const gone = try input.validate(&try askedGen(@fromBackingInt(999), gen, "https://example.com/login"));
         try testing.expectEqual(core.Fate.settled, core.fateOf(b.h.state, &gone.body.observation));
     };
@@ -4882,6 +4961,100 @@ test "what a helper says until it is told is taken now, later or never, as the c
     _ = try acceptedOf(try h.call(m.session, m.next, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
     const in = try input.validate(&try askedGen(m.base, genOf(&h, m.base), "https://example.com/login"));
     try testing.expectEqual(core.Fate.settled, core.fateOf(h.state, &in.body.observation));
+}
+
+/// What a helper that says a link until it is taken comes to: taken in, or to be said again.
+fn linkSaid(h: *Harness, computer: ids.ComputerId, n: usize) !core.Fate {
+    var url_buf: [64]u8 = undefined;
+    const raw = try asked(computer, try std.fmt.bufPrint(&url_buf, "https://example.com/?n={d}", .{n}));
+    const in = try input.validate(&raw);
+    const fate = core.fateOf(h.state, &in.body.observation);
+    if (fate == .now) try h.run(raw);
+    return fate;
+}
+
+test "the one sign-in link of a computer is never pushed out by a computer that has others waiting" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    // Computers whose shares fill the table, and one more. The tiny limits hold a share less.
+    const crowd = (limits.links + limits.links_per_computer - 1) / limits.links_per_computer;
+    var computers: [crowd + 1]ids.ComputerId = undefined;
+    for (&computers, 0..) |*computer, i| {
+        var name_buf: [8]u8 = undefined;
+        computer.* = (try acceptedOf(try h.call(s, 2 * i + 1, try setupCall(try std.fmt.bufPrint(&name_buf, "c{d}", .{i}))))).computer.computer;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, 2 * i + 2, .{ .computers = .{ .start = .{ .computer = computer.* } } }));
+        try h.driverOk();
+    }
+    var n: usize = 0;
+    while (h.state.links.len < limits.links) : (n += 1) _ = try linkSaid(&h, computers[n % crowd], n);
+    // The one more has no link yet: it is given a place, whoever was there.
+    try testing.expectEqual(core.Fate.now, try linkSaid(&h, computers[crowd], n));
+    n += 1;
+    const link = h.state.links.items[h.state.links.len - 1].id;
+    var later: usize = 0;
+    for (0..20 * limits.links) |_| {
+        later += @intFromBool(try linkSaid(&h, computers[n % crowd], n) == .later);
+        n += 1;
+        try testing.expect(linkIndex(&h, link) != null);
+    }
+    try testing.expect(later > 0);
+    // The table stays full: only what would have taken that one waits.
+    try testing.expectEqual(@as(usize, limits.links), h.state.links.len);
+    _ = try acceptedOf(try h.call(s, 2 * computers.len + 1, .{ .links = .{ .approve = .{ .link = link } } }));
+    // Its place is free, and what waited takes it when it is said again.
+    try testing.expectEqual(core.Fate.now, try linkSaid(&h, computers[0], n));
+}
+
+fn linkIndex(h: *const Harness, link: ids.LinkId) ?usize {
+    for (h.state.links.constSlice(), 0..) |*row, i| if (row.id == link) return i;
+    return null;
+}
+
+test "a request a rule decided is asked about no more, unless you answered it or its hold ended before" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    h.state.ask_gather_ns = 0;
+    const gen = genOf(&h, m.base);
+    const ruled = struct {
+        fn of(computer: ids.ComputerId, g: u32, fp: u8, how: input.HoldEnd) input.Raw {
+            return .{ .observation = .{ .hold_ended = .{ .computer = computer, .helper_gen = g, .fingerprint = @splat(fp), .how = how } } };
+        }
+    }.of;
+    for (1..3) |fp| try h.run(try heldOf(m.base, gen, @intCast(fp), "api.example.com", 0, 1));
+    try h.run(ruled(m.base, gen, 1, .rule));
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    // Its yes, used up, closes a line you answered; one that waits for the next copy is yours to set aside.
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 2, .allow_once));
+    try h.run(ruled(m.base, gen, 2, .rule));
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 2).?.status);
+    try h.run(try heldOf(m.base, gen, 3, "api.example.com", 0, 1));
+    try h.run(ruled(m.base, gen, 3, .limit));
+    try h.run(ruled(m.base, gen, 3, .rule));
+    try testing.expectEqual(api.AskLineStatus.not_answered, lineAt(&h, m.base, 3).?.status);
+}
+
+test "a held request there is no line for is told again until there is one, and never counts twice" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    const share = limits.ask_lines_per_computer;
+    for (0..share) |i| try h.run(try heldOf(m.base, gen, @intCast(i + 1), "api.example.com", 0, 1));
+    const late = try input.validate(&try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1));
+    const known = try input.validate(&try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try testing.expectEqual(core.Fate.later, core.fateOf(h.state, &late.body.observation));
+    // One that has its line is taken, and changes nothing you see.
+    try testing.expectEqual(core.Fate.now, core.fateOf(h.state, &known.body.observation));
+    // One of them ends unanswered: its line makes room.
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(2), .how = .limit } } });
+    try testing.expectEqual(core.Fate.now, core.fateOf(h.state, &late.body.observation));
+    try h.run(try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, share + 1) != null);
+    try testing.expect(lineAt(&h, m.base, 2) == null);
+    try testing.expectEqual(@as(usize, share), linesOf(&h, m.base));
 }
 
 test "a running computer its helper holds paused is shown paused, once, and a resume takes it on" {
@@ -5062,4 +5235,430 @@ test "why a computer is paused stays with it until it runs or stops, and is neve
     try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
     try testing.expectEqual(null, causeOf(&h, m.base));
     try h.follow();
+}
+
+/// The next start reads the state as the engine saves it when it stops now.
+fn expectReadAtNextStart(h: *const Harness) !void {
+    const buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(buf);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    _ = try codec.decodeState(try codec.encodeState(h.state, 1, buf), back);
+}
+
+test "an extension turned off while one of its rules is being taken out is read at the next start" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const allow = try acmeRule("allow-web-search", .allow, "api.acme.dev", .{ .versioned_prefix = try api.ToolKind.init("web_search_") });
+    const hold = try acmeRule("hold-web-fetch", .hold, "api.acme.dev", .{ .versioned_prefix = try api.ToolKind.init("web_fetch_") });
+    try stage(&h, m.base, &.{ .{ .rule = allow }, .{ .rule = hold } });
+    _ = try acceptedOf(try activate(&h, m.session, m.next, .install, m.base, 2));
+    try h.driverOk();
+    // The computer starts: its driver answers none of what follows until it is done.
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    const start = h.lastEffect();
+    // A hold taken out lets more through: its rule stays until the driver has it.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, .{ .network = .{ .remove_rule = .{ .computer = m.base, .id = hold.id } } }));
+    const removal = h.lastEffect();
+    try testing.expectEqual(@as(usize, 2), rulesOfAcme(&h));
+    _ = try acceptedOf(try h.call(m.session, m.next + 3, try disableCall(m.base)));
+    const off = h.lastEffect();
+    try testing.expectEqual(@as(usize, 0), rulesOfAcme(&h));
+    try expectReadAtNextStart(&h);
+    try h.finish(start, .ok);
+    try h.finish(removal, .ok);
+    try h.finish(off, .ok);
+    try testing.expectEqual(@as(usize, 0), rulesOfAcme(&h));
+    try h.follow();
+    try expectReadAtNextStart(&h);
+}
+
+test "a request answered again while its first answer waits to be sent again is read at the next start" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try tickToDeadline(&h);
+    const line = lineAt(&h, m.base, 1).?.line;
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_once));
+    const first = answerRow(&h) orelse return error.TestUnexpectedResult;
+    // Lost after 10 s, then at once while the helper is silent: 1, 2, 4 s, and now 8 s.
+    try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns + 10 * std.time.ns_per_s } });
+    try h.finish(first, .gave_up);
+    for (0..3) |_| {
+        try tickToDeadline(&h);
+        try h.finish(answerRow(&h) orelse return error.TestUnexpectedResult, .gave_up);
+    }
+    const again_at = h.out.deadline_awake_ns.?;
+    try testing.expectEqual(8 * std.time.ns_per_s, again_at - h.state.awake_ns);
+    // The helper goes on a second later: the request passed, its yes spent.
+    try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns + std.time.ns_per_s } });
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    // The same request comes again, and is shown before the first answer goes again.
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try tickToDeadline(&h);
+    try testing.expect(h.state.awake_ns < again_at);
+    try testing.expect(lineAt(&h, m.base, 1).?.line != line);
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 1, m.base, 1, .allow_once));
+    try expectReadAtNextStart(&h);
+    // Each answer is asked of the driver by itself, and done by itself.
+    var rows: [2]core.EffectRow = undefined;
+    var n: usize = 0;
+    for (h.state.operations.constSlice()) |*op| switch (op.work) {
+        .answer_ask => {
+            rows[n] = op.effectRow();
+            n += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 2), n);
+    for (&rows) |row| try h.finish(row, .ok);
+    try h.follow();
+    try expectReadAtNextStart(&h);
+}
+
+/// Every kind of call, of answer and of word from a computer, in any order and overlapping: each
+/// state between two of them is one a stop may save, and `Harness.run` holds it to the check the
+/// next start makes of it.
+const Mixed = struct {
+    h: *Harness,
+    r: std.Random,
+    session: ids.SessionId,
+    next: u64,
+    computers: [2]ids.ComputerId,
+    secrets: std.ArrayList(ids.SecretId),
+    /// The effects handed out and not answered yet.
+    out: std.ArrayList(core.EffectRow),
+    focus: Focus,
+
+    const every_step: [40]u32 = blk: {
+        var all: [40]u32 = undefined;
+        for (&all, 0..) |*n, i| n.* = i;
+        break :blk all;
+    };
+
+    /// What a run does most of, for what takes many steps of one kind to meet.
+    const Focus = enum {
+        all,
+        rules,
+        asks,
+
+        /// The steps it picks from, as `step` numbers them.
+        fn steps(f: Focus) []const u32 {
+            return switch (f) {
+                .all => &every_step,
+                .rules => &.{ 0, 1, 2, 3, 8, 11, 12, 20, 21, 22, 23, 24, 25, 26 },
+                .asks => &.{ 0, 1, 2, 3, 4, 5, 8, 31, 32, 33, 34, 35, 37, 38, 39 },
+            };
+        }
+    };
+
+    const hosts = [_][]const u8{ "api.acme.dev", "pypi.org" };
+    const rule_ids = [_][]const u8{ "one", "two" };
+    const tools = [_][]const u8{ "web_search_", "web_fetch_" };
+
+    fn take(m: *Mixed) !void {
+        for (m.h.out.effects.constSlice()) |row| try m.out.append(testing.allocator, row);
+    }
+
+    fn call(m: *Mixed, c: api.MutationCall) !void {
+        const reply = try m.h.call(m.session, m.next, c);
+        m.next += 1;
+        switch (reply) {
+            .accepted => |a| switch (a) {
+                .secret => |s| try m.secrets.append(testing.allocator, s.secret),
+                else => {},
+            },
+            .refused => {},
+        }
+        try m.take();
+    }
+
+    fn rule(m: *Mixed, of_acme: bool) !api.Rule {
+        const id = rule_ids[m.r.uintLessThan(usize, rule_ids.len)];
+        // Rules act on each other where they are of one host.
+        const host = hosts[0];
+        const tool: api.ToolMatch = if (of_acme or m.r.boolean()) .{ .versioned_prefix = try api.ToolKind.init(tools[m.r.uintLessThan(usize, tools.len)]) } else .none;
+        const action = m.r.enumValue(api.RuleAction);
+        return if (of_acme) acmeRule(id, action, host, tool) else userRule(id, action, host, tool);
+    }
+
+    fn step(m: *Mixed) !void {
+        // What overlaps is of one computer: the other has a small share.
+        const c = m.computers[@intFromBool(m.r.uintLessThan(u32, 8) == 0)];
+        const host = hosts[m.r.uintLessThan(usize, hosts.len)];
+        const gen = genOf(m.h, c);
+        const steps = m.focus.steps();
+        switch (steps[m.r.uintLessThan(usize, steps.len)]) {
+            // An answer to what is out, in any order.
+            0...7 => if (m.out.items.len > 0) {
+                const at = m.r.uintLessThan(usize, m.out.items.len);
+                // What a helper is slow to answer, or never does, is what others overtake.
+                const slow = switch (m.out.items[at].effect) {
+                    .change_rules, .answer_ask => m.r.uintLessThan(u32, 4) > 0,
+                    else => false,
+                };
+                const lost = switch (m.out.items[at].effect) {
+                    .answer_ask => true,
+                    else => false,
+                };
+                if (slow and !lost) return;
+                const row = m.out.swapRemove(at);
+                const outcome: core.effects.DriverOutcome = if (slow) .gave_up else switch (m.r.uintLessThan(u32, 6)) {
+                    0 => .gave_up,
+                    1 => .{ .failed = .failed },
+                    else => .ok,
+                };
+                try m.h.finish(row, outcome);
+                try m.take();
+            },
+            8...10 => try m.call(.{ .computers = .{ .start = .{ .computer = c } } }),
+            11 => try m.call(.{ .computers = .{ .stop = .{ .computer = c } } }),
+            12 => try m.call(.{ .checkpoints = .{ .create = .{ .computer = c, .label = null } } }),
+            13 => try m.call(.{ .checkpoints = .{ .restore = .{ .computer = c, .checkpoint = ids.make(ids.CheckpointId, m.r.intRangeAtMost(u64, 1, 3)) } } }),
+            14 => try m.call(.{ .network = .{ .set_mode = .{ .computer = c, .mode = m.r.enumValue(api.NetworkMode) } } }),
+            15 => try m.call(try hostCall(.allow, c, host)),
+            16 => try m.call(try hostCall(.revoke, c, host)),
+            17 => try m.call(try hostCall(.read, c, host)),
+            18 => try m.call(try hostCall(.unread, c, host)),
+            19 => try m.call(.{ .network = .{ .add_rule = .{ .computer = c, .rule = try m.rule(false) } } }),
+            20, 21 => try m.call(.{ .network = .{ .remove_rule = .{ .computer = c, .id = try api.RuleId.init(rule_ids[m.r.uintLessThan(usize, rule_ids.len)]) } } }),
+            22, 23, 24 => {
+                var items: [3]input.ExtensionItem = undefined;
+                var n: usize = 0;
+                if (m.r.boolean()) {
+                    items[n] = .{ .host = try api.Host.init(host) };
+                    n += 1;
+                }
+                for (0..m.r.intRangeAtMost(usize, 1, 2)) |_| {
+                    items[n] = .{ .rule = try m.rule(true) };
+                    n += 1;
+                }
+                try stage(m.h, c, items[0..n]);
+                if (m.r.boolean()) _ = try activate(m.h, m.session, m.next, .install, c, @intCast(n)) else _ = try activate(m.h, m.session, m.next, .enable, c, @intCast(n));
+                m.next += 1;
+                try m.take();
+            },
+            25, 26 => try m.call(try disableCall(c)),
+            27 => try m.call(try removeCall()),
+            28 => {
+                var name: [16]u8 = undefined;
+                try m.call(try secretAdd(try std.fmt.bufPrint(&name, "s{d}", .{m.r.uintLessThan(u32, 3)}), host, "a-secret-value"));
+            },
+            29, 30 => if (m.secrets.items.len > 0) {
+                const s = m.secrets.items[m.r.uintLessThan(usize, m.secrets.items.len)];
+                try m.call(.{ .secrets = switch (m.r.uintLessThan(u32, 4)) {
+                    0 => .{ .delete = .{ .secret = s } },
+                    1 => .{ .detach = .{ .secret = s, .computer = c } },
+                    else => .{ .attach = .{ .secret = s, .computer = c, .env_var = try api.EnvVar.init(if (m.r.boolean()) "KEY" else "TOKEN") } },
+                } });
+            },
+            31, 32 => {
+                try m.h.run(try heldOf(c, gen, 1, hosts[1], 0, 1));
+                try m.take();
+            },
+            33...35 => if (m.h.state.ask_lines.len > 0) {
+                const line = m.h.state.ask_lines.items[m.r.uintLessThan(usize, m.h.state.ask_lines.len)];
+                if (m.r.boolean()) {
+                    try m.h.run(.{ .observation = .{ .yes_spent = .{ .computer = line.computer, .helper_gen = genOf(m.h, line.computer), .fingerprint = line.fingerprint, .line = line.line } } });
+                    try m.take();
+                } else {
+                    _ = try answerLine(m.h, m.session, m.next, line.computer, line.fingerprint[0], if (m.r.boolean()) .allow_once else .deny);
+                    m.next += 1;
+                    try m.take();
+                }
+            },
+            36 => {
+                try m.h.run(exitOf(m.h, c));
+                try m.take();
+            },
+            else => {
+                try m.h.run(.{ .clock = .{ .awake_ns = m.h.state.awake_ns + m.r.uintLessThan(u64, 5) * std.time.ns_per_s } });
+                try m.take();
+            },
+        }
+    }
+};
+
+test "whatever calls, answers and words of computers overlap, each state between two is one the next start reads" {
+    for (0..mixed_seeds) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        var h = try Harness.init();
+        defer h.deinit();
+        const session = try h.register();
+        var m: Mixed = .{ .h = &h, .r = prng.random(), .session = session, .next = 1, .computers = undefined, .secrets = .empty, .out = .empty, .focus = @fromBackingInt(@intCast(seed % 3)) };
+        defer m.secrets.deinit(testing.allocator);
+        defer m.out.deinit(testing.allocator);
+        for (&m.computers, [_][]const u8{ "main", "other" }) |*c, name| {
+            c.* = (try acceptedOf(try h.call(session, m.next, try setupCall(name)))).computer.computer;
+            m.next += 1;
+            try h.driverOk();
+        }
+        for (0..100) |n| m.step() catch |err| {
+            std.debug.print("seed {d}, step {d}: {t}\n", .{ seed, n, err });
+            return err;
+        };
+        try h.follow();
+        try expectReadAtNextStart(&h);
+    }
+}
+
+/// How many runs of `Mixed` the test makes.
+const mixed_seeds = 200;
+
+const signin_link = "https://auth.example.com/oauth/authorize?redirect_uri=http://localhost:1455/auth/callback&state=";
+
+/// You say yes to the first link that waits.
+fn approveFirst(h: *Harness, session: ids.SessionId, number: u64) !api.Reply {
+    return h.call(session, number, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } });
+}
+
+test "a sign-in has its whole time from your yes, however late you gave it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(try asked(m.base, signin_link ++ "first"));
+    // The link has a tenth of its time left as you say yes.
+    const yes = limits.link_ttl_ns / 10 * 9;
+    try h.run(.{ .clock = .{ .awake_ns = yes } });
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+    try h.driverOk();
+    try h.driverOk();
+    // The password and the second factor take longer than that.
+    try h.run(.{ .clock = .{ .awake_ns = yes + limits.link_ttl_ns - 1 } });
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 1455).?.state);
+    try h.run(.{ .clock = .{ .awake_ns = yes + limits.link_ttl_ns } });
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+}
+
+/// A computer whose first sign-in you said yes to: its port is bound and its browser was sent, and the
+/// program was then started again and asks once more, for the same port.
+fn withSignInAgain(h: *Harness) !struct { session: ids.SessionId, base: ids.ComputerId, next: u64, first: ids.PortId, again: ids.LinkId } {
+    const m = try withRunning(h);
+    try h.run(try asked(m.base, signin_link ++ "first"));
+    _ = try acceptedOf(try approveFirst(h, m.session, m.next));
+    try h.driverOk();
+    try h.driverOk();
+    try h.run(try asked(m.base, signin_link ++ "second"));
+    return .{ .session = m.session, .base = m.base, .next = m.next + 1, .first = portOf(h, m.base, 1455).?.id, .again = h.state.links.items[0].id };
+}
+
+test "a yes to a sign-in started again closes the port of the one given up, and then binds its own" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withSignInAgain(&h);
+    const said = (try acceptedOf(try approveFirst(&h, m.session, m.next))).link;
+    try testing.expectEqual(m.again, said.link);
+    try testing.expectEqual(m.first, h.lastEffect().effect.close_port.port);
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+    try expectReadAtNextStart(&h);
+    // It is answered: a second yes changes nothing.
+    try testing.expectEqual(refused(.operation_under_way), try approveFirst(&h, m.session, m.next + 1));
+    try h.run(.{ .clock = .{ .awake_ns = 1 } });
+    // A close whose answer was lost is asked again; no port is bound before it is answered.
+    const close = core.EffectRow{ .id = h.state.operations.items[0].effect, .op = said.op, .effect = .{ .close_port = .{ .port = m.first } } };
+    try h.finish(close, .gave_up);
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+    try tickToDeadline(&h);
+    try testing.expectEqual(m.first, h.lastEffect().effect.close_port.port);
+    try h.driverOk();
+    const bind = h.lastEffect().effect.open_port;
+    try testing.expect(bind.port != m.first);
+    try testing.expectEqual(@as(u16, 1455), bind.host_port);
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+    try h.driverOk();
+    try testing.expect(std.mem.endsWith(u8, h.lastEffect().effect.open_link.url.slice(), "state=second"));
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 1455).?.state);
+    try testing.expectEqual(@as(usize, 0), h.state.links.len);
+    try h.follow();
+}
+
+test "the port of a sign-in given up closes for the next one's yes, and nothing is bound for a link that ended meanwhile" {
+    const Ends = enum { denied, expired, computer_stopped, network_closed };
+    for (std.enums.values(Ends)) |ends| {
+        errdefer std.debug.print("case {s}\n", .{@tagName(ends)});
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withSignInAgain(&h);
+        _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+        const close = h.lastEffect();
+        switch (ends) {
+            .denied => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .links = .{ .deny = .{ .link = m.again } } })),
+            .expired => try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns } }),
+            .computer_stopped => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } })),
+            .network_closed => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } })),
+        }
+        try testing.expectEqual(@as(usize, 0), h.state.links.len);
+        try h.finish(close, .ok);
+        try testing.expectEqual(@as(usize, 0), h.state.ports.len);
+        for (h.out.effects.constSlice()) |*row| try testing.expect(std.meta.activeTag(row.effect) != .open_port);
+    }
+}
+
+test "a sign-in that is done as you say yes to the next one makes room for it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withSignInAgain(&h);
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+    const close = h.lastEffect();
+    try h.run(.{ .observation = .{ .port_finished = .{ .port = m.first } } });
+    try h.finish(close, .{ .failed = .failed });
+    try testing.expectEqual(@as(u16, 1455), h.lastEffect().effect.open_port.host_port);
+    try testing.expect(portOf(&h, m.base, 1455).?.id != m.first);
+}
+
+test "a yes to a sign-in leaves the port of another computer's, of one being bound, and of one that closes" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withSignInAgain(&h);
+    const other = (try acceptedOf(try h.call(m.session, m.next, try setupCall("other")))).computer.computer;
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = other } } }));
+    try h.driverOk();
+    try h.run(try asked(other, signin_link ++ "other"));
+    const theirs = h.state.links.items[1].id;
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 2, .{ .links = .{ .approve = .{ .link = theirs } } }));
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next + 3));
+    const close = h.lastEffect();
+    // While the first port closes, and while the second is bound.
+    try h.run(try asked(m.base, signin_link ++ "third"));
+    const third = h.state.links.items[2].id;
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 4, .{ .links = .{ .approve = .{ .link = third } } }));
+    try h.finish(close, .ok);
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 5, .{ .links = .{ .approve = .{ .link = third } } }));
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+}
+
+test "a pre-grant opens no port a sign-in waits for, before your yes and after it, and opens it once the link is gone" {
+    const Then = enum { approved, denied, expired };
+    for (std.enums.values(Then)) |then| {
+        errdefer std.debug.print("case {s}\n", .{@tagName(then)});
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 65535)));
+        // The program asks for its link, and the helper sees it listen within a second.
+        try h.run(try asked(m.base, signin_link ++ "first"));
+        try h.run(listening(m.base, 1, &.{ 1455, 3000 }));
+        try testing.expect(portOf(&h, m.base, 1455) == null);
+        try testing.expect(portOf(&h, m.base, 3000) != null);
+        try expectReadAtNextStart(&h);
+        // A build that opens every pre-granted listener does not read this state as its own.
+        try testing.expectEqual(core.codec.state_format_version, core.codec.formatOf(h.state));
+        try finishAll(&h, .ok);
+        switch (then) {
+            .approved => {
+                _ = (try acceptedOf(try approveFirst(&h, m.session, m.next + 1))).link_callback;
+                try testing.expectEqual(api.PortKind.oneshot_callback, portOf(&h, m.base, 1455).?.kind);
+                continue;
+            },
+            .denied => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .links = .{ .deny = .{ .link = h.state.links.items[0].id } } })),
+            .expired => try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns } }),
+        }
+        try testing.expectEqual(api.PortKind.forward, portOf(&h, m.base, 1455).?.kind);
+        try testing.expectEqual(core.codec.state_format_uncaused, core.codec.formatOf(h.state));
+    }
 }
