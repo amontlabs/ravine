@@ -8,8 +8,11 @@
 //! the matcher decided or let go.
 
 const std = @import("std");
+const types = @import("types.zig");
 const files_mod = @import("files.zig");
 
+const Number = types.Number;
+const Tid = types.Tid;
 const Hasher = files_mod.Hasher;
 
 pub const Past = struct {
@@ -72,77 +75,155 @@ pub const Past = struct {
     }
 };
 
-/// What was reported lately in the open count, in four turns. A turn lasts at least a quarter of what is kept,
-/// and the oldest is let go when a fifth begins: what a turn holds is kept for three more. A computer with
-/// nothing to commit has no turn that ends, and forgets nothing meanwhile.
+/// What was reported lately in the open count, in four turns. A turn is let go once the last transaction
+/// its reports are of was committed for longer than any of them can still land: one of a transaction under
+/// way stays, however late the commits before it come. While the next turn's place is still taken, the last
+/// one goes on.
 pub const Recent = struct {
-    turns: [4]Past,
+    turns: [4]Turn,
     at: u2,
     /// When the turn began, on the clock of the commits; null before the first of them.
     since: ?u64,
 
-    /// Starts from what a checkpoint kept, or from nothing.
-    pub fn begin(self: *Recent, from: ?*const Past) void {
+    const Turn = struct {
+        past: Past,
+        /// The last transaction its reports are of; not known while `open` holds the number of one that names
+        /// none, since none numbered after it said which transaction it joined.
+        last: Tid,
+        open: ?Number,
+        /// The time of the first commits from `last` on.
+        done: ?u64,
+
+        fn clear(self: *Turn) void {
+            self.past.clear();
+            self.last = 0;
+            self.open = null;
+            self.done = null;
+        }
+
+        fn reach(self: *Turn, tid: Tid) void {
+            if (tid <= self.last) return;
+            self.last = tid;
+            self.done = null;
+        }
+    };
+
+    /// What a report says of its transaction: that it joined it, only that what it names can land from it
+    /// on, or nothing.
+    pub const Of = union(enum) { joined: Tid, names: Tid, unsaid };
+
+    /// Starts from nothing, or from what checkpoint `from` kept, with transactions up to `begun` begun.
+    pub fn begin(self: *Recent, from: ?*const Past, begun: Tid) void {
         for (&self.turns) |*t| t.clear();
         self.at = 0;
         self.since = null;
-        if (from) |p| self.turns[0].join(p);
+        self.turns[0].last = begun;
+        if (from) |p| self.turns[0].past.join(p);
     }
 
-    pub fn now(self: *Recent) *Past {
-        return &self.turns[self.at];
+    /// Where report `n`, of transaction `of`, is kept. A loss can come before reports numbered before it.
+    pub fn now(self: *Recent, n: Number, of: Of) *Past {
+        const t = &self.turns[self.at];
+        switch (of) {
+            // Those before it that said nothing are of it at the latest.
+            .joined => |tid| {
+                for (&self.turns) |*x| if (x.open) |m| if (m < n) {
+                    x.open = null;
+                    x.reach(tid);
+                };
+                t.reach(tid);
+            },
+            .names => |tid| t.reach(tid),
+            .unsaid => t.open = @max(t.open orelse 0, n),
+        }
+        return &t.past;
     }
 
-    /// It is `time`; a turn lasts `turn`.
-    pub fn pass(self: *Recent, time: u64, turn: u64) void {
+    /// The commits up to `through` came by `time`. A turn lasts `turn` at least, and is kept for `keep` past
+    /// its last commit.
+    pub fn pass(self: *Recent, through: Tid, time: u64, turn: u64, keep: u64) void {
+        for (&self.turns) |*t| {
+            if (t.done == null and t.open == null and t.last <= through) t.done = time;
+        }
         const since = self.since orelse {
             self.since = time;
             return;
         };
         if (time -| since < turn) return;
+        const next = &self.turns[self.at +% 1];
+        if (next.open != null or time -| (next.done orelse return) <= keep) return;
         self.since = time;
         self.at +%= 1;
         // A UDP socket can speak again however long after.
-        const datagram = self.turns[self.at].datagram;
-        self.turns[self.at].clear();
-        self.turns[self.at].datagram = datagram;
+        const datagram = next.past.datagram;
+        next.clear();
+        next.past.datagram = datagram;
     }
 
     pub fn all(self: *const Recent, out: *Past) void {
         out.clear();
-        for (&self.turns) |*t| out.join(t);
+        for (&self.turns) |*t| out.join(&t.past);
     }
 };
 
 const testing = std.testing;
 
-test "an inode named stays for three turns after its own, and a socket for good" {
+test "an inode named stays until its transaction was committed for long enough, and a socket for good" {
     const r = try testing.allocator.create(Recent);
     defer testing.allocator.destroy(r);
     const p = try testing.allocator.create(Past);
     defer testing.allocator.destroy(p);
     const h: Hasher = .of(7);
-    r.begin(null);
-    r.pass(1000, 30);
-    // Named long after the turn began, just before it ends.
-    r.now().add(h, 5);
-    r.now().datagram = true;
-    r.now().raw = true;
-    for ([_]u64{ 1500, 1530, 1560, 1589 }) |t| {
-        r.pass(t, 30);
+    r.begin(null, 0);
+    r.pass(9, 1000, 30, 70);
+    // Named long after the turn began, just before it could end.
+    r.now(0, .{ .joined = 12 }).add(h, 5);
+    r.now(1, .{ .joined = 12 }).datagram = true;
+    r.now(2, .{ .joined = 12 }).raw = true;
+    // The commits before its own come late, and then its own.
+    for ([_]Tid{ 10, 11, 11, 11, 11, 12, 13, 14 }, 0..) |through, i| {
+        r.pass(through, 1500 + 35 * i, 30, 70);
         r.all(p);
         try testing.expect(p.has(h, 5) and !p.has(h, 6) and p.raw and p.datagram);
     }
-    r.pass(1590, 30);
+    for (16..30) |through| r.pass(@intCast(through), 1500 + 35 * through, 30, 70);
     r.all(p);
     try testing.expect(!p.has(h, 5) and !p.raw and p.datagram);
     // A count that starts from there has what was kept.
     p.add(h, 8);
-    r.begin(p);
+    r.begin(p, 31);
+    r.pass(30, 5000, 30, 70);
+    for (0..9) |i| r.pass(30, 6000 + 100 * i, 30, 70);
     r.all(p);
     try testing.expect(p.has(h, 8) and !p.has(h, 5) and p.datagram);
     p.setUnknown();
     try testing.expect(p.has(h, 6));
+}
+
+test "a report that says no transaction stays until one after it says the transaction it joined" {
+    const r = try testing.allocator.create(Recent);
+    defer testing.allocator.destroy(r);
+    const p = try testing.allocator.create(Past);
+    defer testing.allocator.destroy(p);
+    for ([_]Recent.Of{ .{ .names = 3 }, .{ .names = 90 } }) |after| {
+        r.begin(null, 0);
+        r.now(0, .{ .joined = 2 }).packet = true;
+        r.now(5, .unsaid).any = true;
+        // Another that joined none says nothing of it, nor does one numbered before it that comes late.
+        _ = r.now(6, after);
+        _ = r.now(4, .{ .joined = 3 });
+        for (1..20) |i| r.pass(@intCast(i), 1000 * i, 30, 70);
+        r.all(p);
+        try testing.expect(p.any);
+        // Its transaction is this one at the latest, which commits later.
+        _ = r.now(7, .{ .joined = 40 });
+        for (20..40) |i| r.pass(@intCast(i), 1000 * i, 30, 70);
+        r.all(p);
+        try testing.expect(p.any);
+        for (40..100) |i| r.pass(@intCast(i), 1000 * i, 30, 70);
+        r.all(p);
+        try testing.expect(!p.any and !p.packet);
+    }
 }
 
 test "an inode never named seldom looks as if it was" {

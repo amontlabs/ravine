@@ -860,7 +860,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             self.current = 0;
             self.finished = false;
             self.clock = null;
-            self.recent.begin(null);
+            self.recent.begin(null, 0);
             self.past.clear();
             self.current = try self.counts.open(null, 0, 0);
         }
@@ -1248,7 +1248,15 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// Keeps what report `n` names for the checkpoints to come, and for one it came before.
         fn remember(self: *Self, c: Count, n: Number, body: *const types.Body) void {
-            if (c == self.current) self.noteIn(self.recent.now(), body);
+            const of: past_mod.Recent.Of = switch (body.*) {
+                .name => |*x| .{ .joined = x.tid },
+                .setattr => |*x| .{ .joined = x.tid },
+                // It names the transaction that last changed the file's inode, which can be an older one.
+                .write => |*x| .{ .names = x.tid },
+                .blkwrite, .tcp_syn, .udp_send => .unsaid,
+                .fork, .exec, .exit, .sync, .egress, .connect, .touch => return,
+            };
+            if (c == self.current) self.noteIn(self.recent.now(n, of), body);
             for (self.counts.lateFor(c, n)) |*p| self.noteIn(p, body);
         }
 
@@ -1310,7 +1318,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn lost(self: *Self, c: Count, ring: types.Ring, from: Number, len: Number) Error!void {
             try self.counts.lost(c, ring, from, len);
             if (ring == .act and len > 0) {
-                if (c == self.current) self.recent.now().any = true;
+                if (c == self.current) self.recent.now(from +| (len - 1), .unsaid).any = true;
                 for (self.counts.lateFor(c, from)) |*p| p.any = true;
             }
             self.unsettled = true;
@@ -1473,7 +1481,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (time) |t| {
                 self.clock = @max(self.clock orelse 0, t);
-                self.recent.pass(t, write_window_ns / 2);
+                self.recent.pass(through, t, write_window_ns / 2, @max(write_window_ns, packet_window_ns));
                 try self.counts.timed(c, through, t);
             }
             // The facts applied are the first given of those pending, so the last of the table, the
@@ -1701,7 +1709,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 self.past.setUnknown();
                 self.forgotten[self.current].room = true;
             }
-            self.recent.begin(&self.past);
+            self.recent.begin(&self.past, to.commit);
             self.settled[self.current] = to.held();
             if (!self.procs.restored(&self.counts, self.current)) {
                 self.forgotten[self.current].room = true;

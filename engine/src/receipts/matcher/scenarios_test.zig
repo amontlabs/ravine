@@ -661,6 +661,28 @@ test "after a restore, only what was reported in the minutes before its checkpoi
     }
 }
 
+test "a checkpoint keeps what was reported of a transaction under way, however late the commits before it come" {
+    var w = try W.init();
+    defer w.deinit();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2930, .gen = 1 };
+    const early = try checkpointNow(&w, 1, 1);
+    try w.rep(100, .{ .setattr = .{ .file = key, .tid = 24, .mode = 0o600 } });
+    try w.rep(100, .{ .tcp_syn = .{ .flow = .{ .dst = ip4(1, 1, 1, 1), .dport = 443 }, .isn = 9 } });
+    // The commits before its transaction come after it, each with its own time: four minutes of them.
+    for (2..24) |t| _ = try w.commitAt(@intCast(t), 12 * t * second, &.{});
+    const save = try checkpointNow(&w, 23, 24);
+    // A restore to another checkpoint in between, and one there.
+    try restoreTo(&w, early, 23);
+    try w.rep(200, write(notes, 2));
+    _ = try checkpointNow(&w, 1, 2);
+    try restoreTo(&w, save, 1);
+    const f = try w.commitAt(24, 1 * second, &.{ inodeChange(key, .{ .mode = true }, 10), inodeChange(notes, .{ .mtime = true }, 9000) });
+    try w.expect(f, gap_said);
+    try w.expect(try w.conn(.{ .proto = .tcp, .flow = .{ .dst = ip4(1, 1, 1, 1), .dport = 443 }, .isn = 9, .boundary_n = 1 }), gap_said);
+    // What was reported on the branch it left is of none of it.
+    try w.expect(f + 1, hidden_said);
+}
+
 test "after a restore, a sync brings data written before its checkpoint past its minute, once" {
     for ([_]bool{ false, true }) |taken| {
         var w = try W.init();
