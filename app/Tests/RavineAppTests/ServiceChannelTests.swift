@@ -77,9 +77,16 @@ import Testing
         #expect(ServiceRuleText.allCallsRule(port: 8787).isAllCalls)
         let fieldOnly = draft(key: "model", values: ["x"]).rule(port: 8787)
         #expect(fieldOnly != nil && fieldOnly?.isAllCalls == false)
+        // A path is how the calls start: `/` alone lets every call through, and names none either.
+        #expect(draft(path: "/").rule(port: 8787) == nil && draft(path: "/").problem == draft().problem)
+        #expect(Rule(id: "cli", action: .allow, host: "", path: "/", service: 8787).isAllCalls)
+        #expect(!Rule(id: "cli", action: .allow, host: "", method: "GET", path: "/", service: 8787).isAllCalls)
+        #expect(ServiceRuleText.callsPhrase(method: "", path: "/", field: nil) == "all calls")
+        #expect(ServiceRuleText.callsPhrase(method: "GET", path: "/", field: nil) == "GET")
+        #expect(draft(action: .deny, path: "/").rule(port: 8787)?.isAllCalls == false, "denying every call is a rule")
         // Whatever a draft names, the rule it makes is not All calls.
         for method in ["", "GET"] {
-            for path in ["", "/a"] {
+            for path in ["", "/", "//", "/a"] {
                 for key in ["", "k"] {
                     if let rule = draft(method: method, path: path, key: key, values: key.isEmpty ? [] : ["v"]).rule(port: 2000) {
                         #expect(!rule.isAllCalls, "\(method) \(path) \(key)")

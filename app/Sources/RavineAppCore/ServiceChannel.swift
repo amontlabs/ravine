@@ -62,6 +62,7 @@ public enum ServiceRuleText {
 
     /// The same for the parts of a rule, as an extension's manifest has them.
     public static func callsPhrase(method: String, path: String, field: FieldMatch?) -> String {
+        let path = Rule.namesNoPath(path) ? "" : path
         if method.isEmpty, path.isEmpty, field == nil { return "all calls" }
         let target = [method, path].filter { !$0.isEmpty }.joined(separator: " ")
         return (target.isEmpty ? "calls" : target) + (field.map { " when \($0.phrase)" } ?? "")
@@ -120,7 +121,8 @@ public struct ServiceRuleDraft: Hashable, Sendable {
     /// Why the draft cannot be sent, in words, or nil when it can.
     public var problem: String? {
         if fieldKey.isEmpty, !fieldValues.isEmpty { return "Name the field the values are for." }
-        if method.isEmpty && path.isEmpty && fieldKey.isEmpty { return "Name a method, a path or a field. A rule that names none lets every call through: choose All calls for that." }
+        let namesNoPath = action == .allow ? Rule.namesNoPath(path) : path.isEmpty
+        if method.isEmpty && namesNoPath && fieldKey.isEmpty { return "Name a method, a path or a field. A rule that names none lets every call through: choose All calls for that." }
         if !method.isEmpty, !method.utf8.allSatisfy({ $0 >= 0x41 && $0 <= 0x5a }) { return "A method is written in capital letters, such as GET or POST." }
         if !path.isEmpty, !path.hasPrefix("/") { return "A path starts with /." }
         if !path.isEmpty, !path.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7f }) { return "A path holds visible characters only." }

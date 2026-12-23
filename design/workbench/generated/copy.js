@@ -103,7 +103,7 @@ window.RAVINE_COPY = Object.freeze({
     "serviceNoRules": "No rule allows a call yet, so every call is refused.",
     "serviceAddRule": "Add a rule",
     "serviceMethod": "Method",
-    "servicePath": "Path",
+    "servicePath": "Path starts with",
     "serviceField": "Field of the body",
     "serviceValues": "Values, separated by commas",
     "serviceActionAllow": "Allow",

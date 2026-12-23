@@ -371,7 +371,7 @@ enum DesignCopy {
         static let serviceNoRules = "No rule allows a call yet, so every call is refused."
         static let serviceAddRule = "Add a rule"
         static let serviceMethod = "Method"
-        static let servicePath = "Path"
+        static let servicePath = "Path starts with"
         static let serviceField = "Field of the body"
         static let serviceValues = "Values, separated by commas"
         static let serviceActionAllow = "Allow"
