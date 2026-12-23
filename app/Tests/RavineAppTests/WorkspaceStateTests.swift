@@ -104,6 +104,30 @@ import Testing
         #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
     }
 
+    /// Two files of a disk can have names that differ only in how an accent is written: each has its own
+    /// row, its own lines, and is selected alone.
+    @Test func filesWhoseNamesReadAlikeAreToldApart() throws {
+        let composed = "/work/caf\u{E9}", decomposed = "/work/cafe\u{301}"
+        #expect(composed == decomposed, "Swift's text calls them equal")
+        let rows = [Self.row(composed), Self.row(decomposed)]
+        #expect(Set(rows.map(\.file)).count == 2)
+        #expect(DiffPaneView.Selection.path(rows[0].file) != .path(rows[1].file))
+        func change(_ seq: UInt64, _ path: String, from old: String? = nil) -> PresentedRecordLine {
+            var fields: [String: Any] = ["op": old == nil ? "write" : "rename", "path": path]
+            fields["old_path"] = old
+            return PresentedRecordLine(Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "file_change",
+                fields: fields, outside: "disk_tap"))
+        }
+        let byPath = DiffPaneView.byPath([change(1, composed), change(2, decomposed), change(3, decomposed, from: composed)])
+        #expect(byPath[FilePath(composed)]?.map(\.line.seq) == [3, 1])
+        #expect(byPath[FilePath(decomposed)]?.map(\.line.seq) == [3, 2])
+    }
+
+    private static func row(_ path: String) -> DiffRow {
+        Wire.decode(DiffRow.self, ["path": path, "kind": "added", "size_after": 1])
+    }
+
     // MARK: Lines on their way
 
     /// Lines can come to the record between its read and the receipt's: the receipt then waits for

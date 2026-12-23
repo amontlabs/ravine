@@ -23,8 +23,8 @@ struct DiffPaneView: View {
     var onJumpToLine: (@MainActor (RecordLineID) -> Void)? = nil
     var onClearFilter: (@MainActor () -> Void)? = nil
 
-    enum Selection: Equatable {
-        case path(String)
+    enum Selection: Hashable {
+        case path(FilePath)
         case gap(String)
     }
 
@@ -44,7 +44,7 @@ struct DiffPaneView: View {
         let shownRows = DiffRowText.filter(rows, query: effectiveQuery)
         let resolvedSelection = resolveSelection(rows: shownRows, gaps: facts.gaps)
         let selectedRow: DiffRow? = if case .path(let p)? = resolvedSelection {
-            shownRows.first { $0.path == p }
+            shownRows.first { $0.file == p }
         } else { nil }
         let selectedGap: DiffGapItem? = if case .gap(let id)? = resolvedSelection {
             facts.gaps.first { $0.id == id }
@@ -97,11 +97,11 @@ struct DiffPaneView: View {
             onCountChange?(count)
         }
         .onChange(of: selectedPathRequest, initial: true) { _, requested in
-            if let requested { selection = .path(requested) }
+            if let requested { selection = .path(FilePath(requested)) }
         }
         .onChange(of: stepEvent) { _, event in
             guard let event else { return }
-            let items: [Selection] = facts.gaps.map { .gap($0.id) } + shownRows.map { .path($0.path) }
+            let items: [Selection] = facts.gaps.map { .gap($0.id) } + shownRows.map { .path($0.file) }
             guard !items.isEmpty else { return }
             switch event.action {
             case .newest:
@@ -157,7 +157,7 @@ struct DiffPaneView: View {
     private func resolveSelection(rows: [DiffRow], gaps: [DiffGapItem]) -> Selection? {
         if let selection {
             switch selection {
-            case .path(let p) where rows.contains(where: { $0.path == p }):
+            case .path(let p) where rows.contains(where: { $0.file == p }):
                 return selection
             case .gap(let id) where gaps.contains(where: { $0.id == id }):
                 return selection
@@ -166,7 +166,7 @@ struct DiffPaneView: View {
             }
         }
         if let firstGap = gaps.first { return .gap(firstGap.id) }
-        if let firstRow = rows.first { return .path(firstRow.path) }
+        if let firstRow = rows.first { return .path(firstRow.file) }
         return nil
     }
 
@@ -179,7 +179,7 @@ struct DiffPaneView: View {
             return SelectedRecordTimeSpan(computerId: cid, startNs: line.timeNs, endNs: line.timeNs)
         }
         if let selectedRow,
-           let newest = facts.linesByPath[selectedRow.path]?.first {
+           let newest = facts.linesByPath[selectedRow.file]?.first {
             let cid: UInt64 = if case .computer(let c) = newest.line.computer { c } else { computerId }
             return SelectedRecordTimeSpan(computerId: cid, startNs: newest.line.timeNs, endNs: newest.line.timeNs)
         }
@@ -192,7 +192,7 @@ struct DiffPaneView: View {
         var span: WorkspaceSpan?
         var lines: [PresentedRecordLine] = []
         /// Pre-indexed newest-first by `path` and `old_path` so file selection in `DiffInspector` is O(1).
-        var linesByPath: [String: [PresentedRecordLine]] = [:]
+        var linesByPath: [FilePath: [PresentedRecordLine]] = [:]
         var receipt: [PresentedFact] = []
         /// The gaps of the span: the record's gap lines, newest first, then those the receipt and the
         /// diff alone name.
@@ -240,17 +240,7 @@ struct DiffPaneView: View {
             facts.span = span
             let lines = Self.changesSeen(in: span.receiptLines)
             facts.lines = lines
-            var byPath: [String: [PresentedRecordLine]] = [:]
-            for item in lines.reversed() {
-                if let p = item.line.fields["path"]?.stringValue {
-                    byPath[p, default: []].append(item)
-                }
-                if let old = item.line.fields["old_path"]?.stringValue,
-                   old != item.line.fields["path"]?.stringValue {
-                    byPath[old, default: []].append(item)
-                }
-            }
-            facts.linesByPath = byPath
+            facts.linesByPath = Self.byPath(lines)
             let own = Set((store.checkpointsByComputer[computerId]?.value ?? []).map(\.id))
             // A restore makes several stretches of one computer.
             let computers = span.window.ancestors.map(\.computer).filter { $0 != computerId }.reduce(into: [UInt64]()) {
@@ -273,6 +263,17 @@ struct DiffPaneView: View {
     /// marked as a report.
     static func changesSeen(in lines: [RecordLine]) -> [PresentedRecordLine] {
         lines.filter { $0.kind == .fileChange && $0.is == .fact }.map(PresentedRecordLine.init)
+    }
+
+    /// The changes of each file, newest first: of a file renamed, under both its names. `lines` come
+    /// oldest first.
+    static func byPath(_ lines: [PresentedRecordLine]) -> [FilePath: [PresentedRecordLine]] {
+        var byPath: [FilePath: [PresentedRecordLine]] = [:]
+        for item in lines.reversed() {
+            let files = [item.line.fields["path"], item.line.fields["old_path"]].compactMap { $0?.stringValue }.map(FilePath.init)
+            for file in Set(files) { byPath[file, default: []].append(item) }
+        }
+        return byPath
     }
 
     // MARK: Content
@@ -443,6 +444,25 @@ enum LensVerifyMark {
     static func isTampered(_ line: RecordLine, computer: UInt64, pin: VerifyPin?) -> Bool {
         line.computer == .computer(computer) && RecordIntegrity.isTampered(seq: line.seq, failedFrom: pin?.seq)
     }
+}
+
+/// The path of a file, told apart by its bytes: a disk can hold two files whose names differ only in
+/// how an accent is written, which Swift's text calls equal.
+struct FilePath: Hashable, Sendable {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    static func == (a: FilePath, b: FilePath) -> Bool { RecordLog.sameBytes(a.text, b.text) }
+
+    func hash(into hasher: inout Hasher) {
+        var text = text
+        text.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+    }
+}
+
+extension DiffRow {
+    var file: FilePath { FilePath(path) }
 }
 
 // MARK: - What a DiffRow says
@@ -656,12 +676,12 @@ private struct DiffFileList: View {
                     } onDoubleClick: { id in
                         onDoubleClick(.gap(id))
                     }
-                    ForEach(rows, id: \.path) { row in
-                        let selected = selection == .path(row.path)
+                    ForEach(rows, id: \.file) { row in
+                        let selected = selection == .path(row.file)
                         DiffFileRow(row: row, isSelected: selected) {
-                            onSelect(.path(row.path))
+                            onSelect(.path(row.file))
                         } onDoubleClick: {
-                            onDoubleClick(.path(row.path))
+                            onDoubleClick(.path(row.file))
                         }
                     }
                     if rows.isEmpty, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -840,7 +860,7 @@ private struct DiffInspector: View {
     let computerId: UInt64
     let row: DiffRow?
     let gap: DiffGapItem?
-    let linesByPath: [String: [PresentedRecordLine]]
+    let linesByPath: [FilePath: [PresentedRecordLine]]
     let span: WorkspaceSpan?
     let live: Bool
     let onClose: @MainActor () -> Void
@@ -904,7 +924,7 @@ private struct DiffInspector: View {
 
     @ViewBuilder
     private func fileBody(_ row: DiffRow) -> some View {
-        let matching = linesByPath[row.path] ?? []
+        let matching = linesByPath[row.file] ?? []
         WorkbenchKeyValueGrid(items: [
             .init(key: "path", value: DiffRowText.path(row.path)),
             .init(key: "kind", value: row.kind.rawValue),

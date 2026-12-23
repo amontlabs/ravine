@@ -578,7 +578,7 @@ final class WorkspaceLensCountCache {
 
         let lines = span.receiptLines
         let runs = HelperRuns(lines)
-        var paths = Set<String>()
+        var paths = Set<FilePath>()
         var hosts = Set<String>()
         var calls = Set<TrafficCallKey>()
         var callsWithoutKey = 0
@@ -586,7 +586,7 @@ final class WorkspaceLensCountCache {
             switch line.kind {
             case .fileChange:
                 if diffRowCount == nil, let path = line.fields["path"]?.stringValue, !path.isEmpty {
-                    paths.insert(path)
+                    paths.insert(FilePath(path))
                 }
             case .hostReached:
                 if let host = line.reachedHost {
