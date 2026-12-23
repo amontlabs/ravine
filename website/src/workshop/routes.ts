@@ -31,6 +31,16 @@ function resolveArea(id: string, plan: Plan): string | null {
   return pillarForPart(plan, id)?.id ?? null;
 }
 
+/**
+ * The view of one feature: its row, open, in the area it is in. The plan moves features between parts, so what a link
+ * says of the area counts only for a feature the plan does not have.
+ */
+function featureRoute(id: string, plan: Plan): RouteState | null {
+  const feat = plan.features.find((f) => f.id === id);
+  if (!feat) return null;
+  return { ...defaultRoute(), area: pillarForPart(plan, feat.part)?.id ?? null, openKey: feat.key };
+}
+
 export function defaultRoute(): RouteState {
   return {
     area: null,
@@ -65,15 +75,15 @@ export function parseRoute(hash: string, plan: Plan): RouteState {
   if (first === 'area') {
     if (!second) return base;
     const area = resolveArea(second, plan);
-    if (!area) return base;
     if (third === 'built' || third === 'planned') {
-      return { ...base, area, lens: third };
+      return area ? { ...base, area, lens: third } : base;
     }
     if (third) {
-      const feat = plan.features.find((f) => f.id === third);
-      return { ...base, area, openKey: feat ? feat.key : `entry-${third}` };
+      const feature = featureRoute(third, plan);
+      if (feature) return feature;
+      return area ? { ...base, area, openKey: `entry-${third}` } : base;
     }
-    return { ...base, area };
+    return area ? { ...base, area } : base;
   }
 
   // Legacy addresses kept working gracefully on the single-view page
@@ -104,24 +114,14 @@ export function parseRoute(hash: string, plan: Plan): RouteState {
     if (second === 'v0.1') return { ...base, lens: 'built' };
     const directArea = resolveArea(second, plan);
     if (directArea) return { ...base, area: directArea };
-    const feat = plan.features.find((f) => f.id === second);
-    if (feat) {
-      const pil = pillarForPart(plan, feat.part);
-      return { ...base, area: pil?.id ?? null, openKey: feat.key };
-    }
-    return base;
+    return featureRoute(second, plan) ?? base;
   }
 
   // Direct pillar id, legacy alias, or #<part>/<featureId>
+  const feature = second ? featureRoute(second, plan) : null;
+  if (feature) return feature;
   const directArea = resolveArea(first, plan);
-  if (directArea) {
-    if (!second) return { ...base, area: directArea };
-    const feat = plan.features.find((f) => f.id === second);
-    if (feat) return { ...base, area: directArea, openKey: feat.key };
-    return { ...base, area: directArea };
-  }
-
-  return base;
+  return directArea ? { ...base, area: directArea } : base;
 }
 
 export function toHash(route: RouteState): string {

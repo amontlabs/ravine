@@ -649,10 +649,11 @@ export function SculptureMap({
       opticsLoading = true;
       if (stageW <= 10) syncStageSize();
       const g0 = stageW < COMPACT_BP ? COMPACT_GEO : DESKTOP_GEO;
-      void acquireOptics(stage, canvas, 'ws-map-optics', { w: g0.w, h: g0.h, bw: 1, bh: 1, scale: 1, offX: 0, offY: 0 }, onOpticsLost).then((lease) => {
+      const wanted = () => !disposed && !reducedMotion && isActive;
+      void acquireOptics(stage, canvas, 'ws-map-optics', { w: g0.w, h: g0.h, bw: 1, bh: 1, scale: 1, offX: 0, offY: 0 }, onOpticsLost, wanted).then((lease) => {
         opticsLoading = false;
         if (!lease) return;
-        if (disposed || reducedMotion || !isActive) {
+        if (!wanted()) {
           lease.release();
           return;
         }
