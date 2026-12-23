@@ -146,7 +146,8 @@ public enum QuitPlan: Equatable, Sendable {
     case prompt(ActiveComputersSummary)
     /// One or more computers are active and the effective preference is `.keepRunning`.
     case keepRunningAndQuit
-    /// One or more computers are active and the effective preference is `.stopComputers`.
+    /// One or more computers are active, or may be for all the app knows, and the effective preference is
+    /// `.stopComputers`.
     case stopComputersAndQuit
 
     public static func decide(
@@ -155,12 +156,16 @@ public enum QuitPlan: Equatable, Sendable {
         savedBehavior: QuitBehavior,
         override: QuitBehavior? = nil
     ) -> QuitPlan {
-        guard isLive, let projection else { return .quitUnconnected }
-        let summary = ActiveComputersSummary(projection: projection)
+        let behavior = override ?? savedBehavior
+        let summary = projection.map(ActiveComputersSummary.init(projection:))
+        guard isLive, let summary else {
+            // An order to stop computers that may run is carried out, or said to fail: never let go in silence.
+            return behavior == .stopComputers && summary?.isIdle != true ? .stopComputersAndQuit : .quitUnconnected
+        }
         if summary.isIdle {
             return .stopIdleEngineAndQuit
         }
-        switch override ?? savedBehavior {
+        switch behavior {
         case .ask: return .prompt(summary)
         case .keepRunning: return .keepRunningAndQuit
         case .stopComputers: return .stopComputersAndQuit
@@ -312,7 +317,8 @@ public enum StopAllOutcome: Equatable, Sendable {
 ///
 /// Reads live `store.projection` on each tick so computers started concurrently (e.g. by CLI) are
 /// also stopped, fails fast on `.settingUp` computers or failed stop actions, and never silently
-/// claims success if the connection drops or the engine switches history.
+/// claims success if the connection drops or the engine switches history. An engine that is away as it is
+/// asked is waited for, up to `timeout`.
 @MainActor
 public enum QuitStopCoordinator {
     public static func stopAllComputers(
@@ -321,10 +327,15 @@ public enum QuitStopCoordinator {
         pollInterval: Duration = .milliseconds(50),
         onProgress: @MainActor (String) -> Void = { _ in }
     ) async -> StopAllOutcome {
-        guard store.connectionState.isLive, let initialProjection = store.projection else {
-            return .failed("Lost connection to Ravine's engine.")
+        // The engine may be starting, or starting again: the stop is sent once it is there.
+        let connectBy = ContinuousClock.now + timeout
+        while !store.connectionState.isLive || store.projection == nil {
+            if Task.isCancelled { return .cancelled }
+            guard ContinuousClock.now < connectBy else { return .failed(UserText.notConnected) }
+            onProgress("Connecting to Ravine's engine…")
+            do { try await Task.sleep(for: pollInterval) } catch { return .cancelled }
         }
-        let initialHistory = initialProjection.history
+        let initialHistory = store.projection?.history
         let deadline = ContinuousClock.now + timeout
         var tracked: [UInt64: (row: ComputerRow, actionId: ActionID, askedAt: UInt64)] = [:]
         // Computers another client held or moved before the app heard of it, with the state of the

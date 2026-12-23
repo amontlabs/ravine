@@ -589,6 +589,23 @@ struct QuitPolicyTests {
         #expect(QuitPlan.decide(isLive: true, projection: nil, savedBehavior: .ask) == .quitUnconnected)
     }
 
+    /// Told to stop the computers, a quit never leaves in silence computers that may run: not while the
+    /// engine is away, nor before it was reached. Where the last state seen shows none active, it does.
+    @Test func anOrderToStopComputersHoldsWhileTheEngineIsAway() {
+        let active = Self.projection(computers: [(1, "main", "running")])
+        let idle = Self.projection(computers: [(1, "main", "stopped")])
+        for (saved, override) in [(QuitBehavior.stopComputers, nil), (.ask, QuitBehavior.stopComputers), (.keepRunning, .stopComputers)] {
+            func plan(_ p: RavineProjection?) -> QuitPlan {
+                QuitPlan.decide(isLive: false, projection: p, savedBehavior: saved, override: override)
+            }
+            #expect(plan(active) == .stopComputersAndQuit)
+            #expect(plan(nil) == .stopComputersAndQuit)
+            #expect(plan(idle) == .quitUnconnected)
+        }
+        #expect(QuitPlan.decide(isLive: false, projection: active, savedBehavior: .stopComputers, override: .keepRunning) == .quitUnconnected)
+    }
+
+    /// A computer being made from a recipe is not in the engine's state, and ends with the app: whatever the
     @Test func idleStopsAppEngineDirectlyWhateverTheSetting() {
         let idle = Self.projection(computers: [(1, "main", "stopped")])
         for behavior in QuitBehavior.allCases {
@@ -762,6 +779,40 @@ struct QuitStopCoordinatorTests {
         h.engine.locked { h.engine.holdFollow = false }
         #expect(await quitting.value == .allStopped)
         ravine.close()
+        await h.stop()
+    }
+
+    /// Asked while the engine is away, the stop waits for it, and stops the computers once it is back.
+    @Test func aStopAskedWhileTheEngineIsAwayWaitsForIt() async throws {
+        let h = Harness()
+        try await h.start()
+        let main = try await addAndStart(h, "main")
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        var said: [String] = []
+        let quitting = Task {
+            await QuitStopCoordinator.stopAllComputers(
+                in: h.store, timeout: .seconds(20), pollInterval: .milliseconds(2), onProgress: { said.append($0) })
+        }
+        try await waitUntil("the wait is said", timeout: .seconds(2)) { !said.isEmpty }
+        #expect(said.first == "Connecting to Ravine's engine…")
+        h.engine.restart()
+        #expect(await quitting.value == .allStopped)
+        #expect(h.engine.currentProjection.computer(main)?.state == .stopped)
+        await h.stop()
+    }
+
+    /// An engine that does not come back fails the stop, and says so.
+    @Test func aStopAskedWhileTheEngineStaysAwayFails() async throws {
+        let h = Harness()
+        try await h.start()
+        _ = try await addAndStart(h, "main")
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        let began = ContinuousClock.now
+        let outcome = await QuitStopCoordinator.stopAllComputers(in: h.store, timeout: .milliseconds(50), pollInterval: .milliseconds(2))
+        #expect(outcome == .failed(UserText.notConnected))
+        #expect(ContinuousClock.now - began >= .milliseconds(50))
         await h.stop()
     }
 
