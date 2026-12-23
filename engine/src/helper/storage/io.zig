@@ -631,6 +631,8 @@ pub const PosixStorageIo = struct {
             const e = c.readdir(d) orelse return;
             const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&e.name)), 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            // None the store gives is as long: it is another program's, and says nothing here.
+            if (name.len > name_max) continue;
             try out.add(name);
         }
         return error.Failed;
@@ -1396,6 +1398,25 @@ test "a folder is asked whether it shares blocks, and nothing of the question is
     const gone = try std.fmt.bufPrint(&gone_buf, "{s}/nowhere", .{dir.path()});
     try std.testing.expectError(error.Failed, probeReflink(gone));
     try std.testing.expectError(error.Failed, probeReflink(""));
+}
+
+test "a file whose name is longer than any the store gives does not keep a folder from being read" {
+    var dir = try ProbeDir.make("names");
+    defer dir.remove();
+    var posix = try PosixStorageIo.init(dir.path());
+    defer posix.deinit();
+    const s = posix.storage();
+    s.close(try s.create("ckpt-000000000001.idx", true));
+    // As a person or a program of the Mac may leave one there.
+    const long: [200:0]u8 = @splat('a');
+    const fd = try openAgain(posix.dir_fd, &long, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true });
+    _ = c.close(fd);
+    defer _ = c.unlinkat(posix.dir_fd, &long, 0);
+    var names: Names = .{};
+    try s.list(&names);
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("ckpt-000000000001.idx", names.slice()[0].slice());
+    try s.unlink("ckpt-000000000001.idx");
 }
 
 test "a clone shares its source's blocks or is not made: no copy, and no file left under its name" {
