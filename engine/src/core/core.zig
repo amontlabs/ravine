@@ -2448,8 +2448,9 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const open: effects.OpenLink = .{ .link = id, .computer = link.computer, .url = link.url };
     if (link.callback_port) |callback| {
         // The port is bound first; the link stays pending, and is approved and opened only once
-        // the port is (`BindFirst`). The port's time is the link's.
-        const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
+        // the port is (`BindFirst`). The port's time counts from your yes: what the link had left to
+        // wait for one says nothing of the time a sign-in takes in the browser.
+        const due = checked.addClamped(state.awake_ns, limits.link_ttl_ns);
         const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due, .link);
         const op = try startOperation(ctx, &.{ .bind_callback = .{
             .link = open,

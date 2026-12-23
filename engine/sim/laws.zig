@@ -6289,7 +6289,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
                     .kind = .oneshot_callback,
                     .helper_gen = owner.helper_gen,
                 };
-                c.port_added = openingPort(port, link.requested_awake_ns +| limits.link_ttl_ns);
+                c.port_added = openingPort(port, before.awake_ns +| limits.link_ttl_ns);
                 c.started = .{ .bind_callback = .{ .link = open, .port = port, .requested_awake_ns = link.requested_awake_ns, .port_finished = false, .helper_gen = owner.helper_gen } };
                 return .{ .link_callback = .{ .op = op, .link = a.link, .port = port.port, .host_port = port.host_port } };
             }

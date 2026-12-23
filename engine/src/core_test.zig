@@ -5508,3 +5508,28 @@ test "whatever calls, answers and words of computers overlap, each state between
 
 /// How many runs of `Mixed` the test makes.
 const mixed_seeds = 200;
+
+const signin_link = "https://auth.example.com/oauth/authorize?redirect_uri=http://localhost:1455/auth/callback&state=";
+
+/// You say yes to the first link that waits.
+fn approveFirst(h: *Harness, session: ids.SessionId, number: u64) !api.Reply {
+    return h.call(session, number, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } });
+}
+
+test "a sign-in has its whole time from your yes, however late you gave it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(try asked(m.base, signin_link ++ "first"));
+    // The link has a tenth of its time left as you say yes.
+    const yes = limits.link_ttl_ns / 10 * 9;
+    try h.run(.{ .clock = .{ .awake_ns = yes } });
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+    try h.driverOk();
+    try h.driverOk();
+    // The password and the second factor take longer than that.
+    try h.run(.{ .clock = .{ .awake_ns = yes + limits.link_ttl_ns - 1 } });
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 1455).?.state);
+    try h.run(.{ .clock = .{ .awake_ns = yes + limits.link_ttl_ns } });
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+}
