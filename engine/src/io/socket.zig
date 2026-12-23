@@ -111,6 +111,16 @@ pub fn connect(path: []const u8) ConnectError!Fd {
     return connectWithin(path, connect_wait_ms);
 }
 
+/// Connects to `path` with `SO_SNDTIMEO` and `SO_RCVTIMEO` set to `timeout_ms` before `connect`:
+/// on Linux a blocking Unix-socket `connect(2)` against a full listen queue waits at most
+/// `SO_SNDTIMEO` instead of blocking without bound, and both timeouts hold for every read and
+/// write that follows. Passing `0` disables timeouts on reads and writes after connecting.
+pub fn connectTimeout(path: []const u8, timeout_ms: u32) ConnectError!Fd {
+    const fd = try connectWithin(path, if (timeout_ms == 0) connect_wait_ms else timeout_ms);
+    if (timeout_ms != 0) setTimeouts(fd, timeout_ms);
+    return fd;
+}
+
 /// How long a listener with no room in its queue is waited for: one that takes no connection is
 /// not reached. A Mac says so at once.
 const connect_wait_ms = 10_000;
@@ -869,4 +879,53 @@ test "a connect that signals keep cutting short ends once its time passed" {
     const deadline = try Deadline.afterMs(5_000);
     try std.testing.expectError(error.EngineUnreachable, connectWithin(path, 200));
     try std.testing.expect(!deadline.expired());
+}
+
+test "connectTimeout sets timeouts before connect and refuses a full listen queue within the bound" {
+    var path_buf: sys.PathBuf = undefined;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const p = try sys.pathZ(&path_buf, "/tmp/ravine-cto-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    defer sys.unlink(p) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test socket cannot be removed"),
+    };
+
+    const addr = try sockaddrOf(p);
+    const lfd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    try std.testing.expect(lfd >= 0);
+    defer sys.close(lfd);
+    cloexec(lfd);
+    try std.testing.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)));
+    try std.testing.expectEqual(@as(c_int, 0), c.listen(lfd, 1));
+
+    // The first connection succeeds and already carries both socket timeouts.
+    const first = try connectTimeout(p, 150);
+    defer sys.close(first);
+    var snd: c.timeval = .{ .sec = 0, .usec = 0 };
+    var rcv: c.timeval = .{ .sec = 0, .usec = 0 };
+    var slen: c.socklen_t = @sizeOf(c.timeval);
+    var rlen: c.socklen_t = @sizeOf(c.timeval);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(first, c.SOL.SOCKET, c.SO.SNDTIMEO, @ptrCast(&snd), &slen));
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(first, c.SOL.SOCKET, c.SO.RCVTIMEO, @ptrCast(&rcv), &rlen));
+    try std.testing.expect(snd.sec == 0 and snd.usec >= 150_000);
+    try std.testing.expect(rcv.sec == 0 and rcv.usec >= 150_000);
+
+    // Fill the small unaccepted backlog until connectTimeout fails cleanly instead of blocking.
+    var held: [32]Fd = @splat(-1);
+    var n_held: usize = 0;
+    defer for (held[0..n_held]) |fd| sys.close(fd);
+    const t0 = try sys.tryAwakeNs();
+    var refused = false;
+    while (n_held < held.len) {
+        if (connectTimeout(p, 50)) |fd| {
+            held[n_held] = fd;
+            n_held += 1;
+        } else |err| {
+            try std.testing.expectEqual(error.EngineUnreachable, err);
+            refused = true;
+            break;
+        }
+    }
+    try std.testing.expect(refused);
+    try std.testing.expect((try sys.tryAwakeNs()) -| t0 < 2 * std.time.ns_per_s);
 }

@@ -259,7 +259,7 @@ const Conn = struct {
         if (c.isCancelled()) return error.EngineUnreachable;
         var session: ?remote.Pid = null;
         const fd = switch (route.*) {
-            .local => |*l| socket.connect(l.buf[0..l.len]) catch |err| switch (err) {
+            .local => |*l| socket.connectTimeout(l.buf[0..l.len], opts.io_timeout_ms) catch |err| switch (err) {
                 error.SocketPathTooLong => return error.SocketPathTooLong,
                 error.EngineUnreachable => return error.EngineUnreachable,
             },

@@ -3,3 +3,4 @@ dist/
 .vocs/
 .vercel/
 .waku/
+src/pages.gen.ts

@@ -56,7 +56,7 @@ import Testing
         #expect(draft.envVar == "GITHUB_TOKEN")
         #expect(draft.hosts == ["api.github.com", "github.com"])
         #expect(draft.readSuggested == ["api.github.com", "github.com"])
-        #expect(draft.places == ["authorization:Bearer", "basic-password"])
+        #expect(draft.places == ["authorization:Bearer", "authorization:token", "basic-password"])
         // GitHub's tokens begin in several ways, so the template names none.
         #expect(draft.knownPrefix == nil)
         let pypi = try #require(try Self.catalog().manifest(id: "pypi"))

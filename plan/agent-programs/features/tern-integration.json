@@ -1,0 +1,12 @@
+{
+  "name": "Tern as a client of Ravine",
+  "what": "Tern is a first-class client of Ravine, installed as a Tern plugin into a user's own Tern where Tern's plugin API supports it, and forked only if required. It reads computer state and boundary mode from Ravine on your Mac, so you work across computers in Tern with Mac-side visual identity per computer and boundary mode.",
+  "needs": [
+    "agent-programs-reach-every-computer",
+    "engine-program-and-clients"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Tern already ships a Luau plugin runtime and Surface Protocol, so a plugin can bring Ravine's computers, asks and boundary state into a user's existing Tern without maintaining a fork."
+  }
+}

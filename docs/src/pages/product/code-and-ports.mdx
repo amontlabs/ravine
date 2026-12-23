@@ -1,0 +1,68 @@
+---
+title: Code, Ports & Preview
+description: Working with Git and GitHub inside a computer, one-time Copy In from your Mac, forwarding ports, previewing web apps and reaching local Mac services.
+---
+
+# Code, Ports & Preview
+
+In Ravine, your coding work lives inside your computer rather than shuttling back and forth to your Mac's filesystem. Ravine never silently mounts your Mac's folders; repositories are cloned directly inside the computer (or copied in once), pushed to GitHub as branches and PRs under your boundary rules, and ports or local Mac services cross the edge only through explicit channels.
+
+## What works today
+
+### Git and GitHub inside the computer
+
+The normal way code enters and leaves a Ravine computer is Git and GitHub directly from inside the computer:
+
+- **Shipped GitHub extension:** Install **GitHub** from **All extensions** to allow `github.com`, `api.github.com` and GitHub download hosts (it bundles hosts and the `GITHUB_TOKEN` template, with no rules).
+- **Host-held `GITHUB_TOKEN` or browser sign-in (`gh auth login`):**
+  - Attach a scoped `GITHUB_TOKEN` in **Secrets (`⌘5`)** for both `api.github.com` and `github.com` (with **Read traffic** enabled on both), install `gh` inside the computer, and run `gh auth setup-git`. Ravine swaps the real token on the wire for HTTPS `git push` (HTTP Basic password), `gh pr create` (`Authorization: token`), and `Authorization: Bearer` API calls without the real token entering the computer.
+  - Or sign into `gh auth login` through your Mac's browser (with no `GITHUB_TOKEN` attached, since `gh` prefers the env var over a stored login) and run `gh auth setup-git`.
+- **Add rules for destructive API calls:** You can add boundary rules on top of the GitHub extension to hold or deny specific calls, for example: `ravine network add-rule work hold-delete hold api.github.com --method DELETE`.
+- **Pushing from an isolated fork:** Forks start in `limited` mode with no allowed hosts, read hosts, rules or secrets (and forks of `closed` computers stay `closed`). Once you review a fork's changes, switch out of `closed` if needed, install the GitHub extension, and attach a GitHub token or sign into `gh` to push its branch (or pull the branch over SSH from your Mac without pushing).
+
+### Moving local files in (Copy In / Import)
+
+You can copy a file or folder from your Mac into a computer either when creating it (**New computer → Copy In**) or later while it is running (**More → Import…** or `ravine computers import <computer> <path>`).
+
+- **One-time copy:** Nothing stays mounted or synced with your Mac, and importing never overwrites existing files inside the computer.
+- **Safe defaults:** Skips `.env` files and `.gitignore`d files by default (both can be opted in with `--include-env` and `--include-ignored` or the checkboxes shown after picking a folder). Symlinks pointing outside the source folder and special files are always left behind.
+- **Size limits:** Up to 200,000 items and 16 GiB per import.
+- **Git hygiene:** Copies the repository's Git history, strips embedded credentials from copied Git config files, and offers **SSH remotes to HTTPS** (`--https-remotes`, off by default) since your Mac's SSH agent is not forwarded inside the computer.
+- **Clear summary line:** After the copy finishes, Ravine prints how many files and bytes it sent and what it left behind on your Mac.
+
+### Forwarding guest ports to your Mac
+
+When an agent starts a dev server inside a computer (for example on port `3000`), open the **Boundary** dock (`B`) under **Ports** (or run `ravine ports open work 3000`).
+
+![Sample data in Ravine.app showing the Boundary dock with opened ports, unverified guest listeners, pre-granted ports and Mac services](/screenshots/boundary.jpg)
+
+- **Isolated local address:** Each opened port gets its own origin on your Mac (`http://3000.c1.localhost:<host_port>`), keeping cookies and local storage separate from other computers and from `localhost` apps on your Mac.
+- **Listening ports stay marked unverified:** Ravine shows ports the computer claims to listen on under **Listening (`UNVERIFIED`)**, and never opens them on your Mac unless you click to open them or pre-grant a port range.
+- **Pre-granted port ranges:** Under **Pre-granted**, you can allow specific ports or ranges (such as `3000` or `5170-5180`) to open automatically whenever the computer listens on them. Pre-grants persist across stops and starts and close immediately when revoked.
+
+### Isolated Preview window
+
+Click the eye (Preview) icon next to any opened port in the Boundary dock to open the web app inside Ravine's own built-in Preview window instead of your main browser.
+
+- **Separate browser storage:** Each computer gets its own isolated web session, completely separate from Safari, Chrome and every other Ravine computer.
+- **Boundary rules still apply:** Every request from the Preview window passes through that computer's boundary rules.
+- **Locked down by default:** Blocks popups, JavaScript dialogs, host file uploads and file downloads. Closing the Preview window closes the preview session automatically.
+
+### Reaching a local service on your Mac
+
+If an agent needs to call one specific service running locally on your Mac (for example local `ollama` on port `11434`), add it under **Services on this Mac** in the Boundary dock (or run `ravine network grant-service work 11434 --name ollama`).
+
+- Exposes only that single `127.0.0.1:<port>` address through the computer's boundary, never the rest of your Mac or local network.
+- You can attach boundary rules to a granted service in the app or CLI (including matching a JSON body field such as `model` with `--field`).
+- **Never inherited by forks:** Forking a computer drops all Mac service grants so a new fork starts with zero access to your Mac.
+
+## Current limits and gaps
+
+- **Linked Git worktrees on Copy In:** Copying a linked Git worktree from your Mac does not carry its external `.git` parent history.
+- **No first-class Tern/T3 Code/editor panel yet:** Today you connect editors, terminals and agent tools through standard SSH (`ssh work`). Native Tern and T3 Code integrations are undecided in the [backlog](/backlog).
+- **Fork push controls are manual today:** Forks start with no allowed hosts, read hosts, rules or secrets (`closed` stays `closed`); keeping commits from a fork means allowing GitHub (and switching out of `closed` if needed) and attaching a GitHub token or signing into `gh` to push its branch.
+
+## What comes next
+
+- Clearer "only here" summary of unpushed commits and unique files inside a fork before you drop it.
+- Non-HTTP SSH signing credentials so SSH Git remotes work without a token on disk.

@@ -16,11 +16,9 @@ import Testing
         #expect(forkStartingNetworkNote(for: source) == note)
     }
 
-    @Test func theWorkbenchShowsTheSameNotes() throws {
+    @Test func theWorkbenchReadsTheSameCopyFromDesignCopy() throws {
         let page = TerminologyTests.repository.appendingPathComponent("design/workbench/index.html")
         let html = try String(contentsOf: page, encoding: .utf8)
-        for mode in NetworkMode.allCases {
-            #expect(html.contains("'\(forkStartingNetworkNote(for: mode))'"), "\(mode)")
-        }
+        #expect(html.contains("mode === 'closed' ? CP.fork.closed : CP.fork.limited"))
     }
 }

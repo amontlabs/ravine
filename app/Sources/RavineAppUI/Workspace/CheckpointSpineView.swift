@@ -1478,11 +1478,11 @@ private struct SpineSshDetailsPopover: View {
 
 /// What the network of a fork starts with, given the mode of the computer it is made from. The
 /// engine copies nothing of that computer's network: a fork of a closed computer is closed, and any
-/// other is limited, never open. The design workbench's `forkStartingNetworkNote` says the same.
+/// other is limited, never open. Worded from `design/copy.json` (`DesignCopy.Fork`).
 func forkStartingNetworkNote(for mode: NetworkMode) -> String {
     switch mode {
-    case .open, .limited: "The fork starts in limited mode with no hosts, rules, services or secrets."
-    case .closed: "The fork starts in closed mode with no hosts, rules, services or secrets."
+    case .open, .limited: DesignCopy.Fork.limited
+    case .closed: DesignCopy.Fork.closed
     }
 }
 

@@ -1,0 +1,63 @@
+---
+title: Network Rules & Asks
+description: Network modes, allowed and read hosts, deterministic allow/hold/deny rules and answering held requests live.
+---
+
+# Network Rules & Asks
+
+Every network connection leaving a computer passes through Ravine's outside boundary. Even if an agent has `root` inside the computer, it cannot read, edit or bypass the mode or rules you set here.
+
+![Sample data in Ravine.app showing the Boundary dock with network mode, Ask on unlisted hosts, allowed and read hosts and services](/screenshots/boundary.jpg)
+
+## What works today
+
+### Three network modes
+
+Switch a computer's mode any time from the **Boundary** dock (`B`) or `ravine network set-mode <computer> <mode>`. In all three modes, your Mac and local network remain unreachable unless you explicitly grant a single Mac service port.
+
+- **Closed:** Blocks all outbound internet traffic (any Mac service port you explicitly granted remains reachable under its own rules). Useful for offline checks, untrusted code inspection or pausing internet access mid-run.
+- **Limited (default):** Allows only the hosts you explicitly list. Everything else is refused unless you turn on **Ask on unlisted hosts**.
+- **Open:** Allows outbound internet access while still blocking your Mac and local network, and still enforcing any explicit `hold` or `deny` rules you add.
+
+### Allowing hosts and reading traffic
+
+In the Boundary dock under **Hosts**, allowing a host and reading its traffic are two separate controls:
+
+- **Allow host (`ravine network allow-host`):** Permits outbound connections to that host in `limited` mode. The Boundary dock also lists **Seen, not on the list** hosts with a one-click **Allow** button.
+- **Read traffic (`ravine network read-host`):** Lets Ravine inspect encrypted HTTPS traffic to that specific host from outside the computer. Turn this on for model APIs (so calls appear in Traffic and Receipts) and for secret hosts (so Ravine can swap placeholders for real keys). Traffic to every other host stays encrypted end-to-end.
+- **Presets:** Pick a built-in host preset (or install a provider [extension](/product/extensions)) instead of typing hostnames by hand.
+
+:::warning[Do not enable Read traffic for Google-account Gemini sign-in]
+Leave **Read traffic** off for `cloudcode-pa.googleapis.com` when signing into Gemini with a Google account. Google can suspend accounts whose sign-in traffic is read.
+:::
+
+### Rules: Allow, Hold and Deny
+
+In the Mac app, you can add rules for services on your Mac. Host and provider-tool rules come from an installed [extension](/product/extensions) or `ravine network add-rule`:
+
+- **Strict precedence:** `deny` always beats `hold`, and `hold` always beats `allow`, regardless of the order rules were added.
+- **Fine-grained matching:** Match HTTP methods (`--method DELETE`), URL path prefixes (`--path /repos/`), provider-run tools on model calls (`--tool versioned_prefix --tool-kind web_fetch_`), or a JSON body field on a granted Mac service port (`--service 11434 --field model --equals llama3.2`).
+- **Clear refusals:** On a host Ravine reads, the guest program receives a message explaining what was refused. On any other host it sees a failed connection, and Ravine records and shows the refusal in the app.
+
+### Live held asks
+
+When a request hits a `hold` rule, or when **Ask on unlisted hosts** is turned on in `limited` mode and a program reaches an unlisted host, Ravine pauses that request at the boundary and shows an **Ask** in the strip at the top of `Ravine.app` (and in `ravine network list-asks`).
+
+Available answers depend on why the request was held:
+
+- **Unlisted host asks:** **Allow once**, **Allow & add** (allows and adds the host to the computer's allowed list), **Deny**, or **Always deny**.
+- **Host or tool rule asks:** **Allow once**, **Deny**, or **Always deny** (no **Allow & add**).
+- **Mac service asks:** **Allow once** or **Deny** only.
+
+A waiting call times out after 90 seconds by default and is refused; the ask itself stays open so answering **Allow once** later lets the same request through if retried.
+
+## Current limits and gaps
+
+- **Host and tool rules are CLI or extension only:** In `Ravine.app` today, you can add rules for granted Mac services; adding custom host or tool rules uses `ravine network add-rule` or an extension manifest.
+- **No counting or rate rules yet:** Rules match individual requests, not totals over a window (for example "hold after $5 spent"). Counting rules are taken in the [backlog](/backlog) and paused until the daily MVP loop is smooth.
+- **No automatic rule-set drafting:** While **Seen, not on the list** offers one-click **Allow** per host, Ravine does not yet draft a full rule set from a session.
+
+## What comes next
+
+- Counting rules over totals and time windows (supporting spend and rate-limit extensions).
+- Optional precautions triggered by classifier opinions or unverified reports that can hold a request or pause a computer without ever granting access.

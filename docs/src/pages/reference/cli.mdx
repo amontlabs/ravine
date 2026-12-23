@@ -1,11 +1,13 @@
 ---
 title: CLI Reference
-description: Command groups and machine-readable discovery flags for the ravine CLI.
+description: Every command group, standalone command, global flag and exit code in the built ravine binary.
 ---
 
 # CLI Reference
 
-The `ravine` binary talks to `ravine-engine` over the same authenticated protocol as `Ravine.app`. Every group, action, argument and flag is defined once in `engine/src/command/table.zig`, so human help and machine-readable schemas stay in sync.
+The `ravine` binary talks to `ravine-engine` over the same authenticated protocol as `Ravine.app` (currently protocol `9`). Command names accept either `_` or `-` (`ssh-info` and `ssh_info` are identical).
+
+Every group, action, argument and flag is generated from one table in [`engine/src/command/table.zig`](https://github.com/amontlabs/ravine/blob/main/engine/src/command/table.zig).
 
 ## Discovery flags
 
@@ -15,40 +17,168 @@ ravine --help
 ravine computers --help
 ravine checkpoints fork --help
 
-# Compact JSON command summary for LLM agents
+# JSON description of every grouped command, argument, flag and exit code
 ravine --llms
 
-# Full JSON schema of every group, action, parameter and value rule
+# Full JSON Schema for every action (or scoped to one group/action)
 ravine --schema
+ravine checkpoints --schema
 ```
 
-## Command groups
+## Global flags
 
-| Group | Actions |
+| Flag | What it does |
 | --- | --- |
-| `engine` | `status`, `snapshot`, `follow`, `stop` |
-| `computers` | `setup`, `list`, `get`, `start`, `stop`, `pause`, `resume`, `drop`, `ssh-info` |
-| `network` | `set-mode`, `allow-host`, `revoke-host`, `read-host`, `unread-host`, `list-hosts` |
-| `secrets` | `add`, `list`, `attach`, `detach`, `delete` |
-| `checkpoints` | `create`, `list`, `restore`, `fork`, `diff` |
-| `links` | `list-pending`, `approve`, `deny` |
-| `ports` | `list`, `open`, `close` |
-| `record` | `query`, `head`, `verify`, `opinions` |
-| `receipts` | `list`, `get`, `export` |
+| `--data <path>` | Engine data directory. Defaults to `$RAVINE_DATA`, then `~/Library/Application Support/Ravine` on macOS (`$XDG_DATA_HOME/ravine` or `~/.local/share/ravine` on Linux). |
+| `--json` | Emit one JSON object per line (`"v": 9`; record lines keep `"v": 1`). Errors go to stderr in the same format. |
+| `--server <name>` | Target a registered remote server (`--host` is an alias; `local` targets this Mac). Omit it to target this machine or use dot notation such as `api.devbox`. For `secrets add` (whose own `--host` names where a secret is sent), use `--server` or put `--host` before the action. |
+| `--version` | Print the CLI version and protocol version. |
+| `--help` / `-h` | Show usage text. |
 
-## Common examples
+## Core command groups
 
-```sh
-# Check engine state and list computers
-ravine engine status
-ravine computers list
+### `engine`
 
-# Restrict a computer to a single host and inspect its record
-ravine network set-mode 1 limited
-ravine network allow-host 1 api.anthropic.com
-ravine record query 1
+Inspect the engine, follow live state updates, or stop it.
 
-# Checkpoint and fork into a parallel computer
-ravine checkpoints create 1
-ravine checkpoints fork 1
-```
+| Command | What it does |
+| --- | --- |
+| `ravine engine status` | Show protocol version, history ID, last event, recorder position and computer count. |
+| `ravine engine snapshot` | Print full engine state (computers, secrets, attachments, links, ports, active operations). |
+| `ravine engine follow [--timeout-ms <ms>]` | Print full state, then stream each event until interrupted or timeout. |
+| `ravine engine stop [--force]` | Stop the engine cleanly when no computer is active (`--force` stops it while helpers keep running). |
+
+### `computers`
+
+Create and control isolated computers, copy files in, and print SSH details.
+
+| Command | What it does |
+| --- | --- |
+| `ravine computers setup <name> <open\|limited\|closed> [--recipe <name> \| --import <path> [--to <guest-path>] [--include-ignored] [--include-env] [--https-remotes]]` | Create a new computer (`--recipe` and `--import` cannot be combined). Starts automatically with `--import`; otherwise starts stopped. |
+| `ravine computers list` | List computers. |
+| `ravine computers get <computer>` | Show one computer and its granted Mac service ports. |
+| `ravine computers start <computer>` | Boot a stopped computer. |
+| `ravine computers stop <computer>` | Stop a computer (ends programs running inside). |
+| `ravine computers pause <computer>` | Freeze a running computer in place. |
+| `ravine computers resume <computer>` | Resume a paused computer. |
+| `ravine computers drop <computer>` | Permanently delete a computer and its disk (no bin yet). |
+| `ravine computers ssh-info <computer>` | Print SSH connection details for the computer. |
+| `ravine computers import <computer> <path> [--to <guest-path>] [--include-ignored] [--include-env] [--https-remotes]` | Copy a host file or folder into a running computer once. Nothing stays shared and existing guest files are not overwritten. |
+
+### `network`
+
+Control outbound network access, traffic inspection, rules, held requests and host-service channels.
+
+| Command | What it does |
+| --- | --- |
+| `ravine network set-mode <computer> <open\|limited\|closed>` | Switch outbound network mode. |
+| `ravine network allow-host <computer> <host>` | Allow a host in `limited` mode. |
+| `ravine network revoke-host <computer> <host>` | Remove a host from the allowed list. |
+| `ravine network read-host <computer> <host>` | Inspect encrypted traffic to `<host>` (required for model-call logging and secret swap; does not allow the host in `limited` mode). |
+| `ravine network unread-host <computer> <host>` | Stop inspecting traffic to `<host>`. |
+| `ravine network list-hosts <computer>` | List allowed hosts, read hosts, reached hosts, denied hosts and granted Mac services. |
+| `ravine network add-rule <computer> <id> <allow\|hold\|deny> [host] [--service <port>] [--method <verb>] [--path <prefix>] [--field <key> --equals\|--prefix\|--suffix <val>] [--tool none\|any\|equals\|versioned_prefix] [--tool-kind <name>] [--reason <text>]` | Add a boundary rule (`deny > hold > allow`). `--service` takes a Mac port number (e.g. `11434`); `--path` is a URL path prefix; `--tool` takes a matcher mode (`equals`, `versioned_prefix`, `any` or `none`) paired with `--tool-kind`. |
+| `ravine network remove-rule <computer> <id>` | Remove a rule. |
+| `ravine network ask-unlisted <computer> <on\|off>` | Hold requests to unlisted hosts in `limited` mode instead of denying them immediately. |
+| `ravine network list-asks [computer]` | List open held asks and their revisions. |
+| `ravine network answer-ask <computer> <fingerprint> <line> <allow_once\|allow_and_add\|deny\|always_deny> <revision>` | Answer a held ask. |
+| `ravine network dismiss-ask <computer> <fingerprint> <line>` | Dismiss an ask line. |
+| `ravine network grant-service <computer> <port> --name <label>` | Expose one `127.0.0.1:<port>` service on your Mac (e.g. `ollama`) to a computer under boundary rules. Never inherited by forks. |
+| `ravine network revoke-service <computer> <port>` | Close a granted Mac service channel. |
+| `ravine network list-rules <computer>` | List rules in order and whether unlisted asks are enabled. |
+
+### `secrets`
+
+Store secrets on your host and expose only placeholders inside computers.
+
+| Command | What it does |
+| --- | --- |
+| `ravine secrets add <name> --host <host> [--host <host>...] [--value-stdin \| --value-fd <fd>]` | Add a secret from a hidden prompt, stdin or file descriptor (never a CLI argument). |
+| `ravine secrets list` | List secret names, permitted hosts and attached computers (never values). |
+| `ravine secrets attach <secret_id> <computer> <env_var> [--read] [--allow]` | Attach a secret (by numeric ID from `ravine secrets list`) to a computer as `<env_var>`. Pass `--read` and `--allow` to enable traffic reading and host access for its hosts. |
+| `ravine secrets detach <secret_id> <computer>` | Remove a secret attachment from a computer. |
+| `ravine secrets delete <secret_id>` | Permanently delete a secret. |
+
+### `checkpoints`
+
+Snapshot, restore, compare and fork whole computer disks.
+
+| Command | What it does |
+| --- | --- |
+| `ravine checkpoints create <computer> [--label <text>]` | Take a copy-on-write disk checkpoint. |
+| `ravine checkpoints list <computer>` | List checkpoints oldest first. |
+| `ravine checkpoints restore <computer> <checkpoint>` | Restore the computer's disk to `<checkpoint>`. |
+| `ravine checkpoints fork <computer> <checkpoint> <name>` | Create a new stopped peer computer named `<name>` from `<checkpoint>` (`closed` if its source is `closed`, otherwise `limited` with no allowed hosts, rules, services or secrets; run `ravine computers start <name>` to boot it). |
+| `ravine checkpoints diff <computer> <from> <to>` | List files that differ between two checkpoints (paths, change kinds and sizes). |
+
+### `links`
+
+Approve or deny URLs that a program inside a computer asked to open in your Mac's browser (for example OAuth sign-in).
+
+| Command | What it does |
+| --- | --- |
+| `ravine links list-pending` | List pending browser open requests. |
+| `ravine links approve <link>` | Open the URL in your Mac's browser and bridge its single loopback `redirect_uri` callback if present. |
+| `ravine links deny <link>` | Deny the request. |
+
+### `ports`
+
+Forward guest ports to your Mac and manage pre-granted ports.
+
+| Command | What it does |
+| --- | --- |
+| `ravine ports list [computer]` | Show opened host ports, unverified guest-reported listening ports and pre-granted ports. |
+| `ravine ports open <computer> <guest_port> [kind]` | Open a guest port on your Mac at `http://<port>.c<computer>.localhost:<host_port>`. Pass `0` with preview kind for the isolated preview proxy. |
+| `ravine ports close <port>` | Close an opened port. |
+| `ravine ports grant <computer> <ports>` | Pre-grant guest ports so they open automatically when listened on. |
+| `ravine ports revoke <computer> <ports>` | Revoke pre-granted ports and close any opened by that grant. |
+
+### `record` and `receipts`
+
+Read and verify the outside record, inspect matcher opinions, and export receipts.
+
+| Command | What it does |
+| --- | --- |
+| `ravine record query [computer] [--since <t>] [--until <t>] [--kind <k>] [--is fact\|report\|gap] [--limit <n>] [--after <seq>]` | Print a computer's record (or the engine's own record) as JSON lines. |
+| `ravine record head [computer]` | Show the latest sequence number, hash and timestamp. |
+| `ravine record verify [computer]` | Verify the hash chain across every line (exits `1` if damaged). |
+| `ravine record opinions <computer> [--limit <n>] [--after <seq>]` | Print matcher opinions linking reports to facts (stored apart from the record). |
+| `ravine receipts list <computer> [--since <t>] [--until <t>]` | List checkpoint-to-checkpoint receipts for a computer. |
+| `ravine receipts get [receipt] [--computer <c> --from <ck1> --to <ck2>]` | Show outside facts and gaps between two checkpoints (including across forks). |
+| `ravine receipts export [receipt] [--computer <c> --from <ck1> --to <ck2>] [--format markdown\|jsonl\|bundle] [--include-record] [--include-diffs] [--dest-path <path>]` | Export a receipt. Matches `Ravine.app`'s Copy / Export bytes when given the same options (the app always includes `--include-record` and `--include-diffs`). |
+
+### `extensions` and `panels`
+
+Inspect, install and view declarative extensions and their record panels.
+
+| Command | What it does |
+| --- | --- |
+| `ravine extensions list` | List shipped and imported extensions and where each is installed. |
+| `ravine extensions inspect <id> [--computer <c>]` | Print every host, secret template, rule, decoder, panel and digest an extension brings. |
+| `ravine extensions import <manifest>` | Import a manifest without applying it to any computer. |
+| `ravine extensions install <computer> <id> [--digest <sha256>]` | Without `--digest`, preview grants and print the digest; pass `--digest` to confirm install. |
+| `ravine extensions disable <computer> <id>` | Remove an extension's rules while keeping its hosts. |
+| `ravine extensions enable <computer> <id> [--digest <sha256>]` | Re-enable a disabled extension (confirm with `--digest`). |
+| `ravine extensions remove <id>` | Remove an imported extension. |
+| `ravine panels list [--where traffic\|computer\|overview]` | List extension panels. |
+| `ravine panels show <computer> <extension> <panel>` | Print a folded panel summary/table/list over a computer's record. |
+
+## Standalone commands
+
+These run outside the standard `<group> <action>` table:
+
+- **`ravine ssh-install`:** Adds `Include "<data>/ssh/ravine.conf"` to your `~/.ssh/config` so `ssh <computer>` works directly.
+- **`ravine proxy <computer>`:** Used automatically as SSH `ProxyCommand` by Ravine's generated SSH entries (guards environment variables and forwards over vsock).
+- **`ravine recipe <add|update|list|show|plan|remove|build|stamp>`:** Manage and build plain-text computer recipes (`ravine recipe --help`).
+- **`ravine server <check|setup|update|uninstall|add|list|remove|status|sync-ssh>`** (alias `ravine host`): Manage remote `x86_64` Linux KVM Ravine servers over SSH.
+- **`ravine store <status|grow>`:** Inspect or grow the disk store on a remote Linux server.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Command completed. |
+| `1` | Refused by the engine or validation (`invalid_host`, `invalid_input`, or `record verify` found a damaged line). |
+| `2` | Bad arguments, missing data directory, protocol mismatch or transport error. |
+| `3` | No engine is listening on the data directory's socket. |
+| `4` | `engine follow` stopped mid-write on a slow reader. |

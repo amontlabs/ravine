@@ -12,7 +12,7 @@
         "template": "github-token",
         "env_var": "GITHUB_TOKEN",
         "hosts": ["api.github.com", "github.com"],
-        "places": ["authorization:Bearer", "basic-password"]
+        "places": ["authorization:Bearer", "authorization:token", "basic-password"]
       }
     ]
   },

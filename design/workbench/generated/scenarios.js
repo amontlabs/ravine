@@ -452,6 +452,7 @@ window.RAVINE_SCENARIOS = Object.freeze({
               ],
               "places": [
                 "authorization:Bearer",
+                "authorization:token",
                 "basic-password"
               ],
               "knownPrefix": ""

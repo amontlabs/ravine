@@ -7,7 +7,8 @@ of the features built so far.
 
 | Where | Holds | Read |
 |---|---|---|
-| `plan/` | What Ravine is, what always holds in it, what is still to decide and what gets built | [`plan/README.md`](plan/README.md), then only the part your work touches. `plan` shows what is next, `plan show <id>` the brief for one entry or what is next in one part |
+| `docs/` | Developer- and product-facing guide to what is built today, walkthroughs, screenshots, roadmap and full feature backlog | [`docs/README.md`](docs/README.md), to browse, update or build the docs site |
+| `plan/` | `plan/PRODUCT.md` (the intended product, owned by the owner) plus the engineering contract ledger for agents (settled decisions, checked properties, scenario tests and feature backlog) | [`plan/PRODUCT.md`](plan/PRODUCT.md) for product intent; [`plan/README.md`](plan/README.md) and `plan show <id>` for engineering contracts |
 | `guides/` | How one kind of work is done | the guide your work needs, below |
 | `films/` | Narrated explainers of entries of the plan. Recordings are committed to the repository as files and played on the site | [`films/README.md`](films/README.md), only to make or change a film |
 | `app/` | `Ravine.app`, the Mac app, with the scripts that build it and start it with tracing on | [`app/README.md`](app/README.md), to build, test, trace or drive the Mac app |
@@ -54,7 +55,10 @@ Rules for every agent. Orchestrator: also read .atelier/rules/ORCHESTRATOR.md. W
 8. These rules live in the repository; do not save them to memory.
 
 ## Ravine
-- Nothing is built without a feature the owner took (`"verdict": "take"` in its file). A trial is not built: it is never merged.
+- **Owner-gated work (freeze autopilot):** Start nothing the owner did not explicitly ask for. Do not auto-start taken features, unsolicited performance rewrites, refactors, hardening sweeps, audit campaigns, trials, new docs pages or new research folders. Idle agents are expected when the owner's list is empty.
+- **Product source of truth vs. engineering ledger:** `plan/PRODUCT.md` states the intended product and is owned by the owner (never changed without the owner's explicit approval). `docs/` describes what is actually built today, how to use it and the roadmap. `plan/` JSON files are the engineering contract ledger for agents (settled decisions, checked properties, scenario bindings), not an automatic feature queue. Any change to user-facing behavior, defaults, CLI commands or setup goes through the owner and updates `docs/` in the same branch (and updates `plan/PRODUCT.md` only on the owner's word).
+- **Stop when a product choice is missing:** Pure internal engineering choices may follow settled contracts and `judge`; any choice that changes what the user sees, types, configures, logs into, loses or waits on stops and asks the owner.
+- Nothing is built without the owner's explicit authorization (`"verdict": "take"` in its file AND the owner asking to build it now). A trial is not built: it is never merged.
 - Make a bug visible before fixing it: a test or a trace shows it failing first. No fix from a guess.
 - Separate what you observed from the cause you infer (mark any untested cause unverified), and never call a bug or regression fixed until the failing check or measurement passes after the change.
 - For macOS app UI issues, reproduce in the real built app with `RAVINE_TRACE` via the `gui` role (LCU), never synthetic AppKit harnesses (`guides/interface.md`, `app/README.md`).

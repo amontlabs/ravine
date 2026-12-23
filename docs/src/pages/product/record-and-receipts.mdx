@@ -1,0 +1,113 @@
+---
+title: Record & Receipts
+description: Outside-recorded facts kept separate from unverified guest reports, the four Workspace lenses, Traffic inspection and exported receipts.
+---
+
+# Record & Receipts
+
+When an agent finishes a turn and says *"All tests pass,"* you normally have only its words and a final Git diff. Ravine records disk writes, network calls and boundary actions from outside the virtual machine so you can verify what actually ran.
+
+![Sample data in Ravine.app showing the Computer Workspace outside Record with facts separated from an unverified guest report](/screenshots/workspace.jpg)
+
+## What works today
+
+### Facts, reports, opinions and gaps
+
+Ravine never mixes what it saw itself from outside the computer with what a program inside the computer claimed:
+
+- **Fact:** Observed directly from outside the computer (file writes on the virtual disk, hosts reached, decoded model calls on read hosts, boundary decisions and Ravine control events). Written append-only and hash-chained (`ravine record verify`).
+- **Report (`UNVERIFIED REPORT`):** Sent from inside the computer (for example process launches and listening ports). Always badged unverified because an agent with full access inside the computer can alter or spoof anything inside.
+- **Opinion:** A judgment from the matcher, a classifier or you comparing reports against facts (such as `matched` or `mismatch`). Stored apart from the record; even when matched to a fact, a report stays unverified.
+- **Gap:** Written explicitly whenever Ravine missed data or could not observe a window.
+
+### The four Workspace lenses
+
+Open any computer to inspect its activity through four focused views:
+
+- **Record (`1`):** Full filterable timeline of outside facts and dashed unverified guest reports, with sequence numbers and timestamps.
+- **Diff (`2`):** Files created, modified or deleted between two checkpoints (paths, change kinds and sizes).
+- **Network (`3`):** Hosts reached and refused. Live held asks appear in the strip at the top of the window.
+- **Traffic (`4`):** Decoded model conversations, per-request token counts, provider-run tool calls and extension panels.
+
+![Sample data in Ravine.app showing the Traffic lens and Inspector with decoded model requests and token counts](/screenshots/traffic.jpg)
+
+### Exporting receipts
+
+A **receipt** summarizes everything that happened between two checkpoints (on one computer or across a fork). `Ravine.app` and `ravine receipts export` render the exact same bytes when given the same options (the app's Copy and Export buttons include both the record and diffs).
+
+List checkpoints first (`ravine checkpoints list work`) to get `<before>` and `<after>` (checkpoint numbers are shared across all computers in the engine):
+
+```sh
+ravine receipts export --computer work --from <before> --to <after> --format markdown --include-record --include-diffs
+```
+
+A Markdown receipt separates outside facts from unverified guest reports in a fixed structure (untrusted guest text is escaped as code so it can never forge headings or links):
+
+```markdown
+# Receipt 2
+
+- Format: v3
+- Computer: `work`
+- From checkpoint 1, 2026-12-22T01:05:53.287000000Z
+- To checkpoint 2, 2026-12-22T01:09:14.512000000Z
+
+## Facts
+
+Seen by Ravine from outside the computer.
+
+### Model calls
+...
+### Tool calls
+...
+### File changes
+...
+### Hosts
+
+| Host | Bytes out | Bytes in |
+| --- | --- | --- |
+| `api.anthropic.com` | 1840 | 6420 |
+
+### Gaps in the record
+...
+### Boundary
+...
+### Changes made by Ravine
+...
+
+## Reports (unverified)
+
+What programs inside the computer said about themselves. Ravine has not checked them.
+...
+
+## Diffs
+
+```json
+[...]
+```
+
+## Record
+
+```jsonl
+...
+```
+```
+
+### What Ravine cannot see from outside
+
+Ravine records only what crosses the network boundary or writes to the virtual disk. From outside the computer, it cannot observe:
+
+- Private model reasoning that a provider does not send on the wire
+- Server-side tools executed inside a model provider's infrastructure
+- Encrypted payloads sent to hosts where **Read traffic** is turned off
+- Files read without modifying disk, or temporary in-memory files removed before flushing
+
+## Current limits and gaps
+
+- **File diffs show paths and sizes, not line patches:** Today the Diff lens and exported receipts list changed file paths, change kinds and byte sizes. Line-by-line patch diffs are proposed on the [roadmap](/roadmap).
+- **No conversation prompt/reasoning view yet:** Model calls currently record models, token counts, stop reasons and tool calls; full conversation text capture is queued in the [backlog](/backlog).
+- **Receipts are local and unsigned today:** Off-machine anchoring, cryptographic signatures and a standalone offline verifier for PR reviews are staged later in the [backlog](/backlog).
+
+## What comes next
+
+- Line-level file content diffs inside the Diff lens and exported receipts.
+- Signed portable receipts with a standalone offline verifier so teammates can check work without installing Ravine.

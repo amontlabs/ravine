@@ -272,6 +272,11 @@ enum DesignCopy {
         static let deleteSecret = "This cannot be undone."
     }
 
+    enum Fork {
+        static let limited = "The fork starts in limited mode with no hosts, rules, services or secrets."
+        static let closed = "The fork starts in closed mode with no hosts, rules, services or secrets."
+    }
+
     enum Progress {
         static let setUp = "Setting up computer"
         static let start = "Starting"

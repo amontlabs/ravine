@@ -1,68 +1,86 @@
 ---
-title: Getting Started
-description: Build the Zig engine, run deterministic simulators, and launch Ravine.app from source.
+title: Building From Source
+description: Build the Zig engine, stage the Linux VM runtime, run tests and fault simulators, and bundle Ravine.app on Apple Silicon.
 ---
 
-# Getting Started
+# Building From Source
 
-Ravine currently runs from source on Apple Silicon Macs. This page shows how to build the Zig engine and CLI, run the test suites and fault simulators, and launch `Ravine.app`.
+:::tip[Just want to try Ravine?]
+If `Ravine.app` is already built on your Mac, skip straight to [Try It Now](/try-it-now) for the step-by-step walkthrough of running a coding agent in an isolated Linux computer.
+:::
+
+Ravine currently builds and runs on **macOS on Apple Silicon** (with `x86_64` Linux KVM server support in the same repository).
 
 ## Prerequisites
 
-- **macOS on Apple Silicon** for `Ravine.app` and Linux guest VMs
+- **macOS 15 or later on Apple Silicon** for `Ravine.app` and Linux guest VMs
 - **Zig `0.17.1`** for `engine/`
 - **Xcode / Swift toolchain** for `app/`
 - **Node.js `26`** for repository tooling, the website and these docs
 
-For preparing the arm64 Linux 6.12 kernel, patched `libkrun`, `gvproxy` and Ubuntu base image required to boot real Linux computers, follow `vm/README.md` in the [amontlabs/ravine](https://github.com/amontlabs/ravine/blob/main/vm/README.md) repository.
+## 1. Stage the Linux VM runtime
 
-## Build the engine and CLI
-
-Clone the repository and build `ravine-engine`, `ravine-helper`, the `ravine` CLI and the C client library:
+Real Linux computers require three pinned host-side runtime files (`Image` arm64 Linux 6.12 kernel, patched `libkrun.dylib` and `gvproxy`) staged into `app/.vm-out/`:
 
 ```sh
-git clone https://github.com/amontlabs/ravine.git
-cd ravine
+vm/stage.sh
+```
 
+To build all three components from their pinned upstream sources and patch stacks locally instead of downloading the prebuilt runtime archive:
+
+```sh
+vm/stage.sh --from-source
+```
+
+See [`vm/README.md`](https://github.com/amontlabs/ravine/blob/main/vm/README.md) for details. On the first Linux computer creation, `ravine-engine` automatically downloads the pinned Ubuntu 26.04 LTS arm64 cloud image, verifies its SHA-256 and prepares `<data>/base/disk.raw` offline.
+
+## 2. Build the Zig engine and CLI
+
+```sh
 (cd engine && zig build)
 ```
 
-Built binaries are written under `engine/zig-out/bin/`:
+This writes three binaries to `engine/zig-out/bin/`:
 
-- `ravine-engine` — single-threaded Zig daemon that owns the state machine, recorder and protocol
-- `ravine-helper` — per-computer host process that owns one VM, its userspace network stack and its attached secrets
-- `ravine` — command-line client for humans, scripts and agents
+- `ravine-engine`: Single-threaded Zig daemon owning the state machine, recorder and protocol.
+- `ravine-helper`: Per-computer host process owning one VM, its userspace network stack (`gvproxy`), virtual disk tap and attached secrets.
+- `ravine`: Command-line client for humans, scripts and agents.
 
-## Run tests and fault simulators
+## 3. Build `Ravine.app`
+
+Build an ad-hoc signed debug bundle at `app/.build/Ravine.app` (this also builds `libravine_client.a` and embeds `ravine-engine`, `ravine-helper`, `ravine` and the staged `app/.vm-out/` runtime files). To also embed the Linux server installer files used for installing and auto-updating remote `x86_64` Linux servers from the app, run `app/Scripts/stage-linux-server.sh` first:
 
 ```sh
-# Unit and boundary test suites
+app/Scripts/bundle-app.sh debug
+```
+
+Open it directly to use the real engine against your Mac's default data directory (`~/Library/Application Support/Ravine`):
+
+```sh
+open app/.build/Ravine.app
+```
+
+When `Ravine.app` opens and no engine is listening yet, it automatically starts its bundled `ravine-engine` with `--driver helper` so running computers outlive the app window.
+
+## 4. Run tests, simulators and traced UI checks
+
+```sh
+# Engine unit and boundary test suites
 (cd engine && zig build test)
 
 # Deterministic fault simulators (crashes, OOM, full disks, dropped facts, lying reports)
 (cd engine && zig build sims)
+
+# Swift client and app tests (needs libravine_client.a and ravine-e2e-engine)
+app/Scripts/build-engine-lib.sh
+(cd engine && zig build e2e-engine --prefix ../app/.zig-out)
+(cd app && swift test)
 ```
 
-## Build and launch Ravine.app
-
-You can launch `Ravine.app` against a mock engine to inspect the interface without VM artifacts, or against the real engine once `vm/` artifacts are prepared:
+To launch `Ravine.app` in an isolated `/private/tmp` data folder with full UI tracing (`RAVINE_TRACE=full`) against the mock engine without touching your real computers:
 
 ```sh
-# Build the debug app bundle
-app/Scripts/bundle-app.sh debug
-
-# Launch with full tracing enabled against the mock engine
 app/Scripts/launch-traced.sh --build --engine mock --trace full
 ```
 
-## Inspect the CLI
-
-Every `ravine` group and action comes from one table in `engine/src/command/table.zig`, so `--help`, `--llms` and `--schema` always match the protocol:
-
-```sh
-./engine/zig-out/bin/ravine --help
-./engine/zig-out/bin/ravine --llms
-./engine/zig-out/bin/ravine --schema
-```
-
-See the [CLI reference](/reference/cli) for the full list of command groups.
+See [`app/README.md`](https://github.com/amontlabs/ravine/blob/main/app/README.md) for Developer ID signing, notarization, tracing categories and LCU UI automation.

@@ -43,7 +43,7 @@ comptime {
 
 /// Where a secret's placeholder is swapped for its value: the places the providers' own
 /// programs put a key.
-pub const secret_places = [_][]const u8{ "authorization:Bearer", "header:x-api-key", "header:x-goog-api-key", "header:api-key", "basic-password", "query:key" };
+pub const secret_places = [_][]const u8{ "authorization:Bearer", "authorization:token", "header:x-api-key", "header:x-goog-api-key", "header:api-key", "basic-password", "query:key" };
 
 /// The vsock port the guest reads the boundary's authority from, on the Mac.
 pub const ca_port: u32 = 2203;
@@ -856,6 +856,7 @@ test "a configuration holds the policy, its read hosts, subscriptions and each s
     try testing.expectEqualStrings("00000000000000aa", cfg.secrets[0].computer);
     try testing.expectEqual(secret_places.len, cfg.secrets[0].places.len);
     try testing.expectEqualStrings("Bearer", cfg.secrets[0].places[0].authorization);
+    try testing.expectEqualStrings("token", cfg.secrets[0].places[1].authorization);
     // The secret's host is not read: attaching a secret never turns reading on.
     try testing.expect(cfg.isRead("github.com"));
     try testing.expect(!cfg.isRead("api.anthropic.com"));
@@ -1073,5 +1074,59 @@ test "tool rules a lease carries decide a limited computer's model calls: Anthro
             try testing.expectEqual(@as(usize, 0), got.host.len);
             try testing.expect(std.mem.startsWith(u8, got.program, case.status));
         }
+    }
+}
+
+test "a secret configured by managed_net swaps Authorization: token on its host and nowhere else" {
+    var p: lease.Policy = .{ .epoch = 1, .mode = .limited };
+    try p.hosts.add("api.github.com");
+    try p.hosts.add("other.example.com");
+    try p.read_hosts.add("api.github.com");
+    try p.read_hosts.add("other.example.com");
+    const secret_hosts = [_][]const u8{ "api.github.com", "github.com" };
+    const placeholder = "ravine-secret-0000000000000007";
+    const real_value = "ghp_realTokenForGhPrCreate00001";
+    const secrets = [_]Secret{.{
+        .id = 7,
+        .name = "github-token",
+        .placeholder = placeholder,
+        .value = real_value,
+        .hosts = &secret_hosts,
+    }};
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    var rb: [8192]u8 = undefined;
+
+    // `gh pr create` sends `Authorization: token <token>` to api.github.com; the header swaps
+    // while a placeholder in the body stays untouched.
+    const body = "{\"query\":\"" ++ placeholder ++ "\"}";
+    const gh_req = std.fmt.comptimePrint(
+        "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token " ++ placeholder ++ "\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n",
+        .{body.len},
+    ) ++ body;
+    {
+        const cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &p, &secrets, &.{});
+        const got = try relay.testing_probe.once(cfg, null, "api.github.com", gh_req, &hb, &pb, &rb);
+        try testing.expect(std.mem.find(u8, got.host, "Authorization: token " ++ real_value ++ "\r\n") != null);
+        try testing.expect(std.mem.endsWith(u8, got.host, body));
+        try testing.expect(std.mem.find(u8, got.host, real_value) == std.mem.findLast(u8, got.host, real_value));
+    }
+
+    // Another allowed host does not receive the real value.
+    const other_host_req = "GET /check HTTP/1.1\r\nHost: other.example.com\r\nAuthorization: token " ++ placeholder ++ "\r\n\r\n";
+    {
+        const cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &p, &secrets, &.{});
+        const got = try relay.testing_probe.once(cfg, null, "other.example.com", other_host_req, &hb, &pb, &rb);
+        try testing.expect(std.mem.find(u8, got.host, real_value) == null);
+        try testing.expect(std.mem.find(u8, got.host, "Authorization: token " ++ placeholder ++ "\r\n") != null);
+    }
+
+    // An undeclared Authorization scheme on api.github.com does not swap either.
+    const digest_req = "GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Digest " ++ placeholder ++ "\r\n\r\n";
+    {
+        const cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &p, &secrets, &.{});
+        const got = try relay.testing_probe.once(cfg, null, "api.github.com", digest_req, &hb, &pb, &rb);
+        try testing.expect(std.mem.find(u8, got.host, real_value) == null);
+        try testing.expect(std.mem.find(u8, got.host, "Authorization: Digest " ++ placeholder ++ "\r\n") != null);
     }
 }

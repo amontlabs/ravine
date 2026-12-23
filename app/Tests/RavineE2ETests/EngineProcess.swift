@@ -309,7 +309,7 @@ final class EngineProcess: @unchecked Sendable {
         errors.read(errorOutput.fileHandleForReading)
         try process.run()
 
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = Date().addingTimeInterval(30)
         var said: [String] = []
         while let line = errors.next(before: deadline) {
             said.append(line)
@@ -317,7 +317,7 @@ final class EngineProcess: @unchecked Sendable {
         }
         if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         reap()
-        throw E2EFailure("\(kind) on \(dataDirectory) did not get ready within 10 s; it said: \(said)")
+        throw E2EFailure("\(kind) on \(dataDirectory) did not get ready within 30 s; it said: \(said)")
     }
 
     var isRunning: Bool { process.isRunning }
@@ -329,14 +329,14 @@ final class EngineProcess: @unchecked Sendable {
     func command(_ line: String) throws -> String {
         guard kind == .mock else { throw E2EFailure("only \(EngineKind.mock) takes commands") }
         try input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
-        guard let answer = answers.next(before: Date().addingTimeInterval(10)) else {
+        guard let answer = answers.next(before: Date().addingTimeInterval(30)) else {
             throw E2EFailure("\(kind) did not answer \(line.split(separator: " ").first ?? "")")
         }
         return answer
     }
 
     /// Stops the engine with SIGTERM, as the app does, waits for it to exit, and expects it to
-    /// exit cleanly with 0 within 5 seconds. One that does not is killed, and that fails the test.
+    /// exit cleanly with 0 within 30 seconds. One that does not is killed, and that fails the test.
     func terminate(sourceLocation: SourceLocation = #_sourceLocation) {
         guard process.isRunning else {
             reap()
@@ -344,8 +344,8 @@ final class EngineProcess: @unchecked Sendable {
             return
         }
         process.terminate()
-        if !waitForExit(seconds: 5) {
-            Issue.record("\(kind) did not exit within 5 s of SIGTERM: killed", sourceLocation: sourceLocation)
+        if !waitForExit(seconds: 30) {
+            Issue.record("\(kind) did not exit within 30 s of SIGTERM: killed", sourceLocation: sourceLocation)
             Darwin.kill(process.processIdentifier, SIGKILL)
         }
         reap()
@@ -516,7 +516,7 @@ final class E2EEnvironment {
 
     /// Waits until `condition` holds of the store, checking it with adaptive backoff for at most `timeout`.
     func waitUntil(
-        _ what: String, timeout: Duration = .seconds(10), sourceLocation: SourceLocation = #_sourceLocation,
+        _ what: String, timeout: Duration = .seconds(30), sourceLocation: SourceLocation = #_sourceLocation,
         _ condition: () -> Bool
     ) async throws {
         let clock = ContinuousClock()

@@ -1,0 +1,47 @@
+---
+title: Extensions
+description: Shipped declarative extensions and panels built today, and isolated VM extensions planned next.
+---
+
+# Extensions
+
+Ravine keeps its core focused on computers, the outside record, boundary rules, secrets and checkpoints. Provider presets, traffic decoders, record panels and higher-level checks live outside core as inspectable **extensions**.
+
+![Sample data in Ravine.app showing the Extensions sheet with 7 shipped declarative extensions, grant breakdown and readable files](/screenshots/extensions.jpg)
+
+## What works today: Declarative extensions
+
+Declarative extensions run zero code (shown with the `MAKES NO COMPUTER` badge in `Ravine.app`). They are plain readable packages containing:
+
+- **Host presets:** Hosts to allow and hosts whose traffic Ravine should read.
+- **Secret templates:** Standard environment variable names and key formats for that provider.
+- **Boundary rules:** Ready-made rules (for example, the shipped **Anthropic** extension allows `web_search_*` and holds `web_fetch_*` for your confirmation).
+- **Reading maps:** Descriptions that let Ravine read a provider's API calls into structured Traffic facts.
+- **Record panels:** Summaries, tables and lists folded from the outside record and shown identically in `Ravine.app` and `ravine panels show`.
+
+### Seven shipped extensions
+
+Ravine ships seven declarative extensions out of the box: **Anthropic**, **GitHub**, **Google Gemini**, **Local Model**, **npm**, **PyPI** and **OpenAI**.
+
+### Inspect before installing
+
+Open **All extensions** from the bottom of the Boundary dock (or use `ravine extensions`):
+
+- Importing a third-party manifest stores it without changing any computer.
+- Before installing on a computer, Ravine shows every host, rule, secret template, reading map and panel the extension brings, plus the exact files inside it.
+- Installing from the CLI requires confirming the manifest's digest (`ravine extensions install work anthropic --digest <digest>`).
+- Disabling an extension removes its rules immediately while leaving its hosts in place until you remove them.
+
+## Current limits and gaps
+
+- **No executable extensions yet:** Today extensions are purely declarative (presets, rules, reading maps and panels). Running custom audit code, spend budgets or prompt-injection classifiers as isolated extensions is not built yet.
+- **No past-record replay or offline check forks yet:** You cannot yet trial a candidate extension on last week's local record or trigger a disposable offline fork check automatically.
+
+## What comes next
+
+Once the daily solo MVP loop is solid (see [Roadmap](/roadmap)), executable extensions build directly on this manifest format:
+
+1. **Own isolated computer:** Any extension with code runs inside its own isolated virtual machine declared by a recipe, with every trigger, rule, tool and network path shown before install.
+2. **Never widens access beyond what you confirmed:** Rules trigger on outside facts, while precautions triggered by unverified reports or classifier opinions can only protect (hold a request, take a checkpoint, pause a computer or alert you). Because an extension can never widen access beyond what you confirmed at install or erase state, you can inspect and run someone else's extension without trusting it.
+3. **Past-record replay and offline check forks:** Replay a new extension against your past local record first, and run automated checks in disposable network-closed forks with zero attached secrets.
+4. **Starter extensions:** Spend and rate budgets, claim-vs-reality audits, prompt-injection guards, package-age checks and offline deploy checks.

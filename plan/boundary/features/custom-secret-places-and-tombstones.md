@@ -10,3 +10,7 @@ The options:
 - Keep one fixed list of swap places forever and never expose tombstone cleanup. It costs services that need cookie or path-segment credentials and leaves deleted secret digests in the Keychain indefinitely.
 
 Recommended: build it after MVP so MVP ships with the clean fixed standard swap places without promising unbuilt per-secret places or tombstone controls.
+
+## Update (23 December 2026)
+
+On polarzero's word, `authorization:token` was added to the fixed MVP swap places (`managed_net.zig`) and the shipped `github` extension template so a host-held `GITHUB_TOKEN` also works with `gh pr create`. Per-secret declared places (custom headers, cookies, path segments, narrowing a secret to specific places) and revocation tombstone erasure remain in this feature.

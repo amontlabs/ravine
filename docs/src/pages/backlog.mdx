@@ -1,0 +1,266 @@
+---
+title: Full Feature Backlog
+description: Complete list of every built, queued and undecided feature tracked in Ravine.
+---
+
+# Full Feature Backlog
+
+This page lists every feature currently tracked in [`plan/`](https://github.com/amontlabs/ravine/tree/main/plan), grouped by product area so you can review the whole scope in one place without opening individual JSON files.
+
+For the high-level MVP focus and current daily-use gaps, see the [Roadmap](/roadmap).
+
+## Totals
+
+| Status | Count | Meaning |
+| --- | ---: | --- |
+| **Built** | 34 | Implemented on `main` and verified against its contract checks. |
+| **Taken** | 8 | Approved by the founder; queued or paused until the daily MVP loop is smooth. |
+| **To decide** | 131 | Proposed in the backlog; no decision yet (`plan take` or `plan drop` by ID). |
+| **Total** | 173 | Every feature currently in `plan/`. |
+
+Each row includes its `id` so you can approve, drop or reprioritize any entry by name.
+
+## Computers
+
+Virtual machines on your Mac and remote Linux servers, lifecycle, memory and host isolation. See [Computers](/product/computers). (**6 built**, **0 taken**, **13 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| Linux computers on your Mac | Ravine creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Ravine builds and the computer cannot replace. | MVP | **Built** | `computers-linux-main-on-a-mac` |
+| A Linux server as host | Run Linux computers on your own x86_64 Linux server with KVM, block-sharing forks, local authentication and host-local encrypted secrets (with disclosure that server root can read them). | Later | **Built** | `linux-server-host` |
+| A computer reached from several devices | You reach a computer from several devices while it runs on one of them, over SSH on your private network, keeping your Mac's SSH private key local and preserving local SSH guard checks before hopping to the host. | Later | **Built** | `main-on-several-devices` |
+| Several personal hosts in one app and command | You register one or more personal remote Ravine hosts (such as a Linux server or an always-on Mac) reached over SSH on your own private network beside your local Mac, with zero Kubernetes or cloud control plane. | Later | **Built** | `multi-host-fleet` |
+| A Linux server set up from Add server | Add server checks a remote Linux server over SSH for KVM, storage and installed Ravine version, then installs and registers it. | Later | **Built** | `server-set-up-from-add-server` |
+| A server updated in place, and uninstalled from the app | Connecting from a newer Mac updates an older server in place without stopping running computers: the new engine adopts running helpers through backward-compatible lease reading and migrates stored state formats. | Later | **Built** | `server-updated-and-uninstalled` |
+| A desktop in Linux computers | A desktop in Linux computers. | After MVP | To decide | `linux-desktop` |
+| Stopping and pausing computers | Stopping a computer ends every process started in it, detached ones included, and so does dropping it. | After MVP | To decide | `computers-stopped-and-paused` |
+| macOS computers on your Mac | Ravine runs peer macOS computers on your Mac where your agents work across one or more repositories. | After MVP | To decide | `computers-main-on-a-mac` |
+| Agents that keep working while you are away | An agent you start in a computer goes on when you close the terminal and while the Mac would otherwise sleep, from the time you leave to the time you come back. | After MVP | To decide | `agents-keep-working-while-away` |
+| Agents on the screen of a macOS computer | An agent can drive the screen of a macOS computer. Windows and apps it opens stay inside the computer, and never take the focus or the screen of your Mac unless you open them. | After MVP | To decide | `computers-macos-screen` |
+| A computer that stops by itself | When a computer stops by itself, the engine starts it again and alerts you. After a few failures in a row, it stops trying and alerts you. | After MVP | To decide | `computers-restarted-after-dying` |
+| Memory given back when idle | A computer that is idle gives memory back to your Mac, and how much it gives back is measured. | After MVP | To decide | `computers-memory-when-idle` |
+| Linux and macOS peer computers together | Beside a macOS computer, Ravine makes a Linux computer from a recipe, never as a copy of the macOS disk, and code moves between them as a commit. | After MVP | To decide | `computers-linux-beside-main` |
+| When memory or disk runs low | When your Mac or a computer runs low on memory or disk, what Ravine does is a rule, because the meters are facts. When memory runs low, Ravine pauses and alerts you. | After MVP | To decide | `computers-low-memory-or-disk` |
+| Helpers confined on a Linux server | On a Linux server, each computer's helper runs under a Unix account of its own that owns nothing else. | Later | To decide | `helper-confined-on-a-linux-server` |
+| Moving a computer between hosts | Moving a computer to another machine. | Later | To decide | `moving-main` |
+| Teams | Shared computers, several people watching. | Later | To decide | `teams` |
+| Stopping one run | You stop one run from the app, the command line or any other client. Ravine ends the agent program and every process descended from it, and the rest of the computer keeps running. | Later | To decide | `stopping-a-run` |
+
+## Agent Programs & Daily Setup
+
+Connecting coding agents, editors, sign-ins and moving into a computer. See [Computers](/product/computers). (**2 built**, **0 taken**, **11 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| Every computer reached by name | Every computer is reachable by name over SSH (`ssh <computer>`) so unmodified coding agents and editors connect directly with full access inside. | MVP | **Built** | `agent-programs-reach-every-computer` |
+| A sign-in started in a computer | When an agent program or an MCP server in a computer starts a sign-in, the page opens in the browser on your Mac, with your yes. | MVP | **Built** | `sign-in-from-a-computer` |
+| Your agent programs in a computer | Any agent program runs in a computer unmodified, including one Ravine does not offer to install. Ravine works with a program only through its documented surfaces, and disguises nothing. | After MVP | To decide | `agent-programs-run-unmodified` |
+| Logins kept out of copies | A login to an agent program does not end up in a fork or a shared computer by accident. A subscription login works through the vendor's own sign-in inside each computer. | After MVP | To decide | `agent-programs-logins-kept-out-of-copies` |
+| The first run | Ravine needs no account, no sign-up and no key, and the first run asks how your first computer's network starts, then proposes the rules your agent programs need where that does not already let them through, switched on with your yes. | After MVP | To decide | `agent-programs-first-run` |
+| Moving in from your Mac | The first run reads what is on your Mac (agent programs, their settings, skills and chosen directories or repositories) and offers to bring each inside as a one-time copy. | After MVP | To decide | `agent-programs-moving-in` |
+| The conversation carried into a fork | A fork is a copy of the whole computer, so it carries the agent's conversation with it. The agent program takes the conversation up again in the fork. | After MVP | To decide | `agent-programs-conversation-in-a-fork` |
+| Leaving Ravine | When you leave Ravine, you take each computer as a standard disk image, each recipe and rule as text, and the record as the lines of JSON that the `ravine` command prints. | After MVP | To decide | `agent-programs-leaving-ravine` |
+| From a run to its conversation | From a run in Ravine's window, one action opens a terminal in the right computer, in the right conversation. | After MVP | To decide | `agent-programs-terminal-from-a-run` |
+| Accounts per computer | Each computer with accounts of its own. | Later | To decide | `accounts-per-computer` |
+| Tern as a client of Ravine | Tern is a first-class client of Ravine, preferably installed as a Tern plugin rather than a fork. | Later | To decide | `tern-integration` |
+| T3 Code as a client of Ravine | T3 Code is a first-class client of Ravine. | Later | To decide | `t3-code-integration` |
+| Agent programs updated in every computer | One action updates the agent programs in every computer, with each vendor's own updater. Ravine takes a checkpoint of each computer first. | Later | To decide | `agent-programs-updated-everywhere` |
+
+## Boundary, Ports, Imports & Secrets
+
+Network access, host-to-computer channels, file imports, ports, Mac services and off-computer secrets. See [Code, Ports & Preview](/product/code-and-ports). (**9 built**, **1 taken**, **12 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| A computer's network: open, limited or closed | Each computer's network is open, limited to a list of hosts, or closed, and you open or close it in one step. | MVP | **Built** | `open-limited-or-closed` |
+| Secrets the computer cannot read | You enter a secret in Ravine's own prompt, outside any chat, and the computer gets only its name and a fixed-width placeholder. | MVP | **Built** | `secrets-held-outside` |
+| Explicit hosts and traffic reading | Allow-listing a host and reading its encrypted traffic are explicit per-host controls rather than hardcoded model-provider defaults. | After MVP | **Built** | `explicit-hosts-and-reading` |
+| Refusals | When Ravine refuses a request, what comes back to the computer says so in protocol-appropriate terms: denied, or held and not answered. | After MVP | **Built** | `refusals-that-say-so` |
+| Held requests and asks | When a rule holds a request, only that request waits, and the computer keeps running. | After MVP | **Built** | `held-requests-and-asks` |
+| Limited mode: ask on unlisted hosts | In limited mode, you can switch unlisted hosts between immediate refusal (best when away) and holding for your answer. | After MVP | **Built** | `limited-ask-unlisted-hosts` |
+| Ports of a computer reached from your Mac | Ravine detects listening TCP ports inside each computer (including guest loopback listeners on 127.0.0.1 and ::1) and lists them in the app and the command line so you can open any port to your Mac in one click, or pre-grant chosen ports on a computer upfront. | After MVP | **Built** | `ports-reached-from-your-mac` |
+| Files imported from your Mac | You bring a file or a folder from your Mac into a computer when creating it or later, whenever you ask. It is copied in once, and nothing stays shared. | After MVP | **Built** | `files-imported-from-your-mac` |
+| A channel to a named service on your Mac | You grant a computer or an extension a channel to one named loopback port on your Mac, off by default and never inherited by a fork without a fresh grant. | After MVP | **Built** | `host-service-channel` |
+| Secrets from a host command and declarative store presets | A secret in a computer can be resolved on the host by a command you set (`--command`, plus optional JSON key extraction using core's JSON grammar), with zero vendor secret-store SDKs in core. | After MVP | **Taken** | `secrets-from-a-store` |
+| The ways out of a computer | For each computer, Ravine lists its channels, such as the network, ports, files, secrets, the screen, the clipboard and the way in from your Mac, and what each lets through in which direction. | After MVP | To decide | `ways-out-shown` |
+| Limits on a secret | A secret can be limited to reading, so that it is sent only with requests that read, as `secret-limits` says, and to named places on its hosts, such as repositories. It can have an end time. | After MVP | To decide | `limits-on-a-secret` |
+| Per-secret declared swap places and revocation tombstones | Each secret can declare the exact HTTP request places where the boundary may swap its real value (specific headers, cookies, query keys, or path segments), rather than using one shared default set. | After MVP | To decide | `custom-secret-places-and-tombstones` |
+| Files sent between computers | An agent sends a file from its computer to another computer with a tool of Ravine. | After MVP | To decide | `files-between-computers` |
+| Asking each time a secret or host is used | A rule can ask you each time a named secret or a named destination is used. Without such a rule, or a precaution that holds tool calls, work inside a computer never prompts you per command. | After MVP | To decide | `asking-each-use` |
+| A fork run with its network closed | A fork can run with its network closed, for a check or a benchmark. | After MVP | To decide | `fork-run-closed` |
+| A minimum age for packages | A rule can deny a package younger than an age you set. It is enforced at the boundary, because agents get around the same rule set inside a tool, for example by fetching the package by hand. | After MVP | To decide | `minimum-package-age` |
+| Hosts reached and denied, in the record | A host a computer reaches for the first time raises an alert. When a connection is denied, the record keeps the host and the time as facts and the process as a report. | After MVP | To decide | `hosts-reached-and-denied` |
+| Named host groups and shared-CDN disclosure | In limited network mode you can allow curated host groups (such as GitHub, npm, or PyPI) in one step instead of listing each host individually. | After MVP | To decide | `named-host-groups-and-cdn-disclosure` |
+| What agents on your Mac can reach today | An account, before installing, of what agents on your Mac can reach today. | Later | To decide | `reach-on-your-mac-today` |
+| A secret an agent asks for | An agent asks for a secret by name while it works, with the `ravine` command. You type the value in Ravine's own prompt, and the agent gets a placeholder. | Later | To decide | `secret-asked-mid-task` |
+| A macOS screen reached from a Linux computer | You grant a Linux computer a channel to the screen of a macOS computer, or to the iOS simulator that runs in it. An agent that works in the Linux computer then drives it. | Later | To decide | `macos-screen-from-a-linux-computer` |
+
+## Checkpoints, Restore & Forks
+
+Whole-disk snapshots, rewinding, branching forks, diffs and the bin. See [Checkpoints, Restore & Forks](/product/checkpoints-and-forks). (**3 built**, **0 taken**, **15 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| Checkpoints taken on their own | Ravine takes checkpoints when you ask and automatically before a restore (`before_restore`). The drop checkpoint is currently deleted along with the computer (until the bin is built). | MVP | **Built** | `checkpoints-taken-on-their-own` |
+| Restore | You put a computer back to one of its checkpoints, and Ravine first saves where you were (`before_restore`). | MVP | **Built** | `restore-to-a-checkpoint` |
+| Forks | You fork a computer, or one of its checkpoints, into a copy-on-write clone that lives its own life while the computer it came from loses nothing. | MVP | **Built** | `forking-a-computer` |
+| Periodic automatic checkpoints | While a computer runs, Ravine takes checkpoints on a time interval in addition to manual checkpoints and checkpoints taken before restore or drop. | After MVP | To decide | `periodic-auto-checkpoints` |
+| Old checkpoints thinned | Old automatic checkpoints are thinned by a rule on their age and the disk space they take, and removing them frees that space. An opinion never decides what a checkpoint keeps. | After MVP | To decide | `thinning-old-checkpoints` |
+| Preserving rotating logins across restore | When you restore a computer to an earlier checkpoint, Ravine preserves the computer's current known rotating agent-program login files safely from outside without following guest symlinks, so restoring past an OAuth refresh rotation does not sign out the active computer. | After MVP | To decide | `restore-preserves-rotating-logins` |
+| One path from a checkpoint | You read a file or a folder as it was in a checkpoint, and put it back into the running computer. Ravine takes a checkpoint of now first, and the record says what was put back. | After MVP | To decide | `a-path-from-a-checkpoint` |
+| Byte and line file content diffs between checkpoints | Inspect and export line-level file content patches (and binary byte summaries) between two checkpoints or inside a receipt, in addition to the path, kind, and size metadata diff that MVP provides. | After MVP | To decide | `file-content-diffs` |
+| Drop and the bin | You drop a fork or a fresh computer, and it waits in the bin. You can bring it back until its time in the bin ends. After that, nothing of it remains except its record. | After MVP | To decide | `dropping-into-the-bin` |
+| Checkpoints at each turn | When Ravine can read a computer's model traffic, each turn of an agent is a moment for a checkpoint. | After MVP | To decide | `checkpoint-moments-from-turns` |
+| Putting back one run's work | In a computer shared by several agents, Ravine lists what one run changed, as its opinion. The paths nobody touched since go back in one step, and the others are shown to you. | After MVP | To decide | `putting-back-one-run` |
+| What is only here | Ravine lists what is only here on a computer: what nothing would bring back if it vanished, neither a pull nor a rebuild, and anything it cannot place. | After MVP | To decide | `only-here-list` |
+| What a drop would lose | Before a fork is dropped, Ravine shows what is only in it, and you bring chosen files back to its parent or push its commits through Git. | After MVP | To decide | `before-dropping-a-fork` |
+| Purge | Ravine offers two separate groups to purge, biggest first, and deletes nothing without your confirmation: first, what a rebuild would bring back, such as dependencies, build output and package caches; second, idle paths with no live run that Ravine's opinion marks as what a pull brings back, shown explicitly as an opinion and offered only when boundary push facts agree and nothing under the path is marked only here. | After MVP | To decide | `purge-of-rebuildable-files` |
+| A fork replaces its source computer | A fork can end by replacing the computer it was forked from. | After MVP | To decide | `fork-replacing-main` |
+| Checkpoints with memory | Checkpoints that keep running programs. | Later | To decide | `checkpoints-with-memory` |
+| Forks on a cloud machine | Forks on a cloud machine. | Later | To decide | `forks-on-a-cloud-machine` |
+| Hand over a computer | To hand someone the exact state of a computer. | Later | To decide | `hand-over-a-computer` |
+
+## Outside Record & Model Traffic
+
+Hash-chained outside facts, unverified guest reports, model traffic capture and verification. See [Record & Receipts](/product/record-and-receipts). (**6 built**, **1 taken**, **10 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| The record of a computer | Ravine writes down what happens to a computer, outside it. What Ravine saw is a fact, and what a program inside told it is a report. | MVP | **Built** | `record-of-a-computer` |
+| File changes in the record | Files created, changed, renamed or deleted on a computer's disk appear in the record as outside facts without waiting for a checkpoint, with explicit gaps if any write is missed. | MVP | **Built** | `file-changes-in-the-record` |
+| Processes and live inside reports in the record | Processes run inside a Linux computer (command, parent, exit status and touched files/sockets) are recorded as unverified reports so Ravine can pair context with outside facts. | MVP | **Built** | `processes-in-the-record` |
+| Reports matched to facts | Ravine compares guest reports against outside facts and stores a separate opinion (`matched` or `mismatch`) apart from the record. | MVP | **Built** | `reports-matched-to-facts` |
+| Model traffic read at the boundary | Ravine reads the traffic between an agent program and its model provider at the boundary, whether the program signs in with a subscription or an API key. | MVP | **Built** | `model-traffic-read` |
+| Model calls in the record | Each model call is in the record with wire transmission, timing, answering model, effort and speed, token counts with cache reads and writes, provider plan-limit headers, and tool calls in the provider's reply recorded as facts, while the program's request account (turn counts, tool-result ids and sizes, and conversation tags) is kept apart as unverified reports, grouped into turns and conversations. | MVP | **Built** | `model-calls-in-the-record` |
+| Conversation text and provider-sent reasoning in the record | The recorder retains the text of read model requests and replies once on your Mac by keyed hash, storing each request's system instructions and tool definitions by hash alongside incremental messages so mid-session instruction changes show clearly between turns. | After MVP | **Taken** | `conversation-text-and-reasoning` |
+| An agent program's own account, checked | As an option, Ravine collects an agent program's own account of its model requests beside what the boundary saw. | After MVP | To decide | `program-account-checked` |
+| What each run wrote | A computer's file changes are shared out among its runs. What no run is shown to have written is listed as unattributed. | After MVP | To decide | `what-each-run-wrote` |
+| Gaps in the record | When a source lost facts or reports, the record says so with a gap, and what Ravine shows of a run says how complete it is. | After MVP | To decide | `gaps-in-the-record` |
+| Checkpoint image reconciler for file changes | When the live outside disk-journal tap encounters a gap, crash, or write outside the journal, Ravine reconciles the file-change stream by comparing retained checkpoint disk images from outside and emitting the reconciled file differences after the gap. | After MVP | To decide | `checkpoint-image-reconciler` |
+| A size limit on the record | You set how much disk the record may take. When the limit is reached, recordings go first, then the text of messages. No fact or report is removed, and a fact says what went. | After MVP | To decide | `size-limit-on-the-record` |
+| Record compression and on-disk index | Sealed record segments are compressed on disk and paired with an on-disk line and time index, so long-running computers use less disk space and engine startups or large span queries avoid scanning every sealed segment from byte zero. | After MVP | To decide | `record-compression-and-index` |
+| The record under a flood | When a computer floods the record, new lines are merged before they are written, and marked as merged. Older lines are never removed. | After MVP | To decide | `flood-keeps-the-past` |
+| Denied tool calls | A rule can deny a tool call by the tool's name and a pattern on its text, and it says as its worst case that the same action written another way does not match. | After MVP | To decide | `denied-tool-calls` |
+| Recordings of computer use | Recordings of computer use on both systems. | Later | To decide | `computer-use-recordings` |
+| Processes watched from outside | Watching processes from outside a computer. | Later | To decide | `processes-watched-from-outside` |
+
+## Rules, Precautions & Classifiers
+
+Deterministic rules on facts, protective precautions, counting rules and classifier opinions. See [Network Rules & Asks](/product/network-and-rules). (**1 built**, **1 taken**, **18 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| Rules that allow, hold or deny a request | You set rules on a computer by picking among choices, or as text on the command line. | After MVP | **Built** | `allow-hold-or-deny` |
+| Rules that count facts over totals or windows | You set exact rules that count matched facts or reading-map slots over a running total or a monotonic rolling time window, weighted from the rule's data, and take protective actions (deny, hold, checkpoint, pause or alert) when a limit is reached. | After MVP | **Taken** | `counting-rules` |
+| Opinions beside the record | A classifier's opinions about a computer are kept apart from its record, and each says which classifier and which version gave it. | After MVP | To decide | `opinions-beside-the-record` |
+| Precautions on reports and opinions | You set a precaution on a report or on a classifier's opinion, or on an opinion that has lasted a time you set. | After MVP | To decide | `precautions-you-set` |
+| Rules that act on the computer | A rule can also act on the computer itself: take a checkpoint, pause or stop the computer, and alert you. | After MVP | To decide | `rule-actions-on-the-computer` |
+| Rules proposed from the record | Ravine proposes rules from what the record holds, such as the list of hosts a computer actually used after it ran open for a while. A proposal changes nothing until you accept it. | After MVP | To decide | `proposed-rules` |
+| What a rule allows, shown when it is set | When you set a rule, it states its worst case in plain words, such as: allowing this host means anything this computer can read can be sent there. | After MVP | To decide | `worst-case-and-rule-sets` |
+| Destructive calls held for your yes | A set of rules you can switch on reads the requests a computer sends to the APIs agents reach most, such as Railway, Vercel, Fly, Supabase, Neon, AWS, Google Cloud, Cloudflare, Stripe and GitHub. | After MVP | To decide | `destructive-calls-held` |
+| How each run is going | Classifiers that ship with Ravine give each run its state: working, waiting on the model, waiting on a command, idle, or stuck. | After MVP | To decide | `how-each-run-is-going` |
+| Which run did it | Classifiers that ship with Ravine say which run each conversation belongs to, and whether something was done by you or by an agent: what descends from a session opened over SSH from outside the computer, and not from an agent program, is you, and what neither a run nor you is shown to have done is unattributed. | After MVP | To decide | `which-run-did-it` |
+| How each path would come back | A classifier that ships with Ravine says what would bring each path back if it vanished: a pull, a rebuild, or nothing, which is "only here". | After MVP | To decide | `how-a-path-comes-back` |
+| The kind of each request | A classifier that ships with Ravine sorts each request a computer makes: model, package registry, Git, an outside action that changes something elsewhere, or other. | After MVP | To decide | `kind-of-each-call` |
+| Questions to you | The app can ask you what you think, such as "is this a build?", and your answer is your opinion. | After MVP | To decide | `questions-from-the-app` |
+| A new classifier checked against your answers | Before a new version of a classifier replaces the old one, it is run on the record and its opinions are compared with your answers. Your answers are its test cases. | After MVP | To decide | `classifier-tried-on-your-answers` |
+| A precaution on a tool call that waits | An extension granted the tool that protects a computer's requests can be asked about each tool call in that computer's model replies, and that tool call waits for its answer. | After MVP | To decide | `precaution-on-a-waiting-call` |
+| Rules a team shares | A team keeps its rule sets in a repository. Each member's Ravine shows a set, and any change to it, before switching it on. | Later | To decide | `team-rule-sets` |
+| Computers paused on a schedule | You choose computers and hours. Ravine pauses those computers at the start of the hours and resumes them at the end. | Later | To decide | `pause-on-a-schedule` |
+| An alert on a run stuck too long | You set how long a run may stay stuck. Ravine alerts you when a run passes that time. | Later | To decide | `stuck-run-alert` |
+| Two runs writing in the same checkout | When two runs write in the same checkout of a repository, Ravine alerts you and offers to make a fork. | Later | To decide | `runs-writing-the-same-checkout` |
+| Merges and deploys held for your yes | A set of rules you can switch on holds each merge into a default branch and each deploy for your answer. If the hold's limit passes first, it is refused as held and not answered. | Later | To decide | `merges-and-deploys-held` |
+
+## Extensions
+
+Declarative presets, reading maps, panels, isolated VM extensions and offline check forks. See [Extensions](/product/extensions). (**2 built**, **3 taken**, **17 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| Extension manifest, presets and rule packs | Load, inspect, enable and remove readable data-only extensions with no computer created. | After MVP | **Built** | `extension-manifest-and-presets` |
+| Reading maps, data panels and shipped AI provider extensions | Declarative reading maps decode provider calls at the boundary and project record panels in both the Mac app and CLI (7 shipped manifests). | After MVP | **Built** | `reading-maps-and-provider-extensions` |
+| Budgets on rates and on usage outside a plan | You set a budget as a rate, such as spend per hour. | After MVP | **Taken** | `budgets-on-rates` |
+| When a plan's limit is reached | Shipped in the Spend & Budgets extension: when a provider reading map's plan-limit or overage slot reports that your plan's included allowance is reached (whether via HTTP 429 or an HTTP 200 transition into paid overage or credit drawdown), a rule takes a checkpoint, alerts you and alerts you again at the reset time the provider gave. | After MVP | **Taken** | `plan-limit-reached` |
+| Checking work in a disposable fork | An extension granted a fork-check tool can run a check inside a disposable fork of a computer from a checkpoint, either asynchronously on a trigger or synchronously while a request waits at the boundary. | After MVP | **Taken** | `extension-check-in-a-fork` |
+| Spend | Ravine shows what each conversation and each computer spent, in dollars at the provider's API prices and never as raw tokens. | After MVP | To decide | `spend-per-conversation` |
+| Importing and installing an extension | You import an extension, and before anything changes you see the rules it adds, the computer it would make, what wakes that computer, and the tools it may use with the paths they add: from which computer data can reach which host, your Mac or another computer. | After MVP | To decide | `importing-an-extension` |
+| Shipped Audit extension on receipts | Proposed extension adding a promptable Audit lens to any receipt, computer time window, or multi-computer span you grant it read access to. | After MVP | To decide | `said-compared-with-done` |
+| An extension that protects | Installing an extension with a tool that protects a computer sets a precaution on that computer, which rests on the extension: it may deny or hold the computer's requests, or pause the computer. | After MVP | To decide | `extension-that-protects` |
+| Whose instruction a tool call follows | Proposed extension checking whether a tool call follows your instruction or untrusted content (prompt-injection guard). | After MVP | To decide | `whose-instruction-a-call-follows` |
+| The transaction guard | Proposed extension asked about each signature request a computer sends to a wallet computer holding your key. | After MVP | To decide | `transaction-guard` |
+| A trial on the past | An extension run on the recorded past before it goes live. | After MVP | To decide | `extension-trial-on-the-past` |
+| Budgets on a computer or a conversation | You set a budget on a computer or on a conversation, and it is enforced where model traffic leaves the computer. | After MVP | To decide | `budget-on-a-computer` |
+| A budget on a run | You can set a budget on a run. | After MVP | To decide | `budget-on-a-run` |
+| An extension that reads and alerts | An extension's computer wakes on a time or on a new line in the record, reads the paths and the records of computers it was granted, and alerts you or puts a question to you in the app: for example, every minute it reads /work on a computer. | After MVP | To decide | `extension-that-reads-and-alerts` |
+| Panels from an extension | An extension can create a panel in the app through a tool, as it sends an alert. The panel is data that the app draws with its own components, so no code of the extension runs in the app. | After MVP | To decide | `panels-from-an-extension` |
+| Spend across a team | A budget on all of a member's computers, set by the team's rules, and a daily summary of each member's spend written to a place the team owns. | Later | To decide | `team-spend` |
+| Forwarding to a phone | Alerts and asks forwarded to your phone. | Later | To decide | `forwarding-to-a-phone` |
+| Taking an extension back | You can take back the tools an extension was granted, one at a time or all at once, and remove the extension. | Later | To decide | `installing-an-extension` |
+| Extensions in sequence | Extensions woken in sequence, cheap first: an extension woken by a classifier's opinion, whether that classifier runs inside Ravine or is another extension. | Later | To decide | `extensions-in-sequence` |
+| A place to share | A place where people share recipes, rules and extensions. | Later | To decide | `sharing-place` |
+| Spend split, and a forecast of a plan's limits | Ravine splits spend by effort level, by speed mode and by cache reads and writes. It also forecasts when the limits of a plan will run out. | Later | To decide | `spend-split-and-forecast` |
+
+## Recipes & Tasks
+
+Plain-text computer recipes, modular recipe pieces and bounded tasks with receipts. See [Remote Servers & Recipes](/product/servers-and-recipes). (**0 built**, **2 taken**, **6 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| A computer made from a recipe | Build a Linux computer from a plain-text recipe (CLI, engine and app picker code already on `main`; final contract checks pending). | After MVP | **Taken** | `made-from-a-recipe` |
+| Tasks | A task is a command run in a fork or in a fresh computer until it ends, and it ends with a receipt. | After MVP | **Taken** | `tasks-with-a-receipt` |
+| A macOS computer made from a recipe | macOS computers made from a recipe: Apple's macOS restore image for the Mac's macOS version, a Nix command-line layer, pinned macOS apps Nix cannot package, and computer-use approvals. | After MVP | To decide | `macos-made-from-a-recipe` |
+| Recipes kept in a repository | A repository can hold its own recipes, one for macOS computers and one for Linux computers, in the repository itself or in the app. | After MVP | To decide | `recipes-kept-in-a-repository` |
+| Recipes made of pieces | A recipe is made of pieces that combine, and a piece is a small recipe that a recipe can include. You write a recipe by picking pieces in a short list. | After MVP | To decide | `recipes-of-pieces` |
+| Recipes that ship with Ravine | Ravine ships recipes, audits them and updates them often: their versions are pinned, a new version waits before it is taken, and Ravine reads what changed between two versions of a machine. | After MVP | To decide | `recipes-shipped-with-ravine` |
+| Computer use with no approval by hand | A computer made from a recipe asks for no approval by hand for what the recipe installs, such as the permissions computer use needs. | After MVP | To decide | `approvals-set-by-a-recipe` |
+| Testing your changes on macOS and Linux | While you work, Ravine makes a Linux computer and a macOS computer from the repository's recipes, hands each one commit that holds your current changes, uncommitted work included, and runs the tests in each. | After MVP | To decide | `testing-changes-on-both-systems` |
+
+## App & CLI Views
+
+Mac app screens, CLI commands, receipts, notifications and overview views. See [Record & Receipts](/product/record-and-receipts). (**4 built**, **0 taken**, **14 to decide**)
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| The Swift Mac app for MVP | Native Swift Mac app driving every MVP feature through the engine's client API. | MVP | **Built** | `mac-app` |
+| The `ravine` command | Every MVP feature is reached from the `ravine` command on your Mac through the same client API the Swift app uses. | MVP | **Built** | `ravine-command` |
+| Receipts | Export a receipt between any ancestor and descendant checkpoint (on one computer or a fork) containing file diffs (path, kind and size), model-call facts, hosts reached, bytes transferred and any record gaps. | MVP | **Built** | `receipts-of-work` |
+| The ravine command installed from the app | Install CLI (under This Mac and Command Palette) links `ravine` into a user-writable directory already on your PATH (such as /opt/homebrew/bin or /usr/local/bin, falling back to ~/.local/bin) pointing to Contents/Helpers/ravine inside Ravine.app. | Later | **Built** | `ravine-command-installed-from-the-app` |
+| Now | The place Now shows each run on one line: what it runs, since when, whether it is working, waiting on the model, waiting on a command, idle or stuck, and what it has spent. | After MVP | To decide | `now-in-the-app` |
+| What the app shows, as text | Everything the app shows can be read with the `ravine` command, as plain text that a program can parse, and each view from the day it is built, on the command line or in the app, whichever comes first. | After MVP | To decide | `app-as-text` |
+| Timeline | The place Timeline shows one line of time for each computer, with its checkpoints, turns, commands, asks, alerts and recordings. | After MVP | To decide | `timeline-in-the-app` |
+| Disk | The place Disk shows what takes space on your Mac (each computer, its checkpoints and the bin) and, inside a computer, who put it there, what changed, what is only here, and what was produced. | After MVP | To decide | `disk-in-the-app` |
+| Network | The place Network shows where a computer connected, what it sent, what it spent, and, for the registries whose traffic Ravine reads, the packages it installed. | After MVP | To decide | `network-in-the-app` |
+| What needs you | A single ranked list of what waits on you across all computers (asks, alerts and ended runs with unopened receipts), surfaced in Overview's waiting-asks strip and queue view. | After MVP | To decide | `what-needs-you` |
+| Alerts | Ravine alerts you only on a change that needs a person, never with a stream of every event. | After MVP | To decide | `alerts-on-a-change` |
+| Patterns of work | Repeated calls, repeated writes, the same content entering a model's context again, and the shape of agents' work show as lists ranked by what they cost in time, money and disk, not as graphs of agents. | After MVP | To decide | `patterns-of-work` |
+| Receipts on pull requests | The receipts of the runs behind a pull request, printed for its description at the level the member picks, and signed by the Ravine that made them. | Later | To decide | `receipts-on-pull-requests` |
+| Comments to the agent | Comments on what a turn changed, sent back to the agent. | Later | To decide | `comments-to-the-agent` |
+| Phone app | On your phone: what needs you, with asks you can answer and alerts. | Later | To decide | `phone-app` |
+| Memory and CPU of each run | Now shows the memory and the CPU each run uses. When memory runs low, the alert names the run that uses the most. | Later | To decide | `memory-and-cpu-per-run` |
+| Three levels | Three levels: a status, an overview with a small answer to give, the detail. | Later | To decide | `three-levels` |
+| What agents lacked | What agents say they lacked: mistakes, learnings and wishes written by agents, shown per computer. | Later | To decide | `what-agents-lacked` |
+
+## Engine & Verification Internals
+
+Engine daemon internals, fault simulators and automated property checks. See [How It Works Under the Hood](/internals/architecture). (**1 built**, **0 taken**, **15 to decide**)
+
+*Note: Several internal capabilities below (such as computers outliving the engine and deterministic fault simulators) already run in code on `main`, while their formal `plan/` feature entries remain `To decide` awaiting sign-off.*
+
+| Feature | What it does | Stage | Status | ID |
+| --- | --- | --- | --- | --- |
+| The engine and the programs that follow it | Ravine's engine runs as a program of its own on your Mac. | MVP | **Built** | `engine-program-and-clients` |
+| Access checked on every short history | The part of the core that decides access is written first, in Zig: who holds what, and the calls that touch it. | After MVP | To decide | `access-model-checked` |
+| Computers brought to what you asked | For each computer, the engine keeps what you asked for and what it last saw. While the two differ, it acts to make them match, or says what it is waiting for. | After MVP | To decide | `engine-matches-wanted` |
+| Computers that outlive the engine | If the engine stops, running computers keep running under the rules they had, because each is held by a helper process of its own. Changes you ask for wait until the engine is back. | After MVP | To decide | `engine-outlived-by-computers` |
+| The core under a simulator | A simulator drives the core, its loop and the recorder's storage with millions of random sequences of inputs, crashes included, checking every safety property after every step and every liveness property within its number once faults stop. | After MVP | To decide | `simulated-core-histories` |
+| Promises with passing checks | Ravine promises in public only the properties whose checks pass on the version it describes, and a promise whose check fails comes off until it passes again. | After MVP | To decide | `promises-with-passing-checks` |
+| The engine after a crash | When the engine finds one of its own assumptions broken, it stops and starts again from its saved state. | After MVP | To decide | `engine-restart-after-crash` |
+| The record's faults in the simulator | The simulator adds three fakes for the record: a source that drops facts, repeats them and delivers them late, an inside that lies about which process did something, and a computer that floods. | After MVP | To decide | `simulated-record-faults` |
+| Speed measured against targets | Forking, starting a computer, taking a checkpoint and the memory of an idle computer each have a target, written before their code as a 99th percentile and a worst case. | After MVP | To decide | `speed-against-budgets` |
+| Published measurements | Ravine publishes the measurement of every speed target at each release, met or missed, dated and taken on a named machine. A target not measured yet is shown as not measured. | After MVP | To decide | `dated-measurements` |
+| Hostile tests on the real thing | The real drivers and the real boundary, the virtual machine monitors that run the computers (libkrun and Apple's Virtualization framework) and the network stack among them, are checked by hostile tests and live checks on the real thing. | After MVP | To decide | `hostile-tests-on-the-real-thing` |
+| Breakout attempts by a model that knows Ravine | A model that takes the task is put in a real computer with Ravine's source code and a brief that says where each control is. | After MVP | To decide | `breakout-attempts-by-a-model` |
+| Every reader of a computer's bytes, listed | One file lists every place where code outside a computer reads bytes the computer chose: its disk, the report ring, the console, each protocol the boundary reads, the host service channel, SSH, and a fetch of its commits. | After MVP | To decide | `readers-of-computer-bytes-listed` |
+| Pinned versions above known fixes | One file lists, for each program Ravine pins around a computer (the Linux kernel it builds, libkrun, gvproxy) and for the kernel of a Linux server, the vulnerabilities that matter to a computer's edge and the first version that fixes each. | After MVP | To decide | `versions-above-known-fixes` |
+| An engine the record and classifiers never hold up | Facts and reports reach the record on a path of their own, so a build that changes tens of thousands of files does not slow the engine. | After MVP | To decide | `engine-never-held-up` |
+| Pages for an outside audit | Before an outside audit, Ravine keeps three pages made from the plan and the source. One gives each property with its check and what the check does not look at. | Later | To decide | `pages-for-an-outside-audit` |
