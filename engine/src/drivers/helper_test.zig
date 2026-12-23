@@ -5690,9 +5690,9 @@ test "a helper slow over one answer after another is not said to be back after e
     try b.make(.{ .cmd_timeout_ms = 500 });
     defer b.deinit();
     var f: Fake = undefined;
+    b.sink.setLive(&.{cid(1)});
     try runFake(&b, &f, 1, "main");
     defer f.stop();
-    b.sink.setLive(&.{cid(1)});
     f.delay_answer_ms = 800;
     for (0..3) |_| {
         try testing.expectEqual(.gave_up, try b.run(answerOf(1)));
