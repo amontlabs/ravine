@@ -36,18 +36,24 @@ final class FakeRemoteTransport: RemoteHostTransport, @unchecked Sendable {
     let endpoint: SSHEndpoint
     let engine: FakeEngine
     let remotePlatform: RemotePlatform?
+    /// Holds each connect until it is signalled, as a server that does not answer does.
+    private let holding: DispatchSemaphore?
     private let lock = NSLock()
     private var shutDowns = 0
 
-    init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?) {
+    init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?, holding: DispatchSemaphore? = nil) {
         self.endpoint = endpoint
         self.engine = engine
         remotePlatform = platform
+        self.holding = holding
     }
 
     var shutDownCount: Int { lock.withLock { shutDowns } }
 
-    func open() throws(RavineError) -> any RavineClientProtocol { try engine.connect() }
+    func open() throws(RavineError) -> any RavineClientProtocol {
+        holding?.wait()
+        return try engine.connect()
+    }
     func shutDown() { lock.withLock { shutDowns += 1 } }
 }
 
@@ -94,7 +100,7 @@ final class FleetHarness {
     init(
         remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
         localFactory: EngineSessionController.ClientFactory? = nil, hostSshSyncer: FleetStore.HostSshSyncer? = nil,
-        hostSshDropper: FleetStore.HostSshDropper? = nil
+        hostSshDropper: FleetStore.HostSshDropper? = nil, holding: [String: DispatchSemaphore] = [:]
     ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -118,7 +124,7 @@ final class FleetHarness {
             transportFactory: { entry in
                 let t = FakeRemoteTransport(
                     endpoint: entry.endpoint, engine: byName[entry.name] ?? FakeEngine(),
-                    platform: platforms[entry.name] ?? nil)
+                    platform: platforms[entry.name] ?? nil, holding: holding[entry.name])
                 box.lock.withLock { box.made[entry.name] = t }
                 return t
             },
@@ -682,6 +688,29 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// A server that does not answer takes nothing from the others as the app quits: each was last seen
+    /// then, whatever the first one asked does until the quit's limit.
+    @Test func quittingWritesWhenAServerWasLastSeenWhileAnotherDoesNotAnswer() async throws {
+        let answer = DispatchSemaphore(value: 0)
+        let h = try FleetHarness(remotes: ["alpha": .linux, "beta": .linux], holding: ["alpha": answer])
+        let beta = HostID.remote("beta")
+        h.fleet.start()
+        try await h.settle(beta, h.remote("beta"), "beta live")
+        try await waitUntil("beta seen") { (try? h.registry.load())?.last?.lastSeenNs != nil }
+        let before = try #require(h.fleet.lastSeenNs[beta])
+        let stopping = Task { await h.fleet.stopRemoteHosts() }
+        try? await h.eventually("beta's connection ended", timeout: .seconds(2)) { h.transport("beta")?.shutDownCount == 1 }
+        #expect(h.transport("beta")?.shutDownCount == 1 && h.transport("alpha")?.shutDownCount == 0)
+        let seen = try #require(h.fleet.lastSeenNs[beta])
+        #expect(seen > before)
+        try? await h.eventually("it is written", timeout: .seconds(2)) { (try? h.registry.load())?.last?.lastSeenNs == seen }
+        #expect(try h.registry.load().last?.lastSeenNs == seen)
+        answer.signal()
+        await stopping.value
+        await h.cleanUp()
+    }
+
+    /// A server that went away while this Mac slept was last seen as it went to sleep, or as something came
     /// Quitting waits for the engine it stopped to exit even while `ravine` holds the lock of
     /// `hosts.json` and an add waits for it.
     @Test func aQuitWaitsForTheEngineToExitWhileAnAddWaitsForHostsJson() async throws {

@@ -1745,10 +1745,16 @@ public final class FleetStore {
         for (_, task) in versionProbeTasks { task.cancel() }
         versionProbeTasks.removeAll()
         nextVersionChecks.removeAll()
-        for host in remoteHosts {
-            await remoteStores[host.name]?.stop()
-            transports[host.name]?.shutDown()
+        // Side by side: one that waits for a server that does not answer takes no time from the others,
+        // each of which was last seen now.
+        let stopping = remoteHosts.map { host in
+            let store = remoteStores[host.name], transport = transports[host.name]
+            return Task {
+                await store?.stop()
+                transport?.shutDown()
+            }
         }
+        for host in stopping { await host.value }
         await withCheckedContinuation { written in
             hostChanges.notify(queue: fleetIO) { @Sendable in written.resume() }
         }
