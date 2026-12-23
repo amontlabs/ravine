@@ -45,8 +45,10 @@ const Case = struct {
     rules: usize = 0,
 };
 
-fn case(comptime name: []const u8, last_input: u64, last_event: u64, next_operation: u64, next_effect: u64, rules: usize) Case {
-    return .{ .bytes = @embedFile("fixtures/log-preview-1/" ++ name ++ ".bin"), .last_input = last_input, .last_event = last_event, .next_operation = next_operation, .next_effect = next_effect, .rules = rules };
+/// A log by its bytes. The gate's cache reads which files a test embeds from the source, so each is
+/// named whole where it is embedded.
+fn case(bytes: []const u8, last_input: u64, last_event: u64, next_operation: u64, next_effect: u64, rules: usize) Case {
+    return .{ .bytes = bytes, .last_input = last_input, .last_event = last_event, .next_operation = next_operation, .next_effect = next_effect, .rules = rules };
 }
 
 const Reader = struct {
@@ -137,48 +139,48 @@ fn replays(c: Case) !void {
 // and joins its line, which keeps saying that no rule holds it. The answer is accepted, its
 // drivers answer, and the computer stops.
 test "a log of preview.1 with an Always deny replays to the state that build held" {
-    try replays(case("always-deny", 14, 25, 6, 6, 1));
+    try replays(case(@embedFile("fixtures/log-preview-1/always-deny.bin"), 14, 25, 6, 6, 1));
 }
 
 test "a log of preview.1 with an Allow & add replays to the state that build held" {
-    try replays(case("allow-and-add", 14, 25, 6, 6, 1));
+    try replays(case(@embedFile("fixtures/log-preview-1/allow-and-add.bin"), 14, 25, 6, 6, 1));
 }
 
 test "a log of preview.1 with an Allow once replays to the state that build held" {
-    try replays(case("allow-once", 13, 20, 5, 5, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/allow-once.bin"), 13, 20, 5, 5, 0));
 }
 
 // The other way round: a rule holds the request first and asking alone holds its copy before the
 // line is shown, so an Allow & add is refused. A pause follows.
 test "a log of preview.1 with an Allow & add it refused replays to the state that build held" {
-    try replays(case("allow-and-add-refused", 11, 16, 4, 4, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/allow-and-add-refused.bin"), 11, 16, 4, 4, 0));
 }
 
 // Told twice at one awake time, once before the line is shown and once after, then answered.
 test "a log of preview.1 with a held request told again replays to the state that build held" {
-    try replays(case("told-again", 14, 18, 5, 5, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/told-again.bin"), 14, 18, 5, 5, 0));
 }
 
 // Two more requests are told to an ask whose lines all wait, then a line is answered.
 test "a log of preview.1 with a request told to a full ask replays to the state that build held" {
     if (!limits_as_shipped) return;
-    try replays(case("full-ask", 18, 31, 6, 6, 1));
+    try replays(case(@embedFile("fixtures/log-preview-1/full-ask.bin"), 18, 31, 6, 6, 1));
 }
 
 // A callback port's bind gives up and waits to be asked again; the port finishes; the clock asks
 // the bind again; and its answer ends it. In the last two a secret is added before the answer.
 test "logs of preview.1 with a bind asked again after its port finished replay to the state that build held" {
     if (!limits_as_shipped) return;
-    try replays(case("bind-failed", 13, 20, 5, 6, 0));
-    try replays(case("bind-done", 14, 22, 5, 6, 0));
-    try replays(case("bind-gave-up", 14, 22, 5, 6, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/bind-failed.bin"), 13, 20, 5, 6, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/bind-done.bin"), 14, 22, 5, 6, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/bind-gave-up.bin"), 14, 22, 5, 6, 0));
 }
 
 // The same of the close of a callback port whose time passed.
 test "logs of preview.1 with a close asked again after its port finished replay to the state that build held" {
     if (!limits_as_shipped) return;
-    try replays(case("close-done", 17, 28, 7, 8, 0));
-    try replays(case("close-failed", 17, 28, 7, 8, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/close-done.bin"), 17, 28, 7, 8, 0));
+    try replays(case(@embedFile("fixtures/log-preview-1/close-failed.bin"), 17, 28, 7, 8, 0));
 }
 
 /// A caller of this engine's runtime on the simulated machine, whose driver does all it is asked.
