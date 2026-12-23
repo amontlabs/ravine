@@ -3123,6 +3123,7 @@ const Exchange = struct {
         if (held_by_rule or limited_model) {
             var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
+            b.upgradeOf(&request);
             shared.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
@@ -5514,6 +5515,7 @@ test "a held request ends at Ravine's limit, saying it was held and not answered
 
 /// What the engine was told of held requests, in a test.
 const HeldSeen = struct {
+    key: hold.Key = @splat(0),
     port: u16 = 0,
     path_buf: [hold.path_shown_max]u8 = undefined,
     path_len: usize = 0,
@@ -5526,6 +5528,7 @@ const HeldSeen = struct {
     }
     fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
         const self: *HeldSeen = @ptrCast(@alignCast(ctx));
+        self.key = fp.key;
         self.port = fp.port;
         self.path_len = fp.path().len;
         @memcpy(self.path_buf[0..self.path_len], fp.path());
@@ -6205,6 +6208,30 @@ test "an Allow & add on a held unlisted host keeps its connection: the rule that
     try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
     try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
     try testing.expect(h.shared.holds.spentYes(key, 1));
+}
+
+test "a yes for a plain request is no yes for a WebSocket on the same path: that one asks, and its own yes opens it" {
+    const h = try Harness.create(ruledPolicy("1", ",\"rules\":[{\"id\":\"all\",\"action\":\"hold\",\"host\":\"api.example.com\"}]"), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const plain = hold.Fingerprint.ofRequest("api.example.com", 443, "GET", "/live", hold.bodyHash("")).key;
+    // Your yes for the plain request, kept for its next copy.
+    _ = try h.shared.holds.answer(.{ .key = plain, .gen = 1, .answer = .once, .version = 1 });
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const ws_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    try t.program.write("GET /live HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ ws_key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    try waitParked(h, 1);
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    try testing.expect(!std.mem.eql(u8, &plain, &seen.key));
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.find(u8, try t.host.message(&hb), "Upgrade: websocket") != null);
+    try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ ws_accept ++ "\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try t.program.message(&pb), "HTTP/1.1 101"));
 }
 
 /// The address Ravine's own resolver answers a computer's lookup of `name`, on `port`.

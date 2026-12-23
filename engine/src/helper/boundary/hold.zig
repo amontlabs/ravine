@@ -108,6 +108,9 @@ pub const Fingerprint = struct {
     /// Whether the request asks its server to take another method or path than `method` and
     /// the rule path: the rules then match it as one whose method or path is not known.
     overridden: rules.Overridden = .{},
+    /// The request asks to turn its connection into a WebSocket: let through, every message after
+    /// it passes too, with no rule and no ask.
+    opens_websocket: bool = false,
     /// The id of the rule that holds it, as its ask names it; empty when asking on unlisted
     /// hosts holds it. Not part of the key: it is what the ask shows of why.
     held_rule_buf: [rules.id_max]u8 = undefined,
@@ -340,6 +343,17 @@ pub const Fingerprint = struct {
                 .method => b.override(.method, h.value.of(head)),
                 .path => b.override(.path, h.value.of(head)),
             };
+        }
+
+        /// Says the request asks for another protocol on its connection (`Upgrade`): the key then
+        /// holds that, so that a yes for the plain request is not a yes for the channel, whether or
+        /// not the rest of its handshake is there.
+        pub fn upgradeOf(b: *Begun, request: *const http1.Request) void {
+            if (request.fields.upgrade_websocket) {
+                part(&b.h, "upgrade-websocket");
+                b.f.opens_websocket = true;
+            }
+            if (request.fields.upgrade_other) part(&b.h, "upgrade-other");
         }
 
         pub fn finish(b: *Begun, body_sha: [32]u8) Fingerprint {
