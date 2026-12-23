@@ -5049,7 +5049,7 @@ test "a checkpoint is waited for longer than another command, and holds up no na
         sleepUs(2_000);
     }
     f.letGo(.checkpoint);
-    try testing.expectEqual(ok, try outcomeOf(b.sink, &checkpoint, &b.seen));
+    try testing.expectEqual(ok, try b.outcomeOf(&checkpoint));
 }
 
 test "a fork asked again while its helper was still making it is made, once its disk is there" {
@@ -5074,7 +5074,7 @@ test "a fork asked again while its helper was still making it is made, once its 
             sys.close(fd);
         }
         f.letGo(.fork);
-        try testing.expectEqual(if (landed) ok else failed, try outcomeOf(b.sink, &fork, &b.seen));
+        try testing.expectEqual(if (landed) ok else failed, try b.outcomeOf(&fork));
     }
 }
 
@@ -6565,7 +6565,7 @@ fn applies(f: *Fake, epoch: u64, host: []const u8) !bool {
 fn waitStale(b: *Bench, want: bool) !void {
     const begun = try sys.tryAwakeNs();
     while (b.driver.leaseStale(1) != want) {
-        if (try msSince(begun) > patience_ms) return error.TimedOut;
+        if (try msSince(begun) > hang_ms) return error.TimedOut;
         sleepUs(500);
     }
 }
@@ -6717,7 +6717,7 @@ test "an engine that starts takes back what a helper applies beyond its lease, a
             try f.waitSent(.apply_policy, 1);
             const begun = try sys.tryAwakeNs();
             while (try applies(&f, wide.epoch, "api.one.com")) {
-                if (try msSince(begun) > patience_ms) return error.TimedOut;
+                if (try msSince(begun) > hang_ms) return error.TimedOut;
                 sleepUs(500);
             }
         } else {
@@ -6791,7 +6791,7 @@ test "a secret whose helper's answer was lost is told not attached, and given ba
     // The lease is written a moment after the helper confirmed.
     const begun = try sys.tryAwakeNs();
     while ((try b.leaseOf(1)).attaches(10)) {
-        if (try msSince(begun) > patience_ms) return error.TimedOut;
+        if (try msSince(begun) > hang_ms) return error.TimedOut;
         sleepUs(500);
     }
     // The engine started next finds nothing to stop the computer over.
