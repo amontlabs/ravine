@@ -31,7 +31,11 @@ fi
 # Clear inherited user crontabs and disable user systemd timers so parent schedules never run in a fork.
 rm -f /var/spool/cron/crontabs/* 2>/dev/null || true
 rm -f /home/*/.config/systemd/user/timers.target.wants/*.timer /root/.config/systemd/user/timers.target.wants/*.timer 2>/dev/null || true
+# The Mac pins the key it reads at the first SSH session, for good. A token on the disk always has its
+# key there, and both are there before sshd starts: a power cut never has the fork make another.
+sync
 echo "$f" > /var/lib/ravine-fork
+sync
 S
 chmod 755 /usr/local/sbin/ravine-fork-identity
 cat > /etc/systemd/system/ravine-fork-identity.service <<'U'

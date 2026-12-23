@@ -339,6 +339,8 @@ pub const ProbeError = error{
     Unsupported,
     /// The probe could not run: the folder is not there, or cannot be written.
     Failed,
+    /// The probe could not run: the volume has no room for its one block.
+    NoSpace,
 };
 
 const probe_names = [2][*:0]const u8{ ".ravine-reflink-probe.src", ".ravine-reflink-probe.dst" };
@@ -358,16 +360,24 @@ pub fn probeReflink(dir_path: []const u8) ProbeError!void {
         _ = c.unlinkat(dir, name, 0);
     };
     {
-        const src = openAgain(dir, probe_names[0], .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }) catch return error.Failed;
+        const src = openAgain(dir, probe_names[0], .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }) catch |err| return notProbed(err);
         defer _ = c.close(src);
         // One whole block: a file system that keeps a few bytes inside the inode has no block
         // of them to share.
         const block: [4096]u8 = @splat(0x5A);
-        pwriteFd(src, &block, 0) catch return error.Failed;
+        pwriteFd(src, &block, 0) catch |err| return notProbed(err);
     }
     shareAt(dir, probe_names[0], probe_names[1]) catch |err| switch (err) {
         error.Unsupported => return error.Unsupported,
-        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return error.Failed,
+        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => |e| return notProbed(e),
+    };
+}
+
+/// What a probe that could not make its file says of the folder.
+fn notProbed(err: (Error || ShareError)) ProbeError {
+    return switch (err) {
+        error.NoSpace => error.NoSpace,
+        error.NotFound, error.AlreadyExists, error.Failed, error.Crashed, error.Unsupported => error.Failed,
     };
 }
 
@@ -621,6 +631,8 @@ pub const PosixStorageIo = struct {
             const e = c.readdir(d) orelse return;
             const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&e.name)), 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            // None the store gives is as long: it is another program's, and says nothing here.
+            if (name.len > name_max) continue;
             try out.add(name);
         }
         return error.Failed;
@@ -1374,7 +1386,7 @@ test "a folder is asked whether it shares blocks, and nothing of the question is
     s.close(try s.create(std.mem.span(probe_names[1]), true));
     const shares = if (probeReflink(dir.path())) |_| true else |err| switch (err) {
         error.Unsupported => false,
-        error.Failed => return err,
+        error.Failed, error.NoSpace => return err,
     };
     // A Mac keeps its temporary files on APFS, which shares blocks.
     if (is_darwin) try std.testing.expect(shares);
@@ -1386,6 +1398,25 @@ test "a folder is asked whether it shares blocks, and nothing of the question is
     const gone = try std.fmt.bufPrint(&gone_buf, "{s}/nowhere", .{dir.path()});
     try std.testing.expectError(error.Failed, probeReflink(gone));
     try std.testing.expectError(error.Failed, probeReflink(""));
+}
+
+test "a file whose name is longer than any the store gives does not keep a folder from being read" {
+    var dir = try ProbeDir.make("names");
+    defer dir.remove();
+    var posix = try PosixStorageIo.init(dir.path());
+    defer posix.deinit();
+    const s = posix.storage();
+    s.close(try s.create("ckpt-000000000001.idx", true));
+    // As a person or a program of the Mac may leave one there.
+    const long: [200:0]u8 = @splat('a');
+    const fd = try openAgain(posix.dir_fd, &long, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true });
+    _ = c.close(fd);
+    defer _ = c.unlinkat(posix.dir_fd, &long, 0);
+    var names: Names = .{};
+    try s.list(&names);
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("ckpt-000000000001.idx", names.slice()[0].slice());
+    try s.unlink("ckpt-000000000001.idx");
 }
 
 test "a clone shares its source's blocks or is not made: no copy, and no file left under its name" {
@@ -1401,7 +1432,7 @@ test "a clone shares its source's blocks or is not made: no copy, and no file le
     s.close(h);
     const shares = if (probeReflink(dir.path())) |_| true else |err| switch (err) {
         error.Unsupported => false,
-        error.Failed => return err,
+        error.Failed, error.NoSpace => return err,
     };
     if (shares) {
         // What the helper runs: the clone holds its source's bytes, and a name taken is refused.

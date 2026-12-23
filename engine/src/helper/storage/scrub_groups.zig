@@ -142,12 +142,14 @@ const Map = struct {
     held: u64 = 0,
     end: u64 = 0,
 
-    /// Walks the tree of `inode` once, which counts what it says it holds.
+    /// Walks the tree of `inode` once, which counts what it says it holds and empties what the file
+    /// never wrote.
     fn open(m: *Map, fs: *Fs, inode: *const ext4.Inode, tokens: []const []const u8) Error!void {
         m.* = .{ .fs = fs, .root = inode.iblock };
         var pieces = try fs.piecesOf(inode);
         pieces.kept_from = tokens;
         while (try pieces.next()) |e| {
+            if (!e.written) try fs.empty(e);
             m.held += e.len;
             m.end = @as(u64, e.lblk) + e.len;
         }

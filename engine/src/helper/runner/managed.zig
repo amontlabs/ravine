@@ -1410,7 +1410,7 @@ pub const Runner = struct {
                 if (r.givenUp(conn, cmd)) return refused;
                 return switch (cmd.*) {
                     .checkpoint => |k| r.checkpoint(k.id, conn.fd),
-                    .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
+                    .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id, conn.fd),
                     else => refused,
                 };
             },
@@ -1849,19 +1849,52 @@ pub const Runner = struct {
         return .ok;
     }
 
-    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) control.Reply {
-        r.forkInto(target_id, dest_dir, if (fork_id != 0) fork_id else target_id) catch |err| return switch (err) {
+    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64, asker: Fd) control.Reply {
+        r.forkInto(target_id, dest_dir, if (fork_id != 0) fork_id else target_id, asker) catch |err| return switch (err) {
             error.Refused => refused,
             error.Failed => failed,
         };
         return .ok;
     }
 
+    /// Makes the disk of fork `fork_id` in this computer's folder. The write hook's lock is held for
+    /// the clone alone: the rest takes as long as the whole disk takes to read, and the guest's writes
+    /// go on beside it (`storage.fork.begin`). The caller holds `disk_mutex`, so the store lists the
+    /// same checkpoints all along. Returns whether nobody can vouch for the log of that checkpoint
+    /// (`storage.journal_place.doubted`), which the fork then says at its first start.
+    fn makeFork(r: *Runner, target_id: u64, fork_id: u64, asker: Fd) error{ Refused, Failed }!bool {
+        const st = if (r.store) |*s| s else return error.Failed;
+        var line: [storage.fork.log_line_max]u8 = undefined;
+        var said: std.Io.Writer = .fixed(&line);
+        defer daemon.logLine(r.dir(), said.buffered());
+        var doubted = false;
+        var job = job: {
+            r.hook.enter();
+            defer r.hook.leave();
+            // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
+            const chain = storage.chain.Chain.load(st.s) catch return error.Failed;
+            const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
+                std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
+            if (!known) return error.Refused;
+            doubted = storage.journal_place.doubted(st.s, target_id);
+            break :job storage.fork.begin(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said) catch return error.Failed;
+        };
+        while (!job.isMade()) {
+            if (!peerThere(asker)) {
+                job.abandon(st) catch return error.Failed;
+                return error.Refused;
+            }
+            job.advance(st) catch return error.Failed;
+        }
+        return doubted;
+    }
+
     /// Forks checkpoint `target_id` into `dest_dir`: its disk, scrubbed of logins, and the
     /// token that makes the fork's SSH host keys its own. The token is in place before the disk,
     /// so a disk in `dest_dir` never boots as its parent; anything that fails takes back what it
-    /// put there, and `dest_dir` itself once empty.
-    fn forkInto(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) error{ Refused, Failed }!void {
+    /// put there, and `dest_dir` itself once empty. So does a fork given up, whose connection
+    /// `asker` closed: nobody waits for its disk any more.
+    fn forkInto(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64, asker: Fd) error{ Refused, Failed }!void {
         if (!r.hook_ready) return error.Failed;
         var db: sys.PathBuf = undefined;
         const dest = sys.pathZ(&db, "{s}", .{dest_dir}) catch return error.Refused;
@@ -1883,24 +1916,7 @@ pub const Runner = struct {
         errdefer if (made_dir) sys.rmdir(dest) catch |err| switch (err) {
             error.WriteFailed => {},
         };
-        var doubted = false;
-        {
-            // The store is the write hook's: no change lands while the fork reads it.
-            r.hook.enter();
-            defer r.hook.leave();
-            const st = if (r.store) |*s| s else return error.Failed;
-            // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
-            const chain = storage.chain.Chain.load(st.s) catch return error.Failed;
-            const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
-                std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
-            if (!known) return error.Refused;
-            var line: [storage.fork.log_line_max]u8 = undefined;
-            var said: std.Io.Writer = .fixed(&line);
-            const result = storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said);
-            daemon.logLine(r.dir(), said.buffered());
-            result catch return error.Failed;
-            doubted = storage.journal_place.doubted(st.s, target_id);
-        }
+        const doubted = try r.makeFork(target_id, fork_id, asker);
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
         const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, fork_id)) catch return error.Failed;

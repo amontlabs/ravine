@@ -718,7 +718,7 @@ pub const reach: std.EnumArray(api.ErrorCode, Reach) = .init(.{
     .number_too_low = .{ .reply = true },
     .content_differs = .{ .reply = true },
     .source_full = .{ .outside = "the loop, when an answer is too large to send" },
-    .table_full = .{ .reply = true },
+    .table_full = .{ .reply = true, .operation = true },
     .record_behind = .{ .outside = "the loop, of the record" },
     .outcome_unknown = .{ .operation = true },
     .not_allowed = .{ .reply = true },
@@ -1326,6 +1326,8 @@ fn nextStep(t: *const Transition, was: *const Operation) Operation {
         },
         .control => |*w| if (w.save) |*save| if (ok) {
             save.taken = true;
+        } else if (unsavedDrop(was, result.outcome) != null) {
+            w.save = null;
         },
         .set_mode => |*w| waits(&w.retry, t.before.awake_ns),
         .revoke_host => |*w| waits(&w.retry, t.before.awake_ns),
@@ -1374,9 +1376,11 @@ fn bindWanted(before: *const Before, w: *const core.Binding) bool {
 }
 
 /// Whether the driver's answer to `op`, in the state before it, moves it to a next step rather
-/// than ending it: a save taken; a narrowing while a helper may run, or a deletion, that failed;
-/// a bind still wanted that failed, within its tries.
-pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcome) bool {
+/// than ending it: a save taken, or one a drop goes on without; a narrowing while a helper may
+/// run, or a deletion, that failed; a bind still wanted that failed, within its tries.
+pub fn goesOn(before: *const Before, op: *const Operation, result: *const core.effects.DriverResult) bool {
+    if (unsavedDrop(op, result.outcome) != null) return true;
+    const outcome = outcomeOf(result.*);
     const failed = outcome != .done;
     return switch (op.work) {
         .restore => |w| !w.save.taken and outcome == .done,
@@ -1395,6 +1399,20 @@ pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcom
         .setup, .fork, .allow_host, .read_host, .attach_secret, .grant_service => false,
         .create_checkpoint, .open_link, .open_port, .import_files => false,
         .answer_ask => |*w| outcome == .gave_up and w.retry.tries < limits.retries_max and answerResent(before, w),
+    };
+}
+
+/// The checkpoint that `outcome` says cannot be taken before the drop `op`, which goes on without
+/// it: only a failure of that name does so, and only of a drop whose save is still to be taken.
+pub fn unsavedDrop(op: *const Operation, outcome: core.effects.DriverOutcome) ?ids.CheckpointId {
+    switch (outcome) {
+        .failed => |f| if (f != .cannot_save) return null,
+        .ok, .gave_up => return null,
+    }
+    return switch (op.work) {
+        .control => |w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
+        .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => null,
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => null,
     };
 }
 
@@ -1431,7 +1449,7 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
     const advanced = advancedOperation(t);
     if (answeredOperation(t)) |op| {
         const result = resultOf(t) orelse return null;
-        if (goesOn(t.before, op, outcomeOf(result)) != (advanced != null)) return "an operation went on to a next step, or ended, against what its work and its driver's answer say";
+        if (goesOn(t.before, op, &result) != (advanced != null)) return "an operation went on to a next step, or ended, against what its work and its driver's answer say";
     }
     var at_once: usize = 0;
     if (advanced) |op| {
@@ -1848,8 +1866,10 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
     // The checkpoints the core remembers failed: only a creation that failed adds one.
     const failed_now = t.after.failed_checkpoints.constSlice();
     const failed_creation: ?ids.CheckpointId = blk: {
-        const op = ended orelse break :blk null;
         const result = resultOf(t) orelse break :blk null;
+        // The save a drop goes on without.
+        if (advancedOperation(t)) |op| break :blk unsavedDrop(op, result.outcome);
+        const op = ended orelse break :blk null;
         switch (result.outcome) {
             .ok => break :blk null,
             .failed, .gave_up => {},
@@ -6488,7 +6508,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
     const result: core.effects.DriverResult = .{ .effect = op.effect, .op = op.id, .outcome = outcome, .summary = summary };
     const moved = outcomeOf(result);
     const done = moved == .done;
-    if (goesOn(before, op, moved)) {
+    if (goesOn(before, op, &result)) {
         c.went_on = op.*;
         const next = &c.went_on.?;
         next.effect = ids.make(ids.EffectId, before.next.effect);
@@ -6508,7 +6528,10 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                     c.mark = mark;
                 }
             },
-            .control => |*w| if (w.save) |*save| {
+            .control => |*w| if (unsavedDrop(op, outcome)) |checkpoint| {
+                w.save = null;
+                c.checkpoint_failed = checkpoint;
+            } else if (w.save) |*save| {
                 save.taken = true;
                 c.computer = w.computer;
                 c.checkpoint = save.checkpoint;
@@ -6585,7 +6608,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         .fork => |*w| madeOrGone(c, w.fork, done),
         .control => |w| {
             if (rowOf(&before.computers, w.computer) == null) return false;
-            // A drop whose save was not taken drops nothing.
+            // A drop whose save was not taken, and that did not go on without it, drops nothing.
             if (w.save) |save| if (!save.taken) {
                 c.checkpoint_failed = save.checkpoint;
             };

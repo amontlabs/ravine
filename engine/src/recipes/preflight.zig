@@ -9,7 +9,7 @@
 //! - a package with no build or URL for the target architecture;
 //! - a host (in `[rules] allow` or a direct package URL) that is loopback, private or an IP address;
 //! - more distinct build hosts than the helper's lease can hold (`nix.build_hosts_max`);
-//! - more CPUs, memory or disk than the host can give.
+//! - more CPUs, memory or disk than the host can give, or a disk no computer can have.
 //!
 //! Nothing here reaches the system or allocates.
 
@@ -17,6 +17,7 @@ const std = @import("std");
 const catalog = @import("catalog.zig");
 const toml = @import("toml.zig");
 const nix = @import("nix.zig");
+const storage = @import("storage");
 const Machine = @import("machine.zig").Machine;
 
 const Writer = std.Io.Writer;
@@ -31,6 +32,10 @@ pub const default_cpus: u8 = 4;
 pub const default_memory_mib: u64 = 4096;
 /// The base system's own disk.
 pub const default_disk_mib: u64 = 8 * 1024;
+/// The largest disk a computer starts with: one the store of its checkpoints opens. A recipe may
+/// name a larger one (`toml.limits.disk_mib_max`), for one kept before this bound is still read,
+/// and is refused before anything is built from it.
+pub const disk_mib_max: u64 = storage.chain.disk_blocks_max * storage.image.block_size / (1024 * 1024);
 
 /// The CPUs and the memory of `recipe`'s computers.
 pub fn machineOf(recipe: *const Recipe) Machine {
@@ -68,6 +73,7 @@ pub const Reason = enum {
     cpus_exceed_host,
     memory_exceeds_host,
     disk_exceeds_host,
+    disk_too_large,
 
     pub fn text(r: Reason) []const u8 {
         return switch (r) {
@@ -79,6 +85,7 @@ pub const Reason = enum {
             .cpus_exceed_host => "this host does not have that many CPUs",
             .memory_exceeds_host => "this host does not have that much memory",
             .disk_exceeds_host => "this host does not have that much free disk",
+            .disk_too_large => std.fmt.comptimePrint("a computer's disk is at most {d}G", .{disk_mib_max / 1024}),
         };
     }
 };
@@ -265,7 +272,9 @@ pub fn plan(recipe: *const Recipe, resolved: ?*const nix.Resolved, arch: Arch, b
 
     if (out.cpus > bounds.cpus) problems.add(.{ .line = recipe.computer.cpus_line, .reason = .cpus_exceed_host, .subject = "cpus" });
     if (out.memory_mib > bounds.memory_mib) problems.add(.{ .line = recipe.computer.memory_line, .reason = .memory_exceeds_host, .subject = "memory" });
-    if (out.disk_mib > bounds.disk_mib) problems.add(.{ .line = recipe.computer.disk_line, .reason = .disk_exceeds_host, .subject = "disk" });
+    if (out.disk_mib > disk_mib_max) {
+        problems.add(.{ .line = recipe.computer.disk_line, .reason = .disk_too_large, .subject = "disk" });
+    } else if (out.disk_mib > bounds.disk_mib) problems.add(.{ .line = recipe.computer.disk_line, .reason = .disk_exceeds_host, .subject = "disk" });
 
     if (problems.len != 0) return error.Refused;
     return out;

@@ -233,6 +233,7 @@ fn refusedHost(dir: []const u8) bool {
             say("ravine-engine: {s}: the data directory {s} is on {s}, which shares no blocks between a computer's disk and its forks", .{ problem.name(), dir, fs });
         },
         .store_not_checked => say("ravine-engine: {s}: the data directory {s} could not be asked whether it shares blocks", .{ problem.name(), dir }),
+        .store_full => say("ravine-engine: {s}: the volume of the data directory {s} is full", .{ problem.name(), dir }),
     }
     say("ravine-engine: {s}", .{problem.remedy()});
     return true;
@@ -365,7 +366,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (builtin.os.tag == .linux and run.driver == .helper) {
         if (refusedHost(dir)) return 1;
         switch (launch_mode) {
-            .systemd_scope => say("ravine-engine: each helper runs in a systemd scope of its own (ravine-helper-<id>.scope) and outlives the engine", .{}),
+            .systemd_scope => say("ravine-engine: each helper runs in a systemd scope of its own (ravine-helper-<folder>-<id>.scope) and outlives the engine", .{}),
             .direct => say("ravine-engine: systemd gives this user no scope: each helper is the engine's child and ends with it", .{}),
             .launchd => {},
         }

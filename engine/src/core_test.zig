@@ -545,6 +545,41 @@ test "a restore and a drop each take a checkpoint first, and swap or drop only o
     try h.follow();
 }
 
+test "a computer whose last checkpoint cannot be taken is dropped without it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    const cp = (try acceptedOf(try h.call(s, 2, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
+    try h.driverOk();
+    // A log of an engine before this failure had a name says the save of a drop failed in other
+    // words, and the computer stayed.
+    for ([_]core.effects.DriverFailure{ .failed, .disk_too_small }, 3..) |failure, n| {
+        _ = try acceptedOf(try h.call(s, n, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+        try h.finish(h.lastEffect(), .{ .failed = failure });
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try testing.expectEqual(api.ComputerState.stopped, h.state.computers.items[0].state);
+    }
+    _ = try acceptedOf(try h.call(s, 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+    const save = h.lastEffect();
+    try h.finish(save, .{ .failed = .cannot_save });
+    // The computer is not said to be at a checkpoint that was not taken, and nobody forks it.
+    try testing.expectEqual(api.ComputerState.dropping, h.state.computers.items[0].state);
+    try testing.expectEqual(@as(?ids.CheckpointId, cp), h.state.computers.items[0].last_checkpoint);
+    try testing.expectEqual(save.effect.create_checkpoint.checkpoint, h.state.failed_checkpoints.items[h.state.failed_checkpoints.len - 1]);
+    const dropped = h.lastEffect();
+    try testing.expectEqual(m.base, dropped.effect.drop_computer.computer);
+    try testing.expect(dropped.id != save.id);
+    // Said again, the answer to the save changes nothing.
+    try h.finish(save, .{ .failed = .cannot_save });
+    try testing.expectEqual(api.ComputerState.dropping, h.state.computers.items[0].state);
+    try h.finish(dropped, .ok);
+    try testing.expectEqual(@as(u16, 0), h.state.computers.len);
+    const record = h.state.ring.get(h.state.ring.last).?;
+    try testing.expectEqualDeep(api.OperationOutcome.done, record.event.operation_finished.outcome);
+    try h.follow();
+}
+
 test "a callback port is held by one computer of your Mac at a time" {
     var h = try Harness.init();
     defer h.deinit();

@@ -12,7 +12,8 @@
 //! - `--collect`: a scope that ended failed is unloaded as any other, and the unit's name is
 //!   free for the computer's next helper.
 //!
-//! The unit's name holds the computer's random id, so no history ever repeats it. The engine
+//! The unit's name holds the tag of the engine's data folder and the computer's id: each folder
+//! counts its computers from 1, and a user may run an engine over each of several. The engine
 //! proves a helper gone by its lock, never by the scope's state. A kill goes to the scope by its
 //! name (`systemctl --user kill`), never to a pid that may have been given to another process
 //! since.
@@ -20,17 +21,20 @@
 const std = @import("std");
 const lease = @import("lease.zig");
 
-/// Every helper's unit starts with this; the computer's id follows as 16 hex digits.
+/// Every helper's unit starts with this; the data folder's tag and the computer's id follow, each as
+/// 16 hex digits, with a `-` between.
 pub const unit_prefix = "ravine-helper-";
 pub const unit_suffix = ".scope";
 /// The length of a unit's name without its suffix, as `systemd-run --unit=` takes it.
-pub const name_len = unit_prefix.len + 16;
+pub const name_len = unit_prefix.len + 16 + 1 + 16;
 pub const unit_len = name_len + unit_suffix.len;
 
-/// The unit of computer `id`'s helper: `ravine-helper-<hex16>.scope`.
-pub fn unit(buf: *[unit_len]u8, id: u64) []const u8 {
+/// The unit of the helper of computer `id` of data folder `folder`.
+pub fn unit(buf: *[unit_len]u8, folder: u64, id: u64) []const u8 {
     buf[0..unit_prefix.len].* = unit_prefix.*;
-    lease.hex16(buf[unit_prefix.len..][0..16], id);
+    lease.hex16(buf[unit_prefix.len..][0..16], folder);
+    buf[unit_prefix.len + 16] = '-';
+    lease.hex16(buf[unit_prefix.len + 17 ..][0..16], id);
     buf[name_len..].* = unit_suffix.*;
     return buf;
 }
@@ -45,12 +49,12 @@ pub const stop_timeout_s = 10;
 /// The arguments `runArgv` puts before the helper's own.
 pub const run_args = 9;
 
-/// The arguments that run a program in computer `id`'s scope, the program's own to follow:
+/// The arguments that run a program in the scope of computer `id` of data folder `folder`, the program's own to follow:
 /// `argv` gets `systemd-run` and its options, built in `buf`. The `--` ends the options, so a
 /// program's path is never read as one.
-pub fn runArgv(id: u64, buf: []u8, argv: *[run_args][]const u8) error{NoSpaceLeft}![]const []const u8 {
+pub fn runArgv(folder: u64, id: u64, buf: []u8, argv: *[run_args][]const u8) error{NoSpaceLeft}![]const []const u8 {
     var u: [unit_len]u8 = undefined;
-    const name = unit(&u, id)[0..name_len];
+    const name = unit(&u, folder, id)[0..name_len];
     const unit_arg = try std.fmt.bufPrint(buf, "--unit={s}", .{name});
     const timeout_arg = try std.fmt.bufPrint(buf[unit_arg.len..], "--property=TimeoutStopSec={d}", .{stop_timeout_s});
     argv.* = .{
@@ -77,21 +81,21 @@ pub const Command = enum {
     kill,
 };
 
-/// The arguments of `cmd` for computer `id`: `argv` gets the program and its arguments, built in
-/// `buf`.
-pub fn argvOf(cmd: Command, id: u64, buf: *[unit_len]u8, argv: *[5][]const u8) []const []const u8 {
+/// The arguments of `cmd` for computer `id` of data folder `folder`: `argv` gets the program and its
+/// arguments, built in `buf`.
+pub fn argvOf(cmd: Command, folder: u64, id: u64, buf: *[unit_len]u8, argv: *[5][]const u8) []const []const u8 {
     argv[0] = systemctl;
     argv[1] = "--user";
     switch (cmd) {
         .stop => {
             argv[2] = "stop";
-            argv[3] = unit(buf, id);
+            argv[3] = unit(buf, folder, id);
             return argv[0..4];
         },
         .kill => {
             argv[2] = "kill";
             argv[3] = "--signal=SIGKILL";
-            argv[4] = unit(buf, id);
+            argv[4] = unit(buf, folder, id);
             return argv[0..5];
         },
     }
@@ -117,18 +121,19 @@ pub const runtime_dir_var = "XDG_RUNTIME_DIR";
 
 const testing = std.testing;
 
-test "a unit names one computer" {
+test "a unit names one computer of one data folder" {
     var buf: [unit_len]u8 = undefined;
-    const u = unit(&buf, 0xdead_beef_0000_0001);
-    try testing.expectEqualStrings("ravine-helper-deadbeef00000001.scope", u);
+    const u = unit(&buf, 0xdead_beef_0000_0001, 7);
+    try testing.expectEqualStrings("ravine-helper-deadbeef00000001-0000000000000007.scope", u);
     var other: [unit_len]u8 = undefined;
-    try testing.expect(!std.mem.eql(u8, u, unit(&other, 0xdead_beef_0000_0002)));
+    try testing.expect(!std.mem.eql(u8, u, unit(&other, 0xdead_beef_0000_0001, 8)));
+    try testing.expect(!std.mem.eql(u8, u, unit(&other, 0xdead_beef_0000_0002, 7)));
 }
 
 test "a helper's scope is the user's, named by its computer, ends whole when stopped, and is collected" {
     var buf: [96]u8 = undefined;
     var argv: [run_args][]const u8 = undefined;
-    const run = try runArgv(0xabc, &buf, &argv);
+    const run = try runArgv(0xf0, 0xabc, &buf, &argv);
     try testing.expectEqual(@as(usize, run_args), run.len);
     const want = [_][]const u8{
         "/usr/bin/systemd-run",
@@ -136,7 +141,7 @@ test "a helper's scope is the user's, named by its computer, ends whole when sto
         "--scope",
         "--quiet",
         "--collect",
-        "--unit=ravine-helper-0000000000000abc",
+        "--unit=ravine-helper-00000000000000f0-0000000000000abc",
         "--property=KillMode=control-group",
         "--property=TimeoutStopSec=10",
         "--",
@@ -150,25 +155,25 @@ test "a helper's scope is the user's, named by its computer, ends whole when sto
     }
     // A buffer too small for the two options built in it is said so.
     var small: [40]u8 = undefined;
-    try testing.expectError(error.NoSpaceLeft, runArgv(0xabc, &small, &argv));
+    try testing.expectError(error.NoSpaceLeft, runArgv(0xf0, 0xabc, &small, &argv));
 }
 
 test "systemctl is asked by unit, and a kill names the scope, never a pid" {
     var buf: [unit_len]u8 = undefined;
     var argv: [5][]const u8 = undefined;
-    const kill = argvOf(.kill, 7, &buf, &argv);
+    const kill = argvOf(.kill, 0xf0, 7, &buf, &argv);
     try testing.expectEqual(@as(usize, 5), kill.len);
     try testing.expectEqualStrings("/usr/bin/systemctl", kill[0]);
     try testing.expectEqualStrings("--user", kill[1]);
     try testing.expectEqualStrings("kill", kill[2]);
     try testing.expectEqualStrings("--signal=SIGKILL", kill[3]);
-    try testing.expectEqualStrings("ravine-helper-0000000000000007.scope", kill[4]);
+    try testing.expectEqualStrings("ravine-helper-00000000000000f0-0000000000000007.scope", kill[4]);
     var buf2: [unit_len]u8 = undefined;
     var argv2: [5][]const u8 = undefined;
-    const stop = argvOf(.stop, 7, &buf2, &argv2);
+    const stop = argvOf(.stop, 0xf0, 7, &buf2, &argv2);
     try testing.expectEqual(@as(usize, 4), stop.len);
     try testing.expectEqualStrings("stop", stop[2]);
-    try testing.expectEqualStrings("ravine-helper-0000000000000007.scope", stop[3]);
+    try testing.expectEqualStrings("ravine-helper-00000000000000f0-0000000000000007.scope", stop[3]);
 }
 
 test "the probe asks for a scope of the user's that runs nothing" {

@@ -29,6 +29,8 @@ pub const Problem = enum {
     store_shares_no_blocks,
     /// The data directory is there, and the question could not be asked of it.
     store_not_checked,
+    /// The volume the data directory is on is full.
+    store_full,
 
     /// The failure's name, as the engine says it when it does not start.
     pub fn name(p: Problem) []const u8 {
@@ -42,6 +44,7 @@ pub const Problem = enum {
             .kvm_not_permitted => "let the engine's user open it, then log in again: sudo usermod -aG kvm \"$USER\"",
             .store_shares_no_blocks => "keep the data directory on XFS (made with reflink) or Btrfs; on an ext4 drive, make an XFS store for it once, as root, of the size you choose: sudo engine/scripts/linux-setup-xfs-store.sh init <data directory> 64G",
             .store_not_checked => "check that the data directory belongs to the engine's user, who can write in it",
+            .store_full => "free space on the volume the data directory is on, then start the engine again",
         };
     }
 };
@@ -69,6 +72,7 @@ pub fn check(data_dir: [:0]const u8, host: Host) ?Problem {
     host.probe(data_dir) catch |err| switch (err) {
         error.Unsupported => return .store_shares_no_blocks,
         error.Failed => return .store_not_checked,
+        error.NoSpace => return .store_full,
     };
     return null;
 }
@@ -161,6 +165,10 @@ fn notAsked(_: []const u8) storage.io.ProbeError!void {
     return error.Failed;
 }
 
+fn hasNoRoom(_: []const u8) storage.io.ProbeError!void {
+    return error.NoSpace;
+}
+
 test "a host with no KVM, one its user cannot open, or a store that shares no blocks is named, and one with all of it is not" {
     var rnd: [8]u8 = undefined;
     try sys.randomBytes(&rnd);
@@ -184,6 +192,8 @@ test "a host with no KVM, one its user cannot open, or a store that shares no bl
     }
     try testing.expectEqual(@as(?Problem, .store_shares_no_blocks), check(dir, .{ .kvm_path = open_device, .probe = sharesNone }));
     try testing.expectEqual(@as(?Problem, .store_not_checked), check(dir, .{ .kvm_path = open_device, .probe = notAsked }));
+    // A full volume is named as one: who owns the directory has nothing to do with it.
+    try testing.expectEqual(@as(?Problem, .store_full), check(dir, .{ .kvm_path = open_device, .probe = hasNoRoom }));
     try testing.expectEqual(@as(?Problem, null), check(dir, .{ .kvm_path = open_device, .probe = shares }));
     // The directory was made for the question, the engine's user's alone.
     const info = try sys.stat(dir);
