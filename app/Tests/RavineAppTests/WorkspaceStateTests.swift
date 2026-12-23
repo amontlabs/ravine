@@ -121,6 +121,16 @@ import Testing
         await h.stop()
     }
 
+    /// Trying again starts the reading that failed as it was started at first: one that then waits for
+    /// lines goes on until it is whole.
+    @Test func tryingAgainStartsTheReadingAgain() async throws {
+        let h = Harness()
+        let before = WorkspaceReload(id: 1, store: h.store)
+        #expect(WorkspaceReload(id: 1, store: h.store) == before)
+        h.store.tryAgain()
+        #expect(WorkspaceReload(id: 1, store: h.store) != before)
+    }
+
     // MARK: Reads refused
 
     /// The engine hands out no text that might show a secret's value, as while the Keychain is locked:

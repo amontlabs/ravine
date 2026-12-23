@@ -328,7 +328,7 @@ struct DiffPaneView: View {
                     WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                         .fixedSize()
                     ActionButton(title: "Try again", role: .secondary, size: .compact) {
-                        Task { await store.loadDiff(key) }
+                        store.tryAgain()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

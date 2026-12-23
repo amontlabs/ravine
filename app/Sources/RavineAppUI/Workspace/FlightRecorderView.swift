@@ -1884,7 +1884,8 @@ private struct RecordInspector: View {
             copiedHash = false
         }
         .task(id: opinionsShown) {
-            await store.readOpinions(computer: opinionsShown.computer, about: lineShown)
+            guard let line = lineShown else { return }
+            await store.readOpinions(computer: opinionsShown.computer, about: line)
         }
         .resetCopyFlash($copiedJSON)
         .resetCopyFlash($copiedHash)

@@ -717,15 +717,18 @@ struct LensKeyMonitor: View {
     }
 }
 
-/// What a one-shot read is keyed on: the thing read, and the connection it is read on.
+/// What a one-shot read is keyed on: the thing read, the connection it is read on, and the person's
+/// asking to try again.
 struct WorkspaceReload<ID: Hashable>: Hashable {
     let id: ID
     let epoch: UInt64
     let isLive: Bool
+    let triesAgain: UInt64
 
     @MainActor
     init(id: ID, store: RavineStore) {
         self.id = id
+        triesAgain = store.triesAgain
         epoch = store.epoch
         isLive = store.connectionState.isLive
     }
@@ -1551,7 +1554,7 @@ struct WorkspaceRecordState: View {
                     if span.isConnected {
                         ActionButton(title: "Try again", role: .secondary, size: .compact) {
                             Task {
-                                if let key = span.receiptKey { await store.loadReceipt(key) }
+                                store.tryAgain()
                                 for computer in span.boundsComputers { await store.loadCheckpoints(computer: computer) }
                             }
                         }

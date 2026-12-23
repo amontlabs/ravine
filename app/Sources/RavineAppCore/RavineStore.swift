@@ -1440,6 +1440,12 @@ public final class RavineStore {
         }
     }
 
+    /// How many times the person asked to read again what failed: what is on screen and was read once is
+    /// keyed on it, so that it is read, and waited for, as it was at first.
+    public private(set) var triesAgain: UInt64 = 0
+
+    public func tryAgain() { triesAgain += 1 }
+
     private func readUntilWhole(
         _ key: ReadKey, then: @MainActor () async -> Void = {}, waits: () -> Bool
     ) async {
