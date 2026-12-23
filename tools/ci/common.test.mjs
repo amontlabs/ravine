@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -89,4 +89,72 @@ test('the gate runs with no variable that narrows a test or has it write what it
     shell(`env | grep -oE '^(${names.join('|')})' || true`, env).split('\n').filter(Boolean),
     [],
   );
+});
+
+/**
+ * A checkout that holds check.sh and, faked, what its acceptance part runs: `vm/stage.sh --check`
+ * takes a folder whose mark is this checkout's `vm/tree`, and zig writes what it was given to `ran`.
+ */
+function acceptanceTree(name) {
+  const root = join(tmp, name);
+  cpSync(dirname(COMMON), join(root, 'tools/ci'), { recursive: true });
+  for (const dir of ['app/.vm-out', 'bin', 'engine/zig-out/bin', 'home', 'vm']) mkdirSync(join(root, dir), { recursive: true });
+  const program = (rel, body) => {
+    writeFileSync(join(root, rel), `#!/bin/bash\n${body}\n`);
+    chmodSync(join(root, rel), 0o755);
+  };
+  for (const file of ['Image', 'libkrun.dylib', 'gvproxy']) program(`app/.vm-out/${file}`, 'exit 0');
+  program('bin/uname', '[ "${1:-}" = -s ] && echo Darwin || /usr/bin/uname "$@"');
+  program('bin/codesign', 'exit 0');
+  program(
+    'bin/zig',
+    `[ "$1" != version ] || { echo 0.17.1; exit 0; }
+[[ " $* " != *" acceptance "* ]] || env | grep '^RAVINE_\\(KERNEL\\|LIBKRUN\\|GVPROXY\\)=' | sort >"${root}/ran"`,
+  );
+  program(
+    'vm/stage.sh',
+    `[ "$1 $2 $3 $4" = "--target darwin-arm64 --check --out" ] || exit 64
+cmp -s "$5/tree" "${root}/vm/tree" || { echo "$5 does not match" >&2; exit 1; }`,
+  );
+  writeFileSync(join(root, 'tools/ci/verify-checks.mjs'), '');
+  writeFileSync(join(root, 'vm/tree'), 'new');
+  return {
+    staged: (tree) => writeFileSync(join(root, 'app/.vm-out/tree'), tree),
+    vm: join(root, 'app/.vm-out'),
+    run(env = {}) {
+      rmSync(join(root, 'ran'), { force: true });
+      const run = spawnSync('bash', [join(root, 'tools/ci/check.sh'), 'acceptance'], {
+        encoding: 'utf8',
+        env: { PATH: `${join(root, 'bin')}:${process.env.PATH}`, HOME: join(root, 'home'), CI: '1', ...env },
+      });
+      const ran = existsSync(join(root, 'ran')) ? readFileSync(join(root, 'ran'), 'utf8') : null;
+      return { status: run.status, said: run.stdout + run.stderr, ran };
+    },
+  };
+}
+
+test('the acceptance check refuses a kernel, libkrun and gvproxy that are not of this tree', () => {
+  const tree = acceptanceTree('acceptance tree');
+  tree.staged('old');
+  const old = tree.run();
+  assert.equal(old.status, 1, old.said);
+  assert.match(old.said, /does not match/);
+  assert.equal(old.ran, null, 'the scenarios ran on another tree\'s programs');
+
+  tree.staged('new');
+  const now = tree.run();
+  assert.equal(now.status, 0, now.said);
+  assert.equal(now.ran, `RAVINE_GVPROXY=${tree.vm}/gvproxy\nRAVINE_KERNEL=${tree.vm}/Image\nRAVINE_LIBKRUN=${tree.vm}/libkrun.dylib\n`);
+});
+
+test('the acceptance check takes a program named by hand, and says what comes from another tree beside it', () => {
+  const tree = acceptanceTree('acceptance by hand');
+  tree.staged('old');
+  const own = tree.run({ RAVINE_GVPROXY: '/built/gvproxy' });
+  assert.equal(own.status, 0, own.said);
+  assert.match(own.ran, /^RAVINE_GVPROXY=\/built\/gvproxy$/m);
+  assert.match(own.said, /does not match/);
+  const all = tree.run({ RAVINE_GVPROXY: '/built/gvproxy', RAVINE_KERNEL: '/built/Image', RAVINE_LIBKRUN: '/built/libkrun.dylib' });
+  assert.equal(all.status, 0, all.said);
+  assert.doesNotMatch(all.said, /does not match/);
 });
