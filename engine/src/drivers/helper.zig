@@ -1449,7 +1449,7 @@ pub const HelperDriver = struct {
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
             // With no holder there is nothing to wipe it from.
             .delete_secret => |*e| if (turn.holder) |i| self.wipeHolder(client, @backingInt(e.holders.constSlice()[i]), @backingInt(e.secret)) else .ok,
-            .create_checkpoint => |e| self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint)),
+            .create_checkpoint => |e| forTrigger(e.trigger, try self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint))),
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
             .fork_computer => |*e| self.forkComputer(client, job, e),
             .open_link => |*e| self.openLink(e),
@@ -2470,6 +2470,18 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         return self.takeStopped(dir, checkpoint_id);
+    }
+
+    /// What a checkpoint taken for `trigger` that ended as `outcome` answers. The one before a drop
+    /// says only that it cannot be taken, whatever the cause: the drop goes on without it.
+    fn forTrigger(trigger: api.CheckpointTrigger, outcome: Outcome) Outcome {
+        return switch (outcome) {
+            .failed => switch (trigger) {
+                .before_drop => .{ .failed = .cannot_save },
+                .asked, .scheduled, .before_restore => outcome,
+            },
+            .ok, .gave_up => outcome,
+        };
     }
 
     fn takeStopped(self: *HelperDriver, dir: [:0]const u8, checkpoint_id: u64) Outcome {

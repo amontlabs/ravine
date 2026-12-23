@@ -4002,6 +4002,69 @@ test "a setup and a fork that fail leave no folder, and one of another computer'
     try testing.expect(exists(other));
 }
 
+/// A checkpoint of computer 1, taken for `trigger`.
+fn checkpointOf(id: u64, trigger: api.CheckpointTrigger) core.Effect {
+    return .{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(id), .label = null, .trigger = trigger } };
+}
+
+/// Gives the computer in `dir` the files of checkpoints 1 to `n`, none of which holds a copy, as
+/// when nothing changed since.
+fn writeCheckpoints(dir: [:0]const u8, n: usize) !void {
+    for (1..n + 1) |id| {
+        var name: [storage.io.name_max]u8 = undefined;
+        try writeTestFile(dir, storage.chain.data_name(&name, id), "", 0o600);
+        try writeTestFile(dir, storage.chain.idx_name(&name, id), "", 0o600);
+    }
+}
+
+test "a computer that cannot be saved any more is dropped all the same" {
+    const Case = enum { most_checkpoints, disk_gone, folder_gone, disk_too_large, disk_unreadable };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ dir, storage.chain.disk_name });
+        switch (case) {
+            .most_checkpoints => {
+                try writeCheckpoints(dir, storage.chain.deltas_max - 1);
+                try testing.expectEqual(ok, try b.run(checkpointOf(storage.chain.deltas_max, .asked)));
+            },
+            .disk_gone => try sys.unlink(disk),
+            .folder_gone => try helper.removeTree(testing.allocator, dir, 4),
+            .disk_too_large => {
+                const fd = try sys.open(disk, .write_existing);
+                defer sys.close(fd);
+                try testing.expectEqual(@as(c_int, 0), c.ftruncate(fd, @intCast((storage.chain.disk_blocks_max + 1) * storage.image.block_size)));
+            },
+            .disk_unreadable => try sys.chmod(disk, 0),
+        }
+        // Another checkpoint says that it failed; the one of a drop, that the drop has to go on
+        // without it.
+        const asked = try b.run(checkpointOf(300, .asked));
+        try testing.expect(asked == .failed and asked.failed != .cannot_save);
+        try testing.expectEqual(Outcome{ .failed = .cannot_save }, try b.run(checkpointOf(301, .before_drop)));
+        try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
+        try testing.expect(!exists(dir));
+    }
+}
+
+test "a drop does not go on without its checkpoint while a helper may hold the disk" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 200 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    f.kept.getPtr(.checkpoint).store(true, .release);
+    try testing.expectEqual(Outcome.gave_up, try b.run(checkpointOf(1, .before_drop)));
+}
+
 test "a start asked again right after the engine started waits for the lifeline of a helper whose gvproxy starts again" {
     for ([_]helper.LaunchMode{ .direct, .launchd }) |mode| {
         var b: Bench = undefined;

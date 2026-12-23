@@ -2780,11 +2780,12 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
                     .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .close_port => {},
                     .import_files, .grant_service, .revoke_service => {},
                 },
-                .failed, .disk_too_small, .unknown_checkpoint => {},
+                .failed, .disk_too_small, .unknown_checkpoint, .cannot_save => {},
                 .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => {},
             },
             .ok, .gave_up => {},
         }
+        if (try dropUnsaved(ctx, i, r.outcome)) return;
         // An effect waiting to be asked again is not out with its driver: an answer to it is to
         // an engine that handed it out before it started again, and is taken all the same.
         const outcome: moves.Outcome = switch (r.outcome) {
@@ -3054,6 +3055,38 @@ fn answerTaken(state: *State, work: *const Work) void {
     }
 }
 
+/// Goes on with the drop at `index` when its driver says that the checkpoint a drop takes first
+/// cannot be taken, and says whether it did. The drop deletes that checkpoint with the computer's
+/// others: going on loses nothing more, and only the record's last stretch ends at none. A
+/// computer whose disk is full, damaged or gone can so be removed. A driver that gave up is not
+/// taken so: a helper may still write that disk.
+fn dropUnsaved(ctx: *Ctx, index: usize, outcome: effects.DriverOutcome) Error!bool {
+    const state = ctx.state;
+    switch (outcome) {
+        .failed => |f| switch (f) {
+            .cannot_save => {},
+            .failed, .disk_too_small, .unknown_checkpoint, .port_busy => return false,
+            .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => return false,
+        },
+        .ok, .gave_up => return false,
+    }
+    const op = &state.operations.items[index];
+    switch (op.work) {
+        .control => |*w| {
+            const save = w.save orelse return false;
+            if (save.taken) return false;
+            checkpointFailed(state, save.checkpoint);
+            w.save = null;
+        },
+        .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => return false,
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => return false,
+    }
+    op.effect = try nextId(ids.EffectId, &state.next.effect);
+    emitEffect(ctx, op);
+    ctx.out.changed = true;
+    return true;
+}
+
 /// Moves the operation at `index` to its next step when its driver's answer calls for one, and
 /// says whether it did: the save of a restore or a drop is taken and its main effect follows; a
 /// narrowing, a deletion or a bind that failed waits, and is asked again once the clock passes
@@ -3236,7 +3269,8 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             .failed, .gave_up => try removeComputer(ctx, w.fork),
         },
         .control => |w| {
-            // A drop whose save was not taken drops nothing: the computer is where it was.
+            // A drop whose save was not taken, and that did not go on without it (`dropUnsaved`),
+            // drops nothing: the computer is where it was.
             if (w.save) |save| if (!save.taken) checkpointFailed(state, save.checkpoint);
             switch (moves.end(w.control, w.before, outcome)) {
                 .state => |to| {
