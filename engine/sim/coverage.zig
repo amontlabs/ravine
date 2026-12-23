@@ -583,7 +583,7 @@ pub fn bucketAt(cov: *Coverage, family: Family, i: usize) ?Bucket {
             const tags = std.enums.values(std.meta.Tag(api.Accepted));
             if (i >= tags.len) return null;
             const tag = tags[i];
-            return .{ .family = family, .name = .of("{s}", .{@tagName(tag)}), .hits = cov.accepted.getPtr(tag), .tracked = tag != .port };
+            return .{ .family = family, .name = .of("{s}", .{@tagName(tag)}), .hits = cov.accepted.getPtr(tag), .tracked = true };
         },
         .refused => return namedFailure(family, &cov.refused, i),
         .failed => return namedFailure(family, &cov.failed, i),
@@ -597,8 +597,7 @@ pub fn bucketAt(cov: *Coverage, family: Family, i: usize) ?Bucket {
             if (i >= works.len * outcomes.len) return null;
             const work = works[i / outcomes.len];
             const outcome = outcomes[i % outcomes.len];
-            // Manual `ports.open` work waits for `ports-reached-from-your-mac` after MVP (B13).
-            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(work), @tagName(outcome) }), .hits = cov.works.getPtr(work).getPtr(outcome), .tracked = work != .open_port };
+            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(work), @tagName(outcome) }), .hits = cov.works.getPtr(work).getPtr(outcome), .tracked = true };
         },
         .failures => return plain(family, &cov.failures, i),
         .cells => {
