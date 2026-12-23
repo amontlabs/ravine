@@ -348,6 +348,16 @@ public final class FleetStore {
     @ObservationIgnored private let hasCustomServerChecker: Bool
     @ObservationIgnored private let hasCustomServerInstaller: Bool
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
+    /// A clock that stands still while this Mac sleeps.
+    @ObservationIgnored private let awakeNs: @Sendable () -> UInt64
+    /// A sleep of this Mac with a server connected: when, by that clock, and when something last came from
+    /// the server since.
+    private struct Slept {
+        let awakeNs: UInt64
+        var heardNs: Int64?
+    }
+    /// The last one of each server, while that connection lasts.
+    @ObservationIgnored private var slept: [HostID: Slept] = [:]
     @ObservationIgnored private var started = false
     @ObservationIgnored private var remoteHostsStopped = false
     /// Holds each add until `hosts.json` holds it, each removal until the host's SSH entries are
@@ -506,7 +516,8 @@ public final class FleetStore {
         ravineProgramPath: String? = nil,
         localVersion: String? = nil,
         recheckAfter: Duration = .seconds(60),
-        nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) }
+        nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
+        awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
     ) {
         self.local = local
         self.localVersion = Self.resolveLocalVersion(override: localVersion)
@@ -580,6 +591,7 @@ public final class FleetStore {
         self.bundleDirectoryProvider = bundleDirectoryProvider ?? { FleetStore.defaultLinuxBundleDirectory() }
 
         self.nowNs = nowNs
+        self.awakeNs = awakeNs
         self.recheckAfter = recheckAfter
         seenWriter = SeenWriter(writing: hostChanges)
         // `~/.ssh/config` can be a link to a slow disk, and the CLI link is looked for along `PATH`.
@@ -778,6 +790,7 @@ public final class FleetStore {
         if selectedHost == host { selectedHost = .local }
         remoteHosts.remove(at: index)
         lastSeenNs[host] = nil
+        slept[host] = nil
         let store = remoteStores.removeValue(forKey: name)
         store?.connectionObserver = nil
         store?.projectionObserver = nil
@@ -850,8 +863,15 @@ public final class FleetStore {
             guard let self else { return }
             if state.isLive || wasLive {
                 self.refreshPlatform(for: host)
-                self.noteSeen(host)
+                // Found lost a while after this Mac woke: it was last seen as the Mac went to sleep, or as
+                // something came from it since.
+                if !state.isLive, let slept = self.slept[host], self.mayBeGoneSince(slept) {
+                    if let heard = slept.heardNs { self.noteSeen(host, at: heard) }
+                } else {
+                    self.noteSeen(host)
+                }
             }
+            self.slept[host] = nil
             let updating = if case .remote(let name) = host { self.updateTasks[name] != nil } else { false }
             if !updating, case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
                 let asks: Bool
@@ -888,6 +908,7 @@ public final class FleetStore {
             store.projectionObserver = { [weak self, weak store] projection in
                 previousProj?(projection)
                 guard let self, let store else { return }
+                if self.slept[host] != nil { self.slept[host]?.heardNs = self.nowNs() }
                 let current = projection.computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
                 let changed = lastComputers != current
                 lastComputers = current
@@ -1673,8 +1694,23 @@ public final class FleetStore {
         registryError = nil
     }
 
-    private func noteSeen(_ host: HostID) {
-        let now = nowNs()
+    /// This Mac is about to sleep: each server connected was last seen now. One that no longer answers once
+    /// the Mac is awake is found out only after a while, and was not seen in between.
+    public func macWillSleep() {
+        for host in remoteHosts.map(\.id) where store(for: host)?.connectionState.isLive == true {
+            noteSeen(host)
+            slept[host] = Slept(awakeNs: awakeNs())
+        }
+    }
+
+    /// How long awake a connection whose server is gone can stay open: `ssh` asks every 15 s and gives up
+    /// after three answers missed (`engine/src/io/remote.zig`). One open for longer was answered since.
+    private static let silenceMaxNs: UInt64 = 75_000_000_000
+
+    private func mayBeGoneSince(_ slept: Slept) -> Bool { awakeNs() - slept.awakeNs < Self.silenceMaxNs }
+
+    private func noteSeen(_ host: HostID, at seen: Int64? = nil) {
+        let now = seen ?? nowNs()
         lastSeenNs[host] = now
         guard case .remote(let name) = host, let registry else { return }
         let osWord: String? = switch observedPlatforms[host] { case .linux: "linux"; case .mac: "darwin"; case .other, nil: nil }

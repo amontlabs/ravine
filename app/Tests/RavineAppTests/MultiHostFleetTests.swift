@@ -100,7 +100,9 @@ final class FleetHarness {
     init(
         remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
         localFactory: EngineSessionController.ClientFactory? = nil, hostSshSyncer: FleetStore.HostSshSyncer? = nil,
-        hostSshDropper: FleetStore.HostSshDropper? = nil, holding: [String: DispatchSemaphore] = [:]
+        hostSshDropper: FleetStore.HostSshDropper? = nil, holding: [String: DispatchSemaphore] = [:],
+        nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
+        awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
     ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -131,7 +133,7 @@ final class FleetHarness {
             storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
             cliLinkReader: FleetHarness.noCliLink, hostSshSyncer: hostSshSyncer, hostSshDropper: hostSshDropper,
-            nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
+            nowNs: nowNs, awakeNs: awakeNs)
     }
 
     /// A store of `engine`, as the fleet's tests have it: following and reconnecting quickly.
@@ -711,6 +713,60 @@ final class FleetHarness {
     }
 
     /// A server that went away while this Mac slept was last seen as it went to sleep, or as something came
+    /// from it after: not when the Mac, awake again, finds its connection gone.
+    @Test func aServerLostWhileThisMacSleptWasLastSeenBeforeIt() async throws {
+        let now = Mutex<Int64>(1_000), awake = Mutex<UInt64>(1)
+        let second: UInt64 = 1_000_000_000
+        let h = try FleetHarness(nowNs: { now.withLock { $0 } }, awakeNs: { awake.withLock { $0 } })
+        func lost() async throws {
+            h.remote().crash()
+            try await h.eventually("lost") { !h.fleet.canAct(on: devbox) }
+        }
+        func live() async throws {
+            h.remote().restart()
+            try await h.settle(devbox, h.remote(), "devbox live")
+        }
+        h.fleet.start()
+        try await live()
+
+        // Asleep at 2,000 and awake at 50,000. The connection is found gone 40 s later.
+        now.withLock { $0 = 2_000 }
+        h.fleet.macWillSleep()
+        now.withLock { $0 = 50_000 }
+        awake.withLock { $0 += 40 * second }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 2_000)
+        try await waitUntil("it is written") { (try? h.registry.load())?.first?.lastSeenNs == 2_000 }
+
+        // Something came from it after the Mac woke: it was there then.
+        now.withLock { $0 = 60_000 }
+        try await live()
+        h.fleet.macWillSleep()
+        now.withLock { $0 = 70_000 }
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, h.remote())
+        now.withLock { $0 = 90_000 }
+        awake.withLock { $0 += 40 * second }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 70_000)
+
+        // Still connected long after: it answered `ssh` all the while.
+        now.withLock { $0 = 100_000 }
+        try await live()
+        h.fleet.macWillSleep()
+        now.withLock { $0 = 200_000 }
+        awake.withLock { $0 += 3_600 * second }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 200_000)
+
+        // Without a sleep nothing changes.
+        now.withLock { $0 = 300_000 }
+        try await live()
+        now.withLock { $0 = 310_000 }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 310_000)
+        await h.cleanUp()
+    }
+
     /// Quitting waits for the engine it stopped to exit even while `ravine` holds the lock of
     /// `hosts.json` and an add waits for it.
     @Test func aQuitWaitsForTheEngineToExitWhileAnAddWaitsForHostsJson() async throws {

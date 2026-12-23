@@ -94,6 +94,12 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.applicationIconImage = RavineIconRenderer.appIconImage()
         NSApp.activate()
         KeyboardFocusTracker.shared.install()
+        // Never taken away: the delegate lives as long as the app.
+        _ = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [fleet] _ in
+            MainActor.assumeIsolated { fleet.macWillSleep() }
+        }
         fleet.start()
     }
 
