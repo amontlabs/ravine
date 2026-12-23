@@ -713,7 +713,7 @@ test "a bucket no history can meet is not tracked" {
     meetAll(&cov);
     // A failure the core never refuses a call with, and a cell the core never reads.
     cov.refused.getPtr(.engine_unreachable).* = 0;
-    cov.failed.getPtr(.table_full).* = 0;
+    cov.failed.getPtr(.unknown_link).* = 0;
     cov.cells.getPtr(.start).getPtr(.forked).getPtr(.setting_up).getPtr(.refused).* = 0;
     cov.cells.getPtr(.start).getPtr(.forked).getPtr(.stopped).getPtr(.refused).* = 0;
     try testing.expectEqual(@as(usize, 0), cov.holes().count);
