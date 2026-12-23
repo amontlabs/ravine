@@ -1847,8 +1847,9 @@ pub const Follower = struct {
             const staged = self.following.staged.len;
             self.following.receive(self.events.history, record) catch |err| switch (err) {
                 // An event of another history, one that does not follow the last, one about a
-                // row the follower does not hold, or more events than an input has.
-                error.HistoryMismatch, error.Gap, error.UnknownRow, error.TableFull => return self.lost(),
+                // row the follower does not hold, one that adds a row under an id given before, or
+                // more events than an input has.
+                error.HistoryMismatch, error.Gap, error.UnknownRow, error.IdNotNew, error.TableFull => return self.lost(),
             };
             // The input's events are still where they were staged, this one after them.
             if (record.ends_input) self.applied.appendSliceAssumeCapacity(self.following.staged.items[0 .. staged + 1]);
@@ -3400,6 +3401,49 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
     }
 }
 
+
+test "an event of a row the client holds already is not followed, and nothing of it is shown" {
+    const gpa = testing.allocator;
+    const state = try gpa.create(core.State);
+    defer gpa.destroy(state);
+    core.invariants.fixture(state);
+    const whole = try gpa.create(Projection);
+    defer gpa.destroy(whole);
+    whole.fill(state);
+    const f = try Follower.create(gpa, "/nowhere", .{});
+    defer f.close();
+    f.following.resetTo(whole);
+    const row = &whole.computers.items[0];
+    const sent = try gpa.create(api.Events);
+    defer gpa.destroy(sent);
+    sent.history = whole.history;
+    sent.records.len = 0;
+    try sent.records.append(.{
+        .seq = @fromBackingInt(@backingInt(whole.seq) + 1),
+        .ends_input = true,
+        .event = .{ .computer_added = .{
+            .computer = row.id,
+            .name = row.name,
+            .state = .running,
+            .network_mode = row.network_mode,
+            .parent_computer = null,
+            .parent_checkpoint = null,
+            .op = null,
+        } },
+    });
+    const buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(buf);
+    const frame = socket.encodeMessage(buf, .events, 0, 0, &socket.no_nonce, sent);
+    const body = buf[api.header_size..frame.len];
+    const got = f.receive(&.{
+        .header = .{ .version = api.version, .kind = .events, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = 0, .number = 0 },
+        .body = body,
+    });
+    try testing.expectError(error.ProtocolViolation, got);
+    try testing.expectEqual(@as(usize, 0), f.applied.items.len);
+    try testing.expectEqual(whole.computers.len, f.view().computers.len);
+    try testing.expect(core.invariants.projectionHolds(f.view()));
+}
 test "appendChunk rejects mixed chunk stream kinds with ProtocolViolation" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
