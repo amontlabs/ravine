@@ -7,5 +7,6 @@
   "suggest": {
     "verdict": "take",
     "why": "A 30-day per-computer CA broke every long-running computer after 30 days while reusing the exact same private key; a ten-year lifetime keeps long-lived computers working with identical key isolation."
-  }
+  },
+  "verdict": "take"
 }
