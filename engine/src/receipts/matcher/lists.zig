@@ -40,6 +40,8 @@ pub const Shown = struct {
     /// The names made and removed, and whether any was.
     names: Change = .{},
     named: bool = false,
+    /// The file was made in it, whether it was gone again by then or not.
+    made: bool = false,
     /// Data landed.
     lands: bool = false,
     did: Did = .{},
@@ -97,6 +99,9 @@ pub const Fold = enum {
     kernel_gap,
     /// The disk never said what they are to be held against.
     nothing,
+    /// The file was made in the transaction with no report of it: which names it had before those the
+    /// reports made, moved or removed is not known.
+    made_unsaid,
 };
 
 /// The lists of one file.

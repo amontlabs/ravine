@@ -849,6 +849,63 @@ test "a file made with no report is a hidden act, whoever writes or removes it i
     try w.expect(f + 1, .{ .matched = run_a });
 }
 
+test "what a program says of the names of a file made in hiding in its transaction is no lie" {
+    const key: FileKey = .{ .dev = root_dev, .ino = 2712, .gen = 4 };
+    const x = try entry(500, "x");
+    const y = try entry(500, "y");
+    const nothing: ReportOpinion = .{ .none = .nothing_to_compare };
+    // B makes the file with no report, and holds it open or not. A removes its name, moves it or links it;
+    // `hides`: B gives it one more name with no report.
+    const Does = enum { removes, moves, links, sets };
+    for (std.enums.values(Does)) |does| for ([_]bool{ false, true }) |hides| {
+        errdefer std.debug.print("{t}, one more name in hiding {any}\n", .{ does, hides });
+        var w = try W.init();
+        defer w.deinit();
+        try w.rep(100, switch (does) {
+            .removes => .{ .name = .{ .op = .unlink, .file = key, .tid = 20, .entry = x } },
+            .moves => .{ .name = .{ .op = .rename, .file = key, .tid = 20, .entry = y, .old = x } },
+            .links => .{ .name = .{ .op = .link, .file = key, .tid = 20, .entry = y } },
+            .sets => .{ .setattr = .{ .file = key, .tid = 20, .mode = 0o600 } },
+        });
+        const said = w.m.nextReport() - 1;
+        const first: ?types.Entry = switch (does) {
+            .removes => null,
+            .moves => y,
+            .links, .sets => x,
+        };
+        const made: FileFact = .{ .op = .create, .file = key, .mode = 0o600, .entry = first };
+        const linked: FileFact = .{ .op = .link, .file = key, .mode = 0o600, .entry = y };
+        const hidden: FileFact = .{ .op = .link, .file = key, .mode = 0o600, .entry = try entry(600, "z") };
+        var facts: [3]FileFact = undefined;
+        facts[0] = made;
+        var n: usize = 1;
+        for ([_]FileFact{ linked, hidden }, [_]bool{ does == .links, hides }) |fact, shown| if (shown) {
+            facts[n] = fact;
+            n += 1;
+        };
+        const f = try w.commit(20, facts[0..n]);
+        try testing.expectEqual(nothing, w.m.ofReport(said).?);
+        // The making is no other act's, and the name in hiding is not A's.
+        try w.expect(f, .{ .unattributed = .no_report });
+        if (does == .links) try w.expect(f + 1, .{ .matched = run_a });
+        if (hides) try w.expect(f + n - 1, .{ .unattributed = .no_report });
+    };
+    // Of a file whose making is said, a name the disk does not show is one.
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(200, .{ .name = .{ .op = .create, .file = key, .tid = 20, .entry = x } });
+    try w.rep(100, .{ .name = .{ .op = .link, .file = key, .tid = 20, .entry = y } });
+    const lie = w.m.nextReport() - 1;
+    _ = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o600, .entry = x }});
+    try testing.expectEqual(ReportOpinion.mismatch, w.m.ofReport(lie).?);
+    // And so is a mode it does not have, whoever made it.
+    const other: FileKey = .{ .dev = root_dev, .ino = 2713, .gen = 4 };
+    try w.rep(100, .{ .setattr = .{ .file = other, .tid = 21, .mode = 0o600 } });
+    const mode = w.m.nextReport() - 1;
+    _ = try w.commit(21, &.{.{ .op = .create, .file = other, .mode = 0o644, .entry = x }});
+    try testing.expectEqual(ReportOpinion.mismatch, w.m.ofReport(mode).?);
+}
+
 test "a file that never had a name at a commit is its maker's from its making to its freeing" {
     // `mkstemp` then `unlink`, and `O_TMPFILE`; written, or not; held open over the commit. And the same
     // with no report.
@@ -2319,9 +2376,10 @@ test "a report whose fellow the ring lost before it is not called a lie" {
         try w.rep(100, .{ .name = .{ .op = .unlink, .file = key, .tid = 20, .entry = try entry(500, "tmp") } });
         const report = w.m.nextReport() - 1;
         const made = try w.commit(20, &.{.{ .op = .create, .file = key, .mode = 0o600 }});
-        // What was lost before the checkpoint is of no transaction after it: then it says what is not so.
+        // What was lost before the checkpoint is of no transaction after it: then the file was made in
+        // hiding, and nothing says whether it had the name.
         try w.expect(made, .{ .unattributed = if (before_a_checkpoint) .no_report else .gap });
-        try testing.expectEqual(if (before_a_checkpoint) ReportOpinion.mismatch else ReportOpinion{ .none = .kernel_gap }, w.m.ofReport(report).?);
+        try testing.expectEqual(ReportOpinion{ .none = if (before_a_checkpoint) .nothing_to_compare else .kernel_gap }, w.m.ofReport(report).?);
     }
 }
 

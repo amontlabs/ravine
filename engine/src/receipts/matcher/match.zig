@@ -1835,6 +1835,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             } else try self.fold(r.count, r.body.file().?, tid, f.mark);
             switch (result) {
                 .matched, .nothing => self.account(sum, j, says, covers),
+                // A name no report says can be one its maker gave it in hiding.
+                .made_unsaid => if (!of_name or sum.told) self.account(sum, j, says, covers),
                 // The report lost could be another run's, of the same act.
                 .kernel_gap => sum.gap = true,
                 .matched_seen => if (!of_name or self.isNameSeen(j)) {
@@ -1880,6 +1882,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (!h.is.own and !sum.any and self.forgotten[f.count].blocks and (f.count != self.current or self.blind.any(c))) sum.gap = true;
                 return;
             };
+            const here = self.lists.inCommit(self.listOf(f.count, key), c).?;
             const says: Answered.Says = .{
                 .mark = f.mark,
                 .op = h.op,
@@ -1889,11 +1892,12 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 .needs = sum.needs.bits(),
                 .any = sum.any,
                 .gap = sum.gap,
-                // A name in a directory whose blocks are forgotten is not seen: which are said matters.
-                .told = !h.is.name or !self.forgotten[f.count].blocks or self.isNameTold(f, key),
+                // A name in a directory whose blocks are forgotten is not seen, nor who gave a file those it
+                // was made with: which are said matters.
+                .told = !h.is.name or !(self.forgotten[f.count].blocks or here.made) or self.isNameTold(f, key),
                 .nameless = h.change.isNone(),
             };
-            var answers = self.lists.answersOf(self.lists.inCommit(self.listOf(f.count, key), c).?);
+            var answers = self.lists.answersOf(here);
             while (answers.next()) |x| {
                 self.walked(1);
                 if (std.meta.eql(x.says, says)) return sum.merge(&x.sum);
@@ -2079,6 +2083,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 last.commit = commit_n;
                 last.names = .{};
                 last.named = false;
+                last.made = false;
                 last.lands = false;
                 last.did = .{};
                 last.taken = .{};
@@ -2092,6 +2097,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     self.countNames(l.count, h, &last.known, commit_n);
                     last.names.sum +%= h.change.sum;
                     if (h.is.name) last.named = true;
+                    if (h.op == .create or h.is.unused) last.made = true;
                     if (h.is.lands) last.lands = true;
                     links = h.links orelse links;
                     if ((h.op == .change and !h.is.freed and !h.is.accessed) or h.op == .create) changed = true;
@@ -2437,7 +2443,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     continue;
                 };
                 switch (try self.fold(f.count, nm.file, c, f.mark)) {
-                    .matched, .cancelled_out, .nothing => self.account(sum, j, h.parts, .content),
+                    .matched, .cancelled_out, .nothing, .made_unsaid => self.account(sum, j, h.parts, .content),
                     // Another name could have been made in a directory whose names are not seen.
                     .matched_seen => if (self.isBlind(f.count, key.ino, c)) {
                         sum.gap = true;
@@ -2777,7 +2783,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (made and told.isNone() and shown.isNone()) return .cancelled_out;
             const all = told.eql(shown);
-            if (!all and !told_seen.eql(shown)) {
+            const unsaid = !made and if (here) |x| x.made else false;
+            if (!all and !told_seen.eql(shown) and !unsaid) {
                 // The names of a file from before anything was seen are not known: nor is that the
                 // disk still shows the one said removed.
                 if (only_removed and !seen and self.leftUpTo(l, tid) == .before) return .nothing;
@@ -2785,7 +2792,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             }
             if (attributes and st == null and !names) return .nothing;
             if (mode == .not_shown or (length == .not_shown and !wrote)) return .mismatch;
-            return if (all) .matched else .matched_seen;
+            if (all) return .matched;
+            return if (unsaid) .made_unsaid else .matched_seen;
         }
 
         // --- the reports' own opinions ----------------------------------------------------
@@ -2857,6 +2865,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     .{ .none = .kernel_gap }
                 else
                     .mismatch,
+                .made_unsaid => .{ .none = if (try self.lostFellow(j, seen.mark)) .kernel_gap else .nothing_to_compare },
                 .cancelled_out => .{ .none = .cancelled_out },
                 .kernel_gap => .{ .none = .kernel_gap },
                 .nothing => .{ .none = .nothing_to_compare },
