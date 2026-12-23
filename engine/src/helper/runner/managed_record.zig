@@ -1078,7 +1078,8 @@ pub const Link = struct {
     /// came after, last.
     fn withSince(l: *Link, fields: []const u8, since: ?u64) []const u8 {
         const id = since orelse return fields;
-        const more = std.fmt.bufPrint(l.fields_buf[fields.len - 1 ..], ",\"since\":{d}}}", .{id}) catch |err| switch (err) {
+        const after = if (fields.len > "{}".len) "," else "";
+        const more = std.fmt.bufPrint(l.fields_buf[fields.len - 1 ..], "{s}\"since\":{d}}}", .{ after, id }) catch |err| switch (err) {
             // `kept_line_max` holds any: a line that named none would be put by its number.
             error.NoSpaceLeft => return fields,
         };
@@ -3110,6 +3111,21 @@ test "a line as long as a source gives still names its checkpoint, and is kept" 
     const s = &link.streams[indexOf(.boundary)];
     try testing.expectEqual(@as(usize, 2), s.len);
     try testing.expect(std.mem.endsWith(u8, s.body(s.at(1)), "nnn\",\"since\":18446744073709551615}"));
+}
+
+test "a line of the boundary's with no field of its own reads, and names its checkpoint" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .moments = true });
+    defer link.destroy();
+    const hook = link.boundaryHook();
+    const s = &link.streams[indexOf(.boundary)];
+    // Its kind, and the fields every line of the boundary has, which the record says itself.
+    const line = "{\"t\":1,\"computer\":\"x\",\"kind\":\"lookup\"}";
+    hook.line_fn(hook.ctx, line);
+    link.diskAt(3);
+    hook.line_fn(hook.ctx, line);
+    try testing.expectEqual(@as(usize, 3), s.len);
+    try testing.expectEqualStrings("\x06lookup{}", s.body(s.at(0)));
+    try testing.expectEqualStrings("\x06lookup{\"since\":3}", s.body(s.at(2)));
 }
 
 test "an opinion is one line naming the matcher, the fact and what it decided" {
