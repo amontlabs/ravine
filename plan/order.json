@@ -314,6 +314,7 @@
       "entries": [
         "network-modes-v4",
         "ending-the-encrypted-connection-v3",
+        "ending-the-encrypted-connection-v4",
         "explicit-hosts-and-reading",
         "promise-holds-when-known",
         "where-rules-run",
