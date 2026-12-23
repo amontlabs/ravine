@@ -362,9 +362,9 @@ const Fetch = struct {
     }
 };
 
-/// The network of one attempt: Zig's own, but that a connection it made is known here, so that it
-/// can be shut from another thread. Zig's client waits for a server without end, in the TLS
-/// handshake and in every read.
+/// The network of one attempt: Zig's own, but that every connection it made is known here, so that
+/// it can be shut from another thread. Zig's client waits for a server without end, in the TLS
+/// handshake and in every read, and connects to each address of a name before it uses one.
 const Line = struct {
     threaded: std.Io.Threaded = .init_single_threaded,
     vtable: std.Io.VTable = undefined,
@@ -372,8 +372,10 @@ const Line = struct {
     stopping: ?*const std.atomic.Value(bool),
     stall_ms: u32,
     mutex: sys.Mutex = .{},
-    /// The connection open now; null before one is, and once it is being closed. Under the mutex.
-    fd: ?sys.Fd = null,
+    /// The connections open now, `open` of them: one is in from when it is made until it is being
+    /// closed. Under the mutex.
+    fds: [open_max]sys.Fd = undefined,
+    open: usize = 0,
     /// When the server was last heard, or its connection made.
     heard_ns: std.atomic.Value(u64) = .init(0),
     /// The connection was shut here, not by the server.
@@ -386,6 +388,8 @@ const Line = struct {
     const look_ms = 100;
     /// The longest a connection takes to be made.
     const connect_ms = 30_000;
+    /// The most addresses that Zig's client takes of one name.
+    const open_max = 32;
 
     fn start(l: *Line) error{SystemResources}!void {
         l.inner = l.threaded.io().vtable;
@@ -471,7 +475,10 @@ const Line = struct {
         l.heard();
         l.mutex.lock();
         defer l.mutex.unlock();
-        l.fd = fd;
+        // One that the watcher does not know could hold the call for good.
+        if (l.open == l.fds.len) return error.SystemResources;
+        l.fds[l.open] = fd;
+        l.open += 1;
         return .{ .handle = fd, .address = address.* };
     }
 
@@ -495,8 +502,9 @@ const Line = struct {
             // Its number may be another file's once it is closed: the watcher lets go of it first.
             l.mutex.lock();
             defer l.mutex.unlock();
-            for (sockets) |s| if (l.fd == s.handle) {
-                l.fd = null;
+            for (sockets) |s| if (std.mem.indexOfScalar(sys.Fd, l.fds[0..l.open], s.handle)) |at| {
+                l.open -= 1;
+                l.fds[at] = l.fds[l.open];
             };
         }
         l.inner.netClose(userdata, sockets);
@@ -509,7 +517,7 @@ const Line = struct {
             if (silent or isStopped(l.stopping)) {
                 l.mutex.lock();
                 defer l.mutex.unlock();
-                if (l.fd) |fd| {
+                for (l.fds[0..l.open]) |fd| {
                     l.shut.store(true, .release);
                     _ = c.shutdown(fd, c.SHUT.RDWR);
                 }
@@ -1423,6 +1431,86 @@ test "a server that sends without end is left once it sent more than the file ma
         opts.urls = &.{ url, good_url };
         try fetchVerified(gpa, opts);
     }
+}
+
+/// Takes every connection of two listeners and says nothing on any, until `done` or for `quiet_ms`.
+const QuietPair = struct {
+    listening: [2]sys.Fd,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(q: *QuietPair) void {
+        var held: [16]sys.Fd = undefined;
+        var n: usize = 0;
+        defer for (held[0..n]) |fd| sys.close(fd);
+        for (0..quiet_ms / 20) |_| {
+            if (q.done.load(.acquire)) return;
+            var pfd: [2]io.socket.PollFd = undefined;
+            for (&pfd, q.listening) |*p, fd| p.* = .{ .fd = fd, .events = io.socket.poll_in, .revents = 0 };
+            _ = io.socket.pollMany(&pfd, 20) catch return;
+            for (pfd) |p| if (p.revents & io.socket.poll_in != 0 and n < held.len) {
+                const fd = c.accept(p.fd, null, null);
+                if (fd < 0) continue;
+                held[n] = fd;
+                n += 1;
+            };
+        }
+    }
+};
+
+/// How long one request to `host` at `port` lasts when nothing answers it, made as `Fetch.attempt`
+/// makes it, and called off after `cancel_ms` when it is given.
+fn quietRequest(host: []const u8, port: u16, stall_ms: u32, cancel_ms: ?u32) !u64 {
+    var stopping: std.atomic.Value(bool) = .init(false);
+    const Cancel = struct {
+        fn run(flag: *std.atomic.Value(bool), ms: u32) void {
+            sys.sleepMs(ms);
+            flag.store(true, .release);
+        }
+    };
+    const canceller = if (cancel_ms) |ms| try std.Thread.spawn(.{}, Cancel.run, .{ &stopping, ms }) else null;
+    defer if (canceller) |t| t.join();
+    var line: Line = .{ .stopping = &stopping, .stall_ms = stall_ms };
+    line.threaded.allocator = testing.allocator;
+    try line.start();
+    defer line.end();
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = line.io() };
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const uri = try std.Uri.parse(try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/ubuntu.img", .{ host, port }));
+    const begun = try sys.tryAwakeNs();
+    var req = try client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .keep_alive = false });
+    defer req.deinit();
+    try req.sendBodiless();
+    if (req.receiveHead(&.{})) |_| return error.TestUnexpectedResult else |_| {}
+    return (try sys.tryAwakeNs() - begun) / std.time.ns_per_ms;
+}
+
+test "a silent server whose name has two addresses holds neither a download that waited its time nor a cancelled one" {
+    // One port on both loopback addresses, which `localhost` names.
+    const four = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    try testing.expect(four >= 0);
+    defer sys.close(four);
+    const six = c.socket(c.AF.INET6, c.SOCK.STREAM, 0);
+    if (six < 0) return error.SkipZigTest;
+    defer sys.close(six);
+    var a4: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+    try testing.expectEqual(@as(c_int, 0), c.bind(four, @ptrCast(&a4), @sizeOf(c.sockaddr.in)));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(four, @ptrCast(&a4), &len));
+    const loopback: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    var a6: c.sockaddr.in6 = .{ .port = a4.port, .flowinfo = 0, .addr = loopback, .scope_id = 0 };
+    if (c.bind(six, @ptrCast(&a6), @sizeOf(c.sockaddr.in6)) != 0) return error.SkipZigTest;
+    for ([_]sys.Fd{ four, six }) |fd| try testing.expectEqual(@as(c_int, 0), c.listen(fd, 8));
+    const port = std.mem.bigToNative(u16, a4.port);
+
+    for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| for ([_]?u32{ null, 100 }) |cancel_ms| {
+        var quiet: QuietPair = .{ .listening = .{ four, six } };
+        const server = try std.Thread.spawn(.{}, QuietPair.run, .{&quiet});
+        defer server.join();
+        defer quiet.done.store(true, .release);
+        const took = try quietRequest(host, port, if (cancel_ms == null) 200 else 60_000, cancel_ms);
+        try testing.expect(took < quiet_ms / 2);
+    };
 }
 
 test "a server that sends little at a time is not taken for a silent one" {
