@@ -2109,12 +2109,22 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     const reply = cl.call(&setup) catch |err| {
         // The engine may have taken the setup: the computer of this name, if it holds one now,
         // is the one the stamp is for.
-        if (computerNamed(s, &name) catch null) |made| {
-            claim.asked(@backingInt(made.id)) catch |e| switch (e) {
-                error.IoFailed => {},
-            };
-            claim.leave();
-            left = true;
+        if (computerNamed(s, &name)) |found| {
+            if (found) |made| {
+                claim.asked(@backingInt(made.id)) catch |e| switch (e) {
+                    error.IoFailed => {},
+                };
+                claim.leave();
+                left = true;
+            }
+        } else |_| switch (err) {
+            error.OutcomeUnknown => {
+                // A stamp left under the name could be taken by an unrelated setup later.
+                const note = try std.fmt.allocPrint(gpa, "The engine could not be asked whether it took the setup. If ravine computers list shows {s} later, it may be made from the base system and not from recipe {s}: ravine computers drop {s} removes it.", .{ name.slice(), recipe_name, name.slice() });
+                defer gpa.free(note);
+                if (s.json) try jsonl.noticeLine(world.err, "may_lack_recipe", note) else try world.err.print("{s}\n", .{note});
+            },
+            error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => {},
         }
         return err;
     };

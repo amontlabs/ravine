@@ -72,6 +72,8 @@ const InOpts = struct {
     out: ?*std.Io.Writer = null,
     err: ?*std.Io.Writer = null,
     cwd: []const u8 = "/tmp",
+    /// How often the client tries again, 100 ms apart, an engine that is not there.
+    retries: ?u32 = null,
 };
 
 /// Runs the command in this process, with `args` as its command line.
@@ -92,6 +94,7 @@ fn runArgs(args: []const []const u8, opts: InOpts) !Ran {
         .follow_retries = 200,
     };
     if (opts.ssh) |path| world.client.ssh_path = path;
+    if (opts.retries) |n| world.client.retries = n;
     const code = command.run(&world, args);
     const o = try out.toOwnedSlice();
     errdefer gpa.free(o);
@@ -7128,6 +7131,38 @@ test "a setup from a recipe stopped before the engine is asked makes no computer
     try again.expectCode(0);
     try expectHolds(again.out, "its disk is kept");
 }
+
+/// `computers setup --recipe` run on a thread of its own, while its engine ends.
+const SetupAside = struct {
+    data: []const u8,
+    ran: anyerror!Ran = error.Timeout,
+
+    fn run(self: *SetupAside) void {
+        self.ran = runIn(self.data, &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{ .retries = 5 });
+    }
+};
+
+test "a setup from a recipe whose engine ended unanswered says that the computer may lack the recipe" {
+    var data = try RecipeData.make("cmd-recipe-died");
+    defer data.tmp.remove();
+    _ = try data.keep("tools", recipe_source);
+    var base_buf: sys.PathBuf = undefined;
+    const base = try data.base(&base_buf);
+    // The engine keeps the setup in its log, and ends before it answers.
+    const dying = try drivers.HelperDriver.init(gpa, .{ .data_dir = data.path(), .helper_bin = "/usr/bin/false", .base_disk_path = base, .start_timeout_ms = 2_000, .cmd_timeout_ms = 2_000, .poll_ms = 5, .workers = 2 });
+    defer dying.deinit();
+    const r = try support.Running.start(gpa, .{ .data = data.path(), .driver = dying.driver(), .clock_interval_ms = 3_600_000, .crash_after_flushes = 2, .ops = &support.no_flush_sys });
+    var setup: SetupAside = .{ .data = data.path() };
+    const t = try std.Thread.spawn(.{}, SetupAside.run, .{&setup});
+    const crashed = r.waitCrash(gpa);
+    t.join();
+    const ran = try setup.ran;
+    defer ran.deinit();
+    try crashed;
+    try ran.expectCode(2);
+    try expectHolds(ran.err, "may be made from the base system and not from recipe tools: ravine computers drop web removes it.");
+}
+
 fn writeFiles20000(scope: *recorder.Scope, t: i64) anyerror!void {
     for (0..20_000) |i| {
         var buf: [400]u8 = undefined;
