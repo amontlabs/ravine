@@ -1013,7 +1013,7 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     }
     func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try inner.recordHead(computer: computer) }
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try inner.recordVerify(computer: computer) }
-    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
+    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage {
         try inner.recordOpinions(computer: computer, limit: limit, afterLine: afterLine)
     }
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] {

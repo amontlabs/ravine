@@ -2283,6 +2283,168 @@ final class Harness {
         await h.stop()
     }
 
+    // MARK: Opinions
+
+    /// The line of the opinions' file that says the disk's line `n` was made by `run`.
+    static func opinionLine(_ n: Int, run: Int = 1) -> String {
+        #"{"classifier":"matcher","version":1,"process":7,"fact_index":\#(n),"fact_line":\#(n),"fact_count":3,"fact_source":"disk_tap","opinion":{"matched":\#(run)}}"#
+    }
+
+    /// The run each of the disk's lines `numbers` is said to be of.
+    static func runs(_ log: OpinionLog?, _ numbers: ClosedRange<Int>) -> [Int?] {
+        numbers.map { n in
+            let line = Wire.recordLine(
+                seq: UInt64(n), history: Wire.historyHex(1), eventSeq: UInt64(n), computer: 1, timeNs: Int64(n), kind: "file_change",
+                fields: ["op": "write", "path": "/a", "count": ["id": 3, "n": n]], outside: "disk_tap")
+            if case .factMatched(let run)? = log?.about(line) { return Int(run) }
+            return nil
+        }
+    }
+
+    /// A record grows while its inspector is open, and its opinions with it: each reading goes on from
+    /// the last line held. A helper takes off what it could not write whole, so the lines held may be
+    /// in the file no more: the app then lets go of them.
+    @Test func opinionsAreReadOnFromTheLastLineHeld() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        func file(_ lines: [String]) { h.engine.locked { h.engine.opinionsByComputer[c] = lines; h.engine.opinionAsks = [] } }
+        func read() async -> OpinionLog? {
+            #expect(await h.store.loadOpinions(computer: c))
+            return h.store.opinionsByComputer[c]?.value
+        }
+        func asked() -> [UInt64?] { h.engine.locked { h.engine.opinionAsks.map(\.after) } }
+        let ten = (1...10).map { Self.opinionLine($0) }
+        file(ten)
+        #expect(Self.runs(await read(), 1...10) == Array(repeating: 1, count: 10))
+
+        // Nothing new: one line is read. Then two more lines.
+        file(ten)
+        let held = await read()
+        #expect(asked() == [9] && held?.lines == 10)
+        file(ten + [Self.opinionLine(11), Self.opinionLine(12)])
+        #expect(Self.runs(await read(), 1...12) == Array(repeating: 1, count: 12))
+        #expect(asked() == [9])
+
+        // The last line was cut off, and another written in its place.
+        file(ten + [Self.opinionLine(11), Self.opinionLine(13, run: 2)])
+        #expect(Self.runs(await read(), 10...13) == [1, 1, nil, 2])
+        // Three lines were cut off and two others written.
+        file(Array(ten.prefix(9)) + [Self.opinionLine(10, run: 3), Self.opinionLine(12, run: 3)])
+        #expect(Self.runs(await read(), 9...13) == [1, 3, nil, 3, nil])
+        // The file is shorter, and then gone.
+        file(Array(ten.prefix(4)))
+        #expect(Self.runs(await read(), 3...6) == [1, 1, nil, nil])
+        file([])
+        #expect(Self.runs(await read(), 1...4) == [nil, nil, nil, nil])
+
+        // An empty line is numbered and left out: what follows is found all the same.
+        file([Self.opinionLine(1), "", Self.opinionLine(2)])
+        _ = await read()
+        file([Self.opinionLine(1), "", Self.opinionLine(2), "not an opinion", Self.opinionLine(3)])
+        #expect(Self.runs(await read(), 1...3) == [1, 1, 1])
+
+        // A reading that fails half way keeps what was held, and the next goes on from there.
+        let many = (1...9_000).map { Self.opinionLine($0) }
+        file(many)
+        h.engine.locked {
+            h.engine.onOpinionAsk = { e, before in
+                if before == 1 { e.failNextRead["opinions:\(c)"] = .failed(.logDamaged, message: "log_damaged") }
+            }
+        }
+        _ = await h.store.loadOpinions(computer: c)
+        #expect(h.store.opinionsByComputer[c]?.error != nil)
+        #expect(Self.runs(h.store.opinionsByComputer[c]?.value, 1...4) == [1, 1, 1, nil])
+        h.engine.locked { h.engine.onOpinionAsk = nil }
+        // The file is another one. It ends before the first look for its end, and has more lines than
+        // one ask holds: each full answer is followed by another ask.
+        file(many)
+        let whole = await read()
+        #expect(asked() == [3, 32_768, nil, 4_095, 8_190] && Self.runs(whole, 1...9_000).allSatisfy { $0 == 1 })
+
+        // The connection is lost between two asks: nothing is kept, and a new one reads on.
+        file(many + (9_001...18_000).map { Self.opinionLine($0) })
+        let old = h.store.session.activeConnectionId
+        h.engine.locked {
+            h.engine.onOpinionAsk = { e, before in
+                if before == 1 { e.failNextRead["opinions:\(c)"] = .failed(.engineUnreachable, message: "") }
+            }
+        }
+        #expect(await h.store.loadOpinions(computer: c) == false)
+        try await h.eventually("another connection") { h.store.isLiveOn(newerThan: old) }
+        h.engine.locked { h.engine.onOpinionAsk = nil }
+        #expect(await h.store.loadOpinions(computer: c))
+        #expect(Self.runs(h.store.opinionsByComputer[c]?.value, 17_990...18_001) == Array(repeating: 1, count: 11) + [nil])
+        await h.stop()
+    }
+
+    /// One build leaves hundreds of thousands of opinions, and the app holds the newest lines of the
+    /// record: it finds the end of the file, and reads what can be about those.
+    @Test func aLongFileOfOpinionsIsReadFromNearItsEnd() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        let lines = 205_000
+        h.engine.locked { h.engine.opinionsByComputer[c] = (1...lines).map { Self.opinionLine($0) } }
+        #expect(await h.store.loadOpinions(computer: c))
+        let log = try #require(h.store.opinionsByComputer[c]?.value)
+        #expect(log.lines == UInt64(lines))
+        #expect(Self.runs(log, (lines - RecordLog.capacity)...lines).allSatisfy { $0 == 1 })
+        #expect(Self.runs(log, 1...10).allSatisfy { $0 == nil })
+        let asks = h.engine.locked { h.engine.opinionAsks }
+        #expect(asks.filter { $0.limit == 1 }.count <= 12)
+        #expect(asks.filter { $0.limit != 1 }.count <= 10)
+        await h.stop()
+    }
+
+    /// Random files, appended to, cut back and written again between any two asks: once a reading
+    /// ends with the file at rest, every verdict shown is one of the file, and none of its newest is
+    /// left out.
+    @Test func theOpinionsHeldAreThoseOfTheFile() {
+        var random = OpinionRandom(state: 7)
+        for _ in 0..<400 {
+            var file: [String] = [], number = 0, run = 0, held: OpinionLog?
+            func change() {
+                run += 1
+                switch Int.random(in: 0..<4, using: &random) {
+                case 0:
+                    let cut = min(Int.random(in: 1...3, using: &random), file.count)
+                    file.removeLast(cut)
+                    number = max(number - cut, 0)
+                    fallthrough
+                default:
+                    for _ in 0..<Int.random(in: 0...3, using: &random) {
+                        number += 1
+                        file.append(Self.opinionLine(number, run: run))
+                    }
+                }
+            }
+            func read(changing: Bool) {
+                var reading = OpinionReading(from: held, pageLines: 5, firstLines: 16, endWithin: 2)
+                while let ask = reading.ask {
+                    if changing, Bool.random(using: &random) { change() }
+                    let rest = file.dropFirst(Int(ask.afterLine ?? 0)).prefix(Int(ask.limit))
+                    reading.take(OpinionPage(lines: rest.map { OpinionPage.Line($0) }))
+                }
+                held = reading.log
+            }
+            for _ in 0..<12 {
+                change()
+                read(changing: true)
+            }
+            read(changing: false)
+            var want: [Int?] = Array(repeating: nil, count: number + 4)
+            for (at, text) in file.enumerated() where at < want.count {
+                want[at] = Self.runs(OpinionLog(of: text), (at + 1)...(at + 1))[0]
+            }
+            let shown = Self.runs(held, 1...(number + 4))
+            // Read from some line on, near the end, and from there as the file is. Cuts made while it was
+            // read can leave fewer lines than a first reading takes, never as few as these.
+            let from = shown.firstIndex { $0 != nil } ?? number
+            #expect(from <= max(number - 6, 0) && shown[from...] == want[from...], "held \(shown), the file says \(want)")
+        }
+    }
+
     /// A line that counts for more bytes than its text leaves the log with as many as it came with.
     @Test func aLineLeavesTheLogWithTheBytesItCameWith() {
         let large = UnreadableRecordLine(seq: 1, after: nil, raw: "{", byteCount: RecordLog.byteCapacity, reason: "cut")
@@ -3202,5 +3364,18 @@ extension ActionEnd {
     var refusedCode: RavineErrorCode? {
         if case .refused(let error) = self { return error.code }
         return nil
+    }
+}
+
+/// The same numbers on each run (SplitMix64).
+private struct OpinionRandom: RandomNumberGenerator {
+    var state: UInt64
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
 }

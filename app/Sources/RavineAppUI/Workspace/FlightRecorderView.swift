@@ -735,28 +735,14 @@ enum WorkbenchRecordFormatter {
         }
     }
 
-    /// The opinions that can be about `line`: those of its own computer, since each computer numbers its
+    /// The matcher's opinion of one inspected record line, from what is held of its own computer's
+    /// opinions (`reports-matched-to-facts`, `never-shown-as-a-fact`): each computer numbers its
     /// lines from one.
-    static func opinions(of line: RecordLine, held: [UInt64: LoadState<[MatcherOpinion]>]) -> [MatcherOpinion] {
-        guard case .computer(let id) = line.computer else { return [] }
-        return held[id]?.value ?? []
-    }
-
-    /// Formats matcher opinions stored apart in `opinions.jsonl` for one inspected record line (`reports-matched-to-facts`, `never-shown-as-a-fact`).
-    static func opinionFields(for row: PresentedRecordLine, opinions: [MatcherOpinion]) -> [InspectorField] {
-        guard !opinions.isEmpty else { return [] }
-        let line = row.line
-        guard case .object(let countObj)? = line.fields["count"],
-              let lineN = countObj["n"]?.uint64Value
-        else { return [] }
-
+    static func opinionFields(for row: PresentedRecordLine, held: [UInt64: LoadState<OpinionLog>]) -> [InspectorField] {
+        guard case .computer(let id) = row.line.computer, let verdict = held[id]?.value?.about(row.line) else { return [] }
         switch row.kind {
         case .report:
-            guard let opinion = opinions.last(where: { op in
-                if case .report(_, _, let number) = op.target { return number == lineN }
-                return false
-            }) else { return [] }
-            switch opinion.verdict {
+            switch verdict {
             case .reportMatched:
                 return [InspectorField(key: "matcher", value: "matched · still unverified", isSans: true)]
             case .reportMismatch:
@@ -769,12 +755,7 @@ enum WorkbenchRecordFormatter {
                 return []
             }
         case .fact:
-            guard case .outside(let src) = line.source, src == "disk_tap" || src == "boundary" else { return [] }
-            guard let opinion = opinions.last(where: { op in
-                if case .fact(_, let factLine) = op.target { return factLine == lineN }
-                return false
-            }) else { return [] }
-            switch opinion.verdict {
+            switch verdict {
             case .factMatched(let run):
                 return [InspectorField(key: "matcher", value: "attributed to run \(run) · opinion, not fact", isSans: true)]
             case .factUnattributed(let reason):
@@ -1862,6 +1843,19 @@ private struct RecordInspector: View {
         }
     }
 
+    /// Whose opinions to read, those of the line shown's computer, and the record they are about: they
+    /// are read on each time it grows.
+    private struct OpinionsShown: Equatable {
+        let computer: UInt64
+        let version: UInt64
+    }
+
+    private var opinionsShown: OpinionsShown {
+        var computer = computerId
+        if case .line(let item, _, _, _)? = entry, case .computer(let id) = item.line.computer { computer = id }
+        return OpinionsShown(computer: computer, version: store.recordVersion(of: computer))
+    }
+
     var body: some View {
         WorkbenchInspectorShell(
             hasSelection: hasSelection,
@@ -1883,8 +1877,8 @@ private struct RecordInspector: View {
             copiedJSON = false
             copiedHash = false
         }
-        .task(id: computerId) {
-            _ = await store.loadOpinions(computer: computerId)
+        .task(id: opinionsShown) {
+            _ = await store.loadOpinions(computer: opinionsShown.computer)
         }
         .resetCopyFlash($copiedJSON)
         .resetCopyFlash($copiedHash)
@@ -1990,8 +1984,7 @@ private struct RecordInspector: View {
             }
         }
 
-        let opinionFields = WorkbenchRecordFormatter.opinionFields(
-            for: item.row, opinions: WorkbenchRecordFormatter.opinions(of: line, held: store.opinionsByComputer))
+        let opinionFields = WorkbenchRecordFormatter.opinionFields(for: item.row, held: store.opinionsByComputer)
         if !opinionFields.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 WorkbenchSectionTitle(title: "Opinion · unverified")

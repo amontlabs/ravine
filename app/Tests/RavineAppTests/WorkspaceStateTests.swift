@@ -51,14 +51,45 @@ import Testing
                 seq: 21, history: Wire.historyHex(1), eventSeq: 21, computer: computer, timeNs: 21, kind: "file", is: "report",
                 fields: ["op": "create", "count": ["id": 1, "n": 12]], outside: "kernel_ring"))
         }
-        let line = #"{"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"opinion":"mismatch"}"#
-        let held: [UInt64: LoadState<[MatcherOpinion]>] = [2: LoadState(value: MatcherOpinion.decodeLines(Data(line.utf8)))]
+        let line = #"{"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}"#
+        let held = [UInt64(2): LoadState(value: OpinionLog(of: line))]
         func shown(_ computer: UInt64) -> [String] {
-            let row = report(computer)
-            return WorkbenchRecordFormatter.opinionFields(for: row, opinions: WorkbenchRecordFormatter.opinions(of: row.line, held: held)).map(\.value)
+            WorkbenchRecordFormatter.opinionFields(for: report(computer), held: held).map(\.value)
         }
         #expect(shown(2) == ["MISMATCH · disagrees with facts"])
         #expect(shown(1).isEmpty)
+    }
+
+    /// Each source numbers its lines from one, and again in each of its counts: a verdict is shown on
+    /// the one line whose source, count and number it gives, and one that gives less on none.
+    @Test func anOpinionIsShownOnTheLineItNames() {
+        func row(_ seq: UInt64, _ source: String, count: Int, n: Int) -> PresentedRecordLine {
+            PresentedRecordLine(Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq),
+                kind: source == "disk_tap" ? "file_change" : "request", is: source == "kernel_ring" ? "report" : "fact",
+                fields: ["op": "create", "count": ["id": count, "n": n]], outside: source))
+        }
+        let rows = ["disk_tap", "boundary", "kernel_ring"].enumerated().flatMap { at, source in
+            [row(UInt64(2 * at + 1), source, count: 3, n: 12), row(UInt64(2 * at + 2), source, count: 4, n: 12)]
+        }
+        let head = #"{"classifier":"matcher","version":1,"process":7,"#
+        func shownOn(_ line: String) -> [UInt64] {
+            rows.filter { !shown(head + line, on: $0).isEmpty }.map(\.line.seq)
+        }
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_count":3,"fact_source":"disk_tap","opinion":{"matched":2}}"#) == [1])
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_count":4,"fact_source":"boundary","opinion":{"unattributed":"no_key"}}"#) == [4])
+        #expect(shownOn(#""target":"report","report_index":1,"report_count":4,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}"#) == [6])
+        // Lines of an older helper, and lines the record gave no number.
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"opinion":{"matched":2}}"#).isEmpty)
+        #expect(shownOn(#""fact_index":0,"fact_line":12,"fact_source":"disk_tap","opinion":{"matched":2}}"#).isEmpty)
+        #expect(shownOn(#""fact_index":0,"fact_line":0,"fact_count":3,"fact_source":"disk_tap","opinion":{"matched":2}}"#).isEmpty)
+        #expect(shownOn(#""target":"report","report_index":1,"report_count":3,"report_n":12,"opinion":"mismatch"}"#).isEmpty)
+        #expect(shownOn(#""target":"report","report_index":1,"report_count":0,"report_n":0,"opinion":"mismatch"}"#).isEmpty)
+    }
+
+    /// What the inspector shows of the opinions of `text`, which are computer 1's, beside `row`.
+    private func shown(_ text: String, on row: PresentedRecordLine) -> [String] {
+        WorkbenchRecordFormatter.opinionFields(for: row, held: [1: LoadState(value: OpinionLog(of: text))]).map(\.value)
     }
 
     // MARK: Files
@@ -158,5 +189,13 @@ import Testing
     @Test func aFilesNameShowsWhatCannotBeSeen() {
         #expect(DiffRowText.path("a\u{202E}gpj.exe") == #"a\u{202e}gpj.exe"#)
         #expect(DiffRowText.path("/work/a b") == "/work/a b")
+    }
+}
+
+extension OpinionLog {
+    /// The opinions of `text`, the whole of their file.
+    init(of text: String) {
+        self.init()
+        append(OpinionPage(Data(text.utf8)).lines[...])
     }
 }

@@ -178,7 +178,7 @@ public final class RavineStore {
     public private(set) var recordHeadByComputer: [UInt64: LoadState<RecordHead>] = [:]
     /// Matcher opinions read from `opinions.jsonl`, kept strictly apart from `recordsByComputer`
     /// (`opinion-stored-apart`).
-    public private(set) var opinionsByComputer: [UInt64: LoadState<[MatcherOpinion]>] = [:]
+    public private(set) var opinionsByComputer: [UInt64: LoadState<OpinionLog>] = [:]
     public private(set) var hostsByComputer: [UInt64: LoadState<HostLists>] = [:]
     public private(set) var sshInfoByComputer: [UInt64: LoadState<SshInfo>] = [:]
     public private(set) var receiptsByQuery: [ReceiptQueryKey: LoadState<[ReceiptSummary]>] = [:]
@@ -1403,6 +1403,7 @@ public final class RavineStore {
     @discardableResult public func loadEngineRecord(full: Bool = false) async -> Bool { await read(.engineRecord, full: full) }
     @discardableResult public func loadRecordHead(computer c: UInt64) async -> Bool { await read(.recordHead(c)) }
     @discardableResult public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
+    /// Reads the opinions on from those held.
     @discardableResult public func loadOpinions(computer c: UInt64) async -> Bool { await read(.opinions(c)) }
     @discardableResult public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
     @discardableResult public func loadSshInfo(computer c: UInt64) async -> Bool { await read(.sshInfo(c)) }
@@ -1614,7 +1615,16 @@ public final class RavineStore {
             return step(slot(\.recordVerifyByComputer, id), kept: { self.recordVerifySettled($0, computer: id) }) {
                 c throws(RavineError) in try c.recordVerify(computer: id)
             }
-        case .opinions(let id): return step(slot(\.opinionsByComputer, id)) { c throws(RavineError) in try c.recordOpinions(computer: id, limit: nil, afterLine: nil) }
+        case .opinions(let id):
+            switch action {
+            case .ask(let full, let c):
+                let asked = ask(slot(\.opinionsByComputer, id), full)
+                if case .start(let n, _) = asked { carryOpinions(id, n, on: c) }
+                return asked.number
+            case .run(let n, _, let c):
+                carryOpinions(id, n, on: c)
+                return nil
+            }
         case .hosts(let id): return step(slot(\.hostsByComputer, id)) { c throws(RavineError) in try c.networkListHosts(computer: id) }
         case .sshInfo(let id):
             return step(slot(\.sshInfoByComputer, id), kept: { _ in self.updateFleetSummary() }) { c throws(RavineError) in try c.computersSshInfo(computer: id) }
@@ -1647,6 +1657,37 @@ public final class RavineStore {
             let result = await calls.submit(.read) { () throws(RavineError) -> V in try body(client) }
             self.settle(key, n, c, slot, result) { _ in kept(result) }
         }
+    }
+
+    /// Reads a computer's opinions on from those held, each ask of it a call of its own: other reads
+    /// are answered in between.
+    private func carryOpinions(_ computer: UInt64, _ n: ReadNumber, on c: EngineConnection) {
+        let slot = slot(\.opinionsByComputer, computer)
+        let client = c.client, calls = c.calls
+        var reading = OpinionReading(from: slot.get()?.value)
+        spawn {
+            while let ask = reading.ask {
+                let answer = await calls.submit(.read) { () throws(RavineError) -> OpinionPage in
+                    try client.recordOpinions(computer: computer, limit: ask.limit, afterLine: ask.afterLine)
+                }
+                switch answer {
+                case .success(let page): reading = await Self.taking(page, in: reading)
+                case .failure(let error):
+                    self.settle(.opinions(computer), n, c, slot, .failure(error))
+                    return
+                }
+                // Dropped meanwhile: nobody waits for the rest.
+                guard slot.get()?.reading?.current == n else { return }
+            }
+            self.settle(.opinions(computer), n, c, slot, .success(reading.log))
+        }
+    }
+
+    /// `reading` with `page` taken in, off the main actor.
+    @concurrent private nonisolated static func taking(_ page: OpinionPage, in reading: OpinionReading) async -> OpinionReading {
+        var next = reading
+        next.take(page)
+        return next
     }
 
     /// Reads a record, the engine's own when `computer` is nil, past the lines held now.

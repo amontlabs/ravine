@@ -346,8 +346,8 @@ public final class LiveRavineClient: RavineClientProtocol {
 
     public func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try readDecoded(RecordHead.self) { ravine_record_head($0, computer ?? 0, $1) } }
     public func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try readDecoded(RecordVerify.self) { ravine_record_verify($0, computer ?? 0, $1) } }
-    public func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
-        MatcherOpinion.decodeLines(try read {
+    public func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage {
+        OpinionPage(try read {
             ravine_record_opinions($0, computer, RavineOptU32(present: limit != nil, value: limit ?? 0), RavineOptU64(present: afterLine != nil, value: afterLine ?? 0), $1)
         })
     }

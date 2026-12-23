@@ -170,8 +170,13 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
-    /// Matcher opinions injected by tests, keyed by computer id.
-    var opinionsByComputer: [UInt64: [MatcherOpinion]] = [:]
+    /// The lines of each computer's opinions, as their file holds them: an empty one is numbered and
+    /// left out of an answer.
+    var opinionsByComputer: [UInt64: [String]] = [:]
+    /// The asks for opinions, in order.
+    var opinionAsks: [(after: UInt64?, limit: UInt32?)] = []
+    /// Called before each ask for opinions is answered, with how many came before it.
+    var onOpinionAsk: ((FakeEngine, Int) -> Void)?
     /// SSH info answers injected by tests, keyed by computer id.
     var sshInfoByComputer: [UInt64: SshInfo] = [:]
     /// The extensions the engine holds, apart from where they are installed. Guarded by `cond`.
@@ -1944,13 +1949,13 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify {
         try engine.read(self, key: "verify:\(computer ?? 0)") { _ in Wire.decode(RecordVerify.self, ["ok": true, "checked_lines": 1, "first_bad_seq": NSNull()] as [String: Any]) }
     }
-    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
+    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage {
         try engine.read(self, key: "opinions:\(computer)") { e in
+            e.onOpinionAsk?(e, e.opinionAsks.count)
+            e.opinionAsks.append((afterLine, limit))
             let all = e.opinionsByComputer[computer] ?? []
-            let start = Int(min(UInt64(all.count), afterLine ?? 0))
-            let tail = Array(all[start...])
-            if let lim = limit { return Array(tail.prefix(Int(lim))) }
-            return tail
+            let rest = all.dropFirst(Int(min(UInt64(all.count), afterLine ?? 0))).filter { !$0.isEmpty }
+            return OpinionPage(lines: rest.prefix(limit.map(Int.init) ?? rest.count).map { OpinionPage.Line($0) })
         }
     }
 

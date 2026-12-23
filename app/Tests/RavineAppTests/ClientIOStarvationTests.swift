@@ -400,7 +400,7 @@ private final class RecordingClient: RavineClientProtocol, @unchecked Sendable {
     func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(RavineError) { try inner.recordEntries(query, onPage: onPage) }
     func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try inner.recordHead(computer: computer) }
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try inner.recordVerify(computer: computer) }
-    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] { try inner.recordOpinions(computer: computer, limit: limit, afterLine: afterLine) }
+    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage { try inner.recordOpinions(computer: computer, limit: limit, afterLine: afterLine) }
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] { try inner.receiptsList(computer: computer, sinceNs: sinceNs, untilNs: untilNs) }
     func receiptsGet(receipt: UInt64) throws(RavineError) -> ReceiptDetail { try inner.receiptsGet(receipt: receipt) }
     func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> ReceiptDetail { try inner.receiptsGetBetween(computer: computer, from: from, to: to) }
