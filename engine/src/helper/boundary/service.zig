@@ -2243,8 +2243,13 @@ test "a service that does not begin its reply in time is told to the program and
     try b.openFor(&service, "limited", all_rule);
     defer b.close();
     b.h.shared.timeouts.response_header_ms = 200;
+    const p = try b.connect(service.port);
+    defer net.close(p.fd);
+    try p.write(tags_call);
     var buf: [4096]u8 = undefined;
-    try testing.expectEqualStrings("HTTP/1.1 504", statusOf(try b.call(service.port, tags_call, &buf)));
+    try testing.expectEqualStrings("HTTP/1.1 504", statusOf(try p.message(&buf)));
+    // The line comes once the program was told, before the connection ends.
+    try testing.expect(try p.ended());
     try testing.expect(std.mem.find(u8, try b.lines(), "\"kind\":\"reply-cut\",\"id\":1,\"call\":1,") != null);
     try testing.expect(std.mem.find(u8, try b.lines(), "\"why\":\"no-reply-in-time\"") != null);
 }
