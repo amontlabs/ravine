@@ -4516,6 +4516,56 @@ test "the roots macOS ships here load whole in the boundary's own TLS context" {
     try testing.expect(tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) == null);
 }
 
+test "what a computer makes gvproxy log is bounded, and what was left out is counted" {
+    // A stand-in with gvproxy's arguments: its lines go to the file it is named, or else to its
+    // standard error, as gvproxy's do. A program in the computer makes it write 40,000.
+    const bin = try daemon.lock.TestDir.make();
+    defer bin.remove();
+    var done_buf: sys.PathBuf = undefined;
+    const done = try sys.pathZ(&done_buf, "{s}/done", .{bin.path()});
+    var text_buf: [2048]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf,
+        \\#!/bin/sh
+        \\while [ $# -gt 0 ]; do
+        \\  if [ "$1" = -log-file ]; then exec 2>"$2"; fi
+        \\  shift
+        \\done
+        \\echo 'level=info msg="up"' >&2
+        \\awk 'BEGIN {{ for (i = 0; i < 40000; i++) print "level=error msg=\"dhcp: unhandled message type: INFORM\" time=2026-12-23" }}' >&2
+        \\sleep 0.3
+        \\echo 'level=info msg="later"' >&2
+        \\: >'{s}'
+        \\exec sleep 600
+        \\
+    , .{done});
+    var program_buf: sys.PathBuf = undefined;
+    const program = try sys.pathZ(&program_buf, "{s}/gvproxy", .{bin.path()});
+    const fd = try sys.open(program, .write_create);
+    try sys.writeAll(fd, text);
+    sys.close(fd);
+    try sys.chmod(program, 0o700);
+
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var opts = options(&w, 1);
+    opts.gvproxy = .{ .program = program, .guard = guardProgram(), .guard_flag = null };
+    var run: Running = undefined;
+    try run.startWith(&w, opts);
+    defer run.end();
+    for (0..20_000) |_| {
+        if (sys.stat(done)) |_| break else |_| sys.sleepMs(1);
+    } else return error.TestUnexpectedResult;
+    try run.stop();
+    var log_buf: sys.PathBuf = undefined;
+    const log = try sys.readFileAlloc(gpa, try sys.pathZ(&log_buf, "{s}/gvproxy.log", .{w.dir()}), 16 << 20);
+    defer gpa.free(log);
+    try testing.expect(std.mem.startsWith(u8, log, "level=info msg=\"up\"\n"));
+    // The budget at once, and what came back of it since.
+    try testing.expect(log.len < daemon.console.bytes_cap + (daemon.console.bytes_cap >> 1));
+    try testing.expect(std.mem.indexOf(u8, log, " lines, ") != null);
+    try testing.expect(std.mem.endsWith(u8, log, "level=info msg=\"later\"\n"));
+}
+
 test "a computer starts in the default data folder of a Mac's account, whatever the length of its name" {
     // The longest is the last for which the control socket has room.
     for ([_]usize{ 9, 13, 14, 16, 25, 37 }) |letters| {

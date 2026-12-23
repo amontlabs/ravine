@@ -277,10 +277,6 @@ pub fn argvFor(policy: *const Policy, config: *const Config, text: *BudgetText, 
     push(out, &n, "-1");
     push(out, &n, "-tcp-time-wait");
     push(out, &n, tcp_time_wait);
-    if (config.log_file) |f| {
-        push(out, &n, "-log-file");
-        push(out, &n, f);
-    }
     const b = config.budget;
     push(out, &n, "-max-udp-flows");
     push(out, &n, decimal(&text.udp, b.max_udp_flows));
@@ -501,7 +497,8 @@ pub fn runGuardArgs(args: []const [:0]const u8) noreturn {
     if (args.len < 2 or args.len - 1 > guard_argv_max) c._exit(2);
     var argv: [guard_argv_max:null]?[*:0]const u8 = @splat(null);
     for (args[1..], 0..) |a, i| argv[i] = a.ptr;
-    const keep = [_]spawn.Keep{.{ .from = guard_link, .to = guard_link }};
+    // Its own standard error is gvproxy's log, or `/dev/null`.
+    const keep = [_]spawn.Keep{ .{ .from = guard_link, .to = guard_link }, .{ .from = c.STDERR_FILENO, .to = c.STDERR_FILENO } };
     const gv = spawn.spawn(.{ .path = args[0].ptr, .argv = &argv, .env = &spawn.clean_env, .keep = &keep }) catch |err| {
         const tag: Report = switch (err) {
             error.NotFound => .not_found,
@@ -536,8 +533,10 @@ pub const Config = struct {
     /// The resolver a sealed gvproxy asks (`ip:port`, or `none`): required for `limited` and
     /// `open`, since gvproxy refuses `-sealed` without it; `-closed` implies `none`.
     dns_upstream: ?[*:0]const u8 = null,
-    /// Where gvproxy writes its log, if anywhere.
-    log_file: ?[*:0]const u8 = null,
+    /// What gvproxy has for its standard error, where it writes its log; `/dev/null` without one. It
+    /// is given no file to log to: a computer can have it write without end, and only what reads this
+    /// can bound that.
+    log: ?c.fd_t = null,
     /// This computer's share of the Mac's budget (`Budget.forComputers`).
     budget: Budget = .{},
 };
@@ -573,12 +572,12 @@ pub fn Supervisor(comptime conns_cap: usize) type {
             const p = adoptForStart(applied, &s.conns, leased);
             var argv: Argv = @splat(null);
             var text: BudgetText = .{};
-            const keep = [_]spawn.Keep{.{ .from = s.config.link, .to = 3 }};
+            const keep = [_]spawn.Keep{ .{ .from = s.config.link, .to = 3 }, .{ .from = s.config.log orelse -1, .to = c.STDERR_FILENO } };
             const spec: spawn.Spec = .{
                 .path = s.config.program,
                 .argv = s.config.argv orelse try argvFor(&p, &s.config, &text, &argv),
                 .env = &spawn.clean_env,
-                .keep = &keep,
+                .keep = if (s.config.log == null) keep[0..1] else &keep,
             };
             if (s.config.guard) |g| {
                 try s.startGuarded(spec, g);
@@ -592,7 +591,7 @@ pub fn Supervisor(comptime conns_cap: usize) type {
         }
 
         /// Starts gvproxy's guard, which starts gvproxy: the link at 3, the engine's lifeline at
-        /// 4, the helper's own line at 5, the report at 6.
+        /// 4, the helper's own line at 5, the report at 6, and the log, which it hands on, at 2.
         fn startGuarded(s: *Self, spec: spawn.Spec, g: EngineGuard) StartError!void {
             var hl: [2]c.fd_t = undefined;
             if (c.pipe(&hl) != 0) return error.SpawnFailed;
@@ -629,10 +628,11 @@ pub fn Supervisor(comptime conns_cap: usize) type {
                 .{ .from = g.engine_line, .to = guard_engine_line },
                 .{ .from = hl[0], .to = guard_helper_line },
                 .{ .from = rp[1], .to = guard_report },
+                .{ .from = s.config.log orelse -1, .to = c.STDERR_FILENO },
             };
             // The guard ends gvproxy and itself once the helper's line ends, whatever thread starts it: a
             // policy across closed does, on that of the connection that brought it.
-            const pid = spawn.spawn(.{ .path = g.program, .argv = &argv, .env = &spawn.clean_env, .keep = &keep, .ends_with_thread = false }) catch |err| {
+            const pid = spawn.spawn(.{ .path = g.program, .argv = &argv, .env = &spawn.clean_env, .keep = if (s.config.log == null) keep[0 .. keep.len - 1] else &keep, .ends_with_thread = false }) catch |err| {
                 _ = c.close(rp[1]);
                 _ = c.close(hl[1]);
                 return err;
@@ -942,13 +942,14 @@ test "gvproxy's arguments follow the policy, with every flag and this computer's
     const open = try mkPolicy(1, .open, &.{});
     try testing.expectError(error.DnsUpstreamMissing, argvFor(&open, &config, &text, &argv));
     config.dns_upstream = "10.0.0.1:53";
-    config.log_file = "/logs/gv.log";
+    config.log = 9;
     const b = argList(try argvFor(&limited, &config, &text, &argv), &list);
     try testing.expectEqualStrings("-sealed", b[1]);
     try testing.expect(flagValue(b, "-closed") == null);
     try testing.expectEqualStrings("10.0.0.1:53", flagValue(b, "-dns-upstream").?);
-    try testing.expectEqualStrings("/logs/gv.log", flagValue(b, "-log-file").?);
-    try testing.expectEqual(@as(usize, 26), b.len);
+    // It is told of no file to log to: its lines go where the helper reads them.
+    try testing.expect(flagValue(b, "-log-file") == null);
+    try testing.expectEqual(@as(usize, 24), b.len);
     try testing.expect(b.len - 1 <= guard_argv_max);
     // After the mode, every flag is followed by its value.
     try testing.expectEqual(@as(usize, 0), (b.len - 2) % 2);
@@ -1293,7 +1294,7 @@ test "the guard passes gvproxy every argument of the longest list, across real p
     var engine_line = try Pipe.make();
     defer engine_line.close();
     const limited = try mkPolicy(1, .limited, &.{"h"});
-    const config: Config = .{ .program = "/gv", .handoff = "/h.sock", .link = link[0], .dns_upstream = "10.0.0.1:53", .log_file = "/logs/gv.log", .budget = .forComputers(2) };
+    const config: Config = .{ .program = "/gv", .handoff = "/h.sock", .link = link[0], .dns_upstream = "10.0.0.1:53", .budget = .forComputers(2) };
     var gv_argv: Argv = undefined;
     var text: BudgetText = .{};
     var list: [argv_max][]const u8 = undefined;
@@ -1327,7 +1328,7 @@ test "the guard passes gvproxy every argument of the longest list, across real p
     for (want[1..]) |w| try testing.expectEqualStrings(w, lines.next().?);
     try testing.expectEqualStrings("", lines.next().?);
     try testing.expect(lines.next() == null);
-    try testing.expectEqual(@as(usize, 25), want.len - 1);
+    try testing.expectEqual(@as(usize, 23), want.len - 1);
 }
 
 test "hostile: nothing inside reaches a control API or an unopened gateway port under any policy" {

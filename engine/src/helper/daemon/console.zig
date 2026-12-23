@@ -100,6 +100,8 @@ pub const Console = struct {
     pending_len: usize = 0,
     dropped_lines: u64 = 0,
     dropped_bytes: u64 = 0,
+    /// What the line that counts those calls it.
+    whose: []const u8 = "console output",
     /// Totals, for the helper's counters.
     logged_lines: u64 = 0,
     logged_bytes: u64 = 0,
@@ -145,11 +147,11 @@ pub const Console = struct {
         const cost: u64 = prefix.len + escapedLen(line) + 1;
         // The count of what was left out is a line of its own, charged like any other: it goes
         // out with the next line that fits, both in both budgets, or neither does.
-        var notice_buf: [128]u8 = undefined;
+        var notice_buf: [160]u8 = undefined;
         const notice: []const u8 = if (con.dropped_lines > 0)
-            std.fmt.bufPrint(&notice_buf, "[{d} lines, {d} bytes of console output not logged: over the console's log budget]\n", .{ con.dropped_lines, con.dropped_bytes }) catch |err| switch (err) {
-                // Two 20-digit numbers and the text fit in 128 bytes.
-                error.NoSpaceLeft => "[console output not logged: over the console's log budget]\n",
+            std.fmt.bufPrint(&notice_buf, "[{d} lines, {d} bytes of {s} not logged: over its log budget]\n", .{ con.dropped_lines, con.dropped_bytes, con.whose }) catch |err| switch (err) {
+                // Two 20-digit numbers, the text and a name of a few words fit.
+                error.NoSpaceLeft => "[output not logged: over its log budget]\n",
             }
         else
             "";

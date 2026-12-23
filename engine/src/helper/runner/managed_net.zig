@@ -157,7 +157,8 @@ pub const Net = struct {
     supervisor: ?Supervisor = null,
     dns_text: [32:0]u8 = @splat(0),
     handoff_path: [io.socket.path_len_max + 1]u8 = @splat(0),
-    log_path: sys.PathBuf = @splat(0),
+    /// gvproxy's log, whose lines the computer may cause; null when it could not be opened.
+    gv_log: ?daemon.bounded_log.Piped = null,
     mutex: sys.Mutex = .{},
     /// Known subscription sign-ins for this computer, serialized into every boundary config (`B5`).
     subscriptions: [subscriptions_max]OwnedSubscription = @splat(.{}),
@@ -243,7 +244,8 @@ pub const Net = struct {
             n.newLifeline() catch return error.LifelineFailed;
         }
         _ = std.fmt.bufPrint(&n.dns_text, "127.0.0.1:{d}", .{n.dns.port}) catch return error.BadPath;
-        const lp = sys.pathZ(&n.log_path, "{s}/gvproxy.log", .{dir}) catch return error.BadPath;
+        var log_path: sys.PathBuf = undefined;
+        n.startLog(sys.pathZ(&log_path, "{s}/gvproxy.log", .{dir}) catch return error.BadPath);
         n.supervisor = Supervisor.init(.{
             .program = g.program.ptr,
             .handoff = hp.ptr,
@@ -251,11 +253,22 @@ pub const Net = struct {
             .guard = .{ .engine_line = n.lifeline_read, .program = g.guard.ptr, .flag = if (g.guard_flag) |f| f.ptr else null },
             .argv = g.argv,
             .dns_upstream = &n.dns_text,
-            .log_file = lp.ptr,
+            .log = if (n.gv_log) |*l| l.writeEnd() else null,
             .budget = gvproxy.Budget.forComputers(g.computers),
         });
         const sup = &(n.supervisor orelse return error.GvproxyFailed);
         _ = sup.start(applied, leased) catch return error.GvproxyFailed;
+    }
+
+    /// Opens gvproxy's log at `path`. One that cannot be opened keeps no computer from its network:
+    /// what gvproxy says is then lost.
+    fn startLog(n: *Net, path: [:0]const u8) void {
+        // Set in its place first: its thread reads it there.
+        n.gv_log = @as(daemon.bounded_log.Piped, undefined);
+        const l = if (n.gv_log) |*l| l else return;
+        l.start(path, daemon.bounded_log.size_max, "gvproxy's output") catch {
+            n.gv_log = null;
+        };
     }
 
     /// Serves the authority's public certificate `der` on its socket (no orphan file on disk).
@@ -491,6 +504,8 @@ pub const Net = struct {
         n.authority_pem = null;
         n.killGvproxy();
         n.supervisor = null;
+        if (n.gv_log) |*l| l.stop();
+        n.gv_log = null;
         if (n.handoff_running) n.handoff.stop();
         n.handoff_running = false;
         if (n.services_running) n.services.stop();

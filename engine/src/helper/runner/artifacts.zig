@@ -246,7 +246,7 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/gvproxy.log",
         .kind = .diagnostic_log,
-        .writer = "src/helper/runner/managed_net.zig (gvproxy -log-file)",
+        .writer = "src/helper/runner/managed_net.zig (gvproxy's standard error, through daemon/bounded_log.zig)",
         .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig dumps its tail",
         .purpose = "gvproxy's log",
     },
