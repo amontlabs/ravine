@@ -2477,3 +2477,18 @@ test "files imported: a name no computer takes ends the walk before anything is 
     defer walked.deinit();
     try testing.expectEqual(@as(u32, 1), walked.summary.files);
 }
+
+test "files imported: the folder ~/.config/git chosen itself goes without its credentials" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("home");
+    _ = try tmp.mkdir("home/.config");
+    _ = try tmp.mkdir("home/.config/git");
+    _ = try tmp.writeFile("home/.config/git/config", "[http \"https://dev.example/\"]\n\textraheader = XDG-HEADER\n[url \"https://x:XDG-TOKEN@h/\"]\n\tinsteadOf = https://h/\n");
+    for ([_][]const u8{ "home/.config", "home/.config/git/config", "home/.config/git" }) |chosen| {
+        var walked = try walkTo(try tmp.path(chosen), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("XDG-HEADER") and !walked.holds("XDG-TOKEN"));
+        try testing.expectEqual(@as(u32, 2), walked.summary.credentials_removed);
+    }
+}

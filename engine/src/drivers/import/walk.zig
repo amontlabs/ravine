@@ -530,6 +530,7 @@ pub const Root = struct {
         if (isDirectory(meta.kind)) {
             root.place = placeOf(fd, meta, opts.limits.depth);
             if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
+            root.place.git_named = sameName(name, "git", fold) or sameName(real_name, "git", fold);
             // Inside a `.git` folder no pattern applies: none is read from above. The top of a
             // repository reads its own when it is walked.
             const plain = !root.place.dot_git and (try topOf(gpa, fd, opts) orelse false);
