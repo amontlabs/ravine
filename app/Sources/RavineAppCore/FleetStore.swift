@@ -307,7 +307,8 @@ public final class FleetStore {
     /// Whether this Mac's `~/.ssh/config` includes Ravine's local and remote SSH entry files; absent
     /// until `firstLocalSetupRead` ends.
     public private(set) var localSshInclude: LocalSshIncludeState
-    /// Where the `ravine` command symlink stands on this Mac's `PATH`.
+    /// Where the `ravine` command symlink stands on this Mac's `PATH`. One that leads to another copy of the
+    /// app is `absent`, with its `targetPath`: installing makes it lead to this one.
     public private(set) var cliLinkState: LocalCliLinkState
     /// Whether `localSshInclude` and `cliLinkState` were not read yet: what they hold says nothing of
     /// this Mac until then.
@@ -469,6 +470,20 @@ public final class FleetStore {
         }
     }
 
+    /// `state`, in which a link to the `ravine` of another copy of the app, or of one that is gone, is none of
+    /// this app's: absent, with where it leads. A folder on the way may itself be a link, so the files are
+    /// compared: it reads the disk.
+    private nonisolated static func linkOfThisApp(_ state: LocalCliLinkState, program: String) -> LocalCliLinkState {
+        guard state.status == .linked, let target = state.targetPath, target != program, !program.isEmpty else { return state }
+        func file(_ path: String) -> String? {
+            guard let resolved = realpath(path, nil) else { return nil }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        if let here = file(program), here == file(target) { return state }
+        return LocalCliLinkState(status: .absent, linkPath: state.linkPath, targetPath: target, dirOnPath: state.dirOnPath)
+    }
+
     private nonisolated static func makeHostSshOp<R: Sendable>(
         _ override: (@Sendable (String) -> R)?,
         dataDir: String?,
@@ -562,14 +577,17 @@ public final class FleetStore {
         let cliReaderOp = Self.makeLocalOp(cliLinkReader, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.readCliLinkState(appRavinePath: appRavinePath, homeDir: resolvedHome)
         }
-        self.cliLinkReaderOp = cliReaderOp
+        let ofThisApp: @Sendable (@escaping CliLinkOp) -> CliLinkOp = { op in
+            { op().map { Self.linkOfThisApp($0, program: appRavinePath) } }
+        }
+        self.cliLinkReaderOp = ofThisApp(cliReaderOp)
         self.cliLinkState = fallbackCliState
-        self.cliLinkInstallerOp = Self.makeLocalOp(cliLinkInstaller, fallback: fallbackCliState) {
+        self.cliLinkInstallerOp = ofThisApp(Self.makeLocalOp(cliLinkInstaller, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.installCliLink(appRavinePath: appRavinePath, homeDir: resolvedHome)
-        }
-        self.cliLinkRemoverOp = Self.makeLocalOp(cliLinkRemover, fallback: fallbackCliState) {
+        })
+        self.cliLinkRemoverOp = ofThisApp(Self.makeLocalOp(cliLinkRemover, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.removeCliLink(appRavinePath: appRavinePath, homeDir: resolvedHome)
-        }
+        })
 
         // Sync spawns SSH to the remote host, so enable the default live syncer only when an
         // explicit dataDirectory was given or a syncer was passed.

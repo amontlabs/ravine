@@ -488,6 +488,33 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// A link to the `ravine` of another copy of the app, or of one that is gone, is not this app's: it is
+    /// offered to be made anew, which repairs it. A folder on the way that is itself a link is no other copy.
+    @Test func aLinkToAnotherCopyOfTheAppIsNotShownAsLinked() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-cli-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let helpers = folder.appendingPathComponent("Ravine.app/Contents/Helpers")
+        try FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
+        try Data().write(to: helpers.appendingPathComponent("ravine"))
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("Apps"), withDestinationURL: folder)
+        let mine = helpers.appendingPathComponent("ravine").path
+        func status(of target: String?) async -> CliLinkStatus {
+            let fleet = FleetStore(
+                local: FleetHarness.store(of: FakeEngine()), registry: nil,
+                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
+                cliLinkReader: {
+                    LocalCliLinkState(status: .linked, linkPath: "/opt/homebrew/bin/ravine", targetPath: target, dirOnPath: true)
+                },
+                ravineProgramPath: mine)
+            await fleet.firstLocalSetupRead.value
+            return fleet.cliLinkState.status
+        }
+        #expect(await status(of: mine) == .linked)
+        #expect(await status(of: folder.appendingPathComponent("Apps/Ravine.app/Contents/Helpers/ravine").path) == .linked)
+        #expect(await status(of: "/Volumes/Ravine/Ravine.app/Contents/Helpers/ravine") != .linked)
+    }
+
     @Test func oneQueueHoldsTheAsksOfEveryReachedHostTaggedWithItsHost() async throws {
         let h = try FleetHarness()
         let remote = h.remote()
@@ -2955,7 +2982,8 @@ final class FleetHarness {
             cliLinkRemover: {
                 (try? removeCliLink(appRavinePath: appRavine.path, pathEnv: binDir.path, homeDir: homeDir.path, includeMacosStandardDirs: false))
                     ?? LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true)
-            })
+            },
+            ravineProgramPath: appRavine.path)
 
         await fleet.firstLocalSetupRead.value
         // Before enabling SSH, `ravine.conf` does not exist yet so local falls back to `ssh/config`
