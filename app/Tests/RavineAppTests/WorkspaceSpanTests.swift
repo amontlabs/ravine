@@ -1,0 +1,84 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+/// What the lenses show of a record longer than the app holds.
+@MainActor
+@Suite struct WorkspaceSpanTests {
+    private static let base: Int64 = 1_764_000_000_000_000_000
+
+    private static func line(
+        _ seq: UInt64, _ c: UInt64, _ kind: String, _ fields: [String: Any], outside: String? = nil
+    ) -> RecordLine {
+        Wire.recordLine(
+            seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c, timeNs: base + Int64(seq) * 1_000_000, kind: kind,
+            fields: fields.merging(["computer_id": c]) { own, _ in own }, outside: outside)
+    }
+
+    private static func checkpoint(_ seq: UInt64, _ c: UInt64, _ id: UInt64, parent: UInt64?, taken: Bool = true) -> RecordLine {
+        line(seq, c, "computer_checkpoint", ["checkpoint": id, "parent": Wire.null(parent), "taken": taken])
+    }
+
+    /// #1 at line 1,001; 12,001 lines that went wrong, one of them a host reached; #2, saved by the
+    /// restore; the restore to #1 at line 13,004; 300 files; #3 at line 13,305. The app holds the
+    /// newest 10,000, not the line of #1.
+    private func afterARestore() async throws -> (h: Harness, computer: UInt64) {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        var lines = [Self.checkpoint(1001, c, 1, parent: nil)]
+        for seq in UInt64(1002)...13_002 {
+            lines.append(seq == 10_000
+                ? Self.line(seq, c, "host_reached", ["host": "wrong.example", "id": 1, "way": "ended"], outside: "boundary")
+                : Self.line(seq, c, "file_change", ["op": "create", "path": "/wrong/\(seq)"], outside: "disk_tap"))
+        }
+        lines += [Self.checkpoint(13_003, c, 2, parent: 1), Self.checkpoint(13_004, c, 1, parent: 2, taken: false)]
+        for seq in UInt64(13_005)...13_304 {
+            lines.append(Self.line(seq, c, "file_change", ["op": "create", "path": "/right/\(seq)"], outside: "disk_tap"))
+        }
+        lines.append(Self.checkpoint(13_305, c, 3, parent: 1))
+        await show(lines, checkpoints: [(1, nil, 1001), (2, 1, 13_003), (3, 1, 13_305)], of: c, in: h)
+        return (h, c)
+    }
+
+    private func show(_ lines: [RecordLine], checkpoints: [(UInt64, UInt64?, Int64)], of c: UInt64, in h: Harness) async {
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = lines
+            h.engine.checkpoints[c] = checkpoints.map {
+                FakeEngine.Checkpoint(id: $0.0, parent: $0.1, createdAtNs: Self.base + $0.2 * 1_000_000)
+            }
+        }
+        #expect(await h.store.loadRecords(computer: c, full: true))
+        _ = await h.store.loadCheckpoints(computer: c)
+    }
+
+    /// The first and the last line of a span, and how many it has.
+    private static func ends(_ span: WorkspaceSpan) -> [UInt64] {
+        [span.receiptLines.first?.seq ?? 0, span.receiptLines.last?.seq ?? 0, UInt64(span.receiptLines.count)]
+    }
+
+    /// What a restore threw away is not in the receipt that goes on from it, though the line of the
+    /// receipt's start is older than those held.
+    @Test func aReceiptAfterARestoreHoldsNoLineOfTheBranchLeft() async throws {
+        let (h, c) = try await afterARestore()
+        for receipt in [ReceiptSpan(from: 1, to: 3), ReceiptSpan(endingAt: 3)] {
+            let span = WorkspaceScoping.span(store: h.store, computer: c, scope: .receipt(receipt))
+            #expect(Self.ends(span) == [13_004, 13_305, 302])
+            #expect(!span.isCut)
+        }
+        // One more checkpoint before #1: its lines are older than those held, which is said.
+        h.engine.locked {
+            h.engine.checkpoints[c]!.insert(.init(id: 9, parent: nil, createdAtNs: Self.base), at: 0)
+            h.engine.checkpoints[c]![1] = .init(id: 1, parent: 9, createdAtNs: Self.base + 1_001_000_000)
+        }
+        _ = await h.store.loadCheckpoints(computer: c)
+        let longer = WorkspaceScoping.span(store: h.store, computer: c, scope: .receipt(ReceiptSpan(from: 9, to: 3)))
+        #expect(longer.isCut)
+        #expect(Self.ends(longer) == [13_004, 13_305, 302])
+        await h.stop()
+    }
+
+}

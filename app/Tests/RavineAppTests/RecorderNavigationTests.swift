@@ -168,6 +168,20 @@ import Testing
         #expect(headers.map(\.spanDetail) == ["after #1 → #2 · forked to c2", "from fork at #2 → #6"])
     }
 
+    /// The line of the checkpoint a receipt begins at can be older than those held: it is named all the same.
+    @Test func aReceiptCutShortNamesWhereItBegins() {
+        let cut: [ReceiptCut.Segment] = [
+            .init(computer: 1, afterSeq: nil, throughSeq: 499), .init(computer: 1, afterSeq: 610, throughSeq: 700),
+            .init(computer: 2, afterSeq: nil, throughSeq: 5),
+        ]
+        func details(from: UInt64?) -> [String] {
+            RecorderSegmentMeta.of(
+                cut, from: from, name: { "c\($0)" }, checkpoint: { [1: [700: 4], 2: [5: 9]][$0]?[$1] }, forkedAt: { [2: 4][$0] }).map(\.spanDetail)
+        }
+        #expect(details(from: 1) == ["after #1 → #4 · forked to c2", "from fork at #4 → #9"])
+        #expect(details(from: nil).first == "from start → #4 · forked to c2")
+    }
+
     /// A receipt that begins at a restore begins after the checkpoint restored.
     @Test func aStretchThatBeginsAtARestoreNamesItsCheckpoint() {
         let cut: [ReceiptCut.Segment] = [.init(computer: 1, afterSeq: 8, throughSeq: 12)]

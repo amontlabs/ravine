@@ -991,10 +991,10 @@ struct FlightRecorderView: View {
     }
 
     private func segmentMetadata(for window: WorkspaceWindow) -> [RecorderSegmentMeta] {
-        guard !window.ancestors.isEmpty else { return [] }
+        guard !window.ancestors.isEmpty, case .receipt(let span) = scope else { return [] }
         return RecorderSegmentMeta.of(
             window.ancestors + [ReceiptCut.Segment(computer: computerId, afterSeq: window.afterSeq, throughSeq: window.throughSeq ?? 0)],
-            name: { store.recordName(.computer($0)) },
+            from: span.from, name: { store.recordName(.computer($0)) },
             checkpoint: { checkpointId(atSeq: $1, in: store.recordsByComputer[$0]?.value) },
             forkedAt: { store.projection?.computer($0)?.parentCheckpoint })
     }
@@ -1183,10 +1183,11 @@ struct RecorderSegmentMeta: Hashable, Sendable {
     let computerName: String
     let spanDetail: String
 
-    /// The headers of a receipt cut in `cut`, oldest first, one for each computer. `checkpoint` is the
-    /// checkpoint a line of a computer says was taken or restored.
+    /// The headers of a receipt cut in `cut`, oldest first, one for each computer. `from` is the checkpoint
+    /// the receipt begins at, whose line can be older than those held; `checkpoint` is the checkpoint a
+    /// line of a computer says was taken or restored.
     static func of(
-        _ cut: [ReceiptCut.Segment], name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
+        _ cut: [ReceiptCut.Segment], from: UInt64? = nil, name: (UInt64) -> String, checkpoint: (UInt64, UInt64) -> UInt64?, forkedAt: (UInt64) -> UInt64?
     ) -> [RecorderSegmentMeta] {
         var stretches: [ReceiptCut.Segment] = []
         for segment in cut {
@@ -1202,6 +1203,8 @@ struct RecorderSegmentMeta: Hashable, Sendable {
             let start = if let after = segment.afterSeq,
                 let cp = checkpoint(segment.computer, after) ?? checkpoint(segment.computer, after + 1) {
                 "after #\(cp)"
+            } else if at == 0, let from, from != forkedAt(segment.computer) {
+                "after #\(from)"
             } else if let fork = forkedAt(segment.computer) {
                 "from fork at #\(fork)"
             } else {

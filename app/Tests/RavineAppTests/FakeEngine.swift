@@ -167,7 +167,7 @@ final class FakeEngine: @unchecked Sendable {
     /// The number of the last line of an ask, across computers, as the core's `next_ask_line`.
     private var nextAskLine: UInt32 = 0
     private(set) var running: [UInt64: Running] = [:]
-    private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
+    var checkpoints: [UInt64: [Checkpoint]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
     /// What every diff answers; nil for an engine that has none.
