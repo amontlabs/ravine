@@ -117,7 +117,8 @@ pub fn probePlatform(opts: RunOpts, ssh_target: []const u8) ?Uname {
     const gpa = std.heap.page_allocator;
     const ran = (session(gpa, opts, ssh_target, &.{ "uname", "-sm" }, .{ .stdout_max = 128 + remote.greeting_max }) catch return null) orelse return null;
     defer ran.deinit(gpa);
-    if (ran.timed_out) return null;
+    // The answer comes last: of one cut short it is not there.
+    if (ran.timed_out or ran.cut) return null;
     switch (ran.ended) {
         .exited => |code| if (code != 0) return null,
         .signalled, .gone => return null,
