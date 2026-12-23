@@ -7316,6 +7316,8 @@ const TestLink = struct {
     fn open(e: *Engine, path: [:0]const u8, computer: u64, origin: recorder.counts.Origin) !TestLink {
         const l: TestLink = .{ .fd = try socket.connect(path), .computer = computer, .origin = origin };
         errdefer socket.close(l.fd);
+        // It connects as this process's user, whom the simulated machine need not have for its own.
+        e.opts.peer_auth.expected_uid = socket.peerUid(l.fd) orelse return error.TestUnexpectedResult;
         try socket.setNonBlocking(l.fd);
         try turn(e);
         return l;
