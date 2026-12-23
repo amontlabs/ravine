@@ -4,6 +4,7 @@
 //! answer what the helper never would.
 
 const std = @import("std");
+const c = std.c;
 const io = @import("io");
 const daemon = @import("helper_daemon");
 
@@ -76,10 +77,24 @@ fn openKeyedSomewhere(path: []const u8, id: u64, gen: u64) !Keyed {
     return error.ContractAnswerWrong;
 }
 
+/// A port of the Mac's loopback that nobody held a moment ago, below those the Mac gives out by
+/// itself. Taken at random, so that two probes at once seldom choose the same.
 fn anyPort() !u16 {
-    var rnd: [2]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    return 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    for (0..64) |_| {
+        var rnd: [2]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        const port = 40000 + std.mem.readInt(u16, &rnd, .little) % 9000;
+        if (isFree(port)) return port;
+    }
+    return error.NoFreePort;
+}
+
+fn isFree(port: u16) bool {
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return false;
+    defer sys.close(fd);
+    const addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    return c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) == 0;
 }
 
 /// Sends the raw `frame` on a connection of its own and fails unless the helper answers

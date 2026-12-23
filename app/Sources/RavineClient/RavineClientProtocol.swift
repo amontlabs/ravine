@@ -79,7 +79,7 @@ public protocol RavineClientProtocol: Sendable {
     func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow]
     func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult
     func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult
-    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow]
+    func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> CheckpointDiff
 
     // links
     func linksListPending() throws(RavineError) -> [LinkRow]
@@ -110,8 +110,9 @@ public protocol RavineClientProtocol: Sendable {
     func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(RavineError)
     func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify
-    /// Matcher opinions stored apart from the computer's record (`opinions.jsonl`).
-    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion]
+    /// Matcher opinions stored apart from the computer's record (`opinions.jsonl`): the lines after
+    /// line `afterLine` of the file, at most `limit` of them.
+    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> OpinionPage
 
     // receipts
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary]
@@ -180,11 +181,6 @@ extension RavineClientProtocol {
     /// One page holding every line, for a client that does not read in pages.
     public func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(RavineError) {
         onPage(try recordEntries(query))
-    }
-
-    /// Every matcher opinion currently recorded for `computer`.
-    public func recordOpinions(computer: UInt64) throws(RavineError) -> [MatcherOpinion] {
-        try recordOpinions(computer: computer, limit: nil, afterLine: nil)
     }
 
     /// The lines the query answers; fails at the first line this build cannot read.

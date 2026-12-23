@@ -187,20 +187,20 @@ import Testing
 
     @Test func b15_matcherOpinionsDecodeAndSurfaceReportMismatchWithoutPromotingReportsToFacts() async throws {
         let jsonl = """
-        {"classifier":"matcher","version":1,"process":7,"fact_index":0,"fact_line":4,"opinion":{"matched":2}}
-        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":0,"report_count":1,"report_n":11,"opinion":"matched"}
-        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"opinion":"mismatch"}
-        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":2,"report_count":1,"report_n":13,"opinion":{"unverified":"ring_gap"}}
+        {"classifier":"matcher","version":1,"process":7,"fact_index":0,"fact_line":4,"fact_count":1,"fact_source":"disk_tap","opinion":{"matched":2}}
+        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":0,"report_count":1,"report_n":11,"report_source":"kernel_ring","opinion":"matched"}
+        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"report_source":"kernel_ring","opinion":"mismatch"}
+        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":2,"report_count":1,"report_n":13,"report_source":"kernel_ring","opinion":{"unverified":"ring_gap"}}
         """
         let decoded = MatcherOpinion.decodeLines(Data(jsonl.utf8))
         #expect(decoded.count == 4)
-        #expect(decoded[0].target == .fact(index: 0, line: 4))
+        #expect(decoded[0].target == .line(source: "disk_tap", count: 1, number: 4))
         #expect(decoded[0].verdict == .factMatched(run: 2))
-        #expect(decoded[1].target == .report(index: 0, count: 1, number: 11))
+        #expect(decoded[1].target == .line(source: "kernel_ring", count: 1, number: 11))
         #expect(decoded[1].verdict == .reportMatched)
-        #expect(decoded[2].target == .report(index: 1, count: 1, number: 12))
+        #expect(decoded[2].target == .line(source: "kernel_ring", count: 1, number: 12))
         #expect(decoded[2].verdict == .reportMismatch)
-        #expect(decoded[3].target == .report(index: 2, count: 1, number: 13))
+        #expect(decoded[3].target == .line(source: "kernel_ring", count: 1, number: 13))
         #expect(decoded[3].verdict == .reportUnverified(reason: "ring_gap"))
 
         let h = Harness()
@@ -208,11 +208,12 @@ import Testing
         let c = try await h.setUpComputer()
         #expect(await h.store.loadRecords(computer: c))
         let recordsBefore = h.store.recordsByComputer[c]?.value
-        h.engine.locked { h.engine.opinionsByComputer[c] = decoded }
+        h.engine.locked { h.engine.opinionsByComputer[c] = jsonl.split(separator: "\n").map(String.init) }
         #expect(await h.store.loadOpinions(computer: c))
-        #expect(h.store.opinionsByComputer[c]?.value == decoded)
+        #expect(h.store.opinionsByComputer[c]?.value?.lines == 4)
         // Opinions live strictly apart from the computer's record: loading them never mutates recordsByComputer.
         #expect(h.store.recordsByComputer[c]?.value == recordsBefore)
+        let held = h.store.opinionsByComputer
         await h.stop()
 
         let matchedReport = PresentedRecordLine(Wire.recordLine(
@@ -230,11 +231,11 @@ import Testing
 
         // Matched report stays unverified; mismatch report is flagged as an alert.
         #expect(matchedReport.kind == .report)
-        let matchedFields = WorkbenchRecordFormatter.opinionFields(for: matchedReport, opinions: decoded)
+        let matchedFields = WorkbenchRecordFormatter.opinionFields(for: matchedReport, held: held)
         #expect(matchedFields == [.init(key: "matcher", value: "matched · still unverified", isAlert: false, isSans: true)])
-        let mismatchFields = WorkbenchRecordFormatter.opinionFields(for: mismatchReport, opinions: decoded)
+        let mismatchFields = WorkbenchRecordFormatter.opinionFields(for: mismatchReport, held: held)
         #expect(mismatchFields == [.init(key: "matcher", value: "MISMATCH · disagrees with facts", isAlert: true, isSans: true)])
-        let factFields = WorkbenchRecordFormatter.opinionFields(for: outsideFact, opinions: decoded)
+        let factFields = WorkbenchRecordFormatter.opinionFields(for: outsideFact, held: held)
         #expect(factFields == [.init(key: "matcher", value: "attributed to run 2 · opinion, not fact", isAlert: false, isSans: true)])
     }
 }

@@ -1777,6 +1777,10 @@ test "a fork's diff from the checkpoint it was made of holds its files whose lin
     try testing.expectEqual(@as(usize, 0), told.gaps.len);
 }
 
+test "the engine remembers no place of the opinions that their helper can still take back" {
+    try testing.expect(rec.Opinions.append_max <= loop.Engine.OpinionPlaces.apart);
+}
+
 test "an engine whose record socket cannot be made does not start, and leaves no socket of its callers behind" {
     var tmp = try support.TmpDir.make("record-sock-fails");
     defer tmp.remove();

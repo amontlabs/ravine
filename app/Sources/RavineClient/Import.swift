@@ -118,11 +118,15 @@ public struct FilesImported: Hashable, Sendable, Decodable {
     /// library says it beside the events (`FollowResult.decodeEvents`), and only of an engine on
     /// this Mac.
     public internal(set) var ignoredFolder = false
+    /// Which file of your Mac stopped the import, or which folder it went on without, and why. Said as
+    /// `ignoredFolder` is, and nil when the engine kept nothing.
+    public internal(set) var words: String?
 
     private enum CodingKeys: String, CodingKey { case computer, op, spec, outcome, summary }
 
     public init(
-        computer: UInt64, op: UInt64, spec: ImportSpec, outcome: OperationOutcome, summary: ImportSummary?, ignoredFolder: Bool = false
+        computer: UInt64, op: UInt64, spec: ImportSpec, outcome: OperationOutcome, summary: ImportSummary?, ignoredFolder: Bool = false,
+        words: String? = nil
     ) {
         self.computer = computer
         self.op = op
@@ -130,5 +134,6 @@ public struct FilesImported: Hashable, Sendable, Decodable {
         self.outcome = outcome
         self.summary = summary
         self.ignoredFolder = ignoredFolder
+        self.words = words
     }
 }

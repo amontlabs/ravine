@@ -231,6 +231,9 @@ pub const Engine = struct {
     /// What the engine knows of each computer's record to answer reads of its checkpoints and
     /// receipts, by computer: made at the first such read, and kept up to the record's last line.
     indexes: std.AutoHashMapUnmanaged(u64, *receipt_index.Index) = .empty,
+    /// Where the lines of each computer's opinions end in their file, by computer: noted as pages
+    /// are read, so that the next one starts near its lines.
+    opinion_places: std.AutoHashMapUnmanaged(u64, OpinionPlaces) = .empty,
     /// 1-block verified cache reused across sequential `record.query` pages.
     block_cache: recorder.BlockCache = .{},
     /// The rows of the diff asked for last, while pages of it are left to ask for.
@@ -273,6 +276,7 @@ pub const Engine = struct {
         self.now_ns = 0;
         self.accept_paused_until = null;
         self.indexes = .empty;
+        self.opinion_places = .empty;
         self.block_cache = .{};
         self.kept_diff = null;
         self.preview_ports = .{};
@@ -438,7 +442,8 @@ pub const Engine = struct {
         return out[0..value.len];
     }
 
-    /// Frees what the engine knows of each record: a read makes it again from the record.
+    /// Frees what the engine knows of each record and of its opinions: a read makes it again from
+    /// the files.
     fn dropIndexes(self: *Engine) void {
         var it = self.indexes.valueIterator();
         while (it.next()) |index| {
@@ -447,6 +452,10 @@ pub const Engine = struct {
         }
         self.indexes.deinit(self.gpa);
         self.indexes = .empty;
+        var places = self.opinion_places.valueIterator();
+        while (places.next()) |p| p.list.deinit(self.gpa);
+        self.opinion_places.deinit(self.gpa);
+        self.opinion_places = .empty;
         self.dropKeptDiff();
         self.block_cache.deinit(self.gpa);
     }
@@ -2526,11 +2535,31 @@ pub const Engine = struct {
             .directory, .socket, .symlink, .other => return self.refuse(.log_damaged),
         }
 
-        var page: OpinionPage = .{ .eng = self, .limit = q.limit, .after = q.after_line orelse 0, .arena = .init(self.gpa) };
+        const after = q.after_line orelse 0;
+        // With no memory to note places in, every page is read from the top.
+        const places: ?*OpinionPlaces = places: {
+            const got = self.opinion_places.getOrPut(self.gpa, @backingInt(q.computer)) catch |err| switch (err) {
+                error.OutOfMemory => break :places null,
+            };
+            if (!got.found_existing) got.value_ptr.* = .{};
+            break :places got.value_ptr;
+        };
+        var page: OpinionPage = .{ .eng = self, .limit = q.limit, .after = after, .arena = .init(self.gpa), .places = places, .size = info.size };
         defer page.deinit();
+        if (places) |p| if (p.before(after)) |place| {
+            // A place holds as long as a line still ends there.
+            var last: [1]u8 = undefined;
+            const n = ops.preadFull(fd, &last, place.end - 1) catch |err| switch (err) {
+                error.ReadFailed => return self.refuse(.log_damaged),
+            };
+            if (n == 1 and last[0] == '\n') {
+                page.number = place.line;
+                page.at = place.end;
+            } else p.list.clearRetainingCapacity();
+        };
         var chunk: [8192]u8 = undefined;
         while (!page.full) {
-            const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
+            const n = ops.preadFull(fd, &chunk, page.at) catch |err| switch (err) {
                 error.ReadFailed => return self.refuse(.log_damaged),
             };
             const refused = if (n > 0) try page.read(chunk[0..n]) else try page.endFile();
@@ -2551,6 +2580,41 @@ pub const Engine = struct {
         return .reply;
     }
 
+    /// Places in the file of a computer's opinions, in its order: so many lines end at this byte.
+    /// The helper appends to the file, and takes back only what it could not write whole or left
+    /// without a newline, so a place far enough from the end stays one.
+    pub const OpinionPlaces = struct {
+        list: std.ArrayList(Place) = .empty,
+        /// A place is noted only this far from the file's end: more than the helper appends at
+        /// once (`managed_record.Opinions.append_max`), which is the most it takes back.
+        end_kept: u64 = apart,
+
+        /// The least file between two places.
+        pub const apart = 64 * 1024;
+
+        const Place = struct { line: u64, end: u64 };
+
+        /// The last place whose lines are all among the first `after` of the file.
+        fn before(p: *const OpinionPlaces, after: u64) ?Place {
+            const n = std.sort.partitionPoint(Place, p.list.items, after, struct {
+                fn atOrBefore(line: u64, place: Place) bool {
+                    return place.line <= line;
+                }
+            }.atOrBefore);
+            return if (n == 0) null else p.list.items[n - 1];
+        }
+
+        /// Notes that line `line` ends at byte `end` of a file of `size` bytes, where that makes a
+        /// place. One there is no memory for is left out.
+        fn note(p: *OpinionPlaces, gpa: std.mem.Allocator, line: u64, end: u64, size: u64) void {
+            const last = if (p.list.items.len == 0) 0 else p.list.items[p.list.items.len - 1].end;
+            if (end < last +| apart or end +| p.end_kept > size) return;
+            p.list.append(gpa, .{ .line = line, .end = end }) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
+        }
+    };
+
     /// A page of a computer's opinions, taken from its file as it is read: the lines after line
     /// `after`, up to `limit` of them and to one answer's text.
     const OpinionPage = struct {
@@ -2568,6 +2632,12 @@ pub const Engine = struct {
         line: std.ArrayList(u8) = .empty,
         line_long: bool = false,
         number: u64 = 0,
+        /// The byte of the file to read next.
+        at: u64 = 0,
+        /// Where to note the places passed, null when there is no memory for them.
+        places: ?*OpinionPlaces,
+        /// The file's size when the page was begun.
+        size: u64,
 
         fn deinit(p: *OpinionPage) void {
             p.out.deinit(p.eng.gpa);
@@ -2577,11 +2647,13 @@ pub const Engine = struct {
 
         /// Takes in the file's next bytes; why the read is refused, or null.
         fn read(p: *OpinionPage, bytes: []const u8) error{OutOfMemory}!?api.ErrorCode {
+            p.at += bytes.len;
             var rest = bytes;
             while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
                 try p.addToLine(rest[0..nl]);
                 rest = rest[nl + 1 ..];
                 if (try p.endLine()) |code| return code;
+                if (p.places) |places| places.note(p.eng.gpa, p.number, p.at - rest.len, p.size);
                 if (p.full) return null;
             }
             try p.addToLine(rest);
@@ -4930,6 +5002,7 @@ fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Alloc
     e.now_ns = 0;
     e.accept_paused_until = null;
     e.indexes = .empty;
+    e.opinion_places = .empty;
     e.block_cache = .{};
     e.kept_diff = null;
     e.preview_ports = .{};
@@ -8860,6 +8933,193 @@ test "a computer's opinions page by page are its file's lines, whatever ends a p
     try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = n + 1, .limit = 1 } } }, api.version));
     try std.testing.expectEqualStrings("{\"after\":1}\n", e.reply.read.record_opinions.lines.slice());
     try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
+}
+
+/// The system's calls with the bytes read counted.
+const CountedReads = struct {
+    inner: sys.Sys,
+    vtable: sys.Sys.VTable,
+    bytes: u64 = 0,
+
+    fn init(inner: sys.Sys) CountedReads {
+        var vtable = inner.vtable.*;
+        vtable.readFull = readFull;
+        vtable.preadFull = preadFull;
+        // The rest go to the machine itself, whose context is the first field's.
+        return .{ .inner = inner, .vtable = vtable };
+    }
+
+    threadlocal var counted: ?*CountedReads = null;
+
+    fn ops(self: *CountedReads) sys.Sys {
+        counted = self;
+        return .{ .ctx = self.inner.ctx, .vtable = &self.vtable };
+    }
+
+    fn readFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8) sys.ReadError!usize {
+        const n = try counted.?.inner.vtable.readFull(ctx, fd, buf);
+        counted.?.bytes += n;
+        return n;
+    }
+
+    fn preadFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8, offset: u64) sys.ReadError!usize {
+        const n = try counted.?.inner.vtable.preadFull(ctx, fd, buf, offset);
+        counted.?.bytes += n;
+        return n;
+    }
+};
+
+test "opinions read page by page read the file about once" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    var counted: CountedReads = .init(sim.ops());
+    const ops = counted.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    var n: u64 = 0;
+    while (file.items.len < 3 << 20) : (n += 1) {
+        try file.print(gpa, "{{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":{d},\"fact_line\":{d},\"fact_count\":3,\"fact_source\":\"disk_tap\",\"opinion\":{{\"matched\":1}}}}\n", .{ n, n + 1 });
+    }
+    sim.writeDurable("/data/computers/c-0000000000000001/opinions.jsonl", file.items);
+    counted.bytes = 0;
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    var after: ?u64 = null;
+    var pages: u64 = 0;
+    while (true) : (pages += 1) {
+        try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = after, .limit = null } } }, api.version));
+        switch (e.reply.read) {
+            .record_opinions => |*page| {
+                try got.appendSlice(gpa, page.lines.slice());
+                after = page.next_seq orelse break;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqualStrings(file.items, got.items);
+    // Each page starts at most a place's distance before its lines, and reads a little past them.
+    try std.testing.expect(counted.bytes <= file.items.len + (pages + 1) * 74 * 1024);
+}
+
+/// Runs a random history of a computer's opinions, as their helper writes them and dies, with two
+/// readers and an engine that starts again. Whether every page was the one an engine that knows no
+/// place of the file makes; places are noted `end_kept` bytes from the file's end.
+fn opinionsReadRight(seed: u64, end_kept: u64) !bool {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    const Helper = struct {
+        random: std.Random,
+        file: std.ArrayList(u8) = .empty,
+        lines: u64 = 0,
+        written: u64 = 0,
+
+        /// Appends whole lines, as many as one append of the helper holds. Lengths that share a
+        /// measure end lines at the same bytes though their numbers differ.
+        fn append(h: *@This(), most: usize) !void {
+            const end = h.file.items.len + most;
+            while (true) {
+                const len = @as(usize, 64) << h.random.uintLessThan(u3, 4);
+                if (h.file.items.len + len > end) return;
+                const from = h.file.items.len;
+                h.written += 1;
+                try h.file.print(gpa, "{{\"n\":{d},\"x\":\"", .{h.written});
+                try h.file.appendNTimes(gpa, 'x', from + len - 3 - h.file.items.len);
+                try h.file.appendSlice(gpa, "\"}\n");
+                h.lines += 1;
+            }
+        }
+    };
+    var h: Helper = .{ .random = random };
+    defer h.file.deinit(gpa);
+    // An append is bounded by the helper's own room for it.
+    const append_max = 8 * 1024;
+    while (h.file.items.len < 60 * 1024) try h.append(append_max);
+    var readers = [2]u64{ 0, 0 };
+    for (0..60) |_| {
+        const before = h.file.items.len;
+        const lines_before = h.lines;
+        const was: enum { whole, cut, torn } = switch (random.uintLessThan(u8, 8)) {
+            0, 1, 2 => .cut,
+            3 => .torn,
+            else => .whole,
+        };
+        try h.append(append_max);
+        switch (was) {
+            .whole, .cut => {},
+            // Part of the last line is there when the helper dies at it.
+            .torn => h.file.items.len -= random.uintLessThan(usize, 60) + 1,
+        }
+        if (random.uintLessThan(u8, 20) == 0) e.dropIndexes();
+        sim.writeDurable("/data/computers/c-0000000000000001/opinions.jsonl", h.file.items);
+        for (&readers) |*at| {
+            const places = try e.opinion_places.getOrPut(gpa, 1);
+            if (!places.found_existing) places.value_ptr.* = .{};
+            places.value_ptr.end_kept = end_kept;
+            // Reads on from where it is, or from somewhere near the end.
+            if (random.boolean()) at.* = h.lines -| random.uintLessThan(u64, 200);
+            const call: api.ReadCall = .{ .record = .{ .opinions = .{ .computer = @fromBackingInt(1), .after_line = at.*, .limit = if (random.boolean()) null else random.intRangeAtMost(u32, 1, 60) } } };
+            const kept = try answerBytes(e, &call);
+            defer gpa.free(kept);
+            const next = e.reply.read.record_opinions.next_seq;
+            const held = e.opinion_places;
+            e.opinion_places = .empty;
+            const anew = answerBytes(e, &call);
+            e.opinion_places.getPtr(1).?.list.deinit(gpa);
+            e.opinion_places.deinit(gpa);
+            e.opinion_places = held;
+            const want = try anew;
+            defer gpa.free(want);
+            if (!std.mem.eql(u8, want, kept)) return false;
+            at.* = next orelse 0;
+        }
+        switch (was) {
+            .whole => {},
+            // Cut back, then written again with what else came meanwhile.
+            .cut => {
+                h.file.items.len = before;
+                h.lines = lines_before;
+            },
+            // The next helper takes off the line without its newline.
+            .torn => {
+                h.file.items.len = std.mem.lastIndexOfScalar(u8, h.file.items, '\n').? + 1;
+                h.lines = std.mem.countScalar(u8, h.file.items, '\n');
+            },
+        }
+    }
+    return true;
+}
+
+test "opinions stay right while the helper appends, fails and dies" {
+    for (0..6) |seed| try std.testing.expect(try opinionsReadRight(seed, Engine.OpinionPlaces.apart));
+    // Planted fault `place_near_the_end`: a place that the helper can still take back.
+    for (0..40) |seed| {
+        if (!try opinionsReadRight(seed, 0)) return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "opinions whose last line was cut short read up to it, page by page, and the line is handed out once it is whole" {

@@ -161,11 +161,18 @@ public struct ImportReport: Hashable, Sendable {
     public let summary: ImportSummary?
     /// Git ignores the folder that was copied.
     public let ignoredFolder: Bool
+    /// Why the import stopped over a file of the Mac, or what it went on without.
+    public let words: String?
 
     public init(_ e: FilesImported) {
         spec = e.spec
         summary = e.summary
         ignoredFolder = e.ignoredFolder
+        words = switch e.outcome {
+        // A copy that ended any other way says all of it in its code.
+        case .done, .failed(.sourceUnreadable): e.words
+        case .failed: nil
+        }
         switch e.outcome {
         case .done: outcome = .inPlace
         case .failed(.outcomeUnknown): outcome = .unknown
