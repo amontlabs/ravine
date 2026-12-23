@@ -20,6 +20,11 @@ const std = @import("std");
 const none = std.math.maxInt(u32);
 const root = 0;
 
+/// The longest path a line gives: a folder's, and a name in it.
+const path_max = 4096 + 1 + 255;
+/// The longest `<deep INO>`, which a path starts with when all of it is longer than that.
+const deep_max = "<deep >".len + 20;
+
 /// A file as the filesystem tells it from every other: its inode is another's once it is gone.
 pub const Id = struct {
     ino: u64,
@@ -591,6 +596,7 @@ pub const Tree = struct {
         @memset(moved, .unasked);
         if (nodes.len > 0) moved[root] = .no;
         var text: std.ArrayList(u8) = .empty;
+        var was_text: std.ArrayList(u8) = .empty;
         var way: std.ArrayList(u32) = .empty;
         for (nodes, 0..) |*n, i| {
             if (i == root or !(n.known or n.was_known)) continue;
@@ -600,13 +606,17 @@ pub const Tree = struct {
                 .gone, .unasked => .{ false, false },
             };
             if (stays and !n.touched) continue;
-            if (n.was_known) {
-                const e = try entryOf(arena, &out, try t.pathOf(arena, &text, @intCast(i), .was));
+            const was = if (n.was_known) try t.pathOf(arena, &was_text, @intCast(i), .was) else null;
+            const now = if (n.known and there) try t.pathOf(arena, &text, @intCast(i), .now) else null;
+            // Above the folder both paths start at something moved, and neither says so.
+            if (!n.touched) if (was) |w| if (now) |p| if (std.mem.eql(u8, w, p)) continue;
+            if (was) |w| {
+                const e = try entryOf(arena, &out, w);
                 e.was = true;
                 if (n.was_size) |s| e.was_size = s;
             }
-            if (n.known and there) {
-                const e = try entryOf(arena, &out, try t.pathOf(arena, &text, @intCast(i), .now));
+            if (now) |p| {
+                const e = try entryOf(arena, &out, p);
                 e.is = true;
                 e.size = n.size;
             }
@@ -646,28 +656,52 @@ pub const Tree = struct {
         for (t.nodes.items, 0..) |*n, i| {
             if (i != root and n.was != null) try starts.putContext(arena, @intCast(i), {}, .{ .nodes = t.nodes.items });
         }
-        var text: std.ArrayList(u8) = .empty;
+        // For each node of `other` asked for, the one here that was at the same place.
+        const Here = union(enum) { unasked, lost, node: u32 };
+        const here = try arena.alloc(Here, other.nodes.items.len);
+        @memset(here, .unasked);
+        if (here.len > 0) here[root] = .{ .node = root };
+        var way: std.ArrayList(u32) = .empty;
         for (other.nodes.items, 0..) |*o, i| {
             if (i == root or !o.touched or !o.was_known) continue;
-            var at: u32 = root;
-            var it: Parts = .{ .path = try other.pathOf(arena, &text, @intCast(i), .was) };
-            const here = while (it.next()) |name| {
-                const place: Place = .{ .parent = at, .name = name };
-                at = starts.getKeyAdapted(place, StartPlaceContext{ .nodes = t.nodes.items }) orelse blk: {
-                    // Another file has its place since: this branch lost it.
-                    if (t.child(at, name) != null) break false;
-                    const node = try t.newNode();
-                    try t.put(node, at, name);
-                    const n = &t.nodes.items[node];
-                    n.was = .{ .parent = at, .name = n.name };
-                    try starts.putContext(arena, node, {}, .{ .nodes = t.nodes.items });
-                    break :blk node;
+            var up: u32 = @intCast(i);
+            while (true) switch (here[up]) {
+                .unasked => {
+                    try way.append(arena, up);
+                    up = (other.nodes.items[up].was orelse unreachable).parent; // a node that was there has a folder that was
+                },
+                .lost, .node => break,
+            };
+            while (way.pop()) |k| {
+                const was = other.nodes.items[k].was orelse unreachable; // as above
+                here[k] = switch (here[was.parent]) {
+                    .unasked => unreachable, // each folder is answered before what lies in it
+                    .lost => .lost,
+                    .node => |folder| blk: {
+                        const place: Place = .{ .parent = folder, .name = was.name };
+                        if (starts.getKeyAdapted(place, StartPlaceContext{ .nodes = t.nodes.items })) |at| break :blk .{ .node = at };
+                        // Another file has its place since: this branch lost it.
+                        if (t.child(folder, was.name) != null) break :blk .lost;
+                        const node = try t.newNode();
+                        try t.put(node, folder, was.name);
+                        const n = &t.nodes.items[node];
+                        n.was = .{ .parent = folder, .name = n.name };
+                        try starts.putContext(arena, node, {}, .{ .nodes = t.nodes.items });
+                        break :blk .{ .node = node };
+                    },
                 };
-            } else true;
-            if (!here) continue;
-            const n = &t.nodes.items[at];
-            n.known = true;
-            n.was_known = true;
+            }
+            switch (here[i]) {
+                .unasked => unreachable, // answered above
+                .lost => {},
+                .node => |at| {
+                    const n = &t.nodes.items[at];
+                    n.known = true;
+                    n.was_known = true;
+                    // Both start a path too long at the same folder.
+                    if (n.id == null) n.id = o.id;
+                },
+            }
         }
     }
 
@@ -747,9 +781,14 @@ pub const Tree = struct {
         return moved[node];
     }
 
-    /// The path of a node, now or at the start of the span, in `text`.
+    /// The path of a node, now or at the start of the span, in `text`. One longer than any a line gives, as
+    /// of folders moved one into another, starts at a folder on its way, as `<deep INO>/rest`, which is how
+    /// the disk source says one that is too long (`Observer.path`). A line that moved one of its folders gave
+    /// the inode of that.
     fn pathOf(t: *const Tree, arena: std.mem.Allocator, text: *std.ArrayList(u8), node: u32, when: enum { was, now }) Error![]const u8 {
         text.clearRetainingCapacity();
+        // The folder highest on the way whose inode is known, and how much of the text lies in it.
+        var start: ?struct { ino: u64, len: usize } = null;
         var at = node;
         while (at != root) {
             const n = &t.nodes.items[at];
@@ -757,14 +796,27 @@ pub const Tree = struct {
                 .now => .{ .parent = n.parent, .name = n.name },
                 .was => n.was orelse unreachable, // a node that was there has a folder that was
             };
-            if (at != node) try text.append(arena, '/');
-            const start = text.items.len;
-            try text.appendSlice(arena, p.name);
-            std.mem.reverse(u8, text.items[start..]);
+            if (at != node) {
+                try text.append(arena, '/');
+                if (n.id) |id| start = .{ .ino = id.ino, .len = text.items.len };
+            }
+            if (text.items.len + p.name.len > path_max) if (start) |s| {
+                text.shrinkRetainingCapacity(s.len);
+                var buf: [deep_max]u8 = undefined;
+                try appendReversed(arena, text, std.fmt.bufPrint(&buf, "<deep {d}>", .{s.ino}) catch unreachable); // `deep_max` holds any
+                break;
+            };
+            try appendReversed(arena, text, p.name);
             at = p.parent;
         }
         std.mem.reverse(u8, text.items);
         return text.items;
+    }
+
+    fn appendReversed(arena: std.mem.Allocator, text: *std.ArrayList(u8), part: []const u8) Error!void {
+        const from = text.items.len;
+        try text.appendSlice(arena, part);
+        std.mem.reverse(u8, text.items[from..]);
     }
 };
 
@@ -1119,6 +1171,76 @@ test "the size of a file replaced at one path belongs to the old file only" {
     const rows = try t.changes(arena_state.allocator());
     try testing.expectEqual(@as(usize, 1), rows.count());
     try testing.expectEqual(Ends{ .was = true, .is = true, .was_size = 42 }, rows.get("/file").?);
+}
+
+/// Makes folders `from..to`, a file in each, and moves each folder into the next: the names of the first one
+/// lie as deep as there are folders, though no line gives a long path.
+fn nest(t: *Tree, from: u32, to: u32) !void {
+    var buf: [3][64]u8 = undefined;
+    for (from..to) |i| {
+        const commit: Commit = .{ .count = 1, .tid = i };
+        try t.take(.{ .op = .create, .path = try std.fmt.bufPrint(&buf[0], "/d{d}", .{i}), .id = .{ .ino = 100 + i, .gen = 0 }, .commit = commit });
+        try t.take(.{ .op = .create, .path = try std.fmt.bufPrint(&buf[1], "/d{d}/f", .{i}), .size = i, .id = .{ .ino = 100_000 + i, .gen = 0 }, .commit = commit });
+        if (i > 0) try t.take(.{
+            .op = .rename,
+            .old = try std.fmt.bufPrint(&buf[2], "/d{d}", .{i - 1}),
+            .path = try std.fmt.bufPrint(&buf[1], "/d{d}/inside", .{i}),
+            .id = .{ .ino = 100 + i - 1, .gen = 0 },
+            .commit = .{ .count = 1, .tid = 100_000 + i },
+        });
+    }
+}
+
+test "folders moved one into another give no path longer than a line can, and each file in them a row of its own" {
+    const n = 3000;
+    var t: Tree = .init(testing.allocator);
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try t.begin();
+    try nest(&t, 0, n);
+    const rows = try t.changes(arena_state.allocator());
+    var longest: usize = 0;
+    var sizes: usize = 0;
+    for (rows.keys(), rows.values()) |path, e| {
+        longest = @max(longest, path.len);
+        try testing.expect(e.is and !e.was);
+        if (e.size) |s| sizes += s;
+    }
+    try testing.expect(longest <= path_max + deep_max);
+    try testing.expectEqual(@as(usize, 2 * n), rows.count());
+    try testing.expectEqual(@as(usize, n * (n - 1) / 2), sizes);
+}
+
+test "a file too deep for its whole path is told by the folder its path starts at, and only when it changed" {
+    const n = 3000;
+    var base: Tree = .init(testing.allocator);
+    defer base.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try nest(&base, 0, n);
+    var other = try base.branch(testing.allocator);
+    defer other.deinit();
+    try base.begin();
+    try other.begin();
+    var buf: [2][32]u8 = undefined;
+    const top = try std.fmt.bufPrint(&buf[0], "/d{d}", .{n - 1});
+    try base.take(.{ .op = .rename, .old = top, .path = "/top", .id = .{ .ino = 100 + n - 1, .gen = 0 }, .commit = .{ .count = 1, .tid = 900_000 } });
+
+    // What lies near the top is gone from there and is under the new name. Of the rest, no path says that
+    // anything above it moved.
+    const rows = try base.changes(arena);
+    try testing.expectEqual(Ends{ .was = true, .was_size = n - 2 }, rows.get(try std.fmt.bufPrint(&buf[1], "/d{d}/inside/f", .{n - 1})).?);
+    try testing.expectEqual(Ends{ .is = true, .size = n - 2 }, rows.get("/top/inside/f").?);
+    for (rows.keys(), rows.values()) |path, e| {
+        try testing.expect(path.len <= path_max + deep_max);
+        try testing.expect(e.was != e.is);
+    }
+    // Two branches say the same of it.
+    const across = try Tree.across(arena, &other, &base);
+    try testing.expectEqual(rows.count(), across.count());
+    for (across.keys(), across.values()) |path, e| try testing.expectEqual(rows.get(path).?, e);
 }
 
 test "what is said of each path is what the disk has at both ends, whatever was made, moved, linked and removed between" {
