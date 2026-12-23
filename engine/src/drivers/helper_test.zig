@@ -2103,6 +2103,9 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             defer b.deinit();
             try b.setUp(1, "main", .open);
             b.computerRow(0).state = .running;
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
             var src_buf: sys.PathBuf = undefined;
             const src = try importSource(&b, &src_buf);
             var script_buf: sys.PathBuf = undefined;
@@ -5689,4 +5692,27 @@ test "a helper no job or scope of its folder's name holds, as one an older engin
         gone = true;
         try testing.expectEqual(@as(u32, 9), ((try h.ended()) orelse return error.TestUnexpectedResult).signal);
     }
+}
+
+test "an import into a computer whose helper is gone does not wait for its SSH" {
+    var b: Bench = undefined;
+    try b.make(.{ .workers = 1 });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    // As after the machine lost power: the row says running, and no helper is there.
+    b.computerRow(0).state = .running;
+    var src_buf: sys.PathBuf = undefined;
+    const src = try importSource(&b, &src_buf);
+    var script_buf: sys.PathBuf = undefined;
+    const script = try refusedSsh(&b, &script_buf);
+    var dir_buf: sys.PathBuf = undefined;
+    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+    b.driver.config.import_excludes_home = .none;
+    b.driver.config.import_ssh_retry_ms = 1;
+    b.driver.config.import_ssh_wait_ms = 2_000;
+    const row = rowOf(try importOf(src));
+    b.driver.driver().issue(&row, b.sink);
+    try testing.expectEqual(Outcome{ .failed = .failed }, (try resultOf(b.sink, &row)).outcome);
+    // One try to see that it does not answer, and the import's own session.
+    try testing.expectEqual(@as(usize, 2), try countTries(&b));
 }

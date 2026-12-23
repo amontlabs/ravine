@@ -1484,12 +1484,17 @@ pub const HelperDriver = struct {
     /// Waits until the computer answers on SSH, at most `import_ssh_wait_ms`: a copy-in follows
     /// its computer's start, which is done once the helper booted, before sshd inside listens.
     /// Each try is one session that runs nothing; one that fails is tried again a second later.
-    /// Past the bound the import goes on, and its stage says what came of it.
-    fn waitSsh(self: *HelperDriver, g: *const import.SshGuest) Stopping!void {
+    /// Past the bound, or once computer `id` has no helper and so nothing that could answer, the import
+    /// goes on, and its stage says what came of it.
+    fn waitSsh(self: *HelperDriver, id: u64, g: *const import.SshGuest) Stopping!void {
         const started = sys.tryAwakeNs() catch return;
         const bound = @as(u64, self.config.import_ssh_wait_ms) * std.time.ns_per_ms;
         while (true) {
             if (try self.sshAnswers(g)) return;
+            switch (self.life(id)) {
+                .gone => return,
+                .alive, .unknown => {},
+            }
             const now = sys.tryAwakeNs() catch return;
             if (now -| started > bound) return;
             var waited: u32 = 0;
@@ -1540,7 +1545,7 @@ pub const HelperDriver = struct {
             .home = sys.getenv("HOME"),
         } };
         switch (guest) {
-            .ssh => |*g| try self.waitSsh(g),
+            .ssh => |*g| try self.waitSsh(id, g),
             .local, .remote => {},
         }
         const ctx: import.Context = .{
