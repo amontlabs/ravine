@@ -427,6 +427,7 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .computers_import => computersImport(s, p),
         .checkpoints_diff => checkpointsDiff(s, p),
         .ports_list => portsList(s, p),
+        .network_list_asks => asksList(s, p),
         .ports_open => portsOpen(s, p),
         .ports_grant => portsGrant(s, p),
         .ports_revoke => portsRevoke(s, p),
@@ -448,7 +449,6 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .network_grant_service,
         .network_revoke_service,
         .network_list_rules,
-        .network_list_asks,
         .secrets_list,
         .secrets_detach,
         .secrets_delete,
@@ -1525,6 +1525,54 @@ fn portsList(s: *Session, p: *const Parsed) RunError!?Failure {
     for (list.rows.constSlice()) |*row| try text.writePort(out, row, s.machine());
     for (list.listeners.constSlice()) |*row| try text.writeListener(out, row);
     for (list.grants.constSlice()) |row| try text.writeGrant(out, row);
+    return null;
+}
+
+/// `network list-asks`: the open lines of one computer's ask, or of each computer's in turn, each
+/// with the revision that answers it. The engine takes an answer on the ask's revision, which it
+/// tells of one computer at a time; a line of its own holds that of its own last change. So each
+/// ask is read by itself, its lines and its revision at one time: a line is never printed with a
+/// revision it changed after.
+fn asksList(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .network_list_asks;
+    const gpa = s.world.gpa;
+    const one: ?api.ComputerId = if (p.optNumber(action, "computer")) |id| @fromBackingInt(id) else null;
+    const reader = try s.reads();
+    // In the order of the first line of each.
+    var asked: std.ArrayList(api.ComputerId) = .empty;
+    defer asked.deinit(gpa);
+    const shown = try gpa.create(api.AskList);
+    defer gpa.destroy(shown);
+    shown.revision = 0;
+    shown.rows.len = 0;
+    if (one) |id| try asked.append(gpa, id) else switch (try readAnswer(reader, action, &.{ .computer = null })) {
+        .ok => |every| {
+            shown.revision = every.revision;
+            for (every.rows.constSlice()) |*row| {
+                if (std.mem.indexOfScalar(api.ComputerId, asked.items, row.computer) == null) try asked.append(gpa, row.computer);
+            }
+        },
+        .refused => |code| return .{ .refused = code },
+    }
+    for (asked.items) |id| {
+        const held = switch (try readAnswer(reader, action, &.{ .computer = id })) {
+            .ok => |v| v,
+            .refused => |code| {
+                // Dropped since the first read: it asks nothing any more.
+                if (one == null and failure.isUnknownComputer(code)) continue;
+                return .{ .refused = code };
+            },
+        };
+        if (one != null) shown.revision = held.revision;
+        for (held.rows.constSlice()) |*row| {
+            // Lines opened between two reads may be more than the engine holds at one time.
+            shown.rows.append(row.*) catch |err| switch (err) {
+                error.Full => break,
+            };
+            shown.rows.items[shown.rows.len - 1].revision = held.revision;
+        }
+    }
+    try showOne(s, action, shown);
     return null;
 }
 

@@ -6896,3 +6896,111 @@ test "checkpoints diff says what the record is missing of its files, in its text
     try testing.expectEqualStrings("No file differs.\n", try live.text("checkpoints", "diff", &.{ "1", "2", "3" }));
     try testing.expectEqual(@as(usize, 0), (try live.lines("checkpoints", "diff", &.{ "1", "2", "3" })).len);
 }
+
+/// An engine on a mock driver with one limited computer, `api`, running.
+const OneRunning = struct {
+    tmp: support.TmpDir,
+    mock: drivers.MockDriver = .{},
+    r: *support.Running = undefined,
+
+    fn start(self: *OneRunning, name: []const u8) !void {
+        self.* = .{ .tmp = try support.TmpDir.make(name) };
+        errdefer self.tmp.remove();
+        self.r = try self.run();
+        for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "computers", "start", "api" } }) |args| {
+            const ran = try runIn(self.tmp.path(), args, .{});
+            defer ran.deinit();
+            try ran.expectCode(0);
+            try support.waitIdle(self.tmp.path());
+        }
+    }
+
+    fn run(self: *OneRunning) !*support.Running {
+        return support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    }
+
+    /// Stops the engine, writes the lines `write` gives into the record of `api`, and starts it.
+    fn withRecord(self: *OneRunning, write: *const fn (*recorder.Scope, i64) anyerror!void) !void {
+        const history = h: {
+            const cl = try client_mod.Client.open(gpa, self.tmp.path(), .{});
+            defer cl.close();
+            break :h cl.history();
+        };
+        try self.r.stop(gpa);
+        {
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try sys.pathZ(&dir_buf, "{s}/record/h{x:0>32}/c1", .{ self.tmp.path(), @backingInt(history) });
+            var scope = try recorder.Scope.openWithSys(gpa, &support.no_flush_sys, dir, 1);
+            defer scope.close();
+            try write(&scope, scope.last_time_ns.?);
+            try scope.commit();
+        }
+        self.r = try self.run();
+    }
+
+    fn setMode(self: *OneRunning, mode: @FieldType(drivers.MockDriver, "mode")) void {
+        self.mock.mutex.lock();
+        defer self.mock.mutex.unlock();
+        self.mock.mode = mode;
+    }
+
+    fn stop(self: *OneRunning) void {
+        self.r.stop(gpa) catch {};
+        self.tmp.remove();
+    }
+};
+
+test "every held request is answered with the line and the revision list-asks prints, for one computer or for all" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-asks-of-all");
+    defer e.stop();
+    const data = e.tmp.path();
+    const helper_gen = gen: {
+        const cl = try client_mod.Client.open(gpa, data, .{});
+        defer cl.close();
+        const view = (try cl.snapshot()).ok;
+        defer gpa.destroy(view);
+        break :gen view.computers.items[0].helper_gen;
+    };
+    for ([_]u8{ 0xab, 0xcd, 0xef }, [_][]const u8{ "a.example", "b.example", "c.example" }) |byte, host| {
+        const asked: [32]u8 = @splat(byte);
+        try e.mock.observe(.{ .held = .{
+            .computer = @fromBackingInt(1),
+            .helper_gen = helper_gen,
+            .fingerprint = asked,
+            .host = try api.Host.init(host),
+            .port = 0,
+            .method = try api.RuleMethod.init("GET"),
+            .path = try api.RulePath.init("/v1"),
+            .body_sha256 = asked,
+            .rule_version = 1,
+        } });
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t0 = try sys.tryAwakeNs();
+    while (true) {
+        const ran = try runIn(data, &.{ "network", "list-asks", "--json" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        if ((try jsonLines(arena, try arena.dupe(u8, ran.out)))[0].get("rows").?.array.items.len == 3) break;
+        if ((try sys.tryAwakeNs()) - t0 > 10 * std.time.ns_per_s) return error.Timeout;
+        sys.sleepMs(5);
+    }
+    // The first line each time: the one whose own last change is the oldest.
+    for ([_][]const []const u8{ &.{ "network", "list-asks", "--json" }, &.{ "network", "list-asks", "1", "--json" } }) |list| {
+        const listed = try runIn(data, list, .{});
+        defer listed.deinit();
+        try listed.expectCode(0);
+        const row = for ((try jsonLines(arena, try arena.dupe(u8, listed.out)))[0].get("rows").?.array.items) |v| {
+            if (std.mem.eql(u8, str(v.object, "status"), "held")) break v.object;
+        } else return error.NoHeldLine;
+        var line_buf: [20]u8 = undefined;
+        var revision_buf: [20]u8 = undefined;
+        const ran = try runIn(data, &.{ "network", "answer-ask", "1", str(row, "fingerprint"), num(&line_buf, int(row, "line")), "allow_once", num(&revision_buf, int(row, "revision")) }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+}

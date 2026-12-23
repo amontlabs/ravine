@@ -379,12 +379,12 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
     @setEvalBranchQuota(100_000);
     break :blk .initDefault(words(.{}), .{
         .network_answer_ask = words(.{
-            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks{server}, and answer it with the line and the revision printed there.",
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks <computer>{server}, and answer it with the line and the revision printed there.",
             .invalid_input = "This answer adds a rule, and one of the computer's rules decides the request already: allow it once, or deny it.",
-            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks{server} shows which.",
+            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks <computer>{server} shows which.",
         }),
         .network_dismiss_ask = words(.{
-            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks{server}.",
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks <computer>{server}.",
             .operation_under_way = "The request still waits for your answer, or its computer is being dropped. One that waits is answered with ravine network answer-ask{server}.",
         }),
         .links_approve = words(.{
@@ -458,6 +458,14 @@ pub fn isInvalidInput(code: api.ErrorCode) bool {
     return switch (code) {
         .invalid_input => true,
         .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import, .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => false,
+    };
+}
+
+/// Whether the engine has no computer of the id given.
+pub fn isUnknownComputer(code: api.ErrorCode) bool {
+    return switch (code) {
+        .unknown_computer => true,
+        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small, .invalid_input, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import, .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => false,
     };
 }
 
