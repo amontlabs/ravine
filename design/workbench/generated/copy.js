@@ -68,6 +68,7 @@ window.RAVINE_COPY = Object.freeze({
     "notAllowed": "not allowed",
     "alwaysDenied": "always denied",
     "removeDeny": "Remove the rule that denies {what}",
+    "everyTool": "every tool",
     "allow": "Allow",
     "allowHost": "Allow host",
     "readHost": "Read traffic",

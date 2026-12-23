@@ -86,6 +86,23 @@ import Testing
         await h.stop()
     }
 
+    /// Always deny of a model call held for its tool denies that tool alone: the tool has a row of its
+    /// own to take it back, and its host is neither allowed nor denied.
+    @Test func aToolAlwaysDeniedHasARowThatTakesItBack() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        h.engine.autoFinish = true
+        try await answer(h, c, host: "api.anthropic.com", tool: "web_search_20250305", .alwaysDeny)
+        let denies = { BoundaryRuleRow.rows(of: c, rules: h.store.projection?.rules ?? []) }
+        #expect(denies().map(\.rule.host) == ["api.anthropic.com"] && denies().map(\.what) == ["web_search_20250305"])
+        #expect(try rows(h, c).isEmpty)
+        await h.store.submitAnswered(.removeServiceRule(computer: c, id: try #require(denies().first).rule.id))
+        try await h.converge("removed")
+        #expect(denies().isEmpty)
+        await h.stop()
+    }
+
     /// The x of a host shows its work from the click until the last step ended, and a step refused
     /// says why beside the row, which stays: the host is still let through.
     @Test func aRevokeInTwoStepsStaysBusyAndSaysWhatStoppedIt() async throws {
@@ -111,7 +128,8 @@ import Testing
         await h.stop()
     }
 
-    /// A rule that decides less than its whole host does not make the host allowed.
+    /// A rule that decides less than its whole host does not make the host allowed: it has a row of its
+    /// own, so that Boundary never says that nothing is reached while such a rule lets a request through.
     @Test func aRuleOfAServiceAToolOrAPathListsNoHost() async throws {
         let h = Harness()
         try await h.start()
@@ -129,6 +147,8 @@ import Testing
         }
         #expect(h.store.projection?.rules.count == 5)
         #expect(try rows(h, c).isEmpty)
+        let shown = BoundaryRuleRow.rows(of: c, rules: h.store.projection?.rules ?? [])
+        #expect(shown.map(\.what) == ["", "/v1", "GET", "every tool"] && shown.map(\.id) == ["hold", "path", "method", "tool"])
         await h.stop()
     }
 }

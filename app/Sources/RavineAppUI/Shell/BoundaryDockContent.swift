@@ -239,6 +239,34 @@ struct BoundaryHostRow: Equatable, Identifiable {
     }
 }
 
+/// A rule of the computer's own that decides less than every request to its host, or holds them: on
+/// some tools, a method or a path. It lists no host, and is shown on a row of its own to be seen and
+/// taken back. Always deny of a model call held for its tool makes one, `ravine network add-rule` any.
+/// The rules an extension brought go with the extension.
+struct BoundaryRuleRow: Equatable, Identifiable {
+    let rule: Rule
+
+    var id: String { rule.id }
+
+    /// What of its host it decides: a tool the provider runs, or the start of a request; empty for all
+    /// of it.
+    var what: String {
+        switch rule.tool {
+        case .equals(let kind): kind
+        case .versionedPrefix(let prefix): "\(prefix)…"
+        case .any: DesignCopy.Hosts.everyTool
+        case .none: [rule.method, rule.path].filter { !$0.isEmpty }.joined(separator: " ")
+        }
+    }
+
+    static func rows(of computer: UInt64, rules: [RuleRow]) -> [BoundaryRuleRow] {
+        rules.lazy.filter { $0.computer == computer }.map(\.rule)
+            .filter { !$0.isServiceRule && $0.extension.isEmpty && !($0.namesWholeHost && $0.action != .hold) }
+            .map(BoundaryRuleRow.init)
+            .sorted { ($0.rule.host, $0.what, $0.id) < ($1.rule.host, $1.what, $1.id) }
+    }
+}
+
 extension Rule {
     /// Whether it decides every request to its host: it names no service, tool, method or path.
     var namesWholeHost: Bool { !isServiceRule && !isToolRule && method.isEmpty && path.isEmpty && !host.isEmpty }
@@ -496,7 +524,9 @@ private struct BoundaryHostsSection: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let listed = BoundaryHostRow.rows(of: computer, rules: store.projection?.rules ?? [])
+        let rules = store.projection?.rules ?? []
+        let listed = BoundaryHostRow.rows(of: computer, rules: rules)
+        let ruleRows = BoundaryRuleRow.rows(of: computer.id, rules: rules)
         let limited = computer.networkMode == .limited
         let closed = computer.networkMode == .closed
         let addsRead = computer.networkMode == .open
@@ -518,7 +548,7 @@ private struct BoundaryHostsSection: View {
                 }
             }
             VStack(alignment: .leading, spacing: 0) {
-                if listed.isEmpty && ghosts.allowing.isEmpty && ghosts.reading.isEmpty && ghosts.unreading.isEmpty {
+                if listed.isEmpty && ruleRows.isEmpty && ghosts.allowing.isEmpty && ghosts.reading.isEmpty && ghosts.unreading.isEmpty {
                     Text(limited ? DesignCopy.Hosts.emptyLimited : DesignCopy.Hosts.empty)
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
@@ -611,6 +641,9 @@ private struct BoundaryHostsSection: View {
                     }
                     ActionProblem(store.lastProblem(key) ?? store.lastProblem(of: revoke), top: 4)
                 }
+                ForEach(ruleRows) { row in
+                    ruleRow(row, live: live, history: history)
+                }
                 ForEach(ghosts.pendingHostRows(listed: Set(listed.map(\.host)), allowed: Set(computer.hosts)), id: \.self) { row in
                     GhostPendingRow(progress: row.progress, subject: row.host)
                         .padding(.top, 2)
@@ -676,6 +709,39 @@ private struct BoundaryHostsSection: View {
             mine = nil
         }
         .onChange(of: newHost) { mine = nil }
+    }
+
+    /// A rule as the rules of a service are shown: what it does, to what, and an x.
+    @ViewBuilder
+    private func ruleRow(_ row: BoundaryRuleRow, live: Bool, history: String?) -> some View {
+        let key = ActionKey.serviceRule(computer: computer.id, id: row.rule.id)
+        let whole = [row.rule.host, row.what].filter { !$0.isEmpty }.joined(separator: " ")
+        BoundaryRow {
+            HStack(spacing: 6) {
+                RuleActionTag(action: row.rule.action)
+                Text(row.rule.host)
+                    .foregroundStyle(palette.ink)
+                    .truncationMode(.middle)
+                Text(row.what)
+                    .foregroundStyle(palette.ink3)
+                    .truncationMode(.tail)
+            }
+            .font(RavineFonts.monoFont(size: 12))
+            .lineLimit(1)
+            .help(whole)
+            .accessibilityElement(children: .combine)
+        } trailing: {
+            if store.actions[key] != nil {
+                BusySpinner(size: 11, color: palette.ink3)
+                    .frame(width: 22, height: 22)
+            } else {
+                BoundaryRemoveButton(title: "\(DesignCopy.Hosts.serviceRemoveRule) \(row.rule.action.rawValue) \(whole)") {
+                    store.submit(.removeServiceRule(computer: computer.id, id: row.rule.id), history: history)
+                }
+                .disabled(!live)
+            }
+        }
+        ActionProblem(store.lastProblem(key), top: 4)
     }
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
