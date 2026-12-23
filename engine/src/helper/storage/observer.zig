@@ -1068,7 +1068,7 @@ pub const Observer = struct {
         const alone = !self.in_call;
         if (alone) self.beginCall();
         defer if (alone) self.endCall();
-        self.dropWritten(first, (bytes.len + block_size - 1) / block_size);
+        self.dropWritten(first, (bytes.len + block_size - 1) / block_size, true);
         self.log_said = false;
         self.grew = false;
         const n = bytes.len / block_size;
@@ -1096,7 +1096,7 @@ pub const Observer = struct {
     /// The guest wrote blocks `first..first+n` and what they hold now is not read: a gap, and
     /// nothing is believed of them any more.
     pub fn unread(self: *Observer, reason: GapReason, first: u64, n: u64) void {
-        self.dropWritten(first, n);
+        self.dropWritten(first, n, false);
         self.gap(.{ .reason = reason, .block = first });
         self.version +%= 1;
         const range: ext4.Range = .{ .start = first, .len = n };
@@ -1205,8 +1205,8 @@ pub const Observer = struct {
     /// what is kept is what the disk holds at its position, or there is nothing.
     ///
     /// A kernel writes each block of a transaction once: one of the journal's own that is written over was
-    /// put there by somebody else, and is one gap.
-    fn dropWritten(self: *Observer, first: u64, n: u64) void {
+    /// put there by somebody else, and is one gap. `say_planted` is false when the write is a gap already.
+    fn dropWritten(self: *Observer, first: u64, n: u64, say_planted: bool) void {
         for (self.jruns) |r| {
             const from = @max(first, r.pblk);
             const to = @min(first +| n, r.pblk + r.len);
@@ -1216,7 +1216,7 @@ pub const Observer = struct {
                 self.dropCopy(pos);
                 const was = self.links[pos];
                 self.links[pos] = .{};
-                if (was.owed) self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(@intCast(pos)) });
+                if (was.owed and say_planted) self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(@intCast(pos)) });
             }
         }
     }
