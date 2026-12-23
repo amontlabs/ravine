@@ -619,6 +619,11 @@ pub const HelperDriver = struct {
     // taken while `watch_mutex` is held, never the other way.
     watch_mutex: sys.Mutex = .{},
     watched: [watch_max]Watched = @splat(.{}),
+    /// Guards `ending`; may be taken while `watch_mutex` is held, never the other way.
+    ending_mutex: sys.Mutex = .{},
+    /// The children this driver let go of before they ended: a helper's lock is free a moment before
+    /// its process ends, and one that was killed ends a moment later. The monitor collects each.
+    ending: [watch_max]?c.pid_t = @splat(null),
     /// Guards `stale`; taken before `watch_mutex`, never after it.
     stale_mutex: sys.Mutex = .{},
     /// Computers whose lease and helper may be wider than asked (`Stale`).
@@ -669,6 +674,7 @@ pub const HelperDriver = struct {
         self.watch_mutex.lock();
         for (&self.watched) |*w| self.releaseWatched(w);
         self.watch_mutex.unlock();
+        _ = self.collectEnding();
         const gpa = self.gpa;
         gpa.destroy(self);
     }
@@ -1998,12 +2004,8 @@ pub const HelperDriver = struct {
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         removeTree(self.gpa, dir, 4) catch return failed;
         self.forgetStale(id);
-        var sock_buf: [socket.path_len_max + 1]u8 = undefined;
-        if (control.socketPath(&sock_buf, self.config.data_dir, id)) |p| {
-            sys.unlink(p) catch return failed;
-        } else |err| switch (err) {
-            error.PathTooLong, error.BadPath => {},
-        }
+        const sockets: control.Sockets = .{ .data_dir = self.config.data_dir, .computer = id };
+        sockets.remove() catch return failed;
         return .ok;
     }
 
@@ -2059,7 +2061,13 @@ pub const HelperDriver = struct {
                 .booted => {},
                 .timed_out => {
                     if (lifeline) |fd| sys.close(fd);
-                    return self.giveUp(dir, l, effect, pid);
+                    const how = self.giveUp(dir, l, effect, pid);
+                    switch (how) {
+                        // Nothing watches it: it is collected once it ended.
+                        .gave_up => if (pid) |p| self.collectLater(p),
+                        .ok, .failed => {},
+                    }
+                    return how;
                 },
             }
         }
@@ -2081,7 +2089,11 @@ pub const HelperDriver = struct {
             if (s.missing) continue;
             switch (try self.askSecret(client, id, s, l.policy.epoch)) {
                 .ok => {},
-                .err, .status, .keyed, .absent, .lost => return self.stopOrGiveUp(client, dir, l, effect, pid),
+                .err, .status, .keyed, .absent, .lost => {
+                    var line: [256]u8 = undefined;
+                    helper_daemon.logLine(dir, std.fmt.bufPrint(&line, "ravine-engine: the secret {s} could not be handed to the computer, which is not started: detach it, or add it again\n", .{s.name.slice()}) catch "");
+                    return self.stopOrGiveUp(client, dir, l, effect, pid);
+                },
             }
         }
         switch (restart) {
@@ -2237,15 +2249,15 @@ pub const HelperDriver = struct {
         return .stopped;
     }
 
-    /// Lets go of what a helper that is gone left: its lifeline, and its process once reaped.
+    /// Lets go of what a helper that is gone left: its lifeline, and its process, collected once it
+    /// ended.
     fn forget(self: *HelperDriver, w: Watched) void {
-        _ = self;
         if (w.lifeline) |fd| sys.close(fd);
         if (w.process) |held| {
             var process = held;
             process.close();
         }
-        if (w.pid) |p| reapQuietly(p);
+        if (w.pid) |p| self.collectLater(p);
     }
 
     fn waitGone(self: *HelperDriver, id: u64, ms: u32) Stopping!bool {
@@ -2732,6 +2744,7 @@ pub const HelperDriver = struct {
                 .failed, .gave_up => return made,
             };
         }
+        recipes.machine.copy(&sys.real, src, dst) catch return failed;
         self.provideSsh(dst, src, null) catch return failed;
         if (readLease(dst)) |_| {} else |err| switch (err) {
             error.NotFound => {
@@ -2950,7 +2963,9 @@ pub const HelperDriver = struct {
         client.send(cmd) catch |err| {
             switch (err) {
                 error.SendFailed => self.markSilent(id),
-                error.Unreachable, error.WrongPeer, error.TooLong, error.BadText, error.Closed, error.RecvFailed, error.BadReply => {},
+                // No frame holds it: nothing was sent.
+                error.TooLong, error.BadText => return .{ .err = .failed },
+                error.Unreachable, error.WrongPeer, error.Closed, error.RecvFailed, error.BadReply => {},
             }
             return .lost;
         };
@@ -3230,7 +3245,8 @@ pub const HelperDriver = struct {
     const Launched = struct { pid: ?c.pid_t, lifeline: ?sys.Fd };
 
     /// Starts the helper of generation `gen`: as a child of the engine, with the read end of its
-    /// lifeline at descriptor 3, as a launchd job, or in a systemd scope.
+    /// lifeline at descriptor 3, as a launchd job, or in a systemd scope. In each, what it says is
+    /// added to its log in `dir`.
     fn launch(self: *HelperDriver, dir: [:0]const u8, id: u64, gen: u32) error{LaunchFailed}!Launched {
         var hex: [16]u8 = undefined;
         lease_mod.hex16(&hex, id);
@@ -3244,6 +3260,13 @@ pub const HelperDriver = struct {
             argv.add(p[0]) catch return error.LaunchFailed;
             argv.add(p[1]) catch return error.LaunchFailed;
         };
+        // Those its recipe asks for. A computer that says none has the helper's own.
+        if (recipes.machine.read(&sys.real, dir) catch return error.LaunchFailed) |m| {
+            argv.add("--cpus") catch return error.LaunchFailed;
+            argv.addInt(m.cpus) catch return error.LaunchFailed;
+            argv.add("--mem") catch return error.LaunchFailed;
+            argv.addInt(m.memory_mib) catch return error.LaunchFailed;
+        }
         switch (self.config.launch_mode) {
             .direct => {
                 var fds: [2]c.fd_t = undefined;
@@ -3251,11 +3274,21 @@ pub const HelperDriver = struct {
                 for (fds) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
                 argv.add("--lifeline") catch return error.LaunchFailed;
                 argv.add("3") catch return error.LaunchFailed;
+                // What it says goes to its own log, as in the other modes. A log that does not open
+                // keeps no computer from starting: what it says is then lost.
+                var log_buf: sys.PathBuf = undefined;
+                const log: ?sys.Fd = if (sys.pathZ(&log_buf, "{s}/helper.log", .{dir})) |p| sys.open(p, .append_create) catch null else |_| null;
+                defer if (log) |fd| sys.close(fd);
+                const keep = [_]spawn.Keep{
+                    .{ .from = fds[0], .to = 3 },
+                    .{ .from = log orelse -1, .to = c.STDOUT_FILENO },
+                    .{ .from = log orelse -1, .to = c.STDERR_FILENO },
+                };
                 const pid = spawn.spawn(.{
                     .path = argv.ptr(0),
                     .argv = argv.list(),
                     .env = &spawn.clean_env,
-                    .keep = &.{.{ .from = fds[0], .to = 3 }},
+                    .keep = if (log == null) keep[0..1] else &keep,
                 }) catch {
                     sys.close(fds[0]);
                     sys.close(fds[1]);
@@ -3738,9 +3771,10 @@ pub const HelperDriver = struct {
             for (places[0..m], claims[0..m]) |p, *claim| claim.* = if (p.claim) self.startClaim(p.computer) else null;
 
             const has_stale = self.stopStale();
+            const has_ending = self.collectEnding();
 
             var n: usize = 0;
-            var min_wait_ms: ?u32 = if (has_stale) self.config.poll_ms else null;
+            var min_wait_ms: ?u32 = if (has_stale or has_ending) self.config.poll_ms else null;
             const now_after: ?u64 = sys.tryAwakeNs() catch null;
             self.watch_mutex.lock();
             for (places[0..m], claims[0..m]) |p, started| {
@@ -4055,12 +4089,42 @@ pub const HelperDriver = struct {
         self.releaseWatched(w);
     }
 
+    /// Collects child `pid`, which nothing holds any more: now if it ended, else by the monitor. The
+    /// pid is the child's until then, and is given to no other process.
+    fn collectLater(self: *HelperDriver, pid: c.pid_t) void {
+        if (childEnded(pid)) return;
+        {
+            self.ending_mutex.lock();
+            defer self.ending_mutex.unlock();
+            for (&self.ending) |*slot| {
+                if (slot.* != null) continue;
+                slot.* = pid;
+                break;
+            }
+            // With every place taken by children that never end, this one is left to the system,
+            // which collects it when the engine ends.
+        }
+        self.wakeMonitor();
+    }
+
+    /// Collects the children that ended since they were let go. Returns whether any still runs.
+    fn collectEnding(self: *HelperDriver) bool {
+        self.ending_mutex.lock();
+        defer self.ending_mutex.unlock();
+        var any = false;
+        for (&self.ending) |*slot| {
+            const pid = slot.* orelse continue;
+            if (childEnded(pid)) slot.* = null else any = true;
+        }
+        return any;
+    }
+
     fn releaseWatched(self: *HelperDriver, w: *Watched) void {
         self.closeWatched(w);
         dropClaim(w);
         if (w.lifeline) |fd| sys.close(fd);
         if (w.process) |*held| held.close();
-        if (w.pid) |p| reapQuietly(p);
+        if (w.pid) |p| self.collectLater(p);
         w.* = .{};
     }
 };
@@ -4126,11 +4190,13 @@ fn abandonLaunch(pid: ?c.pid_t, lifeline: ?sys.Fd) void {
     };
 }
 
-/// Reaps an ended child without waiting; one still running is left.
-fn reapQuietly(pid: c.pid_t) void {
-    _ = spawn.reap(pid) catch |err| switch (err) {
-        error.WaitFailed => {},
+/// Whether child `pid` ended, without waiting: it is then collected. One the system knows no more as
+/// a child was collected already.
+fn childEnded(pid: c.pid_t) bool {
+    const how = spawn.reap(pid) catch |err| switch (err) {
+        error.WaitFailed => return true,
     };
+    return how != null;
 }
 
 const failed: Outcome = .{ .failed = .failed };
@@ -4505,6 +4571,32 @@ test "a stop asked of a stale computer's helper starts again when another helper
     self.watch(7, 3, null, null);
     try std.testing.expectEqual(@as(?c.pid_t, null), self.watchedOf(7).?.pid);
     self.watched = @splat(.{});
+}
+
+test "a helper whose process ends a moment after its lock was free leaves no dead process behind" {
+    const gpa = std.testing.allocator;
+    const sink = try gpa.create(Sink);
+    defer gpa.destroy(sink);
+    sink.* = .{};
+    const self = try HelperDriver.init(gpa, .{ .data_dir = "/nonexistent", .helper_bin = "/nonexistent", .base_disk_path = "/nonexistent", .poll_ms = 1 });
+    defer self.deinit();
+    self.driver().attach(sink);
+    defer self.driver().attach(null);
+    // A child that ends once this test closes its line, of a computer whose lock nobody holds.
+    var line: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&line));
+    for (line) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "read x" };
+    const pid = try spawn.spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &spawn.clean_env, .keep = &.{.{ .from = line[0], .to = 0 }} });
+    sys.close(line[0]);
+    self.watch(7, 1, pid, null);
+    // The monitor lets it go while it still runs.
+    for (0..10_000) |_| {
+        if (self.watching(7) == null) break;
+        sys.sleepMs(1);
+    } else return error.TestUnexpectedResult;
+    sys.close(line[1]);
+    try std.testing.expect(@import("helper_test.zig").collected(pid));
 }
 
 test "a held request reaches the engine with the rule that holds it and the tool, which an ask line shows" {

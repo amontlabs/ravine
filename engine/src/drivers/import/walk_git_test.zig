@@ -2457,3 +2457,106 @@ test "files imported: no file the real Git ignores is sent, over hand-made and r
         }
     }.run);
 }
+
+test "files imported: a name no computer takes ends the walk before anything is sent" {
+    // Linux makes no such file.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("root");
+    // 90 characters of three bytes each: a Mac counts the characters, Linux the bytes.
+    var name: [270]u8 = undefined;
+    for (0..90) |i| @memcpy(name[3 * i ..][0..3], "\u{65E5}");
+    _ = try tmp.writeFile("root/kept.txt", "kept");
+    _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "root/{s}", .{&name}), "page");
+    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("root"), &.{}));
+    // At what Linux takes, it goes.
+    _ = try tmp.mkdir("fits");
+    _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "fits/{s}", .{name[0..255]}), "page");
+    var walked = try walkTo(try tmp.path("fits"), &.{});
+    defer walked.deinit();
+    try testing.expectEqual(@as(u32, 1), walked.summary.files);
+}
+
+test "files imported: the folder ~/.config/git chosen itself goes without its credentials" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("home");
+    _ = try tmp.mkdir("home/.config");
+    _ = try tmp.mkdir("home/.config/git");
+    _ = try tmp.writeFile("home/.config/git/config", "[http \"https://dev.example/\"]\n\textraheader = XDG-HEADER\n[url \"https://x:XDG-TOKEN@h/\"]\n\tinsteadOf = https://h/\n");
+    for ([_][]const u8{ "home/.config", "home/.config/git/config", "home/.config/git" }) |chosen| {
+        var walked = try walkTo(try tmp.path(chosen), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("XDG-HEADER") and !walked.holds("XDG-TOKEN"));
+        try testing.expectEqual(@as(u32, 2), walked.summary.credentials_removed);
+    }
+}
+
+test "files imported: a linked worktree below .git keeps what it ignores on the Mac" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init" });
+    const wt = try tmp.path("repo/.git/wt/x");
+    try fixture.expectRun(&.{ "git", "-C", repo, "worktree", "add", "-q", wt });
+    _ = try tmp.writeFile("repo/.git/wt/x/.gitignore", "secrets.json\n");
+    _ = try tmp.writeFile("repo/.git/wt/x/secrets.json", "WT-SECRET");
+    _ = try tmp.mkdir("repo/.git/wt/x/below");
+    _ = try tmp.writeFile("repo/.git/wt/x/below/secrets.json", "WT-SECRET");
+    _ = try tmp.writeFile("repo/.git/wt/x/below/kept.txt", "WT-KEPT");
+    try fixture.expectRun(&.{ "git", "-C", wt, "check-ignore", "-q", "secrets.json" });
+    for ([_][]const u8{ repo, wt, try tmp.path("repo/.git/wt/x/below"), try tmp.path("repo/.git/wt") }) |chosen| {
+        var walked = try walkTo(chosen, &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("WT-SECRET"));
+        try testing.expect(walked.holds("WT-KEPT"));
+    }
+}
+
+test "files imported: with ignored files asked for, no file of patterns refuses the import" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("repo");
+    try makeGitDir(&tmp, "repo/.git");
+    _ = try tmp.mkdir("shared");
+    _ = try tmp.writeFile("shared/ignore", "*.tmp\n");
+    _ = try tmp.writeFile("repo/.git/config", "[core]\n\trepositoryformatversion = 0\n\texcludesFile = ../shared/ignore\n");
+    _ = try tmp.writeFile("repo/a.tmp", "SENT-ANYWAY");
+    _ = try tmp.mkdir("repo/sub");
+    _ = try tmp.writeFile("repo/sub/b.tmp", "SENT-BELOW");
+    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo"), &.{}));
+    {
+        var walked = try walkTo(try tmp.path("repo"), &.{ .include_ignored = true });
+        defer walked.deinit();
+        try testing.expect(walked.holds("SENT-ANYWAY") and walked.holds("SENT-BELOW"));
+        try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
+    }
+    var below = try walkTo(try tmp.path("repo/sub"), &.{ .include_ignored = true });
+    defer below.deinit();
+    try testing.expect(below.holds("SENT-BELOW"));
+}
+
+test "files imported: a repository whose objects are elsewhere is not one sent whole" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init" });
+    const clone = try tmp.path("clone");
+    try fixture.expectRun(&.{ "git", "clone", "-q", "--shared", repo, clone });
+    for ([_]struct { []const u8, u16 }{ .{ repo, 1 }, .{ clone, 0 }, .{ try tmp.path("clone/.git"), 0 } }) |case| {
+        var walked = try walkTo(case[0], &.{});
+        defer walked.deinit();
+        try testing.expectEqual(case[1], walked.summary.repositories);
+    }
+    // As `git-new-workdir` leaves one: the objects are behind a link.
+    _ = try tmp.mkdir("linked");
+    try makeGitDir(&tmp, "linked/.git");
+    _ = try fixture.run(testing.allocator, &.{ "rm", "-rf", try tmp.path("linked/.git/objects") }, "", null);
+    try fixture.symlink(try tmp.path("repo/.git/objects"), try tmp.path("linked/.git/objects"));
+    var walked = try walkTo(try tmp.path("linked"), &.{});
+    defer walked.deinit();
+    try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
+}

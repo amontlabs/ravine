@@ -145,6 +145,8 @@ public enum RecordLineKind: Hashable, Sendable {
     case hostReconnected
     /// A host the boundary could not reach for a request it let through, and why.
     case hostNotReached
+    /// A request whose body stopped on its way to its host, and why.
+    case requestCut
     /// A yes of yours the boundary had no room to keep: not used, the same request takes it again.
     case yesNotKept
     /// A host the boundary reached, as records of the first version name it.
@@ -158,6 +160,8 @@ public enum RecordLineKind: Hashable, Sendable {
     case headerSet
     /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
     case headerRemoved
+    /// A service of your Mac the boundary connected to again for a call: it had closed its side.
+    case serviceReconnected
     case other(String)
 
     /// Every kind named here that is not an engine event or `other`, as written.
@@ -171,7 +175,7 @@ public enum RecordLineKind: Hashable, Sendable {
     public static let boundary: [RecordLineKind] = [
         .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
         .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-        .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved,
+        .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network, .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected,
     ]
 
     private static let namedByRaw: [String: RecordLineKind] = Dictionary(uniqueKeysWithValues: named.map { ($0.rawValue, $0) })
@@ -203,6 +207,7 @@ public enum RecordLineKind: Hashable, Sendable {
         case .websocket: "websocket"; case .held: "held"; case .holdEnded: "hold_ended"
         case .yesSpent: "yes_spent"; case .hostReconnected: "host_reconnected"; case .network: "network"
         case .yesNotKept: "yes_not_kept"; case .hostNotReached: "host_not_reached"
+        case .requestCut: "request_cut"; case .serviceReconnected: "service_reconnected"
         case .service: "service"; case .serviceCall: "service_call"
         case .headerSet: "header_set"; case .headerRemoved: "header_removed"
         case .other(let s): s

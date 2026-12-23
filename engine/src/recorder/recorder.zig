@@ -118,8 +118,8 @@ fn sectionOf(k: api.StoredKind, is_report: bool, from_engine: bool) Section {
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
-            .service, .service_call, .header_set, .header_removed => .boundary,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .boundary,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .boundary,
         },
     };
 }
@@ -4853,13 +4853,14 @@ test "a log the kernel wrote back at its start is asked for with control, and an
 /// `api.StoredKind` must agree with on every name.
 const KindModel = struct {
     const facts = [_][]const u8{
-        "model_call", "tool_call",       "file_change",           "host_reached",     "control",
-        "mark",       "keychain_store",  "first_seen_host",       "lookup",           "handshake_failed",
-        "caller",     "request_refused", "foreign_credential",    "secret_swapped",   "placeholder_seen",
-        "request",    "reply_refused",   "request_body_not_read", "reply_cut",        "secret_removed",
-        "reply",      "reply_rewritten", "websocket",             "network",          "held",
-        "hold_ended", "yes_spent",       "host_reconnected",      "service",          "service_call",
-        "header_set", "header_removed",  "yes_not_kept",          "host_not_reached",
+        "model_call",          "tool_call",       "file_change",           "host_reached",     "control",
+        "mark",                "keychain_store",  "first_seen_host",       "lookup",           "handshake_failed",
+        "caller",              "request_refused", "foreign_credential",    "secret_swapped",   "placeholder_seen",
+        "request",             "reply_refused",   "request_body_not_read", "reply_cut",        "secret_removed",
+        "reply",               "reply_rewritten", "websocket",             "network",          "held",
+        "hold_ended",          "yes_spent",       "host_reconnected",      "service",          "service_call",
+        "header_set",          "header_removed",  "yes_not_kept",          "host_not_reached", "request_cut",
+        "service_reconnected",
     };
     const gaps = [_][]const u8{ "gap", "disk_gap", "silence" };
 

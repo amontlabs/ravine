@@ -153,8 +153,23 @@ fn resolveFailure(world: *const World, err: resolve.Error, report: *const resolv
 }
 
 fn readPreflight(report: *preflight.Report, source: []const u8, resolved: ?*const nix.Resolved, arch: Arch) ?*const preflight.Plan {
-    return preflight.check(report, source, resolved, arch, .none) catch |err| switch (err) {
+    return readPreflightFor(.none, report, source, resolved, arch);
+}
+
+fn readPreflightFor(bounds: preflight.HostBounds, report: *preflight.Report, source: []const u8, resolved: ?*const nix.Resolved, arch: Arch) ?*const preflight.Plan {
+    return preflight.check(report, source, resolved, arch, bounds) catch |err| switch (err) {
         error.Unreadable, error.Refused => null,
+    };
+}
+
+/// The CPUs and the memory of this machine, which one of its computers can have. What the machine
+/// does not say bounds nothing.
+fn machineBounds() preflight.HostBounds {
+    const none: preflight.HostBounds = .none;
+    return .{
+        .cpus = std.math.lossyCast(u32, std.Thread.getCpuCount() catch none.cpus),
+        .memory_mib = (std.process.totalSystemMemory() catch std.math.maxInt(u64)) / (1024 * 1024),
+        .disk_mib = none.disk_mib,
     };
 }
 
@@ -543,7 +558,7 @@ fn listOne(world: *const World, registry: *const Registry, name: []const u8) (st
     var loaded = try registry.load(world.gpa, name);
     defer loaded.deinit(world.gpa);
     const key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
-    const built = try cacheMeta(world.gpa, registry.data_dir, &key) != null;
+    const built = try cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskAsked(loaded.recipe)) != null;
     try world.out.print("{s}  {s}  {d}  {s}  {s}  {s}\n", .{
         name,
         loaded.recipe.system.name(),
@@ -554,14 +569,14 @@ fn listOne(world: *const World, registry: *const Registry, name: []const u8) (st
     });
 }
 
-fn cacheMeta(gpa: std.mem.Allocator, data: []const u8, key: *const store.CacheKey) store.PublishedError!?store.Meta {
+fn cacheMeta(gpa: std.mem.Allocator, data: []const u8, key: *const store.CacheKey, disk_min: u64) store.PublishedError!?store.Meta {
     var dir_buf: sys.PathBuf = undefined;
     const dir = store.cachePath(&dir_buf, data, key, "") catch return error.IoFailed;
     const meta = store.readMeta(&sys.real, gpa, dir) catch |err| switch (err) {
         error.NotFound, error.Corrupt => return null,
         error.IoFailed, error.OutOfMemory => |e| return e,
     };
-    return if (try store.published(&sys.real, gpa, data, key, meta.baseId())) meta else null;
+    return if (try store.published(&sys.real, gpa, data, key, meta.baseId(), disk_min)) meta else null;
 }
 
 fn planFile(world: *const World, path: []const u8, arch: Arch, json: bool) Error!?Failure {
@@ -925,7 +940,8 @@ fn locateLocalVmPaths(arena: std.mem.Allocator, world: *const World, data: []con
         error.NotFound => return .{ .failed = .{ .recipe = .recipe_base_missing } },
         error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .{ .failed = .{ .recipe = .recipe_io_failed } },
     };
-    const base_id = try std.fmt.allocPrint(arena, "{x}:{x}:{x}:{x}", .{ info.dev, info.ino, info.size, info.mtime_ns });
+    // Not the number of its volume, which names one only until it is mounted again.
+    const base_id = try std.fmt.allocPrint(arena, "{x}:{x}:{x}", .{ info.ino, info.size, info.mtime_ns });
     var data_buf: sys.PathBuf = undefined;
     const data_path = sys.pathZ(&data_buf, "{s}", .{data}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
     var real_buf: sys.PathBuf = undefined;
@@ -1049,7 +1065,7 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
     // A disk that is kept was built already, and takes no network. A lock an earlier Ravine
     // registered may be from anywhere: its commits are asked about before it is built.
     const key: store.CacheKey = .{ .arch = planned.arch, .content_hash = content_hash };
-    const kept_already = store.published(&sys.real, world.gpa, data, &key, vm.base_id) catch |err| switch (err) {
+    const kept_already = store.published(&sys.real, world.gpa, data, &key, vm.base_id, preflight.diskAsked(planned.recipe)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.IoFailed => return .{ .recipe = .recipe_io_failed },
     };
@@ -1109,7 +1125,7 @@ pub const Ready = struct {
             .runner = .{ .ctx = &unused, .spawn_fn = refuseBuild },
             .stopping = world.stop,
         };
-        const laid = recipes.claim.Claim.make(world.gpa, &cfg, &r.kept.entry.key, computer, r.plan().disk_mib, recipes.claim.Claim.turn_wait_ms) catch |err| switch (err) {
+        const laid = recipes.claim.Claim.make(world.gpa, &cfg, &r.kept.entry.key, computer, .of(r.plan().recipe), recipes.claim.Claim.turn_wait_ms) catch |err| switch (err) {
             error.Busy => return .{ .failed = .{ .recipe = .recipe_claim_busy } },
             error.OutOfMemory => return error.OutOfMemory,
             error.BaseMissing, error.BuildFailed, error.BuildTimedOut, error.DiskRefused, error.NotBuilt, error.AlreadyThere, error.Cancelled, error.NoSpace, error.IoFailed => |e| return .{ .failed = try buildFailure(e) },
@@ -1131,7 +1147,7 @@ pub fn ready(world: *const World, data: []const u8, name: []const u8, json: bool
     errdefer loaded.deinit(world.gpa);
     const report = try world.gpa.create(preflight.Report);
     errdefer world.gpa.destroy(report);
-    const planned = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch) orelse {
+    const planned = readPreflightFor(machineBounds(), report, loaded.source, &loaded.resolved.value, native_arch) orelse {
         try sayPreflight(world, report, json);
         world.gpa.destroy(report);
         loaded.deinit(world.gpa);
@@ -1192,7 +1208,7 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
     var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
     defer loaded.deinit(world.gpa);
     var key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
-    const meta = (cacheMeta(world.gpa, registry.data_dir, &key) catch |err| return try registryFailure(err)) orelse
+    const meta = (cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskAsked(loaded.recipe)) catch |err| return try registryFailure(err)) orelse
         return .{ .recipe = .recipe_not_built };
     var dir_buf: sys.PathBuf = undefined;
     const dest = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return .{ .recipe = .recipe_io_failed };
@@ -1214,8 +1230,9 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
         }.refuse },
         .stopping = world.stop,
     };
-    const size = disk_mib orelse loaded.recipe.computer.disk_mib orelse preflight.default_disk_mib;
-    const stamped = builder.stamp(world.gpa, &cfg, &key, dest, size) catch |err| return try buildFailure(err);
+    var asked: builder.Asked = .of(loaded.recipe);
+    if (disk_mib) |mib| asked.disk_mib = mib;
+    const stamped = builder.stamp(world.gpa, &cfg, &key, dest, asked) catch |err| return try buildFailure(err);
     try world.out.writeAll("Stamped ");
     try io.printable.writeEscaped(world.out, dest);
     try world.out.print("/disk.raw ({d} bytes) with a fresh fork.token.\n", .{stamped.disk_bytes});
@@ -1566,5 +1583,31 @@ test "a lock that builds with a Nix that trusts its checksum is refused before a
         try std.testing.expect(!try l.isRegistered());
         try std.testing.expectEqual(@as(usize, 0), FakeAsk.asked);
         try std.testing.expectEqualStrings("", l.out.written());
+    }
+}
+
+test "a recipe that asks for more than this machine has makes no computer here, and names the line" {
+    const gpa = std.testing.allocator;
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const world = l.world();
+    const registry = l.registry();
+    // It is one another machine may hold: it is registered and planned all the same.
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "large", LockFromElsewhere.recipe_text ++ "\n[computer]\nmemory = \"1024G\"\n", &LockFromElsewhere.resolved, &diag);
+    try std.testing.expect(try planNamed(&world, &registry, "large", native_arch, false) == null);
+    l.out.clearRetainingCapacity();
+    switch (try ready(&world, l.dir, "large", false)) {
+        .ready => return error.TestUnexpectedResult,
+        .failed => |f| try std.testing.expectEqual(RecipeFailure.recipe_preflight_refused, f.recipe),
+    }
+    try std.testing.expect(std.mem.indexOf(u8, l.out.written(), "this host does not have that much memory") != null);
+
+    // One it can hold goes on to its disk, whose base system is not here.
+    _ = try registry.register(gpa, "small", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
+    switch (try ready(&world, l.dir, "small", false)) {
+        .ready => return error.TestUnexpectedResult,
+        .failed => |f| try std.testing.expectEqual(RecipeFailure.recipe_base_missing, f.recipe),
     }
 }

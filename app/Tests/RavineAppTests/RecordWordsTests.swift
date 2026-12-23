@@ -106,6 +106,7 @@ import Testing
             ("host_reconnected", ["id": 1, "host": "a.example"]),
             ("yes_not_kept", ["fingerprint": "bb", "line": 1]),
             ("host_not_reached", ["why": "host-out-of-reach", "id": 1, "request": 1, "host": "a.example"]),
+            ("request_cut", ["why": "nothing-moved-in-time", "id": 1, "request": 1, "host": "a.example"]),
         ]
         let recorder: [(String, [String: Any])] = [
             ("mark", ["mark": "count_open", "count": ["id": 5, "source": ["outside": "disk_tap"]], "process": 1, "source_version": 1]),

@@ -512,8 +512,8 @@ pub fn sectionOf(l: *const Line) Section {
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
-            .service, .service_call, .header_set, .header_removed => .boundary,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .boundary,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .boundary,
         },
     };
 }
@@ -2140,7 +2140,7 @@ const TapRow = union(enum) {
     /// A line of the source, named by a letter, after a checkpoint; null: it names none. The disk
     /// tap's is a file made.
     file: struct { count: u64 = 1, name: u8, since: ?u64 },
-    moment: struct { count: u64 = 1, since: u64, late: bool = false },
+    moment: struct { count: u64 = 1, since: u64, late: bool = false, unread: bool = false },
     gap: struct { count: u64 = 1, missing: ?u64 },
     taken: struct { id: u64, parent: ?u64 },
     back: u64,
@@ -2159,7 +2159,7 @@ const TapRow = union(enum) {
             .open => |o| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_open\",\"count\":{{\"id\":{d},\"source\":{s}}},\"process\":{s},\"source_version\":{d}", .{ o.count, by_tap, o.process, o.version }) },
             .end => |count| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_end\",\"count\":{{\"id\":{d},\"n\":9}}", .{count}) },
             .file => |f| .{ by_tap, kindOfRow(which), try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"op\":\"create\",\"path\":\"{c}\"{s}", .{ f.count, f.name, if (f.since) |c| try std.fmt.allocPrint(arena, ",\"since\":{d}", .{c}) else "" }) },
-            .moment => |m| .{ by_tap, "control", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"control\":\"checkpoint_moment\",\"since\":{d}{s}", .{ m.count, m.since, if (m.late) ",\"late\":true" else "" }) },
+            .moment => |m| .{ by_tap, "control", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"control\":\"checkpoint_moment\",\"since\":{d}{s}{s}", .{ m.count, m.since, if (m.late) ",\"late\":true" else "", if (m.unread) ",\"unread\":true" else "" }) },
             .gap => |g| .{ by_recorder, "gap", if (g.missing) |n|
                 try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d}}},\"first\":2,\"missing\":{d}", .{ g.count, n })
             else
@@ -2360,6 +2360,26 @@ const tap_cases = [_]TapCase{
         .{ .open = .{ .count = 2 } },               .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1 } }, .{ .ask = create },
         .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
     }, .want = &.{ "a", "-" } },
+    .{ .what = "a line from before a mark that said some may still come, in the next count: it is of the checkpoint it names", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } },                                 .{ .moment = .{ .since = 0 } },             .{ .gap = .{ .missing = 1 } },
+        .{ .ask = create },                      .{ .moment = .{ .since = 1, .late = true, .unread = true } }, .{ .taken = .{ .id = 1, .parent = null } }, .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2 } },            .{ .file = .{ .count = 2, .name = 'a', .since = 0 } },        .{ .ask = create },                         .{ .moment = .{ .count = 2, .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "a-", "-" } },
+    .{ .what = "the same, the lines before that mark and the mark come again: those are of no checkpoint", .rows = &.{
+        .{ .state = "running" },                                      .{ .open = .{ .count = 1 } },                          .{ .moment = .{ .since = 0 } },
+        .{ .file = .{ .name = 'a', .since = 0 } },                    .{ .gap = .{ .missing = 1 } },                         .{ .ask = create },
+        .{ .moment = .{ .since = 1, .late = true, .unread = true } }, .{ .taken = .{ .id = 1, .parent = null } },            .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2 } },                                 .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1, .late = true, .unread = true } },
+        .{ .file = .{ .count = 2, .name = 'b', .since = 0 } },        .{ .ask = create },                                    .{ .moment = .{ .count = 2, .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "ab-", "-" } },
+    .{ .what = "a line that came after such a mark and before the next one, again in a new count: it is of no other checkpoint", .rows = &.{
+        .{ .state = "running" },                                      .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },            .{ .gap = .{ .missing = 1 } },                         .{ .ask = create },
+        .{ .moment = .{ .since = 1, .late = true, .unread = true } }, .{ .taken = .{ .id = 1, .parent = null } }, .{ .file = .{ .name = 'a', .since = 0 } }, .{ .ask = create },                                    .{ .moment = .{ .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } },                      .{ .gap = .{ .missing = null } },           .{ .open = .{ .count = 2 } },              .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .ask = create },
+        .{ .moment = .{ .count = 2, .since = 3 } },                   .{ .taken = .{ .id = 3, .parent = 2 } },
+    }, .want = &.{ "a-", "", "-" } },
     .{ .what = "a count lost and taken up again before the next checkpoint is asked for: what it lost is of that one alone", .rows = &.{
         .{ .state = "running" },                               .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } },                        .{ .ask = create },                      .{ .moment = .{ .since = 1 } },             .{ .taken = .{ .id = 1, .parent = null } },
         .{ .gap = .{ .missing = null } },                      .{ .open = .{ .count = 2 } }, .{ .file = .{ .count = 2, .name = 'a', .since = 1 } }, .{ .ask = create },                      .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
@@ -2720,7 +2740,7 @@ const SectionModel = struct {
             "placeholder_seen", "request",          "reply_refused",    "request_body_not_read", "reply_cut",          "secret_removed",
             "reply",            "reply_rewritten",  "websocket",        "network",               "held",               "hold_ended",
             "yes_spent",        "host_reconnected", "service",          "service_call",          "header_set",         "header_removed",
-            "yes_not_kept",     "host_not_reached",
+            "yes_not_kept",     "host_not_reached", "request_cut",      "service_reconnected",
         };
         for (names) |n| if (std.mem.eql(u8, @tagName(k), n)) return true;
         return false;
@@ -2798,8 +2818,8 @@ test "planted: a receipt that sorts a line by its kind alone is caught" {
                 .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
                 .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
                 .reply, .reply_rewritten, .websocket, .network => .boundary,
-                .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
-                .service, .service_call, .header_set, .header_removed => .boundary,
+                .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .boundary,
+                .service, .service_call, .header_set, .header_removed, .service_reconnected => .boundary,
                 .control, .event, .mark, .caller, .keychain_store, .log_written_back, .report, .other => .engine,
             };
         }

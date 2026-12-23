@@ -57,6 +57,11 @@ test "the engine refuses, by name, a data directory it must not use" {
     const ds: [100]u8 = @splat('d');
     const long = try sys.pathZ(&long_buf, "{s}/{s}", .{ tmp.path(), &ds });
     try startFails(error.SocketPathTooLong, .{ .data = long, .driver = mock.driver() });
+    // One with room for the engine's socket and not for a helper's: no computer would start there.
+    const short = try sys.pathZ(&long_buf, "{s}/{s}", .{ tmp.path(), ds[0 .. 80 - tmp.path().len - 1] });
+    try testing.expectEqual(@as(usize, 80), short.len);
+    try startFails(error.SocketPathTooLong, .{ .data = short, .driver = mock.driver() });
+    try testing.expectError(error.NotFound, sys.stat(short));
 
     // A layout of a later Ravine.
     const later = try tmp.sub(&buf, "later");

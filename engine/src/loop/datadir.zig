@@ -161,6 +161,9 @@ pub fn openWithSys(ops: *const sys.Sys, root: []const u8) StartError!DataDir {
     if (sock.len > io.socket.path_len_max) return error.SocketPathTooLong;
     const record_sock = try dir.recordSocketPath(&sock_buf);
     if (record_sock.len > io.socket.path_len_max) return error.SocketPathTooLong;
+    // No computer starts where its helper's socket has no room.
+    var helper_buf: [io.socket.path_len_max + 1]u8 = undefined;
+    _ = io.socket.helperSocketPath(&helper_buf, rz, 1) catch return error.SocketPathTooLong;
 
     try ensurePrivateDir(ops, rz);
     // The lock is the data directory itself, taken before anything in it is made or read. The

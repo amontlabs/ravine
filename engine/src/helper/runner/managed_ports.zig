@@ -1,7 +1,7 @@
 //! A managed computer's ports reached from the Mac (`ports-reached-from-your-mac`).
 //!
 //! - **Listeners.** The guest's port agent (`ravine-ports`) answers on its vsock port
-//!   `agent_port`, which libkrun connects to `{computer}/ports.sock`. Every `probe_interval_ms`,
+//!   `agent_port`, which libkrun connects to `{data}/h/<hex16>-port`. Every `probe_interval_ms`,
 //!   while the computer is not paused, the helper writes `SILP` and reads the listeners back:
 //!   their count in two bytes, then each as its port in two bytes and one byte that is 1 when it
 //!   listens on loopback only. A set that differs from the last is pushed to the monitors as
@@ -9,7 +9,7 @@
 //!   the helper opens nothing because of it.
 //! - **Forwards.** `open_forward` binds the Mac's loopback (127.0.0.1, and ::1 when it can) at
 //!   the host port the engine gave, and each connection taken there is bridged to the guest port:
-//!   the helper writes `SILT` and the port in two bytes on a new connection to `ports.sock`, reads
+//!   the helper writes `SILT` and the port in two bytes on a new connection to the `ports` socket, reads
 //!   one byte (0 connected, 1 refused), then passes bytes both ways until both sides end. The
 //!   agent connects the guest's loopback first, so a program that listens only on 127.0.0.1 or ::1
 //!   is reached as one that listens on every address. A client's HTTP is held to `Guard`, every
@@ -183,9 +183,9 @@ pub const Ports = struct {
     /// How long a client that has said nothing has before a non-HTTP guest greeting passes.
     greeting_grace_ms: u32 = greeting_grace_ms,
 
-    pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, dir: []const u8, computer: u64) error{NameTooLong}!void {
+    pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, agent: []const u8, computer: u64) error{NameTooLong}!void {
         p.* = .{ .gpa = gpa, .server = server, .computer = computer };
-        const path = try sys.pathZ(&p.agent_buf, "{s}/ports.sock", .{dir});
+        const path = try sys.pathZ(&p.agent_buf, "{s}", .{agent});
         p.agent_len = path.len;
     }
 
@@ -1994,6 +1994,14 @@ fn bindLoopback(v6: bool, port: u16) BindError!Fd {
 
 const testing = std.testing;
 
+/// Where a test's port agent listens, in `dir`: one path at a time in each thread.
+fn agentIn(dir: *const daemon.lock.TestDir) []const u8 {
+    const Kept = struct {
+        threadlocal var buf: [io.socket.path_len_max]u8 = undefined;
+    };
+    return std.fmt.bufPrint(&Kept.buf, "{s}/ports.sock", .{dir.path()}) catch dir.path();
+}
+
 test "the agent's listing reads, and one out of order, short or below 1024 is refused" {
     var out: [listeners_max]Listener = undefined;
     const good = [_]u8{ 0, 2, 0x0b, 0xb8, 1, 0x14, 0x45, 0 };
@@ -2040,7 +2048,7 @@ test "a proxied request's head reads, and is made origin-form with one request p
     try testing.expectEqual(@as(?Head, null), parseHead("CONNECT a\"b:443 HTTP/1.1\r\n\r\n"));
 }
 
-/// A stand-in for the guest's port agent on `ports.sock`: it bridges each `SILT` to the Mac's own
+/// A stand-in for the guest's port agent on the `ports` socket: it bridges each `SILT` to the Mac's own
 /// loopback port it names, as the agent bridges to the guest's.
 const FakeAgent = struct {
     fd: Fd,
@@ -2276,7 +2284,7 @@ test "a forward bridges the Mac's port to the guest's, refuses while paused, and
     const dir = try daemon.lock.TestDir.make();
     defer dir.remove();
     var ports: Ports = undefined;
-    try ports.init(testing.allocator, undefined, dir.path(), 7);
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
     defer ports.closeAll();
     var agent: FakeAgent = .{ .fd = try io.socket.listen(ports.agentPath()) };
     defer sys.close(agent.fd);
@@ -2436,7 +2444,7 @@ test "a close whose id could not be remembered refuses every open after it" {
     defer dir.remove();
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     var ports: Ports = undefined;
-    try ports.init(failing.allocator(), undefined, dir.path(), 7);
+    try ports.init(failing.allocator(), undefined, agentIn(&dir), 7);
     defer ports.closeAll();
     // The close is read before the open it undoes, and memory runs out recording it.
     ports.close(1);
@@ -2450,7 +2458,7 @@ test "a close of a port read while the preview dials it ends that bridge" {
     const dir = try daemon.lock.TestDir.make();
     defer dir.remove();
     var ports: Ports = undefined;
-    try ports.init(testing.allocator, undefined, dir.path(), 7);
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
     defer ports.closeAll();
     var next_id: u64 = 1;
     const forward = try openFresh(&ports, &next_id, .forward, 3000);
@@ -2496,7 +2504,7 @@ test "a program of the Mac listening on every address at a port keeps it" {
     const dir = try daemon.lock.TestDir.make();
     defer dir.remove();
     var ports: Ports = undefined;
-    try ports.init(testing.allocator, undefined, dir.path(), 7);
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
     defer ports.closeAll();
     try testing.expectError(error.BindFailed, ports.open(1, .forward, 3000, port));
     // A port nothing listens on passes `wildcardFree` (retrying on `InUse` if another process
@@ -2605,7 +2613,7 @@ test "a preview's connection outside ends with a pause its boundary was busy thr
     const dir = try daemon.lock.TestDir.make();
     defer dir.remove();
     var ports: Ports = undefined;
-    try ports.init(testing.allocator, undefined, dir.path(), 7);
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
     var busy: BusyBoundary = .{ .entered = try .init(), .go_on = try .init(), .done = try .init() };
     defer for ([_]*sys.Wake{ &busy.entered, &busy.go_on, &busy.done }) |w| w.deinit();
     defer ports.closeAll();
@@ -2683,7 +2691,7 @@ test "the preview bridges its computer's open ports, hands CONNECT to the bounda
     const dir = try daemon.lock.TestDir.make();
     defer dir.remove();
     var ports: Ports = undefined;
-    try ports.init(testing.allocator, undefined, dir.path(), 7);
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
     defer ports.closeAll();
     var fake: FakeBoundary = .{};
     ports.boundary = .{ .ctx = &fake, .connect_fn = FakeBoundary.connect, .refuse_fn = FakeBoundary.refuse };
@@ -2873,7 +2881,7 @@ const GuardRig = struct {
         r.next_id = 1;
         r.dir = try daemon.lock.TestDir.make();
         errdefer r.dir.remove();
-        try r.ports.init(gpa, undefined, r.dir.path(), 7);
+        try r.ports.init(gpa, undefined, agentIn(&r.dir), 7);
         errdefer r.ports.closeAll();
         r.agent = .{ .fd = try io.socket.listen(r.ports.agentPath()) };
         errdefer sys.close(r.agent.fd);
