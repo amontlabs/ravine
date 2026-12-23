@@ -452,6 +452,12 @@ test "a scheme in Authorization, and the password of Basic" {
     var r = try run(bearer, "api.github.com", &out, &scratch);
     try testing.expectEqualStrings("GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Bearer " ++ test_secrets[1].value ++ "\r\n\r\n", r.head);
 
+    // GitHub's `gh` CLI sends `Authorization: token <value>` for REST and GraphQL calls.
+    const gh_token = "POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token " ++ test_secrets[1].placeholder ++ "\r\n\r\n";
+    r = try run(gh_token, "api.github.com", &out, &scratch);
+    try testing.expectEqualStrings("POST /graphql HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: token " ++ test_secrets[1].value ++ "\r\n\r\n", r.head);
+    try testing.expectEqualStrings("token", r.swaps()[0].place.authorization);
+
     // git sends the token as the password of a user.
     var b64: [200]u8 = undefined;
     const creds = std.base64.standard.Encoder.encode(&b64, "x-access-token:" ++ test_secrets[1].placeholder);

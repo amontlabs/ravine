@@ -11,6 +11,7 @@ const storage = @import("storage");
 const matcher = @import("matcher");
 const signin = @import("signin");
 const managed = @import("managed.zig");
+const managed_net = @import("managed_net.zig");
 const prep = @import("prep.zig");
 const serve = @import("serve.zig");
 const signin_mod = @import("managed_signin.zig");
@@ -941,7 +942,7 @@ fn caseSecretAttachDetachWipe(slot: usize) !void {
         try testing.expectEqualStrings("ravine-secret-0000000000000005", cfg.secrets[0].placeholder);
         try testing.expectEqualStrings(value, cfg.secrets[0].value);
         try testing.expectEqualStrings("anthropic", cfg.secrets[0].name);
-        try testing.expectEqual(@as(usize, 6), cfg.secrets[0].places.len);
+        try testing.expectEqual(managed_net.secret_places.len, cfg.secrets[0].places.len);
         try testing.expect(cfg.hostGetsSecret("api.anthropic.com"));
         // Attaching a secret never turns reading on for its host.
         try testing.expect(!cfg.isRead("api.anthropic.com"));

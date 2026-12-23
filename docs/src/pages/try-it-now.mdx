@@ -55,8 +55,8 @@ Click `work` from Overview, then click **limited** (or press `B`) to open the **
    - The shipped **GitHub** extension (allows `github.com`, `api.github.com` and GitHub's download hosts, and sets up the `GITHUB_TOKEN` secret template).
 2. Open **Secrets** (`⌘5` in the top bar), click **+ Add**, and add your model API key outside any chat (for example `anthropic-key` for `api.anthropic.com`), attached to `work` as `ANTHROPIC_API_KEY` with **Read traffic** enabled.
 3. Choose how `work` authenticates to GitHub:
-   - **Browser sign-in (`gh auth login`) for `git push` and `gh pr create`:** Install `gh` inside the computer (allowing your Ubuntu package hosts or `github.com` release downloads first), then run `gh auth login` (approved through your Mac's browser) and `gh auth setup-git`. Leave `GITHUB_TOKEN` unattached when using `gh auth login`, because `gh` prefers the environment variable over a stored login.
-   - **Host-held `GITHUB_TOKEN` (for HTTPS `git push` without signing into `gh`):** Add a scoped GitHub token in **Secrets (`⌘5`)** for both `api.github.com` and `github.com`, attach it to `work` as `GITHUB_TOKEN` with **Read traffic** enabled on both hosts, and inside `work` install `gh` and run `gh auth setup-git` (which passes `x-access-token` and `$GITHUB_TOKEN` as an HTTP Basic password that Ravine swaps on the wire). Note: `gh pr create` sends `Authorization: token`, which Ravine does not swap yet, so with a host-held token open the PR in your browser from the URL `git push` prints (or use `gh auth login` instead).
+   - **Host-held `GITHUB_TOKEN` (recommended):** Add a scoped GitHub token in **Secrets (`⌘5`)** for both `api.github.com` and `github.com`, attach it to `work` as `GITHUB_TOKEN` with **Read traffic** enabled on both hosts, and inside `work` install `gh` (allowing your Ubuntu package hosts or `github.com` release downloads first) and run `gh auth setup-git`. Ravine swaps the real token on the wire for both HTTPS `git push` (HTTP Basic password) and `gh pr create` (`Authorization: token`) without the real token ever entering the computer.
+   - **Browser sign-in (`gh auth login`):** Install `gh` inside the computer, leave `GITHUB_TOKEN` unattached (since `gh` prefers the environment variable over a stored login), then run `gh auth login` (approved through your Mac's browser) and `gh auth setup-git`.
 
 ![Sample data in Ravine.app showing the Secrets dock with host-held secrets, placeholder tokens and attachments](/screenshots/secrets.jpg)
 
@@ -121,11 +121,10 @@ Review the diff inside `work` (over SSH or in your remote-SSH editor), then push
 ```sh
 # Inside ssh work (after installing gh and running gh auth setup-git):
 git push -u origin <branch>
-# If signed in with `gh auth login` (and no GITHUB_TOKEN attached):
 gh pr create
 ```
 
-If you attached a host-held `GITHUB_TOKEN` instead of running `gh auth login`, open the PR URL that `git push` prints in your browser. Either way, you never need to move the repository back out to your bare Mac.
+Because `GITHUB_TOKEN` stays outside the computer (or signed in via `gh auth login`) and passes through your boundary rules, you never need to move the repository back out to your bare Mac.
 
 ## 7. Try a fork and a rewind
 

@@ -87,12 +87,12 @@
     "Hosts allowed: github.com, api.github.com, codeload.github.com, objects.githubusercontent.com, raw.githubusercontent.com",
     "Hosts read: api.github.com",
     "Secret templates:",
-    "  github-token: GITHUB_TOKEN, sent to api.github.com, github.com in authorization:Bearer, basic-password",
+    "  github-token: GITHUB_TOKEN, sent to api.github.com, github.com in authorization:Bearer, authorization:token, basic-password",
     "Rules: 0 allow, 0 hold, 0 deny",
     "Decoders: none",
     "Panels: none",
     "Tools: none",
-    "Digest: d8efe969d4bc1a1339883b5b5fa6ae2c8cce5a12adc77018e8a3124a76a98972"
+    "Digest: 78529fd9db7834f99f426b28a4cc52f8d53c8137a1102d395884f64de40a31ad"
    ]
   },
   {

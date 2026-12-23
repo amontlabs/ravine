@@ -14,9 +14,9 @@ In Ravine, your coding work lives inside your computer rather than shuttling bac
 The normal way code enters and leaves a Ravine computer is Git and GitHub directly from inside the computer:
 
 - **Shipped GitHub extension:** Install **GitHub** from **All extensions** to allow `github.com`, `api.github.com` and GitHub download hosts (it bundles hosts and the `GITHUB_TOKEN` template, with no rules).
-- **Browser sign-in (`gh auth login`) or host-held `GITHUB_TOKEN`:**
-  - For both HTTPS `git push` and `gh pr create`, install `gh` inside the computer, run `gh auth login` through your Mac's browser (with no `GITHUB_TOKEN` attached, since `gh` prefers the env var over a stored login), and run `gh auth setup-git`.
-  - For HTTPS `git push` with a host-held token, attach a scoped `GITHUB_TOKEN` in **Secrets (`⌘5`)** for both `api.github.com` and `github.com` (with **Read traffic** enabled on both), install `gh`, and run `gh auth setup-git` so Git sends `x-access-token` and `$GITHUB_TOKEN` as an HTTP Basic password that Ravine swaps on the wire. Note that `gh pr create` sends `Authorization: token`, which Ravine does not swap yet (queued in the [backlog](/backlog)), so open PRs in your browser or use `gh auth login`.
+- **Host-held `GITHUB_TOKEN` or browser sign-in (`gh auth login`):**
+  - Attach a scoped `GITHUB_TOKEN` in **Secrets (`⌘5`)** for both `api.github.com` and `github.com` (with **Read traffic** enabled on both), install `gh` inside the computer, and run `gh auth setup-git`. Ravine swaps the real token on the wire for HTTPS `git push` (HTTP Basic password), `gh pr create` (`Authorization: token`), and `Authorization: Bearer` API calls without the real token entering the computer.
+  - Or sign into `gh auth login` through your Mac's browser (with no `GITHUB_TOKEN` attached, since `gh` prefers the env var over a stored login) and run `gh auth setup-git`.
 - **Add rules for destructive API calls:** You can add boundary rules on top of the GitHub extension to hold or deny specific calls, for example: `ravine network add-rule work hold-delete hold api.github.com --method DELETE`.
 - **Pushing from an isolated fork:** Forks start in `limited` mode with no allowed hosts, read hosts, rules or secrets (and forks of `closed` computers stay `closed`). Once you review a fork's changes, switch out of `closed` if needed, install the GitHub extension, and attach a GitHub token or sign into `gh` to push its branch (or pull the branch over SSH from your Mac without pushing).
 
