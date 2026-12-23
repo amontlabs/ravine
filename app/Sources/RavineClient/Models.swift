@@ -666,15 +666,28 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     /// Whether the line holds a call to a service on your Mac.
     public var isServiceCall: Bool { service != 0 }
 
-    /// Whether a rule can name its host. One such as `my_app.example.com` can be in none, so its
-    /// line is answered only Allow once or Deny, as the engine holds it (`input.validHost`).
+    /// Whether a rule can name its host, matching the engine's `input.validHost`: `_` is allowed
+    /// inside non-final labels (such as `my_app.example.com`), never at the start or end of a
+    /// label and never in the final label.
     public var hostTakesARule: Bool {
         let labels = host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
-        guard labels.count >= 2, let first = labels.last?.first, (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(first) else { return false }
+        guard labels.count >= 2,
+              let last = labels.last,
+              let first = last.first,
+              (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(first),
+              !last.contains(UInt8(ascii: "_"))
+        else { return false }
         let hyphen = UInt8(ascii: "-")
+        let underscore = UInt8(ascii: "_")
         return labels.allSatisfy { label in
-            !label.isEmpty && label.first != hyphen && label.last != hyphen
-                && label.allSatisfy { $0 == hyphen || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+            !label.isEmpty && label.count <= 63
+                && label.first != hyphen && label.last != hyphen
+                && label.first != underscore && label.last != underscore
+                && label.allSatisfy {
+                    $0 == hyphen || $0 == underscore
+                        || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0)
+                        || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0)
+                }
         }
     }
 
