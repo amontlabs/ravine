@@ -68,7 +68,7 @@ pub fn listen(l: *relay.HandoffListener, shared: *relay.Shared, path: []const u8
 /// Serves `services-list.sock` on `path`: each connection is told the ports the policy in force
 /// grants, one decimal number per line, and closed. It reads nothing the guest sends.
 pub fn listenList(l: *relay.HandoffListener, shared: *relay.Shared, path: []const u8) !void {
-    try l.start(shared, path, .{ .max_workers = 4, .serve = serveList });
+    try l.start(shared, path, .{ .max_workers = 4, .serve = serveList, .recorded = false });
 }
 
 /// Tells one connection the ports granted, and closes it.
