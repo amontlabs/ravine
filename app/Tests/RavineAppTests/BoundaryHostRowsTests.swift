@@ -151,4 +151,21 @@ import Testing
         #expect(shown.map(\.what) == ["", "/v1", "GET", "every tool"] && shown.map(\.id) == ["hold", "path", "method", "tool"])
         await h.stop()
     }
+
+    /// Attach with "Read traffic on" ticked, while the switch of that host is still turning: the first
+    /// step finds the switch's action under way, nothing is attached, and the form says why.
+    @Test func aFormStoppedByAnotherControlSaysSo() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        await h.store.submitAnswered(.readHost(computer: c, host: "api.openai.com"))
+        let sent = h.store.submitInOrder([
+            .readHost(computer: c, host: "api.openai.com"), .attachSecret(secret: 1, computer: c, envVar: "OPENAI_API_KEY"),
+        ])
+        #expect(h.store.sequences[sent]?.isBusy == false)
+        #expect(h.store.text(of: h.store.sequences[sent])
+            == "Another action is still running on this computer. Wait for it to finish, then try again.")
+        h.engine.finishAll()
+        await h.stop()
+    }
 }
