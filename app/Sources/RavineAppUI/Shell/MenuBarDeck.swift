@@ -261,6 +261,7 @@ private struct DeckLinkRow: View {
                     }
                     .disabled(answer.isDisabled(live: live))
                 }
+                .clicksOnceStanding()
                 .padding(.top, 2)
             }
         }

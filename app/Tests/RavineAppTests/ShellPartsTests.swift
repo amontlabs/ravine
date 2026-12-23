@@ -20,6 +20,31 @@ import Testing
         #expect(CopyTemplate.fill("", ["a": "x"]) == "")
     }
 
+    /// A link the person moves to is pushed down by a held request that takes its place, and a list
+    /// that drops its oldest link moves every row up: neither row takes the click already on its way.
+    @Test func aRowThatAppearedOrMovedTakesNoClickUntilItStoodStill() {
+        let start = ContinuousClock.now
+        func at(_ ms: Int) -> ContinuousClock.Instant { start + .milliseconds(ms) }
+        var link = RowStanding(now: start)
+        #expect(!link.takesClicks(now: at(5_000)), "never drawn")
+        link.drawn(at: 100, now: at(0))
+        #expect(!link.takesClicks(now: at(699)) && link.takesClicks(now: at(700)))
+        // Drawn again where it is: nothing changed for the person.
+        link.drawn(at: 100.2, now: at(900))
+        #expect(link.takesClicks(now: at(900)))
+
+        // The held request appears in its place at 1,000 ms, and the link is a row lower.
+        var held = RowStanding(now: at(1_000))
+        held.drawn(at: 100, now: at(1_000))
+        link.drawn(at: 140, now: at(1_000))
+        #expect(!held.takesClicks(now: at(1_300)) && !link.takesClicks(now: at(1_300)))
+        #expect(held.takesClicks(now: at(1_700)) && link.takesClicks(now: at(1_700)))
+
+        // While it moves without a stop, it takes none.
+        for step in 0..<20 { link.drawn(at: step.isMultiple(of: 2) ? 144 : 148, now: at(2_000 + step * 100)) }
+        #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
+    }
+
     @Test func theHostHighlightedInTheBoundaryIsTheOneItLists() {
         let shell = ShellState()
         for host in ["api.example.com:443", "api.example.com", "2001:db8::1", "::1", "x:", ""] {

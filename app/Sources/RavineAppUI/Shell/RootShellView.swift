@@ -1312,6 +1312,7 @@ private struct HeldRequestRow: View {
                 }
             }
             .fixedSize()
+            .clicksOnceStanding()
         }
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
@@ -1497,6 +1498,7 @@ private struct WaitingAskRow: View {
                 }
             }
             .frame(minWidth: 214, alignment: .trailing)
+            .clicksOnceStanding()
         }
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
