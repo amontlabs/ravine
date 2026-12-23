@@ -1143,17 +1143,9 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     // the reads. Under `wait_mutex`, the follower is this call's alone.
     if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
     const got = followerOf(e) catch |err| return fromError(err);
-    if (!got.made) {
-        if (got.f.waitFd()) |wfd| {
-            // What the wait found is read below by the follower's own poll, which finds a
-            // connection that cannot be waited on broken and starts again from the whole state.
-            _ = io.socket.pollReadable(wfd, timeout_ms) catch |err| switch (err) {
-                error.PollFailed => false,
-                // Refused above: nothing is waited for.
-                error.InvalidTimeout => false,
-            };
-        }
-    }
+    // What the wait found is read below by the follower's own poll, which finds a connection that is
+    // broken, or was given up, and starts again from the whole state.
+    if (!got.made) got.f.wait(timeout_ms);
 
     // A close on another thread woke the wait: the call ends with it.
     if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");

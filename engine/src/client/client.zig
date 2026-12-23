@@ -106,6 +106,9 @@ pub const Options = struct {
     ssh_path: [:0]const u8 = remote.ssh_default,
     /// How long that ssh may take to connect to the other machine, in seconds.
     ssh_connect_timeout_s: u16 = 10,
+    /// How long an engine on another machine is silent before its follower asks it for a sign of life.
+    /// It has `io_timeout_ms` to give one, as for any read.
+    follow_quiet_ms: u32 = 30_000,
     /// Protocol versions offered in `Hello.versions`; null offers every version in
     /// `api.versions_read`.
     offered_versions: ?[]const u16 = null,
@@ -1681,6 +1684,12 @@ pub const Follower = struct {
     applied: std.ArrayList(api.EventRecord) = .empty,
     /// One `events` message, decoded.
     events: *api.Events,
+    /// When an engine on another machine is asked for a sign of life, or has had its time to give one.
+    /// Null for one on this machine, whose end closes its socket. A connection to another ends by
+    /// itself only when ssh sees that machine go, which it does not over a connection the user shares.
+    due: ?socket.Deadline = null,
+    /// It was asked, and has not answered.
+    owes_answer: bool = false,
 
     /// The most records one message adds to `applied`: its own, and those staged of the input
     /// its first records end.
@@ -1784,6 +1793,59 @@ pub const Follower = struct {
         socket.sendMessageVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, .follow, 0, 0, &self.conn.nonce, &f) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
+        self.owes_answer = false;
+        self.heard();
+    }
+
+    /// The engine sent something: it is there.
+    fn heard(self: *Follower) void {
+        self.dueIn(switch (self.route) {
+            .local => return,
+            .ssh => self.opts.follow_quiet_ms,
+        });
+    }
+
+    fn dueIn(self: *Follower, ms: u32) void {
+        self.due = socket.Deadline.afterMs(ms) catch |err| switch (err) {
+            // Without a clock nothing can be said to have taken too long.
+            error.ClockFailed => null,
+        };
+    }
+
+    /// Asks an engine that was silent for a sign of life: a read it answers at once, among the events.
+    fn askForLife(self: *Follower) error{ EngineUnreachable, ProtocolViolation }!void {
+        const body = api.encodeReadAction(self.conn.history, .engine, .status, &{}, self.conn.buf[api.header_size..]) catch |err| switch (err) {
+            error.NoSpace => return error.ProtocolViolation,
+        };
+        socket.sendRawVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, .read, 0, 0, &self.conn.nonce, body.len) catch |err| switch (err) {
+            error.SendFailed => return error.EngineUnreachable,
+        };
+        self.owes_answer = true;
+        self.dueIn(self.opts.io_timeout_ms);
+    }
+
+    /// Waits up to `timeout_ms`, -1 for ever, until something came or the connection is no more: what
+    /// it is, `poll` finds. An engine on another machine that gives no sign of life when asked is gone,
+    /// and its connection is closed.
+    pub fn wait(self: *Follower, timeout_ms: i32) void {
+        const end: ?socket.Deadline = if (timeout_ms < 0) null else socket.Deadline.afterMs(@intCast(timeout_ms)) catch return;
+        while (self.conn.fd >= 0) {
+            const left = if (end) |e| e.remainingMs() catch return else -1;
+            const until_due = if (self.due) |due| due.remainingMs() catch return else -1;
+            const first = if (left < 0) until_due else if (until_due < 0) left else @min(left, until_due);
+            const came = socket.pollReadable(self.conn.fd, first) catch |err| switch (err) {
+                // A wait on a connection that cannot be waited on finds it broken, as a read would.
+                error.PollFailed => return self.conn.close(),
+                // Neither time is below -1.
+                error.InvalidTimeout => return,
+            };
+            if (came) return;
+            if (self.due != null and self.due.?.expired()) {
+                if (self.owes_answer) return self.conn.close();
+                self.askForLife() catch return self.conn.close();
+            }
+            if (left == 0) return;
+        }
     }
 
     /// The engine sent what this follower cannot follow. It keeps the last whole state it
@@ -1802,25 +1864,30 @@ pub const Follower = struct {
             try self.resync();
             return .resynced;
         }
-        var wait: i32 = timeout_ms;
-        while (self.applied.capacity - self.applied.items.len >= per_message_max) {
-            // A wait on a connection that cannot be waited on finds it broken, as a read would:
-            // the next `poll` starts again from the engine's whole state.
-            const readable = socket.pollReadable(self.conn.fd, wait) catch |err| switch (err) {
+        self.wait(timeout_ms);
+        while (self.conn.fd >= 0 and self.applied.capacity - self.applied.items.len >= per_message_max) {
+            // What is there already, and no more of it than fits: the rest is for the next `poll`.
+            const readable = socket.pollReadable(self.conn.fd, 0) catch |err| switch (err) {
                 error.PollFailed => {
                     self.conn.close();
                     break;
                 },
-                // A time of a `u31` is never below -1.
                 error.InvalidTimeout => break,
             };
             if (!readable) break;
-            // After the first message, take only what is already there.
-            wait = 0;
             var count: u64 = 0;
             switch (socket.readFrameVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, &count)) {
                 .message => |msg| switch (msg.header.kind) {
-                    .events => try self.receive(&msg),
+                    .events => {
+                        self.heard();
+                        try self.receive(&msg);
+                    },
+                    // Whatever it says of itself, a refusal too, it is there.
+                    .reply => {
+                        if (!self.owes_answer) return self.lost();
+                        self.owes_answer = false;
+                        self.heard();
+                    },
                     .resync => {
                         var rs: api.Resync = undefined;
                         decode(.resync, &msg, &rs) catch |err| switch (err) {
@@ -1830,7 +1897,7 @@ pub const Follower = struct {
                         try self.resync();
                         return .resynced;
                     },
-                    .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .error_msg, .stop_engine => return self.lost(),
+                    .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .error_msg, .stop_engine => return self.lost(),
                 },
                 .closed, .bad => {
                     // The engine went away: start again from its state when it is back.

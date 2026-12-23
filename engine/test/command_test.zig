@@ -4899,6 +4899,46 @@ fn askForChild() std.c.E {
     return std.c.errno(std.c.waitpid(-1, &status, std.c.W.NOHANG));
 }
 
+test "a follower of another machine's engine gives up a connection that carries nothing any more, and keeps a quiet one" {
+    var tmp = try support.TmpDir.make("quiet");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var fake: FakeSsh = .{ .dir = undefined };
+    try fake.make();
+    defer fake.remove();
+    {
+        const f = try client_mod.Follower.openAt(gpa, .{ .ssh = .{ .target = "me@devbox", .remote_data = tmp.path() } }, .{ .ssh_path = fake.path, .follow_quiet_ms = 1 });
+        defer f.close();
+        // Nothing happens there. It is asked again and again, and answers.
+        const session = f.conn.session.?;
+        for (0..100) |_| {
+            try testing.expect(try f.poll(2) == .none);
+            try testing.expectEqual(session, f.conn.session.?);
+        }
+        // An event is taken among the answers.
+        const caller = try client_mod.Client.open(gpa, tmp.path(), .{ .role = .command });
+        defer caller.close();
+        const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("api"), .network_mode = .limited, .copy_in = null } } };
+        try testing.expect(try caller.call(&setup) == .accepted);
+        var tries: u32 = 0;
+        while (f.view().computers.len == 0 and tries < 2_000) : (tries += 1) _ = try f.poll(10);
+        try testing.expectEqual(@as(usize, 1), f.view().computers.len);
+        try testing.expectEqual(session, f.conn.session.?);
+        // The session is still there and carries nothing, as one over a shared connection whose
+        // machine died.
+        try testing.expectEqual(@as(c_int, 0), std.c.kill(session, std.c.SIG.STOP));
+        f.opts.io_timeout_ms = 200;
+        const end = try io.socket.Deadline.afterMs(20_000);
+        while (f.waitFd() != null and !end.expired()) try testing.expect(try f.poll(1_000) != .resynced);
+        try testing.expect(f.waitFd() == null);
+    }
+    stopped = true;
+    try r.stop(gpa);
+}
+
 /// Runs the command on this machine's data `data`, with `ssh` in place of ssh, and expects `code`.
 fn ranWith(data: []const u8, ssh: [:0]const u8, args: []const []const u8, code: u8) !Ran {
     // The data directory comes last: `host` and `store` are read only as the first word.
