@@ -216,6 +216,7 @@ final class ApertureNSView: NSView {
             }
         }()
         var parts = [model.computerName, state, model.boundaryMode.word]
+        if model.isWaiting { parts.append("waiting for you") }
         if model.refusedCount > 0 { parts.append("\(model.refusedCount) refused") }
         if model.hasRecentGap { parts.append(DesignCopy.EpistemicBadge.gap.lowercased()) }
         return parts.joined(separator: ", ")

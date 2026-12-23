@@ -99,6 +99,7 @@ struct SwitcherFlagBadges: View {
                     .frame(minWidth: 16, minHeight: 16)
                     .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.amberWash))
                     .help(WaitingWords.of(held: held, links: computer.waitingLinkCount))
+                    .accessibilityLabel(WaitingWords.of(held: held, links: computer.waitingLinkCount))
             }
             if computer.hasRecentGap {
                 Text("gap")
@@ -120,6 +121,7 @@ struct SwitcherFlagBadges: View {
                     .frame(minWidth: 16, minHeight: 16)
                     .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.carmineWash))
                     .help("Verify record failed")
+                    .accessibilityLabel("Verify record failed")
             }
         }
     }
