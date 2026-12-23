@@ -10,6 +10,8 @@ public struct HostSshSyncResult: Equatable, Sendable, Decodable {
     public let error: String?
     public let message: String?
     public let certSigned: Bool
+    /// The computers of the server whose host key is kept on this Mac: only these have an entry.
+    public internal(set) var keyed: Set<UInt64> = []
 
     private enum CodingKeys: String, CodingKey {
         case ok, computers, pinned, entries, error, message, certSigned
@@ -33,7 +35,8 @@ public struct HostSshSyncResult: Equatable, Sendable, Decodable {
         entries: Int = 0,
         error: String? = nil,
         message: String? = nil,
-        certSigned: Bool = false
+        certSigned: Bool = false,
+        keyed: Set<UInt64> = []
     ) {
         self.ok = ok
         self.computers = computers
@@ -42,6 +45,7 @@ public struct HostSshSyncResult: Equatable, Sendable, Decodable {
         self.error = error
         self.message = message
         self.certSigned = certSigned
+        self.keyed = keyed
     }
 }
 
@@ -89,7 +93,17 @@ public struct HostPlatformProbeResult: Equatable, Sendable, Decodable {
 
 /// Syncs one registered host's SSH entries (`ravine_host_sync_ssh`). Needs no started library.
 public func syncHostSsh(dataDirectory: String, hostName: String, ravinePath: String, userSshConfig: String? = nil) throws(RavineError) -> HostSshSyncResult {
-    try callHostSshOp(HostSshSyncResult.self, { ravine_host_sync_ssh($0, $1, $2, $3, $4) }, dataDirectory, hostName, ravinePath, userSshConfig, "unreadable host ssh sync answer")
+    var result = try callHostSshOp(HostSshSyncResult.self, { ravine_host_sync_ssh($0, $1, $2, $3, $4) }, dataDirectory, hostName, ravinePath, userSshConfig, "unreadable host ssh sync answer")
+    if result.ok { result.keyed = keyedComputers(dataDirectory: dataDirectory, hostName: hostName) }
+    return result
+}
+
+/// The computers of `hostName` whose host key the last sync kept, each in a file named for its id
+/// (`engine/src/ssh/fleet.zig`). None when nothing is kept of the server.
+func keyedComputers(dataDirectory: String, hostName: String) -> Set<UInt64> {
+    let suffix = ".known_hosts"
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: "\(dataDirectory)/ssh/remote/\(hostName)")) ?? []
+    return Set(files.compactMap { $0.hasSuffix(suffix) ? UInt64($0.dropLast(suffix.count)) : nil })
 }
 
 /// Removes kept SSH entries for `hostName` and rewrites `remote.conf` (`ravine_host_drop_ssh`).

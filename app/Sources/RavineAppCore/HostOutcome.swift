@@ -13,6 +13,7 @@ public enum HostOutcome: Equatable, Sendable {
     /// (`engine/src/helper/boundary/relay.zig`).
     private static let failures: Set<String> = [
         "host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time",
+        "program-left",
     ]
 
     init(_ line: RecordLine) {

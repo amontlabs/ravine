@@ -181,6 +181,15 @@ import Testing
         let secret = Wire.decode(SecretRow.self, ["id": 1, "name": "github", "hosts": ["api.github.com", "uploads.github.com"]] as [String: Any])
         let needs = AttachNeeds(secret: secret, computer: try #require(p.computer(c)), rules: p.rules)
         #expect(needs.allow == ["uploads.github.com"] && needs.read == ["api.github.com", "uploads.github.com"])
+
+        // What is sent is what the form named: the other host is not put on the list too.
+        await h.store.submitAnswered(.addSecret(name: "github", allowedHosts: secret.hosts, value: SecretBytes(copying: Array("v".utf8))))
+        try await h.converge("the secret")
+        let id = try #require(h.store.projection?.secrets.first { $0.name == "github" }?.id)
+        let sent = h.store.submitAttach(secret: id, computer: c, envVar: "GITHUB_KEY", allow: true, read: false)
+        try await h.eventually("attached") { h.store.sequences[sent]?.isDone == true }
+        try await h.converge("attached")
+        #expect(h.store.projection?.computer(c)?.hosts == ["uploads.github.com"])
         await h.stop()
     }
 

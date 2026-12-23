@@ -38,7 +38,7 @@ struct RecordReading: Sendable {
     /// The record had no line more when it was last asked.
     private(set) var isWhole = false
 
-    /// `sameEngine`: the lines held were read on the connection it reads on.
+    /// `sameEngine`: the engine did not start again since the lines held were read.
     init(computer: UInt64?, before: RecordLog?, full: Bool, sameEngine: Bool = true, nowNs: Int64) {
         self.computer = computer
         self.full = full

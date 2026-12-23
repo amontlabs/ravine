@@ -113,6 +113,39 @@ struct ScrollsWhenTall: Layout {
     }
 }
 
+/// The inside of a dialog under its title: a form that scrolls when the panel has no room for it, what the
+/// dialog says of a try, and its buttons. The last two stay in view however long the form is.
+struct PanelForm<Form: View, Said: View, Footer: View>: View {
+    @ViewBuilder let form: Form
+    /// Nothing while there is nothing to say.
+    @ViewBuilder let said: Said
+    @ViewBuilder let footer: Footer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollsWhenTall {
+                ScrollView { form }
+                    .scrollBounceBehavior(.basedOnSize)
+            }
+            // Around what there is to say, so that nothing is drawn while there is nothing.
+            Group { said }.modifier(PanelSaid())
+            Hairline()
+            footer
+        }
+    }
+}
+
+private struct PanelSaid: ViewModifier {
+    func body(content: Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Hairline()
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+        }
+    }
+}
+
 /// A text whose length a program or a file chose: as high as it is up to `maxHeight`, and scrolled
 /// past that, so that all of it can be read and what stands under it stays in reach.
 struct CappedScroll<Content: View>: View {

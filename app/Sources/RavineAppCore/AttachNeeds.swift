@@ -22,9 +22,11 @@ public struct AttachNeeds: Equatable, Sendable {
         closed = mode == .closed
     }
 
-    public init(secret: SecretRow, computer: ComputerRow) {
+    /// `rules`: the engine's. A host one of them lets through whole needs no place on the list.
+    public init(secret: SecretRow, computer: ComputerRow, rules: [RuleRow]) {
+        let byRule = rules.filter { $0.computer == computer.id && $0.rule.action == .allow && $0.rule.namesWholeHost }
         self.init(
-            secretHosts: secret.hosts, mode: computer.networkMode, allowed: computer.hosts,
+            secretHosts: secret.hosts, mode: computer.networkMode, allowed: computer.hosts + byRule.map(\.rule.host),
             readHosts: computer.readHosts)
     }
 

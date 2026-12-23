@@ -392,19 +392,19 @@ enum RecordLineWords {
         case .holdEnded:
             switch text("how") {
             case "allowed-by-you": return "A held request went on: you allowed it"
-            case "allowed-by-rule": return "A held request went on: a rule allows it"
+            case "allowed-by-rule": return "A held request went on: your rules or network settings allow it now"
             case "limit": return "A held request ended: no answer in time"
             case "closed": return "A held request ended: the program closed it"
             case "stopped": return "A held request ended: the computer was paused or stopped"
-            case "rule": return "A held request ended: a rule denies it"
+            case "rule": return "A held request ended: your rules or network settings deny it now"
             case "you": return "A held request ended: you denied it"
             case let how?: return "A held request ended: \(plain(how))"
             case nil: return nil
             }
         case .yesSpent:
             switch text("how") {
-            case "you": return "Your yes was not used: you denied the request after it"
-            case "rule": return "Your yes was not used: a rule decides the request now"
+            case "withdrawn": return "Your yes was not used: it was taken back"
+            case "rule": return "Your yes was not used: your rules or network settings decide the request now"
             case "older": return "Your yes was not used: an earlier Ravine kept it, and the request will ask again"
             case let how?: return "Your yes was not used: \(plain(how))"
             case nil: return "Your yes was used by the request it allows"

@@ -145,13 +145,9 @@ struct NewComputerPanel: View {
                     title: "New computer", closeAccessibilityIdentifier: RavineAccessibilityID.panelNewComputerClose,
                     onClose: close)
                 Hairline()
-                // A recipe may allow 64 hosts: the form scrolls, and Set up stays in view under it.
-                ScrollsWhenTall {
-                    ScrollView { form }
-                        .scrollBounceBehavior(.basedOnSize)
-                }
-                Hairline()
-                footer
+                // A recipe may allow 64 hosts: the form scrolls, and why a set-up failed and Set up stay in
+                // view under it.
+                PanelForm { form } said: { said } footer: { footer }
             }
             .background(palette.e3)
             .onKeyPress(.escape) {
@@ -300,35 +296,39 @@ struct NewComputerPanel: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCopyIn)
             }
-            if let status = activeBaseImageStatus {
-                baseImageProgressCard(status)
-            } else if recipeBusy {
-                Text(RecipeSetupRun.progressText)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if case .failed(let text) = recipeRun.phase {
-                Text(verbatim: text)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.carmine)
-                    .lineLimit(8)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerRecipeFailure)
-            } else if let text = store.sent(mine)?.text {
-                Text(text)
-                    .font(.ravine(.small))
-                    .foregroundStyle(store.sent(mine)?.isBusy == true ? palette.ink2 : palette.carmine)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if !store.connectionState.isLive && !busy {
-                Text(store.connectionState.userMessage)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// How the set-up goes, why the last try was not done, or that nothing can be sent now.
+    @ViewBuilder private var said: some View {
+        if let status = activeBaseImageStatus {
+            baseImageProgressCard(status)
+        } else if recipeBusy {
+            Text(RecipeSetupRun.progressText)
+                .font(.ravine(.small))
+                .foregroundStyle(palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if case .failed(let text) = recipeRun.phase {
+            Text(verbatim: text)
+                .font(.ravine(.small))
+                .foregroundStyle(palette.carmine)
+                .lineLimit(8)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerRecipeFailure)
+        } else if let text = store.sent(mine)?.text {
+            Text(text)
+                .font(.ravine(.small))
+                .foregroundStyle(store.sent(mine)?.isBusy == true ? palette.ink2 : palette.carmine)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if !store.connectionState.isLive && !busy {
+            Text(store.connectionState.userMessage)
+                .font(.ravine(.small))
+                .foregroundStyle(palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func baseImageProgressCard(_ status: BaseImageStatus) -> some View {

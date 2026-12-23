@@ -397,6 +397,57 @@ import Testing
         await h.stop()
     }
 
+    /// The same when the engine was back before the app gave up its connection: the follower connects again by
+    /// itself, and nothing else tells that the engine started again.
+    @Test func aRecordMendedUnderAnOpenConnectionIsReadAgain() async throws {
+        let (h, c) = try await running()
+        for n in 1...6 { try await go(h, .allowHost(computer: c, host: "h\(n).example")) }
+        try await settled(h, c)
+        let held = try #require(h.store.recordsByComputer[c]?.value?.lines), own = try #require(h.store.engineRecord.value?.lines)
+        let at = held[held.count - 5].seq
+        let now = mended(held, at: at, c, h.engine.history), ownNow = mended(own, at: at, nil, h.engine.history)
+        let connects = h.engine.locked { h.engine.connects }
+        h.engine.locked {
+            h.engine.mendedRecords = [c: now, nil: ownNow]
+            h.engine.resyncNext = true
+        }
+        try? await h.eventually("the mended record", timeout: .seconds(3)) { h.store.recordsByComputer[c]?.value == RecordLog(lines: now) }
+        try await settled(h, c)
+        #expect(h.store.recordsByComputer[c]?.value == RecordLog(lines: now))
+        #expect(h.store.engineRecord.value == RecordLog(lines: ownNow))
+        #expect(h.engine.locked { h.engine.connects } == connects)
+        await h.stop()
+    }
+
+    /// The same in the middle of one reading, with a piece under way that was read before the engine started
+    /// again, or after: the pieces after it do not follow those before.
+    @Test(arguments: [false, true])
+    func aRecordMendedUnderAnOpenConnectionInTheMiddleOfItsReadingIsReadFromItsStart(readAfter: Bool) async throws {
+        let (h, c) = try await opened(3_000)
+        let key = "records:\(c)"
+        h.engine.locked { h.engine.gateReads = true }
+        h.store.start()
+        try await hold(h, key, piece: 3)
+        // A piece held has its answer. The engine starts again, and writes past the lines it lost.
+        let lines = h.engine.locked { h.engine.recordLines(c) }, at = lines[200].seq
+        let last = try #require(lines.last?.seq)
+        let now = mended(lines, at: at, c, h.engine.history)
+            + (at + 3...last + 5).map { RecordLogBoundsTests.line($0, bytes: 200) }
+        let epoch = h.store.epoch
+        h.engine.locked { h.engine.mendedRecords = [c: now] }
+        // The piece held now goes, and the next one is read and held.
+        if readAfter { try await hold(h, key, piece: 2) }
+        h.engine.locked { h.engine.resyncNext = true }
+        try await h.eventually("the follower started again") { h.store.epoch > epoch }
+        letGo(h)
+        try await h.eventually("the record read", timeout: .seconds(20)) { h.store.recordsByComputer[c]?.value != nil }
+        try await settled(h, c)
+        // Compared before the check, which writes out both sides of a comparison that fails: 3,000 lines each.
+        let isWhole = h.store.recordsByComputer[c]?.value == RecordLog(lines: now)
+        #expect(isWhole)
+        await h.stop()
+    }
+
     /// The same of the pieces of a record that was not read whole yet.
     @Test func aRecordMendedInTheMiddleOfItsReadingIsReadFromItsStart() async throws {
         let (h, c) = try await opened(3_000)

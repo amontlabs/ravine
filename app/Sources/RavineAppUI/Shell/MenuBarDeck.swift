@@ -26,6 +26,8 @@ struct MenuBarDeck: View {
 
     private static let width: CGFloat = 340
     private static let linkLimit = 4
+    /// The most the links take together: the panel does not scroll, and the computers and Quit stand under them.
+    private static let linksHeight: CGFloat = 300
     /// The most of a link written whole that shows at once.
     fileprivate static let linkHeight: CGFloat = 120
     private static let computerLimit = 8
@@ -42,8 +44,14 @@ struct MenuBarDeck: View {
             if !links.isEmpty || !places.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHeader("Waiting for you", color: palette.amberText)
-                    ForEach(links.prefix(Self.linkLimit), id: \.id) { link in
-                        DeckLinkRow(store: store, link: link)
+                    if !links.isEmpty {
+                        CappedScroll(maxHeight: Self.linksHeight) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(links.prefix(Self.linkLimit), id: \.id) { link in
+                                    DeckLinkRow(store: store, link: link)
+                                }
+                            }
+                        }
                     }
                     if links.count > Self.linkLimit {
                         Button("\(links.count - Self.linkLimit) more in Overview") { openOverview() }
@@ -323,24 +331,28 @@ private struct DeckComputerRow: View {
                     ComputerAlertChips(alerts: OverviewLaneAlerts(summary: computer, held: held, links: links).alerts)
                 }
                 Spacer(minLength: 8)
-                if busy {
-                    EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
-                        .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
-                        .help(store.projection?.computer(id).map(store.computerBusyTitle) ?? "Changing computer")
-                } else if store.connectionState.isLive, asking == nil {
-                    switch computer.state {
-                    case .stopped:
-                        action("play", .start(computer: id))
-                    case .running:
-                        action("pause", .pause(computer: id))
-                    case .paused:
-                        action("play", .resume(computer: id))
-                    case .notObserved, .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
-                        EmptyView()
+                HStack(spacing: 2) {
+                    if busy {
+                        EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
+                            .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
+                            .help(store.projection?.computer(id).map(store.computerBusyTitle) ?? "Changing computer")
+                    } else if store.connectionState.isLive, asking == nil {
+                        switch computer.state {
+                        case .stopped:
+                            action("play", .start(computer: id))
+                        case .running:
+                            action("pause", .pause(computer: id))
+                        case .paused:
+                            action("play", .resume(computer: id))
+                        case .notObserved, .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
+                            EmptyView()
+                        }
+                        if computer.state.canStop { action("stop", .stop(computer: id)) }
                     }
-                    if computer.state.canStop { action("stop", .stop(computer: id)) }
+                    IconButton(symbol: "macwindow", title: "Open in window", compact: true) { open() }
                 }
-                IconButton(symbol: "macwindow", title: "Open in window", compact: true) { open() }
+                // The computers change place as their programs ask for something.
+                .clicksOnceStanding()
             }
             .frame(height: Metrics.regularHeight)
             if let asking {
@@ -394,6 +406,7 @@ private struct DeckComputerRow: View {
                 asking.send(in: store)
             }
         }
+        .clicksOnceStanding()
         .padding(.bottom, 4)
     }
 }

@@ -237,7 +237,7 @@ import Testing
 
     /// A host that is down, a name that is nowhere and a program that left are no refusal: the
     /// computer neither reached the host nor was kept from it.
-    @Test(arguments: ["host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time"])
+    @Test(arguments: ["host-out-of-reach", "no-default-route", "default-route-is-a-tunnel", "name-not-found", "closed-before-hello", "no-hello-in-time", "program-left"])
     func aConnectionThatFailedIsNotRefused(_ why: String) {
         func ended(_ seq: UInt64, _ why: String) -> RecordLine {
             Self.line(seq, ["id": seq, "host": "db.example.com", "address": "203.0.113.9:443", "way": "refused", "why": why, "denied": true])

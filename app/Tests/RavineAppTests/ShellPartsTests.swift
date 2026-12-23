@@ -68,17 +68,10 @@ import Testing
         let push = PushedRows()
         let hosted = HostedView(Rows(push: push), width: 60, height: 160)
         defer { hosted.close() }
-        /// How bright the middle of row `row` is, from 0 to 1.
-        func brightness(_ row: Int) -> CGFloat {
-            guard let view = hosted.window.contentView, let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
-            view.cacheDisplay(in: view.bounds, to: image)
-            let scale = CGFloat(image.pixelsHigh) / view.bounds.height
-            return image.colorAt(x: image.pixelsWide / 2, y: Int((CGFloat(row) * 40 + 20) * scale))?.usingColorSpace(.sRGB)?.brightnessComponent ?? -1
-        }
         func becomes(_ row: Int, dark: Bool) async throws {
             try await waitUntil("row \(row) \(dark ? "plain" : "dim")") {
-                hosted.window.contentView?.layoutSubtreeIfNeeded()
-                return dark ? brightness(row) < 0.1 : (0.2...0.9).contains(brightness(row))
+                guard let brightness = hosted.brightness(at: Self.middle(ofRow: row)) else { return false }
+                return dark ? brightness < 0.1 : Self.dim.contains(brightness)
             }
         }
         try await becomes(0, dark: false)
@@ -87,6 +80,46 @@ import Testing
         try await becomes(1, dark: false)
         try await becomes(1, dark: true)
     }
+
+    /// A click on a row that is new, or was just moved, answers nothing; once it stood still, it answers.
+    @Test func aClickOnARowThatMovedAnswersNothingUntilItStoodStill() async throws {
+        struct Rows: View {
+            let push: PushedRows
+            let answer: @MainActor () -> Void
+            var body: some View {
+                VStack(spacing: 0) {
+                    ForEach(0..<push.rows, id: \.self) { _ in Color.white.frame(height: 40) }
+                    Button(action: answer) { Color.black.frame(height: 40) }.buttonStyle(.plain).clicksOnceStanding()
+                    Spacer(minLength: 0)
+                }
+                .background(Color.white)
+            }
+        }
+        let push = PushedRows()
+        var answers = 0
+        let hosted = HostedView(Rows(push: push) { answers += 1 }, width: 60, height: 160)
+        defer { hosted.close() }
+        func isDim() -> Bool { hosted.brightness(at: Self.middle(ofRow: push.rows)).map(Self.dim.contains) ?? false }
+        // On a busy Mac the wait may pass before the click: the row then moves again.
+        var clickedWhileDim = false
+        for turn in 0..<20 where !clickedWhileDim {
+            push.rows = turn % 2
+            try await waitUntil("dim") { isDim() }
+            answers = 0
+            try hosted.click(Self.middle(ofRow: push.rows))
+            clickedWhileDim = isDim()
+        }
+        #expect(clickedWhileDim && answers == 0, "a click while dim answers nothing")
+        try await waitUntil("plain") { !isDim() }
+        answers = 0
+        try hosted.click(Self.middle(ofRow: push.rows))
+        #expect(answers == 1)
+    }
+
+    /// The rows of the two tests above are 40 points high and 60 wide.
+    private static func middle(ofRow row: Int) -> CGPoint { CGPoint(x: 30, y: CGFloat(row) * 40 + 20) }
+    /// How bright a black row is while its answers wait, on white.
+    private static let dim: ClosedRange<CGFloat> = 0.2...0.9
 
     /// The hosts of a secret, one of them as long as a bucket's: its chip stays inside the dock, with the
     /// x that takes it out, and a short one is as wide as its host.
@@ -148,6 +181,44 @@ import Testing
         }
         #expect(await footer(form: 100) == CGRect(x: 0, y: 100, width: 400, height: 46))
         #expect(await footer(form: 1_200) == CGRect(x: 0, y: 254, width: 400, height: 46))
+    }
+
+    /// What New computer says of a try, as why it failed, stands between the form and the buttons, in view
+    /// however long the recipe is. With nothing to say it takes no room.
+    @Test func whatNewComputerSaysStaysInViewUnderALongRecipe() async {
+        func places(hosts: Int, says: Bool = true) async -> (said: CGRect, buttons: CGRect) {
+            var said = CGRect.zero, buttons = CGRect.zero
+            let names = (0..<hosts).map { "packages-\($0).example.com" }
+            let panel = HeightCap(cap: 570) {
+                PanelForm {
+                    VStack(spacing: 0) {
+                        RecipeSummaryList(rows: [RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: names)])
+                        // The name, the picker and the network.
+                        Color.gray.frame(height: 250)
+                    }
+                } said: {
+                    if says {
+                        Text("The name web is taken.")
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { said = $0 }
+                    }
+                } footer: {
+                    Color.blue.frame(height: 46)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { buttons = $0 }
+                }
+            }
+            let hosted = HostedView(VStack(spacing: 0) { panel; Spacer(minLength: 0) }, width: 400, height: 760)
+            await hosted.settle { buttons != .zero && (said != .zero || !says) }
+            hosted.close()
+            return (said, buttons)
+        }
+        for hosts in [5, 15, 64] {
+            let (said, buttons) = await places(hosts: hosts)
+            #expect(said.height > 0 && said.maxY <= buttons.minY && buttons.maxY <= 570, "\(hosts) hosts: \(said), \(buttons)")
+        }
+        let quiet = await places(hosts: 0, says: false), form = NSHostingView(rootView: RecipeSummaryList(rows: [
+            RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: []),
+        ]).frame(width: 400)).fittingSize.height + 250
+        #expect(abs(quiet.buttons.minY - form) <= 1, "\(quiet.buttons) under a form of \(form)")
     }
 
     /// The name and the mode were sent with the setup: neither can be changed while a recipe is built or

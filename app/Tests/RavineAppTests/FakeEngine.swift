@@ -212,6 +212,9 @@ final class FakeEngine: @unchecked Sendable {
     private var readsReleased = 0
     /// `follow` hands out nothing while set: the follower lags while calls go ahead.
     var holdFollow = false
+    /// The next `follow` says that its follower started again from the whole state, on a connection of its own
+    /// that it made again: no call of the client fails.
+    var resyncNext = false
     /// The client's mutating calls wait, once carried out, until `releaseActions()`: their
     /// answer has not come back yet. Closing the client wakes such a call, which then fails
     /// with `outcome_unknown`, as `ravine_client_close` does to a call already sent.
@@ -652,7 +655,8 @@ final class FakeEngine: @unchecked Sendable {
                 continue
             }
             let oldest = ring.first?.seq ?? (state.seq + 1)
-            if client.cursorHistory != state.history || (client.cursorSeq + 1 < oldest && client.cursorSeq < state.seq) {
+            if resyncNext || client.cursorHistory != state.history || (client.cursorSeq + 1 < oldest && client.cursorSeq < state.seq) {
+                resyncNext = false
                 client.cursorHistory = state.history
                 client.cursorSeq = state.seq
                 return .resync(at: FollowPosition(history: Wire.historyId(state.history), seq: state.seq))

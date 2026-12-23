@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Testing
 
 /// A SwiftUI view in a window far from every screen, so a test types in its fields and nothing
 /// shows.
@@ -53,15 +54,49 @@ final class HostedView {
         return element.responds(to: selector) ? element.perform(selector)?.takeUnretainedValue() : nil
     }
 
+    private func button(_ label: String) -> NSObject? {
+        elements.first {
+            Self.ask($0, "accessibilityRole") as? String == NSAccessibility.Role.button.rawValue
+                && (Self.ask($0, "accessibilityLabel") ?? Self.ask($0, "accessibilityTitle")) as? String == label
+        }
+    }
+
     /// Presses the button that reads `label`; false when there is none.
     func press(_ label: String) -> Bool {
         let press = Selector(("accessibilityPerformPress"))
-        guard let button = elements.first(where: {
-            Self.ask($0, "accessibilityRole") as? String == NSAccessibility.Role.button.rawValue
-                && (Self.ask($0, "accessibilityLabel") ?? Self.ask($0, "accessibilityTitle")) as? String == label
-        }), button.responds(to: press) else { return false }
+        guard let button = button(label), button.responds(to: press) else { return false }
         typealias Press = @convention(c) (NSObject, Selector) -> Bool
         return unsafeBitCast(button.method(for: press), to: Press.self)(button, press)
+    }
+
+    /// Clicks the mouse at `point` of the view, from its top left corner.
+    func click(_ point: CGPoint) throws {
+        // A window that is not ordered in takes no click. It is far from every screen: nothing shows.
+        if !window.isVisible { window.orderFrontRegardless() }
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try #require(NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: point.x, y: host.bounds.height - point.y), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)))
+        }
+    }
+
+    /// Where the middle of the button that reads `label` is, from the view's top left corner.
+    func middle(ofButton label: String) -> CGPoint? {
+        guard let button = button(label), button.responds(to: Selector(("accessibilityFrame"))),
+            let frame = button.value(forKey: "accessibilityFrame") as? NSRect
+        else { return nil }
+        let place = window.convertFromScreen(frame)
+        return CGPoint(x: place.midX, y: host.bounds.height - place.midY)
+    }
+
+    /// How bright `point` of the view is, from 0 to 1; nil while nothing is drawn.
+    func brightness(at point: CGPoint) -> CGFloat? {
+        host.layoutSubtreeIfNeeded()
+        guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
+        host.cacheDisplay(in: host.bounds, to: image)
+        let scale = CGFloat(image.pixelsHigh) / host.bounds.height
+        return image.colorAt(x: Int(point.x * scale), y: Int(point.y * scale))?.usingColorSpace(.sRGB)?.brightnessComponent
     }
 
     /// Whether some text of the view holds `words`.

@@ -292,16 +292,6 @@ struct BoundaryRuleRow: Equatable, Identifiable {
     }
 }
 
-extension AttachNeeds {
-    /// The same with the hosts a rule of the computer lets through whole counted as allowed.
-    init(secret: SecretRow, computer: ComputerRow, rules: [RuleRow]) {
-        self.init(
-            secretHosts: secret.hosts, mode: computer.networkMode,
-            allowed: BoundaryHostRow.rows(of: computer, rules: rules).filter(\.isAllowed).map(\.host),
-            readHosts: computer.readHosts)
-    }
-}
-
 extension RavineStore {
     /// Whether one of `steps` is under way, or waits for the one before it.
     func isUnderWay(anyOf steps: [UserAction]) -> Bool {

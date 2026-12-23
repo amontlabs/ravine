@@ -785,6 +785,17 @@ final class FleetHarness {
         #expect(h.fleet.lastSeenNs[devbox] == 2_000)
         try await waitUntil("it is written") { (try? h.registry.load())?.first?.lastSeenNs == 2_000 }
 
+        // Behind a connection the person's ssh settings share, it is found gone after a minute of silence and
+        // a last try to connect.
+        now.withLock { $0 = 51_000 }
+        try await live()
+        now.withLock { $0 = 52_000 }
+        h.fleet.macWillSleep()
+        now.withLock { $0 = 55_000 }
+        awake.withLock { $0 += 91 * second }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 52_000)
+
         // Something came from it after the Mac woke: it was there then.
         now.withLock { $0 = 60_000 }
         try await live()
@@ -1466,11 +1477,12 @@ final class FleetHarness {
     /// A computer started for the first time has no host key yet as its server says that it runs, and nothing
     /// tells when it has: its entry is asked for again a few times, and no longer than that.
     @Test func aComputerWithoutItsHostKeyYetIsSyncedAgain() async throws {
-        let calls = Mutex(0), pinned = Mutex(0)
+        let calls = Mutex(0), keyed = Mutex<Set<UInt64>>([])
         let h = try FleetHarness(
             hostSshSyncer: { _ in
                 calls.withLock { $0 += 1 }
-                return HostSshSyncResult(ok: true, computers: 1, pinned: pinned.withLock { $0 }, entries: 0)
+                let keyed = keyed.withLock { $0 }
+                return HostSshSyncResult(ok: true, computers: 2, pinned: keyed.count, entries: keyed.count, keyed: keyed)
             },
             syncAgainAfter: [.milliseconds(20), .milliseconds(30), .milliseconds(40)])
         func made() -> Int { calls.withLock { $0 } }
@@ -1495,11 +1507,23 @@ final class FleetHarness {
         // Starting and running, one after the other or at once, then the three.
         #expect((4...6).contains(running - stopped), "\(running - stopped)")
         // The next change begins again, and ends with the key.
-        pinned.withLock { $0 = 1 }
+        _ = keyed.withLock { $0.insert(c) }
         try await h.run(.createCheckpoint(computer: c), on: devbox, h.remote())
         try await h.run(.pause(computer: c), on: devbox, h.remote())
         let last = try await quiet()
         #expect((1...3).contains(last - running), "\(last - running)")
+
+        // Beside one nobody started, which has no key to give, a change of the first is one sync.
+        try await h.run(.setUpComputer(name: "try-1", networkMode: .limited), on: devbox, h.remote())
+        let made = try await quiet()
+        try await h.run(.resume(computer: c), on: devbox, h.remote())
+        let resumed = try await quiet()
+        #expect((1...2).contains(resumed - made), "\(resumed - made)")
+        // Its first start is looked after as the other's was.
+        let other = try #require(h.remote().currentState.computers.first { $0.name == "try-1" }?.id)
+        try await h.run(.start(computer: other), on: devbox, h.remote())
+        let both = try await quiet()
+        #expect((4...6).contains(both - resumed), "\(both - resumed)")
         await h.cleanUp()
     }
 

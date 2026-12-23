@@ -122,6 +122,80 @@ import Testing
         _ = try #require(h.localEngine.requestLink(id, url: start + String(repeating: "a", count: 3_072 - start.count)))
         try await h.settle(.local, h.localEngine, "the link")
         #expect(height() > without + 120 && height() < without + 300, "\(without) then \(height())")
+
+        // As many as the panel lists, each with a query: the computers and Quit stay under them.
+        for n in 0..<4 {
+            let start = "https://example.com/@?n=\(n)&q="
+            _ = try #require(h.localEngine.requestLink(id, url: start + String(repeating: "a", count: 3_072 - start.count)))
+        }
+        try await h.settle(.local, h.localEngine, "five links")
+        #expect(height() < without + 400, "\(without) then \(height())")
+        await h.cleanUp()
+    }
+
+    /// The computers of the panel change place as their programs ask for something: a click on the way to the
+    /// button of one lands on no other's, which waits until it stood still, as the answers of a link do.
+    @Test func aComputersButtonsTakeNoClickUntilTheyStoodStill() async throws {
+        let h = try FleetHarness(remotes: [:])
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.run(.setUpComputer(name: "web", networkMode: .limited), on: .local, h.localEngine)
+        let id = try #require(h.localEngine.currentState.computers.first?.id)
+        try await h.run(.start(computer: id), on: .local, h.localEngine)
+
+        // On a busy Mac the wait may pass before the click: the panel then opens again.
+        var tried = false
+        for _ in 0..<20 where !tried {
+            let opened = ContinuousClock.now
+            let deck = HostedView(MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState(), isShown: true), width: 340)
+            defer { deck.close() }
+            await deck.settle { deck.middle(ofButton: "Pause web") != nil }
+            let pause = try #require(deck.middle(ofButton: "Pause web"))
+            try deck.click(pause)
+            let underWay = !h.fleet.local.actions.underWay.isEmpty
+            tried = opened.duration(to: .now) < RowStanding.wait
+            if tried { #expect(!underWay, "a click before the row stood still") }
+            guard tried, !underWay else { continue }
+            try await h.eventually("a click pauses it") {
+                try? deck.click(pause)
+                return !h.fleet.local.actions.underWay.isEmpty
+            }
+        }
+        #expect(tried)
+        await h.cleanUp()
+    }
+
+    /// The question of a Stop stands among rows that move: its Stop is not pressed by a click meant for a row that
+    /// was there a moment ago.
+    @Test func theQuestionOfAStopTakesNoClickUntilItStoodStill() async throws {
+        let h = try FleetHarness(remotes: [:])
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.run(.setUpComputer(name: "web", networkMode: .limited), on: .local, h.localEngine)
+        let id = try #require(h.localEngine.currentState.computers.first?.id)
+        try await h.run(.start(computer: id), on: .local, h.localEngine)
+
+        // On a busy Mac the wait may pass before the click: it is then asked again.
+        var tried = false
+        for _ in 0..<20 where !tried {
+            let deck = HostedView(MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState(), isShown: true), width: 340)
+            defer { deck.close() }
+            await deck.settle { deck.middle(ofButton: "Stop web") != nil }
+            let asked = ContinuousClock.now
+            #expect(deck.press("Stop web"))
+            await deck.settle { deck.middle(ofButton: "Cancel") != nil }
+            let cancel = try #require(deck.middle(ofButton: "Cancel"))
+            try deck.click(cancel)
+            tried = asked.duration(to: .now) < RowStanding.wait
+            guard tried else { continue }
+            await deck.settle(for: 5)
+            #expect(deck.middle(ofButton: "Cancel") != nil, "a click before the question stood still")
+            try await h.eventually("a click answers it") {
+                try? deck.click(cancel)
+                return deck.middle(ofButton: "Cancel") == nil
+            }
+        }
+        #expect(tried)
         await h.cleanUp()
     }
 

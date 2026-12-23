@@ -267,8 +267,9 @@ public final class RavineStore {
     /// What was read so far of each record under way, or cut by a refusal or a lost connection: it is
     /// begun from the lines held now, so it goes once others are.
     @ObservationIgnored private var recordReadings: [ReadKey: RecordReading] = [:]
-    /// The connection each record was last read on.
-    @ObservationIgnored private var recordReadOn: [ReadKey: UInt64] = [:]
+    /// The `epoch` each record was last read in. The engine may have started again since the one before, also
+    /// where the connection stayed: its follower connects again by itself.
+    @ObservationIgnored private var recordReadIn: [ReadKey: UInt64] = [:]
     /// The last number given in `recordVersionByComputer`. It only goes up.
     @ObservationIgnored private var lastRecordVersion: UInt64 = 0
     /// The last `ReadNumber` given. It only goes up, for the life of the store.
@@ -769,7 +770,7 @@ public final class RavineStore {
         drop(&checkpointsByComputer, where: absent)
         drop(&recordsByComputer) { !recordsKept.contains($0) }
         recordReadings = recordReadings.filter { $0.key.computer.map(recordsKept.contains) ?? true }
-        recordReadOn = recordReadOn.filter { $0.key.computer.map(recordsKept.contains) ?? true }
+        recordReadIn = recordReadIn.filter { $0.key.computer.map(recordsKept.contains) ?? true }
         keep(&recordVersionByComputer, recordsKept)
         drop(&recordVerifyByComputer, where: absent); drop(&recordHeadByComputer, where: absent)
         drop(&opinionsByComputer, where: absent); drop(&hostsByComputer, where: absent); drop(&sshInfoByComputer, where: absent)
@@ -833,7 +834,7 @@ public final class RavineStore {
         completedOpsInHistory = CompletedOps(); importsByComputer = [:]
         observedComputerNames = [:]; historyComputerNames = [:]; historyEntries = []
         historyGeneration += 1; liveEvents = []; liveEventsSkippedTo = nil; historyLacksEvents = false
-        recordItemsByComputer = [:]; engineRecordItems = []; recordReadings = [:]; recordReadOn = [:]
+        recordItemsByComputer = [:]; engineRecordItems = []; recordReadings = [:]; recordReadIn = [:]
         scopeByComputer = [:]; lensByComputer = [:]; historyFilter = nil; historyComputers = []
         activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
     }
@@ -1020,7 +1021,7 @@ public final class RavineStore {
         // `refusal` found both rows; without them only the attach is sent, for the engine to refuse.
         guard let row = projection.computer(computer), let secretRow = projection.secrets.first(where: { $0.id == secret })
         else { return submitInOrder([attach], history: shownIn) }
-        let needs = AttachNeeds(secret: secretRow, computer: row)
+        let needs = AttachNeeds(secret: secretRow, computer: row, rules: projection.rules)
         return submitInOrder(
             needs.steps(secret: secret, computer: computer, envVar: envVar, allow: allow, read: read), history: shownIn)
     }
@@ -1793,7 +1794,8 @@ public final class RavineStore {
         let key: ReadKey = computer.map { .records($0) } ?? .engineRecord
         let slot = recordSlot(computer)
         let client = c.client, calls = c.calls
-        let sameEngine = recordReadOn[key] == c.id
+        var readIn = epoch
+        let sameEngine = recordReadIn[key] == readIn
         var reading: RecordReading
         if let cut = recordReadings[key], cut.full == full {
             reading = cut
@@ -1805,6 +1807,10 @@ public final class RavineStore {
         recordReadings[key] = nil
         spawn {
             while !reading.isWhole {
+                if self.epoch != readIn {
+                    readIn = self.epoch
+                    reading.goOn(sameEngine: false)
+                }
                 let sofar = reading
                 let answer = await calls.submit(.read) { () throws(RavineError) -> RecordReading in
                     var next = sofar
@@ -1815,9 +1821,12 @@ public final class RavineStore {
                 case .success(let next):
                     // Dropped meanwhile: nobody waits for the rest.
                     guard slot.get()?.reading?.current == n else { return }
+                    // The engine may have started again as it was read: it is asked again, after a look at the
+                    // last line of the pieces before it.
+                    guard self.epoch == readIn else { continue }
                     reading = next
                     self.recordReadings[key] = next
-                    self.recordReadOn[key] = c.id
+                    self.recordReadIn[key] = readIn
                 case .failure(let error):
                     self.recordFailed(computer, key, n, c, slot, error)
                     return

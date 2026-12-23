@@ -982,9 +982,11 @@ public final class FleetStore {
     /// runs: until then the server has no entry to give of it, and no change tells that it has one. Nor does
     /// a change come after a sync that did not reach the server.
     private func syncSshLater(_ hostName: String, after result: HostSshSyncResult) {
-        guard result.ok ? result.pinned < result.computers : result.error == "unreachable",
-              canAct(on: .remote(hostName)),
-              remoteStores[hostName]?.projection?.computers.contains(where: { $0.state == .starting || $0.state == .running }) == true
+        guard result.ok || result.error == "unreachable", canAct(on: .remote(hostName)),
+              // One that does not run makes no key, however often its server is asked.
+              remoteStores[hostName]?.projection?.computers.contains(where: {
+                  ($0.state == .starting || $0.state == .running) && !(result.ok && result.keyed.contains($0.id))
+              }) == true
         else { return }
         let made = syncsAgain[hostName]?.made ?? 0
         guard made < syncAgainAfter.count else { return }
@@ -1754,9 +1756,10 @@ public final class FleetStore {
         }
     }
 
-    /// How long awake a connection whose server is gone can stay open: `ssh` asks every 15 s and gives up
-    /// after three answers missed (`engine/src/io/remote.zig`). One open for longer was answered since.
-    private static let silenceMaxNs: UInt64 = 75_000_000_000
+    /// How long awake a connection whose server is gone can stay open. The engine's client asks for a sign of
+    /// life after 30 s of silence, waits 30 s for one, then tries to connect once more, 30 s at most
+    /// (`Follower` in `engine/src/client/client.zig`). One open for longer was answered since.
+    private static let silenceMaxNs: UInt64 = 100_000_000_000
 
     private func mayBeGoneSince(_ slept: Slept) -> Bool { awakeNs() - slept.awakeNs < Self.silenceMaxNs }
 

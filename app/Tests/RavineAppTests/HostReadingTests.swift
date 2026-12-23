@@ -132,7 +132,7 @@ import Testing
         let p = try #require(s.h.store.projection)
         let row = try #require(p.computer(s.computer))
         let secret = try #require(p.secrets.first { $0.id == s.secret })
-        return AttachNeeds(secret: secret, computer: row)
+        return AttachNeeds(secret: secret, computer: row, rules: p.rules)
             .steps(secret: s.secret, computer: s.computer, envVar: "STRIPE_KEY", allow: allow, read: read)
     }
 
@@ -245,7 +245,7 @@ import Testing
         let s = try await setup(mode: .closed)
         let h = s.h
         let p = try #require(h.store.projection)
-        let needs = AttachNeeds(secret: try #require(p.secrets.first), computer: try #require(p.computer(s.computer)))
+        let needs = AttachNeeds(secret: try #require(p.secrets.first), computer: try #require(p.computer(s.computer)), rules: p.rules)
         #expect(needs.closed && needs.allow.isEmpty)
         h.engine.autoFinish = true
         let id = h.store.submitInOrder(

@@ -129,9 +129,21 @@ import Testing
     @MainActor
     @Test func aYesThatLetNothingGoIsNotCalledUsed() {
         #expect(Self.shown(Self.line("yes_spent", ["line": 1], outside: "boundary")) == "Your yes was used by the request it allows")
-        for how in ["you", "rule", "older"] {
-            #expect(Self.shown(Self.line("yes_spent", ["line": 1, "how": how], outside: "boundary")).hasPrefix("Your yes was not used: "), "\(how)")
+        for (how, why) in [
+            "withdrawn": "it was taken back",
+            "rule": "your rules or network settings decide the request now",
+            "older": "an earlier Ravine kept it, and the request will ask again",
+        ] {
+            #expect(Self.shown(Self.line("yes_spent", ["line": 1, "how": how], outside: "boundary")) == "Your yes was not used: \(why)")
         }
+    }
+
+    /// The computer set to Closed, or its host put on the list, ends or lets go a held request with no rule.
+    @MainActor
+    @Test func aHeldRequestDecidedWithNoRuleIsNotSaidToHaveOne() {
+        func shown(_ how: String) -> String { Self.shown(Self.line("hold_ended", ["how": how], outside: "boundary")) }
+        #expect(shown("rule") == "A held request ended: your rules or network settings deny it now")
+        #expect(shown("allowed-by-rule") == "A held request went on: your rules or network settings allow it now")
     }
 
     /// The log a kernel found at its start and wrote in place says nothing of missing changes.
