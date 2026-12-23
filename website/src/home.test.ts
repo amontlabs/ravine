@@ -811,6 +811,52 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  it('leaves the keys to the page when Home comes back with the film out of sight', () => {
+    // As browsers do, it reports once for a target it is newly given, and then only what changes.
+    let visible = true;
+    const watching = new Map<Element, boolean | null>();
+    let report: IntersectionObserverCallback = () => {};
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) { report = callback; }
+      observe(target: Element) { if (!watching.has(target)) watching.set(target, null); }
+      unobserve(target: Element) { watching.delete(target); }
+      disconnect() { watching.clear(); }
+    });
+    const rendered = () => {
+      for (const [target, told] of watching) {
+        if (told === visible) continue;
+        watching.set(target, visible);
+        report([{ target, isIntersecting: visible } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+      }
+    };
+    const { controller, playSpy } = setup();
+    const space = () => {
+      const event = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+      document.body.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    rendered();
+    controller.play();
+    controller.pause();
+    visible = false;
+    rendered();
+    playSpy.mockClear();
+    expect(space()).toBe(false);
+
+    controller.suspend();
+    rendered();
+    controller.resume();
+    rendered();
+    expect(space()).toBe(false);
+    expect(playSpy).not.toHaveBeenCalled();
+
+    // Back in sight, the keys are the film's again.
+    visible = true;
+    rendered();
+    expect(space()).toBe(true);
+    controller.destroy();
+  });
+
   it('preserves a seek position across play() while audio metadata has not loaded yet', () => {
     const { controller, audio } = setup();
     const sub = document.querySelector<HTMLElement>('[data-stage-subtitle]')!;

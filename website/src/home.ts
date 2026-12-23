@@ -1823,6 +1823,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (destroyed) return;
       suspended = false;
       inView = true;
+      // An observer reports changes only: a stage as far out of sight as it was before would never be heard of.
+      // Watched anew, it is always reported once.
+      intersectionObserver?.unobserve(stage);
+      intersectionObserver?.observe(stage);
       invalidateRects();
       engine.setTheme(activeTheme());
       updateScale();
