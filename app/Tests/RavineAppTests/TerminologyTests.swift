@@ -23,6 +23,7 @@ import Testing
         texts += UserText.all
         texts += UserAction.Kind.allCases.flatMap { [$0.title, $0.progressText] + [$0.consequence].compactMap { $0 } }
         texts += [ActionEnd.unknown, .refused(.failed(.handleClosed, message: "")), .failed(.driverFailed)].compactMap(\.text)
+        texts += UserAction.Kind.allCases.compactMap { $0.words(ofFailure: .tableFull) }
         for kind in EpistemicKind.allCases {
             let spec = EpistemicVisualSpec.of(kind)
             texts += [spec.accessibilityPrefix, spec.badgeText].compactMap { $0 }

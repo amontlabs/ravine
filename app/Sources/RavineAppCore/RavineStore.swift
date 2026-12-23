@@ -1274,7 +1274,7 @@ public final class RavineStore {
             let notSent = error.code == .handleClosed || error.code == .historyChanged
             toasts.push(notSent ? .warning : .error, host.placed(ended.text ?? error.userMessage))
         case .failed(let code):
-            let fallback = host.placed(ended.end.text ?? UserText.operationFailed(code))
+            let fallback = host.placed(ended.kind.words(ofFailure: code) ?? UserText.operationFailed(code))
             if let began = setupBegan, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {
                 // The engine says there why it has no Linux image, before the setup fails for it. What
                 // an earlier setup left there says nothing of this one.
@@ -2358,5 +2358,22 @@ extension RavineStore: EngineSessionDelegate {
 
     func sessionDisconnected(_ error: RavineError?) {
         markDisconnected(error)
+    }
+}
+
+extension UserAction.Kind {
+    /// What `code` means where this action's operation failed with it, and the code's own words are not
+    /// true of it. A call refused with the same code has other words (`words(for:)`): there `tableFull`
+    /// says that too many actions are under way.
+    public func words(ofFailure code: RavineErrorCode) -> String? {
+        // The most of each is `deltas_max` and `bases_max` in `engine/src/helper/storage/chain.zig`. No
+        // action removes a checkpoint. A restore takes one first, so it may be at either limit.
+        switch (self, code) {
+        case (.createCheckpoint, .tableFull):
+            "This computer holds 256 checkpoints, the most Ravine keeps of one. Fork a checkpoint to go on in a new computer."
+        case (.restoreCheckpoint, .tableFull):
+            "Ravine keeps at most 256 checkpoints and 128 restores of a computer, and this one is at that limit. Fork the checkpoint to go back to it in a new computer."
+        default: nil
+        }
     }
 }

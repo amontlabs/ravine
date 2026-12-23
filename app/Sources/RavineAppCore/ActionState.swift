@@ -170,6 +170,7 @@ public struct ActionEnded: Equatable, Sendable, Identifiable {
     /// What the person reads of the end: nil for `done`.
     public var text: String? {
         if case .refused(let error) = end, let code = error.code, let own = kind.words(for: code) { return own }
+        if case .failed(let code) = end, let own = kind.words(ofFailure: code) { return own }
         return end.text
     }
 }

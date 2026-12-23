@@ -323,6 +323,31 @@ final class Harness {
         await h.stop()
     }
 
+    /// No action removes a checkpoint: a computer that holds as many as Ravine keeps is told the way
+    /// on, a fork, and never to remove one. The same code of a call refused keeps the engine's words.
+    @Test func aCheckpointOrARestorePastTheMostSaysToForkAndNotToRemoveOne() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        let checkpoint = try await checkpoint(h, c)
+        h.engine.autoFinish = true
+        h.engine.locked { h.engine.autoOutcome = .failed(.tableFull) }
+        for (action, words) in [
+            (UserAction.createCheckpoint(computer: c), "This computer holds 256 checkpoints, the most Ravine keeps of one. Fork a checkpoint to go on in a new computer."),
+            (.restoreCheckpoint(computer: c, checkpoint: checkpoint), "Ravine keeps at most 256 checkpoints and 128 restores of a computer, and this one is at that limit. Fork the checkpoint to go back to it in a new computer."),
+        ] {
+            let before = h.store.toasts.items.count
+            await h.store.submitAnswered(action)
+            try await h.eventually("the failure is said") { h.store.toasts.items.count > before }
+            #expect(h.store.toasts.items.last?.message == words)
+            #expect(h.store.actions.lastEnd(action.key)?.text == words)
+        }
+        #expect(UserAction.Kind.createCheckpoint.words(for: .tableFull) == nil)
+        #expect(UserAction.Kind.allCases.filter { $0.words(ofFailure: .tableFull) != nil } == [.createCheckpoint, .restoreCheckpoint])
+        #expect(UserAction.Kind.allCases.allSatisfy { $0.words(ofFailure: .driverFailed) == nil })
+        await h.stop()
+    }
+
     /// When setting up a computer fails with `driverFailed` because base-image acquisition wrote
     /// an offline diagnostic to `<data>/base/status.json`, the toast surfaces that plain-English
     /// reason instead of the generic driver error.
