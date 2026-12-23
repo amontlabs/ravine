@@ -95,16 +95,44 @@ const s_last_event = 80;
 const s_body_size = 88;
 
 /// The format `state` is written in: the newest while a computer is paused for its disk, while the close
-/// of a port makes room for a link (`ClosingPort.then`), or while a pre-granted listener has no port
-/// because a sign-in waits for it, which a build of an older format takes for damage. Once no computer is
-/// paused so, a save leaves out of the ring's past events why one was. The record has their lines by then, written
-/// before the input after them was taken, and no client is given the events without what they said
-/// (`events.Ring.clients_from`).
+/// of a port makes room for a link (`ClosingPort.then`), while a pre-granted listener has no port
+/// because a sign-in waits for it, or while any host in the state names `_`, which a build of an older
+/// format refuses or takes for damage. Once no computer is paused so, a save leaves out of the ring's
+/// past events why one was. The record has their lines by then, written before the input after them was
+/// taken, and no client is given the events without what they said (`events.Ring.clients_from`).
 pub fn formatOf(state: *const State) u16 {
     for (state.computers.constSlice()) |*c| if (c.pause_cause != null) return state_format_version;
     for (state.operations.constSlice()) |*op| if (linkAfter(op) != null) return state_format_version;
     for (state.listeners.constSlice()) |*l| if (leftToASignIn(state, l)) return state_format_version;
+    if (stateNamesUnderscore(state)) return state_format_version;
     return state_format_uncaused;
+}
+
+/// Whether `state` holds any host with `_` that a build before slot format 9 refuses.
+fn stateNamesUnderscore(state: *const State) bool {
+    for (state.computers.constSlice()) |*c| {
+        for (c.hosts.constSlice()) |*h| if (!input.olderTakesHost(h.slice())) return true;
+        for (c.read_hosts.constSlice()) |*h| if (!input.olderTakesHost(h.slice())) return true;
+    }
+    for (state.rules.constSlice()) |*r| if (!input.olderTakesHost(r.rule.host.slice())) return true;
+    for (state.secrets.constSlice()) |*s| {
+        for (s.hosts.constSlice()) |*h| if (!input.olderTakesHost(h.slice())) return true;
+    }
+    for (state.extension_staging.constSlice()) |*st| {
+        for (st.items.constSlice()) |*item| switch (item.*) {
+            .host, .read_host => |*h| if (!input.olderTakesHost(h.slice())) return true,
+            .rule => |*r| if (!input.olderTakesHost(r.host.slice())) return true,
+        };
+    }
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .allow_host, .revoke_host, .read_host, .unread_host => |*w| if (!input.olderTakesHost(w.change.host.slice())) return true,
+        .change_rules => |*w| switch (w.change.edit) {
+            .add => |*r| if (!input.olderTakesHost(r.host.slice())) return true,
+            .remove, .ask_unlisted => {},
+        },
+        .setup, .fork, .control, .restore, .set_mode, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+    };
+    return false;
 }
 
 /// Encodes `state` in the format it needs (`formatOf`).
@@ -1353,4 +1381,36 @@ test "v11 state and v8 projection with legacy 49152 forward host_port migrate an
     back.ports.items[0].guest_port = 0;
     back.ports.items[0].kind = .preview;
     try testing.expectError(error.HostPortOutOfRange, invariants.checkState(back));
+}
+
+test "a saved state naming a host with an underscore is written in the newest format" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    st.init(ids.make(ids.HistoryId, 77));
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(state_format_uncaused, formatOf(st));
+
+    const host = try api.Host.init("my_app.example.com");
+    try st.rules.append(.{
+        .computer = ids.make(ids.ComputerId, 1),
+        .rule = .{
+            .id = try api.RuleId.init("r1"),
+            .action = .allow,
+            .host = host,
+            .method = .{},
+            .path = .{},
+            .reason = .{},
+        },
+    });
+    try testing.expectEqual(state_format_version, formatOf(st));
+    const bytes = try encodeState(st, 1, buf);
+    try testing.expectEqual(state_format_version, std.mem.readInt(u16, bytes[s_format..][0..2], .little));
+    st.rules.len = 0;
+    try testing.expectEqual(state_format_uncaused, formatOf(st));
+
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(host);
+    try st.secrets.append(.{ .id = ids.make(ids.SecretId, 1), .name = try api.SecretName.init("s"), .hosts = hosts });
+    try testing.expectEqual(state_format_version, formatOf(st));
 }

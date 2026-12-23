@@ -520,7 +520,14 @@ test "the build before never plays again what a newer rule decided: it refuses t
                 try c.send(.register, "");
                 try c.call(.{ .links = .{ .deny = .{ .link = rt.state().links.items[0].id } } });
             },
-            .whole_time, .ruled, .unused_yes, .held_past_a_rule, .underscore => {},
+            // A host with `_` keeps the saved state in the newest format until it is revoked.
+            .underscore => {
+                try testing.expect(!try buildBeforeOpens(&sim));
+                c.* = .{ .rt = rt };
+                try c.send(.register, "");
+                try c.call(.{ .network = .{ .revoke_host = .{ .computer = id, .host = try api.Host.init("my_app.example.com") } } });
+            },
+            .whole_time, .ruled, .unused_yes, .held_past_a_rule => {},
         }
         try testing.expect(try buildBeforeOpens(&sim));
     }
