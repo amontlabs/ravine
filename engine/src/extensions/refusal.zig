@@ -361,7 +361,10 @@ fn sayManifest(r: *Refused, err: manifest.Error) void {
         error.WrongType => r.say("this has to be {s}", .{jsonType(r.field())}),
         error.BadVersion => r.say("\"v\" has to be {d}, the only version of a manifest this Ravine reads", .{manifest.version}),
         error.UnsupportedKind => r.say("\"kind\" has to be \"declarative\": this Ravine imports no other kind of extension", .{}),
-        error.BadId => r.say("this has to be 1 to {d} small letters, digits and dashes, with no dash at either end", .{l.id_bytes}),
+        error.BadId => r.say("this has to be 1 to {d} small letters, digits and dashes, with no dash at either end{s}", .{
+            l.id_bytes,
+            if (std.mem.startsWith(u8, r.field(), "rules[")) ", and can't begin with " ++ manifest.ask_rule_prefix ++ ", which Ravine keeps for the rules your answers add" else "",
+        }),
         error.BadText => r.say("this text is empty, is longer than {d} bytes, or holds a character that can't be seen{s}", .{
             textMost(r.field()),
             if (std.mem.eql(u8, lastName(r.field()).name, "ask")) ", a double quote or a backslash" else "",
