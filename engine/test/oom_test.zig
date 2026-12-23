@@ -46,58 +46,9 @@ const core = engine.core;
 const sys = io.sys;
 const json = io.json;
 const SimSys = io.sim_sys.SimSys;
+const Failing = support.Failing;
 const Vault = loop.secret_vault.Vault;
 const testing = std.testing;
-
-/// An allocator whose request `fail_at` for a new block fails: that one alone, or with `on` it and
-/// every one after it. Alone, code that takes a failed allocation for "nothing there" succeeds,
-/// and shows; with the rest failing too, the next allocation hides it. A block that cannot grow in
-/// place is moved to a new one, so what grows is never made to fail.
-const Failing = struct {
-    child: std.mem.Allocator,
-    on: bool,
-    count: usize = 0,
-    fail_at: usize = never,
-    failed: bool = false,
-    live: usize = 0,
-
-    const never = std.math.maxInt(usize);
-
-    fn allocator(f: *Failing) std.mem.Allocator {
-        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn of(ctx: *anyopaque) *Failing {
-        return @ptrCast(@alignCast(ctx));
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const f = of(ctx);
-        const i = f.count;
-        f.count += 1;
-        if (i == f.fail_at or (f.on and f.fail_at != never and i > f.fail_at)) {
-            f.failed = true;
-            return null;
-        }
-        const r = f.child.rawAlloc(len, alignment, ra) orelse return null;
-        f.live += 1;
-        return r;
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        return of(ctx).child.rawResize(memory, alignment, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        return of(ctx).child.rawRemap(memory, alignment, new_len, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const f = of(ctx);
-        f.child.rawFree(memory, alignment, ra);
-        f.live -= 1;
-    }
-};
 
 /// Runs `step(gpa, extra...)` once for every allocation it makes, that one failing with every one
 /// after it, then alone.
