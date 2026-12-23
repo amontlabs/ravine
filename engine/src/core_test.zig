@@ -4333,6 +4333,31 @@ test "a held call to a service is answered Allow once or Deny: Allow & add and A
     try h.follow();
 }
 
+test "a held connection to a host no rule can name is answered Allow once or Deny" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    try h.run(.{ .observation = .{ .held = .{
+        .computer = m.base,
+        .helper_gen = genOf(&h, m.base),
+        .fingerprint = @splat(3),
+        .host = try api.Host.init("my_app.example.com"),
+        .port = 443,
+        .method = .{},
+        .path = .{},
+        .body_sha256 = null,
+        .rule_version = h.state.computers.items[state_index(&h, m.base)].policy_epoch,
+    } } });
+    try testing.expectEqualStrings("my_app.example.com", (lineAt(&h, m.base, 3) orelse return error.TestUnexpectedResult).host.slice());
+    const rules = h.state.rules.len;
+    try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next, m.base, 3, .allow_and_add));
+    try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next + 1, m.base, 3, .always_deny));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 2, m.base, 3, .allow_once));
+    try testing.expectEqual(rules, h.state.rules.len);
+    try h.follow();
+}
+
 test "a rule names a host or a service, never both; a field is a service rule's, and a tool never is" {
     var h = try Harness.init();
     defer h.deinit();

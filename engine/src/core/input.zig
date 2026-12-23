@@ -393,9 +393,9 @@ fn check(body: *const Body, comptime from_log: bool) ValidationError!void {
                 // A held call to a service names its port and no host; any other names a host.
                 if (h.service != 0) {
                     if ((try text(&h.host)).len != 0 or h.port != 0) return error.InvalidInput;
-                } else if (!validHost(try text(&h.host))) return error.InvalidHost;
-                if (!validMethod(try text(&h.method), true)) return error.InvalidInput;
-                if (!validRuleText(try text(&h.path))) return error.InvalidInput;
+                } else if (!validHeldHost(try text(&h.host))) return error.InvalidHost;
+                if (!validHeldMethod(try text(&h.method))) return error.InvalidInput;
+                if (!validShownText(try text(&h.path))) return error.InvalidInput;
                 const rule = try text(&h.rule);
                 if (rule.len > 0 and !validRuleId(rule)) return error.InvalidInput;
                 if (!validRuleText(try text(&h.tool))) return error.InvalidInput;
@@ -644,6 +644,32 @@ pub fn validRulePath(path: []const u8) bool {
         } else true;
         if (only_dots and (dots == 1 or dots == 2)) return false;
     }
+    return true;
+}
+
+/// The host of a held request as the boundary reads one: any name a program can connect to, in
+/// lowercase, `my_app.example.com` among them. No rule may name every one of them (`validHost`).
+pub fn validHeldHost(host: []const u8) bool {
+    if (host.len == 0 or host.len > api.Host.capacity) return false;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63) return false;
+        for (label) |c| if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-' or c == '_')) return false;
+    }
+    return true;
+}
+
+/// The method of a held request, as the program sent it: an HTTP token of any case, which a rule's
+/// is not; empty for a connection.
+pub fn validHeldMethod(m: []const u8) bool {
+    for (m) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
+    return true;
+}
+
+/// Text an ask only shows: UTF-8 with no control byte.
+pub fn validShownText(t: []const u8) bool {
+    if (!validUtf8(t)) return false;
+    for (t) |c| if (c < 0x20 or c == 0x7f) return false;
     return true;
 }
 
@@ -1119,6 +1145,45 @@ test "a rule is added only with a path a request can have, and one an older buil
         }
         const logged: Body = .{ .request = .{ .origin = .host, .history = history, .session = @fromBackingInt(1), .number = 1, .content_hash = @splat(0), .call = .{ .network_add_rule = .{ .computer = @fromBackingInt(1), .rule = rule } } } };
         _ = try fromLog(&logged);
+    }
+}
+
+test "every request the boundary can hold reaches the core: a host no rule can name, a method of any case, a path with a quote or a back slash" {
+    const Case = struct { host: []const u8 = "api.example.com", method: []const u8 = "GET", path: []const u8 = "/v1/x", taken: bool = true };
+    for ([_]Case{
+        .{},
+        .{ .method = "patch" },
+        .{ .method = "M-SEARCH" },
+        .{ .path = "/search?q=\"a\"" },
+        .{ .path = "/a\\b" },
+        .{ .host = "my_app.example.com", .method = "", .path = "" },
+        .{ .host = "_dmarc.example.com", .method = "", .path = "" },
+        .{ .host = "a-.example.com", .method = "", .path = "" },
+        .{ .host = "", .taken = false },
+        .{ .host = "a..example.com", .taken = false },
+        .{ .host = "exa mple.com", .taken = false },
+        .{ .host = "Example.com", .taken = false },
+        .{ .method = "GE T", .taken = false },
+        .{ .method = "GET\r\n", .taken = false },
+        .{ .path = "/a\x1b[2J", .taken = false },
+        .{ .path = "/a\xff", .taken = false },
+    }) |k| {
+        const raw: Raw = .{ .observation = .{ .held = .{
+            .computer = @fromBackingInt(1),
+            .helper_gen = 1,
+            .fingerprint = @splat(7),
+            .host = try api.Host.init(k.host),
+            .port = 443,
+            .method = try api.RuleMethod.init(k.method),
+            .path = try api.RulePath.init(k.path),
+            .body_sha256 = null,
+            .rule_version = 1,
+        } } };
+        const taken = if (validate(&raw)) |_| true else |_| false;
+        std.testing.expectEqual(k.taken, taken) catch |err| {
+            std.debug.print("host {s}, method {s}, path {s}\n", .{ k.host, k.method, k.path });
+            return err;
+        };
     }
 }
 
