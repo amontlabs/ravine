@@ -1789,7 +1789,7 @@ public final class FleetStore {
             guard reachability(of: host).isLive, let p = store(for: host)?.projection else { return [] }
             let held = p.askLines.filter { $0.status == .held }
             guard !held.isEmpty else { return [] }
-            let names = Dictionary(uniqueKeysWithValues: p.computers.map { ($0.id, $0.name) })
+            let names = Dictionary(p.computers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
             return held.map { line in
                 FleetAsk(host: host, computerName: names[line.computer] ?? "#\(line.computer)", line: line)
             }

@@ -1378,7 +1378,7 @@ public final class RavineStore {
 
     private func updateFleetSummary() {
         guard let projection else { return }
-        let rows = Dictionary(uniqueKeysWithValues: projection.computers.map { ($0.id, $0) })
+        let rows = Dictionary(projection.computers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let waiting = projection.links.reduce(into: [UInt64: Int]()) { $0[$1.computer, default: 0] += 1 }
         let computers = peerTabOrder.compactMap { id -> FleetComputerSummary? in
             guard let row = rows[id] else { return nil }
