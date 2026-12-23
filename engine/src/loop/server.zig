@@ -9228,6 +9228,31 @@ test "opinions whose last line was cut short read up to it, page by page, and th
     }
 }
 
+test "an export tells a connection refused as refused, and counts none among the hosts reached" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=1;host=\"evil.example\";address=\"203.0.113.9:443\";way=\"refused\";why=\"denied-by-rule\";denied=true");
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=2;host=\"\";address=\"192.168.1.10:22\";way=\"refused\";why=\"destination-is-a-private-address\";denied=true");
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=3;host=\"pypi.org\";address=\"198.51.100.4:443\";way=\"ended\";bytes_out=7;bytes_in=8");
+    try a.checkpoint();
+    for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
+        const text = switch (try a.e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(1) }, .format = format, .include_record = false, .include_diffs = false, .dest_path = null } } }, api.version)) {
+            .chunks => |ch| ch.bytes,
+            .reply, .snapshot => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(text);
+        for ([_][]const u8{ "evil.example", "denied-by-rule", "192.168.1.10:22", "destination-is-a-private-address" }) |said| {
+            try std.testing.expectEqual(1, std.mem.count(u8, text, said));
+        }
+        const hosts = if (format == .jsonl)
+            "\"hosts\":[{\"host\":\"pypi.org\",\"bytes_out\":7,\"bytes_in\":8}]"
+        else
+            "| --- | --- | --- |\n| `pypi.org` | 7 | 8 |\n\n";
+        try std.testing.expect(std.mem.indexOf(u8, text, hosts) != null);
+    }
+}
+
 test "the check of a stored line finds what reading it whole finds, on lines of every shape, with a secret's value anywhere" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
@@ -9316,4 +9341,74 @@ test "the check of a stored line finds what reading it whole finds, on lines of 
         }
     }
     for (std.enums.values(Engine.LineVerdict)) |v| try std.testing.expect(found.get(v) > 1000);
+}
+
+/// An engine on a simulated machine with one computer, whose record a test writes lines into.
+const RecordOfOne = struct {
+    sim: io.sim_sys.SimSys,
+    ops: sys.Sys,
+    e: *Engine,
+    h: HostCalls,
+    scope: *recorder.Scope,
+
+    const id: api.ComputerId = @fromBackingInt(1);
+
+    fn open(a: *RecordOfOne) !void {
+        const gpa = std.testing.allocator;
+        a.sim = .init(gpa, .{});
+        errdefer a.sim.deinit();
+        a.ops = a.sim.ops();
+        a.e = try gpa.create(Engine);
+        errdefer gpa.destroy(a.e);
+        a.h = try openForReads(a.e, gpa, &a.ops);
+        a.e.opts.driver.supports_diff = true;
+        try a.h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        a.scope = try a.e.rt.recording.scopeFor(1);
+    }
+
+    fn close(a: *RecordOfOne) void {
+        a.e.dropIndexes();
+        a.e.rt.close(.crash);
+        std.testing.allocator.destroy(a.e.reply);
+        std.testing.allocator.destroy(a.e);
+        a.sim.deinit();
+    }
+
+    fn line(a: *RecordOfOne, kind: []const u8, source: recorder.Source, text: []const u8) !void {
+        try a.scope.append(1_800_000_000_000_000_000, kind, source, RawFields{ .text = text });
+    }
+
+    fn checkpoint(a: *RecordOfOne) !void {
+        try a.h.run(.{ .checkpoints = .{ .create = .{ .computer = id, .label = null } } });
+    }
+
+    fn hosts(a: *RecordOfOne) !*const api.HostLists {
+        try expectReply(try a.e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = id } } }, api.version));
+        return &a.e.reply.read.network_list_hosts;
+    }
+
+    /// Past the check of the numbers the engine gave: a test's own lines name others.
+    fn diff(a: *RecordOfOne, from: u64, to: u64, after: ?u32) !*const api.ReadReply {
+        try expectReply(try a.e.checkpointDiff(&.{ .computer = id, .from = @fromBackingInt(from), .to = @fromBackingInt(to), .after = after }));
+        return &a.e.reply.read;
+    }
+
+    /// The line a start writes in place of lines a record lost (`recorder.Scope.mend`).
+    const mended = "missing=412;first_line=9;cause=\"not_on_disk\";named={\"seq\":420,\"hash\":\"00\"};kept=\"000001.lost-9\"";
+};
+
+fn holdsHost(list: []const api.Host, name: []const u8) bool {
+    for (list) |*host| if (std.mem.eql(u8, host.slice(), name)) return true;
+    return false;
+}
+
+test "a connection refused before it named a host is no host of the list" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=1;host=\"\";address=\"203.0.113.7:123\";way=\"refused\";why=\"udp-refused\";denied=true");
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=2;host=\"\";address=\"203.0.113.7:443\";way=\"passed\"");
+    const lists = try a.hosts();
+    try std.testing.expectEqual(@as(usize, 0), lists.denied.len);
+    try std.testing.expectEqual(@as(usize, 0), lists.seen.len);
 }
