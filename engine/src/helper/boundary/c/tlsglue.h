@@ -1,6 +1,6 @@
 // The TLS the boundary needs from a library, and nothing else: a server side that presents a
-// certificate made elsewhere, a client side that checks the host against one file of roots, and
-// what went wrong when a handshake fails. One implementation, tlsglue.c, compiles against
+// certificate made elsewhere, a client side that checks the host against one file of roots and, where
+// asked, a root the system names, and what went wrong when a handshake fails. One implementation, tlsglue.c, compiles against
 // OpenSSL 3 and 4, BoringSSL and LibreSSL.
 #ifndef RAVINE_TLSGLUE_H
 #define RAVINE_TLSGLUE_H
@@ -31,12 +31,21 @@ const char *stls_library(void);
 const char *stls_settings(void);
 
 // A context for the side that faces the computer (server = 1) or the host (server = 0).
-// `roots_pem` is the one file of authorities the client side trusts; nothing else is loaded.
+// `roots_pem` is the one file of authorities the client side loads; `stls_ctx_set_root_finder` is the
+// only other way it comes to trust one.
 stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *err, size_t err_len);
 // Caches the parsed CA chain certificate and leaf private key on a server context so each accepted
 // connection only parses the per-host leaf certificate. Returns 1 on success, 0 on failure.
 int stls_ctx_set_server_creds(stls_ctx *ctx, const uint8_t *chain, size_t chain_len,
                               const uint8_t *key, size_t key_len);
+// Names the root the system trusts for a TLS connection to `host`, from the certificates the host sent
+// (DER, its own first). `at` is the time to judge them at, in seconds since 1970, or 0 for now. Writes
+// the root's DER to `out` and returns its length, or 0 when the system trusts none.
+typedef size_t (*stls_root_finder)(const char *host, int64_t at, const uint8_t *const *certs, const size_t *lens,
+                                   size_t n, uint8_t *out, size_t out_cap);
+// Asks `finder` for a root when a host's certificate leads to none in the file. The whole check is then
+// made again with that root alone, so what the finder names is never enough on its own.
+void stls_ctx_set_root_finder(stls_ctx *ctx, stls_root_finder finder);
 void stls_ctx_free(stls_ctx *ctx);
 
 // Towards the computer: presents `leaf` (DER) with `key` (DER), and `chain` (the authority, DER)
@@ -65,5 +74,11 @@ size_t stls_alpn(stls_conn *c, const uint8_t **protocol);
 // Server side: the name the library read in the ClientHello, or NULL.
 const char *stls_server_name(stls_conn *c);
 const char *stls_verify_text(long verify);
+
+// Tests only: what a client context says of a chain a host sent (DER, the host's own certificate
+// first), as if it were `at`, in seconds since 1970. 0 when it is accepted, else the library's
+// reason, or -1 when the check could not be made. A test holds a real host's chain, and not the
+// key a handshake with it needs.
+long stls_check_chain(stls_ctx *ctx, const char *host, int64_t at, const uint8_t *const *certs, const size_t *lens, size_t n);
 
 #endif

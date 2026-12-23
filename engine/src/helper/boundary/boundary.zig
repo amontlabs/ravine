@@ -29,6 +29,7 @@ pub const config = @import("config.zig");
 pub const quic = @import("quic.zig");
 pub const zstd_blocks = @import("zstd_blocks.zig");
 pub const net = @import("net.zig");
+pub const host_trust = @import("host_trust.zig");
 pub const tls = @import("tls.zig");
 pub const escaped = @import("escaped.zig");
 pub const unescape = @import("unescape.zig");
@@ -62,6 +63,7 @@ test {
     _ = quic;
     _ = zstd_blocks;
     _ = net;
+    _ = host_trust;
     _ = tls;
     _ = escaped;
     _ = unescape;
@@ -83,4 +85,5 @@ test {
     _ = @import("test/relay_fuzz.zig");
     _ = @import("test/guard_fuzz.zig");
     _ = @import("test/hex_and_braces_test.zig");
+    _ = @import("test/host_trust_test.zig");
 }

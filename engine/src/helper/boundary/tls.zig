@@ -35,6 +35,9 @@ pub extern fn stls_library() [*:0]const u8;
 pub extern fn stls_settings() [*:0]const u8;
 pub extern fn stls_ctx_new(server: c_int, roots_pem: ?[*:0]const u8, min_tls13: c_int, err: [*]u8, err_len: usize) ?*Ctx;
 pub extern fn stls_ctx_set_server_creds(ctx: *Ctx, chain: [*]const u8, chain_len: usize, key: [*]const u8, key_len: usize) c_int;
+/// Names the root the system trusts for a TLS connection to `host`, or 0: see `tlsglue.h`.
+pub const RootFinder = *const fn (host: [*:0]const u8, at: i64, certs: [*]const [*]const u8, lens: [*]const usize, n: usize, out: [*]u8, out_cap: usize) callconv(.c) usize;
+pub extern fn stls_ctx_set_root_finder(ctx: *Ctx, finder: ?RootFinder) void;
 pub extern fn stls_ctx_free(ctx: ?*Ctx) void;
 pub extern fn stls_server_new(ctx: *Ctx, fd: c_int, leaf: [*]const u8, leaf_len: usize, chain: ?[*]const u8, chain_len: usize, key: ?[*]const u8, key_len: usize, alpn: ?[*:0]const u8) ?*Conn;
 pub extern fn stls_client_new(ctx: *Ctx, fd: c_int, host: [*:0]const u8, alpn_wire: [*]const u8, alpn_wire_len: usize) ?*Conn;
@@ -50,6 +53,8 @@ pub extern fn stls_cipher(c: *Conn) [*:0]const u8;
 pub extern fn stls_alpn(c: *Conn, protocol: *?[*]const u8) usize;
 pub extern fn stls_server_name(c: *Conn) ?[*:0]const u8;
 pub extern fn stls_verify_text(verify: c_long) [*:0]const u8;
+/// Tests only.
+pub extern fn stls_check_chain(ctx: *Ctx, host: [*:0]const u8, at: i64, certs: [*]const [*]const u8, lens: [*]const usize, n: usize) c_long;
 
 /// The name of a TLS alert, as RFC 8446 gives it.
 pub fn alertName(description: c_int) []const u8 {

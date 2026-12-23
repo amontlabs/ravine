@@ -18,6 +18,7 @@ const c = std.c;
 const net = @import("net.zig");
 const egress = @import("egress.zig");
 const dns = @import("dns.zig");
+const host_trust = @import("host_trust.zig");
 const tls = @import("tls.zig");
 const config = @import("config.zig");
 const policy = @import("policy.zig");
@@ -504,7 +505,7 @@ pub const Shared = struct {
         var err: [200]u8 = undefined;
         const server_ctx = tls.stls_ctx_new(1, null, @intFromBool(first.cfg.tls13_only_inside), &err, err.len) orelse return error.TlsSetupFailed;
         errdefer tls.stls_ctx_free(server_ctx);
-        const client_ctx = tls.stls_ctx_new(0, first.cfg.roots.ptr, 0, &err, err.len) orelse return error.TlsSetupFailed;
+        const client_ctx = host_trust.clientCtx(first.cfg.roots, &err) orelse return error.TlsSetupFailed;
         errdefer tls.stls_ctx_free(client_ctx);
 
         var leaf_seed: [32]u8 = undefined;
