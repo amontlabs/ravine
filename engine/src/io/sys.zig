@@ -959,7 +959,7 @@ pub fn writeFileNew(dir: [:0]const u8, name: []const u8, bytes: []const u8) (Wri
     var tmp_buf: PathBuf = undefined;
     var dst_buf: PathBuf = undefined;
     const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-    const new = try real.newFile(&tmp_buf, dir);
+    const new = try real.newFile(&tmp_buf, new_file_prefix, dir);
     // A failure before the new name is removed below removes it here. `unlink` takes a name
     // already gone, so a failure after it changes nothing.
     errdefer unlink(new.path) catch |err| switch (err) {
@@ -1479,10 +1479,16 @@ pub const Sys = struct {
     /// `writeFileAtomic` up to the rename. After an error the old file is there as it was; after
     /// none the new one is, and is surely on the disk under its name once `dir` is flushed.
     pub fn replaceFile(s: *const Sys, dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
+        return s.replaceFileThrough(new_file_prefix, dir, name, bytes);
+    }
+
+    /// `replaceFile`, the name of its new file beginning with `prefix`: for a file of `dir` that
+    /// another process than the one that calls `removeNewFiles` there writes.
+    pub fn replaceFileThrough(s: *const Sys, prefix: []const u8, dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
         var tmp_buf: PathBuf = undefined;
         var dst_buf: PathBuf = undefined;
         const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-        const new = try s.newFile(&tmp_buf, dir);
+        const new = try s.newFile(&tmp_buf, prefix, dir);
         errdefer s.unlink(new.path) catch |err| switch (err) {
             // The write already failed and says so. A new file left beside the old one is never
             // read: readers open only `name`.
@@ -1502,7 +1508,7 @@ pub const Sys = struct {
         var tmp_buf: PathBuf = undefined;
         var dst_buf: PathBuf = undefined;
         const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
-        const new = try s.newFile(&tmp_buf, dir);
+        const new = try s.newFile(&tmp_buf, new_file_prefix, dir);
         errdefer s.unlink(new.path) catch |err| switch (err) {
             // The write already failed and says so. A new file left beside the old one is never
             // read: readers open only `name`.
@@ -1520,11 +1526,11 @@ pub const Sys = struct {
         try s.flushDir(dir);
     }
 
-    /// Makes an empty file in `dir`, under a name no other has.
-    fn newFile(s: *const Sys, path_buf: *PathBuf, dir: [:0]const u8) (WriteError || error{NameTooLong})!struct { path: [:0]const u8, fd: Fd } {
+    /// Makes an empty file in `dir`, under a name that begins with `prefix` and no other file has.
+    fn newFile(s: *const Sys, path_buf: *PathBuf, prefix: []const u8, dir: [:0]const u8) (WriteError || error{NameTooLong})!struct { path: [:0]const u8, fd: Fd } {
         var name_buf: [96]u8 = undefined;
         // A file of no name of its own is not written.
-        const name = s.uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
+        const name = s.uniqueName(&name_buf, prefix) catch |err| switch (err) {
             error.EntropyFailed => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
         };
@@ -1542,10 +1548,15 @@ pub const Sys = struct {
     /// writes there, so no rename of its own is under way. The removals are not flushed: one a
     /// crash undoes is removed by the next start.
     pub fn removeNewFiles(s: *const Sys, gpa: std.mem.Allocator, dir: [:0]const u8) (ListError || WriteError)!void {
+        return s.removeNewFilesOf(gpa, new_file_prefix, dir);
+    }
+
+    /// `removeNewFiles`, of those `replaceFileThrough` names with `prefix`.
+    pub fn removeNewFilesOf(s: *const Sys, gpa: std.mem.Allocator, prefix: []const u8, dir: [:0]const u8) (ListError || WriteError)!void {
         const names = try s.listDir(gpa, dir);
         defer freeNames(gpa, names);
         for (names) |name| {
-            if (!isNewFileName(name)) continue;
+            if (!isUniqueName(name, prefix)) continue;
             var buf: PathBuf = undefined;
             try s.unlink(try pathZ(&buf, "{s}/{s}", .{ dir, name }));
         }
@@ -1558,8 +1569,12 @@ const new_file_prefix = ".new-";
 /// Whether `name` is one `Sys.writeFileAtomic` gives a new file: the prefix, then the 64 random
 /// bits of `Sys.uniqueName` in lower-case hex.
 pub fn isNewFileName(name: []const u8) bool {
-    if (!std.mem.startsWith(u8, name, new_file_prefix)) return false;
-    const hex = name[new_file_prefix.len..];
+    return isUniqueName(name, new_file_prefix);
+}
+
+fn isUniqueName(name: []const u8, prefix: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    const hex = name[prefix.len..];
     if (hex.len == 0 or hex.len > 16) return false;
     for (hex) |ch| {
         if (std.mem.indexOfScalar(u8, "0123456789abcdef", ch) == null) return false;
