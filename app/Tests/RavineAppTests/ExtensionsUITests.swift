@@ -727,6 +727,8 @@ import Testing
         #expect(PanelFormat.text(.null) == "—")
         #expect(PanelFormat.text(.string("")) == "—")
         #expect(PanelFormat.text(.string("end_turn")) == "end_turn")
+        // A program chose the name of a file: it is not read as another.
+        #expect(PanelFormat.text(.string("cod\u{202E}gpj.exe")) == #"cod\u{202e}gpj.exe"#)
         #expect(PanelFormat.text(.uint(1_284_310)) == "1\u{2009}284\u{2009}310")
         #expect(PanelFormat.text(.int(-42)) == "−42")
         #expect(PanelFormat.text(.double(0.5)) == "0.5")
