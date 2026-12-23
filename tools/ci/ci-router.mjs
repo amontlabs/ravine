@@ -34,6 +34,8 @@ export const ENGINE_TESTS_PREFIXES = Object.freeze([
   'engine/',
   'extensions/',
   'tools/ci/',
+  // The boundary's tests read what gvproxy refuses from its patches.
+  'vm/gvproxy/patches/',
 ]);
 
 export const ENGINE_TESTS_EXACT = Object.freeze([
