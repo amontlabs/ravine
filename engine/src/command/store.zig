@@ -216,9 +216,19 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
         .status => world.server_limits.ready(opts.ssh_connect_timeout_s),
         .grow => world.server_limits.finish_ms,
     });
-    // What it prints is printed here, as it comes. A session that breaks is told by its exit.
+    // All the time a connection to it may take.
+    const connecting = calls.within(world.server_limits.ready(opts.ssh_connect_timeout_s));
+    var pulse: remote.Pulse = .start(opts.ssh_path, h.ssh_target, opts.ssh_connect_timeout_s, world.server_limits.pulse);
+    defer pulse.end();
+    var said = false;
     var silent = false;
-    const wrote = calls.passOn(world.out, started.fd, .text, deadline) catch |err| switch (err) {
+    switch (remote.first(started.fd, deadline, &pulse)) {
+        .said => said = true,
+        .nothing => {},
+        .gone => silent = true,
+    }
+    // What it prints is printed here, as it comes. A session that breaks is told by its exit.
+    const wrote = if (silent) true else calls.passOn(world.out, started.fd, .text, deadline) catch |err| switch (err) {
         error.ReadFailed => true,
         error.TimedOut => timed_out: {
             silent = true;
@@ -228,10 +238,7 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
     sys.close(started.fd);
     const ended = (if (silent) null else remote.waitUntil(started.pid, deadline)) orelse {
         remote.reap(started.pid);
-        return fail(world, switch (args.what) {
-            .status => "the server stopped answering.",
-            .grow => "the server stopped answering, and its store may have grown: ravine store status with the same --server says how large it is.",
-        }, .engine_unreachable);
+        return stoppedAnswering(world, args.what);
     };
     if (!wrote) return @backingInt(Exit.failed);
     // The server's own `ravine` knows no name of it to put in the commands it gives.
@@ -243,10 +250,24 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
         .signalled, .gone => {},
     }
     return switch (ended) {
-        // ssh's own failure, 255, is a host that did not answer.
-        .exited => |code| if (code == 255) fail(world, "the host does not answer over ssh.", .engine_unreachable) else code,
+        // ssh's own failure, 255, is a host that did not answer, or, of one that had been reached, a
+        // way to it that was cut: it goes on with what it was asked. Its word shows it was, or the time.
+        .exited => |code| if (code != 255)
+            code
+        else if (said or connecting.expired())
+            stoppedAnswering(world, args.what)
+        else
+            fail(world, "the host does not answer over ssh.", .engine_unreachable),
         .signalled, .gone => fail(world, "the store's command was stopped before it ended.", .failed),
     };
+}
+
+/// Says that a server which had been reached is there no more, and gives the exit code.
+fn stoppedAnswering(world: *const World, what: @FieldType(parse.StoreArgs, "what")) u8 {
+    return fail(world, switch (what) {
+        .status => "the server stopped answering.",
+        .grow => "the server stopped answering, and its store may have grown: ravine store status with the same --server says how large it is.",
+    }, .engine_unreachable);
 }
 
 /// Says on standard error what is no failure: that it cannot be written changes nothing.
@@ -454,7 +475,7 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     try reg.add(.{ .name = "mini", .ssh_target = "mini", .added_at_ns = 3 });
     try reg.save(testing.allocator, data);
     var ssh_buf: sys.PathBuf = undefined;
-    const fake = try remote.writeFakeSsh(data, "ssh", "echo \"$RAVINE_TARGET: $*\"\n[ \"$RAVINE_TARGET\" = mini ] && exit 255\ncase \"$*\" in *' grow 81 '*) exit 1;; esac\nexit 0", &ssh_buf);
+    const fake = try remote.writeFakeSsh(data, "ssh", "[ \"$RAVINE_TARGET\" = mini ] && exit 255\necho \"$RAVINE_TARGET: $*\"\ncase \"$*\" in *' grow 81 '*) exit 1;; esac\nexit 0", &ssh_buf);
     {
         // The commands of a refused growth are root's, on the server.
         const ran = try runStore(data, .{ .what = .{ .grow = 81 }, .host = "devbox" }, fake);
@@ -486,6 +507,33 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     defer ran.deinit();
     try testing.expectEqual(@as(u8, 1), ran.code);
     try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: no host is registered under this name"));
+}
+
+test "a session cut while the server grows its store is not told as a server never reached" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    var reg: hosts.Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .name = "devbox", .ssh_target = "me@devbox", .added_at_ns = 1 });
+    try reg.save(testing.allocator, data);
+    // ssh ends with 255 for a session cut before the server said a word, and for one cut after.
+    for ([_]struct { body: []const u8, within_ms: u32 }{
+        .{ .body = "sleep 0.3\nexit 255", .within_ms = 100 },
+        .{ .body = "echo 'The store'\nexit 255", .within_ms = 60_000 },
+    }, 0..) |case, i| {
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake = try remote.writeFakeSsh(data, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), case.body, &ssh_buf);
+        var out: Writer.Discarding = .init(&.{});
+        var err: Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+        var world: World = .{ .gpa = testing.allocator, .out = &out.writer, .err = &err.writer, .env = default_data.Env.process };
+        world.client.ssh_path = fake;
+        world.server_limits.ready_ms = case.within_ms;
+        try testing.expectEqual(@as(u8, 3), run(&world, data, .{ .what = .{ .grow = 80 }, .host = "devbox" }));
+        try testing.expect(std.mem.startsWith(u8, err.written(), "ravine store: the server stopped answering, and its store may have grown"));
+    }
 }
 
 test "what a host prints reaches the terminal as text, never as a command to it" {

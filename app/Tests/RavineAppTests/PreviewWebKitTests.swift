@@ -104,6 +104,8 @@ final class LoopbackStub: @unchecked Sendable {
     private var stopped = false
     private let proxy: PreviewProxyRules?
     private let page: String
+    /// Nothing listens on the computer's port: the proxy closes the tunnel with no byte.
+    private let noListener: Bool
 
     /// The first line of every request head received, `CONNECT` lines included.
     var heads: [String] { lock.withLock { _heads } }
@@ -117,9 +119,12 @@ final class LoopbackStub: @unchecked Sendable {
 
     struct Failed: Error, CustomStringConvertible { let description: String }
 
-    init(proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>") throws {
+    init(
+        proxy: PreviewProxyRules? = nil, page: String = "<!doctype html><title>stub</title>", noListener: Bool = false
+    ) throws {
         self.proxy = proxy
         self.page = page
+        self.noListener = noListener
         let v4 = try Self.listen(v6: false, port: 0)
         // Bound on ::1 too, at the same port: macOS answers a `.localhost` name with ::1 first.
         let port = Self.boundPort(v4)
@@ -224,7 +229,7 @@ final class LoopbackStub: @unchecked Sendable {
                 _ = recv(c, &byte, 1, 0)
                 return
             case .tunnel(let guest):
-                guard write(c, Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8)) else { return }
+                guard write(c, Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8)), !noListener else { return }
                 tunnel = guest
             case .page:
                 return end(c, status: "200 OK", body: Data(page.utf8))
@@ -537,4 +542,73 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
       aboutBlank: typeof frames[3].RTCPeerConnection,
     };
     """
+
+    /// A preview's window that is never shown: loaded through `proxy`, on port 3000 of the computer.
+    private func window(
+        proxy: LoopbackStub, port: UInt16, history: String, compile: @escaping PreviewWindowController.Compile
+    ) throws -> (PreviewWindowController, URL) {
+        let url = try #require(URL(string: "http://3000.c7.localhost:\(port)/"))
+        let target = PortPreview.Target(
+            computer: Self.computer, history: history, url: url, proxy: 1, proxyPort: proxy.port,
+            addresses: [.init(guestPort: 3000, hostPort: port)])
+        return (PreviewWindowController(target: target, key: nil, title: "web", compile: compile, onClose: {}), url)
+    }
+
+    private func cleanUp(_ window: PreviewWindowController, history: String) async {
+        window.closeWindow()
+        let id = PortPreview.dataStoreID(history: history, computer: Self.computer)
+        try? await WKContentRuleListStore.default()?.removeContentRuleList(forIdentifier: "ravine.preview.\(id.uuidString)")
+        try? await WKWebsiteDataStore.remove(forIdentifier: id)
+    }
+
+    /// WebKit could not compile the content rules once, as on a full disk: asked for again, the same
+    /// window compiles them anew and loads, and no longer says that it did not.
+    @Test func aPreviewWhoseRulesFailedOnceLoadsWhenAskedAgain() async throws {
+        let port = UInt16(49_152)
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: port]))
+        defer { proxy.stop() }
+        let history = Self.history()
+        var compiles = 0
+        let (window, url) = try window(proxy: proxy, port: port, history: history) { id, rules, done in
+            compiles += 1
+            if compiles == 1 || compiles == 3 { done(nil) } else { PreviewWindowController.webKitCompile(id, rules, done) }
+        }
+        window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
+        #expect(window.subtitle.hasPrefix("Not loaded: content rules failed") && compiles == 1)
+        window.load(url, title: "web")
+        try await until("the page is asked for") { !proxy.served.isEmpty }
+        #expect(compiles == 2 && window.subtitle.hasPrefix("3000.c7.localhost"))
+
+        // The same for a port opened while the page shows: the next change of the ports mends it.
+        window.allow([.init(guestPort: 3000, hostPort: port)])
+        #expect(compiles == 3 && window.subtitle.hasPrefix("Not loaded: content rules failed"))
+        window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 9000, hostPort: 49_154)])
+        try await until("the rules are in place") { window.subtitle.hasPrefix("3000.c7.localhost") }
+        #expect(compiles == 4)
+        await cleanUp(window, history: history)
+    }
+
+    /// The development server on the port is not up: the window says that nothing answers there, and
+    /// says its address again once a page came.
+    @Test func aPreviewOfAPortWithNoListenerSaysSo() async throws {
+        let port = UInt16(49_152)
+        let proxy = try LoopbackStub(proxy: Self.rules([3000: port]), noListener: true)
+        defer { proxy.stop() }
+        let history = Self.history()
+        let (window, url) = try window(proxy: proxy, port: port, history: history, compile: PreviewWindowController.webKitCompile)
+        window.allow([.init(guestPort: 3000, hostPort: port), .init(guestPort: 8000, hostPort: 49_153)])
+        window.load(url, title: "web")
+        try await until("the load ended") { window.problem != nil }
+        #expect(window.problem == "Not loaded: nothing answers on port 3000" && window.subtitle.hasPrefix(window.problem ?? "-"))
+        await cleanUp(window, history: history)
+    }
+
+    /// A load that another one replaced, or that the window's own policy stopped, says nothing.
+    @Test func aLoadStoppedOnPurposeIsNoFailure() {
+        #expect(PreviewWindowController.notLoaded(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)) == nil)
+        #expect(PreviewWindowController.notLoaded(NSError(domain: "WebKitErrorDomain", code: 102)) == nil)
+        let refused = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost)
+        #expect(PreviewWindowController.notLoaded(refused) == "Not loaded: nothing answers")
+        #expect(PreviewWindowController.notLoaded(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))?.hasPrefix("Not loaded: ") == true)
+    }
 }

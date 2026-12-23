@@ -27,6 +27,7 @@ pub const scrub_sqlite = @import("scrub_sqlite.zig");
 pub const scrub_tokens = @import("scrub_tokens.zig");
 pub const fork = @import("fork.zig");
 pub const names = @import("names.zig");
+pub const journal_place = @import("journal_place.zig");
 pub const observer = @import("observer.zig");
 pub const diskprep = @import("diskprep.zig");
 
@@ -70,7 +71,10 @@ test {
     _ = scrub_tokens;
     _ = fork;
     _ = names;
+    _ = journal_place;
     _ = observer;
     _ = diskprep;
+    _ = @import("loose.zig");
+    _ = @import("observer_data_test.zig");
     _ = @import("fuzz_test.zig");
 }

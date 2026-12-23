@@ -303,13 +303,13 @@ import Testing
 
         let ckpt = HistoryEntry(
             id: "h1:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint,
-            title: "Checkpoint #7", kind: .fact, source: .record(lineSeq: 1), revert: nil)
+            title: "Checkpoint #7", kind: .fact, source: .record(lineSeq: 1, of: nil), revert: nil)
         let restore = HistoryEntry(
             id: "h1:2", eventSeq: 2, time: nil, computer: 1, category: .restore,
-            title: "Restored web to checkpoint #3", kind: .fact, source: .record(lineSeq: 2), revert: nil)
+            title: "Restored web to checkpoint #3", kind: .fact, source: .record(lineSeq: 2, of: nil), revert: nil)
         let lifecycle = HistoryEntry(
             id: "h1:3", eventSeq: 3, time: nil, computer: 1, category: .lifecycle,
-            title: "Started web", kind: .fact, source: .record(lineSeq: 3), revert: nil)
+            title: "Started web", kind: .fact, source: .record(lineSeq: 3, of: nil), revert: nil)
         #expect(HistoryRowOpen.checkpointId(of: ckpt) == 7)
         #expect(HistoryRowOpen.checkpointId(of: restore) == 3)
         #expect(HistoryRowOpen.checkpointId(of: lifecycle) == nil)
@@ -657,11 +657,11 @@ import Testing
 
     @Test func historyDisplayKindsAndQueryFilterMatchWorkbenchCategories() {
         let entries = [
-            HistoryEntry(id: "h:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #18 of dev-box", kind: .fact, source: .record(lineSeq: 1), revert: nil),
-            HistoryEntry(id: "h:2", eventSeq: 2, time: nil, computer: 2, category: .boundary, title: "Allowed github.com on fix-auth", kind: .fact, source: .record(lineSeq: 2), revert: nil),
-            HistoryEntry(id: "h:3", eventSeq: 3, time: nil, computer: 2, category: .boundary, title: "Gave secret github to fix-auth as GITHUB_TOKEN", kind: .fact, source: .record(lineSeq: 3), revert: nil),
-            HistoryEntry(id: "h:4", eventSeq: 4, time: nil, computer: 2, category: .boundary, title: "Approved a browser sign-in link", kind: .fact, source: .record(lineSeq: 4), revert: nil),
-            HistoryEntry(id: "h:5", eventSeq: 5, time: nil, computer: 3, category: .lifecycle, title: "Stopped scratch", kind: .fact, source: .record(lineSeq: 5), revert: nil),
+            HistoryEntry(id: "h:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #18 of dev-box", kind: .fact, source: .record(lineSeq: 1, of: nil), revert: nil),
+            HistoryEntry(id: "h:2", eventSeq: 2, time: nil, computer: 2, category: .boundary, title: "Allowed github.com on fix-auth", kind: .fact, source: .record(lineSeq: 2, of: nil), revert: nil),
+            HistoryEntry(id: "h:3", eventSeq: 3, time: nil, computer: 2, category: .boundary, title: "Gave secret github to fix-auth as GITHUB_TOKEN", kind: .fact, source: .record(lineSeq: 3, of: nil), revert: nil),
+            HistoryEntry(id: "h:4", eventSeq: 4, time: nil, computer: 2, category: .boundary, title: "Approved a browser sign-in link", kind: .fact, source: .record(lineSeq: 4, of: nil), revert: nil),
+            HistoryEntry(id: "h:5", eventSeq: 5, time: nil, computer: 3, category: .lifecycle, title: "Stopped scratch", kind: .fact, source: .record(lineSeq: 5, of: nil), revert: nil),
         ]
         #expect(entries.map(HistoryDisplayKind.of) == [.checkpoint, .network, .secret, .link, .lifecycle])
 
@@ -669,7 +669,6 @@ import Testing
         let filtered = HistoryQueryFilter.filter(
             entries: entries,
             displayKinds: [.network, .secret],
-            categories: [],
             computers: [2],
             query: "github",
             computerName: { names[$0] ?? "" }

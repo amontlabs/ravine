@@ -14,19 +14,20 @@ import Testing
         try await h.start()
         let c = try await h.setUpComputer("dev-box")
         h.store.overviewMode = .history
-        h.store.historyCategories = [.lifecycle]
+        h.store.historyDisplayKinds = [.secret]
+        h.store.historySearch = "github"
         h.store.historyComputers = [c]
 
         h.store.openComputer(c)
         #expect(h.store.activeView == .computer(c))
         h.store.showOverview()
-        #expect(h.store.historyCategories == [.lifecycle])
+        #expect(h.store.historyDisplayKinds == [.secret] && h.store.historySearch == "github")
         #expect(h.store.historyComputers == [c])
 
         // Ids belong to one history; kinds are not tied to one.
         h.engine.rebuild()
         try await h.eventually("another history") { h.store.historyComputers.isEmpty }
-        #expect(h.store.historyCategories == [.lifecycle])
+        #expect(h.store.historyDisplayKinds == [.secret] && h.store.historySearch == "github")
         await h.stop()
     }
 

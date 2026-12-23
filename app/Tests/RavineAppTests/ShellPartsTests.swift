@@ -1,4 +1,6 @@
+import AppKit
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -6,6 +8,11 @@ import Testing
 
 // Small rules of the shell's panels: the copy they fill, what they fall back to when what was
 // picked is gone, and what they say of a read that failed.
+
+/// How many rows stand above the one looked at.
+@MainActor @Observable private final class PushedRows {
+    var rows = 0
+}
 
 @Suite(.serialized) @MainActor struct ShellPartsTests {
     let devbox = HostID.remote("devbox")
@@ -18,6 +25,160 @@ import Testing
         #expect(CopyTemplate.fill("{unknown} { {a", ["a": "x"]) == "{unknown} { {a")
         #expect(CopyTemplate.fill("{{a}}", ["a": "x"]) == "{x}")
         #expect(CopyTemplate.fill("", ["a": "x"]) == "")
+    }
+
+    /// A link the person moves to is pushed down by a held request that takes its place, and a list
+    /// that drops its oldest link moves every row up: neither row takes the click already on its way.
+    @Test func aRowThatAppearedOrMovedTakesNoClickUntilItStoodStill() {
+        let start = ContinuousClock.now
+        func at(_ ms: Int) -> ContinuousClock.Instant { start + .milliseconds(ms) }
+        var link = RowStanding(now: start)
+        link.drawn(at: 100, now: at(0))
+        #expect(!link.takesClicks(now: at(699)) && link.takesClicks(now: at(700)))
+        // Drawn again where it is: nothing changed for the person.
+        link.drawn(at: 100.2, now: at(900))
+        #expect(link.takesClicks(now: at(900)))
+
+        // The held request appears in its place at 1,000 ms, and the link is a row lower.
+        var held = RowStanding(now: at(1_000))
+        held.drawn(at: 100, now: at(1_000))
+        link.drawn(at: 140, now: at(1_000))
+        #expect(!held.takesClicks(now: at(1_300)) && !link.takesClicks(now: at(1_300)))
+        #expect(held.takesClicks(now: at(1_700)) && link.takesClicks(now: at(1_700)))
+
+        // While it moves without a stop, it takes none.
+        for step in 0..<20 { link.drawn(at: step.isMultiple(of: 2) ? 144 : 148, now: at(2_000 + step * 100)) }
+        #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
+    }
+
+    /// The answers on screen, as a person sees them: dim while their row is new, or was just pushed
+    /// down, and plain once it has stood still. Dim, they let no click through.
+    @Test func theAnswersOfARowDimUntilItStoodStill() async throws {
+        struct Rows: View {
+            let push: PushedRows
+            var body: some View {
+                VStack(spacing: 0) {
+                    ForEach(0..<push.rows, id: \.self) { _ in Color.white.frame(height: 40) }
+                    Color.black.frame(height: 40).clicksOnceStanding()
+                    Spacer(minLength: 0)
+                }
+                .background(Color.white)
+            }
+        }
+        let push = PushedRows()
+        let hosted = HostedView(Rows(push: push), width: 60, height: 160)
+        defer { hosted.close() }
+        /// How bright the middle of row `row` is, from 0 to 1.
+        func brightness(_ row: Int) -> CGFloat {
+            guard let view = hosted.window.contentView, let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return -1 }
+            view.cacheDisplay(in: view.bounds, to: image)
+            let scale = CGFloat(image.pixelsHigh) / view.bounds.height
+            return image.colorAt(x: image.pixelsWide / 2, y: Int((CGFloat(row) * 40 + 20) * scale))?.usingColorSpace(.sRGB)?.brightnessComponent ?? -1
+        }
+        func becomes(_ row: Int, dark: Bool) async throws {
+            try await waitUntil("row \(row) \(dark ? "plain" : "dim")") {
+                hosted.window.contentView?.layoutSubtreeIfNeeded()
+                return dark ? brightness(row) < 0.1 : (0.2...0.9).contains(brightness(row))
+            }
+        }
+        try await becomes(0, dark: false)
+        try await becomes(0, dark: true)
+        push.rows = 1
+        try await becomes(1, dark: false)
+        try await becomes(1, dark: true)
+    }
+
+    /// The hosts of a secret, one of them as long as a bucket's: its chip stays inside the dock, with the
+    /// x that takes it out, and a short one is as wide as its host.
+    @Test func aLongHostKeepsItsRemoveButtonInTheDock() {
+        func width(_ host: String, in room: CGFloat) -> CGFloat {
+            NSHostingController(rootView: MachinedHostChip(host: host, onRemove: {}, removeTitle: "Remove"))
+                .sizeThatFits(in: CGSize(width: room, height: 40)).width
+        }
+        let long = "my-company-build-artifacts.s3.dualstack.eu-west-1.amazonaws.com"
+        #expect(width(long, in: 1_000) > 300)
+        #expect(width(long, in: 230) <= 230)
+        #expect(width("api.github.com", in: 230) == width("api.github.com", in: 1_000))
+    }
+
+    /// Six servers of like names: each is read whole before one is picked.
+    @Test func newComputerNamesEachServerWhole() {
+        #expect(NewComputerPanel.fitsSegments([.local, .remote("devbox"), .remote("mini")]))
+        #expect(!NewComputerPanel.fitsSegments([.local, .remote("prod-eu-1"), .remote("prod-eu-2"), .remote("prod-us-1")]))
+        #expect(!NewComputerPanel.fitsSegments([.local, .remote("production-eu-1"), .remote("production-eu-2")]))
+    }
+
+    /// A menu of 45 secrets is no higher than one of twelve, so that every row can be reached.
+    @Test func aLongMenuScrolls() {
+        func size(_ n: Int, title: String = "secret") -> CGSize {
+            let items = (0..<n).map { MachinedMenuPicker<Int>.Item(value: $0, title: "\(title)-\($0)") }
+            return NSHostingView(rootView: MachinedMenuList(items: items, selection: nil, onPick: { _ in }, onClose: {})).fittingSize
+        }
+        #expect(size(3).height < size(12).height && size(45).height == size(12).height)
+        #expect(size(3, title: String(repeating: "long", count: 20)).width > 400, "as wide as its longest row")
+    }
+
+    /// A recipe that allows ten hosts shows the ten, as the computer made from it allows them all.
+    @Test func newComputerShowsEveryHostARecipeAllows() {
+        func height(_ hosts: Int) -> CGFloat {
+            let names = (0..<hosts).map { "packages-\($0).example.com" }
+            let rows = [RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: names)]
+            return NSHostingView(rootView: RecipeSummaryList(rows: rows).frame(width: 372)).fittingSize.height
+        }
+        #expect(height(5) < height(10) && height(10) < height(12))
+        #expect(height(64) > height(12))
+    }
+
+    /// In a panel no higher than three quarters of the window, a form too tall for it scrolls, and what
+    /// stands under it stays inside the panel. One that fits is as high as it is.
+    @Test func aFormTooTallLeavesItsButtonsInThePanel() async {
+        func footer(form: CGFloat) async -> CGRect {
+            var place = CGRect.zero
+            let panel = HeightCap(cap: 300) {
+                VStack(spacing: 0) {
+                    ScrollsWhenTall { ScrollView { Color.red.frame(height: form) } }
+                    Color.blue.frame(height: 46)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { place = $0 }
+                }
+            }
+            let hosted = HostedView(VStack(spacing: 0) { panel; Spacer(minLength: 0) }, width: 400, height: 620)
+            await hosted.settle { place != .zero }
+            hosted.close()
+            return place
+        }
+        #expect(await footer(form: 100) == CGRect(x: 0, y: 100, width: 400, height: 46))
+        #expect(await footer(form: 1_200) == CGRect(x: 0, y: 254, width: 400, height: 46))
+    }
+
+    /// The name and the mode were sent with the setup: neither can be changed while a recipe is built or
+    /// a folder copied in, when the computer that opens would not have them.
+    @Test func newComputerKeepsWhatItSentUntilItIsMade() {
+        #expect(!NewComputerPanel.isTaken(sending: false, copyingIn: false, fromRecipe: false))
+        #expect(NewComputerPanel.isTaken(sending: true, copyingIn: false, fromRecipe: false))
+        #expect(NewComputerPanel.isTaken(sending: false, copyingIn: true, fromRecipe: false))
+        #expect(NewComputerPanel.isTaken(sending: false, copyingIn: false, fromRecipe: true))
+    }
+
+    /// A double click on the x of a host: the first click takes its row away, the next row moves up
+    /// under the pointer, and the second click takes nothing from it.
+    @Test func theSecondClickOfADoubleClickGoesToNoOtherButton() {
+        let first = UUID(), next = UUID()
+        var series = ClickSeries()
+        func click(_ owner: UUID, _ count: Int, at time: TimeInterval) -> Bool {
+            series.takes(count: count, at: time, interval: 1, by: owner)
+        }
+        #expect(click(first, 1, at: 10) && !click(next, 2, at: 10.2))
+        #expect(!click(next, 3, at: 10.4), "a third click of the same series")
+        // The person then clicks it on purpose.
+        #expect(click(next, 1, at: 11.5))
+        // One button takes every click of a series on itself.
+        #expect(click(first, 1, at: 20) && click(first, 2, at: 20.2) && click(first, 3, at: 20.4))
+        // Two buttons one after the other, each with a click of its own.
+        #expect(click(first, 1, at: 30) && click(next, 1, at: 30.3))
+        // A series whose first click no button took, as the one that brought the window forward.
+        #expect(click(first, 1, at: 40) && click(next, 2, at: 45))
+        // The same event looked at again, as when VoiceOver presses a button after a click.
+        #expect(click(first, 2, at: 50) && click(next, 2, at: 50))
     }
 
     @Test func theHostHighlightedInTheBoundaryIsTheOneItLists() {
@@ -46,6 +207,86 @@ import Testing
         hosted.close()
         #expect(JumpToPalette.noOwner(of: 9, in: h.store) == "no checkpoint #9")
         await h.stop()
+    }
+
+    /// Programs choose how many requests wait: their strip takes no more of the window than its share, and
+    /// what was unfolded can be folded back.
+    @Test func theStripOfWhatWaitsLeavesTheScreenUnderIt() async throws {
+        let h = Harness()
+        try await h.start()
+        for name in ["web", "api"] {
+            let c = try await h.setUpComputer(name, mode: .limited)
+            h.engine.autoFinish = true
+            await h.store.submitAnswered(.start(computer: c))
+            try await h.converge("running")
+            for n in 1...5 { _ = h.engine.holdRequest(c, host: String(repeating: "h", count: n) + ".example") }
+        }
+        try await h.converge("held")
+        #expect(h.store.projection?.askLines.count == 10)
+        func height(_ most: CGFloat) -> CGFloat {
+            NSHostingController(rootView: ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: most))
+                .sizeThatFits(in: CGSize(width: 900, height: 2_000)).height
+        }
+        let whole = height(1_000), moreRow: CGFloat = 40
+        #expect(whole > 120 + moreRow, "three rows and the one that says how many more")
+        #expect(height(120) <= 120 + moreRow)
+        #expect(ShellWaitingAsksStrip.maxHeight(window: 760) == 253)
+
+        let hosted = HostedView(ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: 200), width: 900, height: 700)
+        await hosted.settle { hosted.reads("7 more waiting") }
+        #expect(hosted.press("7 more waiting"))
+        await hosted.settle { hosted.reads("Show fewer") }
+        #expect(hosted.press("Show fewer"))
+        await hosted.settle { hosted.reads("7 more waiting") }
+        #expect(hosted.reads("7 more waiting"))
+        hosted.close()
+        await h.stop()
+    }
+
+    /// A server that is off is named, and nobody is told to start this Mac's engine for it.
+    @Test func aServerOutOfReachIsNamed() {
+        let unreachable = RavineError.failed(.engineUnreachable, message: "")
+        for error in [nil, unreachable] {
+            #expect(EngineWait.of(error, on: .remote("devbox")) == .outOfReach("devbox"))
+            #expect(EngineWait.of(error, on: .local) == .notRunning)
+        }
+        #expect(EngineWait.of(.stillStarting, on: .local) == .starting)
+        let other = RavineError.failed(.logDamaged, message: "")
+        #expect(EngineWait.of(other, on: .remote("devbox")) == .failed(other.userMessage))
+    }
+
+    /// What Jump to lists and picks for what is typed in the live workspace of `web`.
+    @Test func jumpToPicksWhatIsTyped() {
+        func row(_ title: String, _ section: JumpItem.Section, _ detail: String? = nil) -> JumpItem {
+            JumpItem(id: title, title: title, section: section, detail: detail) {}
+        }
+        let names = ["web", "api", "test", "cli", "repo", "ci", "dev", "server", "new-box"]
+        let rows = ["Overview", "Diff", "Network", "Traffic", "Receipt of the latest checkpoint", "Servers", "Add server"].map { row($0, .goTo) }
+            + names.map { row($0, .computers, "running · limited") }
+            + [("#12", "web · 14:02"), ("#7 · test suite green", "web · 13:40"), ("#3 · init", "web · 12:00")].map { row($0.0, .checkpoints, $0.1) }
+            + ["Take checkpoint", "Pause", "New computer"].map { row($0, .actions) }
+        func listed(_ query: String, receipt: JumpItem? = nil) -> [String] {
+            JumpToPalette.matching(JumpToPalette.needle(query), in: rows, receipt: receipt).map(\.id)
+        }
+        func opens(_ query: String, among rows: [JumpItem]) -> String? {
+            JumpToPalette.picked(
+                in: JumpToPalette.matching(JumpToPalette.needle(query), in: rows, receipt: nil), id: nil, query: query)
+        }
+        for name in names { #expect(opens(name, among: rows) == name) }
+        #expect(opens("API ", among: rows) == "api")
+        // Checkpoints are listed beside what else matches, and one named so is opened.
+        #expect(listed("web") == ["web", "#12", "#7 · test suite green", "#3 · init"])
+        #expect(opens("init", among: rows) == "#3 · init")
+        #expect(opens("test", among: rows.filter { $0.id != "test" }) == "#7 · test suite green")
+        // Letters in order find a row when no row has the words.
+        #expect(listed("chkpt").contains("Receipt of the latest checkpoint"))
+        #expect(listed("new") == ["new-box", "New computer"])
+        // Return does nothing by itself while a place matches.
+        #expect(opens("check", among: rows) == "Receipt of the latest checkpoint")
+        #expect(opens("pause", among: rows) == "Pause")
+        // Two checkpoints named are one receipt, and stand in for the list of them.
+        let receipt = row("#3 → #12", .receipt)
+        #expect(listed("#3 #12", receipt: receipt) == ["#3 → #12"])
     }
 
     /// `#1 #7` in Jump to: `last` was forked from `mid`, which took no checkpoint of its own, at the one
@@ -113,6 +354,33 @@ import Testing
         #expect(SpineAperture.model(store: h.store, computer: row, scope: .live).isWaiting)
         #expect(try !ShellAperture.model(summary(), waiting: 0, in: h.store).isWaiting, "the engine is gone")
         #expect(h.store.waitingByComputer == [c: 1])
+        await h.stop()
+    }
+
+    /// A server goes out of reach while one of its computers starts: the last state read stays shown,
+    /// and no ring turns for work nobody follows. It turns again once the server answers.
+    @Test func aRingTurnsOnlyWhileTheAppFollowsItsComputer() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        await h.store.submitAnswered(.start(computer: c))
+        try await h.eventually("starting") { h.store.projection?.computer(c)?.state == .starting }
+        func rings() throws -> [Bool] {
+            let summary = try #require(h.store.fleetSummary.computers.first { $0.id == c })
+            let row = try #require(h.store.projection?.computer(c))
+            return [
+                ShellAperture.model(summary, waiting: nil, in: h.store).turns,
+                SpineAperture.model(store: h.store, computer: row, scope: .live).turns,
+            ]
+        }
+        #expect(try rings() == [true, true])
+        h.engine.crash()
+        try await h.eventually("out of reach") { h.disconnected }
+        #expect(h.store.projection?.computer(c)?.state == .starting)
+        #expect(try rings() == [false, false])
+        // Nor does its mark in the list of servers.
+        #expect(ComputerStatusMark.pulses(followed: true, reduceMotion: false))
+        #expect(!ComputerStatusMark.pulses(followed: false, reduceMotion: false))
         await h.stop()
     }
 

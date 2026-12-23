@@ -9,10 +9,12 @@
 //!
 //! No loss is refused: with the table of gaps full, the two nearest gaps of a count become one that
 //! covers both, which can only make more facts a gap. With the table of moments full the oldest is
-//! let go, and a gap reaches the facts after it from further back, never less far.
+//! let go, and a gap reaches the facts after it from further back, never less far. Beside its moment a
+//! checkpoint leaves which inodes were reported of in the minutes before it (`past.zig`), and no report.
 
 const std = @import("std");
 const types = @import("types.zig");
+const past_mod = @import("past.zig");
 
 const Count = types.Count;
 const Number = types.Number;
@@ -21,7 +23,24 @@ const Moment = types.Moment;
 const limits = types.limits;
 const Error = types.Error;
 
-pub const Parent = struct { count: Count, below: Number, commit: Tid };
+/// Where a count opened by a restore or a fork starts from: the moment of a checkpoint.
+pub const Parent = struct {
+    count: Count,
+    below: Number,
+    /// The last transaction begun by the moment, and the last the checkpoint's disk holds: those between
+    /// the two commit in the count that starts from it.
+    commit: Tid,
+    held: Tid,
+    /// The time of the first commits of the count from `commit` on: no act from before the moment is of a
+    /// later one. Null until they come.
+    time: ?u64 = null,
+    /// The last connection the boundary had begun once no packet from before the moment was sent again. The
+    /// boundary says a connection when it ends, so its line's own time says nothing of that. Null until a
+    /// mark says it.
+    packets_to: ?u64 = null,
+};
+/// A checkpoint taken before any commit was seen says no transaction it knows of.
+const unknown = std.math.maxInt(Tid);
 
 pub const CountInfo = struct {
     /// The count it was restored or forked from, and the kernel number at the moment it
@@ -65,6 +84,10 @@ pub fn CountsSized(comptime size: types.Size) type {
         gap_len: u32 = 0,
         /// In the order they were taken.
         moments: [size.moments]Moment = undefined,
+        /// By moment, the time of the first commits from its `commit` on, as `Parent.time`.
+        times: [size.moments]?u64 = undefined,
+        /// By moment, what was reported in the minutes before it.
+        pasts: [size.moments]past_mod.Past = undefined,
         moment_len: u32 = 0,
 
         /// Opens a count. The first one has no parent; one opened by a restore or a fork starts from
@@ -76,7 +99,7 @@ pub fn CountsSized(comptime size: types.Size) type {
             }
             const id: Count = self.len;
             self.infos[id] = .{
-                .parent = if (parent) |p| .{ .count = p, .below = below, .commit = commit } else null,
+                .parent = if (parent) |p| .{ .count = p, .below = below, .commit = commit, .held = commit } else null,
                 .start = below,
                 .drained = below,
                 .commit = commit,
@@ -84,6 +107,39 @@ pub fn CountsSized(comptime size: types.Size) type {
             };
             self.len += 1;
             return id;
+        }
+
+        /// Opens a count at the moment of a checkpoint.
+        pub fn openAt(self: *Self, to: Moment) Error!Count {
+            const c = try self.open(to.count, to.kernel, to.commit);
+            const i = &self.infos[c];
+            i.parent.?.held = to.held();
+            i.commit = to.held();
+            i.delivered = to.held();
+            return c;
+        }
+
+        /// Transaction `tid` was applied in count `c`.
+        pub fn applied(self: *Self, c: Count, tid: Tid) Error!void {
+            const i = try self.info(c);
+            i.commit = @max(i.commit, tid);
+            // Of a computer restored to before any commit was seen, the kernel had at most this one and the
+            // next under way.
+            if (i.parent) |*p| if (p.commit == unknown) {
+                p.commit = tid +| 1;
+            };
+        }
+
+        /// The commits of count `c` up to `through` have the time `time`, if they had none.
+        pub fn timed(self: *Self, c: Count, through: Tid, time: u64) Error!void {
+            const i = try self.info(c);
+            const last = @min(through, i.commit);
+            if (i.parent) |*p| if (p.time == null and p.commit <= last) {
+                p.time = time;
+            };
+            for (self.moments[0..self.moment_len], self.times[0..self.moment_len]) |*m, *t| {
+                if (m.count == c and t.* == null and m.commit <= last) t.* = time;
+            }
         }
 
         pub fn info(self: *Self, c: Count) Error!*CountInfo {
@@ -239,20 +295,53 @@ pub fn CountsSized(comptime size: types.Size) type {
         }
 
         /// Keeps a moment. A fact's window starts at the last moment it comes after, so the oldest is
-        /// the one to let go: without it a window starts earlier and more gaps reach the fact.
-        pub fn addMoment(self: *Self, m: Moment) Error!void {
+        /// the one to let go: without it a window starts earlier and more gaps reach the fact. `time` is
+        /// that of the last commits judged, for one no transaction was under way at. Gives the place for what
+        /// was reported before it.
+        pub fn addMoment(self: *Self, m: Moment, time: ?u64) Error!*past_mod.Past {
             if (m.count >= self.len) return error.UnknownCount;
             if (self.moment_len == size.moments) {
                 self.infos[self.moments[0].count].moments_gone = true;
                 std.mem.copyForwards(Moment, self.moments[0 .. size.moments - 1], self.moments[1..]);
+                std.mem.copyForwards(?u64, self.times[0 .. size.moments - 1], self.times[1..]);
+                std.mem.copyForwards(past_mod.Past, self.pasts[0 .. size.moments - 1], self.pasts[1..]);
                 self.moment_len -= 1;
             }
             self.moments[self.moment_len] = m;
+            self.times[self.moment_len] = if (m.commit <= self.infos[m.count].commit) time else null;
             self.moment_len += 1;
+            return &self.pasts[self.moment_len - 1];
+        }
+
+        /// What was reported before moment `m`; null when it was let go, or never came.
+        pub fn pastOf(self: *const Self, m: *const Moment) ?*const past_mod.Past {
+            for (self.moments[0..self.moment_len], self.pasts[0..self.moment_len]) |*x, *p| {
+                if (x.count == m.count and x.kernel == m.kernel and x.commit == m.commit and x.boundary == m.boundary) return p;
+            }
+            return null;
+        }
+
+        /// The places of the moments that the report numbered `n` of count `c` came before, whose lines came
+        /// first.
+        pub fn lateFor(self: *Self, c: Count, n: Number) []past_mod.Past {
+            var from = self.moment_len;
+            while (from > 0 and self.moments[from - 1].count == c and self.moments[from - 1].kernel > n) from -= 1;
+            return self.pasts[from..self.moment_len];
         }
 
         /// A fact's place in its own source: its commit, or the boundary's number.
-        pub const Place = union(enum) { commit: Tid, boundary: u64 };
+        pub const Place = union(enum) {
+            commit: Tid,
+            boundary: u64,
+
+            /// Whether the fact comes after moment `m` of its count.
+            pub fn isAfter(self: Place, m: *const Moment) bool {
+                return switch (self) {
+                    .commit => |t| t > m.commit,
+                    .boundary => |n| n > m.boundary,
+                };
+            }
+        };
 
         /// Where the gap window of a fact of count `c` starts: the kernel number at the moment of the
         /// last checkpoint or restore of its count that the fact comes after, by its own source. With
@@ -260,13 +349,8 @@ pub fn CountsSized(comptime size: types.Size) type {
         /// instead: the fault `window_at_line` plants.
         pub fn windowStart(self: *const Self, c: Count, place: Place, at_line: bool) Error!Number {
             var lo = (try self.infoConst(c)).start;
-            for (self.moments[0..self.moment_len]) |m| {
-                if (m.count != c) continue;
-                const after = switch (place) {
-                    .commit => |t| t > m.commit,
-                    .boundary => |n| n > m.boundary,
-                };
-                if (!after) continue;
+            for (self.moments[0..self.moment_len]) |*m| {
+                if (m.count != c or !place.isAfter(m)) continue;
                 const k = if (at_line) m.kernel_at_line else m.kernel;
                 if (k > lo) lo = k;
             }
@@ -348,10 +432,13 @@ test "with every gap taken the nearest two become one, and no loss is refused or
 }
 
 test "a checkpoint past the last the table holds moves the window's start as any other" {
-    var c: Counts = .{};
+    const c = try testing.allocator.create(Counts);
+    defer testing.allocator.destroy(c);
+    c.len = 0;
+    c.moment_len = 0;
     const boot = try c.open(null, 0, 0);
     for (1..limits.moments + 10) |i| {
-        try c.addMoment(.{ .count = boot, .kernel = i * 10, .kernel_at_line = i * 10, .commit = @intCast(i), .boundary = i });
+        _ = try c.addMoment(.{ .count = boot, .kernel = i * 10, .kernel_at_line = i * 10, .commit = @intCast(i), .boundary = i }, null);
     }
     try testing.expectEqual(@as(Number, (limits.moments + 9) * 10), try c.windowStart(boot, .{ .commit = limits.moments + 10 }, false));
 }

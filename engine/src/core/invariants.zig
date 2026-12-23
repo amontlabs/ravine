@@ -257,6 +257,8 @@ const state_rules = [_]Rule{
     .{ .path = "operations.work.open_port.port.computer", .rule = .live },
     .{ .path = "operations.work.close_port.port", .rule = .live },
     .{ .path = "operations.work.close_port.computer", .rule = .live },
+    // The link a close makes room for may be denied, or its time pass, before the close is answered.
+    .{ .path = "operations.work.close_port.then", .rule = .issued },
     .{ .path = "operations.work.change_rules.change.computer", .rule = .live },
     .{ .path = "operations.work.answer_ask.computer", .rule = .live },
     .{ .path = "operations.work.apply_extension.change.computer", .rule = .live },
@@ -329,6 +331,8 @@ fn homeOf(comptime T: type) ?IdHome {
 }
 
 fn ruleIndex(comptime rules: []const Rule, comptime path: []const u8) ?usize {
+    // A byte compared is a branch: every path against the longest name there is.
+    @setEvalBranchQuota(100 * rules.len);
     for (rules, 0..) |rule, i| {
         if (std.mem.eql(u8, rule.path, path)) return i;
     }
@@ -696,7 +700,8 @@ fn checkGrants(grants: []const api.PortRange) InvariantError!void {
 
 /// What a report and a pre-grant leave: listeners only of a computer whose run may go on; an
 /// open pre-granted port covered by a pre-grant; and a covered listener not passed over of a
-/// computer that listens has its port, unless a table is full or its opening is due.
+/// computer that listens has its port, unless a sign-in waits for that port, a table is full or its
+/// opening is due.
 fn checkReach(state: *const State) InvariantError!void {
     const ports = state.ports.constSlice();
     const grants = state.port_grants.constSlice();
@@ -727,7 +732,7 @@ fn checkReach(state: *const State) InvariantError!void {
                 break;
             }
         }
-        if (!has_row) missing_port = true;
+        if (!has_row and !state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) missing_port = true;
     }
     for (ports) |*p| {
         switch (p.state) {
@@ -905,7 +910,9 @@ fn races(a: Touch, b: Touch) bool {
             .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .answer, .extension, .service => return false,
         },
         .answer => |x| switch (b) {
-            .answer => |y| return x.computer == y.computer and std.mem.eql(u8, x.fingerprint, y.fingerprint),
+            // Each request held has a line of its own, and an answer is of its line: the same request
+            // may be held and answered again while an answer to the one before it is under way.
+            .answer => |y| return x.computer == y.computer and x.line == y.line,
             .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .extension, .service => return false,
         },
         // One extension's change at a time on each computer, and one install or enable at a
@@ -1066,7 +1073,14 @@ fn checkOperations(state: *const State) InvariantError!void {
                             if (!sameRuleRow(state, w.change.computer, r)) return error.OperationCannotFinish;
                         }
                     },
-                    .remove => if (present == w.narrowing) return error.OperationCannotFinish,
+                    // A narrowing asked after a widening may have taken its rule out too: the
+                    // extension the rule is of was turned off. The widening then takes nothing in.
+                    .remove => if (present) {
+                        if (w.narrowing) return error.OperationCannotFinish;
+                    } else if (!w.narrowing) {
+                        const at = state_mod.indexOf(&state.computer_marks, w.change.computer) orelse return error.RowMissing;
+                        if (!state.computer_marks.items[at].passed(w.epoch)) return error.OperationCannotFinish;
+                    },
                     // Off is in force from its call on, and on once it is done.
                     .ask_unlisted => if ((try computerOf(state, w.change.computer)).ask_unlisted) return error.OperationCannotFinish,
                 }

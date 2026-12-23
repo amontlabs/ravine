@@ -148,6 +148,8 @@ pub const Options = struct {
     /// How long the start waits for the names of the disk, which give the guest's first changes
     /// their paths. A disk with more names than are read by then starts with the rest unread.
     names_wait_ms: u32 = 1000,
+    /// How long after something was said once it is said again to an engine that has not said it has it.
+    owed_beat_ns: u64 = owed.beat_ns,
     /// The link of the computer's lines to the engine's recorder.
     record: record_mod.Options = .{},
     /// What a sender of a sign-in link has to finish its frame.
@@ -229,6 +231,7 @@ pub const Runner = struct {
     // Storage.
     sio: ?storage.io.PosixStorageIo = null,
     store: ?storage.Store = null,
+    place: ?storage.journal_place.Keeper = null,
     disk_bytes: u64 = 0,
     disk: ext4.FdBlockReader = .{ .fd = -1, .size = 0 },
     obs: ?*observer.Observer = null,
@@ -312,7 +315,7 @@ pub const Runner = struct {
     /// What is said once, kept until the engine has it.
     owed_numbers: owed.Numbers = .{},
     owed_links: owed.Links,
-    owed_ends: owed.Ends,
+    owed_asks: owed.Asks,
     ports: signin_mod.Ports = undefined,
     ports_ready: bool = false,
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
@@ -341,7 +344,7 @@ pub const Runner = struct {
             .helper = .init(opts.computer, opts.generation),
             .attached = .{ .computer = opts.computer },
             .owed_links = .{ .numbers = &r.owed_numbers },
-            .owed_ends = .{ .numbers = &r.owed_numbers },
+            .owed_asks = .init(&r.owed_numbers),
             .net = .{ .gpa = gpa, .computer_text = undefined, .roots = opts.roots, .ca_send_timeout_ms = opts.ca_send_timeout_ms },
         };
         lease.hex16(&r.hex, opts.computer);
@@ -580,22 +583,17 @@ pub const Runner = struct {
         var key: [8]u8 = undefined;
         try sys.randomBytes(&key);
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
-        var first_start = false;
-        const place = r.firstPlace() catch |err| blk: {
-            switch (err) {
-                error.NotFound => first_start = true,
-                else => r.sayLine("where the disk's journal was at first is not known: {t}", .{err}),
-            }
-            break :blk null;
-        };
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = place })) |o| {
+        r.place = .{ .s = s, .newest = &st.newest, .ctx = r, .failed = placeFailed };
+        const place = if (r.place) |*p| p else return error.NoStorage;
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .place = place })) |o| {
             obs.* = o;
             r.obs = obs;
-            if (first_start) if (obs.journalPlace()) |now| r.keepPlace(now);
         } else |err| {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
             onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
+            // What cannot be kept is one with the gap just said.
+            _ = place.keep(null);
             if (r.link) |l| l.diskUnread();
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
@@ -604,20 +602,9 @@ pub const Runner = struct {
         if (r.obs != null) r.threads[4] = try std.Thread.spawn(.{}, namesLoop, .{r});
     }
 
-    /// Where the disk's journal was at its first start, by the file that start wrote. A guest's root can
-    /// move the journal: the log a later start finds elsewhere was followed by no run.
-    fn firstPlace(r: *Runner) !u64 {
-        var buf: sys.PathBuf = undefined;
-        const text = try sys.readFileAlloc(r.gpa, try r.pathIn(&buf, storage.chain.journal_place), 32);
-        defer r.gpa.free(text);
-        return std.fmt.parseInt(u64, std.mem.trimEnd(u8, text, "\n"), 16);
-    }
-
-    fn keepPlace(r: *Runner, place: u64) void {
-        var buf: [17]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{x:0>16}\n", .{place}) catch return;
-        sys.writeFileAtomic(r.dir(), storage.chain.journal_place, text) catch |err|
-            r.sayLine("where the disk's journal is could not be kept, for the starts after this one: {t}", .{err});
+    fn placeFailed(ctx: *anyopaque, what: []const u8, err: storage.io.Error) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        r.sayLine("whether the log of the disk is followed could not be {s}: {t}", .{ what, err });
     }
 
     /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
@@ -1062,16 +1049,40 @@ pub const Runner = struct {
     /// gvproxy started again when it ended by itself, and the computer paused when the store
     /// failed a copy or a flush.
     fn tickLoop(r: *Runner) void {
+        var aged_at: ?u64 = null;
         while (!r.stopping.load(.acquire)) {
             r.sleepOrWake(r.opts.tick_ms);
             if (r.stopping.load(.acquire)) return;
-            if (r.hook_ready) r.hook.nudge();
+            if (r.hook_ready) {
+                r.hook.nudge();
+                r.ageBlocks(&aged_at);
+            }
             r.tick();
             // libkrun writes it, and never looks at how large it is.
             r.krun_log.hold();
             // With no lock of the runner's: a monitor that does not read is waited for, briefly.
             r.sayOwed();
         }
+    }
+
+    /// Tells the observer how long the computer ran since `last`, for the blocks that wait for a commit.
+    /// Not while the guest has the hook's lock, which it may keep for as long as a copy takes: the next
+    /// tick tells it then.
+    fn ageBlocks(r: *Runner, last: *?u64) void {
+        const obs = r.obs orelse return;
+        const now = sys.tryAwakeNs() catch return;
+        r.mutex.lock();
+        const runs = switch (r.phase) {
+            .booted => true,
+            .waiting, .holding, .paused, .exited => false,
+        };
+        r.mutex.unlock();
+        if (runs) {
+            if (!r.hook.tryEnter()) return;
+            defer r.hook.leave();
+            obs.ageLoose(now -| (last.* orelse now));
+        }
+        last.* = now;
     }
 
     fn tick(r: *Runner) void {
@@ -1085,8 +1096,20 @@ pub const Runner = struct {
     fn sayOwed(r: *Runner) void {
         if (!r.serving) return;
         const now = sys.tryAwakeNs() catch return;
-        r.owed_links.beatAt(&r.server, now, owed.beat_ns);
-        r.owed_ends.beatAt(&r.server, now, owed.beat_ns);
+        r.owed_links.beatAt(&r.server, now, r.opts.owed_beat_ns);
+        r.owed_asks.beatAt(&r.server, now, r.opts.owed_beat_ns);
+        r.net.eachHeld(r, stillHeld, heldLooked);
+    }
+
+    /// A request held at this beat.
+    fn stillHeld(r: *Runner, fp: *const boundary.hold.Fingerprint, version: u64, copies: u16) void {
+        const now = sys.tryAwakeNs() catch return;
+        r.owed_asks.stillHeld(&r.server, fp, version, copies, now, r.opts.owed_beat_ns);
+    }
+
+    /// Every request held now was looked at.
+    fn heldLooked(r: *Runner) void {
+        r.owed_asks.looked(&r.server, sys.tryAwakeNs() catch return);
     }
 
     /// gvproxy that ended, started again (GvLease): with the newest of the policy the helper
@@ -1171,6 +1194,7 @@ pub const Runner = struct {
     /// settled without them, and every opinion that leaves written.
     fn lastOpinions(r: *Runner) void {
         if (!r.bridge_ready) return;
+        if (r.obs) |obs| obs.finishLoose();
         r.bridge_mutex.lock();
         defer r.letBridgeGo();
         // The rings are read from the helper's own mapping, which stays until the end; with none,
@@ -1310,41 +1334,19 @@ pub const Runner = struct {
     fn heldEvent(ctx: *anyopaque, fp: *const boundary.hold.Fingerprint, version: u64, copies: u16) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        var key_hex: [64]u8 = undefined;
-        var body_hex: [64]u8 = undefined;
-        const body: []const u8 = if (fp.read) hexOf(&body_hex, fp.body) else "";
-        var shown: [boundary.hold.path_shown_max]u8 = undefined;
-        owed.heldAgain(&r.owed_ends, fp.key);
-        r.server.push(.{ .held = .{
-            .fingerprint = hexOf(&key_hex, fp.key),
-            .host = fp.host(),
-            .port = fp.port,
-            .method = fp.method(),
-            .path = fp.shownTarget(&shown),
-            .body_sha256 = body,
-            .rule_version = version,
-            .copies = copies,
-            .rule = fp.heldRule(),
-            .tool = fp.heldTool(),
-            .service = fp.service,
-        } });
+        r.owed_asks.isHeld(&r.server, fp, version, copies, sys.tryAwakeNs() catch 0);
     }
 
     fn spentEvent(ctx: *anyopaque, key: boundary.hold.Key, gen: u32) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        var key_hex: [64]u8 = undefined;
-        r.server.push(.{ .yes_spent = .{ .fingerprint = hexOf(&key_hex, key), .line = gen } });
+        r.owed_asks.spent(&r.server, key, gen, sys.tryAwakeNs() catch 0);
     }
 
     fn endedEvent(ctx: *anyopaque, key: boundary.hold.Key, why: boundary.hold.Ended) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        r.owed_ends.say(&r.server, &.init(key, why), sys.tryAwakeNs() catch 0);
-    }
-
-    fn hexOf(buf: *[64]u8, bytes: [32]u8) []const u8 {
-        return std.fmt.bufPrint(buf, "{x}", .{bytes}) catch buf[0..0];
+        r.owed_asks.ended(&r.server, key, why, sys.tryAwakeNs() catch 0);
     }
 
     // --- Commands.
@@ -1357,7 +1359,7 @@ pub const Runner = struct {
             .numbered => return .ok,
             .taken => |t| {
                 r.owed_links.taken(t.n);
-                r.owed_ends.taken(t.n);
+                r.owed_asks.taken(t.n);
                 return .ok;
             },
             // The ports keep their own lock: a slow callback never holds up another command.
@@ -1409,7 +1411,7 @@ pub const Runner = struct {
                 // What no engine said it has. The ends come before the requests held now.
                 const now = sys.tryAwakeNs() catch 0;
                 r.owed_links.again(&r.server, now);
-                r.owed_ends.again(&r.server, now);
+                r.owed_asks.again(&r.server, now);
                 r.net.askAgain();
                 r.ports.finishedAgain();
                 // The engine came back: it learns the computer's listeners again too.
@@ -1428,7 +1430,7 @@ pub const Runner = struct {
                 if (r.givenUp(conn, cmd)) return refused;
                 return switch (cmd.*) {
                     .checkpoint => |k| r.checkpoint(k.id, conn.fd),
-                    .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
+                    .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id, conn.fd),
                     else => refused,
                 };
             },
@@ -1866,7 +1868,11 @@ pub const Runner = struct {
                 return !w.r.stopping.load(.acquire) and peerThere(w.asker);
             }
         };
-        const made = r.hook.takeMomentIf(id, Waiting{ .r = r, .asker = asker }, Waiting.wanted) catch return failed;
+        const made = r.hook.takeMomentIf(id, Waiting{ .r = r, .asker = asker }, Waiting.wanted) catch |err| return switch (err) {
+            // Asked again by an engine that did not hear of it: the same request, the same answer.
+            error.Stale => if (r.holdsCheckpoint(id)) .ok else failed,
+            else => failed,
+        };
         if (!made) return refused;
         // Only of a moment made: a mark says that the lines from before its checkpoint have come.
         if (r.link) |l| l.diskAt(id);
@@ -1882,19 +1888,63 @@ pub const Runner = struct {
         return .ok;
     }
 
-    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) control.Reply {
-        r.forkInto(target_id, dest_dir, if (fork_id != 0) fork_id else target_id) catch |err| return switch (err) {
+    /// Whether checkpoint `id` was made and is on the disk: it is in the chain, and no flush that was
+    /// to take it is still to come or failed. The disk's turn is held.
+    fn holdsCheckpoint(r: *Runner, id: u64) bool {
+        const store = if (r.store) |*s| s else return false;
+        r.hook.enter();
+        defer r.hook.leave();
+        if (store.disk_unsure or std.mem.indexOfScalar(u64, store.moments[0..store.moment_count], id) != null) return false;
+        const chain = storage.chain.Chain.load(store.s) catch return false;
+        return std.mem.indexOfScalar(u64, chain.deltaIds(), id) != null or std.mem.indexOfScalar(u64, chain.baseIds(), id) != null;
+    }
+
+    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64, asker: Fd) control.Reply {
+        r.forkInto(target_id, dest_dir, if (fork_id != 0) fork_id else target_id, asker) catch |err| return switch (err) {
             error.Refused => refused,
             error.Failed => failed,
         };
         return .ok;
     }
 
+    /// Makes the disk of fork `fork_id` in this computer's folder. The write hook's lock is held for
+    /// the clone alone: the rest takes as long as the whole disk takes to read, and the guest's writes
+    /// go on beside it (`storage.fork.begin`). The caller holds `disk_mutex`, so the store lists the
+    /// same checkpoints all along. Returns whether nobody can vouch for the log of that checkpoint
+    /// (`storage.journal_place.doubted`), which the fork then says at its first start.
+    fn makeFork(r: *Runner, target_id: u64, fork_id: u64, asker: Fd) error{ Refused, Failed }!bool {
+        const st = if (r.store) |*s| s else return error.Failed;
+        var line: [storage.fork.log_line_max]u8 = undefined;
+        var said: std.Io.Writer = .fixed(&line);
+        defer daemon.logLine(r.dir(), said.buffered());
+        var doubted = false;
+        var job = job: {
+            r.hook.enter();
+            defer r.hook.leave();
+            // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
+            const chain = storage.chain.Chain.load(st.s) catch return error.Failed;
+            const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
+                std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
+            if (!known) return error.Refused;
+            doubted = storage.journal_place.doubted(st.s, target_id);
+            break :job storage.fork.begin(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said) catch return error.Failed;
+        };
+        while (!job.isMade()) {
+            if (!peerThere(asker)) {
+                job.abandon(st) catch return error.Failed;
+                return error.Refused;
+            }
+            job.advance(st) catch return error.Failed;
+        }
+        return doubted;
+    }
+
     /// Forks checkpoint `target_id` into `dest_dir`: its disk, scrubbed of logins, and the
     /// token that makes the fork's SSH host keys its own. The token is in place before the disk,
     /// so a disk in `dest_dir` never boots as its parent; anything that fails takes back what it
-    /// put there, and `dest_dir` itself once empty.
-    fn forkInto(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) error{ Refused, Failed }!void {
+    /// put there, and `dest_dir` itself once empty. So does a fork given up, whose connection
+    /// `asker` closed: nobody waits for its disk any more.
+    fn forkInto(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64, asker: Fd) error{ Refused, Failed }!void {
         if (!r.hook_ready) return error.Failed;
         var db: sys.PathBuf = undefined;
         const dest = sys.pathZ(&db, "{s}", .{dest_dir}) catch return error.Refused;
@@ -1916,22 +1966,7 @@ pub const Runner = struct {
         errdefer if (made_dir) sys.rmdir(dest) catch |err| switch (err) {
             error.WriteFailed => {},
         };
-        {
-            // The store is the write hook's: no change lands while the fork reads it.
-            r.hook.enter();
-            defer r.hook.leave();
-            const st = if (r.store) |*s| s else return error.Failed;
-            // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
-            const chain = storage.chain.Chain.load(st.s) catch return error.Failed;
-            const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
-                std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
-            if (!known) return error.Refused;
-            var line: [storage.fork.log_line_max]u8 = undefined;
-            var said: std.Io.Writer = .fixed(&line);
-            const result = storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said);
-            daemon.logLine(r.dir(), said.buffered());
-            result catch return error.Failed;
-        }
+        const doubted = try r.makeFork(target_id, fork_id, asker);
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
         const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, fork_id)) catch return error.Failed;
@@ -1947,6 +1982,12 @@ pub const Runner = struct {
         token[16] = '\n';
         sys.writeFileAtomic(dest, "fork.token", &token) catch return error.Failed;
         errdefer sys.unlink(dest_token) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        var pb: sys.PathBuf = undefined;
+        const dest_place = sys.pathZ(&pb, "{s}/{s}", .{ dest_dir, storage.chain.journal_place }) catch return error.Refused;
+        if (doubted) sys.writeFileAtomic(dest, storage.chain.journal_place, storage.journal_place.forked_unfollowed) catch return error.Failed;
+        errdefer if (doubted) sys.unlink(dest_place) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         sys.rename(made, dest_disk) catch return error.Failed;

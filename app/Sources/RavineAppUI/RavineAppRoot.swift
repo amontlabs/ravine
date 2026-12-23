@@ -29,6 +29,26 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
     static let storageKey = "ravine.appearance"
 }
 
+/// What the app delegate asks of AppKit, and shows, while it quits. A test gives its own, so that
+/// nothing ends and nothing shows.
+@MainActor
+struct QuitSurface {
+    var terminate: () -> Void = { NSApp.terminate(nil) }
+    var reply: (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
+    /// Says why the computers could not be stopped; whether to quit and leave them running.
+    var quitsWithComputersRunning: (_ reason: String) -> Bool = { reason in
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Couldn't stop all computers."
+        alert.informativeText = reason
+        alert.addButton(withTitle: "Stay Open")
+        alert.addButton(withTitle: "Quit and Keep Running")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+    var showsProgress = true
+}
+
 /// Owns the store for the life of the process: it connects once the app has launched (starting
 /// the bundled `ravine-engine` alongside the app if none is running yet), handles quit choices
 /// when computers are active, stops an idle app-launched engine cleanly, and closes its
@@ -48,6 +68,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     private var quitTask: Task<Void, Never>?
     private var quitTimeoutTask: Task<Void, Never>?
     private var quitProgressPanel: NSPanel?
+    private let quitSurface: QuitSurface
 
     /// The longest a quit waits for the store to close its connection.
     private static let stopLimit: Duration = .seconds(2)
@@ -67,13 +88,25 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             local: store, registry: HostRegistry(dataDirectory: data),
             transportFactory: FleetStore.sshTransports,
             dataDirectory: data)
+        self.quitSurface = QuitSurface()
         super.init()
     }
 
-    /// Triggers termination with a one-off override (`nil` follows the saved `QuitBehavior`).
+    init(launcher: EngineLauncher, store: RavineStore, fleet: FleetStore, quitSurface: QuitSurface) {
+        self.engineLauncher = launcher
+        self.store = store
+        self.fleet = fleet
+        self.quitSurface = quitSurface
+        super.init()
+    }
+
+    /// Triggers termination with a one-off override (`nil` follows the saved `QuitBehavior`). AppKit
+    /// may refuse it without asking the delegate, as while a Save panel is up: the override is of this
+    /// quit alone, never of a later one.
     func requestQuit(override behavior: QuitBehavior? = nil) {
         quitOverride = behavior
-        NSApp.terminate(nil)
+        quitSurface.terminate()
+        quitOverride = nil
     }
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
@@ -94,6 +127,12 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.applicationIconImage = RavineIconRenderer.appIconImage()
         NSApp.activate()
         KeyboardFocusTracker.shared.install()
+        // Never taken away: the delegate lives as long as the app.
+        _ = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [fleet] _ in
+            MainActor.assumeIsolated { fleet.macWillSleep() }
+        }
         fleet.start()
     }
 
@@ -126,9 +165,20 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             isLive: store.connectionState.isLive,
             projection: store.projection,
             savedBehavior: QuitBehavior.load(),
-            override: overrideChoice
+            override: overrideChoice,
+            making: fleet.recipeRuns.compactMap(\.making)
         )
+        carryOut(plan)
+        return .terminateLater
+    }
+
+    private func carryOut(_ plan: QuitPlan) {
         switch plan {
+        case .confirmStopping(let making, let next):
+            _ = termination.enterAsking()
+            quitTask = Task { @MainActor [weak self] in
+                self?.confirmStopping(making, then: next)
+            }
         case .quitUnconnected:
             finishQuittingApp(limit: Self.stopLimit + Self.engineExitLimit) { store, fleet, launcher in
                 await QuitWork.stopUnconnectedEngine(
@@ -146,7 +196,24 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         case .stopComputersAndQuit:
             beginStoppingComputersAndQuit()
         }
-        return .terminateLater
+    }
+
+    /// Asks before a quit ends the making of computers from recipes. They end with the quit's own work
+    /// (`QuitWork`), so a no to what is asked after this leaves them going.
+    private func confirmStopping(_ making: [RecipeSetupRun.Making], then next: QuitPlan) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = QuitMakingWords.headline(making)
+        alert.informativeText = QuitMakingWords.detail(making)
+        alert.addButton(withTitle: "Quit").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            cancelQuitOnce()
+            return
+        }
+        guard termination.enterQuittingApp() else { return }
+        carryOut(next)
     }
 
     private func runQuitPrompt(summary: ActiveComputersSummary) {
@@ -191,9 +258,11 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     private func beginStoppingComputersAndQuit() {
         guard termination.enterStoppingComputers() else { return }
         let model = QuitProgressModel(status: "Stopping computers…")
-        showQuitProgressPanel(model: model)
+        if quitSurface.showsProgress { showQuitProgressPanel(model: model) }
         quitTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // Else one could make a computer once the others are stopped.
+            await self.fleet.stopRecipeRuns()
             let outcome = await QuitStopCoordinator.stopAllComputers(
                 in: self.store,
                 timeout: Self.computerStopLimit,
@@ -206,24 +275,15 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             case .cancelled:
                 break
             case .failed(let reason):
-                self.cancelQuitOnce()
-                self.presentStopFailureAlert(reason: reason)
-            }
-        }
-    }
-
-    private func presentStopFailureAlert(reason: String) {
-        NSApp.activate()
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Couldn't stop all computers."
-        alert.informativeText = reason
-        alert.addButton(withTitle: "Stay Open")
-        alert.addButton(withTitle: "Quit and Keep Running")
-        let response = alert.runModal()
-        if response == .alertSecondButtonReturn {
-            Task { @MainActor [weak self] in
-                self?.requestQuit(override: .keepRunning)
+                // AppKit waits for its answer until the person gave theirs. Asked to terminate anew from
+                // this task it would turn the run loop inside it, and no other task of the main actor,
+                // the one that answers AppKit among them, runs before this one returns.
+                if self.quitSurface.quitsWithComputersRunning(reason) {
+                    _ = self.termination.enterQuittingApp()
+                    self.finishQuittingAppOnly()
+                } else {
+                    self.cancelQuitOnce()
+                }
             }
         }
     }
@@ -328,14 +388,14 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
 
     private func cancelQuitOnce() {
         guard termination.cancel() else { return }
-        NSApp.reply(toApplicationShouldTerminate: false)
+        quitSurface.reply(false)
     }
 
     private func replyOnce() {
         guard termination.reply() else { return }
         cleanupQuitWork()
         stopTracing()
-        NSApp.reply(toApplicationShouldTerminate: true)
+        quitSurface.reply(true)
     }
 
     /// Writes the trace to disk and stops observing AppKit, before the app quits. `SIGUSR1`
@@ -476,18 +536,19 @@ private struct MenuBarLabel: View {
     }
 }
 
-/// What the preview windows follow on one host: its computers and their preview proxies.
-private struct PreviewKeep: Equatable {
+/// What the preview windows follow on one host: its computers, their preview proxies, and the
+/// forwards a page in one of them may load.
+struct PreviewKeep: Equatable {
     let host: HostID
     let history: String?
     let computers: [UInt64]
-    let proxies: [PortRow]
+    let ports: [PortRow]
 
     init(host: HostID, projection p: RavineProjection?) {
         self.host = host
         history = p?.history
         computers = p?.computers.map(\.id) ?? []
-        proxies = p?.ports.filter { $0.kind == .preview } ?? []
+        ports = p?.ports.filter { $0.kind == .preview || $0.kind == .forward } ?? []
     }
 }
 

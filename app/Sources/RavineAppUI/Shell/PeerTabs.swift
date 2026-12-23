@@ -58,7 +58,7 @@ struct ShellAperture: View {
     static func model(_ computer: FleetComputerSummary, waiting: Int?, in store: RavineStore) -> ApertureModel {
         ApertureModel(
             summary: computer, profile: store.feed(computer.id).aperture,
-            waiting: waiting ?? store.waitingByComputer[computer.id, default: 0])
+            waiting: waiting ?? store.waitingByComputer[computer.id, default: 0], connected: store.connectionState.isConnected)
     }
 
     var body: some View {
@@ -99,6 +99,7 @@ struct SwitcherFlagBadges: View {
                     .frame(minWidth: 16, minHeight: 16)
                     .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.amberWash))
                     .help(WaitingWords.of(held: held, links: computer.waitingLinkCount))
+                    .accessibilityLabel(WaitingWords.of(held: held, links: computer.waitingLinkCount))
             }
             if computer.hasRecentGap {
                 Text("gap")
@@ -120,6 +121,7 @@ struct SwitcherFlagBadges: View {
                     .frame(minWidth: 16, minHeight: 16)
                     .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.carmineWash))
                     .help("Verify record failed")
+                    .accessibilityLabel("Verify record failed")
             }
         }
     }

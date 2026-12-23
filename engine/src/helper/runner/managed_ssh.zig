@@ -32,7 +32,8 @@ pub const peekHostKey = hostkey.peekHostKey;
 /// Pins the host key of the SSH server at `sock` in `{dir}/ssh/known_hosts` for computer
 /// `computer`, unless that file is already there: a pinned key is never replaced. The check
 /// first only spares the exchange; the write itself creates the file or leaves the one another
-/// writer put there meanwhile.
+/// writer put there meanwhile. One with nothing in it pins no key and counts as none: what a person
+/// who took the key out with `ssh-keygen -R`, as ssh itself advises, is left with.
 pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) void {
     ensureKnownHostsWithin(dir, computer, sock, peek_timeout_ms);
 }
@@ -40,10 +41,13 @@ pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) vo
 pub fn ensureKnownHostsWithin(dir: [:0]const u8, computer: u64, sock: [:0]const u8, timeout_ms: u32) void {
     var kh_buf: sys.PathBuf = undefined;
     const kh = sys.pathZ(&kh_buf, "{s}/ssh/known_hosts", .{dir}) catch return;
-    if (sys.stat(kh)) |_| return else |err| switch (err) {
-        error.NotFound => {},
+    const emptied = if (sys.stat(kh)) |info| switch (info.kind) {
+        .file => if (info.size == 0) true else return,
+        .directory, .symlink, .socket, .other => return,
+    } else |err| switch (err) {
+        error.NotFound => false,
         else => return,
-    }
+    };
     var key: Key = undefined;
     peekHostKey(sock, timeout_ms, &key) catch return;
     var line: [line_max_len]u8 = undefined;
@@ -51,6 +55,11 @@ pub fn ensureKnownHostsWithin(dir: [:0]const u8, computer: u64, sock: [:0]const 
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_dir = sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}) catch return;
     sys.mkdirPrivate(ssh_dir) catch return;
+    // The caller pins for one session at a time; what else was written there meanwhile stays.
+    if (emptied) {
+        const info = sys.stat(kh) catch return;
+        if (info.size == 0) sys.unlink(kh) catch return;
+    }
     _ = sys.writeFileNew(ssh_dir, "known_hosts", text) catch return;
 }
 
@@ -79,6 +88,8 @@ const Script = struct {
     stall: bool = false,
     /// A known_hosts another pin writes while the exchange runs, before the server's reply.
     pinned_meanwhile: ?[]const u8 = null,
+    /// Whether the folder has a known_hosts with nothing in it before the exchange.
+    emptied: bool = false,
 };
 
 const test_key: Key = key_prefix.* ++ @as([32]u8, @splat(0x5a));
@@ -256,9 +267,17 @@ fn pinWithTimeout(p: *Pinned, script: Script, timeout_ms: u32) !void {
     p.* = .{};
     try p.dir.make();
     errdefer p.dir.remove();
+    if (script.emptied) {
+        var b: sys.PathBuf = undefined;
+        const ssh_dir = try sys.pathZ(&b, "{s}/ssh", .{p.dir.path});
+        try sys.mkdirPrivate(ssh_dir);
+        try writeTestKnownHosts(ssh_dir, "");
+    }
     var s: Server = .{ .script = script };
     try s.start(p.dir.path);
     ensureKnownHostsWithin(p.dir.path, 42, s.path, timeout_ms);
+    // One that made no connection leaves the server waiting for its first.
+    if (script.emptied) sys.close(try io.socket.connect(s.path));
     s.join();
     if (try p.dir.knownHosts(&p.buf)) |t| p.len = t.len;
 }
@@ -272,6 +291,13 @@ test "the host key of the guest's SSH is pinned for ravine-<computer>, private t
     var widest: [line_max_len]u8 = undefined;
     try testing.expect(knownHostsLine(&widest, std.math.maxInt(u64), &test_key) != null);
     try testing.expect(std.mem.startsWith(u8, r.text().?, "ravine-42 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"));
+}
+
+test "a known_hosts left empty, as ssh-keygen -R leaves it, pins nothing: the key is pinned again" {
+    var r: Pinned = undefined;
+    try pinWith(&r, .{ .emptied = true });
+    defer r.dir.remove();
+    try testing.expect(std.mem.startsWith(u8, r.text() orelse return error.TestUnexpectedResult, "ravine-42 ssh-ed25519 "));
 }
 
 test "a server that offers no ed25519 key, sends another type, a malformed or an oversized packet, has nothing pinned" {

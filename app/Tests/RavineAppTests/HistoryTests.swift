@@ -164,8 +164,100 @@ import Testing
 
     /// A state change whose state before is not known makes no entry.
     @Test func aStateChangeWithoutItsStateBeforeSaysNothing() {
-        let entries = Self.build([Self.state(1, "running"), Self.state(1, "stopped")])
-        #expect(entries.isEmpty)
+        #expect(Self.build([Self.state(1, "running")]).isEmpty)
+        #expect(Self.build([Self.state(1, "stopped")]).isEmpty)
+    }
+
+    /// A computer that ran and is stopped with no stop asked has an entry, which does not say that
+    /// anybody stopped it. One found stopped after Ravine lost sight of it is the same.
+    @Test func aStopNobodyAskedForIsTold() {
+        let run = [Self.state(1, "starting"), Self.state(1, "running")]
+        func titles(_ after: [(RavineEventKind, [String: Any])]) -> [String] {
+            Array(Self.build([Self.added(1, "web", state: "stopped")] + run + after).map(\.title).dropFirst(2))
+        }
+        #expect(titles([Self.state(1, "stopped")]) == ["web stopped"])
+        #expect(titles([Self.state(1, "pausing"), Self.state(1, "paused"), Self.state(1, "stopped")]) == ["Paused web", "web stopped"])
+        #expect(titles([Self.state(1, "not_observed"), Self.state(1, "stopped")]) == ["Lost sight of web", "web stopped"])
+        // It went while a pause or a resume of it was under way.
+        #expect(titles([Self.state(1, "pausing"), Self.state(1, "stopped")]) == ["web stopped"])
+        #expect(titles([Self.state(1, "pausing"), Self.state(1, "paused"), Self.state(1, "resuming"), Self.state(1, "stopped")])
+            == ["Paused web", "web stopped"])
+        #expect(titles([Self.state(1, "stopping"), Self.state(1, "stopped")]) == ["Stopped web"])
+        // A start that failed ran nothing, and says so where it was asked.
+        #expect(Self.build([Self.added(1, "web", state: "stopped"), Self.state(1, "starting"), Self.state(1, "stopped")]).map(\.title)
+            == ["Set up web"])
+    }
+
+    static func ask(_ line: Int, _ status: String, answer: String? = nil, copies: Int = 1, service: Int = 0) -> (RavineEventKind, [String: Any]) {
+        (.askLine, [
+            "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": line, "host": service == 0 ? "api.example.com" : "",
+            "port": 0, "method": "POST", "path": "/v1", "rule_version": 0, "status": status, "answer": answer ?? NSNull(),
+            "copies": copies, "revision": 1, "rule": "", "tool": "", "service": service,
+        ])
+    }
+
+    /// Copies of a request that come together are told first with their count: it was held all the same,
+    /// and is told held once.
+    @Test func aBurstOfOneRequestIsToldHeldOnce() {
+        for service in [0, 11434] {
+            let entries = Self.build([
+                Self.added(1, "web", state: "running"), Self.ask(1, "held", copies: 4, service: service),
+                Self.ask(1, "held", copies: 5, service: service), Self.ask(1, "not_answered", copies: 5, service: service),
+                Self.ask(2, "held", service: service), Self.ask(2, "held", copies: 2, service: service),
+            ])
+            #expect(entries.dropFirst().map(\.eventSeq) == [2, 5], "\(service)")
+            #expect(entries.dropFirst().allSatisfy { $0.title.hasPrefix("Held a ") })
+        }
+        #expect(Wire.event(.askLine, Self.ask(1, "held", copies: 4).1).affectsHistory)
+    }
+
+    /// To use up a yes that was kept, the engine puts a Deny in its line: nobody denied anything.
+    @Test func aYesTakenBackIsNotADenial() {
+        func titles(_ list: [(RavineEventKind, [String: Any])]) -> [String] {
+            Self.build([Self.added(1, "web", state: "running")] + list).dropFirst().map(\.title)
+        }
+        let held = "Held a request to api.example.com on web for your answer"
+        #expect(titles([Self.ask(1, "held"), Self.ask(1, "answered", answer: "allow_once"), Self.ask(1, "answered", answer: "deny")])
+            == [held, "Allow once for api.example.com on web", "Took back Allow once for api.example.com on web"])
+        #expect(titles([Self.ask(1, "held"), Self.ask(1, "answered", answer: "allow_and_add"), Self.ask(1, "answered", answer: "deny")])
+            == [held, "Allow & add for api.example.com on web", "Took back Allow & add for api.example.com on web"])
+        // Asked again after the yes, and denied: that is an answer.
+        #expect(titles([
+            Self.ask(1, "held"), Self.ask(1, "answered", answer: "allow_once"), Self.ask(1, "held", copies: 2), Self.ask(1, "answered", answer: "deny", copies: 2),
+        ]).last == "Deny for api.example.com on web")
+        #expect(titles([Self.ask(1, "held"), Self.ask(1, "answered", answer: "deny")]).last == "Deny for api.example.com on web")
+        #expect(titles([Self.ask(1, "answered", answer: "allow_once"), Self.ask(2, "answered", answer: "deny")]).last == "Deny for api.example.com on web")
+        #expect(titles([
+            Self.ask(1, "answered", answer: "allow_once", service: 11434), Self.ask(1, "answered", answer: "deny", service: 11434),
+        ]).last == "Took back Allow once for a call to port 11434 on this Mac for web")
+    }
+
+    /// A port is said open once it is: one another program holds never was.
+    @Test func aPortThatNeverOpenedIsNotSaidOpened() {
+        func opening(_ id: Int, _ port: Int, kind: String = "forward") -> (RavineEventKind, [String: Any]) {
+            (.portOpening, ["id": id, "computer": 1, "guest_port": port, "host_port": port, "kind": kind, "state": "opening"])
+        }
+        func open(_ id: Int) -> (RavineEventKind, [String: Any]) { (.portState, ["port": id, "state": "open", "computer": 1]) }
+        func closed(_ id: Int) -> (RavineEventKind, [String: Any]) { (.portClosed, ["port": id, "computer": 1]) }
+        let entries = Self.build([
+            Self.added(1, "web", state: "running"),
+            opening(4, 1455), closed(4), opening(5, 3000), open(5), closed(5), opening(6, 0, kind: "preview"), open(6), closed(6),
+            opening(7, 0, kind: "preview"), closed(7), opening(8, 8080),
+        ])
+        #expect(entries.dropFirst().map(\.title) == [
+            "Port 1455 of web did not open", "Opened port 3000 of web", "Closed port 3000 of web",
+            "Opened the preview of web", "Closed the preview of web", "The preview of web did not open",
+        ])
+        #expect(entries.dropFirst().map(\.eventSeq) == [3, 5, 6, 8, 9, 11])
+        #expect(Wire.event(.portState, open(5).1).affectsHistory)
+        // Events are missing between the two: whether it opened is not known.
+        let records = [
+            Wire.record(1, ends: true, .computerAdded, Self.added(1, "web", state: "running").1),
+            Wire.record(2, ends: true, .portOpening, opening(4, 1455).1), Wire.record(9, ends: true, .portClosed, closed(4).1),
+        ]
+        let gone = HistoryBuilder.build(
+            recordItems: [], liveEvents: records, projection: Wire.projection(FakeState(history: Self.h, seq: 9)), names: [:])
+        #expect(gone.first?.title == "Closed port 1455 of web")
     }
 
     /// A computer that goes before its setup finished failed to be set up; it was not dropped.

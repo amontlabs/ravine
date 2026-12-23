@@ -3,7 +3,7 @@ import RavineClient
 import SwiftUI
 
 /// One place Jump to can go, or one thing it can do.
-private struct JumpItem: Identifiable {
+struct JumpItem: Identifiable {
     enum Section: String, CaseIterable {
         case receipt = "Receipt"
         case goTo = "Go to"
@@ -55,7 +55,7 @@ struct JumpToPalette: View {
 
     var body: some View {
         let items = matches
-        let picked = Self.picked(in: items, id: pickedId)
+        let picked = Self.picked(in: items, id: pickedId, query: query)
 
         FloatingPanelLayer(
             width: Self.width, onDismiss: close, accessibilityIdentifier: RavineAccessibilityID.panelJumpTo,
@@ -100,10 +100,18 @@ struct JumpToPalette: View {
         .onExitCommand { escape() }
     }
 
-    /// An implicit selection never picks a disabled item or asks for a destructive action.
-    private static func picked(in items: [JumpItem], id: String?) -> String? {
+    /// The row Return opens: the one picked, else the place that matches `query` best, the first of those
+    /// that match alike. An action is picked only when no place matches, and an implicit selection never
+    /// picks a disabled item or asks for a destructive action.
+    static func picked(in items: [JumpItem], id: String?, query: String) -> String? {
         if let id, items.contains(where: { $0.id == id }) { return id }
-        return items.first { $0.confirm == nil && !$0.isDisabled }?.id ?? items.first?.id
+        let offered = items.filter { $0.confirm == nil && !$0.isDisabled }
+        let needle = Self.needle(query)
+        let places = offered.filter { $0.section != .actions }
+        guard !needle.isEmpty, places.first?.section != .receipt else { return (offered.first ?? items.first)?.id }
+        let scored = places.enumerated().map { (id: $0.element.id, score: Self.score(needle, of: $0.element) ?? 0, at: $0.offset) }
+        let best = scored.max { a, b in a.score != b.score ? a.score < b.score : a.at > b.at }
+        return (best?.id ?? offered.first?.id) ?? items.first?.id
     }
 
     /// Computes a list height that ends on a whole row (never cutting through row text and never
@@ -245,18 +253,35 @@ struct JumpToPalette: View {
     // MARK: Matching
 
     private var matches: [JumpItem] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let needle = trimmed.lowercased()
-        var out: [JumpItem] = []
+        let needle = Self.needle(query)
+        return Self.matching(
+            needle, in: items(searching: !needle.isEmpty), receipt: needle.isEmpty ? nil : receiptSpanItem(for: needle))
+    }
 
-        if !needle.isEmpty, let spanItem = receiptSpanItem(for: trimmed) {
-            out.append(spanItem)
-        }
+    static func needle(_ query: String) -> String { query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
-        let all = items(searching: !needle.isEmpty)
-        if needle.isEmpty {
-            return out + all.filter { !$0.searchOnly }
+    private static func haystack(_ item: JumpItem) -> String {
+        [item.title, item.detail ?? ""].joined(separator: " ").lowercased()
+    }
+
+    /// How well `item` matches; most of all one named exactly so.
+    private static func score(_ needle: String, of item: JumpItem) -> Int? {
+        fuzzyScore(needle, in: haystack(item)).map { $0 + (item.title.lowercased() == needle ? 100 : 0) }
+    }
+
+    /// The rows for what was typed. `receipt` is the one two checkpoints typed as `#12 #15` name, which
+    /// stands in for the checkpoints themselves.
+    static func matching(_ needle: String, in items: [JumpItem], receipt: JumpItem?) -> [JumpItem] {
+        var out = [receipt].compactMap { $0 }
+        if needle.isEmpty { return out + items.filter { !$0.searchOnly } }
+        let all = items.filter { receipt == nil || $0.section != .checkpoints }
+        let words = needle.split(whereSeparator: \.isWhitespace)
+        func holdsWords(_ item: JumpItem) -> Bool {
+            let text = haystack(item)
+            return words.allSatisfy { text.contains($0) }
         }
+        // Letters scattered over a row are a match only when no row holds the words typed.
+        let someHold = all.contains(where: holdsWords)
 
         // Preserve workbench section order while scoring matches within each section so places
         // to go stay ahead of mutating actions even while filtering.
@@ -264,10 +289,8 @@ struct JumpToPalette: View {
             let sectionItems = all.filter { $0.section == section }
             let scored = sectionItems
                 .compactMap { item -> (JumpItem, Int)? in
-                    if section == .checkpoints, !out.isEmpty { return nil }
-                    let haystack = [item.title, item.detail ?? ""].joined(separator: " ").lowercased()
-                    guard let score = Self.fuzzyScore(needle, in: haystack) else { return nil }
-                    return (item, score)
+                    if someHold, !holdsWords(item) { return nil }
+                    return score(needle, of: item).map { (item, $0) }
                 }
                 .enumerated()
                 .sorted { a, b in a.element.1 != b.element.1 ? a.element.1 > b.element.1 : a.offset < b.offset }
@@ -320,7 +343,8 @@ struct JumpToPalette: View {
         let computers = store.fleetSummary.computers
         guard let owner = computers.first(where: { $0.id == store.activeComputerId && holds($0) }) ?? computers.first(where: holds)
         else { return .unmade(span, why: noOwner(of: to, in: store)) }
-        guard ReceiptWay(store: store, computer: owner.id).way(to: to).contains(from) else {
+        // What the app cannot tell is for the engine, which says so when there is no such receipt.
+        guard ReceiptWay(store: store, computer: owner.id).isOnTheWay(from, to: to) != false else {
             return .unmade(span, why: "#\(from) is not on the way to #\(to)")
         }
         return .receipt(owner, span)
@@ -769,6 +793,10 @@ private struct JumpRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 10)
+            // The small mark says nothing of what waits: the count does, as in the list of computers.
+            if let computer = item.computer {
+                SwitcherFlagBadges(computer: computer, held: store.heldRequests[computer.id, default: 0])
+            }
             if let detail = item.detail {
                 Text(detail)
                     .font(RavineFonts.monoFont(size: 12))

@@ -234,6 +234,48 @@ test "what is stored is held to itself when it is read" {
     try sim.expectNoLeaks();
 }
 
+/// A recipe and its lock as v0.1.0-preview.1 registered them (`fixtures.older_recipe`).
+fn placeOlder(sim: *SimSys, text: []const u8, lock: []const u8) void {
+    sim.writeDurable(defs ++ "/dev/recipe.toml", text);
+    sim.writeDurable(defs ++ "/dev/lock.json", lock);
+}
+
+test "a recipe an earlier Ravine registered is told apart from a damaged one, keeps its text, and is registered again in its place" {
+    var sim = newSim(77);
+    defer sim.deinit();
+    const s = sim.ops();
+    const registry: store.Registry = .{ .s = &s, .data_dir = data_dir };
+    var diag: toml.Diagnostic = .{};
+    // The folder as this build makes it, then the two files of that release in it.
+    _ = try registry.register(gpa, "dev", v2, r2, &diag);
+    // The second is a recipe of then that this one does not read.
+    for ([_][]const u8{ fixtures.older_recipe, fixtures.older_recipe ++ "\n[agents]\nclaude-code = \"latest\"\n" }) |text| {
+        placeOlder(&sim, text, fixtures.older_lock);
+        try testing.expectError(error.Older, registry.load(gpa, "dev"));
+    }
+    var path_buf: sys.PathBuf = undefined;
+    const kept = try s.readFileAlloc(gpa, try registry.textPath(&path_buf, "dev"), toml.limits.source_max);
+    defer gpa.free(kept);
+    try testing.expect(std.mem.startsWith(u8, kept, fixtures.older_recipe));
+    // It is named with the others.
+    const names = try registry.list(gpa);
+    defer sys.freeNames(gpa, names);
+    try testing.expectEqual(1, names.len);
+    // A lock of today with a byte changed is damaged.
+    const own = try lockTextOf(v2, r2);
+    defer gpa.free(own);
+    own[std.mem.indexOf(u8, own, "content_hash").? + 16] ^= 1;
+    placeOlder(&sim, v2, own);
+    try testing.expectError(error.Corrupt, registry.load(gpa, "dev"));
+    // An older lock is none for a recipe given with one, and gives its place to a new one.
+    try testing.expectError(error.Older, registry.import(gpa, "dev", fixtures.older_recipe, fixtures.older_lock, &diag));
+    placeOlder(&sim, fixtures.older_recipe, fixtures.older_lock);
+    _ = try registry.register(gpa, "dev", v2, r2, &diag);
+    var loaded = try registry.load(gpa, "dev");
+    loaded.deinit(gpa);
+    try sim.expectNoLeaks();
+}
+
 const Held = enum { nothing, first, second };
 
 fn heldBy(registry: *const store.Registry, first: []const u8, second: []const u8) !Held {

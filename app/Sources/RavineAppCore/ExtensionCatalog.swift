@@ -43,7 +43,9 @@ public enum ExtensionPresets {
     /// Every secret template, with the extension it comes from: what the Add Secret picker lists.
     public static func secretOptions(_ list: ExtensionList?) -> [SecretPresetOption] {
         options(list).flatMap { option in
-            option.secrets.map { SecretPresetOption(extensionId: option.id, extensionName: option.name, template: $0) }
+            option.secrets.map {
+                SecretPresetOption(extensionId: option.id, extensionName: option.name, origin: option.origin, template: $0)
+            }
         }
     }
 
@@ -58,6 +60,8 @@ public enum ExtensionPresets {
 public struct SecretPresetOption: Equatable, Sendable, Identifiable {
     public let extensionId: String
     public let extensionName: String
+    /// Where the extension comes from: one imported chose its name itself.
+    public let origin: ExtensionOrigin
     public let template: ExtensionSecretTemplate
 
     public var id: String { "\(extensionId)/\(template.template)" }
@@ -172,7 +176,7 @@ public struct HostPresetDraft: Equatable, Sendable {
 extension ExtensionPresetCatalog {
     /// The Add Secret form filled from a template the engine listed, with no value.
     public static func prefillAddSecret(from template: ExtensionSecretTemplate) -> PresetSecretDraft {
-        SecretPresetOption(extensionId: "", extensionName: "", template: template).draft
+        SecretPresetOption(extensionId: "", extensionName: "", origin: .shipped, template: template).draft
     }
 }
 
@@ -357,13 +361,13 @@ public struct ExtensionInspectKey: Hashable, Sendable {
 }
 
 public enum PanelFormat {
-    /// What a cell shows: a number with thin-space thousands, a text as it is, a yes or no, and
-    /// a dash for null or anything else.
+    /// What a cell shows: a number with thin-space thousands, a text as a row shows one a program chose, a
+    /// yes or no, and a dash for null or anything else.
     public static func text(_ value: JSONValue) -> String {
         switch value {
         case .null: "—"
         case .bool(let b): b ? "yes" : "no"
-        case .string(let s): s.isEmpty ? "—" : s
+        case .string(let s): s.isEmpty ? "—" : ShownText.inRow(s)
         case .int(let n): grouped(n.magnitude, negative: n < 0)
         case .uint(let n): grouped(n, negative: false)
         case .double(let d): decimal(d)

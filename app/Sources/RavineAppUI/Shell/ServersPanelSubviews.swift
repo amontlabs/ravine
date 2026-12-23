@@ -72,11 +72,22 @@ enum OnboardingCopy {
         }
     }
 
-    /// What an install changes on a server whose engine has another data folder; nil for any other.
-    static func otherDataFolder(_ check: ServerCheckResult, hostName: String) -> String? {
-        guard !check.servesDataDir else { return nil }
-        return "The engine on \(hostName) uses another data folder. After this it uses \(check.dataDir), "
-            + "and the computers of the other folder stay on disk but are not listed."
+    /// Which data folder the engine of a server keeps, or what giving it another one changes; nil for one
+    /// that keeps the default folder.
+    static func dataFolder(_ check: ServerCheckResult, hostName: String) -> String? {
+        if let left = check.leftDataDir {
+            return "The engine on \(hostName) uses \(left). After this it uses \(check.dataDir), "
+                + "and the computers in \(left) stay on disk but are no longer listed."
+        }
+        return check.keptDataDir.map { "Its data is in \($0), as before." }
+    }
+
+    /// What Add server does on a server that has an engine already. One that gets another data folder is
+    /// not updated in place: its computers are no longer listed.
+    static func updatePlan(_ check: ServerCheckResult, hostName: String, version: String) -> [String] {
+        let inPlace = CopyTemplate.fill(
+            DesignCopy.Onboarding.planOtherVersionDetail, ["host": hostName, "localVersion": version])
+        return [check.leftDataDir == nil ? inPlace : nil, dataFolder(check, hostName: hostName)].compactMap { $0 }
     }
 
     /// What a refused uninstall is said with: the server's sentence tells what to do about it.
@@ -1125,8 +1136,9 @@ struct AddServerView: View {
                 lines: [
                     CopyTemplate.fill(
                         DesignCopy.Onboarding.planReadyDetail,
-                        ["host": resolvedName, "version": fleet.localVersion])
-                ])
+                        ["host": resolvedName, "version": fleet.localVersion]),
+                    OnboardingCopy.dataFolder(check, hostName: resolvedName),
+                ].compactMap { $0 })
             VStack(alignment: .leading, spacing: 1) {
                 checkedDisclosure(check: check, highlightFailures: false)
                 filesDisclosure(check: check)
@@ -1146,7 +1158,10 @@ struct AddServerView: View {
                 title: CopyTemplate.fill(
                     DesignCopy.Onboarding.planInstalledTitle,
                     ["host": resolvedName, "version": check.installedVersion ?? fleet.localVersion]),
-                lines: [DesignCopy.Onboarding.planInstalledDetail])
+                lines: [
+                    DesignCopy.Onboarding.planInstalledDetail,
+                    OnboardingCopy.dataFolder(check, hostName: resolvedName),
+                ].compactMap { $0 })
 
         case .versionMismatch(let check):
             planHead(
@@ -1154,12 +1169,7 @@ struct AddServerView: View {
                 title: CopyTemplate.fill(
                     DesignCopy.Onboarding.planOtherVersionTitle,
                     ["host": resolvedName, "remoteVersion": check.installedVersion ?? "?"]),
-                lines: [
-                    CopyTemplate.fill(
-                        DesignCopy.Onboarding.planOtherVersionDetail,
-                        ["host": resolvedName, "localVersion": fleet.localVersion]),
-                    OnboardingCopy.otherDataFolder(check, hostName: resolvedName),
-                ].compactMap { $0 })
+                lines: OnboardingCopy.updatePlan(check, hostName: resolvedName, version: fleet.localVersion))
 
         case .serverNewer(let check):
             let remoteVer = check.installedVersion ?? "?"
@@ -1705,7 +1715,9 @@ struct ThisMacView: View {
                             OnboardingStateRow(tone: .neutral, text: OnboardingCopy.checkingThisMac)
                         case .absent, .fileInWay:
                             let inWay = cli.status == .fileInWay
-                            OnboardingStateRow(tone: inWay ? .amber : .neutral, text: DesignCopy.Onboarding.cliAbsent) {
+                            // A link to another copy of the app is there, and leads to an older `ravine` or to none.
+                            let elsewhere = cli.targetPath != nil
+                            OnboardingStateRow(tone: inWay || elsewhere ? .amber : .neutral, text: DesignCopy.Onboarding.cliAbsent) {
                                 ActionButton(title: DesignCopy.Onboarding.installCli, role: .secondary, size: .compact) {
                                     fleet.installCliLink()
                                 }

@@ -1489,7 +1489,8 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
         try closeLine(ctx, at);
     }
     // A computer holding its share makes room with its oldest line not answered; one whose lines
-    // all wait shows no new line, and the request ends at Ravine's limit.
+    // all wait shows no new line. A helper that is told `taken` says the request again until there
+    // is room (`fateOf`); one of an older helper ends at Ravine's limit.
     if (askLinesOf(state, h.computer) >= limits.ask_lines_per_computer) {
         if (oldestNotAnswered(state, h.computer)) |oldest| {
             try closeLine(ctx, oldest);
@@ -1497,7 +1498,7 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
             return;
         }
     }
-    // A full table shows no new line: the request still waits, and ends at Ravine's limit.
+    // A full table shows no new line either.
     if (state.ask_lines.isFull()) return;
     const line_no = state.next_ask_line;
     state.next_ask_line = checked.add(u32, line_no, 1) catch |err| switch (err) {
@@ -1548,9 +1549,14 @@ fn holdEnded(ctx: *Ctx, at: usize, e: *const input.HoldEnded) Error!void {
     if (!helperIs(state, e.computer, e.helper_gen)) return;
     switch (e.how) {
         .limit, .closed, .stopped => {},
-        // A rule or your deny ends it: the yes it used up closes the line. Another copy went
-        // on with the yes.
-        .rule, .you, .other_copy => return,
+        // A rule decides the request, now and the next time it is sent: there is nothing left to ask
+        // about. Of a line you answered, the yes it used up closes it.
+        .rule => switch (state.ask_lines.items[at].status) {
+            .held => return closeLine(ctx, at),
+            .not_answered, .answered => return,
+        },
+        // The yes your deny used up closes the line. Another copy went on with the yes.
+        .you, .other_copy => return,
     }
     const line = &state.ask_lines.items[at];
     switch (line.status) {
@@ -1651,6 +1657,9 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
         }
     }
     var version = answerVersion(state, a.computer, &state.ask_lines.items[at]);
+    // The change of the rules an Allow & add waits for. It is what the caller is told to follow: when
+    // it fails the host is not added and the request is refused, though the helper took the answer.
+    var rule_op: ?ids.OperationId = null;
     if (adds) |action| {
         const line = &state.ask_lines.items[at];
         const rule = askRule(line, action);
@@ -1667,7 +1676,8 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
             try takeRuleEdit(ctx, a.computer, &edit);
         }
         version = try commitPolicyEpoch(ctx, a.computer, narrowing);
-        _ = try startOperation(ctx, &.{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } });
+        const op = try startOperation(ctx, &.{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } });
+        if (!narrowing) rule_op = op;
     } else if (!roomForOperation(ctx)) return refuse(.table_full);
     const line = &state.ask_lines.items[at];
     line.status = .answered;
@@ -1681,7 +1691,7 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
         .action = a.action,
         .version = version,
     } });
-    return accept(.{ .op = op });
+    return accept(.{ .op = rule_op orelse op });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2038,6 +2048,28 @@ fn addSecret(ctx: *Ctx, a: *const input.SecretMeta) Error!api.Reply {
         try emit(ctx, .secret_host, .{ .secret = id, .host = host.* });
     }
     return accept(.{ .secret = .{ .secret = id, .name = a.name, .allowed_hosts = a.allowed_hosts } });
+}
+
+/// Whether `a`, a call not answered yet that names a secret and a computer there are, asks for one
+/// secret more than a computer holds (`limits.secrets_per_computer`), those being attached counted.
+/// The engine refuses it before it reaches the log, and `attachSecret` does not: a log may hold one
+/// that an earlier build took, and is replayed to the state that build had.
+pub fn attachPastShare(state: *const State, a: *const api.Attach) bool {
+    if (state_mod.indexOf(&state.secrets, a.secret) == null or state_mod.indexOf(&state.computers, a.computer) == null) return false;
+    var n: usize = 0;
+    for (state.attachments.constSlice()) |*row| {
+        if (row.computer != a.computer) continue;
+        // Refused for that, whatever the computer holds.
+        if (row.secret == a.secret or row.env_var.eql(&a.env_var)) return false;
+        n += 1;
+    }
+    for (state.operations.constSlice()) |*op| switch (state_mod.touches(&op.work)) {
+        .attach => |w| if (w.computer == a.computer) {
+            n += 1;
+        },
+        .computer, .fork, .network_mode, .host, .read, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => {},
+    };
+    return n >= limits.secrets_per_computer;
 }
 
 fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
@@ -2401,31 +2433,31 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const c = rowOf(&state.computers, link.computer);
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (expired(state, link)) return refuse(.expired);
-    // A link whose callback port is being bound is answered already.
-    if (bindingOf(state, id) != null) return refuse(.operation_under_way);
+    // A link whose callback port is being bound, or waits for the port before it to close, is answered
+    // already.
+    if (answered(state, id)) return refuse(.operation_under_way);
     // A pending link belongs to a computer that listens and is not closed: one that stops, is
     // restored or closed cancels its links.
     std.debug.assert(moves.listens(c.state));
     // The browser on your Mac is sent back to `localhost` at the port of the `redirect_uri`, so
     // the callback port is that same port on your Mac, held by one computer at a time.
     if (link.callback_port) |port| {
+        if (openCallback(state, link.computer, port)) |given_up| {
+            // Only one program of a computer waits on a port at a time: a new link for it says that the
+            // sign-in before is over. Its port closes first, whatever becomes of the new link.
+            if (!roomForOperation(ctx)) return refuse(.table_full);
+            const op = try startClose(ctx, given_up, .{ .must = true, .then = id });
+            return accept(.{ .link = .{ .op = op, .link = id } });
+        }
         if (portBusy(state, link.computer, port) or hostPortTaken(state, port) or servicePortTaken(state, port)) return refuse(.port_busy);
         if (state.ports.isFull() or countOf(&state.ports, link.computer) >= limits.ports_per_computer) return refuse(.table_full);
     }
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const open: effects.OpenLink = .{ .link = id, .computer = link.computer, .url = link.url };
     if (link.callback_port) |callback| {
-        // The port is bound first; the link stays pending, and is approved and opened only once
-        // the port is (`BindFirst`). The port's time is the link's.
-        const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
-        const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due, .link);
-        const op = try startOperation(ctx, &.{ .bind_callback = .{
-            .link = open,
-            .port = port,
-            .requested_awake_ns = link.requested_awake_ns,
-            .port_finished = false,
-            .helper_gen = c.helper_gen,
-        } });
+        const bind = try bindOf(ctx, link, callback);
+        const port = &bind.port;
+        const op = try startOperation(ctx, &.{ .bind_callback = bind });
         return accept(.{ .link_callback = .{ .op = op, .link = id, .port = port.port, .host_port = port.host_port } });
     }
     state.links.orderedRemove(i);
@@ -2434,13 +2466,64 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     return accept(.{ .link = .{ .op = op, .link = id } });
 }
 
-/// The operation binding the callback port of link `link`, when one is under way.
-fn bindingOf(state: *const State, link: ids.LinkId) ?usize {
-    for (state.operations.constSlice(), 0..) |*op, i| switch (op.work) {
-        .bind_callback => |*w| if (w.link.link == link) return i,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => {},
-        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .import_files => {},
+/// The bind of the callback port `callback` of `link`, whose port row it adds. The caller checked there
+/// is room for both. The port is bound first; the link stays pending, and is approved and opened only
+/// once the port is (`BindFirst`). The port's time counts from its bind: what the link had left to wait
+/// for your yes says nothing of the time a sign-in takes in the browser.
+fn bindOf(ctx: *Ctx, link: *const api.LinkRow, callback: u16) Error!state_mod.Binding {
+    const due = checked.addClamped(ctx.state.awake_ns, limits.link_ttl_ns);
+    const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due, .link);
+    return .{
+        .link = .{ .link = link.id, .computer = link.computer, .url = link.url },
+        .port = port,
+        .requested_awake_ns = link.requested_awake_ns,
+        .port_finished = false,
+        .helper_gen = port.helper_gen,
     };
+}
+
+/// What follows the close `w`, its port's row gone: the bind of the link it made room for, while that
+/// link waits, its time has not passed, and the run that asked goes on, not closed. Null for a close
+/// that made room for none, and for a link that ended meanwhile.
+fn bindAfter(ctx: *Ctx, w: *const state_mod.ClosingPort) Error!?Work {
+    const state = ctx.state;
+    const i = state_mod.indexOf(&state.links, w.then orelse return null) orelse return null;
+    const link = &state.links.items[i];
+    const c = rowOf(&state.computers, link.computer);
+    if (expired(state, link) or c.helper_gen != w.helper_gen or !moves.listens(c.state)) return null;
+    switch (c.network_mode) {
+        .closed => return null,
+        .open, .limited => {},
+    }
+    return .{ .bind_callback = try bindOf(ctx, link, link.callback_port orelse return null) };
+}
+
+/// Whether you said yes to link `link`: its callback port is being bound, or the port of the sign-in
+/// before it closes first.
+fn answered(state: *const State, link: ids.LinkId) bool {
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .bind_callback => |*w| if (w.link.link == link) return true,
+        .close_port => |*w| if (w.then == link) return true,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => {},
+    };
+    return false;
+}
+
+/// The open callback port of a sign-in of `computer` at `port`: its browser was sent, and has not come
+/// back.
+fn openCallback(state: *const State, computer: ids.ComputerId, port: u16) ?ids.PortId {
+    for (state.ports.constSlice()) |*p| {
+        if (p.computer != computer or p.guest_port != port) continue;
+        switch (p.kind) {
+            .oneshot_callback => {},
+            .forward, .preview => continue,
+        }
+        switch (p.state) {
+            .open => return p.id,
+            .opening, .closing => {},
+        }
+    }
     return null;
 }
 
@@ -2493,23 +2576,30 @@ fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
         .forward => try passListener(ctx, p.computer, p.guest_port),
         .oneshot_callback, .preview => {},
     }
-    try startClose(ctx, id, false);
-    return accept(.{ .op = state.operations.items[state.operations.len - 1].id });
+    return accept(.{ .op = try startClose(ctx, id, .{ .must = false }) });
 }
 
-/// Turns the open port `id` closing, with the operation that closes it. `must`: a close you did
-/// not ask for, which holds (`MustClose`). The caller checked there is room.
-fn startClose(ctx: *Ctx, id: ids.PortId, must: bool) Error!void {
+const Close = struct {
+    /// A close you did not ask for, which holds (`MustClose`).
+    must: bool,
+    /// The link whose port is bound once this one is closed.
+    then: ?ids.LinkId = null,
+};
+
+/// Turns the open port `id` closing, with the operation that closes it. The caller checked there is
+/// room.
+fn startClose(ctx: *Ctx, id: ids.PortId, close: Close) Error!ids.OperationId {
     const state = ctx.state;
     const row = rowOf(&state.ports, id);
     const computer = row.computer;
     try setPortState(ctx, id, .closing);
-    _ = try startOperation(ctx, &.{ .close_port = .{
+    return try startOperation(ctx, &.{ .close_port = .{
         .port = id,
         .computer = computer,
         .port_finished = false,
         .helper_gen = rowOf(&state.computers, computer).helper_gen,
-        .must = must,
+        .must = close.must,
+        .then = close.then,
     } });
 }
 
@@ -2536,7 +2626,7 @@ fn closeRunPorts(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         const p = &state.ports.items[i];
         if (p.computer != computer) continue;
         switch (p.state) {
-            .open => try startClose(ctx, p.id, true),
+            .open => _ = try startClose(ctx, p.id, .{ .must = true }),
             .opening, .closing => {},
         }
     }
@@ -2593,7 +2683,7 @@ fn revokePorts(ctx: *Ctx, a: api.PortRange) Error!api.Reply {
     if (!roomForOperations(ctx, n)) return refuse(.table_full);
     state.port_grants.orderedRemove(at);
     try emit(ctx, .port_revoked, a);
-    for (marked[0..n]) |id| try startClose(ctx, id, true);
+    for (marked[0..n]) |id| _ = try startClose(ctx, id, .{ .must = true });
     return accept(.{ .ports_revoked = a });
 }
 
@@ -2706,8 +2796,8 @@ fn eventsSoFar(ctx: *const Ctx) u64 {
     return range.last - range.first + 1;
 }
 
-/// Opens every pre-granted listener of a computer that listens that is not passed over and
-/// whose port has no row, lowest port first, while the tables have room (`Realise`): the only
+/// Opens every pre-granted listener of a computer that listens that is not passed over, for which no
+/// sign-in waits and whose port has no row, lowest port first, while the tables have room (`Realise`): the only
 /// way a report opens a port, and only through a pre-grant of yours
 /// (`grant-needs-a-fact-or-you`). What one input's events and effects cannot hold is opened by
 /// the next, at once (`State.realise_due`).
@@ -2733,6 +2823,7 @@ fn realise(comptime p: Planted, ctx: *Ctx) Error!void {
             if (!last_comp_listens) continue;
             const grants = !need_grant or state_mod.coveredBy(state.port_grants.constSlice(), l.computer, l.port);
             if (!grants or portBusy(state, l.computer, l.port)) continue;
+            if (state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) continue;
             if (countOf(&state.ports, l.computer) >= limits.ports_per_computer) continue;
             if (ctx.out.effects.isFull() or eventsSoFar(ctx) + limits.realised_events > limits.events_per_input_max) {
                 due = true;
@@ -2780,11 +2871,12 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
                     .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .close_port => {},
                     .import_files, .grant_service, .revoke_service => {},
                 },
-                .failed, .disk_too_small, .unknown_checkpoint => {},
+                .failed, .disk_too_small, .unknown_checkpoint, .cannot_save, .checkpoints_full => {},
                 .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => {},
             },
             .ok, .gave_up => {},
         }
+        if (try dropUnsaved(ctx, i, r.outcome)) return;
         // An effect waiting to be asked again is not out with its driver: an answer to it is to
         // an engine that handed it out before it started again, and is taken all the same.
         const outcome: moves.Outcome = switch (r.outcome) {
@@ -2889,11 +2981,24 @@ fn importLine(op: *const Operation, outcome: moves.Outcome, finished: api.Operat
 /// How a copy-in whose setup or start ended as `outcome`, told `finished`, with no next step is
 /// told. No import was ever issued, so nothing was copied: a step that ended done left its
 /// computer not running, and one that gave up is told as not running as well, never as a copy
-/// that may be in place; one that failed is told by its own failure.
+/// that may be in place. One that failed is told by its own failure, but for the plain one: of an
+/// import that says the copy failed, and here none was tried.
 fn copyInEnd(outcome: moves.Outcome, finished: api.OperationOutcome) api.OperationOutcome {
-    return switch (outcome) {
-        .done, .gave_up => .{ .failed = .invalid_state },
-        .failed => finished,
+    const not_running: api.OperationOutcome = .{ .failed = .invalid_state };
+    switch (outcome) {
+        .done, .gave_up => return not_running,
+        .failed => {},
+    }
+    return switch (finished) {
+        .done => finished,
+        .failed => |code| switch (code) {
+            .driver_failed => not_running,
+            .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed => finished,
+            .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => finished,
+            .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused => finished,
+            .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => finished,
+            .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => finished,
+        },
     };
 }
 
@@ -3052,6 +3157,38 @@ fn answerTaken(state: *State, work: *const Work) void {
     } else {
         // A line already closed holds nothing to mark.
     }
+}
+
+/// Goes on with the drop at `index` when its driver says that the checkpoint a drop takes first
+/// cannot be taken, and says whether it did. The drop deletes that checkpoint with the computer's
+/// others: going on loses nothing more, and only the record's last stretch ends at none. A
+/// computer whose disk is full, damaged or gone can so be removed. A driver that gave up is not
+/// taken so: a helper may still write that disk.
+fn dropUnsaved(ctx: *Ctx, index: usize, outcome: effects.DriverOutcome) Error!bool {
+    const state = ctx.state;
+    switch (outcome) {
+        .failed => |f| switch (f) {
+            .cannot_save => {},
+            .failed, .disk_too_small, .unknown_checkpoint, .port_busy, .checkpoints_full => return false,
+            .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => return false,
+        },
+        .ok, .gave_up => return false,
+    }
+    const op = &state.operations.items[index];
+    switch (op.work) {
+        .control => |*w| {
+            const save = w.save orelse return false;
+            if (save.taken) return false;
+            checkpointFailed(state, save.checkpoint);
+            w.save = null;
+        },
+        .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => return false,
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => return false,
+    }
+    op.effect = try nextId(ids.EffectId, &state.next.effect);
+    emitEffect(ctx, op);
+    ctx.out.changed = true;
+    return true;
 }
 
 /// Moves the operation at `index` to its next step when its driver's answer calls for one, and
@@ -3236,7 +3373,8 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             .failed, .gave_up => try removeComputer(ctx, w.fork),
         },
         .control => |w| {
-            // A drop whose save was not taken drops nothing: the computer is where it was.
+            // A drop whose save was not taken, and that did not go on without it (`dropUnsaved`),
+            // drops nothing: the computer is where it was.
             if (w.save) |save| if (!save.taken) checkpointFailed(state, save.checkpoint);
             switch (moves.end(w.control, w.before, outcome)) {
                 .state => |to| {
@@ -3510,18 +3648,23 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             }
             return try portUnwanted(ctx, w.port.port, w.helper_gen, w.port_finished, outcome);
         },
-        .close_port => |w| switch (outcome) {
-            .done => try removePort(ctx, w.port),
+        .close_port => |*w| switch (outcome) {
+            .done => {
+                try removePort(ctx, w.port);
+                return try bindAfter(ctx, w);
+            },
             // A port that already forwarded its one response closes all the same, and so does
             // one whose helper is gone or no longer listens; one that still listens stays open.
             // While a stop or a restore holds the computer and its helper may outlive it, the
             // close is asked again (`retried`) rather than ending here.
             .failed, .gave_up => {
                 const c = rowOf(&state.computers, w.computer);
-                if (w.port_finished or c.helper_gen != w.helper_gen or !moves.listens(c.state))
-                    try removePort(ctx, w.port)
-                else
+                if (w.port_finished or c.helper_gen != w.helper_gen or !moves.listens(c.state)) {
+                    try removePort(ctx, w.port);
+                    return try bindAfter(ctx, w);
+                } else {
                     try setPortState(ctx, w.port, .open);
+                }
             },
         },
     }
@@ -3532,7 +3675,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
 /// generation `helper_gen`, while that helper still is, or may be, the computer's, is closed by
 /// an operation of its own, even while a stop or a restore holds the computer, since its helper
 /// may outlive them; the row of any other goes. A one-shot port that already forwarded its
-/// response is closed by the helper that forwarded it.
+/// response needs no operation: its driver has it closed once that is in the log.
 fn portUnwanted(ctx: *Ctx, port: ids.PortId, helper_gen: u32, port_finished: bool, outcome: moves.Outcome) Error!?Work {
     const state = ctx.state;
     const row = rowOf(&state.ports, port);
@@ -3604,8 +3747,8 @@ pub const Fate = enum {
     settled,
 };
 
-/// The fate of a link or of the end of a hold, in `state` as it is between two inputs. Anything else
-/// a helper says is `now`.
+/// The fate of a link, of a held request, of its yes spent and of its end, in `state` as it is
+/// between two inputs. Anything else a helper says is `now`.
 pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
     switch (o.*) {
         .link_requested => |*l| {
@@ -3614,26 +3757,63 @@ pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
                 .closed => return .settled,
                 .open, .limited => {},
             }
-            // The helper a restore launches speaks before the restore is done.
-            if (l.helper_gen != c.helper_gen) return if (l.helper_gen > c.helper_gen) .later else .settled;
-            switch (c.state) {
-                .running, .pausing, .paused, .resuming => {},
-                // An operation that fails leaves the computer to the run it had.
-                .setting_up, .starting, .stopping, .restoring, .not_observed => return .later,
-                .stopped, .dropping => return .settled,
+            switch (fateInRun(c, l.helper_gen)) {
+                .now => {},
+                .later, .settled => |fate| return fate,
             }
             for (state.links.constSlice()) |*row| {
                 if (row.computer == l.computer and std.mem.eql(u8, row.url.slice(), l.url.slice())) return .settled;
             }
-            return .now;
+            return if (takesOnlyLink(state, l.computer)) .later else .now;
         },
-        .hold_ended => |*e| {
+        .held => |*h| {
+            const c = &state.computers.items[state_mod.indexOf(&state.computers, h.computer) orelse return .settled];
+            switch (fateInRun(c, h.helper_gen)) {
+                .now => {},
+                .later, .settled => |fate| return fate,
+            }
+            if (state_mod.askLineIndex(state.ask_lines.constSlice(), h.computer, &h.fingerprint) != null) return .now;
+            return if (roomForLine(state, h.computer)) .now else .later;
+        },
+        inline .yes_spent, .hold_ended => |*e| {
             const c = &state.computers.items[state_mod.indexOf(&state.computers, e.computer) orelse return .settled];
             if (e.helper_gen != c.helper_gen) return if (e.helper_gen > c.helper_gen) .later else .settled;
             return .now;
         },
-        .port_finished, .computer_exited, .held, .yes_spent, .helper_listening, .listeners_seen, .computer_paused => return .now,
+        .port_finished, .computer_exited, .helper_listening, .listeners_seen, .computer_paused => return .now,
     }
+}
+
+/// Whether a new link of `computer`, which has one waiting already, would push out the only link of
+/// another computer: a full table makes room with the oldest link of all (`observation`). Such a link
+/// waits until a place is free, so that programs that ask for many never take the one you are to
+/// answer. What makes room is left as it is: the engine's log is played again by it.
+fn takesOnlyLink(state: *const State, computer: ids.ComputerId) bool {
+    if (!state.links.isFull()) return false;
+    const oldest = state.links.items[0].computer;
+    if (oldest == computer or countOf(&state.links, oldest) > 1) return false;
+    const own = countOf(&state.links, computer);
+    // At its share, its own oldest makes room.
+    return own > 0 and own < limits.links_per_computer;
+}
+
+/// The fate of what a program of `c`, in the run of its helper of generation `gen`, asks of you.
+fn fateInRun(c: *const api.ComputerRow, gen: u32) Fate {
+    // The helper a restore launches speaks before the restore is done.
+    if (gen != c.helper_gen) return if (gen > c.helper_gen) .later else .settled;
+    return switch (c.state) {
+        .running, .pausing, .paused, .resuming => .now,
+        // An operation that fails leaves the computer to the run it had.
+        .setting_up, .starting, .stopping, .restoring, .not_observed => .later,
+        .stopped, .dropping => .settled,
+    };
+}
+
+/// Whether a held request of `computer` can have a line of its own (`heldSeen`): one is left of its
+/// share and of the table, or its oldest line not answered makes room.
+fn roomForLine(state: *const State, computer: ids.ComputerId) bool {
+    if (askLinesOf(state, computer) >= limits.ask_lines_per_computer) return oldestNotAnswered(state, computer) != null;
+    return !state.ask_lines.isFull();
 }
 
 fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
@@ -3903,7 +4083,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         const port = &state.ports.items[p];
         if (!portExpires(port) or port.expires_awake_ns > state.awake_ns) continue;
         // Its time passed: nobody asked for this close, and it holds.
-        try startClose(ctx, port.id, true);
+        _ = try startClose(ctx, port.id, .{ .must = true });
     }
 }
 

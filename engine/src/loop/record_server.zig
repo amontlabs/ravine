@@ -247,6 +247,14 @@ pub const Server = struct {
         return d;
     }
 
+    /// Nobody listened to the peers for the last `ns`: that time is none of theirs.
+    pub fn leaveOut(self: *Server, ns: u64) void {
+        for (&self.conns) |*c| {
+            if (c.frame_started_ns) |*t| t.* +|= ns;
+            c.last_active_ns +|= ns;
+        }
+    }
+
     /// Acts on what `poll` said of the entries `fillPoll` made, at awake time `now_ns`.
     pub fn onPoll(self: *Server, fds: []const socket.PollFd, now_ns: u64) void {
         for (fds[0..self.polled_len], self.polled[0..self.polled_len]) |pfd, owner| {

@@ -62,6 +62,8 @@ pub const Failure = union(enum) {
     unreachable_computer,
     /// The session to the machine the computer is on could not be started.
     unreachable_host,
+    /// The machine the computer is on gave no sign of life any more.
+    silent_host,
     /// The helper answered with no connection.
     refused_by_helper,
     /// The connection could not be handed to ssh.
@@ -118,6 +120,7 @@ pub fn describe(w: *Writer, f: Failure) Writer.Error!void {
         },
         .unreachable_computer => try w.writeAll("no computer answers: it is not running, or its helper is gone."),
         .unreachable_host => try w.writeAll("the ssh session to the host the computer is on could not be started."),
+        .silent_host => try w.writeAll("the server the computer is on stopped answering."),
         .refused_by_helper => try w.writeAll("the computer's helper gave no connection to its SSH server."),
         .handoff_failed => try w.writeAll("the connection could not be handed to ssh."),
         .relay_failed => try w.writeAll("the connection to the computer broke."),
@@ -262,12 +265,12 @@ pub fn serve(gpa: std.mem.Allocator, parent: Parent, computer: u64, reach: Reach
         error.Refused => return .refused_by_helper,
     };
     defer sys.close(conn);
-    return handOver(facts, conn, streams);
+    return handOver(facts, conn, streams, null);
 }
 
 /// Gives ssh the connection `conn`: passed as a descriptor when ssh asked for that, else relayed
-/// to its end.
-fn handOver(facts: guard.Facts, conn: Fd, streams: Streams) ?Failure {
+/// to its end, or until the machine `pulse` follows is gone.
+fn handOver(facts: guard.Facts, conn: Fd, streams: Streams, pulse: ?*remote.Pulse) ?Failure {
     if (facts.fdpass) {
         fdpass.send(streams.stdout, conn) catch |err| switch (err) {
             error.Failed, error.NoDescriptor => return .handoff_failed,
@@ -275,8 +278,9 @@ fn handOver(facts: guard.Facts, conn: Fd, streams: Streams) ?Failure {
         fdpass.waitPeerClose(streams.stdout, streams.fdpass_wait_ms);
         return null;
     }
-    relay(streams, conn) catch |err| switch (err) {
+    relayWhile(streams, conn, pulse) catch |err| switch (err) {
         error.RelayFailed => return .relay_failed,
+        error.HostSilent => return .silent_host,
     };
     return null;
 }
@@ -297,6 +301,8 @@ pub const RemoteHop = struct {
     remote_ravine: ?[]const u8 = null,
     ssh_path: [:0]const u8 = remote.ssh_default,
     connect_timeout_s: u16 = 10,
+    /// When the machine is asked for a sign of life, over a connection the user shares.
+    pulse_times: remote.Pulse.Times = .{},
     /// The session, while one runs.
     session: ?remote.Pid = null,
     /// Whether a session to the machine was ever asked for: false for a connection the check
@@ -342,7 +348,11 @@ pub fn serveRemote(gpa: std.mem.Allocator, parent: Parent, computer: u64, hop: *
     const conn = hop.open(computer) catch |err| switch (err) {
         error.BadWord, error.SpawnFailed => return .unreachable_host,
     };
-    const failed = handOver(facts, conn, streams);
+    // A computer is silent for as long as it is paused, so its silence says nothing: the machine is
+    // what is asked.
+    var pulse: ?remote.Pulse = if (facts.fdpass) null else .start(hop.ssh_path, hop.target, hop.connect_timeout_s, hop.pulse_times);
+    const failed = handOver(facts, conn, streams, if (pulse) |*p| p else null);
+    if (pulse) |*p| p.end();
     sys.close(conn);
     // A session whose connection was passed to ssh carries it, and ends with it. One this proxy
     // relayed through, or could not hand over, is ended here.
@@ -444,6 +454,15 @@ fn writeSome(fd: Fd, bytes: []const u8) RelayError!usize {
 /// once. The end of ssh's input shuts the connection's sending side, as a close would; a
 /// connection that stops reading ends only the way up, and the way down is written to its end.
 pub fn relay(streams: Streams, conn: Fd) RelayError!void {
+    relayWhile(streams, conn, null) catch |err| switch (err) {
+        error.RelayFailed => return error.RelayFailed,
+        // Said of a pulse alone.
+        error.HostSilent => return error.RelayFailed,
+    };
+}
+
+/// As `relay`, for a connection through the machine `pulse` follows, which ends once that is gone.
+fn relayWhile(streams: Streams, conn: Fd, pulse: ?*remote.Pulse) (RelayError || error{HostSilent})!void {
     socket.setNonBlocking(conn) catch return error.RelayFailed;
     socket.setNonBlocking(streams.stdin) catch return error.RelayFailed;
     socket.setNonBlocking(streams.stdout) catch return error.RelayFailed;
@@ -468,10 +487,15 @@ pub fn relay(streams: Streams, conn: Fd) RelayError!void {
             .{ .fd = if (down.room()) conn else -1, .events = socket.poll_in, .revents = 0 },
             .{ .fd = if (up_waits) conn else -1, .events = socket.poll_out, .revents = 0 },
             .{ .fd = if (down_waits) streams.stdout else -1, .events = socket.poll_out, .revents = 0 },
+            .{ .fd = if (pulse) |p| p.waitFd() else -1, .events = socket.poll_in, .revents = 0 },
         };
-        _ = socket.pollMany(&fds, -1) catch return error.RelayFailed;
+        _ = socket.pollMany(&fds, if (pulse) |p| p.waitMs() else -1) catch return error.RelayFailed;
         if (fds[0].revents != 0) try up.fill(streams.stdin);
         if (fds[1].revents != 0) try down.fill(conn);
+        if (pulse) |p| {
+            if (fds[1].revents != 0) p.heard();
+            if (!p.beats()) return error.HostSilent;
+        }
         // What was just read is written at once; what waited is, once its end takes it.
         if (!up_waits or fds[2].revents != 0) while (up.held().len > 0) {
             const sent = socket.sendSome(conn, up.held()) catch |err| switch (err) {
@@ -801,6 +825,42 @@ test "remote-computer-reached-over-ssh-relay-with-local-guard: a plain connectio
     try testing.expectEqual(@as(c_int, -1), c.waitpid(session, &status, c.W.NOHANG));
     try testing.expectEqual(c.E.CHILD, c.errno(@as(c_int, -1)));
     for ([_]Fd{ in[0], out[0], out[1] }) |fd| sys.close(fd);
+}
+
+test "a computer behind a connection the user shares may be silent for ever, and its connection ends once its machine is gone" {
+    var setup: RemoteSetup = undefined;
+    try setup.make();
+    defer setup.td.remove();
+    // The session is open and brings nothing, as that of a paused computer. The machine answers three
+    // times, and then no more.
+    const body =
+        \\cd '{s}'
+        \\[ "$*" = true ] || exec sleep 600
+        \\echo asked >> asked
+        \\[ "$(wc -l < asked)" -gt 3 ] && exec sleep 600
+        \\exit 0
+    ;
+    var body_buf: [sys.path_max + 512]u8 = undefined;
+    var fake_buf: sys.PathBuf = undefined;
+    const fake = try remote.writeFakeSsh(setup.td.path(), "shared-ssh", try std.fmt.bufPrint(&body_buf, body, .{setup.td.path()}), &fake_buf);
+    try testdir.writeFile(setup.td.path(), "shared-ssh.shared", "");
+    var storage: [32][]const u8 = undefined;
+    const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+    var hop = setup.hop();
+    hop.ssh_path = fake;
+    hop.pulse_times = .{ .quiet_ms = 1, .answer_ms = 500 };
+    const in = try pipeFds();
+    const out = try pipeFds();
+    defer for ([_]Fd{ in[0], in[1], out[0], out[1] }) |fd| sys.close(fd);
+    var run: RemoteRun = .{ .parent = parent, .hop = &hop, .streams = .{ .stdin = in[0], .stdout = out[1] } };
+    const t = try std.Thread.spawn(.{}, RemoteRun.go, .{&run});
+    t.join();
+    try testing.expectEqual(Failure.silent_host, run.failure.?);
+    try testing.expect(hop.session == null);
+    var asked_buf: sys.PathBuf = undefined;
+    const asked = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&asked_buf, "{s}/asked", .{setup.td.path()}), 4096);
+    defer testing.allocator.free(asked);
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, asked, "\n"));
 }
 
 test "a connection to a computer of another host is checked against that host's entry, and its data directory is given to the host" {

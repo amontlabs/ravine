@@ -193,7 +193,7 @@ struct ComputerWorkspaceView: View {
                                 stepEvent: lensStepEvent?.lens == .diff ? lensStepEvent : nil,
                                 onCountChange: {
                                     lensCounts.diff = $0
-                                    hasDiffCount = true
+                                    hasDiffCount = $0 != nil
                                 },
                                 onSelectionSpanChange: { if lens == .diff { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .diff, narrowDock: narrowDock) },
@@ -243,6 +243,7 @@ struct ComputerWorkspaceView: View {
                     WorkspaceLensBar(
                         lens: lens,
                         counts: displayCounts,
+                        whole: SpanWholeness(workspaceSpan),
                         failure: failure,
                         narrow: narrow,
                         filterText: $filterText,
@@ -334,7 +335,7 @@ struct ComputerWorkspaceView: View {
             hasNetworkCount = false
             hasTrafficCount = false
         }
-        .onChange(of: store.epoch) { lastReceipt = nil }
+        .onChange(of: store.projection?.history) { lastReceipt = nil }
         .onChange(of: lens) { previous, _ in
             lensSelectedSpan = nil
             if previous == .diff { diffPathRequest = nil }
@@ -559,6 +560,10 @@ final class WorkspaceLensCountCache {
         let recordVersions: [UInt64]
         let unreadableCount: Int
         let diffRowCount: Int?
+        /// The checkpoints Diff compares live, and the versions of the records their span is read from,
+        /// while their diff is not read.
+        let compared: ReceiptSpan?
+        let comparedVersions: [UInt64]
     }
 
     private var cachedKey: Key?
@@ -569,43 +574,47 @@ final class WorkspaceLensCountCache {
         // Live with no two checkpoints to compare, the Diff lens lists nothing.
         let diffRowCount = pair == nil && scope.isLive
             ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.rows.count }
+        let compared = scope.isLive && diffRowCount == nil ? pair.map { ReceiptSpan(from: $0.from, to: $0.to) } : nil
         let key = Key(
             window: span.window,
             recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
             unreadableCount: span.unreadable.count,
-            diffRowCount: diffRowCount)
+            diffRowCount: diffRowCount,
+            compared: compared,
+            comparedVersions: compared == nil ? [] : (ReceiptCut.ancestors(of: computerId, store: store) + [computerId]).map(store.recordVersion))
         if cachedKey == key { return cachedCounts }
 
         let lines = span.receiptLines
-        let runs = HelperRuns(lines)
-        var paths = Set<String>()
         var hosts = Set<String>()
-        var calls = Set<TrafficCallKey>()
-        var callsWithoutKey = 0
         for line in lines where line.is == .fact {
             switch line.kind {
-            case .fileChange:
-                if diffRowCount == nil, let path = line.fields["path"]?.stringValue, !path.isEmpty {
-                    paths.insert(path)
-                }
             case .hostReached:
                 if let host = line.reachedHost {
                     hosts.insert(host)
                 }
-            case .modelCall, .toolCall:
-                if let call = TrafficCallKey(line, in: runs) { calls.insert(call) } else { callsWithoutKey += 1 }
             default:
                 break
             }
         }
         let next = LensCounts(
             record: lines.count + span.unreadable.count,
-            diff: diffRowCount ?? paths.count,
+            diff: diffRowCount ?? Self.filesChanged(in: compared.map {
+                WorkspaceScoping.span(store: store, computer: computerId, scope: .receipt($0), receiptShown: false)
+            } ?? span),
             network: hosts.count,
-            traffic: calls.count + callsWithoutKey)
+            traffic: TrafficConversation.callCount(lines))
         cachedKey = key
         cachedCounts = next
         return next
+    }
+
+    /// How many files the record says changed in `span`, for a diff that is not read; nil when lines of
+    /// the span are not held.
+    private static func filesChanged(in span: WorkspaceSpan) -> Int? {
+        guard span.isRead, span.window.isResolved, !span.isCut else { return nil }
+        let paths = span.receiptLines.lazy.filter { $0.is == .fact && $0.kind == .fileChange }
+            .compactMap { $0.fields["path"]?.stringValue }.filter { !$0.isEmpty }
+        return Set(paths.map(FilePath.init)).count
     }
 }
 
@@ -736,9 +745,10 @@ struct WorkspaceReload<ID: Hashable>: Hashable {
 
 // MARK: - Single 36pt Workspace Lens Bar
 
-private struct WorkspaceLensBar: View {
+struct WorkspaceLensBar: View {
     let lens: ComputerLens
     let counts: LensCounts
+    let whole: SpanWholeness
     let failure: VerifyPin?
     let narrow: Bool
     @Binding var filterText: String
@@ -761,7 +771,7 @@ private struct WorkspaceLensBar: View {
                 ForEach(Array(ComputerLens.allCases.enumerated()), id: \.element) { index, option in
                     LensTabButton(
                         title: option.title,
-                        count: count(for: option),
+                        count: Self.count(option, of: counts, whole: whole),
                         shortcutIndex: index + 1,
                         isSelected: lens == option,
                         showsVerifyDot: option == .record && failure != nil
@@ -787,12 +797,15 @@ private struct WorkspaceLensBar: View {
         .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
     }
 
-    private func count(for option: ComputerLens) -> Int {
-        switch option {
-        case .record: counts.record
-        case .diff: counts.diff
-        case .network: counts.network
-        case .traffic: counts.traffic
+    /// What a tab counts, a lower bound when the span may lack lines, as the lens itself writes it. The
+    /// files of a diff are the engine's to count.
+    static func count(_ option: ComputerLens, of counts: LensCounts, whole: SpanWholeness) -> String? {
+        func atLeast(_ n: Int) -> String { whole.prefix(n == 0) + WorkbenchFormat.number(n) }
+        return switch option {
+        case .record: atLeast(counts.record)
+        case .diff: counts.diff.map(WorkbenchFormat.number)
+        case .network: atLeast(counts.network)
+        case .traffic: atLeast(counts.traffic)
         }
     }
 
@@ -929,7 +942,7 @@ private struct WorkspaceLensBar: View {
 
 private struct LensTabButton: View {
     let title: String
-    let count: Int
+    let count: String?
     let shortcutIndex: Int
     let isSelected: Bool
     let showsVerifyDot: Bool
@@ -944,9 +957,11 @@ private struct LensTabButton: View {
                 Text(title)
                     .font(.ravine(.body, weight: .medium))
                     .foregroundStyle(isSelected || hovering ? palette.ink : palette.ink2)
-                Text(verbatim: WorkbenchFormat.number(count))
-                    .font(.ravineMono(.body))
-                    .foregroundStyle(palette.ink3)
+                if let count {
+                    Text(verbatim: count)
+                        .font(.ravineMono(.body))
+                        .foregroundStyle(palette.ink3)
+                }
                 if showsVerifyDot {
                     Circle()
                         .fill(palette.carmine)
@@ -1072,6 +1087,8 @@ struct WorkspaceSpan {
     let gapCount: Int
     /// The lines in the span the app cannot read, oldest first: shown apart from every kind.
     var unreadable: [PresentedUnreadableLine] = []
+    /// A computer this one was forked from whose lines the receipt holds, and whose record is not read.
+    var notRead: UInt64?
     /// How many facts the receipt read left out, when it left any out: the record shown may then lack what the receipt holds, so an empty list says nothing about what the record holds.
     let receiptLeftOut: Int?
     let isConnected: Bool
@@ -1083,6 +1100,8 @@ struct WorkspaceSpan {
     let boundsProblem: String?
 
     var isRead: Bool { state?.value != nil }
+    /// Why the record could not be read again: its lines are those of the last read that worked.
+    var staleError: RavineError? { isRead ? state?.error : nil }
     var error: RavineError? { isRead ? nil : state?.error }
     var unsupportedReason: String? { isRead ? nil : state?.unsupportedReason }
 }
@@ -1204,6 +1223,11 @@ enum WorkspaceScoping {
             receiptLeftOut: leftOut, isConnected: store.connectionState.isLive,
             receiptKey: key, boundsComputers: boundsComputers, boundsProblem: problem)
         span.unreadable = unreadable(store: store, computer: computer, window: window)
+        // Until it is read, the lines shown are this computer's alone.
+        if case .receipt(let receiptSpan) = scope, !window.bySeq,
+           case .needsRecord(let above) = ReceiptCut.of(span: receiptSpan, computer: computer, store: store), above != computer {
+            span.notRead = above
+        }
         return span
     }
 
@@ -1338,6 +1362,8 @@ enum SpanWholenessBadge: Equatable, Sendable {
                 parts.append(whole.unreadableCount == 1 ? "1 line is unreadable" : "\(whole.unreadableCount) lines are unreadable")
             }
             if whole.receiptLeftOut != nil { parts.append("some receipt facts were left out") }
+            if whole.isStale { parts.append("the record could not be read again") }
+            if whole.lacksRecord { parts.append("the record of a computer it was forked from is not read") }
             if parts.isEmpty { return "This total may be short" }
             return "Partial total: \(parts.joined(separator: "; "))"
         }
@@ -1365,17 +1391,25 @@ struct SpanWholenessChip: View {
 
 /// Says what may be missing from a span: a gap Ravine recorded, or lines older than those held.
 struct WorkspaceSpanNotices: View {
+    let store: RavineStore
     let span: WorkspaceSpan
     var unreadableReveal: RecordLineID?
     var unreadableAutoExpand: Bool = false
     var failure: VerifyPin?
-    var computerId: UInt64?
+    let computerId: UInt64
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty {
+        // One being read for the first time says so by its totals alone.
+        let missing = span.notRead.flatMap { above in store.recordsByComputer[above]?.error.map { (above, $0) } }
+        if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty || span.staleError != nil || missing != nil {
             VStack(spacing: 0) {
+                if let error = span.staleError {
+                    RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
+                        Task { await store.loadRecords(computer: computerId, full: true) }
+                    }
+                }
                 if !span.unreadable.isEmpty {
                     UnreadableLinesNotice(
                         lines: span.unreadable, reveal: unreadableReveal, autoExpand: unreadableAutoExpand,
@@ -1395,6 +1429,24 @@ struct WorkspaceSpanNotices: View {
                     .padding(.horizontal, WorkspaceMetrics.gutter)
                     .frame(minHeight: Metrics.rowHeight + 4)
                     .background(palette.amberWash)
+                    .accessibilityElement(children: .combine)
+                }
+                if let (above, error) = missing {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(palette.crimsonText)
+                            .frame(width: EpistemicRailGeometry.width)
+                            .accessibilityHidden(true)
+                        Text(verbatim: "The lines of \(store.recordName(.computer(above))) are not read. \(error.readMessage)")
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, WorkspaceMetrics.gutter)
+                    .frame(minHeight: Metrics.rowHeight + 4)
+                    .background(palette.crimsonWash)
                     .accessibilityElement(children: .combine)
                 }
                 if span.isCut {

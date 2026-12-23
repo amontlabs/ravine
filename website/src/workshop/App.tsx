@@ -21,6 +21,11 @@ export interface AppProps {
 
 const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
+/** Whether a history entry was visited before: the router names each one it has shown (nav.ts). */
+function visitedBefore(state: unknown): boolean {
+  return Boolean((state as { ravineVisit?: unknown } | null)?.ravineVisit);
+}
+
 const noNotes = () => Promise.resolve({});
 
 function scrollBehavior(): ScrollBehavior {
@@ -62,13 +67,20 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
   const lastScrolledKeyRef = useRef<string | null>(null);
   const lastScrolledTargetRef = useRef<string | null>(null);
 
-  // Takes the page's address as the route, opening the row it names.
-  const readAddress = useCallback(() => {
+  // Takes the page's address as the route, opening the row it names. A page come `back` to stays where the browser or
+  // the router puts it, the place it was left at; any other goes to what the address names.
+  const readAddress = useCallback((back: boolean) => {
     const parsed = parseRoute(window.location.hash, plan);
     // A search typed since would stand over the view this address names.
     const shown = routeRef.current;
     if (parsed.area !== shown.area || parsed.lens !== shown.lens || parsed.openKey !== shown.openKey) setFeatSearch('');
-    lastScrolledTargetRef.current = null;
+    if (back) {
+      lastScrolledKeyRef.current = parsed.openKey;
+      lastScrolledTargetRef.current = parsed.scrollTo;
+    } else if (parsed.scrollTo !== shown.scrollTo) {
+      lastScrolledTargetRef.current = null;
+    }
+    routeRef.current = parsed;
     setRoute(parsed);
     const key = parsed.openKey;
     if (key) setOpenRows((cur) => (cur.has(key) ? cur : new Set(cur).add(key)));
@@ -80,21 +92,25 @@ export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: A
     if (!active) return;
     if (navTick === prevNavTickRef.current) return;
     prevNavTickRef.current = navTick;
-    if (typeof window !== 'undefined') readAddress();
+    if (typeof window !== 'undefined') readAddress(visitedBefore(window.history.state));
   }, [active, navTick, readAddress]);
 
   // Keep route synchronized with browser Back/Forward and hash changes while active.
   useEffect(() => {
     if (!active) return;
-    const sync = () => {
+    const sync = (back: boolean) => {
       if (window.location.pathname === '/' && document.querySelector('.page-shell')) return;
-      readAddress();
+      readAddress(back);
     };
-    window.addEventListener('hashchange', sync);
-    window.addEventListener('popstate', sync);
+    // The event holds the entry's state as it was on arriving, before the router names a new one.
+    const onPopState = (event: PopStateEvent) => sync(visitedBefore(event.state));
+    // Follows the popstate of the same step, whose address has been taken by then.
+    const onHashChange = () => sync(false);
+    window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', onPopState);
     return () => {
-      window.removeEventListener('hashchange', sync);
-      window.removeEventListener('popstate', sync);
+      window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('popstate', onPopState);
     };
   }, [active, readAddress]);
 

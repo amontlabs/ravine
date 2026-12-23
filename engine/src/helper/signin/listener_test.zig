@@ -622,6 +622,52 @@ test "CodeOnlyToGuest: a program on the other address makes the open fail, and n
     }
 }
 
+/// A program of the Mac that listens on every address at `port`: on IPv4 alone as
+/// `python3 -m http.server` does, or on both families with one socket as Node does.
+fn everyAddress(both: bool, port: u16) !c.fd_t {
+    const fd = c.socket(if (both) c.AF.INET6 else c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.TestUnexpectedResult;
+    errdefer _ = c.close(fd);
+    const one: c_int = 1;
+    const zero: c_int = 0;
+    if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.TestUnexpectedResult;
+    if (both) {
+        if (c.setsockopt(fd, c.IPPROTO.IPV6, c.IPV6.V6ONLY, &zero, @sizeOf(c_int)) != 0) return error.TestUnexpectedResult;
+        var addr: c.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = @splat(0), .scope_id = 0 };
+        if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in6)) != 0) return error.TestUnexpectedResult;
+    } else {
+        var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = 0 };
+        if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.TestUnexpectedResult;
+    }
+    if (c.listen(fd, 16) != 0) return error.TestUnexpectedResult;
+    return fd;
+}
+
+test "a program of the Mac that listens on every address at the port keeps its localhost, and the port opens once it left" {
+    var g: Guest = .{};
+    for ([_]bool{ false, true }) |both| {
+        for ([_]url.Family{ .both_localhost, .ipv4_only, .ipv6_only }) |family| {
+            const port = try freePort();
+            var l: Listener = .{};
+            // A link a program in the computer made: any port and path, and no `state`.
+            const config: listener.Config = .{ .family = family, .port = port, .path = "/login", .port_id = 1 };
+            {
+                const mine = try everyAddress(both, port);
+                defer _ = c.close(mine);
+                defer l.close();
+                try testing.expectError(error.BindFailed, l.open(config, g.hooks()));
+                try testing.expect(!l.isOpen());
+                const client = try clientSocket(false, port);
+                defer _ = c.close(client);
+                try testing.expect(readable(mine));
+            }
+            try l.open(config, g.hooks());
+            l.close();
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), g.forwards);
+}
+
 test "CodeOnlyToGuest: while the port is open no program binds either address, whatever its options" {
     var l: Listener = .{};
     var g: Guest = .{};

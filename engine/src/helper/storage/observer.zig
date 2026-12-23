@@ -14,9 +14,12 @@
 //! - any other block of the filesystem's own is `unowned`.
 //!
 //! Every fact of a journal block has `metadata = true`. A data block written in place gives a
-//! `write` of the file whose extents hold it, or `unowned`; a block written in place with the
-//! bytes of its last commit is the checkpoint, and lets that copy go. A fact read from a journal
-//! without checksums says `checksum_unchecked`.
+//! `write` of the file whose extents hold it. One that no file is known to hold waits for the transactions
+//! under way (`loose.zig`), which may give it to a file: a `write` of that file then, but when the
+//! transaction names the block already, in a change of the file's blocks; nothing when the transaction can
+//! have given it and taken it back; else `unowned`. A block written in place with the bytes of its last
+//! commit is the checkpoint, and lets that copy go. A fact read from a journal without checksums says
+//! `checksum_unchecked`.
 //!
 //! The log is followed from the journal's superblock: a rewrite of it says where the kernel goes
 //! on, and a clean mount starts one sequence past it. A transaction that cannot be read, or that
@@ -60,6 +63,9 @@ const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const jbd2 = @import("jbd2.zig");
 const names_mod = @import("names.zig");
+const loose_mod = @import("loose.zig");
+const journal_place = @import("journal_place.zig");
+const io = @import("io.zig");
 
 const Names = names_mod.Names;
 const types = matcher.types;
@@ -88,15 +94,19 @@ pub const Limits = struct {
     said: u32 = 1 << 17,
     /// Blocks of extent trees read in one call of the write hook.
     tree_reads: u32 = 4096,
-    /// Where the journal was at the disk's first start (`Observer.journalPlace`), or null when nobody knows.
-    journal_place: ?u64 = null,
+    /// Runs of blocks written in place that wait for the transaction that says whose they are, of those that
+    /// landed since the last one and of those before it.
+    loose: u32 = 4096,
+    /// Where it is kept from one run to the next whether the log was followed; when null, a start takes the
+    /// one it finds as followed.
+    place: ?*const journal_place.Keeper = null,
 };
 
 pub const GapReason = enum {
     /// The journal's superblock or the journal inode cannot be read, or nothing of the filesystem: nothing
     /// is followed. Or the journal or the filesystem's tables were moved, by `Gap.block`: nothing is until
-    /// the next start. Or the log a start found lies where the journal was moved to, from `Gap.block` on:
-    /// what it gives was followed by nobody.
+    /// the next start. Or nobody followed the log a start found, in the journal from `Gap.block` on, or
+    /// whether anybody did could not be read or kept (`journal_place.zig`).
     journal,
     /// A transaction the reader refuses (a checksum, a block type, a count), or one whose blocks
     /// never all came.
@@ -292,6 +302,18 @@ const Known = struct {
             }
         }.order);
         return if (after == 0) null else after - 1;
+    }
+
+    /// The file that holds block `b`, if one does, and the first block past it that is not so.
+    fn upTo(self: *const Known, b: u64) struct { file: ?Hit, end: u64 } {
+        const i = self.floor(b);
+        if (i) |x| {
+            const r = self.runs[self.order[x]];
+            const f = self.files[r.file];
+            if (b - r.start < r.len) return .{ .file = .{ .ino = f.ino, .gen = f.gen, .lists = r.lists }, .end = r.start + r.len };
+        }
+        const next = if (i) |x| x + 1 else 0;
+        return .{ .file = null, .end = if (next < self.count) self.runs[self.order[next]].start else std.math.maxInt(u64) };
     }
 
     /// The file whose run holds block `b`; it becomes the newest.
@@ -497,6 +519,8 @@ const Marks = struct {
     made: u32 = 0,
     replaced: u32 = 0,
     named: u32 = 0,
+    /// The blocks it holds were said.
+    blocks_said: u32 = 0,
     /// Is a directory or was one, and of those: one that is gone, and one whose names were all
     /// known before.
     dirs: u32 = 0,
@@ -657,6 +681,12 @@ pub const Observer = struct {
     /// block noted first: a later start goes by where they are now, and nothing of the log is followed until
     /// then.
     elsewhere: ?u64 = null,
+    keeper: ?*const journal_place.Keeper = null,
+    /// Where the log starts that this start found and nobody followed, until the guest's kernel is done
+    /// with it.
+    unfollowed: ?Place = null,
+    /// Whether the file says that this run follows the log, or that nobody does; null when it says neither.
+    kept: ?bool = null,
     /// Kept journal blocks, by position: an index into `jcache`, or `none` (`maxInt(u32)`).
     jslot: []u32,
     jcache: []Slot,
@@ -712,6 +742,9 @@ pub const Observer = struct {
     shadow_at: Table(u64, u32),
     dirs: Known,
     owners: Known,
+    loose: loose_mod.Loose = .{},
+    /// How long the computer ran since the last commit, or since the first of them landed when that is less.
+    loose_age: u64 = 0,
     names: Names = .{},
     /// Changes with whatever may change what is known of a block.
     version: u64 = 0,
@@ -818,11 +851,8 @@ pub const Observer = struct {
             self.following = if (sup.start == 0) .whole else .{ .found = .{ .at = self.tail } };
         }
         self.learnRoot();
-        // A log found where the journal was moved to was written as a file's data, and followed by nobody.
-        const looked_at = limits.journal_place == null or limits.journal_place == self.journalPlace();
-        if (!followed) {
-            self.gap(.{ .reason = .journal });
-        } else if (self.tail.pos != 0 and !looked_at) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
+        if (!followed) self.gap(.{ .reason = .journal });
+        self.placeAtStart(limits.place);
         return self;
     }
 
@@ -838,6 +868,7 @@ pub const Observer = struct {
         self.shadow_at = try Table(u64, u32).init(gpa, limits.shadows);
         self.dirs = try Known.init(gpa, limits.dir_blocks);
         self.owners = try Known.init(gpa, limits.owners);
+        self.loose = try loose_mod.Loose.init(gpa, limits.loose);
         self.names = try Names.init(gpa, limits.names, self.geo.inodes_count);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
         self.rewritten = try gpa.alloc(?bool, limits.journal_blocks);
@@ -885,6 +916,7 @@ pub const Observer = struct {
         self.shadow_at.deinit(gpa);
         self.dirs.deinit(gpa);
         self.owners.deinit(gpa);
+        self.loose.deinit(gpa);
         self.names.deinit(gpa);
         self.logged.deinit(gpa);
         gpa.free(self.meta);
@@ -917,7 +949,7 @@ pub const Observer = struct {
     fn openJournal(self: *Observer) Error!void {
         if (self.geo.journal_ino == 0) return error.Inode;
         const ino = try self.inode(self.geo.journal_ino);
-        var exts: [64]ext4.Extent = undefined;
+        var exts: [journal_place.runs_max]ext4.Extent = undefined;
         var tree: [64]u64 = undefined;
         const got = try ext4.extents(&self.geo, &ino, self.reader, &exts, &tree);
         var total: u64 = 0;
@@ -932,7 +964,7 @@ pub const Observer = struct {
         if (sup.maxlen > total) return error.Superblock;
         // Only the superblock's length is the journal: root inside may say less than the inode
         // holds, and the blocks past it are blocks like any other.
-        var runs: [64]JRun = undefined;
+        var runs: [journal_place.runs_max]JRun = undefined;
         var nruns: usize = 0;
         var at: u32 = 0;
         for (exts[0..got.extents]) |e| {
@@ -960,14 +992,59 @@ pub const Observer = struct {
         self.sup_base = jsb;
     }
 
-    /// Which blocks the journal takes, in what order, as one number that stays the same from one version of
-    /// this file to the next. Null when it cannot be read.
-    pub fn journalPlace(self: *const Observer) ?u64 {
-        const sup = self.sup orelse return null;
-        var h = std.hash.Fnv1a_64.init();
-        for (self.jruns) |r| for ([_]u64{ r.pblk, r.len, r.pos }) |n| h.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, n)));
-        h.update(&std.mem.toBytes(std.mem.nativeToLittle(u32, sup.maxlen)));
-        return h.final();
+    /// Which blocks the journal takes, in what order. Null when it cannot be read.
+    pub fn journalPlace(self: *const Observer) ?journal_place.Text {
+        if (self.sup == null) return null;
+        var text: journal_place.Text = .{};
+        var pos: u32 = 0;
+        for (self.jruns) |_| for (self.jruns) |r| if (r.pos == pos) {
+            text.add(r.pblk, r.len);
+            pos += @intCast(r.len);
+            break;
+        };
+        return text;
+    }
+
+    /// Says that nobody followed the log this start found, unless the run before did, and keeps for the next
+    /// start whether this one follows it. The order is `journal_place.zig`'s.
+    fn placeAtStart(self: *Observer, keeper: ?*const journal_place.Keeper) void {
+        const k = keeper orelse return;
+        self.keeper = k;
+        var buf: journal_place.Text = .{};
+        const said = k.last(&buf);
+        const followed = if (said) |l| switch (l) {
+            .none => true,
+            .written_back => false,
+            .nobody => blk: {
+                self.kept = false;
+                break :blk false;
+            },
+            .followed => |runs| blk: {
+                const here = self.journalPlace() orelse break :blk false;
+                if (!std.mem.eql(u8, runs, here.slice())) break :blk false;
+                self.kept = true;
+                break :blk true;
+            },
+        } else false;
+        const found = self.tail.pos != 0;
+        if (!followed and found) self.unfollowed = self.tail;
+        const written_back = if (said) |l| switch (l) {
+            .written_back => true,
+            .none, .nobody, .followed => false,
+        } else false;
+        const doubt = said == null or written_back or (!followed and found);
+        if (doubt) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
+        if (!self.keepPlace() and !doubt) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
+    }
+
+    /// Keeps for the next start whether this run follows the log, once that is not what the file says.
+    /// False when it could not be written.
+    fn keepPlace(self: *Observer) bool {
+        const k = self.keeper orelse return true;
+        const here = if (self.elsewhere == null and self.unfollowed == null) self.journalPlace() else null;
+        if (self.kept == (here != null)) return true;
+        self.kept = here != null;
+        return k.keep(if (here) |*runs| runs else null);
     }
 
     /// A call of the write hook begins: all that is written until `endCall` has one budget.
@@ -1100,6 +1177,34 @@ pub const Observer = struct {
         self.applyCommit();
     }
 
+    /// Whether blocks `first..first+n` are free by the last commit applied: none is a file's or the
+    /// filesystem's own. Then a discard of them throws away nothing: ext4 mounted with `discard` gives up
+    /// what a transaction freed once it committed, and `fstrim` all that is free. False when it is not
+    /// known, and for blocks of more than two groups, whose bitmaps are not read while a guest waits.
+    pub fn areFree(self: *Observer, first: u64, n: u64) bool {
+        if (n == 0 or !self.known() or first < self.geo.first_data or !self.geo.within(first, n)) return false;
+        const end = first + n;
+        if (end > self.groupEnd(self.groupEnd(first))) return false;
+        for ([_]*const Known{ &self.owners, &self.dirs }) |x| {
+            const held = x.upTo(first);
+            if (held.file != null or held.end < end) return false;
+        }
+        const i = floorOf(ext4.Range, "start", self.meta, end - 1);
+        if (i) |x| if (self.meta[x].start + self.meta[x].len > first) return false;
+        var bits: Block = undefined;
+        for (first..end) |b| {
+            const bit = b - self.geo.first_data;
+            if (b == first or bit % self.geo.bpg == 0) {
+                if (!self.readNewest(self.geo.groups[@intCast(bit / self.geo.bpg)].bbitmap, &bits)) return false;
+            }
+            const at: usize = @intCast(bit % self.geo.bpg);
+            if (bits[at / 8] >> @intCast(at % 8) & 1 != 0) return false;
+            // A copy the log holds of what a block was can still be written there.
+            if (self.newest(b).waits()) return false;
+        }
+        return true;
+    }
+
     /// The guest wrote blocks `first..first+n` and what they hold now is not read: a gap, and
     /// nothing is believed of them any more.
     pub fn unread(self: *Observer, reason: GapReason, first: u64, n: u64) void {
@@ -1203,6 +1308,7 @@ pub const Observer = struct {
         self.elsewhere = b;
         self.gap(.{ .reason = .journal, .block = b });
         self.lose();
+        if (!self.keepPlace()) self.gap(.{ .reason = .journal, .block = b });
     }
 
     // --- The log.
@@ -1581,6 +1687,10 @@ pub const Observer = struct {
             };
         };
         const x: Place = .{ .pos = s.start, .seq = s.sequence };
+        if (self.unfollowed) |found| if (!x.eql(found)) {
+            self.unfollowed = null;
+            if (!self.keepPlace()) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
+        };
         switch (self.following) {
             .off => return,
             .found => |f| return self.ownLog(x, f.at, f.whole),
@@ -1598,6 +1708,9 @@ pub const Observer = struct {
             return self.again(x);
         }
         if (self.tail.pos == 0 or x.pos == 0) {
+            // The kernel empties its log once every transaction is committed and none runs, and it does so
+            // before it powers off: none will say whose a block is that still waits.
+            if (x.pos == 0) self.settleLoose(0, false);
             self.begin(x);
             self.head = x;
             self.head_known = x.pos != 0;
@@ -1688,6 +1801,7 @@ pub const Observer = struct {
 
     /// Nothing is known any more of the log, nor of what it gives, until a superblock says where it is.
     fn lose(self: *Observer) void {
+        self.finishLoose();
         self.following = .lost;
         self.version +%= 1;
         self.epoch +%= 1;
@@ -1903,13 +2017,143 @@ pub const Observer = struct {
         };
         const owner: ?types.FileKey = if (file) |o| .{ .dev = self.dev, .ino = o.ino, .gen = o.gen } else null;
         const op: types.FileOp = if (owner != null) .write else .unowned;
+        var unsure = false;
+        if (owner == null and self.geo.within(b, 1)) switch (self.following) {
+            .whole, .found, .again => {
+                if (self.loose.keep(b)) return;
+                unsure = true;
+            },
+            // No transaction will say whose it is.
+            .off, .lost => {},
+        };
         if (pending.*) |*p| {
             // A fact held has an owner or is of none, and its operation says no more than that.
-            const same = if (p.file) |f| (if (owner) |o| f.eql(o) else false) else owner == null;
+            const same = if (p.file) |f| (if (owner) |o| f.eql(o) else false) else owner == null and p.beside.unsure == unsure;
             if (same and joins(p, b)) return;
             self.say(pending);
         }
-        pending.* = ofBlock(b, .{ .op = op, .file = owner });
+        pending.* = ofBlock(b, .{ .op = op, .file = owner, .beside = .{ .unsure = unsure } });
+    }
+
+    /// Says the blocks that still wait for a transaction that will not come, or be read: whose they are is
+    /// not known.
+    pub fn finishLoose(self: *Observer) void {
+        var pending: ?FileFact = null;
+        for (self.loose.older.slice()) |r| self.sayOlder(0, r, true, &pending);
+        for (self.loose.fresh.slice()) |r| self.sayPart(0, .{ .op = .unowned, .beside = .{ .unsure = true } }, r.start, r.len, &pending);
+        self.loose.older.clear();
+        self.loose.fresh.clear();
+        self.loose_age = 0;
+        self.sayFact(0, &pending);
+    }
+
+    /// The computer ran for `ns` more. Says the blocks that wait once no transaction committed for a minute:
+    /// the guest's kernel commits every half minute, unless it was told otherwise.
+    pub fn ageLoose(self: *Observer, ns: u64) void {
+        if (self.loose.isEmpty()) return;
+        self.loose_age +|= ns;
+        if (self.loose_age >= 60 * std.time.ns_per_s) self.finishLoose();
+    }
+
+    /// Whether block `block` waits for the transaction that says whose it is.
+    pub fn waitsForOwner(self: *const Observer, block: u64) bool {
+        return self.loose.meets(block, 1);
+    }
+
+    /// Says whose the blocks are that waited, now that transaction `seq` was told (0 for none). Those that
+    /// landed since the one before can wait for one more, when `one_more` can come.
+    fn settleLoose(self: *Observer, seq: u32, one_more: bool) void {
+        var pending: ?FileFact = null;
+        self.loose_age = 0;
+        for (self.loose.older.slice()) |r| self.sayOlder(seq, r, false, &pending);
+        self.loose.older.clear();
+        // One can have been on its way to the log when they landed, and the one that ran then is the next.
+        for (self.loose.fresh.slice()) |r| self.sayRun(seq, r, one_more, &pending);
+        self.loose.fresh.clear();
+        self.sayFact(seq, &pending);
+    }
+
+    /// The earlier write of a block written again may have been replaced by another file's data.
+    fn sayOlder(self: *Observer, seq: u32, r: loose_mod.Run, stopped: bool, pending: *?FileFact) void {
+        var b = r.start;
+        const fresh = self.loose.fresh.slice();
+        var at = self.loose.fresh.from(b);
+        while (b < r.end()) {
+            const to = if (at < fresh.len) @min(r.end(), fresh[at].start) else r.end();
+            if (to > b) {
+                if (stopped) {
+                    if (!r.given) self.sayPart(seq, .{ .op = .unowned, .beside = .{ .unsure = true } }, b, to - b, pending);
+                } else self.sayRun(seq, .{ .start = b, .len = to - b, .given = r.given }, false, pending);
+            }
+            if (to == r.end()) break;
+            b = fresh[at].end();
+            at += 1;
+        }
+    }
+
+    /// The blocks of `r`, by the file that holds them. Those that none holds can wait one more transaction.
+    fn sayRun(self: *Observer, seq: u32, r: loose_mod.Run, may_wait: bool, pending: *?FileFact) void {
+        var b = r.start;
+        while (b < r.end()) {
+            const held = self.owners.upTo(b);
+            var to = @min(r.end(), held.end);
+            defer b = to;
+            if (held.file) |f| {
+                if (f.lists or self.isMarked(f.ino, "blocks_said")) continue;
+                self.sayPart(seq, .{ .op = .write, .file = .{ .dev = self.dev, .ino = f.ino, .gen = f.gen } }, b, to - b, pending);
+                continue;
+            }
+            to = @min(to, self.groupEnd(b));
+            const given = r.given or self.changesFree(b);
+            if (may_wait and self.loose.older.append(.{ .start = b, .len = to - b, .given = given })) continue;
+            if (may_wait or !given) self.sayPart(seq, .{ .op = .unowned, .beside = .{ .unsure = may_wait } }, b, to - b, pending);
+        }
+    }
+
+    /// Adds blocks to the fact held, when it is of the same; else says that one and holds another.
+    fn sayPart(self: *Observer, seq: u32, f: FileFact, start: u64, len: u64, pending: *?FileFact) void {
+        if (pending.*) |*p| {
+            const same = p.op == f.op and p.beside.unsure == f.beside.unsure and if (p.file) |x| (if (f.file) |y| x.eql(y) else false) else f.file == null;
+            const last = &p.ranges[p.range_count - 1];
+            if (same and last.start + last.len == start) {
+                last.len += len;
+                return;
+            }
+            if (same and p.range_count < p.ranges.len) {
+                p.ranges[p.range_count] = .{ .start = start, .len = len };
+                p.range_count += 1;
+                return;
+            }
+            self.sayFact(seq, pending);
+        }
+        var one = f;
+        one.ranges[0] = .{ .start = start, .len = len };
+        one.range_count = 1;
+        pending.* = one;
+    }
+
+    /// Says the fact held of transaction `seq`, with the state it leaves the file in.
+    fn sayFact(self: *Observer, seq: u32, pending: *?FileFact) void {
+        var f = pending.* orelse return;
+        pending.* = null;
+        if (f.file) |k| if (self.inode(@intCast(k.ino))) |n| {
+            f.mode = n.mode;
+            f.size = n.size;
+            f.links = namesOf(&n);
+        } else |_| self.gap(.{ .reason = .structure, .commit = seq, .ino = @intCast(k.ino) });
+        self.fact(seq, f);
+    }
+
+    /// The first block past the group block `b` is in.
+    fn groupEnd(self: *const Observer, b: u64) u64 {
+        if (b < self.geo.first_data) return self.geo.first_data;
+        return self.geo.first_data + ((b - self.geo.first_data) / self.geo.bpg + 1) * self.geo.bpg;
+    }
+
+    /// Whether the transaction being applied gives the bitmap that says whether block `b` is free.
+    fn changesFree(self: *const Observer, b: u64) bool {
+        if (!self.geo.within(b, 1) or b < self.geo.first_data) return false;
+        return self.txn_at.get(self.geo.groups[@intCast((b - self.geo.first_data) / self.geo.bpg)].bbitmap) != null;
     }
 
     /// Block `b`, of the filesystem's own, was written in place with bytes no commit accounts for.
@@ -2061,6 +2305,7 @@ pub const Observer = struct {
         @memset(self.rewritten[0..tags.len], null);
         self.left_out = 0;
         self.tell(seq, tags, self.txn_inodes[0..tags.len]);
+        self.settleLoose(seq, true);
         const took = self.takeBack(sup, freed_own);
         self.applying = false;
         if (self.left_out > 0) self.gap(.{ .reason = .left_out, .commit = seq, .events = self.left_out });
@@ -2208,6 +2453,7 @@ pub const Observer = struct {
                     continue;
                 };
                 if (got.extents > 0) self.blocksChanged(seq, key, &n, self.exts[0..got.extents], .{});
+                if (self.markOf(ino)) |x| x.of.blocks_said |= x.bit;
             }
         }
     }
@@ -2458,7 +2704,10 @@ pub const Observer = struct {
         };
         self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .beside = beside, .mode = n.mode, .size = n.size, .links = namesOf(n), .metadata = true }));
         if (blocks_moved) {
-            if (exts) |e| self.blocksChanged(seq, key, n, e, .{ .freed = beside.freed });
+            if (exts) |e| {
+                self.blocksChanged(seq, key, n, e, .{ .freed = beside.freed });
+                if (self.markOf(ino)) |x| x.of.blocks_said |= x.bit;
+            }
         }
     }
 
@@ -2468,7 +2717,7 @@ pub const Observer = struct {
         const per = types.limits.ranges_per_fact;
         const needed = @max(1, (exts.len + per - 1) / per);
         for (0..needed) |k| {
-            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .beside = beside, .mode = n.mode, .size = n.size };
+            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .beside = beside, .mode = n.mode, .size = n.size, .links = namesOf(n) };
             const of = exts[k * per ..][0..@min(per, exts.len - k * per)];
             for (of, 0..) |e, i| f.ranges[i] = .{ .start = e.pblk, .len = e.len };
             f.range_count = @intCast(of.len);
@@ -3380,6 +3629,11 @@ const Rig = struct {
     /// The path of each name removed, taken as its fact is said.
     unlinked: std.ArrayList([]u8) = .empty,
     obs: ?*Observer = null,
+    /// The computer's folder, for a start that is one of several (`next`).
+    folder: io.SimStorageIo,
+    keeper: journal_place.Keeper = undefined,
+    /// The computer's newest checkpoint.
+    newest: u64 = 0,
 
     fn emit(ctx: *anyopaque, e: Event) void {
         const r: *Rig = @ptrCast(@alignCast(ctx));
@@ -3404,7 +3658,7 @@ const Rig = struct {
     fn init(blocks: usize, csum: bool) !*Rig {
         const gpa = testing.allocator;
         const r = try gpa.create(Rig);
-        r.* = .{ .disk = try gpa.alloc(u8, blocks * block_size), .seen = undefined, .logical = undefined, .mr = undefined, .rec = .{ .gpa = gpa } };
+        r.* = .{ .disk = try gpa.alloc(u8, blocks * block_size), .seen = undefined, .logical = undefined, .mr = undefined, .rec = .{ .gpa = gpa }, .folder = .init(gpa, 1) };
         try image.format(r.disk, csum);
         r.logical = try gpa.dupe(u8, r.disk);
         r.seen = try gpa.dupe(u8, r.disk);
@@ -3426,12 +3680,20 @@ const Rig = struct {
         r.touched.deinit(gpa);
         for (r.unlinked.items) |p| gpa.free(p);
         r.unlinked.deinit(gpa);
+        r.folder.deinit();
         gpa.destroy(r);
     }
 
     fn observer(r: *Rig, limits: Limits) !Observer {
         @memcpy(r.seen, r.disk);
         return Observer.init(testing.allocator, r.mr.reader(), .{ .ctx = r, .emit = emit }, 7, limits);
+    }
+
+    /// The computer starts, once more or for the first time, and only what is said from then on counts.
+    fn next(r: *Rig) !Observer {
+        r.rec.events.clearRetainingCapacity();
+        r.keeper = .{ .s = r.folder.storage(), .newest = &r.newest, .ctx = r, .failed = journal_place.quiet };
+        return r.observer(.{ .place = &r.keeper });
     }
 
     /// Block `b` lands on the disk as the guest wrote it, and the observer is told.
@@ -4815,6 +5077,7 @@ test "a copy the log holds past the last commit seen, written over once it was l
         r.write(&obs, image.journal_block + 4, &desc);
         try testing.expectEqual(@as(usize, 2), r.rec.gaps());
         r.write(&obs, image.root_block, &forged);
+        obs.finishLoose();
         try testing.expectEqual(@as(usize, 3), r.rec.events.items.len);
         try testing.expect(std.mem.eql(u8, &logGives(r.disk, image.root_block).?, &forged));
         try testing.expect(obs.names.of(12) == null);
@@ -5489,6 +5752,7 @@ test "a copy in the journal written over, then its block in place: each is said"
         }
         r.write(&obs, image.root_block, &forged);
         // While the log is looked up, whose the block is is not known.
+        obs.finishLoose();
         try testing.expectEqual(@as(usize, @intFromBool(!over)), r.gapsOf(.metadata_outside_journal));
         try testing.expectEqual(@as(usize, @intFromBool(over)), r.facts(.unowned));
     }
@@ -5886,6 +6150,7 @@ test "a kernel's write over what root wrote in a block's place is said" {
         // Root's bytes, then the kernel's own over them: the disk changes back. Then the same again.
         for ([_]*const Block{ &forged, own, own }, 1..) |data, said| {
             r.write(&obs, 45, data);
+            obs.finishLoose();
             try testing.expectEqual(said, r.rec.events.items.len);
         }
         try testing.expectEqual(@as(usize, if (torn) 0 else 2), r.rec.gaps());
@@ -6487,7 +6752,7 @@ test "an inode taken into use and freed within one transaction is said not to ha
     try testing.expect(f.beside.freed and f.beside.unused and f.file.?.gen == 4);
 }
 
-test "an inode's change and its making say how many names it has, and a directory's one" {
+test "an inode's change, that of its blocks and its making say how many names it has, and a directory's one" {
     const r = try Rig.init(64, true);
     defer r.deinit();
     var obs = try r.observer(.{});
@@ -6497,6 +6762,16 @@ test "an inode's change and its making say how many names it has, and a director
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(?u16, 1), (r.rec.find(.create) orelse return error.NoFact).links);
+    // The change of its blocks is told apart from the making, and can be all that is left of the two.
+    var blocks: u32 = 0;
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| if (f.fact.what.blocks and f.fact.file.?.ino == 11) {
+            blocks += 1;
+            try testing.expectEqual(@as(?u16, 1), f.fact.links);
+        },
+        .gap, .commit => {},
+    };
+    try testing.expect(blocks > 0);
     try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     // A second name of it, and three directories made in the root.
@@ -7322,53 +7597,305 @@ test "what moves the journal or the filesystem's tables is one gap, and the log 
     };
 }
 
-test "a log found where the disk's journal was not at first is a gap at its start, and one found where it was is none" {
+/// A disk with file 11, and file 12 of 16 blocks at 40, where root moves the journal.
+fn movableRig() !*Rig {
+    const r = try Rig.init(80, true);
+    errdefer r.deinit();
+    try image.makeFile(r.disk, 11, 30, image.root_block, "a", "one");
+    image.writeInode(r.disk, 12, 0x8180, 16 * block_size, 1, 40, 16, 12);
+    r.sync();
+    return r;
+}
+
+/// Root writes a journal of its own at `jb`: an empty log, or one with a transaction that makes file 11 a
+/// setuid program, and block `with` as `m` has it.
+fn plantJournal(r: *Rig, obs: *Observer, jb: u64, empty: bool, m: Moved) !void {
+    const gpa = testing.allocator;
+    r.write(obs, jb, &logFrom(r, image.journal_block, 1, 0));
+    if (empty) return;
+    const other = try gpa.dupe(u8, r.disk);
+    defer gpa.free(other);
+    const given = try gpa.dupe(u8, r.disk);
+    defer gpa.free(given);
+    given[@intCast(image.inodeBlock(11) * block_size)..][0..block_size].* = setuidTable(r);
+    _ = m.in(given);
+    var j: image.Journal = .{ .base = jb };
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(gpa);
+    try j.commit(given, other, &.{image.inodeBlock(11)}, &touched, gpa);
+    for (jb..jb + 4) |b| r.write(obs, b, other[@intCast(b * block_size)..][0..block_size]);
+}
+
+/// The guest's kernel writes back the log of one transaction that `plantJournal` left at `jb`, and starts
+/// its own.
+fn writePlantedBack(r: *Rig, obs: *Observer, jb: u64) void {
+    r.write(obs, image.inodeBlock(11), &setuidTable(r));
+    r.write(obs, jb, &logFrom(r, jb, 2, 0));
+}
+
+test "a log found where the run before did not follow it is a gap at its start, and one found where it did is none" {
     // Root moves the journal into a file's blocks: by its inode's number, or by what its inode holds.
     for ([_]Moved{ .free_counts, .journal_inode_number, .journal_blocks }) |m| {
-        const r = try Rig.init(80, true);
+        const r = try movableRig();
         defer r.deinit();
-        try image.makeFile(r.disk, 11, 30, image.root_block, "a", "one");
-        image.writeInode(r.disk, 12, 0x8180, 16 * block_size, 1, 40, 16, 12);
-        r.sync();
-        const first = blk: {
-            var obs = try r.observer(.{});
+        const jb: u64 = if (m.moves()) 40 else image.journal_block;
+        {
+            var obs = try r.next();
             defer obs.deinit();
             try r.readNames(&obs);
-            const place = obs.journalPlace() orelse return error.NoPlace;
             // The file's bytes, a journal with one transaction that gives inode 11's block, forged.
-            const jb: u64 = if (m == .free_counts) image.journal_block else 40;
-            const other = try testing.allocator.dupe(u8, r.disk);
-            defer testing.allocator.free(other);
-            other[@intCast(jb * block_size)..][0..block_size].* = logFrom(r, image.journal_block, 1, 0);
-            const given = try testing.allocator.dupe(u8, r.disk);
-            defer testing.allocator.free(given);
-            given[@intCast(image.inodeBlock(11) * block_size)..][0..block_size].* = setuidTable(r);
-            _ = m.in(given);
-            var j: image.Journal = .{ .base = jb };
-            try j.commit(given, other, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
-            for (jb..jb + 4) |b| r.write(&obs, b, other[@intCast(b * block_size)..][0..block_size]);
-            r.touched.clearRetainingCapacity();
+            try plantJournal(r, &obs, jb, false, m);
             try testing.expectEqual(@as(usize, 0), r.gapsOf(.journal));
             const b = m.in(r.disk);
             r.land(&obs, b);
             try testing.expectEqual(@as(usize, if (m.moves()) 1 else 0), r.gapsOf(.journal));
-            break :blk place;
-        };
-        // The next start writes that log back and starts its own.
-        r.rec.events.clearRetainingCapacity();
-        const jb: u64 = if (m == .free_counts) image.journal_block else 40;
-        var next = try r.observer(.{ .journal_place = first });
-        defer next.deinit();
-        try r.readNames(&next);
-        r.write(&next, image.inodeBlock(11), &setuidTable(r));
-        r.write(&next, jb, &logFrom(r, jb, 2, 0));
-        errdefer std.debug.print("{f}\n", .{Said{ .r = r }});
-        try testing.expectEqual(@as(usize, 1), r.gapsOf(.written_back));
-        try testing.expectEqual(@as(usize, if (m.moves()) 1 else 0), r.gapsOf(.journal));
-        try testing.expect(next.known());
-        // It is followed where it is now.
-        try testing.expect((next.journalPlace().? == first) != m.moves());
+        }
+        errdefer std.debug.print("{t}: {f}\n", .{ m, Said{ .r = r } });
+        // The next start is cut before the kernel wrote that log back, and says it again as it comes back.
+        for (0..2) |_| {
+            var obs = try r.next();
+            defer obs.deinit();
+            try testing.expectEqual(@as(usize, if (m.moves()) 1 else 0), r.gapsOf(.journal));
+        }
+        {
+            var obs = try r.next();
+            defer obs.deinit();
+            try r.readNames(&obs);
+            writePlantedBack(r, &obs, jb);
+            try testing.expectEqual(@as(usize, 1), r.gapsOf(.written_back));
+            try testing.expectEqual(@as(usize, if (m.moves()) 1 else 0), r.gapsOf(.journal));
+            // It is followed where it is now.
+            try testing.expect(obs.known());
+        }
+        // So a log it leaves there was, whatever number of starts it takes to write it back.
+        var j: image.Journal = .{ .base = jb, .seq = 2 };
+        r.sync();
+        try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+        for (0..2) |_| {
+            var obs = try r.next();
+            defer obs.deinit();
+            try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        }
     }
+}
+
+test "a journal moved away and back: the log written into its first place meanwhile is one nobody followed" {
+    // In one run, or with a run between that follows the other journal.
+    for ([_]bool{ true, false }) |at_once| {
+        const r = try movableRig();
+        defer r.deinit();
+        const jb = image.journal_block;
+        errdefer std.debug.print("at once {}: {f}\n", .{ at_once, Said{ .r = r } });
+        {
+            var obs = try r.next();
+            defer obs.deinit();
+            try r.readNames(&obs);
+            try plantJournal(r, &obs, 40, true, .free_counts);
+            try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+            r.disk[1024 + 0xE0] = 12;
+            r.land(&obs, 0);
+            try testing.expectEqual(@as(usize, 1), r.gapsOf(.journal));
+            if (at_once) {
+                try plantJournal(r, &obs, jb, false, .free_counts);
+                r.disk[1024 + 0xE0] = image.journal_ino;
+                r.land(&obs, 0);
+            }
+        }
+        if (!at_once) {
+            // The log it finds is empty: nothing of it is missing.
+            var obs = try r.next();
+            defer obs.deinit();
+            try r.readNames(&obs);
+            try testing.expectEqual(@as(usize, 0), r.rec.events.items.len);
+            try testing.expect(obs.known());
+            // The first journal's blocks are blocks like any other.
+            try plantJournal(r, &obs, jb, false, .free_counts);
+            try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+            r.disk[1024 + 0xE0] = image.journal_ino;
+            r.land(&obs, 0);
+            try testing.expectEqual(@as(usize, 1), r.gapsOf(.journal));
+        }
+        for ([_]usize{ 1, 0 }) |want| {
+            var obs = try r.next();
+            defer obs.deinit();
+            try r.readNames(&obs);
+            try testing.expectEqual(want, r.gapsOf(.journal));
+            if (want == 0) break;
+            writePlantedBack(r, &obs, jb);
+            try testing.expectEqual(@as(usize, 1), r.gapsOf(.written_back));
+            try testing.expectEqual(want, r.gapsOf(.journal));
+            // Followed again: the log it leaves is no gap for the start after.
+            var j: image.Journal = .{ .base = jb, .seq = 2 };
+            r.sync();
+            try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+        }
+    }
+}
+
+test "a disk restored from a time when nobody followed its log is one nobody followed, wherever its journal is" {
+    const r = try movableRig();
+    defer r.deinit();
+    const jb = image.journal_block;
+    const gpa = testing.allocator;
+    {
+        var obs = try r.next();
+        defer obs.deinit();
+        try r.readNames(&obs);
+        r.disk[1024 + 0xE0] = 12;
+        try plantJournal(r, &obs, 40, true, .free_counts);
+        r.land(&obs, 0);
+        try plantJournal(r, &obs, jb, false, .free_counts);
+        r.disk[1024 + 0xE0] = image.journal_ino;
+        r.land(&obs, 0);
+    }
+    // Checkpoint 1 holds the log nobody followed, in the journal's first place.
+    r.newest = 1;
+    const one = try gpa.dupe(u8, r.disk);
+    defer gpa.free(one);
+    {
+        var obs = try r.next();
+        defer obs.deinit();
+        try r.readNames(&obs);
+        writePlantedBack(r, &obs, jb);
+    }
+    // Checkpoint 2 holds a log the run before followed.
+    r.newest = 2;
+    r.sync();
+    var j: image.Journal = .{ .base = jb, .seq = 2 };
+    try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+    const two = try gpa.dupe(u8, r.disk);
+    defer gpa.free(two);
+    for ([_][]const u8{ two, one }, [_]u64{ 2, 1 }, 0..) |disk, checkpoint, want| {
+        try journal_place.restoring(r.folder.storage(), checkpoint);
+        @memcpy(r.disk, disk);
+        var obs = try r.next();
+        defer obs.deinit();
+        try testing.expectEqual(want, r.gapsOf(.journal));
+    }
+}
+
+test "a fork of a computer whose log nobody followed says so once, at its first start" {
+    const r = try movableRig();
+    defer r.deinit();
+    {
+        var obs = try r.next();
+        defer obs.deinit();
+        try testing.expect(!journal_place.doubted(r.folder.storage(), 1));
+        r.disk[1024 + 0xE0] = 12;
+        try plantJournal(r, &obs, 40, true, .free_counts);
+        r.land(&obs, 0);
+        try testing.expect(journal_place.doubted(r.folder.storage(), 1));
+    }
+    var fork = try movableRig();
+    defer fork.deinit();
+    try fork.folder.writeDurable("journal.place", journal_place.forked_unfollowed);
+    // A fork of it that has not started yet is in as much doubt.
+    try testing.expect(journal_place.doubted(fork.folder.storage(), 1));
+    for ([_]usize{ 1, 0 }) |want| {
+        var obs = try fork.next();
+        defer obs.deinit();
+        try testing.expectEqual(want, fork.gapsOf(.journal));
+    }
+}
+
+test "a journal moved by a write the helper was killed before it saw: the log there is one nobody followed" {
+    const r = try movableRig();
+    defer r.deinit();
+    {
+        var obs = try r.next();
+        defer obs.deinit();
+        try r.readNames(&obs);
+        try plantJournal(r, &obs, 40, false, .free_counts);
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        r.disk[1024 + 0xE0] = 12;
+    }
+    var obs = try r.next();
+    defer obs.deinit();
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.journal));
+}
+
+test "a journal nobody could read for a run: the log the next start finds in its place is one nobody followed" {
+    const r = try movableRig();
+    defer r.deinit();
+    const jb = image.journal_block;
+    const own = r.disk[jb * block_size ..][0..block_size].*;
+    for ([_]bool{ true, false, true }, 0..) |readable, run| {
+        r.disk[jb * block_size ..][0..block_size].* = if (readable) own else @splat(0);
+        if (run == 2) {
+            // Written while nobody followed.
+            var j: image.Journal = .{};
+            try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+        }
+        var obs = try r.next();
+        defer obs.deinit();
+        try testing.expectEqual(@as(usize, if (run == 0) 0 else 1), r.gapsOf(.journal));
+    }
+}
+
+test "a place that cannot be read, or kept, is a gap at that start, and the next goes by what it finds" {
+    const jb = image.journal_block;
+    for ([_]enum { unread, first, later, moved }{ .unread, .first, .later, .moved }) |what| for ([_]bool{ false, true }) |waits| {
+        errdefer std.debug.print("{t}, a log waits: {}\n", .{ what, waits });
+        const r = try movableRig();
+        defer r.deinit();
+        const s = &r.folder;
+        if (waits) {
+            var j: image.Journal = .{};
+            try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+        }
+        switch (what) {
+            .unread => {
+                try s.writeDurable("journal.place", "7+16 since 0\n");
+                s.unreadable = .{ .name = "journal.place", .off = 0, .len = 1 };
+            },
+            .first => s.fault = .{ .at = 1, .op = .rename, .effect = .no_space },
+            .later => {
+                try s.writeDurable("journal.place", "40+16 since 0\n");
+                s.fault = .{ .at = 1, .op = .rename, .effect = .no_space };
+            },
+            .moved => {},
+        }
+        {
+            var obs = try r.next();
+            defer obs.deinit();
+            try testing.expectEqual(@as(usize, if (what == .moved) 0 else 1), r.gapsOf(.journal));
+            try r.readNames(&obs);
+            if (what == .moved) {
+                // One gap for the move, and one that says that the next start may not know of it.
+                s.fault = .{ .at = s.op_calls[@backingInt(io.Op.rename)] + 1, .op = .rename, .effect = .no_space };
+                r.disk[1024 + 0xE0] = 12;
+                r.land(&obs, 0);
+                try testing.expectEqual(@as(usize, 2), r.gapsOf(.journal));
+                continue;
+            }
+            // The kernel is done with the log it found, and leaves one of its own.
+            r.write(&obs, jb, &logFrom(r, jb, 2, 0));
+            r.sync();
+            var j: image.Journal = .{ .seq = 2 };
+            try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+        }
+        // A disk that failed once does not go on failing.
+        s.unreadable = null;
+        s.restart();
+        var again = try r.next();
+        defer again.deinit();
+        // What could not be written stands where the run had no more to write.
+        const stale = what == .later and !waits;
+        try testing.expectEqual(@as(usize, if (stale) 1 else 0), r.gapsOf(.journal));
+    };
+}
+
+test "the place kept is the journal's runs in the order of its log" {
+    const r = try Rig.init(80, true);
+    defer r.deinit();
+    // Its second half lies before its first.
+    image.writeInodeExtents(r.disk, image.journal_ino, 0x8180, 16 * block_size, 1, &.{ .{ 60, 8 }, .{ 50, 8 } }, 1);
+    r.disk[60 * block_size ..][0..block_size].* = r.disk[image.journal_block * block_size ..][0..block_size].*;
+    var obs = try r.next();
+    defer obs.deinit();
+    try testing.expectEqualStrings("60+8 50+8 since 0\n", r.folder.contents("journal.place").?);
 }
 
 test "once the block of a file's inode is written in place, no block is told as the file's until its inode changes" {
@@ -7401,11 +7928,15 @@ test "once the block of a file's inode is written in place, no block is told as 
         try testing.expectEqual(@as(usize, 1), r.rec.gaps());
         r.rec.events.clearRetainingCapacity();
         for ([_]u64{ 30, 31, 33 }) |x| r.write(&obs, x, &@as(Block, @splat(1)));
-        // File 27, whose inode lies in another block, is told as before.
-        for (r.rec.events.items, [_]?u64{ null, null, 27 }) |e, want| switch (e) {
-            .fact => |f| try testing.expectEqual(want, if (f.fact.file) |k| k.ino else null),
-            .gap, .commit => return error.TestUnexpectedResult,
-        };
+        // File 27, whose inode lies in another block, is told as before. The other blocks have
+        // to wait, and at shutdown there is still no inode that can account for them.
+        try testing.expectEqual(@as(usize, 1), r.rec.events.items.len);
+        try testing.expectEqual(@as(u64, 27), r.rec.find(.write).?.file.?.ino);
+        try testing.expect(obs.waitsForOwner(30) and obs.waitsForOwner(31));
+        obs.finishLoose();
+        const left = r.rec.find(.unowned).?;
+        try testing.expect(left.beside.unsure and left.file == null);
+        try testing.expectEqualSlices(types.Blocks, &.{.{ .start = 30, .len = 2 }}, left.blocks());
         // The next change of its inode says which it holds.
         image.writeInode(r.logical, 11, 0x81A4, 11, 1, 31, 1, 11);
         try j.commit(r.logical, r.disk, &.{b}, &r.touched, testing.allocator);

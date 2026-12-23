@@ -33,10 +33,11 @@ public enum HostReachability: Equatable, Sendable {
     public var isLive: Bool { self == .live }
 
     private static let gregorianCalendar = Calendar(identifier: .gregorian)
+    private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
     /// The host's badge: `Live`, `Connecting`, `Updating…`, `Update Mac app`, `Different version`, `Other engine`, `Update failed`, `Needs an update`,
-    /// or `Offline · last seen 14:32`.
-    public func badge(timeZone: TimeZone = .current) -> String {
+    /// or `Offline · last seen 14:32`, and `4 Dec` for another day than that of `now`.
+    public func badge(timeZone: TimeZone = .current, now: Date = Date()) -> String {
         switch self {
         case .live: return "Live"
         case .connecting: return "Connecting"
@@ -51,8 +52,14 @@ public enum HostReachability: Equatable, Sendable {
             var calendar = Self.gregorianCalendar
             if calendar.timeZone != timeZone { calendar.timeZone = timeZone }
             let date = Date(timeIntervalSince1970: TimeInterval(ns) / 1_000_000_000)
-            let parts = calendar.dateComponents([.hour, .minute], from: date)
-            return String(format: "Offline · last seen %02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+            let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+            if calendar.isDate(date, inSameDayAs: now) {
+                return String(format: "Offline · last seen %02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+            }
+            // A day is no wider than a clock, as in the timeline.
+            let month = Self.months[(parts.month ?? 1) - 1]
+            let thisYear = parts.year == calendar.component(.year, from: now)
+            return "Offline · last seen " + (thisYear ? "\(parts.day ?? 0) \(month)" : "\(month) \(parts.year ?? 0)")
         }
     }
 
@@ -230,7 +237,8 @@ public struct FleetSshDetails: Equatable, Sendable {
     public let alias: String
     public let user: String
     public let configText: String
-    /// Nil when the computer's name cannot be used with ssh.
+    /// Nil when the computer's name cannot be used with ssh, and while its engine has not said how it is
+    /// reached.
     public let command: String?
     public let installed: Bool
 
@@ -297,10 +305,14 @@ public final class FleetStore {
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
     public private(set) var sshSyncErrors: [HostID: String] = [:]
+    /// The servers one of whose computers has the name of a host in the person's own SSH settings, as the last
+    /// sync said: which one it did not.
+    private var serversWithNamesTaken: Set<HostID> = []
     /// Whether this Mac's `~/.ssh/config` includes Ravine's local and remote SSH entry files; absent
     /// until `firstLocalSetupRead` ends.
     public private(set) var localSshInclude: LocalSshIncludeState
-    /// Where the `ravine` command symlink stands on this Mac's `PATH`.
+    /// Where the `ravine` command symlink stands on this Mac's `PATH`. One that leads to another copy of the
+    /// app is `absent`, with its `targetPath`: installing makes it lead to this one.
     public private(set) var cliLinkState: LocalCliLinkState
     /// Whether `localSshInclude` and `cliLinkState` were not read yet: what they hold says nothing of
     /// this Mac until then.
@@ -348,6 +360,16 @@ public final class FleetStore {
     @ObservationIgnored private let hasCustomServerChecker: Bool
     @ObservationIgnored private let hasCustomServerInstaller: Bool
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
+    /// A clock that stands still while this Mac sleeps.
+    @ObservationIgnored private let awakeNs: @Sendable () -> UInt64
+    /// A sleep of this Mac with a server connected: when, by that clock, and when something last came from
+    /// the server since.
+    private struct Slept {
+        let awakeNs: UInt64
+        var heardNs: Int64?
+    }
+    /// The last one of each server, while that connection lasts.
+    @ObservationIgnored private var slept: [HostID: Slept] = [:]
     @ObservationIgnored private var started = false
     @ObservationIgnored private var remoteHostsStopped = false
     /// Holds each add until `hosts.json` holds it, each removal until the host's SSH entries are
@@ -358,6 +380,11 @@ public final class FleetStore {
     /// The syncs `stopRemoteHosts` let go of: cancelled, yet still writing until their `ssh` ends.
     @ObservationIgnored private var abandonedSyncs: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var syncDirty: Set<String> = []
+    /// How long after a sync that found less than it looked for the next one of the server is made, each time
+    /// until a change of the server begins the count again.
+    @ObservationIgnored private let syncAgainAfter: [Duration]
+    /// How many of them were made since the server's last change, and the one that waits.
+    @ObservationIgnored private var syncsAgain: [String: (made: Int, next: Task<Void, Never>)] = [:]
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
     /// The installs of each remote host in a row that were cut while its files were sent, or whose end
@@ -452,6 +479,20 @@ public final class FleetStore {
         }
     }
 
+    /// `state`, in which a link to the `ravine` of another copy of the app, or of one that is gone, is none of
+    /// this app's: absent, with where it leads. A folder on the way may itself be a link, so the files are
+    /// compared: it reads the disk.
+    private nonisolated static func linkOfThisApp(_ state: LocalCliLinkState, program: String) -> LocalCliLinkState {
+        guard state.status == .linked, let target = state.targetPath, target != program, !program.isEmpty else { return state }
+        func file(_ path: String) -> String? {
+            guard let resolved = realpath(path, nil) else { return nil }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        if let here = file(program), here == file(target) { return state }
+        return LocalCliLinkState(status: .absent, linkPath: state.linkPath, targetPath: target, dirOnPath: state.dirOnPath)
+    }
+
     private nonisolated static func makeHostSshOp<R: Sendable>(
         _ override: (@Sendable (String) -> R)?,
         dataDir: String?,
@@ -506,7 +547,9 @@ public final class FleetStore {
         ravineProgramPath: String? = nil,
         localVersion: String? = nil,
         recheckAfter: Duration = .seconds(60),
-        nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) }
+        syncAgainAfter: [Duration] = [.seconds(5), .seconds(10), .seconds(20), .seconds(40)],
+        nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
+        awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
     ) {
         self.local = local
         self.localVersion = Self.resolveLocalVersion(override: localVersion)
@@ -544,14 +587,17 @@ public final class FleetStore {
         let cliReaderOp = Self.makeLocalOp(cliLinkReader, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.readCliLinkState(appRavinePath: appRavinePath, homeDir: resolvedHome)
         }
-        self.cliLinkReaderOp = cliReaderOp
+        let ofThisApp: @Sendable (@escaping CliLinkOp) -> CliLinkOp = { op in
+            { op().map { Self.linkOfThisApp($0, program: appRavinePath) } }
+        }
+        self.cliLinkReaderOp = ofThisApp(cliReaderOp)
         self.cliLinkState = fallbackCliState
-        self.cliLinkInstallerOp = Self.makeLocalOp(cliLinkInstaller, fallback: fallbackCliState) {
+        self.cliLinkInstallerOp = ofThisApp(Self.makeLocalOp(cliLinkInstaller, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.installCliLink(appRavinePath: appRavinePath, homeDir: resolvedHome)
-        }
-        self.cliLinkRemoverOp = Self.makeLocalOp(cliLinkRemover, fallback: fallbackCliState) {
+        })
+        self.cliLinkRemoverOp = ofThisApp(Self.makeLocalOp(cliLinkRemover, fallback: fallbackCliState) {
             _ throws(RavineError) in try RavineClient.removeCliLink(appRavinePath: appRavinePath, homeDir: resolvedHome)
-        }
+        })
 
         // Sync spawns SSH to the remote host, so enable the default live syncer only when an
         // explicit dataDirectory was given or a syncer was passed.
@@ -580,7 +626,9 @@ public final class FleetStore {
         self.bundleDirectoryProvider = bundleDirectoryProvider ?? { FleetStore.defaultLinuxBundleDirectory() }
 
         self.nowNs = nowNs
+        self.awakeNs = awakeNs
         self.recheckAfter = recheckAfter
+        self.syncAgainAfter = syncAgainAfter
         seenWriter = SeenWriter(writing: hostChanges)
         // `~/.ssh/config` can be a link to a slow disk, and the CLI link is looked for along `PATH`.
         let sshRead = refreshLocalSshInclude(), cliRead = refreshCliLinkState()
@@ -695,10 +743,14 @@ public final class FleetStore {
     public var newComputerHosts: [HostID] { remoteHosts.isEmpty ? [] : hosts }
 
     /// What grows a remote Linux host's XFS store (`fork-shares-disk-blocks-v3`): `ravine store
-    /// grow` run on that host over SSH, with a terminal for its questions.
+    /// grow` run on that host over SSH, with a terminal for its questions, once the person put the new size
+    /// in place of `SIZE_IN_GIB`. Growing is root's alone; the program and the data folder are named, since
+    /// a command over SSH has not `~/.local/bin` in its path, and root's own data folder is another one.
     public func storeGrowCommand(for host: HostID) -> String? {
         guard let entry = entry(for: host) else { return nil }
-        return "ssh -t \(entry.sshTarget) ravine store grow"
+        let ravine = entry.remoteRavinePath ?? "$HOME/.local/bin/ravine"
+        let data = entry.remoteDataDir ?? "$HOME/.local/share/ravine"
+        return "ssh -t \(entry.sshTarget) 'sudo \"\(ravine)\" store grow SIZE_IN_GIB --data \"\(data)\"'"
     }
 
     /// Registers a remote host in `hosts.json` and starts following it, unless the remote hosts
@@ -765,6 +817,7 @@ public final class FleetStore {
         let inflightSyncs = [syncTasks.removeValue(forKey: name), abandonedSyncs.removeValue(forKey: name)]
         for sync in inflightSyncs { sync?.cancel() }
         syncDirty.remove(name)
+        syncsAgain.removeValue(forKey: name)?.next.cancel()
         updateTasks.removeValue(forKey: name)?.cancel()
         attemptedAutoUpdateVersions.removeValue(forKey: name)
         timesReached.removeValue(forKey: name)
@@ -772,12 +825,14 @@ public final class FleetStore {
         versionProbeTasks.removeValue(forKey: name)?.cancel()
         nextVersionChecks.removeValue(forKey: name)
         sshSyncErrors[host] = nil
+        serversWithNamesTaken.remove(host)
         observedPlatforms[host] = nil
         remoteVersions[host] = nil
         serverUpdateState[host] = nil
         if selectedHost == host { selectedHost = .local }
         remoteHosts.remove(at: index)
         lastSeenNs[host] = nil
+        slept[host] = nil
         let store = remoteStores.removeValue(forKey: name)
         store?.connectionObserver = nil
         store?.projectionObserver = nil
@@ -850,8 +905,15 @@ public final class FleetStore {
             guard let self else { return }
             if state.isLive || wasLive {
                 self.refreshPlatform(for: host)
-                self.noteSeen(host)
+                // Found lost a while after this Mac woke: it was last seen as the Mac went to sleep, or as
+                // something came from it since.
+                if !state.isLive, let slept = self.slept[host], self.mayBeGoneSince(slept) {
+                    if let heard = slept.heardNs { self.noteSeen(host, at: heard) }
+                } else {
+                    self.noteSeen(host)
+                }
             }
+            self.slept[host] = nil
             let updating = if case .remote(let name) = host { self.updateTasks[name] != nil } else { false }
             if !updating, case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
                 let asks: Bool
@@ -888,6 +950,7 @@ public final class FleetStore {
             store.projectionObserver = { [weak self, weak store] projection in
                 previousProj?(projection)
                 guard let self, let store else { return }
+                if self.slept[host] != nil { self.slept[host]?.heardNs = self.nowNs() }
                 let current = projection.computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
                 let changed = lastComputers != current
                 lastComputers = current
@@ -908,6 +971,30 @@ public final class FleetStore {
     /// Runs a coalesced, off-MainActor SSH sync for `hostName` so `remote.conf` and pinned keys
     /// stay up to date as computers start, fork or are dropped.
     public func scheduleSshSync(for hostName: String) {
+        syncsAgain.removeValue(forKey: hostName)?.next.cancel()
+        syncSsh(for: hostName)
+    }
+
+    /// A computer that starts for the first time makes its host key as it boots, after its server said that it
+    /// runs: until then the server has no entry to give of it, and no change tells that it has one. Nor does
+    /// a change come after a sync that did not reach the server.
+    private func syncSshLater(_ hostName: String, after result: HostSshSyncResult) {
+        guard result.ok ? result.pinned < result.computers : result.error == "unreachable",
+              canAct(on: .remote(hostName)),
+              remoteStores[hostName]?.projection?.computers.contains(where: { $0.state == .starting || $0.state == .running }) == true
+        else { return }
+        let made = syncsAgain[hostName]?.made ?? 0
+        guard made < syncAgainAfter.count else { return }
+        let wait = syncAgainAfter[made]
+        syncsAgain[hostName]?.next.cancel()
+        syncsAgain[hostName] = (made + 1, Task { [weak self] in
+            do { try await Task.sleep(for: wait) } catch { return }
+            guard let self, canAct(on: .remote(hostName)) else { return }
+            syncSsh(for: hostName)
+        })
+    }
+
+    private func syncSsh(for hostName: String) {
         guard let syncer = hostSshSyncer, remoteStores[hostName] != nil else { return }
         if syncTasks[hostName] != nil {
             syncDirty.insert(hostName)
@@ -927,6 +1014,7 @@ public final class FleetStore {
                 return
             }
             let host = HostID.remote(hostName)
+            if result.error == "alias_collision" { self.serversWithNamesTaken.insert(host) } else if result.ok { self.serversWithNamesTaken.remove(host) }
             if result.ok {
                 self.sshSyncErrors[host] = nil
             } else {
@@ -934,6 +1022,8 @@ public final class FleetStore {
             }
             if self.syncDirty.remove(hostName) != nil, self.canAct(on: host) {
                 self.scheduleSshSync(for: hostName)
+            } else {
+                self.syncSshLater(hostName, after: result)
             }
         }
     }
@@ -1170,7 +1260,7 @@ public final class FleetStore {
         if skipsLinuxInstall {
             do {
                 try await finishAddHost(
-                    candidate: candidate, check: check, remoteRavinePath: check.installedRavinePath,
+                    candidate: candidate, check: check, keptDataDir: check.keptDataDir, remoteRavinePath: check.installedRavinePath,
                     remoteVersion: check.installedVersion, markAutoUpdated: false, generation: gen)
                 return addServerStage
             } catch {
@@ -1213,7 +1303,7 @@ public final class FleetStore {
         case .installed where now.runsAsAsked:
             do {
                 try await finishAddHost(
-                    candidate: candidate, check: now, remoteRavinePath: now.installedRavinePath,
+                    candidate: candidate, check: now, keptDataDir: now.keptDataDir, remoteRavinePath: now.installedRavinePath,
                     remoteVersion: now.installedVersion, markAutoUpdated: false, generation: gen)
             } catch {
                 guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
@@ -1248,7 +1338,7 @@ public final class FleetStore {
         case .ok:
             do {
                 try await finishAddHost(
-                    candidate: candidate, check: check,
+                    candidate: candidate, check: check, keptDataDir: result.keptDataDir,
                     remoteRavinePath: result.remoteRavinePath ?? check.installedRavinePath,
                     remoteVersion: version, markAutoUpdated: true, generation: gen)
                 return addServerStage
@@ -1290,16 +1380,18 @@ public final class FleetStore {
         addServerLastCheck = check
         let candidate = try validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir).get()
         try await finishAddHost(
-            candidate: candidate, check: check, remoteRavinePath: check.installedRavinePath,
+            candidate: candidate, check: check, keptDataDir: check.keptDataDir, remoteRavinePath: check.installedRavinePath,
             remoteVersion: check.installedVersion, markAutoUpdated: false, generation: gen)
     }
 
     private func finishAddHost(
-        candidate: HostEntry, check: ServerCheckResult, remoteRavinePath: String?,
+        candidate: HostEntry, check: ServerCheckResult, keptDataDir: String?, remoteRavinePath: String?,
         remoteVersion: String?, markAutoUpdated: Bool, generation gen: UInt64
     ) async throws(HostRegistryError) {
+        // With none asked for the service keeps the data folder it has, and is reached by no other.
+        let kept = keptDataDir.flatMap { $0.isEmpty ? nil : $0 }
         try await addHost(HostEntry(
-            name: candidate.name, sshTarget: candidate.sshTarget, remoteDataDir: candidate.remoteDataDir,
+            name: candidate.name, sshTarget: candidate.sshTarget, remoteDataDir: candidate.remoteDataDir ?? kept,
             remoteRavinePath: remoteRavinePath, arch: check.arch.isEmpty ? nil : check.arch, os: check.os.isEmpty ? nil : check.os))
         let host = HostID.remote(candidate.name)
         if let remoteVersion { remoteVersions[host] = remoteVersion }
@@ -1495,8 +1587,11 @@ public final class FleetStore {
         serverUpdateState[host] = .updating(from: check.installedVersion, to: targetVersion)
         let installer = serverInstaller, bundlePath = bundleURL?.path ?? ""
         let sent = Mutex(false)
+        // Nobody asked for the service to be moved: one that has another data folder than the one this Mac
+        // knows keeps it.
+        let dataDir = check.servesDataDir ? hostEntry.remoteDataDir : nil
         let result = await Self.runBlockingIO {
-            try? installer(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion, bundlePath) { progress in
+            try? installer(hostEntry.sshTarget, dataDir, targetVersion, bundlePath) { progress in
                 if progress.bytesSent > 0 { sent.withLock { $0 = true } }
             }
         }
@@ -1564,7 +1659,7 @@ public final class FleetStore {
     /// Changes a part of this Mac's setup off the main actor, after the changes asked for before
     /// it. The task ends once the state shows how it went, and gives that state. The quit waits for
     /// one under way, and begins none.
-    private func changeLocalSetup<T: Sendable>(
+    private func changeLocalSetup<T: Sendable & Equatable>(
         _ change: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
     ) -> Task<T, Never> {
         let before = lastLocalSetupChange
@@ -1578,7 +1673,7 @@ public final class FleetStore {
             noteChecked(path)
             switch outcome {
             case .success(let next):
-                self[keyPath: path] = next
+                show(next, at: path)
                 localSetupError = nil
             case .failure(let error):
                 localSetupError = error.userMessage
@@ -1593,7 +1688,7 @@ public final class FleetStore {
     /// Reads a part of this Mac's setup off the main actor. A read that a change overtook may
     /// hold what was there before it, so it is read again. Reads can overlap and end in any order:
     /// one that ends after a later read was shown is dropped.
-    private func rereadLocalSetup<T: Sendable>(
+    private func rereadLocalSetup<T: Sendable & Equatable>(
         _ read: @escaping @Sendable () -> Result<T, RavineError>, into path: ReferenceWritableKeyPath<FleetStore, T>
     ) async {
         var changes: UInt64
@@ -1610,10 +1705,17 @@ public final class FleetStore {
         noteChecked(path)
         switch found {
         case .success(let next):
-            self[keyPath: path] = next
+            show(next, at: path)
         case .failure(let error):
             localSetupError = error.userMessage
         }
+    }
+
+    private func show<T: Equatable>(_ next: T, at path: ReferenceWritableKeyPath<FleetStore, T>) {
+        guard self[keyPath: path] != next else { return }
+        self[keyPath: path] = next
+        // What the engine says of how each computer is reached rests on what the person's settings include.
+        if path == \FleetStore.localSshInclude { local.rereadSshInfo() }
     }
 
     @discardableResult public func enableLocalSsh() -> Task<LocalSshIncludeState, Never> {
@@ -1673,8 +1775,23 @@ public final class FleetStore {
         registryError = nil
     }
 
-    private func noteSeen(_ host: HostID) {
-        let now = nowNs()
+    /// This Mac is about to sleep: each server connected was last seen now. One that no longer answers once
+    /// the Mac is awake is found out only after a while, and was not seen in between.
+    public func macWillSleep() {
+        for host in remoteHosts.map(\.id) where store(for: host)?.connectionState.isLive == true {
+            noteSeen(host)
+            slept[host] = Slept(awakeNs: awakeNs())
+        }
+    }
+
+    /// How long awake a connection whose server is gone can stay open: `ssh` asks every 15 s and gives up
+    /// after three answers missed (`engine/src/io/remote.zig`). One open for longer was answered since.
+    private static let silenceMaxNs: UInt64 = 75_000_000_000
+
+    private func mayBeGoneSince(_ slept: Slept) -> Bool { awakeNs() - slept.awakeNs < Self.silenceMaxNs }
+
+    private func noteSeen(_ host: HostID, at seen: Int64? = nil) {
+        let now = seen ?? nowNs()
         lastSeenNs[host] = now
         guard case .remote(let name) = host, let registry else { return }
         let osWord: String? = switch observedPlatforms[host] { case .linux: "linux"; case .mac: "darwin"; case .other, nil: nil }
@@ -1737,6 +1854,8 @@ public final class FleetStore {
         }
         syncTasks.removeAll()
         syncDirty.removeAll()
+        for again in syncsAgain.values { again.next.cancel() }
+        syncsAgain.removeAll()
         for (_, task) in updateTasks { task.cancel() }
         updateTasks.removeAll()
         for (_, task) in updateFollowUps { task.cancel() }
@@ -1745,13 +1864,52 @@ public final class FleetStore {
         for (_, task) in versionProbeTasks { task.cancel() }
         versionProbeTasks.removeAll()
         nextVersionChecks.removeAll()
-        for host in remoteHosts {
-            await remoteStores[host.name]?.stop()
-            transports[host.name]?.shutDown()
+        // Side by side: one that waits for a server that does not answer takes no time from the others,
+        // each of which was last seen now.
+        let stopping = remoteHosts.map { host in
+            let store = remoteStores[host.name], transport = transports[host.name]
+            return Task {
+                await store?.stop()
+                transport?.shutDown()
+            }
         }
+        for host in stopping { await host.value }
         await withCheckedContinuation { written in
             hostChanges.notify(queue: fleetIO) { @Sendable in written.resume() }
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Computers being made from a recipe
+    // -----------------------------------------------------------------------------------------
+
+    /// The runs of `ravine` that make a computer from a recipe now. The engine knows nothing of such a
+    /// computer until its disk is built, so this is where a quit finds it.
+    public private(set) var recipeRuns: [RecipeSetupRun] = []
+
+    /// Starts `run`, and keeps it until it ends whether or not the dialog that shows it stays open: one that
+    /// fails with no dialog says so in a notice.
+    public func makeFromRecipe(
+        _ run: RecipeSetupRun, computer: String, mode: NetworkMode, recipe: String, host: HostID, service: RecipeService
+    ) {
+        guard !run.isRunning else { return }
+        run.start(computer: computer, mode: mode, recipe: recipe, host: host, service: service)
+        guard run.isRunning else { return }
+        recipeRuns.append(run)
+        Task {
+            await run.ended()
+            recipeRuns.removeAll { $0 === run }
+            guard case .failed(let why) = run.phase, !run.isShown else { return }
+            (store(for: host) ?? local).recipeFailed(computer: computer, recipe: recipe, why)
+        }
+    }
+
+    /// Ends every run under way and waits until each has, as a quit does: `ravine` takes away what it was
+    /// building.
+    public func stopRecipeRuns() async {
+        let ending = recipeRuns
+        for run in ending { run.cancel() }
+        for run in ending { await run.ended() }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1789,27 +1947,56 @@ public final class FleetStore {
             guard reachability(of: host).isLive, let p = store(for: host)?.projection else { return [] }
             let held = p.askLines.filter { $0.status == .held }
             guard !held.isEmpty else { return [] }
-            let names = Dictionary(uniqueKeysWithValues: p.computers.map { ($0.id, $0.name) })
+            let names = Dictionary(p.computers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
             return held.map { line in
                 FleetAsk(host: host, computerName: names[line.computer] ?? "#\(line.computer)", line: line)
             }
         }
     }
 
-    public func sshCommand(_ ref: FleetComputerRef, alias overrideAlias: String? = nil) -> String? {
-        guard let bare = overrideAlias ?? store(for: ref.host).flatMap({
-            $0.sshInfoByComputer[ref.computer]?.value?.sshAlias ?? $0.projection?.computer(ref.computer)?.name
-        }) else { return nil }
-        return sshCommandFor(host: ref.host, bareAlias: bare)
+    /// The command that reaches a computer from this Mac; nil while that is not known, and for a name no
+    /// command can have.
+    public func sshCommand(_ ref: FleetComputerRef) -> String? {
+        guard let store = store(for: ref.host) else { return nil }
+        return sshCommand(
+            ref.host, name: store.projection?.computer(ref.computer)?.name, info: store.sshInfoByComputer[ref.computer]?.value)
     }
 
-    /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state. Nil for a
+    /// The command of a computer once this Mac's SSH includes Ravine's entries: what enabling it gives.
+    public func sshCommandOnceEnabled(_ ref: FleetComputerRef) -> String? {
+        guard let store = store(for: ref.host) else { return nil }
+        let info = store.sshInfoByComputer[ref.computer]?.value
+        if ref.host == .local {
+            guard let info else { return nil }
+            if info.isSetAside { return info.sshCommand }
+        }
+        guard let alias = info?.sshAlias ?? store.projection?.computer(ref.computer)?.name, SshInfo.validAlias(alias) else { return nil }
+        if serversWithNamesTaken.contains(ref.host) { return sshCommandFor(host: ref.host, bareAlias: alias, readsSettings: false) }
+        return "ssh \(ref.host.qualifiedName(alias))"
+    }
+
+    /// `ssh <name>` reaches a computer of this Mac only while no host in the person's own SSH settings has
+    /// its name, and this Mac's engine alone knows that: until it answered there is no command, and its own is
+    /// taken wherever the entries included do not reach the computer. A server's engine speaks of its own
+    /// machine: no command of it is ever shown or copied here.
+    private func sshCommand(_ host: HostID, name: String?, info: SshInfo?) -> String? {
+        guard host == .local else {
+            // Any of them may be the one: the longer command reads no settings of the person's.
+            let taken = serversWithNamesTaken.contains(host)
+            return (info?.sshAlias ?? name).flatMap { sshCommandFor(host: host, bareAlias: $0, readsSettings: !taken) }
+        }
+        guard let info else { return nil }
+        return info.configInstalled ? sshCommandFor(host: .local, bareAlias: info.sshAlias) : info.sshCommand
+    }
+
+    /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state, as if no host of the
+    /// person's own had that name; with `readsSettings` false, as a command that asks none. Nil for a
     /// name the engine writes no ssh entry for: a server names its computers, and the command is
     /// pasted in a shell, so such a name is neither quoted nor changed into one that fits.
-    public func sshCommandFor(host: HostID, bareAlias: String) -> String? {
+    public func sshCommandFor(host: HostID, bareAlias: String, readsSettings: Bool = true) -> String? {
         guard SshInfo.validAlias(bareAlias) else { return nil }
         let qualified = host.qualifiedName(bareAlias)
-        if localSshInclude.isEnabled { return "ssh \(qualified)" }
+        if localSshInclude.isEnabled, readsSettings { return "ssh \(qualified)" }
         let ravineConf = localSshInclude.ravineConfPath
         let hasRavineConf: Bool
         if !ravineConf.isEmpty, ravineConfExistsCache.path == ravineConf, ravineConfExistsCache.exists {
@@ -1825,8 +2012,12 @@ public final class FleetStore {
 
     /// The SSH details shown in the workspace More menu and SSH details popover for a computer.
     public func sshDetails(_ ref: FleetComputerRef, computerName: String, sshInfo: SshInfo?) -> FleetSshDetails {
-        let bareAlias = sshInfo?.sshAlias ?? computerName, installed = localSshInclude.isEnabled
+        let bareAlias = sshInfo?.sshAlias ?? computerName
+        // A computer of this Mac that the entries included do not reach is not in them.
+        let left = ref.host == .local && sshInfo?.configInstalled == false
+        let installed = localSshInclude.isEnabled && !left
         let configText: String = if isCheckingLocalSsh { "checking this Mac…" }
+        else if localSshInclude.isEnabled, left { "not installed" }
         else if installed { "installed in ~/.ssh/config" }
         else if let err = localSshInclude.error {
             switch err {
@@ -1845,7 +2036,7 @@ public final class FleetStore {
         }
         return FleetSshDetails(
             alias: ref.host.qualifiedName(bareAlias), user: sshInfo?.user ?? "agent", configText: configText,
-            command: sshCommandFor(host: ref.host, bareAlias: bareAlias), installed: installed)
+            command: sshCommand(ref.host, name: computerName, info: sshInfo), installed: installed)
     }
 
     public func select(host: HostID) { if store(for: host) != nil { selectedHost = host } }

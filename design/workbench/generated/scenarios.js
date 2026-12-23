@@ -1279,7 +1279,7 @@ window.RAVINE_SCENARIOS = Object.freeze({
         "computer": "api",
         "command": "ssh api.devbox"
       },
-      "growStore": "ssh -t me@devbox ravine store grow",
+      "growStore": "ssh -t me@devbox 'sudo \"$HOME/.local/bin/ravine\" store grow SIZE_IN_GIB --data \"$HOME/.local/share/ravine\"'",
       "rootDisclosure": "Root on devbox can read these secrets.",
       "versions": {
         "local": "0.2.0",

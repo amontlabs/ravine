@@ -340,7 +340,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(try RavineJSON.rows(PortRow.self, from: fixture("ports_list.json")).isEmpty)
         #expect(try RavineJSON.rows(ReceiptSummary.self, from: fixture("receipts_list.json")).isEmpty)
         #expect(try RavineJSON.rows(SecretSummary.self, from: fixture("secrets_list.json"))
-            == [SecretSummary(id: 1, name: "github", allowedHosts: ["api.github.com"], attachedComputers: [])])
+            == [SecretSummary(id: 1, name: "github", allowedHosts: ["api.github.com"], attachedComputers: [], valueMissing: false)])
         let head = try RavineJSON.decode(RecordHead.self, from: fixture("record_head.json"))
         #expect(head.seq == 4 && head.hash.count == 64 && head.timeNs == 1_796_930_089_415_336_000)
         #expect(try RavineJSON.decode(RecordVerify.self, from: fixture("record_verify.json")) == RecordVerify(ok: true, checkedLines: 4, firstBadSeq: nil))
@@ -444,9 +444,14 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         let hosts = try RavineJSON.decode(HostLists.self, from: json(#"{"v":10,"allowed":["pypi.org"],"read":["pypi.org"],"seen":["pypi.org","evil.example"],"denied":["evil.example"]}"#))
         #expect(hosts.denied == ["evil.example"] && hosts.seen.count == 2)
         #expect(hosts.read == ["pypi.org"])
+        #expect(hosts.seenLeftOut == 0 && hosts.deniedLeftOut == 0)
+        let cut = try RavineJSON.decode(HostLists.self, from: json(#"{"v":10,"allowed":[],"read":[],"seen":["a.example"],"denied":["b.example"],"seen_left_out":210,"denied_left_out":3,"services":[]}"#))
+        #expect(cut.seenLeftOut == 210 && cut.deniedLeftOut == 3)
 
         let secrets = try RavineJSON.rows(SecretSummary.self, from: json(#"{"v":10,"rows":[{"id":3,"name":"npm","allowed_hosts":["registry.npmjs.org"],"attached_computers":[1,2]}]}"#))
-        #expect(secrets.first?.attachedComputers == [1, 2])
+        #expect(secrets.first?.attachedComputers == [1, 2] && secrets.first?.valueMissing == nil)
+        let missing = try RavineJSON.rows(SecretSummary.self, from: json(#"{"v":10,"rows":[{"id":3,"name":"npm","allowed_hosts":[],"attached_computers":[],"value_missing":true}]}"#))
+        #expect(missing.first?.valueMissing == true)
 
         let checkpoints = try RavineJSON.rows(CheckpointRow.self, from: json("""
         {"v":10,"rows":[{"id":1,"created_at_ns":10,"trigger":"asked","label":"before tests","parent":null},

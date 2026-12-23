@@ -99,6 +99,9 @@ pub const Options = struct {
     /// connection drops, and how many times a connection that fails to open is tried again.
     retries: u32 = 50,
     retry_delay_ms: u32 = 100,
+    /// How long connecting again is tried at the most, whatever tries are left: none begins past it.
+    /// Null for no limit but the tries.
+    reconnect_ms: ?u32 = null,
     io_timeout_ms: u32 = 30_000,
     /// The user the engine must run as; this client's own when null.
     expected_uid: ?sys.Uid = null,
@@ -106,6 +109,9 @@ pub const Options = struct {
     ssh_path: [:0]const u8 = remote.ssh_default,
     /// How long that ssh may take to connect to the other machine, in seconds.
     ssh_connect_timeout_s: u16 = 10,
+    /// How long an engine on another machine is silent before its follower asks it for a sign of life.
+    /// It has `io_timeout_ms` to give one, as for any read.
+    follow_quiet_ms: u32 = 30_000,
     /// Protocol versions offered in `Hello.versions`; null offers every version in
     /// `api.versions_read`.
     offered_versions: ?[]const u16 = null,
@@ -308,6 +314,10 @@ const Conn = struct {
         socket.sendMessageVersioned(c.fd, c.buf, hello_header_ver, .hello, 0, 0, &socket.no_nonce, &hello) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
+        switch (route.*) {
+            .local => {},
+            .ssh => if (!remote.passGreeting(c.fd, &api.magic, timeout_ms)) return error.EngineUnreachable,
+        }
         var count: u64 = 0;
         switch (socket.readFrame(c.fd, c.buf, &count)) {
             .message => |msg| switch (msg.header.kind) {
@@ -456,11 +466,12 @@ pub const ReadClient = struct {
     /// its own, may name other rows by the same ids: the client works in it no more, and says so
     /// with `HistoryChanged`.
     fn reconnect(self: *ReadClient) Error!void {
+        const until: ?socket.Deadline = if (self.opts.reconnect_ms) |ms| socket.Deadline.afterMs(ms) catch null else null;
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             if (self.conn.open(&self.route, self.opts)) |_| break else |err| switch (err) {
                 // A client cancelled by a close never connects again: it stops trying at once.
-                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return error.EngineUnreachable,
+                error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled() or (until != null and until.?.expired())) return error.EngineUnreachable,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
             }
             // A close on another thread ends the wait, and the client connects no more.
@@ -1677,6 +1688,12 @@ pub const Follower = struct {
     applied: std.ArrayList(api.EventRecord) = .empty,
     /// One `events` message, decoded.
     events: *api.Events,
+    /// When an engine on another machine is asked for a sign of life, or has had its time to give one.
+    /// Null for one on this machine, whose end closes its socket. A connection to another ends by
+    /// itself only when ssh sees that machine go, which it does not over a connection the user shares.
+    due: ?socket.Deadline = null,
+    /// It was asked, and has not answered.
+    owes_answer: bool = false,
 
     /// The most records one message adds to `applied`: its own, and those staged of the input
     /// its first records end.
@@ -1728,6 +1745,8 @@ pub const Follower = struct {
     pub fn connect(self: *Follower) Error!void {
         try self.conn.open(&self.route, self.opts);
         errdefer self.conn.close();
+        // What was asked on the connection before went with it.
+        self.owes_answer = false;
         try self.resync();
     }
 
@@ -1764,6 +1783,8 @@ pub const Follower = struct {
     /// connection, so the next `poll` starts again; what the follower shows stays as it was.
     fn resync(self: *Follower) Error!void {
         errdefer self.conn.close();
+        // An answer still owed comes before the state's: the engine answers in the order it is asked.
+        if (self.owes_answer) try self.takeAnswer();
         const body = api.encodeReadAction(self.conn.history, .engine, .snapshot, &{}, self.conn.buf[api.header_size..]) catch |err| switch (err) {
             error.NoSpace => return error.ProtocolViolation,
         };
@@ -1780,6 +1801,71 @@ pub const Follower = struct {
         socket.sendMessageVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, .follow, 0, 0, &self.conn.nonce, &f) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
+        self.heard();
+    }
+
+    /// Reads the answer to `askForLife`, from an engine that sends no events meanwhile.
+    fn takeAnswer(self: *Follower) Error!void {
+        var count: u64 = 0;
+        switch (socket.readFrameVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, &count)) {
+            .message => |msg| switch (msg.header.kind) {
+                .reply => self.owes_answer = false,
+                .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
+            },
+            .closed, .bad => return error.EngineUnreachable,
+            .refuse => |code| return refuseToError(code),
+        }
+    }
+
+    /// The engine sent something: it is there.
+    fn heard(self: *Follower) void {
+        self.dueIn(switch (self.route) {
+            .local => return,
+            .ssh => self.opts.follow_quiet_ms,
+        });
+    }
+
+    fn dueIn(self: *Follower, ms: u32) void {
+        self.due = socket.Deadline.afterMs(ms) catch |err| switch (err) {
+            // Without a clock nothing can be said to have taken too long.
+            error.ClockFailed => null,
+        };
+    }
+
+    /// Asks an engine that was silent for a sign of life: a read it answers at once, among the events.
+    fn askForLife(self: *Follower) error{ EngineUnreachable, ProtocolViolation }!void {
+        const body = api.encodeReadAction(self.conn.history, .engine, .status, &{}, self.conn.buf[api.header_size..]) catch |err| switch (err) {
+            error.NoSpace => return error.ProtocolViolation,
+        };
+        socket.sendRawVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, .read, 0, 0, &self.conn.nonce, body.len) catch |err| switch (err) {
+            error.SendFailed => return error.EngineUnreachable,
+        };
+        self.owes_answer = true;
+        self.dueIn(self.opts.io_timeout_ms);
+    }
+
+    /// Waits up to `timeout_ms`, -1 for ever, until something came or the connection is no more: what
+    /// it is, `poll` finds. An engine on another machine that gives no sign of life when asked is gone,
+    /// and its connection is closed.
+    pub fn wait(self: *Follower, timeout_ms: i32) void {
+        const end: ?socket.Deadline = if (timeout_ms < 0) null else socket.Deadline.afterMs(@intCast(timeout_ms)) catch return;
+        while (self.conn.fd >= 0) {
+            const left = if (end) |e| e.remainingMs() catch return else -1;
+            const until_due = if (self.due) |due| due.remainingMs() catch return else -1;
+            const first = if (left < 0) until_due else if (until_due < 0) left else @min(left, until_due);
+            const came = socket.pollReadable(self.conn.fd, first) catch |err| switch (err) {
+                // A wait on a connection that cannot be waited on finds it broken, as a read would.
+                error.PollFailed => return self.conn.close(),
+                // Neither time is below -1.
+                error.InvalidTimeout => return,
+            };
+            if (came) return;
+            if (self.due != null and self.due.?.expired()) {
+                if (self.owes_answer) return self.conn.close();
+                self.askForLife() catch return self.conn.close();
+            }
+            if (left == 0) return;
+        }
     }
 
     /// The engine sent what this follower cannot follow. It keeps the last whole state it
@@ -1794,29 +1880,33 @@ pub const Follower = struct {
     pub fn poll(self: *Follower, timeout_ms: u31) Error!Update {
         self.applied.clearRetainingCapacity();
         if (self.conn.fd < 0) {
-            try self.conn.open(&self.route, self.opts);
-            try self.resync();
+            try self.connect();
             return .resynced;
         }
-        var wait: i32 = timeout_ms;
-        while (self.applied.capacity - self.applied.items.len >= per_message_max) {
-            // A wait on a connection that cannot be waited on finds it broken, as a read would:
-            // the next `poll` starts again from the engine's whole state.
-            const readable = socket.pollReadable(self.conn.fd, wait) catch |err| switch (err) {
+        self.wait(timeout_ms);
+        while (self.conn.fd >= 0 and self.applied.capacity - self.applied.items.len >= per_message_max) {
+            // What is there already, and no more of it than fits: the rest is for the next `poll`.
+            const readable = socket.pollReadable(self.conn.fd, 0) catch |err| switch (err) {
                 error.PollFailed => {
                     self.conn.close();
                     break;
                 },
-                // A time of a `u31` is never below -1.
                 error.InvalidTimeout => break,
             };
             if (!readable) break;
-            // After the first message, take only what is already there.
-            wait = 0;
             var count: u64 = 0;
             switch (socket.readFrameVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, &count)) {
                 .message => |msg| switch (msg.header.kind) {
-                    .events => try self.receive(&msg),
+                    .events => {
+                        self.heard();
+                        try self.receive(&msg);
+                    },
+                    // Whatever it says of itself, a refusal too, it is there.
+                    .reply => {
+                        if (!self.owes_answer) return self.lost();
+                        self.owes_answer = false;
+                        self.heard();
+                    },
                     .resync => {
                         var rs: api.Resync = undefined;
                         decode(.resync, &msg, &rs) catch |err| switch (err) {
@@ -1826,7 +1916,7 @@ pub const Follower = struct {
                         try self.resync();
                         return .resynced;
                     },
-                    .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .error_msg, .stop_engine => return self.lost(),
+                    .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .error_msg, .stop_engine => return self.lost(),
                 },
                 .closed, .bad => {
                     // The engine went away: start again from its state when it is back.
@@ -3262,6 +3352,45 @@ test "a host that does not answer over ssh is an engine that is not reached, and
     try testing.expectEqual(std.c.E.CHILD, askForChild());
 }
 
+test "a line the server's shell prints for every command does not hide its engine" {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sshTestDir(&dir_buf);
+    defer sys.removeTreeQuiet(testing.allocator, dir, 2);
+    const frame = try testing.allocator.create(socket.FrameBuf);
+    defer testing.allocator.destroy(frame);
+    const welcome: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(7), .last_event = @fromBackingInt(1), .nonce = @splat(9) };
+    try sys.writeFileAtomic(dir, "welcome", socket.encodeMessage(frame, .welcome, 0, 0, &socket.no_nonce, &welcome));
+    for ([_][]const u8{ "", "echo 'Welcome to devbox'\n", "printf '\\033]0;devbox\\007'\n" }, 0..) |said, i| {
+        var body_buf: [sys.path_max + 128]u8 = undefined;
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "{s}cat '{s}/welcome'\nexec cat >/dev/null", .{ said, dir });
+        const fake = try remote.writeFakeSsh(dir, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), body, &ssh_buf);
+        const client = try ReadClient.connectSsh(testing.allocator, "me@devbox", null, .{ .retries = 0, .io_timeout_ms = 20_000, .ssh_path = fake });
+        defer client.close();
+        try testing.expectEqual(@as(u128, 7), @backingInt(client.history()));
+    }
+}
+
+test "a read from a server that went away is given up in time, however many tries are left" {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sshTestDir(&dir_buf);
+    defer sys.removeTreeQuiet(testing.allocator, dir, 2);
+    const frame = try testing.allocator.create(socket.FrameBuf);
+    defer testing.allocator.destroy(frame);
+    const welcome: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(7), .last_event = @fromBackingInt(1), .nonce = @splat(9) };
+    try sys.writeFileAtomic(dir, "welcome", socket.encodeMessage(frame, .welcome, 0, 0, &socket.no_nonce, &welcome));
+    // It is reached once. After that ssh takes its time to say that it is not.
+    var body_buf: [2 * sys.path_max + 128]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake = try remote.writeFakeSsh(dir, "ssh", try std.fmt.bufPrint(&body_buf, "cd '{s}'\nif mkdir reached 2>/dev/null; then exec cat welcome; fi\nsleep 0.3\nexit 255", .{dir}), &ssh_buf);
+    const client = try ReadClient.connectSsh(testing.allocator, "me@devbox", null, .{ .retries = 200, .retry_delay_ms = 1, .reconnect_ms = 400, .io_timeout_ms = 20_000, .ssh_path = fake });
+    defer client.close();
+    const deadline = try socket.Deadline.afterMs(20_000);
+    try testing.expectError(error.EngineUnreachable, client.readActionReplyBorrowed(.engine, .status, &{}));
+    try testing.expect(!deadline.expired());
+}
+
 test "a target or a data directory ssh or a shell would read as more than a word runs no ssh" {
     var dir_buf: sys.PathBuf = undefined;
     const dir = try sshTestDir(&dir_buf);
@@ -3445,6 +3574,47 @@ test "an engine of the released preview.1, which reads version 9 headers only, w
     try testing.expectEqual(@as(u16, 9), rc.negotiatedVersion());
     // What it offers still ends with the newest, so an engine that speaks it chooses it.
     try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
+}
+
+test "a follower told to start again while a sign of life is owed takes the state, not that answer, for the state" {
+    const gpa = testing.allocator;
+    const state = try gpa.create(core.State);
+    defer gpa.destroy(state);
+    core.invariants.fixture(state);
+    const whole = try gpa.create(Projection);
+    defer gpa.destroy(whole);
+    whole.fill(state);
+    const bytes = try gpa.alloc(u8, comptime api.maxEncodedSize(Projection));
+    defer gpa.free(bytes);
+    const chunk = try gpa.create(api.StateChunk);
+    defer gpa.destroy(chunk);
+    chunk.* = .{ .history = whole.history, .event_seq = whole.seq, .index = 0, .count = 1, .bytes = try .init(try api.encodeToBuffer(Projection, whole, bytes)) };
+    const reply = try gpa.create(api.ReplyBody);
+    defer gpa.destroy(reply);
+    reply.* = .{ .read = .{ .refused = .session_evicted } };
+    const resync: api.Resync = .{ .history = whole.history, .last_event = whole.seq };
+
+    var ends: [2]sys.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &ends));
+    for (ends) |end| socket.makeRoom(end, 2 * socket.frame_size_max);
+    defer sys.close(ends[1]);
+    socket.setTimeouts(ends[1], 20_000);
+    const f = try Follower.createAt(gpa, .{ .ssh = .{ .target = "me@devbox" } }, .{ .follow_quiet_ms = 0 });
+    defer f.close();
+    f.conn.fd = ends[0];
+    socket.setTimeouts(ends[0], 20_000);
+    f.heard();
+    // The follower asks. The engine had already said to start again, and answers what it is asked in turn.
+    try testing.expect(try f.poll(0) == .none);
+    try testing.expect(f.owes_answer);
+    const buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(buf);
+    try socket.sendMessage(ends[1], buf, .resync, 0, 0, &socket.no_nonce, &resync);
+    try socket.sendMessage(ends[1], buf, .reply, 0, 0, &socket.no_nonce, reply);
+    try socket.sendMessage(ends[1], buf, .state, 0, 0, &socket.no_nonce, chunk);
+    try testing.expect(try f.poll(1_000) == .resynced);
+    try testing.expect(!f.owes_answer);
+    try testing.expectEqualSlices(u8, &core.projection.digest(whole), &core.projection.digest(f.view()));
 }
 
 test "an event of a row the client holds already is not followed, and nothing of it is shown" {

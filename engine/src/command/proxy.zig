@@ -75,7 +75,7 @@ fn failure(world: *const World, f: Failure) u8 {
 fn exitOf(f: Failure) Exit {
     return switch (f) {
         .refused => .refused,
-        .unreachable_computer, .unreachable_host => .engine_unreachable,
+        .unreachable_computer, .unreachable_host, .silent_host => .engine_unreachable,
         .not_ssh, .parent_unreadable, .check_failed, .refused_by_helper, .handoff_failed, .relay_failed, .out_of_memory, .stdio_without_outer, .binary_untrusted, .server_session => .failed,
     };
 }
@@ -94,7 +94,7 @@ test "every failure of the proxy has an exit code and a sentence" {
         .not_ssh,              .parent_unreadable,   .check_failed,     .{ .refused = held },
         .unreachable_computer, .refused_by_helper,   .handoff_failed,   .relay_failed,
         .out_of_memory,        .stdio_without_outer, .binary_untrusted, .unreachable_host,
-        .server_session,
+        .server_session,       .silent_host,
     };
     for (all) |f| {
         var w: std.Io.Writer = .fixed(&buf);

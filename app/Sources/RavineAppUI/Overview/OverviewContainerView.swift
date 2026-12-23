@@ -16,15 +16,16 @@ struct OverviewContainerView: View {
 
     @State private var selectedEntryId: HistoryEntry.ID?
     @State private var confirmingEntryId: HistoryEntry.ID?
+    /// The restore sent from the question asked. Kept here: its row offers none while the restore runs, and
+    /// may offer it again long after.
+    @State private var restoreSent: Submission?
     /// The entry whose question to restore can be seen.
     @State private var seenQuestion: HistoryEntry.ID?
     @State private var sightRequest: HistorySightRequest?
     @State private var crosshairOverride: (ns: Int64, computer: UInt64)?
     /// The checkpoint the arrow keys stopped at last.
     @State private var steppedCheckpoint: OverviewCheckpointStep.Stop?
-    @State private var displayKinds: Set<HistoryDisplayKind> = []
     @State private var chipOrder: [HistoryFilterChip] = []
-    @State private var searchQuery = ""
     @State private var searchSuggestionsOpen = false
     @FocusState private var searchFieldFocused: Bool
 
@@ -36,15 +37,17 @@ struct OverviewContainerView: View {
     @Environment(\.shellEscape) private var shellEscape
     @Environment(\.shellState) private var shell
 
+    private var displayKinds: Set<HistoryDisplayKind> { store.historyDisplayKinds }
+    private var searchQuery: String { store.historySearch }
+
     var body: some View {
         let computers = store.projection?.computers ?? []
-        @Bindable var bindableStore = store
 
         Group {
             if computers.isEmpty {
                 emptyState
             } else {
-                populatedOverview(categories: $bindableStore.historyCategories, computers: $bindableStore.historyComputers)
+                populatedOverview(computers: store.historyComputers)
             }
         }
         .background(palette.e1, ignoresSafeAreaEdges: [])
@@ -78,25 +81,22 @@ struct OverviewContainerView: View {
         .background(palette.e1, ignoresSafeAreaEdges: [])
     }
 
-    private func populatedOverview(
-        categories: Binding<Set<HistoryCategory>>,
-        computers: Binding<Set<UInt64>>
-    ) -> some View {
+    private func populatedOverview(computers: Set<UInt64>) -> some View {
+        @Bindable var filters = store
         let allEntries = store.visibleHistory
         let shownEntries = HistoryQueryFilter.filter(
             entries: allEntries,
             displayKinds: displayKinds,
-            categories: categories.wrappedValue,
-            computers: computers.wrappedValue,
+            computers: computers,
             query: searchQuery,
             computerName: store.historyName(_:)
         )
-        let isFiltered = !displayKinds.isEmpty || !categories.wrappedValue.isEmpty || !computers.wrappedValue.isEmpty
+        let isFiltered = !displayKinds.isEmpty || !computers.isEmpty
             || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.historyFilter != nil
         let selected = selectedEntryId.flatMap { id in allEntries.first { $0.id == id } }
         let crossNs: Int64? = selected?.time.map(TimelineTime.ns) ?? crosshairOverride?.ns
         let crossComp: UInt64? = selected?.computer ?? crosshairOverride?.computer
-        let suggestions = tagSuggestions(selectedComputers: computers.wrappedValue)
+        let suggestions = tagSuggestions(selectedComputers: computers)
         let showsSuggestions = !historyCollapsed && searchFieldFocused && searchSuggestionsOpen && !suggestions.isEmpty
 
         let laneCount = (store.projection?.computers.count ?? 0) + store.actions.underWay.filter {
@@ -126,8 +126,8 @@ struct OverviewContainerView: View {
                 shownCount: shownEntries.count,
                 latestEntry: allEntries.first,
                 collapsed: $historyCollapsed,
-                chips: activeChips(categories: categories.wrappedValue, computers: computers.wrappedValue),
-                searchQuery: $searchQuery,
+                chips: activeChips(computers: computers),
+                searchQuery: $filters.historySearch,
                 searchFocused: $searchFieldFocused,
                 onRemoveChip: removeChip(_:),
                 onBackspaceEmpty: removeLastChip,
@@ -156,6 +156,7 @@ struct OverviewContainerView: View {
                         }
                     ),
                     confirmingEntryId: $confirmingEntryId,
+                    restoreSent: $restoreSent,
                     seenQuestion: $seenQuestion,
                     sightRequest: sightRequest
                 )
@@ -219,6 +220,10 @@ struct OverviewContainerView: View {
         .onChange(of: searchQuery) { _, _ in
             if searchFieldFocused { searchSuggestionsOpen = true }
         }
+        .onChange(of: OverviewInlineRestore.isAnswered(store.sent(restoreSent))) { _, answered in
+            if answered { confirmingEntryId = nil }
+        }
+        .onChange(of: confirmingEntryId) { restoreSent = nil }
         .onChange(of: selected == nil) { _, gone in
             if gone, selectedEntryId != nil { selectedEntryId = nil }
         }
@@ -226,14 +231,12 @@ struct OverviewContainerView: View {
 
     // MARK: - Tag filter state
 
-    private func activeChips(categories: Set<HistoryCategory>, computers: Set<UInt64>) -> [HistoryFilterChip] {
+    private func activeChips(computers: Set<UInt64>) -> [HistoryFilterChip] {
         var result: [HistoryFilterChip] = []
         var seen = Set<HistoryFilterChip>()
         for chip in chipOrder {
             switch chip {
             case .kind(let k) where displayKinds.contains(k):
-                if seen.insert(chip).inserted { result.append(chip) }
-            case .category(let cat) where categories.contains(cat):
                 if seen.insert(chip).inserted { result.append(chip) }
             case .computer(let id) where computers.contains(id):
                 if seen.insert(chip).inserted { result.append(chip) }
@@ -243,10 +246,6 @@ struct OverviewContainerView: View {
         }
         for k in HistoryDisplayKind.allCases where displayKinds.contains(k) {
             let chip = HistoryFilterChip.kind(k)
-            if seen.insert(chip).inserted { result.append(chip) }
-        }
-        for cat in HistoryCategory.allCases where categories.contains(cat) {
-            let chip = HistoryFilterChip.category(cat)
             if seen.insert(chip).inserted { result.append(chip) }
         }
         for id in computers.sorted() {
@@ -275,13 +274,13 @@ struct OverviewContainerView: View {
     private func applySuggestion(_ suggestion: HistoryTagSuggestion) {
         switch suggestion {
         case .kind(let kind):
-            displayKinds.insert(kind)
+            store.historyDisplayKinds.insert(kind)
             chipOrder.removeAll { $0 == .kind(kind) }
             chipOrder.append(.kind(kind))
         case .computer(let id, _):
             addComputerFilter(id)
         }
-        searchQuery = ""
+        store.historySearch = ""
         searchSuggestionsOpen = false
         searchFieldFocused = true
     }
@@ -294,15 +293,14 @@ struct OverviewContainerView: View {
 
     private func removeChip(_ chip: HistoryFilterChip) {
         switch chip {
-        case .kind(let k): displayKinds.remove(k)
-        case .category(let cat): store.historyCategories.remove(cat)
+        case .kind(let k): store.historyDisplayKinds.remove(k)
         case .computer(let id): store.historyComputers.remove(id)
         }
         chipOrder.removeAll { $0 == chip }
     }
 
     private func removeLastChip() {
-        let chips = activeChips(categories: store.historyCategories, computers: store.historyComputers)
+        let chips = activeChips(computers: store.historyComputers)
         guard let last = chips.last else { return }
         removeChip(last)
     }
@@ -357,9 +355,8 @@ struct OverviewContainerView: View {
     }
 
     private func clearFilters() {
-        searchQuery = ""
-        displayKinds = []
-        store.historyCategories = []
+        store.historySearch = ""
+        store.historyDisplayKinds = []
         store.historyComputers = []
         chipOrder = []
     }
@@ -389,6 +386,10 @@ struct HistorySightRequest: Equatable {
 
 /// The restore a row of History asks to confirm.
 enum OverviewInlineRestore {
+    /// Whether the restore sent from a question ended done: the question is then answered for good. One
+    /// that failed is asked again, with why.
+    static func isAnswered(_ sent: SentAction?) -> Bool { sent?.isDone == true }
+
     /// The restore the entry `id` can ask to confirm.
     private static func asked(
         _ id: HistoryEntry.ID, in all: [HistoryEntry]
@@ -479,7 +480,7 @@ private enum HistoryTagSuggestion: Hashable, Identifiable {
     }
 }
 
-private struct OverviewHistoryHeaderBar: View {
+struct OverviewHistoryHeaderBar: View {
     let store: RavineStore
     let totalCount: Int
     let shownCount: Int
@@ -521,11 +522,13 @@ private struct OverviewHistoryHeaderBar: View {
             Text("History")
                 .font(.ravine(.body, weight: .semibold))
                 .foregroundStyle(palette.ink)
+                .fixedSize()
 
             Text(verbatim: countText)
                 .font(RavineFonts.monoFont(size: 12))
                 .monospacedDigit()
                 .foregroundStyle(palette.ink3)
+                .fixedSize()
 
             if collapsed {
                 if let summary = foldedSummary {
@@ -545,16 +548,14 @@ private struct OverviewHistoryHeaderBar: View {
                 Spacer(minLength: 8)
 
                 if !chips.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(chips) { chip in
-                            HistoryFilterChipPill(
-                                chip: chip,
-                                computerName: computerName
-                            ) {
-                                onRemoveChip(chip)
-                            }
-                        }
+                    // Any number of them in the room there is: the last picked stays in sight.
+                    ViewThatFits(in: .horizontal) {
+                        chipRow
+                        ScrollView(.horizontal) { chipRow }
+                            .scrollIndicators(.never)
+                            .defaultScrollAnchor(.trailing)
                     }
+                    .layoutPriority(1)
                 }
 
                 HistorySearchBox(
@@ -568,9 +569,19 @@ private struct OverviewHistoryHeaderBar: View {
         }
         .padding(.leading, 6)
         .padding(.trailing, 10)
+        // As wide as the pane, whatever it holds: a wider bar would widen the timeline above it too.
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .frame(height: OverviewSplit.barHeight)
         .background(palette.e1, ignoresSafeAreaEdges: [])
         .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+    }
+
+    private var chipRow: some View {
+        HStack(spacing: 4) {
+            ForEach(chips) { chip in
+                HistoryFilterChipPill(chip: chip, computerName: computerName) { onRemoveChip(chip) }
+            }
+        }
     }
 
     private var foldedSummary: String? {
@@ -602,9 +613,6 @@ private struct HistoryFilterChipPill: View {
         case .kind(let k):
             key = "kind"
             val = k.rawValue
-        case .category(let cat):
-            key = "kind"
-            val = cat.title
         case .computer(let id):
             key = "computer"
             val = computerName(id)
@@ -660,7 +668,7 @@ private struct HistorySearchBox: View {
             onEscape: { onEscape(); return true },
             onSubmit: onSubmit
         )
-        .frame(width: 220)
+        .frame(minWidth: 120, idealWidth: 220, maxWidth: 220)
     }
 }
 
@@ -869,6 +877,12 @@ struct HistoryFilterComputer: Identifiable, Hashable {
 }
 
 extension RavineStore {
+    /// The kinds of change History is narrowed to.
+    var historyDisplayKinds: Set<HistoryDisplayKind> {
+        get { Set(historyKinds.compactMap(HistoryDisplayKind.init(rawValue:))) }
+        set { historyKinds = Set(newValue.map(\.rawValue)) }
+    }
+
     /// The name History gives a computer, one dropped too.
     func historyName(_ id: UInt64) -> String {
         computerName(id) ?? "Computer #\(id)"

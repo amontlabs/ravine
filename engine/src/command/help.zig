@@ -192,6 +192,8 @@ fn writeRavineHelp(w: *Writer) Error!void {
         \\  ravine server remove <name>
         \\  ravine server status [<name>]
         \\  ravine server sync-ssh [<name>]
+        \\ravine server setup keeps the data directory the server's service has. With --remote-data <dir> the
+        \\service uses that one in its place, and the computers of the one before are no longer listed.
         \\Each server is reached over ssh on a network of your own: no port is opened and nothing
         \\passes through anyone else. A computer of a server is named api.devbox, in ravine and in ssh;
         \\a name with no dot is always this machine's. Each server keeps its own secrets and record.

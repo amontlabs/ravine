@@ -150,7 +150,11 @@ fn write(w: *Writer, opts: Options, entries: []const Entry) Writer.Error!void {
         // The proxy of a computer of another machine stays for the whole connection: it holds
         // the hop to that machine, relays through it, and ends it.
         try w.print("\n  ProxyUseFdpass {s}\n", .{if (e.host == null) "yes" else "no"});
-        try w.writeAll("  ServerAliveInterval 30\n  ServerAliveCountMax 3\n");
+        // A paused computer answers nothing until it is resumed, and ssh cannot tell it from one
+        // that is gone: a connection is never ended for its silence. Written out, for one under
+        // `Host *` in the user's settings would count here. A computer that is gone ends it all the
+        // same: its machine closes the connection, and the proxy sees the end of a server.
+        try w.writeAll("  ServerAliveInterval 0\n");
     }
 }
 
@@ -221,13 +225,12 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
 
 /// The options of a block that OpenSSH 8.2 knows, the oldest ssh the entries are read by.
 const known_to_old_ssh = [_][]const u8{
-    "User",                "HostKeyAlias",              "IdentityFile",                 "CertificateFile",
-    "UserKnownHostsFile",  "IdentitiesOnly",            "StrictHostKeyChecking",        "PreferredAuthentications",
-    "ProxyCommand",        "PasswordAuthentication",    "KbdInteractiveAuthentication", "ForwardAgent",
-    "ForwardX11",          "ForwardX11Trusted",         "ControlMaster",                "ControlPath",
-    "ControlPersist",      "IdentityAgent",             "AddKeysToAgent",               "UpdateHostKeys",
-    "ProxyUseFdpass",      "GSSAPIDelegateCredentials", "Tunnel",                       "ServerAliveInterval",
-    "ServerAliveCountMax",
+    "User",               "HostKeyAlias",              "IdentityFile",                 "CertificateFile",
+    "UserKnownHostsFile", "IdentitiesOnly",            "StrictHostKeyChecking",        "PreferredAuthentications",
+    "ProxyCommand",       "PasswordAuthentication",    "KbdInteractiveAuthentication", "ForwardAgent",
+    "ForwardX11",         "ForwardX11Trusted",         "ControlMaster",                "ControlPath",
+    "ControlPersist",     "IdentityAgent",             "AddKeysToAgent",               "UpdateHostKeys",
+    "ProxyUseFdpass",     "GSSAPIDelegateCredentials", "Tunnel",                       "ServerAliveInterval",
 };
 
 test "a block holds no option an older ssh stops at, for whatever host it is asked" {
@@ -415,11 +418,10 @@ test "the entries file is written whole, private, and replaced by a rename" {
     try sys.rmdir(dir);
 }
 
-test "the proxy is given the data directory when the engine runs in another, and the connection is kept alive" {
+test "the proxy is given the data directory when the engine runs in another" {
     var buf: [4096]u8 = undefined;
     const text = try render(&buf, .{ .ravine = "/usr/local/bin/ravine", .data_dir = "/Users/me/Library/Application Support/Ravine" }, &.{sample("main", 1)});
     try testing.expect(std.mem.indexOf(u8, text, "  ProxyCommand \"/usr/local/bin/ravine\" proxy 1 --data \"/Users/me/Library/Application Support/Ravine\"\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "  ServerAliveInterval 30\n  ServerAliveCountMax 3\n") != null);
     // Without one, the proxy finds the default, and the line ends at its id.
     const plain_text = try render(&buf, sample_ravine, &.{sample("main", 1)});
     try testing.expect(std.mem.indexOf(u8, plain_text, "proxy 1\n") != null);
@@ -487,4 +489,27 @@ test "a block with CertificateFile writes it right after IdentityFile, and omits
         "  CertificateFile \"/Users/me/Library/Application Support/Ravine/ssh/remote/devbox/id_ed25519-cert.pub\"\n" ++
         "  UserKnownHostsFile \"/Users/me/Library/Application Support/Ravine/hosts/devbox/computers/3/known_hosts\"\n";
     try testing.expect(std.mem.indexOf(u8, text, want) != null);
+}
+
+test "ssh never ends a connection to a computer for its silence, whatever the user's settings ask of other hosts" {
+    var td = try testdir.make();
+    defer td.remove();
+    var conf_buf: [8192]u8 = undefined;
+    const entries = try render(&conf_buf, sample_ravine, &.{ sample("main", 1), remoteSample("api.devbox", "devbox", 3) });
+    var text_buf: [8192]u8 = undefined;
+    try testdir.writeFile(td.path(), "config", try std.fmt.bufPrint(&text_buf, "{s}\nHost *\n  ServerAliveInterval 10\n  ServerAliveCountMax 2\n", .{entries}));
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/config", .{td.path()});
+    // What the system's ssh would do, asked of itself. It connects to nothing.
+    const effective = @import("effective.zig");
+    const said = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(said);
+    for ([_]struct { host: []const u8, every: []const u8 }{
+        .{ .host = "main", .every = "\nserveraliveinterval 0\n" },
+        .{ .host = "api.devbox", .every = "\nserveraliveinterval 0\n" },
+        .{ .host = "example.com", .every = "\nserveraliveinterval 10\n" },
+    }) |case| {
+        const settings = try effective.run(testing.allocator, said, io.remote.ssh_default, &.{ "-F", file, case.host });
+        try testing.expect(std.mem.indexOf(u8, settings, case.every) != null);
+    }
 }

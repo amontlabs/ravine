@@ -159,8 +159,59 @@ public struct ReceiptCut: Hashable, Sendable {
         return segments.reversed()
     }
 
+    /// The way to a checkpoint on one computer, as far back as the lines held say it.
+    private struct Way {
+        /// Newest first. The oldest begins with the record when nothing held says where it begins.
+        let segments: [Segment]
+        /// The checkpoint the oldest stretch begins at when its line is older than those held; nil
+        /// when every line of the way is.
+        let top: UInt64?
+    }
+
+    /// The line of checkpoint `id`, held or let go to stay within the bounds; 0 when no line read says.
+    private static func seq(of id: UInt64, log: RecordLog, marks: [Mark]) -> UInt64 {
+        marks.first { $0.checkpoint == id }?.seq ?? log.places.stretch(of: id)?.seq ?? 0
+    }
+
+    /// Walks from `to` by parents as far as the lines of `log` go. Nil when they do not say the way: one
+    /// the app cannot read lies on it, and may be a checkpoint or a restore itself, or the oldest
+    /// checkpoint held names no parent.
+    private static func way(computer: UInt64, log: RecordLog, marks: [Mark], to: Mark) -> Way? {
+        guard log.mayLackLines else {
+            return causalSegments(computer: computer, log: log, marks: marks, from: nil, to: to)
+                .map { Way(segments: $0.reversed(), top: nil) }
+        }
+        guard log.isTruncated else { return nil }
+        var segments: [Segment] = []
+        var end = to
+        for _ in marks {
+            guard let parent = end.parent else { return nil }
+            let previous = seq(of: parent, log: log, marks: marks)
+            guard previous < end.seq else { return nil }
+            let after = max(previous, end.restoredAt > 0 ? end.restoredAt - 1 : 0)
+            segments.append(Segment(
+                computer: computer, afterSeq: after == 0 ? nil : after, throughSeq: end.seq,
+                stretches: [log.places.stretch(of: end.checkpoint)].compactMap { $0 }))
+            guard let mark = marks.first(where: { $0.checkpoint == parent }) else {
+                guard log.unreadable(after: segments.last?.afterSeq, through: to.seq).isEmpty else { return nil }
+                return Way(segments: segments, top: parent)
+            }
+            end = mark
+        }
+        return nil
+    }
+
+    /// `segments`, newest first, as the cut of a way that goes on into lines of `computer` older than
+    /// those held: an empty stretch before the first of them says that lines are missing there.
+    private static func short(_ segments: [Segment], computer: UInt64, log: RecordLog) -> Outcome {
+        guard let first = log.lines.first, first.seq > 0 else { return .unknown }
+        let older = Segment(computer: computer, afterSeq: nil, throughSeq: first.seq - 1)
+        return .cut(ReceiptCut(segments: [older] + segments.reversed()))
+    }
+
     /// Cuts `span` of `computer`. `log` gives a computer's record when it is held; `origin` where
-    /// a computer came from.
+    /// a computer came from. A receipt whose first lines are older than those held is cut from the
+    /// lines held: what a restore on its way left is not in it.
     public static func of(
         span: ReceiptSpan, computer: UInt64, log: (UInt64) -> RecordLog?, origin: (UInt64) -> Origin
     ) -> Outcome {
@@ -170,12 +221,13 @@ public struct ReceiptCut: Hashable, Sendable {
         let toMark = marks[toIndex]
         guard let from = span.from else {
             let parentMark = toMark.parent.flatMap { p in marks.first(where: { $0.checkpoint == p }) }
-            // With older lines cut, a first mark held may not be the record's first, or its
-            // parent may have been trimmed out. A line the app cannot read between the start and
-            // this mark may be a checkpoint or restore itself.
-            if parentMark == nil && target.isTruncated { return .unknown }
+            // With older lines cut, a first mark held that names no parent may not be the record's
+            // first. A line the app cannot read between the start and this mark may be a
+            // checkpoint or restore itself.
+            if toMark.parent == nil && target.isTruncated { return .unknown }
             let restoreAfter = toMark.restoredAt > 0 ? toMark.restoredAt - 1 : 0
-            let afterVal = max(parentMark?.seq ?? 0, restoreAfter)
+            let parentSeq = parentMark?.seq ?? toMark.parent.map { seq(of: $0, log: target, marks: marks) }
+            let afterVal = max(parentSeq ?? 0, restoreAfter)
             let after: UInt64? = afterVal == 0 ? nil : afterVal
             let start = after.map { RecordPosition(seq: $0, sub: 0) }
             let end = RecordPosition(seq: toMark.seq, sub: 0)
@@ -192,23 +244,26 @@ public struct ReceiptCut: Hashable, Sendable {
             }
             return .cut(ReceiptCut(segments: segments))
         }
-        // `from` may be on a computer this one was forked from. A record cut short, or holding a
-        // line the app cannot read, may have lost its line.
-        if target.mayLackLines { return .unknown }
-        guard let ownSegments = causalSegments(computer: computer, log: target, marks: marks, from: nil, to: toMark) else {
-            return .unknown
-        }
-        var segments = Array(ownSegments.reversed())
+        // The line of `from` may be older than those held, or on a computer this one was forked from.
+        guard var way = Self.way(computer: computer, log: target, marks: marks, to: toMark) else { return .unknown }
+        var segments = way.segments
         var child = computer
+        var childLog = target
         var walked: Set<UInt64> = [computer]
         // The checkpoint the child was forked at when its parent did not take it: the parent
         // holds it from a computer above it, which it was forked from at that checkpoint or a
         // later one, since checkpoints are numbered in the order they are taken.
         var through: UInt64?
         while true {
+            if way.top == from { break }
             let parentId: UInt64
             let forkPoint: UInt64
-            switch origin(child) {
+            let above = origin(child)
+            if let top = way.top {
+                // The way goes on among the child's own older lines, not up to where it was forked.
+                guard case .fork(_, let cp) = above, cp == top else { return short(segments, computer: child, log: childLog) }
+            }
+            switch above {
             // The top of the lineage, and `from` was not on the way.
             case .setUp: return .notOnTheWay
             case .unknown: return .unknown
@@ -221,10 +276,10 @@ public struct ReceiptCut: Hashable, Sendable {
             let held = through ?? forkPoint
             guard walked.insert(parentId).inserted else { return .unknown }
             guard let parent = log(parentId) else { return .needsRecord(parentId) }
+            if held == from { break }
             let parentMarks = takenMarks(parent)
             let fromMark = parentMarks.first { $0.checkpoint == from }
             if let forkMark = parentMarks.first(where: { $0.checkpoint == held }) {
-                if held == from { break }
                 if let f = fromMark {
                     guard let parentSegs = causalSegments(computer: parentId, log: parent, marks: parentMarks, from: f, to: forkMark) else {
                         return .notOnTheWay
@@ -232,19 +287,25 @@ public struct ReceiptCut: Hashable, Sendable {
                     segments.append(contentsOf: parentSegs.reversed())
                     break
                 }
-                if parent.mayLackLines { return .unknown }
-                guard let parentSegs = causalSegments(computer: parentId, log: parent, marks: parentMarks, from: nil, to: forkMark) else {
+                guard let parentWay = Self.way(computer: parentId, log: parent, marks: parentMarks, to: forkMark) else {
                     return .unknown
                 }
-                segments.append(contentsOf: parentSegs.reversed())
+                way = parentWay
+                segments.append(contentsOf: way.segments)
                 through = nil
             } else {
+                // The checkpoint's line is older than those held, which all come after it.
+                if parent.isTruncated, parent.unreadable.isEmpty, fromMark == nil {
+                    return short(segments, computer: parentId, log: parent)
+                }
                 if parent.mayLackLines { return .unknown }
                 // None of the parent's lines is on the way, and a checkpoint it took is after.
                 if fromMark != nil { return .notOnTheWay }
+                way = Way(segments: [], top: nil)
                 through = held
             }
             child = parentId
+            childLog = parent
         }
         return .cut(ReceiptCut(segments: segments.reversed()))
     }

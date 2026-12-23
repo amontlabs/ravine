@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { StrictMode } from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -8,6 +8,7 @@ import { SiteChanged } from './chunks';
 import { readBuildData } from './data';
 import { PLAN_URL, PROPOSALS_URL, PROPOSE_URL } from './links';
 import { clientBuildData } from './plan';
+import { prerender } from './prerender';
 
 const REPOSITORY = resolve(process.cwd(), '..');
 const REAL_DATA = readBuildData(REPOSITORY);
@@ -146,6 +147,52 @@ describe('Workshop App', () => {
     expect(document.activeElement).toBe(searchInput);
   });
 
+  it('goes to what an address names on a first visit, and leaves a page come back to where it was left', async () => {
+    const jump = vi.fn();
+    Element.prototype.scrollIntoView = jump;
+    const settle = () => act(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    // An entry visited before carries the name the router gave it (nav.ts).
+    const arrive = async (hash: string, state: unknown) => {
+      window.history.replaceState(state, '', `/workshop${hash}`);
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate', { state }));
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      await settle();
+    };
+    const row = '#area/core/engine-program-and-clients';
+    const before = { ravineVisit: 'before' };
+
+    window.history.replaceState(before, '', '/workshop#proposed');
+    const view = render(<App data={REAL_DATA} />);
+    await settle();
+    expect(jump).toHaveBeenCalledTimes(1);
+
+    // Home and back, to the same address.
+    view.rerender(<App data={REAL_DATA} active={false} />);
+    view.rerender(<App data={REAL_DATA} navTick={1} />);
+    await settle();
+    expect(jump).toHaveBeenCalledTimes(1);
+
+    // Back and forward inside the Workshop, with another view in between.
+    for (const hash of ['#built', '#proposed', '#built', row, '#built', row]) await arrive(hash, before);
+    expect(jump).toHaveBeenCalledTimes(1);
+    expect(document.getElementById(ENGINE_ROW)?.classList.contains('is-open')).toBe(true);
+
+    // Home, then back to an entry whose address is not the one shown last.
+    view.rerender(<App data={REAL_DATA} active={false} />);
+    window.history.replaceState(before, '', '/workshop#proposed');
+    view.rerender(<App data={REAL_DATA} navTick={2} />);
+    await settle();
+    expect(jump).toHaveBeenCalledTimes(1);
+
+    // A link followed or an address typed is a new entry: it goes there.
+    await arrive(row, null);
+    expect(jump).toHaveBeenCalledTimes(2);
+    await arrive('#proposed', null);
+    expect(jump).toHaveBeenCalledTimes(3);
+  });
+
   it('says so when the notes cannot load, and loads them on the next try', async () => {
     const user = userEvent.setup();
     window.history.replaceState(null, '', '/workshop#area/core/engine-program-and-clients');
@@ -226,6 +273,23 @@ describe('Workshop App', () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Engine & checks' })));
   });
 
+  it('gives the keyboard the search field when "Clear search" leaves with the search', async () => {
+    const user = userEvent.setup();
+    render(<App data={REAL_DATA} />);
+    const field = screen.getByLabelText('Search features');
+    await user.type(field, 'zzz-no-such-feature');
+    screen.getByRole('button', { name: 'Clear search' }).focus();
+    await user.keyboard('{Enter}');
+    expect(field).toHaveValue('');
+    expect(document.activeElement).toBe(field);
+
+    // A press with a finger or the mouse does not open a phone's keyboard.
+    await user.type(field, 'zzz-no-such-feature');
+    await user.click(screen.getByRole('button', { name: 'Clear search' }));
+    expect(field).toHaveValue('');
+    expect(document.activeElement).not.toBe(field);
+  });
+
   it('leaves no area highlighted once the card that was clicked has gone', async () => {
     const user = userEvent.setup();
     vi.stubGlobal('scrollTo', () => {});
@@ -262,6 +326,25 @@ describe('Workshop App', () => {
     strip().scrollLeft = 0;
     view.rerender(<App data={REAL_DATA} navTick={1} />);
     expect(strip().scrollLeft).toBe(600);
+  });
+
+  it('finds a feature by the words the page shows, and shows no backtick of the plan', async () => {
+    const user = userEvent.setup();
+    const named = REAL_DATA.entries.find((entry) => entry.kind === 'feature' && entry.name === 'The `ravine` command')!;
+    const data = { ...REAL_DATA, entries: [{ ...named, what: 'Run `ravine up` to start one.' }] };
+    render(<App data={data} />);
+    for (const query of ['the ravine command', 'run ravine up to', '`ravine` command']) {
+      await user.clear(screen.getByLabelText('Search features'));
+      await user.type(screen.getByLabelText('Search features'), query);
+      const row = document.getElementById(`entry-${named.id}`);
+      expect(row, query).not.toBeNull();
+      expect(row!.querySelector('b')).toHaveTextContent('The ravine command');
+      expect(row!.querySelector('.ws-row-preview')).toHaveTextContent('Run ravine up to start one.');
+    }
+    // The plain list a reader without JavaScript gets.
+    const { noscript } = prerender(data);
+    expect(noscript).toContain('ravine</code> command');
+    expect(noscript).not.toContain('`');
   });
 
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
