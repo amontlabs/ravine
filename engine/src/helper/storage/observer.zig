@@ -2170,7 +2170,7 @@ pub const Observer = struct {
         const per = types.limits.ranges_per_fact;
         const needed = @max(1, (exts.len + per - 1) / per);
         for (0..needed) |k| {
-            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .beside = beside, .mode = n.mode, .size = n.size };
+            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .beside = beside, .mode = n.mode, .size = n.size, .links = namesOf(n) };
             const of = exts[k * per ..][0..@min(per, exts.len - k * per)];
             for (of, 0..) |e, i| f.ranges[i] = .{ .start = e.pblk, .len = e.len };
             f.range_count = @intCast(of.len);
@@ -6003,7 +6003,7 @@ test "an inode taken into use and freed within one transaction is said not to ha
     try testing.expect(f.beside.freed and f.beside.unused and f.file.?.gen == 4);
 }
 
-test "an inode's change and its making say how many names it has, and a directory's one" {
+test "an inode's change, that of its blocks and its making say how many names it has, and a directory's one" {
     const r = try Rig.init(64, true);
     defer r.deinit();
     var obs = try r.observer(.{});
@@ -6013,6 +6013,16 @@ test "an inode's change and its making say how many names it has, and a director
     try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(?u16, 1), (r.rec.find(.create) orelse return error.NoFact).links);
+    // The change of its blocks is told apart from the making, and can be all that is left of the two.
+    var blocks: u32 = 0;
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| if (f.fact.what.blocks and f.fact.file.?.ino == 11) {
+            blocks += 1;
+            try testing.expectEqual(@as(?u16, 1), f.fact.links);
+        },
+        .gap, .commit => {},
+    };
+    try testing.expect(blocks > 0);
     try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
     // A second name of it, and three directories made in the root.
