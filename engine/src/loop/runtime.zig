@@ -502,6 +502,7 @@ pub const Runtime = struct {
         if (is_request and inputs.refused(rt.store.state, &rt.vault, &in, secret_value)) {
             return rt.refuse(.invalid_input, sink);
         }
+        if (is_request) if (inputs.pastShare(rt.store.state, &in)) |code| return rt.refuse(code, sink);
         if (secret_value) |value| {
             if (inputs.isFreshRequest(rt.store.state, &in)) {
                 const present = rt.recording.holdsValue(value) catch |err| switch (err) {
@@ -913,6 +914,48 @@ test "a secret whose value is already in text the state holds is refused" {
     // A value in no text of the state is kept.
     _ = try c.accepted(try addSecret("s", &.{"api.example.com"}, "hunter88"));
     try testing.expectEqual(@as(usize, 2), c.rt.vault.count());
+}
+
+test "a secret past those one computer holds is refused by its limit, before the call reaches the log" {
+    // The tiny limits hold fewer secrets than one computer may.
+    if (core.limits.secrets <= core.limits.secrets_per_computer) return;
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    const other = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } })).computer.computer;
+    try c.drive();
+    var secrets: [core.limits.secrets_per_computer + 1]api.SecretId = undefined;
+    var buf: [24]u8 = undefined;
+    for (&secrets, 0..) |*id, i| id.* = (try c.accepted(try addSecret(try std.fmt.bufPrint(&buf, "s{d}", .{i}), &.{"api.example.com"}, try std.fmt.bufPrint(buf[8..], "value-{d:0>4}", .{i})))).secret.secret;
+    const attach = struct {
+        fn call(secret: api.SecretId, computer: api.ComputerId, n: usize) !api.MutationCall {
+            var name: [8]u8 = undefined;
+            return .{ .secrets = .{ .attach = .{ .secret = secret, .computer = computer, .env_var = try api.EnvVar.init(try std.fmt.bufPrint(&name, "K{d}", .{n})) } } };
+        }
+    }.call;
+    const last = secrets.len - 1;
+    for (secrets[0..last], 0..) |id, i| {
+        _ = try c.accepted(try attach(id, main, i));
+        // The last one that fits is still under way: it takes its place all the same.
+        if (i + 1 < last) try c.drive();
+    }
+    for (0..2) |_| {
+        const inputs_before = c.rt.state().last_input;
+        try testing.expectEqualDeep(Answer{ .refused = .table_full }, try c.send(try attach(secrets[last], main, last)));
+        try testing.expectEqual(inputs_before, c.rt.state().last_input);
+        try c.drive();
+    }
+    // A call refused for another reason says that one.
+    try testing.expectEqualDeep(Answer{ .reply = .{ .refused = .invalid_input } }, try c.send(try attach(secrets[0], main, 0)));
+    try testing.expectEqualDeep(Answer{ .reply = .{ .refused = .unknown_secret } }, try c.send(try attach(@fromBackingInt(999), main, last)));
+    // The limit is each computer's own, and a secret detached leaves its place.
+    _ = try c.accepted(try attach(secrets[last], other, last));
+    _ = try c.accepted(.{ .secrets = .{ .detach = .{ .secret = secrets[0], .computer = main } } });
+    try c.drive();
+    _ = try c.accepted(try attach(secrets[last], main, last));
 }
 
 test "a value only the engine's own words hold is kept" {

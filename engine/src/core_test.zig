@@ -545,6 +545,41 @@ test "a restore and a drop each take a checkpoint first, and swap or drop only o
     try h.follow();
 }
 
+test "a computer whose last checkpoint cannot be taken is dropped without it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    const cp = (try acceptedOf(try h.call(s, 2, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
+    try h.driverOk();
+    // A log of an engine before this failure had a name says the save of a drop failed in other
+    // words, and the computer stayed.
+    for ([_]core.effects.DriverFailure{ .failed, .disk_too_small }, 3..) |failure, n| {
+        _ = try acceptedOf(try h.call(s, n, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+        try h.finish(h.lastEffect(), .{ .failed = failure });
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try testing.expectEqual(api.ComputerState.stopped, h.state.computers.items[0].state);
+    }
+    _ = try acceptedOf(try h.call(s, 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+    const save = h.lastEffect();
+    try h.finish(save, .{ .failed = .cannot_save });
+    // The computer is not said to be at a checkpoint that was not taken, and nobody forks it.
+    try testing.expectEqual(api.ComputerState.dropping, h.state.computers.items[0].state);
+    try testing.expectEqual(@as(?ids.CheckpointId, cp), h.state.computers.items[0].last_checkpoint);
+    try testing.expectEqual(save.effect.create_checkpoint.checkpoint, h.state.failed_checkpoints.items[h.state.failed_checkpoints.len - 1]);
+    const dropped = h.lastEffect();
+    try testing.expectEqual(m.base, dropped.effect.drop_computer.computer);
+    try testing.expect(dropped.id != save.id);
+    // Said again, the answer to the save changes nothing.
+    try h.finish(save, .{ .failed = .cannot_save });
+    try testing.expectEqual(api.ComputerState.dropping, h.state.computers.items[0].state);
+    try h.finish(dropped, .ok);
+    try testing.expectEqual(@as(u16, 0), h.state.computers.len);
+    const record = h.state.ring.get(h.state.ring.last).?;
+    try testing.expectEqualDeep(api.OperationOutcome.done, record.event.operation_finished.outcome);
+    try h.follow();
+}
+
 test "a callback port is held by one computer of your Mac at a time" {
     var h = try Harness.init();
     defer h.deinit();
@@ -3464,6 +3499,38 @@ test "an Allow & add whose rule failed is withdrawn at the helper with a Deny of
     try h.follow();
 }
 
+/// How the operation `op` ended, as the last events tell it.
+fn endOf(h: *const Harness, op: ids.OperationId) ?api.OperationOutcome {
+    var seq = h.state.ring.last;
+    while (seq > 0) : (seq -= 1) {
+        const record = h.state.ring.get(seq) orelse return null;
+        switch (record.event) {
+            .operation_finished => |*f| if (f.op == op) return f.outcome,
+            else => {},
+        }
+    }
+    return null;
+}
+
+test "an Allow & add is told failed to who asked when its rule failed, whichever of its two operations ends first" {
+    for ([_]bool{ true, false }) |answer_first| for ([_]bool{ true, false }) |rule_holds| {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "new.example", 0, 1));
+        const op = (try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add))).op;
+        const rules = rulesRow(&h) orelse return error.TestUnexpectedResult;
+        const answer = answerRow(&h) orelse return error.TestUnexpectedResult;
+        if (answer_first) try h.finish(answer, .ok);
+        try h.finish(rules, if (rule_holds) .ok else .{ .failed = .failed });
+        if (!answer_first) try h.finish(answer, .ok);
+        const told: api.OperationOutcome = if (rule_holds) .done else .{ .failed = .driver_failed };
+        try testing.expectEqualDeep(@as(?api.OperationOutcome, told), endOf(&h, op));
+        try testing.expectEqual(@as(usize, @intFromBool(rule_holds)), h.state.rules.len);
+    };
+}
+
 test "an Allow & add whose rule failed while its answer was on its way is withdrawn once that answer is done" {
     var h = try Harness.init();
     defer h.deinit();
@@ -4195,7 +4262,9 @@ test "a copy-in whose setup or start fails, gives up, or leaves its computer sto
     const Case = struct { setup: core.effects.DriverOutcome, start: ?core.effects.DriverOutcome, exit: bool, told: api.ErrorCode };
     const cases = [_]Case{
         .{ .setup = .{ .failed = .disk_too_small }, .start = null, .exit = false, .told = .disk_too_small },
-        .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .driver_failed },
+        // The start failed, not a copy: none was tried.
+        .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .invalid_state },
+        .{ .setup = .{ .failed = .failed }, .start = null, .exit = false, .told = .invalid_state },
         // A setup or start whose outcome is not known issued no import: nothing was copied, so
         // the copy-in is never told as one that may be in place.
         .{ .setup = .gave_up, .start = null, .exit = false, .told = .invalid_state },
@@ -5014,6 +5083,55 @@ test "what a helper says until it is told is taken now, later or never, as the c
     _ = try acceptedOf(try h.call(m.session, m.next, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
     const in = try input.validate(&try askedGen(m.base, genOf(&h, m.base), "https://example.com/login"));
     try testing.expectEqual(core.Fate.settled, core.fateOf(h.state, &in.body.observation));
+}
+
+/// What a helper that says a link until it is taken comes to: taken in, or to be said again.
+fn linkSaid(h: *Harness, computer: ids.ComputerId, n: usize) !core.Fate {
+    var url_buf: [64]u8 = undefined;
+    const raw = try asked(computer, try std.fmt.bufPrint(&url_buf, "https://example.com/?n={d}", .{n}));
+    const in = try input.validate(&raw);
+    const fate = core.fateOf(h.state, &in.body.observation);
+    if (fate == .now) try h.run(raw);
+    return fate;
+}
+
+test "the one sign-in link of a computer is never pushed out by a computer that has others waiting" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    // Computers whose shares fill the table, and one more. The tiny limits hold a share less.
+    const crowd = (limits.links + limits.links_per_computer - 1) / limits.links_per_computer;
+    var computers: [crowd + 1]ids.ComputerId = undefined;
+    for (&computers, 0..) |*computer, i| {
+        var name_buf: [8]u8 = undefined;
+        computer.* = (try acceptedOf(try h.call(s, 2 * i + 1, try setupCall(try std.fmt.bufPrint(&name_buf, "c{d}", .{i}))))).computer.computer;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, 2 * i + 2, .{ .computers = .{ .start = .{ .computer = computer.* } } }));
+        try h.driverOk();
+    }
+    var n: usize = 0;
+    while (h.state.links.len < limits.links) : (n += 1) _ = try linkSaid(&h, computers[n % crowd], n);
+    // The one more has no link yet: it is given a place, whoever was there.
+    try testing.expectEqual(core.Fate.now, try linkSaid(&h, computers[crowd], n));
+    n += 1;
+    const link = h.state.links.items[h.state.links.len - 1].id;
+    var later: usize = 0;
+    for (0..20 * limits.links) |_| {
+        later += @intFromBool(try linkSaid(&h, computers[n % crowd], n) == .later);
+        n += 1;
+        try testing.expect(linkIndex(&h, link) != null);
+    }
+    try testing.expect(later > 0);
+    // The table stays full: only what would have taken that one waits.
+    try testing.expectEqual(@as(usize, limits.links), h.state.links.len);
+    _ = try acceptedOf(try h.call(s, 2 * computers.len + 1, .{ .links = .{ .approve = .{ .link = link } } }));
+    // Its place is free, and what waited takes it when it is said again.
+    try testing.expectEqual(core.Fate.now, try linkSaid(&h, computers[0], n));
+}
+
+fn linkIndex(h: *const Harness, link: ids.LinkId) ?usize {
+    for (h.state.links.constSlice(), 0..) |*row, i| if (row.id == link) return i;
+    return null;
 }
 
 test "a running computer its helper holds paused is shown paused, once, and a resume takes it on" {

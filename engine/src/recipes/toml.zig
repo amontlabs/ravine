@@ -61,6 +61,8 @@ pub const limits = struct {
     pub const memory_mib_max: u64 = 1024 * 1024;
     /// A disk is never smaller than the base system's own.
     pub const disk_mib_min: u64 = 8 * 1024;
+    /// The largest disk a recipe's text may name. A computer's is smaller still
+    /// (`preflight.disk_mib_max`), which is what a person is told.
     pub const disk_mib_max: u64 = 4 * 1024 * 1024;
 };
 
@@ -199,7 +201,7 @@ pub const Reason = enum {
             .cpus => "cpus is a whole number from 1 to 64, without quotes",
             .size => "a size is a whole number and M, G or T in quotes, as in \"8G\"",
             .memory_range => "memory is from 512M to 1024G",
-            .disk_range => "disk is from 8G, the size of the base system's disk, to 4096G",
+            .disk_range => "disk is from 8G, the size of the base system's disk, to 64G",
             .host => "this is not a host name: write it in lower case, as in \"api.anthropic.com\"",
             .duplicate_host => "this host is already in the list",
             .secret_name => "a secret's name is 1 to 63 letters, digits, _, - and .",

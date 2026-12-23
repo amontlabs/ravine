@@ -109,10 +109,41 @@ fn registryFailure(err: (store.RegisterError || store.LoadError || store.RemoveE
         error.BadName => .{ .recipe = .invalid_recipe_name },
         error.NotFound => .{ .recipe = .recipe_not_found },
         error.Corrupt, error.BadLock, error.LockMismatch => .{ .recipe = .recipe_lock_invalid },
+        error.Older => .{ .recipe = .recipe_lock_older },
         error.Busy => .{ .recipe = .recipe_registry_busy },
         error.IoFailed => .{ .recipe = .recipe_io_failed },
         error.Unreadable => .{ .recipe = .recipe_preflight_refused },
     };
+}
+
+/// Why the registered recipe `name` could not be read. Of one an earlier Ravine registered it says
+/// where its text is, which may be the only copy: with it the recipe is registered again.
+fn loadFailure(world: *const World, registry: *const Registry, name: []const u8, err: store.LoadError) Error!Failure {
+    switch (err) {
+        error.Older => try sayOlder(world, registry, name, "."),
+        error.BadName, error.NotFound, error.Corrupt, error.IoFailed, error.OutOfMemory => {},
+    }
+    return registryFailure(err);
+}
+
+fn sayOlder(world: *const World, registry: *const Registry, name: []const u8, so: []const u8) Writer.Error!void {
+    try world.err.writeAll("Recipe ");
+    try io.printable.writeEscaped(world.err, name);
+    try world.err.writeAll(" was registered by an earlier Ravine");
+    try world.err.writeAll(so);
+    var buf: sys.PathBuf = undefined;
+    if (registry.textPath(&buf, name)) |path| {
+        try world.err.writeAll(" Its text is kept: ravine recipe add ");
+        try io.printable.writeEscaped(world.err, name);
+        try world.err.writeByte(' ');
+        try text.writeQuoted(world.err, path);
+        try world.err.writeAll(" registers it again.");
+    } else |err| switch (err) {
+        // Too long to name: the failure says how it is registered again.
+        error.IoFailed => {},
+    }
+    try world.err.writeByte('\n');
+    try world.err.flush();
 }
 
 fn resolveFailure(world: *const World, err: resolve.Error, report: *const resolve.Report) Error!Failure {
@@ -348,7 +379,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
     // The recipe registered under this name, whose place this one takes.
     var prev_loaded: ?store.Loaded = registry.load(world.gpa, name) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotFound, error.BadName, error.Corrupt, error.IoFailed => null,
+        error.NotFound, error.BadName, error.Corrupt, error.Older, error.IoFailed => null,
     };
     defer if (prev_loaded) |*pl| pl.deinit(world.gpa);
     const previous: ?*const nix.Resolved = if (prev_loaded) |*pl| &pl.resolved.value else null;
@@ -362,6 +393,7 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
         var verified = nix.verifyLock(world.gpa, planned.recipe, lock_bytes) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge, error.BadLock, error.LockMismatch => .{ .recipe = .recipe_lock_invalid },
+            error.Older => .{ .recipe = .recipe_lock_older },
         };
         defer verified.deinit();
         if (try holdToBranch(world, registry.data_dir, &verified.resolved.value, .elsewhere, paths, ask)) |failed| return failed;
@@ -410,7 +442,7 @@ fn sayRegistered(world: *const World, name: []const u8, arch: Arch, result: stor
                 try diag.write(world.out);
                 try world.out.writeByte('\n');
             },
-            error.BadName, error.BadLock, error.LockMismatch, error.Busy, error.IoFailed, error.OutOfMemory => {},
+            error.BadName, error.BadLock, error.LockMismatch, error.Older, error.Busy, error.IoFailed, error.OutOfMemory => {},
         }
         return try registryFailure(err);
     };
@@ -422,7 +454,7 @@ fn sayRegistered(world: *const World, name: []const u8, arch: Arch, result: stor
 
 fn update(world: *const World, registry: *const Registry, name: []const u8, package: ?[]const u8, yes: bool, paths: parse.RecipePaths) Error!?Failure {
     if (!store.validName(name)) return .{ .recipe = .invalid_recipe_name };
-    var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
+    var loaded = registry.load(world.gpa, name) catch |err| return try loadFailure(world, registry, name, err);
     defer loaded.deinit(world.gpa);
 
     const scope: resolve.Scope = if (package) |pkg| blk: {
@@ -505,7 +537,7 @@ fn makeDataDir(data: []const u8) bool {
 }
 
 fn show(world: *const World, registry: *const Registry, name: []const u8) Error!?Failure {
-    var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
+    var loaded = registry.load(world.gpa, name) catch |err| return try loadFailure(world, registry, name, err);
     defer loaded.deinit(world.gpa);
     try world.out.writeAll("recipe.toml\n");
     try toml.writeCanonical(loaded.recipe, world.out);
@@ -531,6 +563,10 @@ fn list(world: *const World, registry: *const Registry) Error!?Failure {
             error.WriteFailed => |e| return e,
             // Taken out since the names were read.
             error.NotFound => {},
+            error.Older => |e| {
+                try sayOlder(world, registry, name, ", and is not listed.");
+                failed = failed orelse try registryFailure(e);
+            },
             error.OutOfMemory, error.BadName, error.Corrupt, error.IoFailed => |e| {
                 const why = try registryFailure(e);
                 try world.err.writeAll("Recipe ");
@@ -587,7 +623,7 @@ fn planFile(world: *const World, path: []const u8, arch: Arch, json: bool) Error
 
 fn planNamed(world: *const World, registry: *const Registry, name: []const u8, arch: Arch, json: bool) Error!?Failure {
     const gpa = world.gpa;
-    var loaded = registry.load(gpa, name) catch |err| return try registryFailure(err);
+    var loaded = registry.load(gpa, name) catch |err| return try loadFailure(world, registry, name, err);
     defer loaded.deinit(gpa);
     return showPlan(world, loaded.source, &loaded.resolved.value, arch, json);
 }
@@ -607,7 +643,7 @@ fn remove(world: *const World, registry: *const Registry, name: []const u8) Erro
 }
 
 fn build(world: *const World, registry: *const Registry, name: []const u8, host: ?[]const u8, paths: parse.RecipePaths) Error!?Failure {
-    var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
+    var loaded = registry.load(world.gpa, name) catch |err| return try loadFailure(world, registry, name, err);
     defer loaded.deinit(world.gpa);
     if (host) |h| return buildOnHost(world, world.out, registry.data_dir, h, name, &loaded, paths);
     const report = try world.gpa.create(preflight.Report);
@@ -844,7 +880,7 @@ fn hostSetupWords(out: *[remote.words_max][]const u8, words_text: *[sys.path_max
 /// `computers setup --recipe` for the registered host `host_name`.
 pub fn setupOnHost(world: *const World, data: []const u8, host_name: []const u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, json: bool) Error!?Failure {
     const registry: Registry = .{ .s = &sys.real, .data_dir = data };
-    var loaded = registry.load(world.gpa, recipe_name) catch |err| return try registryFailure(err);
+    var loaded = registry.load(world.gpa, recipe_name) catch |err| return try loadFailure(world, &registry, recipe_name, err);
     defer loaded.deinit(world.gpa);
     if (try buildOnHost(world, if (json) world.err else world.out, data, host_name, recipe_name, &loaded, .{})) |failed| return failed;
     try world.out.flush();
@@ -884,6 +920,7 @@ fn importAndBuild(world: *const World, registry: *const Registry, name: []const 
     var verified = nix.verifyLock(world.gpa, recipe, transfer.lock) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge, error.BadLock, error.LockMismatch => .{ .recipe = .recipe_lock_invalid },
+        error.Older => .{ .recipe = .recipe_lock_older },
     };
     defer verified.deinit();
 
@@ -1143,7 +1180,7 @@ pub const Ready = struct {
 /// Makes the registered recipe `name` ready for a computer of this machine.
 pub fn ready(world: *const World, data: []const u8, name: []const u8, json: bool) Error!union(enum) { ready: Ready, failed: Failure } {
     const registry: Registry = .{ .s = &sys.real, .data_dir = data };
-    var loaded = registry.load(world.gpa, name) catch |err| return .{ .failed = try registryFailure(err) };
+    var loaded = registry.load(world.gpa, name) catch |err| return .{ .failed = try loadFailure(world, &registry, name, err) };
     errdefer loaded.deinit(world.gpa);
     const report = try world.gpa.create(preflight.Report);
     errdefer world.gpa.destroy(report);
@@ -1205,7 +1242,7 @@ fn runtimeAsset(gpa: std.mem.Allocator, data: []const u8, bin: []const u8, bundl
 }
 
 fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: []const u8, disk_mib: ?u64) Error!?Failure {
-    var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
+    var loaded = registry.load(world.gpa, name) catch |err| return try loadFailure(world, registry, name, err);
     defer loaded.deinit(world.gpa);
     var key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
     const meta = (cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskAsked(loaded.recipe)) catch |err| return try registryFailure(err)) orelse
@@ -1232,6 +1269,13 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
     };
     var asked: builder.Asked = .of(loaded.recipe);
     if (disk_mib) |mib| asked.disk_mib = mib;
+    if (asked.disk_mib > preflight.disk_mib_max) {
+        const report = try world.gpa.create(preflight.Report);
+        defer world.gpa.destroy(report);
+        _ = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch);
+        try sayPreflight(world, report, false);
+        return .{ .recipe = .recipe_preflight_refused };
+    }
     const stamped = builder.stamp(world.gpa, &cfg, &key, dest, asked) catch |err| return try buildFailure(err);
     try world.out.writeAll("Stamped ");
     try io.printable.writeEscaped(world.out, dest);
@@ -1485,7 +1529,7 @@ const LockFromElsewhere = struct {
     fn isRegistered(l: *const LockFromElsewhere) !bool {
         var loaded = l.registry().load(std.testing.allocator, "demo") catch |err| return switch (err) {
             error.NotFound => false,
-            error.BadName, error.Corrupt, error.IoFailed, error.OutOfMemory => |e| e,
+            error.BadName, error.Corrupt, error.Older, error.IoFailed, error.OutOfMemory => |e| e,
         };
         loaded.deinit(std.testing.allocator);
         return true;
@@ -1609,5 +1653,44 @@ test "a recipe that asks for more than this machine has makes no computer here, 
     switch (try ready(&world, l.dir, "small", false)) {
         .ready => return error.TestUnexpectedResult,
         .failed => |f| try std.testing.expectEqual(RecipeFailure.recipe_base_missing, f.recipe),
+    }
+}
+
+test "a recipe an earlier Ravine registered is never called damaged: each door says that its text is kept, and how it is registered again" {
+    const gpa = std.testing.allocator;
+    var l: LockFromElsewhere = undefined;
+    try l.make();
+    defer l.deinit();
+    const world = l.world();
+    const registry = l.registry();
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "demo", LockFromElsewhere.recipe_text, &LockFromElsewhere.resolved, &diag);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/recipes/definitions/demo", .{l.dir});
+    // What v0.1.0-preview.1 kept of a recipe: a lock of the first form.
+    try sys.writeFileAtomic(dir, "lock.json", "{\"lock_version\":1,\"system\":\"ubuntu-26.04\",\"nix_version\":\"2.31.3\",\"nixpkgs_rev\":\"" ++ LockFromElsewhere.rev_a ++ "\",\"packages\":[],\"agents\":[]}\n");
+    const Door = enum { list, show, plan, update, build, ready };
+    for (std.enums.values(Door)) |door| {
+        l.err.clearRetainingCapacity();
+        l.out.clearRetainingCapacity();
+        const failed: Failure = switch (door) {
+            .list => (try list(&world, &registry)).?,
+            .show => (try show(&world, &registry, "demo")).?,
+            .plan => (try planNamed(&world, &registry, "demo", native_arch, false)).?,
+            .update => (try update(&world, &registry, "demo", null, true, .{})).?,
+            .build => (try build(&world, &registry, "demo", null, .{})).?,
+            .ready => switch (try ready(&world, l.dir, "demo", false)) {
+                .ready => return error.TestUnexpectedResult,
+                .failed => |f| f,
+            },
+        };
+        const said = l.err.written();
+        errdefer std.debug.print("{t}: {t}, {s}\n", .{ door, failed.recipe, said });
+        try std.testing.expect(std.mem.startsWith(u8, said, "Recipe demo was registered by an earlier Ravine"));
+        const again = try std.fmt.allocPrint(gpa, "ravine recipe add demo \"{s}/recipe.toml\"", .{dir});
+        defer gpa.free(again);
+        try std.testing.expect(std.mem.indexOf(u8, said, again) != null);
+        try std.testing.expect(std.mem.indexOf(u8, said, "remove") == null);
+        try std.testing.expectEqualStrings("recipe_lock_older", @tagName(failed.recipe));
     }
 }

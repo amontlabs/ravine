@@ -601,6 +601,13 @@ const Fake = struct {
         return holds(text, want);
     }
 
+    /// Whether it did not go down since `run`.
+    fn isRun(f: *Fake, run: u64) bool {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        return f.run == run;
+    }
+
     /// Leaves every `tag` unanswered from now on.
     fn keep(f: *Fake, tag: CommandTag) void {
         f.kept.getPtr(tag).store(true, .release);
@@ -658,7 +665,11 @@ const Fake = struct {
             while (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
                 const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
                 _ = f.came.getPtr(cmd).fetchAdd(1, .acq_rel);
-                while (f.kept.getPtr(cmd).load(.acquire) and !f.quit.load(.acquire)) sleepUs(500);
+                while (f.kept.getPtr(cmd).load(.acquire) and !f.quit.load(.acquire)) {
+                    // A helper that went down meanwhile answers nothing: its connections end with it.
+                    if (!f.isRun(my_run)) return;
+                    sleepUs(500);
+                }
                 switch (cmd) {
                     // Answered with a descriptor, which ends the connection.
                     .lifeline => {
@@ -1281,6 +1292,11 @@ fn fakeSystemd(b: *Bench, run_buf: *sys.PathBuf, ctl_buf: *sys.PathBuf) !void {
     b.driver.config.systemctl_path = ctl_path;
 }
 
+/// The scope of computer 1's helper.
+fn unitOf(b: *Bench, buf: *[helper_daemon.systemd.unit_len]u8) []const u8 {
+    return helper_daemon.systemd.unit(buf, b.driver.folderTag().?, 1);
+}
+
 /// A launchd helper, running and held by the engine as running, whose lifeline the monitor
 /// takes once the engine hands the driver its view, as after a restart.
 fn adoptLaunchd(b: *Bench, f: *Fake) !void {
@@ -1378,7 +1394,8 @@ fn launchdStarted(b: *Bench, f: *Fake) !void {
 }
 
 test "a computer starts with the CPUs and the memory its recipe asks for, and a fork has those of its source" {
-    if (!spawns_helpers) return;
+    // The tiny limits have room for fewer computers than the four this takes.
+    if (!spawns_helpers or core.limits.computers < 4) return;
     var b: Bench = undefined;
     try b.make(.{});
     defer b.deinit();
@@ -1468,12 +1485,13 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
         const ran = try readAll(run_log);
         defer testing.allocator.free(ran);
         var want_buf: [4 * sys.path_max]u8 = undefined;
-        const want = try std.fmt.bufPrint(&want_buf, "/run/user/4242 --user --scope --quiet --collect --unit=ravine-helper-0000000000000001 --property=KillMode=control-group --property=TimeoutStopSec=10 -- /usr/bin/false run --computer 0000000000000001 --data {s} --generation 1 \n", .{b.tmp.path()});
+        var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "/run/user/4242 --user --scope --quiet --collect --unit={s} --property=KillMode=control-group --property=TimeoutStopSec=10 -- /usr/bin/false run --computer 0000000000000001 --data {s} --generation 1 \n", .{ unitOf(&b, &unit_buf)[0..helper_daemon.systemd.name_len], b.tmp.path() });
         try testing.expectEqualStrings(want, ran);
         // A scope left of the computer was stopped before its unit's name was taken again.
         const calls = try readAll(ctl_log);
         defer testing.allocator.free(calls);
-        try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "/run/user/4242 --user stop {s}\n", .{unitOf(&b, &unit_buf)}), calls);
     }
     {
         // What it said went to the helper's log in the computer's folder.
@@ -1509,7 +1527,9 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
     try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
     const after = try readAll(ctl_log);
     defer testing.allocator.free(after);
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, after, "--user stop ravine-helper-0000000000000001.scope\n"));
+    var line_buf: [128]u8 = undefined;
+    var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, after, try std.fmt.bufPrint(&line_buf, "--user stop {s}\n", .{unitOf(&b, &unit_buf)})));
     try testing.expect(!holds(after, " kill "));
 }
 
@@ -1555,7 +1575,7 @@ test "on Linux, where systemd gives scopes: a helper the driver starts runs in i
 
     // Its control group is its computer's scope, which is none of this process's.
     var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
-    const unit = helper_daemon.systemd.unit(&unit_buf, id);
+    const unit = helper_daemon.systemd.unit(&unit_buf, b.driver.folderTag().?, id);
     var cgroup_buf: sys.PathBuf = undefined;
     const in = try readAll(try b.tmp.sub(&cgroup_buf, "cgroup"));
     defer testing.allocator.free(in);
@@ -2395,6 +2415,9 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             defer b.deinit();
             try b.setUp(1, "main", .open);
             b.computerRow(0).state = .running;
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
             var src_buf: sys.PathBuf = undefined;
             const src = try importSource(&b, &src_buf);
             var script_buf: sys.PathBuf = undefined;
@@ -2464,7 +2487,10 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             var plist_buf: sys.PathBuf = undefined;
             const plist = try readAll(try sys.pathZ(&plist_buf, "{s}/helper.plist", .{dir}));
             defer testing.allocator.free(plist);
-            try testing.expect(holds(plist, "<string>com.amontlabs.ravine.helper.0000000000000001</string>"));
+            var label_buf: [helper_daemon.launchd.label_len]u8 = undefined;
+            var line_buf: [128]u8 = undefined;
+            const label = helper_daemon.launchd.label(&label_buf, b.driver.folderTag().?, 1);
+            try testing.expect(holds(plist, try std.fmt.bufPrint(&line_buf, "<string>{s}</string>", .{label})));
             try testing.expect(!holds(plist, "--lifeline"));
             const log = try readAll(log_path);
             defer testing.allocator.free(log);
@@ -2526,7 +2552,9 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
             const calls = try readAll(try b.tmp.sub(&log_buf, "ctl.log"));
             defer testing.allocator.free(calls);
-            try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
+            var line_buf: [128]u8 = undefined;
+            var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buf, "/run/user/4242 --user stop {s}\n", .{unitOf(&b, &unit_buf)}), calls);
         }
 
         // a fork gets its source's SSH key and no pinned host key: it makes its own at its first boot
@@ -4342,7 +4370,12 @@ test "a restore that fails once it stopped the computer says the computer stoppe
     try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
     var row = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } });
     row.op = @fromBackingInt(70);
-    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.runRow(&row));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    try writeCheckpoints(dir, 4);
+    try testing.expectEqual(ok, try b.run(checkpointOf(5, .before_restore)));
+    try lockDisk(dir);
+    try testing.expectEqual(failed, try b.runRow(&row));
     try testing.expect(!f.isUp());
     try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(1));
 }
@@ -4434,6 +4467,298 @@ test "a setup and a fork that fail leave no folder, and one of another computer'
     try writeTestFile(other, "lease", "a lease of a later version", 0o600);
     try testing.expectEqual(failed, try b.run(setup));
     try testing.expect(exists(other));
+}
+
+/// A checkpoint of computer 1, taken for `trigger`.
+fn checkpointOf(id: u64, trigger: api.CheckpointTrigger) core.Effect {
+    return .{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(id), .label = null, .trigger = trigger } };
+}
+
+/// Gives the computer in `dir` the files of checkpoints 1 to `n`, none of which holds a copy, as
+/// when nothing changed since.
+fn writeCheckpoints(dir: [:0]const u8, n: usize) !void {
+    for (1..n + 1) |id| {
+        var name: [storage.io.name_max]u8 = undefined;
+        try writeTestFile(dir, storage.chain.data_name(&name, id), "", 0o600);
+        try writeTestFile(dir, storage.chain.idx_name(&name, id), "", 0o600);
+    }
+}
+
+/// Makes the disk of the computer in `dir` one that nothing opens.
+fn lockDisk(dir: [:0]const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    try sys.chmod(try sys.pathZ(&buf, "{s}/{s}", .{ dir, storage.chain.disk_name }), 0);
+}
+
+test "a computer that cannot be saved any more is dropped all the same" {
+    const Case = enum { most_checkpoints, disk_gone, folder_gone, disk_too_large, disk_unreadable };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ dir, storage.chain.disk_name });
+        switch (case) {
+            .most_checkpoints => {
+                try writeCheckpoints(dir, storage.chain.deltas_max - 1);
+                try testing.expectEqual(ok, try b.run(checkpointOf(storage.chain.deltas_max, .asked)));
+            },
+            .disk_gone => try sys.unlink(disk),
+            .folder_gone => try helper.removeTree(testing.allocator, dir, 4),
+            .disk_too_large => {
+                const fd = try sys.open(disk, .write_existing);
+                defer sys.close(fd);
+                try testing.expectEqual(@as(c_int, 0), c.ftruncate(fd, @intCast((storage.chain.disk_blocks_max + 1) * storage.image.block_size)));
+            },
+            .disk_unreadable => try lockDisk(dir),
+        }
+        // Another checkpoint says that it failed; the one of a drop, that the drop has to go on
+        // without it.
+        const asked = try b.run(checkpointOf(300, .asked));
+        try testing.expect(asked == .failed and asked.failed != .cannot_save);
+        try testing.expectEqual(Outcome{ .failed = .cannot_save }, try b.run(checkpointOf(301, .before_drop)));
+        try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
+        try testing.expect(!exists(dir));
+    }
+}
+
+/// Computer 1 runs under `f`, as generation 3, and is being restored to checkpoint `target`: its
+/// save, 205, is asked first.
+fn restoringTo(b: *Bench, f: *Fake, target: u64) !EffectRow {
+    try b.fake(f, 1);
+    errdefer f.stop();
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 3, .policy_epoch = 1 } }));
+    b.sink.setLive(&.{cid(1)});
+    b.computerRow(0).state = .restoring;
+    b.computerRow(0).helper_gen = 3;
+    try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(target), .before = .running, .save = .{ .checkpoint = @fromBackingInt(205), .taken = false }, .helper_gen = 3 } });
+    b.driver.driver().setView(b.world.view());
+    return .{ .id = @fromBackingInt(70), .op = @fromBackingInt(70), .effect = checkpointOf(205, .before_restore) };
+}
+
+test "a restore that cannot be is refused at its save, with why, and the computer runs on" {
+    const Case = struct { target: u64, checkpoints: usize = 4, bases: usize = 0, says: core.effects.DriverFailure };
+    for ([_]Case{
+        // One the computer does not hold: another computer's, or the one a fork was made from.
+        .{ .target = 9, .says = .unknown_checkpoint },
+        .{ .target = 4, .bases = storage.chain.bases_max, .says = .checkpoints_full },
+        .{ .target = 4, .checkpoints = storage.chain.deltas_max, .says = .checkpoints_full },
+    }) |case| {
+        errdefer std.debug.print("case: {any}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        if (case.checkpoints == 4) try writeCheckpoints(dir, 4) else try writeCheckpoints(dir, case.checkpoints + 1);
+        if (case.checkpoints != 4) {
+            // 205 is the save's own number, which no checkpoint has yet.
+            var name: [storage.io.name_max]u8 = undefined;
+            var path_buf: sys.PathBuf = undefined;
+            try sys.unlink(try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, storage.chain.idx_name(&name, 205) }));
+        }
+        for (1..case.bases + 1) |id| {
+            var name: [storage.io.name_max]u8 = undefined;
+            try writeTestFile(dir, storage.chain.base_name(&name, id), "", 0o600);
+        }
+        var f: Fake = undefined;
+        const save = try restoringTo(&b, &f, case.target);
+        defer f.stop();
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.runRow(&save));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(u64, 0), f.checkpointed);
+        // One whose save an engine before this one took is refused at its swap, before the
+        // computer is stopped.
+        var swap = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(case.target), .save = @fromBackingInt(205), .helper_gen = 4 } });
+        swap.op = @fromBackingInt(70);
+        if (case.checkpoints == 4) {
+            try testing.expectEqual(Outcome{ .failed = case.says }, try b.runRow(&swap));
+            try testing.expect(f.isUp());
+            try testing.expect(b.seen.exitOf(1) == null);
+        }
+    }
+}
+
+test "a computer that made its own host keys is pinned again once it went back to before it made them, and one of the base's is not" {
+    for ([_]bool{ true, false }) |own| {
+        errdefer std.debug.print("own keys: {}\n", .{own});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try restoringTo4(&b, &dir_buf, .stopped);
+        // It ran since checkpoint 4, and its helper pinned the key it answered with.
+        if (own) try writeTestFile(dir, "fork.token", "00112233445566aa\n", 0o600);
+        var ssh_buf: sys.PathBuf = undefined;
+        try writeTestFile(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "ravine-1 ssh-ed25519 K1\n", 0o600);
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+        var pins_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(!own, exists(try sshFile(&pins_buf, b.tmp.path(), 1, "known_hosts")));
+        // The key it signs in with stays the engine's.
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+    }
+}
+
+/// Writes `fill` over the first block of the stopped computer's disk in `dir`, through its store as
+/// a guest's write goes.
+fn guestWrites(dir: [:0]const u8, fill: u8) !void {
+    var posix = try storage.io.PosixStorageIo.init(dir);
+    defer posix.deinit();
+    const s = posix.storage();
+    const chain = try storage.chain.Chain.load(s);
+    var store = try storage.Store.init(testing.allocator, s, .{}, .{ .kept = chain.deltaIds() });
+    defer store.deinit();
+    _ = try store.submit(1, .write, 0, storage.image.block_size);
+    try store.flushBatch();
+    try store.land(1, &@as([storage.image.block_size]u8, @splat(fill)));
+    _ = try store.flushDisk();
+}
+
+/// The first byte of the disk of the computer in `dir`.
+fn firstByte(dir: [:0]const u8) !u8 {
+    var buf: sys.PathBuf = undefined;
+    const fd = try sys.open(try sys.pathZ(&buf, "{s}/{s}", .{ dir, storage.chain.disk_name }), .read);
+    defer sys.close(fd);
+    var b: [1]u8 = undefined;
+    if (try sys.preadFull(fd, &b, 0) != 1) return error.TestUnexpectedResult;
+    return b[0];
+}
+
+/// Computer 1, set up and stopped, is being restored from checkpoint 5, whose disk starts with
+/// 0x55, to checkpoint 4, whose disk starts with 0x44; it was `before`. Its swap is `swapOf4`.
+fn restoringTo4(b: *Bench, dir_buf: *sys.PathBuf, before: api.ComputerState) ![:0]const u8 {
+    try b.setUp(1, "main", .limited);
+    const dir = try computerDir(dir_buf, b.tmp.path(), 1);
+    try guestWrites(dir, 0x44);
+    try testing.expectEqual(ok, try b.run(checkpointOf(4, .asked)));
+    try guestWrites(dir, 0x55);
+    try testing.expectEqual(ok, try b.run(checkpointOf(5, .before_restore)));
+    b.computerRow(0).state = .restoring;
+    b.computerRow(0).helper_gen = 3;
+    try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = before, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
+    b.driver.driver().setView(b.world.view());
+    b.sink.setLive(&.{cid(1)});
+    return dir;
+}
+
+const swap_of_4: EffectRow = .{ .id = @fromBackingInt(70), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } } };
+
+test "a restore whose disk went back and whose computer does not come up says it went back, and that the computer stopped" {
+    for ([_]api.ComputerState{ .running, .paused }) |before| {
+        errdefer std.debug.print("before: {t}\n", .{before});
+        var b: Bench = undefined;
+        try b.make(.{ .start_timeout_ms = 200 });
+        defer b.deinit();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try restoringTo4(&b, &dir_buf, before);
+        // The helper it launches ends at once.
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+        try testing.expectEqual(@as(u8, 0x44), try firstByte(dir));
+        try testing.expect(b.seen.exited(1, 4));
+        try testing.expect(!(try b.leaseOf(1)).run);
+        // Asked again, as by an engine that ended before it had the answer, it is the same.
+        b.seen = .{};
+        try testing.expectEqual(ok, try b.runRow(&swap_of_4));
+        try testing.expectEqual(@as(u8, 0x44), try firstByte(dir));
+        try testing.expect(b.seen.exited(1, 4));
+    }
+}
+
+extern "c" fn chflags(path: [*:0]const u8, flags: c_uint) c_int;
+
+test "a restore whose disk went back and whose lease cannot be written is never said to have changed nothing" {
+    // The lease is locked as the Finder locks a file, which only a Mac has: it reads, and nothing
+    // takes its place.
+    if (!sys.is_darwin) return error.SkipZigTest;
+    for ([_]api.ComputerState{ .running, .stopped }) |before| {
+        errdefer std.debug.print("before: {t}\n", .{before});
+        var b: Bench = undefined;
+        try b.make(.{ .start_timeout_ms = 200 });
+        defer b.deinit();
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try restoringTo4(&b, &dir_buf, before);
+        var lease_buf: sys.PathBuf = undefined;
+        const lease = try sys.pathZ(&lease_buf, "{s}/lease", .{dir});
+        const uf_immutable: c_uint = 2;
+        try testing.expectEqual(@as(c_int, 0), chflags(lease.ptr, uf_immutable));
+        defer _ = chflags(lease.ptr, 0);
+        try testing.expectEqual(Outcome.gave_up, try b.runRow(&swap_of_4));
+        try testing.expectEqual(@as(u8, 0x44), try firstByte(dir));
+        // No helper runs, and the engine is told so of one that ran.
+        try testing.expectEqual(before == .running, b.seen.exited(1, 4));
+    }
+}
+
+test "a checkpoint past the most a computer holds says so, and one taken already is taken" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    try writeCheckpoints(try computerDir(&dir_buf, b.tmp.path(), 1), storage.chain.deltas_max);
+    try testing.expectEqual(Outcome{ .failed = .checkpoints_full }, try b.run(checkpointOf(storage.chain.deltas_max + 1, .asked)));
+    try testing.expectEqual(ok, try b.run(checkpointOf(storage.chain.deltas_max, .asked)));
+    // The helper of one that runs is not asked for what it would refuse without a reason.
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    try testing.expectEqual(Outcome{ .failed = .checkpoints_full }, try b.run(checkpointOf(storage.chain.deltas_max + 1, .asked)));
+    try testing.expectEqual(ok, try b.run(checkpointOf(storage.chain.deltas_max, .asked)));
+}
+
+test "a checkpoint and a fork of a running computer that a full disk fails say that the disk is full" {
+    const Volume = struct {
+        fn full(_: [:0]const u8) ?u64 {
+            return storage.delta.reserve_blocks * storage.image.block_size - 1;
+        }
+        fn roomy(_: [:0]const u8) ?u64 {
+            return storage.delta.reserve_blocks * storage.image.block_size;
+        }
+        fn unknown(_: [:0]const u8) ?u64 {
+            return null;
+        }
+    };
+    const Case = struct { free: *const fn ([:0]const u8) ?u64, says: core.effects.DriverFailure };
+    for ([_]Case{
+        .{ .free = Volume.full, .says = .disk_too_small },
+        .{ .free = Volume.roomy, .says = .failed },
+        .{ .free = Volume.unknown, .says = .failed },
+    }) |case| {
+        var b: Bench = undefined;
+        try b.make(.{ .free_bytes = case.free });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        // The helper says only that it could not.
+        f.checkpoint_reply = .{ .err = .{ .code = .failed } };
+        f.fork_reply = .{ .err = .{ .code = .failed } };
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.run(checkpointOf(1, .asked)));
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.run(checkpointOf(1, .before_restore)));
+        try testing.expectEqual(Outcome{ .failed = case.says }, try b.run(try forkOf(&b, 1, 2)));
+        // One it refuses is refused for another cause.
+        f.checkpoint_reply = .{ .err = .{ .code = .refused } };
+        try testing.expectEqual(failed, try b.run(checkpointOf(1, .asked)));
+    }
+}
+
+test "a drop does not go on without its checkpoint while a helper may hold the disk" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 200 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    f.kept.getPtr(.checkpoint).store(true, .release);
+    try testing.expectEqual(Outcome.gave_up, try b.run(checkpointOf(1, .before_drop)));
 }
 
 test "a start asked again right after the engine started waits for the lifeline of a helper whose gvproxy starts again" {
@@ -4642,9 +4967,9 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
 
 test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
     const Case = enum {
-        /// The first holder is under a fork, or the last.
-        first_forks,
-        last_forks,
+        /// A change of the first holder is under way, or of the last.
+        first_busy,
+        last_busy,
         /// The first holder leaves the wipe itself unanswered.
         first_hangs,
         /// One holder refuses the wipe: the one that is done first, or last.
@@ -4665,20 +4990,20 @@ test "a deletion reaches each holder as soon as it is free, and answers once all
         b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
         const refused: control.Reply = .{ .err = .{ .code = .failed } };
         const by: CommandTag = switch (case) {
-            .first_forks, .last_forks, .first_done_refuses, .last_done_refuses => .fork,
+            .first_busy, .last_busy, .first_done_refuses, .last_done_refuses => .apply_policy,
             .first_hangs => .wipe_secret,
         };
         kept.keep(by);
-        if (by == .fork) {
-            issue(&b, try forkOf(&b, 1, 20));
-            try kept.waitSent(.fork, 1);
+        if (by == .apply_policy) {
+            issue(&b, narrowingOf(1, 2));
+            try kept.waitSent(.apply_policy, 1);
         }
         switch (case) {
-            .first_forks, .last_forks, .first_hangs => {},
+            .first_busy, .last_busy, .first_hangs => {},
             .first_done_refuses => free.wipe_reply = refused,
             .last_done_refuses => kept.wipe_reply = refused,
         }
-        const deletion = rowOf(try deletionOf(30, if (case == .last_forks) &.{ 65, 1 } else &.{ 1, 65 }));
+        const deletion = rowOf(try deletionOf(30, if (case == .last_busy) &.{ 65, 1 } else &.{ 1, 65 }));
         b.driver.driver().issue(&deletion, b.sink);
         try free.waitSent(.wipe_secret, 1);
         // Nor does it hold up a change of the holder it is done with.
@@ -4687,7 +5012,7 @@ test "a deletion reaches each holder as soon as it is free, and answers once all
 
         kept.letGo(by);
         try testing.expectEqual(switch (case) {
-            .first_forks, .last_forks, .first_hangs => ok,
+            .first_busy, .last_busy, .first_hangs => ok,
             .first_done_refuses, .last_done_refuses => failed,
         }, try b.outcomeOf(&deletion));
         for ([_]*Fake{ &kept, &free }) |f| try testing.expectEqual(@as(usize, 1), f.asked(.wipe_secret));
@@ -4735,17 +5060,17 @@ test "a deletion some of whose holders are done when the driver is let go answer
     try runFake(&b, &free, 65, "other");
     defer free.stop();
     b.sink.setLive(&.{ cid(1), cid(65), cid(20) });
-    kept.keep(.fork);
-    issue(&b, try forkOf(&b, 1, 20));
-    try kept.waitSent(.fork, 1);
+    kept.keep(.apply_policy);
+    issue(&b, narrowingOf(1, 2));
+    try kept.waitSent(.apply_policy, 1);
     const deletion = rowOf(try deletionOf(30, &.{ 1, 65 }));
     b.driver.driver().issue(&deletion, b.sink);
     try free.waitSent(.wipe_secret, 1);
-    // The fork is answered once the driver is being let go, so no worker takes the holder left.
+    // The change is answered once the driver is being let go, so no worker takes the holder left.
     const Ender = struct {
         fn run(driver: *HelperDriver, f: *Fake) void {
             while (!driver.stopping.load(.acquire)) sleepUs(500);
-            f.letGo(.fork);
+            f.letGo(.apply_policy);
         }
     };
     const ender = try std.Thread.spawn(.{}, Ender.run, .{ b.driver, &kept });
@@ -5052,6 +5377,9 @@ test "a stop, a restore and a drop asked again by the engine started next, which
                 break :outcome try b.run(if (case == .stop) .{ .stop_computer = .{ .computer = cid(1) } } else .{ .drop_computer = .{ .computer = cid(1) } });
             },
             .restore => outcome: {
+                try writeCheckpoints(dir, 4);
+                try testing.expectEqual(ok, try b.run(checkpointOf(5, .before_restore)));
+                try lockDisk(dir);
                 try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
                 var again = rowOf(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } });
                 again.op = @fromBackingInt(70);
@@ -5064,7 +5392,7 @@ test "a stop, a restore and a drop asked again by the engine started next, which
     }
 }
 
-test "a stop and a restore asked again say the exit of the generation the engine has, and of the lease's when it says none" {
+test "a stop and a restore asked again say the exit of the generation the engine takes, and of the lease's when it says none" {
     const Case = enum {
         /// The restore's first try wrote its own generation in the lease; the engine has the one
         /// before.
@@ -5097,9 +5425,10 @@ test "a stop and a restore asked again say the exit of the generation the engine
             .restore => {
                 try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 4 } });
                 const again: EffectRow = .{ .id = @fromBackingInt(71), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 4 } } };
-                // Its swap ran; the helper it starts then does not come.
-                try testing.expectEqual(failed, try b.runRow(&again));
-                try testing.expect(b.seen.exited(1, 3));
+                // Its swap ran; the helper it starts then does not come, and the exit that counts is
+                // of the generation the swap gave.
+                try testing.expectEqual(ok, try b.runRow(&again));
+                try testing.expect(b.seen.exited(1, 4));
             },
             .stop => {
                 b.driver.driver().setView(null);
@@ -5644,6 +5973,379 @@ test "no status is asked while a resume is out, and one is asked once it is answ
     try f.sendHeld();
     try waitSeen(b.sink, &b.seen, isPaused);
     try testing.expectEqual(api.PauseCause.disk_full, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
+}
+
+test "a secret being attached when a start or a restore is asked is in the computer once both are done, and one that is refused is not" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    const Case = enum { start, start_refused, restore, restore_refused };
+    for (std.enums.values(Case)) |case| {
+        const restores = case == .restore or case == .restore_refused;
+        const refused = case == .start_refused or case == .restore_refused;
+        var b: Bench = undefined;
+        try b.make(.{ .workers = engine_workers });
+        defer b.deinit();
+        var script_buf: sys.PathBuf = undefined;
+        const script = try b.tmp.sub(&script_buf, "ravine-helper");
+        var text_buf: [512]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()});
+        try writeTestFile(b.tmp.path(), "ravine-helper", text, 0o700);
+        b.driver.config.helper_bin = script;
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        // The engine holds no value of it: the attach is refused.
+        if (refused) b.world.n_values = 0;
+        b.sink.setLive(&.{cid(1)});
+        var args_buf: sys.PathBuf = undefined;
+        const args_path = try b.tmp.sub(&args_buf, "args");
+        var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
+        try f.loop();
+        defer f.stop();
+        if (restores) {
+            for ([_]u64{ 4, 5 }) |n| try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(n), .label = null, .trigger = .asked } }));
+            b.computerRow(0).state = .starting;
+            b.computerRow(0).helper_gen = 1;
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        }
+        // `ravine secrets attach` returned, and what comes next is asked at once.
+        const change: api.Attach = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") };
+        const attach: EffectRow = .{ .id = @fromBackingInt(71), .op = @fromBackingInt(71), .effect = .{ .attach_secret = .{ .change = change, .epoch = 2 } } };
+        try b.world.operation(71, .{ .attach_secret = .{ .change = change, .epoch = 2 } });
+        b.driver.driver().issue(&attach, b.sink);
+        const gen: u32 = if (restores) 2 else 1;
+        b.computerRow(0).state = if (restores) .restoring else .starting;
+        b.computerRow(0).helper_gen = gen;
+        if (restores) try b.world.operation(90, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = gen } });
+        const next: EffectRow = .{ .id = @fromBackingInt(90), .op = @fromBackingInt(90), .effect = if (restores)
+            .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = gen } }
+        else
+            .{ .start_computer = .{ .computer = cid(1), .helper_gen = gen, .policy_epoch = 1 } } };
+        b.driver.driver().issue(&next, b.sink);
+        const said = try b.outcomesOf(&.{ attach, next });
+        try testing.expectEqual(if (refused) failed else ok, said[0]);
+        try testing.expectEqual(ok, said[1]);
+        try testing.expect(f.isUp());
+        try testing.expectEqual(!refused, (try b.leaseOf(1)).attaches(9));
+        // A restore's was handed to the helper of before too.
+        const handed: usize = if (refused) 0 else if (restores) 2 else 1;
+        try testing.expectEqual(handed, f.asked(.attach_secret));
+    }
+}
+
+test "a computer being restored is watched by the engine that starts, until its swap began" {
+    const Case = enum { save_not_taken, swap_not_begun, swap_begun };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        var l = try b.leaseOf(1);
+        l.generation = 3;
+        l.run = true;
+        if (case == .swap_begun) l.disk = 70;
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        try lease_mod.write(dir, &l);
+        try writeCheckpoints(dir, 4);
+        b.sink.setLive(&.{cid(1)});
+        const row = b.computerRow(0);
+        row.helper_gen = 3;
+        row.state = .restoring;
+        try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = case != .save_not_taken }, .helper_gen = 3 } });
+        // The engine that starts takes back the helpers of the computers it holds.
+        b.driver.driver().setView(b.world.view());
+        try testing.expectEqual(case != .swap_begun, b.driver.watching(1) != null);
+        if (case == .swap_begun) continue;
+        // The restore ends with nothing changed, so the computer runs on; then it powers off.
+        f.checkpoint_reply = .{ .err = .{ .code = .failed } };
+        try testing.expectEqual(failed, try b.runRow(&b.world.state.operations.items[0].effectRow()));
+        try testing.expect(f.isUp());
+        row.state = .running;
+        f.goDown();
+        try waitSeen(b.sink, &b.seen, struct {
+            fn gone(s: *const Seen) bool {
+                return s.exited(1, 3);
+            }
+        }.gone);
+    }
+}
+
+test "the engines of two data folders name the helpers of their computers apart, and one stops none of the other's" {
+    for ([_]helper.LaunchMode{ .launchd, .systemd_scope }) |mode| {
+        var said: [2][]u8 = undefined;
+        var n: usize = 0;
+        defer for (said[0..n]) |text| testing.allocator.free(text);
+        for (0..2) |_| {
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = mode, .runtime_dir = "/run/user/4242" });
+            defer b.deinit();
+            var tool_buf: sys.PathBuf = undefined;
+            const tool = try b.tmp.sub(&tool_buf, "tool");
+            var text_buf: [512]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" >> {s}/tool.log\nexit 0\n", .{b.tmp.path()});
+            try writeTestFile(b.tmp.path(), "tool", text, 0o700);
+            b.driver.config.launchctl_path = tool;
+            b.driver.config.systemctl_path = tool;
+            // Each folder counts its computers from 1. What is left of a helper that is gone is let go of.
+            try b.setUp(1, "main", .limited);
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            var log_buf: sys.PathBuf = undefined;
+            said[n] = try readAll(try b.tmp.sub(&log_buf, "tool.log"));
+            n += 1;
+        }
+        for (said) |text| try testing.expect(holds(text, "0000000000000001"));
+        try testing.expect(!std.mem.eql(u8, said[0], said[1]));
+    }
+}
+
+test "a helper no job or scope of its folder's name holds, as one an older engine started, is killed when it ignores stop" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    for ([_]helper.LaunchMode{ .launchd, .systemd_scope }) |mode| {
+        var b: Bench = undefined;
+        try b.make(.{ .launch_mode = mode, .cmd_timeout_ms = 200, .runtime_dir = "/run/user/4242" });
+        defer b.deinit();
+        var tool_buf: sys.PathBuf = undefined;
+        const tool = try b.tmp.sub(&tool_buf, "tool");
+        // Neither knows a job or a unit of the name it is asked of.
+        try writeTestFile(b.tmp.path(), "tool", "#!/bin/sh\nexit 5\n", 0o700);
+        b.driver.config.launchctl_path = tool;
+        b.driver.config.systemctl_path = tool;
+        try b.setUp(1, "main", .limited);
+        const h = try Stubborn.start(b.tmp.path(), 1);
+        var gone = false;
+        defer if (!gone) h.end();
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.driver.driver().setView(b.world.view());
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+        gone = true;
+        try testing.expectEqual(@as(u32, 9), ((try h.ended()) orelse return error.TestUnexpectedResult).signal);
+    }
+}
+
+test "an import into a computer whose helper is gone does not wait for its SSH" {
+    var b: Bench = undefined;
+    try b.make(.{ .workers = 1 });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    // As after the machine lost power: the row says running, and no helper is there.
+    b.computerRow(0).state = .running;
+    var src_buf: sys.PathBuf = undefined;
+    const src = try importSource(&b, &src_buf);
+    var script_buf: sys.PathBuf = undefined;
+    const script = try refusedSsh(&b, &script_buf);
+    var dir_buf: sys.PathBuf = undefined;
+    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+    b.driver.config.import_excludes_home = .none;
+    b.driver.config.import_ssh_retry_ms = 1;
+    b.driver.config.import_ssh_wait_ms = 2_000;
+    const row = rowOf(try importOf(src));
+    b.driver.driver().issue(&row, b.sink);
+    try testing.expectEqual(Outcome{ .failed = .failed }, (try b.resultOf(&row)).outcome);
+    // One try to see that it does not answer, and the import's own session.
+    try testing.expectEqual(@as(usize, 2), try countTries(&b));
+}
+
+test "a restore of a computer that ran is not gone on with by a later engine, which knows nothing of what it did since its save" {
+    const Case = enum { save_asked_again, swap_asked_again, swap_begun, was_stopped };
+    for (std.enums.values(Case)) |case| for ([_]bool{ true, false }) |up| {
+        errdefer std.debug.print("case: {t}, up: {}\n", .{ case, up });
+        var b: Bench = undefined;
+        try b.make(.{ .start_timeout_ms = 200 });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        try guestWrites(dir, 0x44);
+        try testing.expectEqual(ok, try b.run(checkpointOf(4, .asked)));
+        // 14:00. The restore's save is made, and the engine ends.
+        try guestWrites(dir, 0x55);
+        try testing.expectEqual(ok, try b.run(checkpointOf(5, .before_restore)));
+        b.driver.driver().setView(null);
+        b.driver.driver().attach(null);
+        const config = b.driver.config;
+        b.driver.deinit();
+        b.driver = try HelperDriver.init(testing.allocator, config);
+        b.driver.driver().attach(b.sink);
+        const goes_on = case == .swap_begun or case == .was_stopped;
+        // The computer works on until 18:00, when the next engine starts. One whose swap began was
+        // stopped by then, as one that did not run.
+        if (!goes_on) try guestWrites(dir, 0x66);
+        if (goes_on and up) continue;
+        b.sink.setLive(&.{cid(1)});
+        b.computerRow(0).state = .restoring;
+        b.computerRow(0).helper_gen = 3;
+        try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = if (case == .was_stopped) .stopped else .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = case != .save_asked_again }, .helper_gen = 4 } });
+        var l = try b.leaseOf(1);
+        l.generation = 3;
+        try lease_mod.write(dir, &l);
+        if (case == .swap_begun) try helper.markRestore(dir, 70, 5);
+        var f: Fake = undefined;
+        if (up) try b.fake(&f, 1);
+        defer if (up) f.stop();
+        b.driver.driver().setView(b.world.view());
+        const said = try b.runRow(&b.world.state.operations.items[0].effectRow());
+        if (goes_on) {
+            try testing.expectEqual(ok, said);
+            try testing.expectEqual(@as(u8, 0x44), try firstByte(dir));
+            continue;
+        }
+        try testing.expectEqual(failed, said);
+        try testing.expectEqual(@as(u8, 0x66), try firstByte(dir));
+        if (up) try testing.expect(f.isUp());
+        // One that is off is said to be.
+        if (!up and !b.seen.exited(1, 3)) try waitSeen(b.sink, &b.seen, struct {
+            fn gone(s: *const Seen) bool {
+                return s.exited(1, 3);
+            }
+        }.gone);
+    };
+}
+
+test "a computer whose network you closed as the engine ended has it cut by the next engine, and runs on, closed" {
+    const Case = enum { closed, detached, deleted, reaches_neither };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .lifeline_retry_ms = 10 });
+        defer b.deinit();
+        try b.setUp(1, "main", .open);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.sink.setLive(&.{cid(1)});
+        const change: api.Attach = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") };
+        try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = change, .epoch = 1 } }));
+        // What you asked is in the engine's log, and it ended before the lease held it.
+        const row = b.computerRow(0);
+        row.state = .running;
+        row.helper_gen = 1;
+        try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+        switch (case) {
+            .closed, .reaches_neither => {
+                try b.world.attach(9, 1);
+                row.network_mode = .closed;
+                row.policy_epoch = 5;
+                b.world.state.computer_marks.items[0].last_narrowing = 5;
+                try b.world.operation(70, .{ .set_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 5, .narrowing = true } });
+            },
+            .detached => try b.world.operation(70, .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 5, .narrowing = true } }),
+            .deleted => {
+                var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+                try holders.append(cid(1));
+                try b.world.operation(70, .{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } });
+            },
+        }
+        b.driver.driver().setView(b.world.view());
+        // Each network stack the helper starts is ended, and the helper is not.
+        var waited_us: u64 = 0;
+        while (f.linesEnded(2, 0) < 2 and f.isUp() and waited_us < 5_000_000) : (waited_us += 500) sleepUs(500);
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+        try testing.expect(f.linesEnded(2, 0) >= 2);
+        // The engine hands out what was under way.
+        const op = b.world.state.operations.items[0].effectRow();
+        if (case == .reaches_neither) {
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try lockFolder(&b, 1, true);
+            defer lockFolder(&b, 1, false) catch |err| std.debug.panic("{t}", .{err});
+            try testing.expectEqual(failed, try b.runRow(&op));
+            try testing.expect(stopsRunning(&f));
+            continue;
+        }
+        try testing.expectEqual(ok, try b.runRow(&op));
+        try testing.expect(!b.driver.leaseStale(1));
+        const l = try b.leaseOf(1);
+        try testing.expect(if (case == .closed) l.policy.mode == .closed and l.policy.epoch == 5 else !l.attaches(9));
+        // The next network stack stays.
+        const ended = f.linesEnded(std.math.maxInt(usize), 0);
+        try testing.expect(f.linesGiven(ended + 1, 5_000) > ended);
+        try testing.expectEqual(ended, f.linesEnded(ended + 1, 60));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    }
+}
+
+test "a computer being forked is closed, stopped and handed a secret meanwhile, and its fork is made all the same" {
+    const Case = enum { closed, secret, stopped };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .fork_timeout_ms = kept_ms, .workers = engine_workers });
+        defer b.deinit();
+        try b.setUp(1, "main", .open);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        try testing.expectEqual(ok, try b.run(checkpointOf(7, .asked)));
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.computerRow(0).state = .starting;
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.sink.setLive(&.{ cid(1), cid(20) });
+        // The helper is at the fork, which reads its whole disk.
+        f.keep(.fork);
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+        try testing.expectEqual(ok, try b.run(switch (case) {
+            .closed => .{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } },
+            .secret => .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } },
+            .stopped => .{ .stop_computer = .{ .computer = cid(1) } },
+        }));
+        switch (case) {
+            .closed => try testing.expectEqual(lease_mod.Mode.closed, f.policy.?.mode),
+            .secret => try testing.expect(f.secret_len > 0),
+            // Its helper is gone in the middle of the fork: the fork is made from the stopped disk.
+            .stopped => try testing.expect(!f.isUp()),
+        }
+        f.letGo(.fork);
+        try testing.expectEqual(ok, (try b.resultOf(&fork)).outcome);
+        var dir_buf: sys.PathBuf = undefined;
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ try computerDir(&dir_buf, b.tmp.path(), 20), storage.chain.disk_name });
+        // The fake makes no disk of its own.
+        try testing.expectEqual(case == .stopped, exists(disk));
+    }
+}
+
+test "what else is asked of a computer's disk waits for the fork asked before it" {
+    const Case = enum { checkpoint, drop, fork };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .fork_timeout_ms = kept_ms, .workers = engine_workers });
+        defer b.deinit();
+        var f: Fake = undefined;
+        try runFake(&b, &f, 1, "main");
+        defer f.stop();
+        b.sink.setLive(&.{ cid(1), cid(20), cid(21) });
+        f.keep(.fork);
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+        const next = rowOf(switch (case) {
+            .checkpoint => checkpointOf(8, .asked),
+            .drop => .{ .drop_computer = .{ .computer = cid(1) } },
+            .fork => .{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(21), .name = try api.ComputerName.init("again") } },
+        });
+        if (case == .fork) try b.world.computer(21, "again", .setting_up, .open, 0);
+        b.driver.driver().issue(&next, b.sink);
+        // One asked after it is taken and done, so it was passed over.
+        try testing.expectEqual(ok, try b.run(narrowingOf(1, 2)));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.came.getPtr(.checkpoint).load(.acquire));
+        try testing.expectEqual(@as(usize, 1), f.came.getPtr(.fork).load(.acquire));
+        f.letGo(.fork);
+        const said = try b.outcomesOf(&.{ fork, next });
+        try testing.expectEqual(ok, said[0]);
+        try testing.expectEqual(ok, said[1]);
+    }
 }
 
 test "a start given up once its helper holds the computer says when that helper is gone" {

@@ -9707,6 +9707,24 @@ test "a connection refused before it named a host is no host of the list" {
     try std.testing.expectEqual(@as(usize, 0), lists.seen.len);
 }
 
+test "a host that did not answer is in neither list of hosts: nobody refused it, and it was not reached" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    // One that answered at first, and one a rule refused at first: each stays in its list.
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=1;host=\"api.example.com\";way=\"passed\"");
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=2;host=\"evil.example\";way=\"refused\";why=\"denied-by-rule\";denied=true");
+    for ([_][]const u8{ "db.example.com", "api.example.com", "evil.example" }) |host| {
+        var buf: [128]u8 = undefined;
+        try a.line("host_reached", .{ .outside_fact = .boundary }, try std.fmt.bufPrint(&buf, "id=3;host=\"{s}\";way=\"refused\";why=\"host-out-of-reach\";denied=true", .{host}));
+    }
+    const lists = try a.hosts();
+    try std.testing.expectEqual(@as(usize, 1), lists.seen.len);
+    try std.testing.expect(holdsHost(lists.seen.constSlice(), "api.example.com"));
+    try std.testing.expectEqual(@as(usize, 1), lists.denied.len);
+    try std.testing.expect(holdsHost(lists.denied.constSlice(), "evil.example"));
+}
+
 test "a diff over lines a mended record lost says that changes may be missing" {
     for ([_][]const u8{ "1", "2" }) |version| for ([_]bool{ false, true }) |stops| {
         var a: RecordOfOne = undefined;

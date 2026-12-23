@@ -678,3 +678,47 @@ test "the forwarder frees its slot once the Mac closes, though the guest holds i
     try testing.expect(std.mem.indexOf(u8, r.out, "mac-close-frees-slot\n") != null);
     try testing.expect(std.mem.indexOf(u8, r.out, "guest-half-close-reads-reply\n") != null);
 }
+
+test "a fork's own host key is on its disk before the token that says it was made, and both before SSH answers" {
+    const fixture = @import("import/fixture_test.zig");
+    const a = testing.allocator;
+    const mark = "cat > /usr/local/sbin/ravine-fork-identity <<'S'\n";
+    const body_at = std.mem.indexOf(u8, guest_setup_sh, mark).? + mark.len;
+    const body = guest_setup_sh[body_at .. std.mem.indexOfPos(u8, guest_setup_sh, body_at, "\nS\n").? + 1];
+    const dir = try @import("helper_daemon").lock.TestDir.make();
+    defer dir.remove();
+    // The script runs here on a folder that stands for the guest's root. Every path it names is moved
+    // into it, and a path the test does not know keeps the script from running at all.
+    const roots = [_][]const u8{ "/etc/", "/var/", "/home/", "/root/", "/proc/" };
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(a);
+    try script.print(a, "R={s}\nPATH=$R/bin:/usr/bin:/bin\n", .{dir.path()});
+    for (body, 0..) |ch, i| {
+        if (ch == '/' and (i == 0 or std.mem.indexOfScalar(u8, " \t\n'\"=<>!", body[i - 1]) != null)) {
+            const rest = body[i..];
+            for (roots) |r| {
+                if (std.mem.startsWith(u8, rest, r)) break try script.appendSlice(a, "$R");
+            } else if (!std.mem.startsWith(u8, rest, "/dev/null") and !std.mem.startsWith(u8, rest, "/bin/sh\n")) return error.TestUnexpectedResult;
+        }
+        try script.append(a, ch);
+    }
+    const setup =
+        \\cd "$1" && mkdir -p bin proc etc/ssh var/lib/dbus && cd bin || exit 1
+        \\echo "console=hvc0 ravine.fork=00ff00ff00ff00ff quiet" > ../proc/cmdline
+        \\echo parent > ../etc/ssh/ssh_host_ed25519_key
+        \\echo 0a0a0a0a0a0a0a0a > ../var/lib/ravine-fork
+        \\printf '#!/bin/sh\nfor f; do :; done\necho fork > "$f"\n' > ssh-keygen
+        \\printf '#!/bin/sh\ncd "%s" && echo "key $(cat etc/ssh/ssh_host_ed25519_key), token $(cat var/lib/ravine-fork)"\n' "$1" > sync
+        \\printf '#!/bin/sh\n' > hostname
+        \\cp hostname systemd-machine-id-setup
+        \\chmod 755 *
+    ;
+    const made = try fixture.run(a, &.{ "sh", "-c", setup, "sh", dir.path() }, "", null);
+    defer a.free(made.out);
+    try testing.expectEqual(@as(u8, 0), made.code);
+    // What each flush puts on the drive: a power cut leaves one of these.
+    const r = try fixture.run(a, &.{ "sh", "-s" }, script.items, null);
+    defer a.free(r.out);
+    try testing.expectEqual(@as(u8, 0), r.code);
+    try testing.expectEqualStrings("key fork, token 0a0a0a0a0a0a0a0a\nkey fork, token 00ff00ff00ff00ff\n", r.out);
+}

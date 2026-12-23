@@ -280,7 +280,7 @@ const Caller = struct {
 
 /// Whether the build before this one, which reads states of format 11 and 12 and slots of format 6
 /// to 8, opens the directory: it refuses one where either saved file or any slot whose checksum
-/// holds is of another, or says that a computer is paused, whichever save the slot is of.
+/// holds is of another, or holds what that build does not know, whichever save the slot is of.
 fn buildBeforeOpens(sim: *SimSys) !bool {
     for ([_][]const u8{ "/data/engine/state.a", "/data/engine/state.b" }) |path| {
         const format = std.mem.readInt(u16, (sim.contents(path) orelse continue)[8..10], .little);
@@ -297,7 +297,11 @@ fn buildBeforeOpens(sim: *SimSys) !bool {
         if (slot.format_version < 6 or slot.format_version > 8) return false;
         switch (body) {
             .observation => |*seen| if (seen.* == .computer_paused) return false,
-            .register, .request, .driver, .clock, .extension_part => {},
+            .driver => |*said| switch (said.outcome) {
+                .failed => |why| if (why == .cannot_save or why == .checkpoints_full) return false,
+                .ok, .gave_up => {},
+            },
+            .register, .request, .clock, .extension_part => {},
         }
     }
     return true;

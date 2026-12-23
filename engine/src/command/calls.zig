@@ -2527,14 +2527,23 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
     if (engine.core.moves.beingMadeOrDropped(c.state)) return false;
     if (view.operations.len >= engine.core.limits.operations) return false;
     var attaches: usize = 0;
+    var attaches_here: usize = 0;
     for (view.operations.constSlice()) |*op| switch (op.kind) {
-        .attach_secret => attaches += 1,
+        .attach_secret => {
+            attaches += 1;
+            if (op.computer) |on| if (on == a.computer) {
+                attaches_here += 1;
+            };
+        },
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
         .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension, .import_files, .grant_service, .revoke_service => {},
     };
     // Attachments under way count against the table, as the engine counts them.
     if (view.attachments.len + attaches >= engine.core.limits.secret_attachments) return false;
+    var held: usize = attaches_here;
+    for (view.attachments.constSlice()) |*row| held += @intFromBool(row.computer == a.computer);
+    if (held >= engine.core.limits.secrets_per_computer) return false;
     for (view.operations.constSlice()) |*op| switch (op.kind) {
         // The view names an operation's kind and computer, not its secret: any of these may race.
         .attach_secret, .detach_secret => if (op.computer) |on| if (on == a.computer) return false,
@@ -2791,6 +2800,18 @@ test "an attach the engine would refuse for want of room is never taken: no host
     try testing.expect(attachTaken(view, &a));
     view.operations.appendAssumeCapacity(.{ .id = @fromBackingInt(1), .computer = @fromBackingInt(2), .kind = .attach_secret });
     try testing.expect(!attachTaken(view, &a));
+    // As many as one computer holds, on another computer and then on this one.
+    view.operations.len = 0;
+    view.attachments.len = 0;
+    const share = engine.core.limits.secrets_per_computer;
+    if (share < engine.core.limits.secret_attachments) {
+        for (0..share) |i| view.attachments.appendAssumeCapacity(.{ .secret = @fromBackingInt(i + 2), .computer = @fromBackingInt(2), .env_var = try api.EnvVar.init("OTHER") });
+        try testing.expect(attachTaken(view, &a));
+        for (view.attachments.slice()) |*row| row.computer = main;
+        try testing.expect(!attachTaken(view, &a));
+        view.attachments.len -= 1;
+        try testing.expect(attachTaken(view, &a));
+    }
     // A full table of operations: nothing more starts.
     view.attachments.len = 0;
     while (!view.operations.isFull()) view.operations.appendAssumeCapacity(.{ .id = @fromBackingInt(view.operations.len + 1), .computer = @fromBackingInt(2), .kind = .create_checkpoint });

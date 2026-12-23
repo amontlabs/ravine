@@ -1174,6 +1174,7 @@ pub const HandoffListener = struct {
     workers: net.Workers(max_workers) = .{},
     limit: usize = max_workers,
     serve_fn: Serve = serveHandoff,
+    recorded: bool = true,
     thread: ?std.Thread = null,
     /// Its write end is closed when the listener stops: every connection's waits end at once.
     cancel_pipe: [2]net.Fd = .{ -1, -1 },
@@ -1193,6 +1194,9 @@ pub const HandoffListener = struct {
         /// What serves each connection: the network stack's handoffs, or another channel of the
         /// computer's that is served the same way, such as a service's (`service.zig`).
         serve: Serve = serveHandoff,
+        /// Whether what serves a connection writes a line of it: one closed unserved is then said
+        /// to be missing.
+        recorded: bool = true,
         /// Tests only: called before the loop starts.
         test_before_thread: ?*const fn (l: *HandoffListener) void = null,
     };
@@ -1211,7 +1215,7 @@ pub const HandoffListener = struct {
         if (!net.pipeCloexec(&pipe)) return error.NoPipe;
         errdefer for (pipe) |fd| net.close(fd);
         const listener = try net.listenUnix(path);
-        l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .serve_fn = options.serve, .cancel_pipe = pipe };
+        l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .serve_fn = options.serve, .recorded = options.recorded, .cancel_pipe = pipe };
         @memcpy(l.path_buf[0..path.len], path);
         l.path_len = path.len;
         if (builtin.is_test) if (options.test_before_thread) |hook| hook(l);
@@ -1258,16 +1262,24 @@ pub const HandoffListener = struct {
                 continue;
             };
             const slot = l.workers.take(fd, l.limit) orelse {
+                l.notServed();
                 net.close(fd);
                 continue;
             };
             const t = std.Thread.spawn(.{}, serveOne, .{ l, fd, slot }) catch {
+                l.notServed();
                 net.close(fd);
                 l.workers.release(slot);
                 continue;
             };
             t.detach();
         }
+    }
+
+    /// A connection is closed with no word of it read, perhaps the notice of a try the network
+    /// stack refused: the record says that a line is missing (`denied-attempts-are-recorded`).
+    fn notServed(l: *HandoffListener) void {
+        if (l.recorded) l.shared.record.missed("connection-not-served");
     }
 
     fn serveOne(l: *HandoffListener, fd: net.Fd, slot: usize) void {
@@ -9186,6 +9198,50 @@ test "denied TCP handoff notifications record refused private and outbound attem
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"169.254.169.254:80\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"192.168.1.1:80\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"93.184.216.34:443\",\"way\":\"refused\",\"why\":\"outbound-denied\"") != null);
+}
+
+/// The lines, one of a refusal or of a gap, that a denied try at 192.168.1.1 leaves while a program
+/// holds `held` connections of a listener that serves 8.
+fn linesOfDeniedWhile(held: usize) !usize {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.anthropic.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "tcp-full");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{ .max_workers = 8 });
+    defer l.stop();
+    var fds: [8]net.Fd = @splat(-1);
+    defer for (fds) |fd| if (fd >= 0) net.close(fd);
+    // Connections to a public address that say nothing yet: they need no host of the list.
+    for (fds[0..held]) |*fd| {
+        fd.* = try connectUnix(path);
+        const head = proxyHeader(.{ .ip = @bitCast([4]u8{ 1, 1, 1, 1 }), .port = 443 });
+        try (Peer{ .fd = fd.* }).write(&head);
+    }
+    const deadline = net.deadlineIn(5000);
+    while (l.workers.active() < held) {
+        _ = try net.leftMs(deadline);
+        var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    var head = proxyHeader(.{ .ip = @bitCast([4]u8{ 192, 168, 1, 1 }), .port = 80 });
+    head[12] = 0x20; // PROXY v2 LOCAL: header-only denied TCP notification
+    // One not served is closed, perhaps before it is written: its end is waited for either way.
+    var buf: [64]u8 = undefined;
+    if ((Peer{ .fd = fd }).write(&head)) |_| {
+        if ((Peer{ .fd = fd }).readSome(&buf)) |n| try testing.expectEqual(@as(usize, 0), n) else |_| try testing.expectEqual(@as(usize, 8), held);
+    } else |_| try testing.expectEqual(@as(usize, 8), held);
+    const lines = try h.lines();
+    return std.mem.count(u8, lines, "\"address\":\"192.168.1.1:80\",\"way\":\"refused\"") + std.mem.count(u8, lines, "\"kind\":\"gap\"");
+}
+
+test "a denied try leaves a line, or a gap when a program holds every connection served at once" {
+    try testing.expectEqual(@as(usize, 1), try linesOfDeniedWhile(7));
+    try testing.expectEqual(@as(usize, 1), try linesOfDeniedWhile(8));
 }
 
 test "B20h: an open computer's unparseable model request fails closed before reaching the host" {

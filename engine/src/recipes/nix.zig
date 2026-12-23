@@ -948,6 +948,8 @@ pub fn lockAlloc(gpa: std.mem.Allocator, recipe: *const Recipe, resolved: *const
 pub const VerifyError = error{
     TooLarge,
     BadLock,
+    /// The lock is of a form an earlier Ravine wrote and this one does not read (`olderForm`).
+    Older,
     LockMismatch,
     OutOfMemory,
 };
@@ -964,11 +966,25 @@ pub const Verified = struct {
     }
 };
 
+/// Whether `lock_text` says that it is a lock of an earlier form than `lock_version`: whole, as far
+/// as it says, and not read here. Its recipe may be one this Ravine does not read either.
+pub fn olderForm(gpa: std.mem.Allocator, lock_text: []const u8) error{OutOfMemory}!bool {
+    const Form = struct { lock_version: u32 };
+    const parsed = std.json.parseFromSlice(Form, gpa, lock_text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // It says no form: `verifyLock` says what is wrong with it.
+        else => return false,
+    };
+    defer parsed.deinit();
+    return parsed.value.lock_version >= 1 and parsed.value.lock_version < lock_version;
+}
+
 /// Holds `lock_text` to `recipe`: parses only the resolved facts, checks every form, pin,
 /// origin, URL and host against `recipe`, re-derives the canonical v2 lock, and requires byte-
 /// for-byte equality. Refuses v1 locks and any tampered or extra field.
 pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []const u8) VerifyError!Verified {
     if (lock_text.len > lock_max) return error.TooLarge;
+    if (try olderForm(gpa, lock_text)) return error.Older;
 
     const CommitJson = struct {
         id: []const u8,

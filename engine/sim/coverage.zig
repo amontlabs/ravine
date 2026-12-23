@@ -109,6 +109,8 @@ pub const Stress = enum {
     /// A checkpoint was taken of a computer that had gone back to an older one: its parent is
     /// the one restored.
     checkpoint_after_restore,
+    /// A drop went on without the checkpoint it takes first, which could not be taken.
+    drop_without_its_checkpoint,
     /// A fork's first checkpoint: its parent is the one the fork was made from.
     fork_first_checkpoint,
     /// A fork was made of an open computer that a rule denies or holds something: the fork takes
@@ -350,6 +352,7 @@ pub const Coverage = struct {
                             .gave_up => .gave_up,
                         };
                         cov.works.getPtr(std.meta.activeTag(op.work)).getPtr(outcome).* += 1;
+                        if (laws.unsavedDrop(op, d.outcome) != null) cov.met(.drop_without_its_checkpoint);
                         break :blk op;
                     }
                 }

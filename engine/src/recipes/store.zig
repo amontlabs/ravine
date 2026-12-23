@@ -164,6 +164,8 @@ pub const RegisterError = error{
     /// The lock given with the recipe is not this recipe's (`nix.verifyLock`).
     BadLock,
     LockMismatch,
+    /// The lock given with the recipe is one an earlier Ravine made (`nix.olderForm`).
+    Older,
     Busy,
     IoFailed,
     OutOfMemory,
@@ -174,6 +176,9 @@ pub const LoadError = error{
     NotFound,
     /// What is stored is no recipe, or its lock is not its own: neither is given.
     Corrupt,
+    /// An earlier Ravine registered it, with a lock of a form this one does not read
+    /// (`nix.olderForm`). Its text is whole (`Registry.textPath`): the recipe is registered again.
+    Older,
     IoFailed,
     OutOfMemory,
 };
@@ -259,7 +264,7 @@ pub const Registry = struct {
         toml.parseInto(recipe, source, diag) catch return error.Unreadable;
         var held = nix.verifyLock(gpa, recipe, lock_text) catch |err| switch (err) {
             error.TooLarge, error.BadLock => return error.BadLock,
-            error.LockMismatch => return error.LockMismatch,
+            error.LockMismatch, error.Older => |e| return e,
             error.OutOfMemory => return error.OutOfMemory,
         };
         defer held.deinit();
@@ -384,15 +389,23 @@ pub const Registry = struct {
         };
         errdefer gpa.free(lock_text);
 
+        // Asked before the text is read: a recipe of then may be one this Ravine does not read.
+        if (try nix.olderForm(gpa, lock_text)) return error.Older;
+
         const recipe = try gpa.create(toml.Recipe);
         errdefer gpa.destroy(recipe);
         var diag: toml.Diagnostic = .{};
         toml.parseInto(recipe, source, &diag) catch return error.Corrupt;
         const held = nix.verifyLock(gpa, recipe, lock_text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.Older => |e| return e,
             error.TooLarge, error.BadLock, error.LockMismatch => return error.Corrupt,
         };
         return .{ .source = source, .lock_text = lock_text, .recipe = recipe, .resolved = held.resolved, .pin = held.pin, .content_hash = held.content_hash };
+    }
+
+    /// Where the text of the recipe registered under `name` is kept.
+    pub fn textPath(r: *const Registry, buf: *sys.PathBuf, name: []const u8) error{IoFailed}![:0]const u8 {
+        return sys.pathZ(buf, "{s}/recipes/definitions/{s}/{s}", .{ r.data_dir, name, recipe_file }) catch return error.IoFailed;
     }
 
     /// Removes the recipe registered under `name`. The disks built from it stay: a computer

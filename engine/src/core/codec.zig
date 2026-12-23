@@ -43,9 +43,10 @@ pub const state_format_uncaused: u16 = 12;
 pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// The newest format of a slot of the log this build writes, and the ones it reads. An input that
 /// needs nothing of version 9 is written in version 8.
-/// Version 9: the observation of a computer its helper holds paused. Version 8 has the layout of
-/// version 7: a fork of an open computer starts limited, and in a slot before it starts open, as its
-/// source (`forksOf`).
+/// Version 9: the observation of a computer its helper holds paused, and a driver that says the
+/// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can.
+/// Version 8 has the layout of version 7: a fork of an open computer starts limited, and in a slot
+/// before it starts open, as its source (`forksOf`).
 /// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
 /// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
@@ -543,7 +544,15 @@ fn encodeSlotVersion(slot: Slot, body: *const input.Body, out: *[limits.log_slot
 
 fn slotBodyIsV7(body: *const input.Body) bool {
     return switch (body.*) {
-        .register, .request, .driver, .clock, .extension_part => true,
+        .register, .request, .clock, .extension_part => true,
+        .driver => |*d| switch (d.outcome) {
+            .ok, .gave_up => true,
+            .failed => |f| switch (f) {
+                .cannot_save, .checkpoints_full => false,
+                .failed, .disk_too_small, .unknown_checkpoint, .port_busy => true,
+                .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => true,
+            },
+        },
         .observation => |*obs| switch (obs.*) {
             .computer_paused => false,
             .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => true,
@@ -553,7 +562,8 @@ fn slotBodyIsV7(body: *const input.Body) bool {
 
 fn slotBodyIsV6(body: *const input.Body) bool {
     return switch (body.*) {
-        .register, .driver, .clock, .extension_part => true,
+        .driver => slotBodyIsV7(body),
+        .register, .clock, .extension_part => true,
         .request => |*req| switch (req.call) {
             .ports_grant, .ports_revoke => false,
             .ports_open => |*o| api.portKindIsV8(o.kind),
@@ -600,12 +610,12 @@ fn decodeSlotBody(bytes: []const u8, slot: Slot, body: *input.Body) SlotError!vo
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.LogDamaged,
     };
     if (slot.format_version == 6 and !slotBodyIsV6(body)) return error.LogDamaged;
-    // A paused computer in version 8 is read too: a build that had no version 9 wrote it so.
+    // What is new in version 9 is read in version 8 too: a build that had no version 9 wrote it so.
     if (slot.format_version == 7 and !slotBodyIsV7(body)) return error.LogDamaged;
 }
 
-/// Whether the build before does not read `slot`, which holds `body`: for its format, or for a paused
-/// computer in version 8.
+/// Whether the build before does not read `slot`, which holds `body`: for its format, or for what is
+/// new in version 9 written in version 8.
 fn needsNewest(slot: Slot, body: *const input.Body) bool {
     return slot.format_version == slot_format_version or !slotBodyIsV7(body);
 }
@@ -1090,6 +1100,21 @@ test "a slot of an older format is read, and never with an observation that form
     try testing.expect(needsNewest(try decodeSlot(try encodeSlot(slot, &paused, &buf), &body), &body));
     try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, &buf), &body)).format_version);
     try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
+}
+
+test "a driver's word that a drop goes on without its checkpoint, or that a computer holds all it can, is in the newest format alone" {
+    var buf: [limits.log_slot_size]u8 = undefined;
+    var body: input.Body = undefined;
+    const slot: Slot = .{ .input = 6, .save = 3, .history = ids.make(ids.HistoryId, 7), .wall_ns = 1, .awake_ns = 1 };
+    for (std.enums.values(effects.DriverFailure)) |failure| {
+        const said: input.Body = .{ .driver = .{ .effect = @fromBackingInt(4), .op = @fromBackingInt(2), .outcome = .{ .failed = failure } } };
+        const newest = failure == .cannot_save or failure == .checkpoints_full;
+        try testing.expectEqual(if (newest) slot_format_version else slot_format_plain, (try decodeSlot(try encodeSlot(slot, &said, &buf), &body)).format_version);
+        for ([_]u16{ 6, 7 }) |format| {
+            const read = decodeSlot(try encodeSlotVersion(slot, &said, &buf, format), &body);
+            if (newest) try testing.expectError(error.LogDamaged, read) else _ = try read;
+        }
+    }
 }
 
 test "v11 state and v8 projection with legacy 49152 forward host_port migrate and pass invariants" {

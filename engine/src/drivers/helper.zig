@@ -157,6 +157,8 @@ pub const Config = struct {
     tool_stop_ms: u32 = 5_000,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
+    /// The bytes free on the volume of a folder, or null when the system does not say.
+    free_bytes: *const fn (dir: [:0]const u8) ?u64 = freeBytes,
     /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
     /// computer's lock (`mayTake`), and four take those, so that three computers that start, fork or
     /// hang, for up to minutes, leave one to the stop or the narrowing of another.
@@ -182,11 +184,13 @@ pub const import_threads = core.limits.computers;
 /// Every operation under way has one effect: the queue holds all of them.
 const queue_capacity = core.limits.operations;
 
-// A computer's whole policy goes into its lease: every host it may allow and every host it may
-// read fits there, so no change the core accepts is refused for want of room in the lease.
+// A computer's whole policy goes into its lease: every host it may allow, every host it may read and
+// every secret attached to it fits there, so no change the engine accepts is refused for want of room
+// in the lease.
 comptime {
     if (lease_mod.hosts_max < core.limits.allowed_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may allow");
     if (lease_mod.hosts_max < core.limits.read_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may read");
+    if (lease_mod.secrets_max < core.limits.secrets_per_computer) @compileError("the lease holds fewer secrets than may be attached to a computer");
     if (lease_mod.services_max < api.services_max or lease_mod.service_name_max < api.ServiceName.capacity) @compileError("the lease holds fewer services than a computer may be granted");
     if (lease_mod.rule_field_values_max < api.field_values_max or lease_mod.rule_field_max < api.FieldKey.capacity or lease_mod.rule_field_max < api.FieldValue.capacity) @compileError("the lease holds less of a field match than a rule may name");
 }
@@ -197,6 +201,8 @@ const watch_max = 2 * core.limits.computers;
 const computer_locks_max = 2 * workers_max + core.limits.computers + 1;
 /// How long a lifeline whose claims time out is let be at most before it is asked for again.
 const claim_pause_max_ms = 60_000;
+/// How often a fork is asked for: again each time its source was stopped and started meanwhile.
+const fork_tries = 3;
 const ping_line = "{\"ping\":{}}\n";
 /// Opens the monitor's connection. `numbered` comes first, so that the helper says nothing here
 /// without the number it is to be told `taken` by; one that does not know the command refuses it, and
@@ -226,6 +232,9 @@ const Stale = struct {
     epoch: u64 = 0,
     /// Secrets the lease must no longer hold; 0 is a free place.
     secrets: [lease_mod.secrets_max]u64 = @splat(0),
+    /// What the lease lacks is being asked: until it is carried out the computer's network is kept
+    /// ended, as that of any stale computer, and the computer is not stopped.
+    waits: bool = false,
     /// When the monitor asked the computer's helper to stop; null before it asked.
     stop_asked_ns: ?u64 = null,
 
@@ -366,12 +375,14 @@ const SecretCopy = struct {
     len: usize,
     /// The vault held no value of it: it is leased, and not handed to the helper.
     missing: bool,
+    /// Its attach was under way as the job was issued: the lease says whether it was done since.
+    attaching: bool = false,
 };
 
 const NameCopy = struct { id: u64, name: api.ComputerName };
 const Names = api.List(NameCopy, core.limits.computers);
 
-/// What a restore leaves its computer as.
+/// What a restore leaves its computer as, which is what it was.
 const Restart = enum { none, run, pause };
 
 /// What a job copied out of the engine's state when it was issued.
@@ -391,6 +402,8 @@ const Snapshot = struct {
     history: u128 = 0,
     /// The generation of the computer's helper as the engine had it, for an effect that ends it.
     helper_gen: ?u32 = null,
+    /// The checkpoint a restore goes back to, for the one it takes first.
+    restores_to: ?u64 = null,
 };
 
 const Job = struct {
@@ -431,13 +444,19 @@ const Turn = struct {
     holder: ?usize = null,
 };
 
+/// A checkpoint and its computer; a computer of 0 is a free place.
+const Save = struct { computer: u64 = 0, checkpoint: u64 = 0 };
+
 /// What a turn may wait on, which is what the workers are shared out by (`mayTake`).
 const Holds = struct {
     /// The computers whose locks it takes, and may wait for their helpers with.
     locks: [2]?u64 = @splat(null),
     /// The computer whose helper it asks one thing without its lock: an answer to a request held, a
-    /// pause, a resume, a port.
+    /// pause, a resume, a port, a fork of it.
     asks: ?u64 = null,
+    /// The computer whose disk it reads whole or changes. One such job of a computer is out at a time, and
+    /// they go in the order they were asked: a drop never takes the disk from under a fork.
+    disk: ?u64 = null,
 
     fn locking(h: *const Holds) bool {
         return h.locks[0] != null;
@@ -597,6 +616,9 @@ pub const HelperDriver = struct {
     /// Computers whose helper let something asked of it time out, and has answered nothing since; 0
     /// is a free place. Unlike `Watched.silent`, it stays while a stop has the helper unwatched.
     doubted: [core.limits.computers]u64 = @splat(0),
+    /// The last checkpoint this driver took of each computer. A restore of a computer that runs is
+    /// gone on with only from a save it took itself (`tookSave`).
+    saves: [core.limits.computers]Save = @splat(.{}),
     sink: ?*Sink = null,
     stopping: std.atomic.Value(bool) = .init(false),
     workers: [workers_max]?std.Thread = @splat(null),
@@ -912,9 +934,11 @@ pub const HelperDriver = struct {
 
     /// Takes the engine's view, or lets it go with null. With a view, every computer the engine
     /// holds as running or paused is watched, so that a helper that ended while no engine ran is
-    /// seen gone.
+    /// seen gone. So is one being restored whose swap has not begun: a restore that ends before it
+    /// leaves the computer running under the helper it has.
     /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
-    /// marked stale, which stops it. A mark of a computer the engine no longer holds is let go.
+    /// marked stale, which stops it, or ends its network while what the lease lacks is asked. A mark
+    /// of a computer the engine no longer holds is let go.
     /// The SSH entries are written of the computers it holds.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
         const self = of(ctx);
@@ -925,7 +949,8 @@ pub const HelperDriver = struct {
         for (st.computers.constSlice()) |*row| {
             const adopt = switch (row.state) {
                 .running, .paused, .pausing, .resuming, .not_observed => true,
-                .setting_up, .stopped, .starting, .stopping, .dropping, .restoring => false,
+                .restoring => self.keepsHelper(st, row.id),
+                .setting_up, .stopped, .starting, .stopping, .dropping => false,
             };
             if (!adopt) continue;
             self.watch(@backingInt(row.id), row.helper_gen, null, null);
@@ -937,7 +962,8 @@ pub const HelperDriver = struct {
     /// Marks computer `row` stale when its lease is behind the engine's state: below the last
     /// narrowing asked of it, or attaching a secret neither attached to it nor being attached.
     /// Its helper may hold what the lease holds: a narrowing asked while no engine ran, or whose
-    /// effect had not reached the lease, may never have reached it either.
+    /// effect had not reached the lease, may never have reached it either. One still under way is
+    /// issued again once the engine runs, and asked until it holds: the computer waits for it.
     fn staleOnAdoption(self: *HelperDriver, st: *const core.State, row: *const api.ComputerRow) void {
         const id: u64 = @backingInt(row.id);
         var dir_buf: sys.PathBuf = undefined;
@@ -955,10 +981,10 @@ pub const HelperDriver = struct {
         // compatible updates keep speaking its format and the computer stays up without stopping.
         self.setWatchedLeaseVersion(id, l.lease_version);
         for (st.computer_marks.constSlice()) |*m| if (m.id == row.id and l.policy.epoch < m.last_narrowing) {
-            self.markStale(.{ .computer = id, .epoch = m.last_narrowing });
+            self.markBehind(.{ .computer = id, .epoch = m.last_narrowing }, narrowingAsked(st, row.id, m.last_narrowing));
         };
         for (l.secrets[0..l.secret_count]) |secret| {
-            if (!attachedOrAttaching(st, row.id, @fromBackingInt(secret))) self.markStale(.{ .computer = id, .secret = secret });
+            if (!attachedOrAttaching(st, row.id, @fromBackingInt(secret))) self.markBehind(.{ .computer = id, .secret = secret }, leaving(st, row.id, @fromBackingInt(secret)));
         }
     }
 
@@ -1006,14 +1032,21 @@ pub const HelperDriver = struct {
     /// its gvproxy now. With no place left to note it, which one place per computer the engine
     /// holds never lets happen, its helper is killed at once.
     fn markStale(self: *HelperDriver, n: Narrowing) void {
+        self.markBehind(n, false);
+    }
+
+    /// As `markStale`. With `asked`, the narrowing is about to be issued again: the computer waits for it
+    /// (`Stale.waits`), unless its mark holds another that is not.
+    fn markBehind(self: *HelperDriver, n: Narrowing, asked: bool) void {
         const noted = noted: {
             self.stale_mutex.lock();
             defer self.stale_mutex.unlock();
             const st = self.staleOf(n.computer) orelse for (&self.stale) |*free| {
                 if (free.used) continue;
-                free.* = .{ .used = true, .computer = n.computer };
+                free.* = .{ .used = true, .computer = n.computer, .waits = asked };
                 break free;
             } else break :noted false;
+            if (!asked) st.waits = false;
             st.epoch = @max(st.epoch, n.epoch);
             const secret = n.secret orelse break :noted true;
             if (std.mem.indexOfScalar(u64, &st.secrets, secret) != null) break :noted true;
@@ -1087,8 +1120,15 @@ pub const HelperDriver = struct {
         };
     }
 
-    /// Lets go of computer `id`'s mark: the computer is gone.
-    fn forgetStale(self: *HelperDriver, id: u64) void {
+    /// Lets go of computer `id`'s mark and of its save: the computer is gone.
+    fn forgetComputer(self: *HelperDriver, id: u64) void {
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            for (&self.saves) |*one| if (one.computer == id) {
+                one.* = .{};
+            };
+        }
         self.stale_mutex.lock();
         defer self.stale_mutex.unlock();
         if (self.staleOf(id)) |st| st.* = .{};
@@ -1181,7 +1221,14 @@ pub const HelperDriver = struct {
             job.snap.helper_gen = c_row.helper_gen;
         };
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
+            .create_checkpoint => {
+                if (self.view) |v| {
+                    job.snap.restores_to = targetOf(v.state(), row.op);
+                    job.snap.restart = restartOf(v.state(), row.op);
+                }
+                return job;
+            },
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .open_link, .answer_ask => return job,
             else => {},
         }
         const v = self.view orelse return error.NoView;
@@ -1247,9 +1294,12 @@ pub const HelperDriver = struct {
         return self.names_seq;
     }
 
+    /// Every secret attached to `computer`, or being attached: an attach issued before this job has its
+    /// turn first, and the engine may not have its result yet.
     fn snapSecrets(self: *HelperDriver, job: *Job, v: EngineView, st: *const core.State, computer: core.ids.ComputerId) SnapError!void {
         var n: usize = 0;
         for (st.attachments.constSlice()) |*a| n += @intFromBool(a.computer == computer);
+        for (st.operations.constSlice()) |*op| n += @intFromBool(attachTo(op, computer) != null);
         const secrets = try self.gpa.alloc(SecretCopy, n);
         job.snap.secrets = secrets;
         var i: usize = 0;
@@ -1257,6 +1307,12 @@ pub const HelperDriver = struct {
             if (a.computer != computer) continue;
             fillSecret(&secrets[i], v, st, a.secret, a.env_var);
             if (secrets[i].missing) _ = self.secrets_missing.fetchAdd(1, .monotonic);
+            i += 1;
+        }
+        for (st.operations.constSlice()) |*op| {
+            const change = attachTo(op, computer) orelse continue;
+            fillSecret(&secrets[i], v, st, change.secret, change.env_var);
+            secrets[i].attaching = true;
             i += 1;
         }
     }
@@ -1272,9 +1328,12 @@ pub const HelperDriver = struct {
     /// What `job` holds up while it runs.
     fn holdsOf(job: *const Job) Holds {
         return switch (job.row.effect) {
-            inline .setup_computer, .start_computer, .stop_computer, .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
+            inline .setup_computer, .start_computer, .stop_computer => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
+            inline .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null }, .disk = @backingInt(e.computer) },
             inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| .{ .locks = .{ @backingInt(e.change.computer), null } },
-            .fork_computer => |*e| .{ .locks = .{ @backingInt(e.source), @backingInt(e.fork) } },
+            // The source's lock is taken only to make the disk of a stopped source (`forkDisk`): a
+            // narrowing or a stop of the source never waits for its fork, which may take minutes.
+            .fork_computer => |*e| .{ .locks = .{ @backingInt(e.fork), null }, .asks = @backingInt(e.source), .disk = @backingInt(e.source) },
             inline .pause_computer, .resume_computer, .answer_ask, .open_port => |*e| .{ .asks = @backingInt(e.computer) },
             .close_port => .{ .asks = job.snap.port_computer },
             // A deletion holds up one holder a turn (`turnOf`). An import takes no lock, asks no helper,
@@ -1307,6 +1366,8 @@ pub const HelperDriver = struct {
     ///   request held above all, never waits for them.
     /// - Of these, a computer has at most half of the workers.
     /// - A doubted computer (`doubted`) has one worker for all of its jobs.
+    /// - One job at a time is at a computer's disk, and none while another job has its lock, which may
+    ///   start or end its helper.
     fn mayTake(self: *const HelperDriver, holds: *const Holds) bool {
         const workers: usize = @min(self.config.workers, workers_max);
         if (holds.locking()) {
@@ -1319,6 +1380,10 @@ pub const HelperDriver = struct {
         for (holds.locks) |one| if (one) |id| {
             if (!self.mayLock(id)) return false;
         };
+        if (holds.disk) |id| {
+            for (&self.serving) |*one| if (one.*) |*h| if (h.disk == id) return false;
+            if (!self.mayLock(id)) return false;
+        }
         const id = holds.asks orelse return true;
         const under_way = self.underWay(id);
         if (self.isDoubted(id)) return under_way.locks + under_way.asks == 0;
@@ -1355,6 +1420,26 @@ pub const HelperDriver = struct {
         // Every computer has a place: one that goes gives its own back.
         const free = std.mem.indexOfScalar(u64, &self.doubted, 0) orelse return;
         self.doubted[free] = id;
+    }
+
+    /// Notes that this driver took `save`.
+    fn noteSave(self: *HelperDriver, save: Save) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const at = for (&self.saves) |*one| {
+            if (one.computer == save.computer) break one;
+        } else for (&self.saves) |*one| {
+            if (one.computer == 0) break one;
+        } else return;
+        at.* = save;
+    }
+
+    /// Whether this driver took `save` itself, and no engine before it.
+    fn tookSave(self: *HelperDriver, save: Save) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (&self.saves) |*one| if (one.computer == save.computer) return one.checkpoint == save.checkpoint;
+        return false;
     }
 
     /// Notes that computer `id`'s helper answered, or is gone.
@@ -1425,6 +1510,14 @@ pub const HelperDriver = struct {
         return d.under_way == 0 and d.taken.count() == job.row.effect.delete_secret.holders.len;
     }
 
+    /// Whether the job `behind` others in `lane` would pass one of them that is of the same computer's
+    /// disk (`Holds.disk`). The caller holds `mutex`.
+    fn passesDisk(lane: *const Lane, behind: usize) bool {
+        const id = lane.jobs[(lane.head + behind) % queue_capacity].holds.disk orelse return false;
+        for (0..behind) |i| if (lane.jobs[(lane.head + i) % queue_capacity].holds.disk == id) return true;
+        return false;
+    }
+
     /// The next turn of `lane`, or null once the driver is let go: for the worker at place `at`, of the
     /// first job in line that it may take or take a part of (`turnOf`).
     fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize, at: ?usize) ?Turn {
@@ -1434,6 +1527,7 @@ pub const HelperDriver = struct {
             if (self.stopping.load(.acquire)) return null;
             if (at) |i| {
                 for (0..lane.len) |behind| {
+                    if (passesDisk(lane, behind)) continue;
                     const turn = self.turnOf(lane.jobs[(lane.head + behind) % queue_capacity]) orelse continue;
                     self.serving[i] = turn.holds;
                     if (turn.holder) |holder| {
@@ -1485,7 +1579,14 @@ pub const HelperDriver = struct {
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
             // With no holder there is nothing to wipe it from.
             .delete_secret => |*e| if (turn.holder) |i| self.wipeHolder(client, @backingInt(e.holders.constSlice()[i]), @backingInt(e.secret)) else .ok,
-            .create_checkpoint => |e| self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint)),
+            .create_checkpoint => |e| {
+                const outcome = try self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint), &job.snap);
+                switch (outcome) {
+                    .ok => self.noteSave(.{ .computer = @backingInt(e.computer), .checkpoint = @backingInt(e.checkpoint) }),
+                    .failed, .gave_up => {},
+                }
+                return forTrigger(e.trigger, outcome);
+            },
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
             .fork_computer => |*e| self.forkComputer(client, job, e),
             .open_link => |*e| self.openLink(e),
@@ -1499,12 +1600,17 @@ pub const HelperDriver = struct {
     /// Waits until the computer answers on SSH, at most `import_ssh_wait_ms`: a copy-in follows
     /// its computer's start, which is done once the helper booted, before sshd inside listens.
     /// Each try is one session that runs nothing; one that fails is tried again a second later.
-    /// Past the bound the import goes on, and its stage says what came of it.
-    fn waitSsh(self: *HelperDriver, g: *const import.SshGuest) Stopping!void {
+    /// Past the bound, or once computer `id` has no helper and so nothing that could answer, the import
+    /// goes on, and its stage says what came of it.
+    fn waitSsh(self: *HelperDriver, id: u64, g: *const import.SshGuest) Stopping!void {
         const started = sys.tryAwakeNs() catch return;
         const bound = @as(u64, self.config.import_ssh_wait_ms) * std.time.ns_per_ms;
         while (true) {
             if (try self.sshAnswers(g)) return;
+            switch (self.life(id)) {
+                .gone => return,
+                .alive, .unknown => {},
+            }
             const now = sys.tryAwakeNs() catch return;
             if (now -| started > bound) return;
             var waited: u32 = 0;
@@ -1555,7 +1661,7 @@ pub const HelperDriver = struct {
             .home = sys.getenv("HOME"),
         } };
         switch (guest) {
-            .ssh => |*g| try self.waitSsh(g),
+            .ssh => |*g| try self.waitSsh(id, g),
             .local, .remote => {},
         }
         const ctx: import.Context = .{
@@ -1629,14 +1735,17 @@ pub const HelperDriver = struct {
         l.policy = policy;
     }
 
-    /// The secrets attached to the computer, as the lease names them.
+    /// The secrets attached to the computer, as the lease names them. One that was being attached is
+    /// attached when the lease of before names it: its attach had its turn, and was not refused. One
+    /// the lease does not name is left to its attach.
     fn leaseSecrets(self: *const HelperDriver, l: *Lease, secrets: []const SecretCopy) error{TooMany}!void {
         _ = self;
-        if (secrets.len > lease_mod.secrets_max) return error.TooMany;
+        const before = l.*;
         l.secrets = @splat(0);
         l.secret_count = 0;
         for (secrets) |*s| {
-            if (l.attaches(s.id)) continue;
+            if (l.attaches(s.id) or (s.attaching and !before.attaches(s.id))) continue;
+            if (l.secret_count == lease_mod.secrets_max) return error.TooMany;
             l.secrets[l.secret_count] = s.id;
             l.secret_count += 1;
         }
@@ -2012,7 +2121,7 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         removeTree(self.gpa, dir, 4) catch return failed;
-        self.forgetStale(id);
+        self.forgetComputer(id);
         const sockets: control.Sockets = .{ .data_dir = self.config.data_dir, .computer = id };
         sockets.remove() catch return failed;
         return .ok;
@@ -2093,9 +2202,9 @@ pub const HelperDriver = struct {
         // The engine holds the helper's lifeline before the start is done: a narrowing relies on
         // it. A helper that gives none is not started.
         if (!try self.waitLifeline(id, gen)) return self.stopOrGiveUp(client, dir, l, effect, pid);
-        // Every secret attached is handed to it before the start is done.
+        // Every secret the lease attaches is handed to it before the start is done.
         for (job.snap.secrets) |*s| {
-            if (s.missing) continue;
+            if (s.missing or !l.attaches(s.id)) continue;
             switch (try self.askSecret(client, id, s, l.policy.epoch)) {
                 .ok => {},
                 .err, .status, .keyed, .absent, .lost => {
@@ -2144,19 +2253,7 @@ pub const HelperDriver = struct {
             .stopped => {},
             .still_running => return .gave_up,
         }
-        if (readLease(dir)) |current| {
-            var l = current;
-            l.run = false;
-            self.writeLeaseCurrent(id, dir, &l) catch return .gave_up;
-        } else |err| switch (err) {
-            error.NotFound, error.Damaged, error.VersionNewer => return .gave_up,
-        }
-        const sink = self.sink orelse return .gave_up;
-        sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
-            // An exit always has its place.
-            error.Full => return .gave_up,
-        };
-        return .ok;
+        return self.restoredStopped(dir, id, gen);
     }
 
     /// Gives up a start (rule 10): the fence is flushed, then the lock read. A free lock fails
@@ -2598,12 +2695,28 @@ pub const HelperDriver = struct {
 
     // --- checkpoints, restores and forks
 
-    fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64) Stopping!Outcome {
+    /// Takes checkpoint `checkpoint_id`; `snap` says which one the restore it is taken for goes back
+    /// to, if it is taken for one. What the computer's folder says cannot be is refused before
+    /// anything is asked of the helper or changed.
+    fn checkpoint(self: *HelperDriver, client: *control.Client, id: u64, checkpoint_id: u64, snap: *const Snapshot) Stopping!Outcome {
+        if (self.heldIn(id)) |*held| {
+            if (snap.restores_to) |target| if (cannotRestore(held, target)) |why| return .{ .failed = why };
+            if (std.mem.indexOfScalar(u64, held.deltaIds(), checkpoint_id) != null) {
+                // Taken before a restart, and asked for again: the same request, the same answer. But
+                // the save of a restore is of the disk the swap puts away, and a computer that ran
+                // may have worked on since, with no engine there.
+                switch (snap.restart) {
+                    .run => return failed,
+                    .none, .pause => {},
+                }
+            } else if (held.delta_count >= storage.chain.deltas_max) return .{ .failed = .checkpoints_full };
+        }
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
         switch (try self.ask(client, id, .{ .checkpoint = .{ .id = checkpoint_id } })) {
             .ok => return .ok,
-            .err, .status, .keyed => return failed,
+            .err => |code| return self.helperFailed(id, code),
+            .status, .keyed => return failed,
             .absent, .lost => switch (self.life(id)) {
                 .gone => {},
                 .alive, .unknown => return .gave_up,
@@ -2613,6 +2726,50 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         return self.takeStopped(dir, checkpoint_id);
+    }
+
+    /// Why the helper of computer `id` did not make the checkpoint or the fork asked of it. It says
+    /// only that it could not: on a volume without the room a checkpoint sets aside first, that is why.
+    fn helperFailed(self: *const HelperDriver, id: u64, code: control.ErrCode) Outcome {
+        switch (code) {
+            .failed => {},
+            .bad_command, .frame_too_long, .refused => return failed,
+        }
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return failed;
+        const free = self.config.free_bytes(dir) orelse return failed;
+        return if (free < storage.delta.reserve_blocks * storage.image.block_size) .{ .failed = .disk_too_small } else failed;
+    }
+
+    /// The checkpoints and put-away disks the folder of computer `id` holds, read as they are, also
+    /// under a helper that runs: it adds to them and takes none away. Null when they do not read;
+    /// what then opens the disk says why.
+    fn heldIn(self: *const HelperDriver, id: u64) ?storage.chain.Chain {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return null;
+        var posix = storage.io.PosixStorageIo.init(dir) catch return null;
+        defer posix.deinit();
+        return storage.chain.Chain.load(posix.storage()) catch null;
+    }
+
+    /// Why a computer that holds `held` cannot go back to checkpoint `target`, or null when it can.
+    fn cannotRestore(held: *const storage.chain.Chain, target: u64) ?core.effects.DriverFailure {
+        if (std.mem.indexOfScalar(u64, held.deltaIds(), target) == null) return .unknown_checkpoint;
+        // The disk the restore replaces is put away beside the others.
+        if (held.base_count >= storage.chain.bases_max) return .checkpoints_full;
+        return null;
+    }
+
+    /// What a checkpoint taken for `trigger` that ended as `outcome` answers. The one before a drop
+    /// says only that it cannot be taken, whatever the cause: the drop goes on without it.
+    fn forTrigger(trigger: api.CheckpointTrigger, outcome: Outcome) Outcome {
+        return switch (outcome) {
+            .failed => switch (trigger) {
+                .before_drop => .{ .failed = .cannot_save },
+                .asked, .scheduled, .before_restore => outcome,
+            },
+            .ok, .gave_up => outcome,
+        };
     }
 
     fn takeStopped(self: *HelperDriver, dir: [:0]const u8, checkpoint_id: u64) Outcome {
@@ -2636,13 +2793,48 @@ pub const HelperDriver = struct {
         const m = self.lockComputer(id);
         defer self.unlockComputer(m);
         const ended = self.helperOf(id, job);
+        // One that cannot be is refused with the computer left as it is, unless this effect began
+        // its swap before a restart. So is one whose save an engine before this one took of a
+        // computer that ran: it may have worked on since, and that work is in no checkpoint. From the
+        // swap's beginning on, and in a computer that did not run, nothing writes.
+        if (!self.beganSwap(id, @backingInt(job.row.id), @backingInt(e.save))) {
+            if (self.heldIn(id)) |*held| if (cannotRestore(held, @backingInt(e.checkpoint))) |why| return .{ .failed = why };
+            switch (job.snap.restart) {
+                .run => if (!self.tookSave(.{ .computer = id, .checkpoint = @backingInt(e.save) })) return failed,
+                .none, .pause => {},
+            }
+        }
         const outcome = try self.restoreLocked(client, job, e);
-        // Its helper was stopped first, whatever failed after.
+        // Its helper was stopped first, whatever failed after: its disk did not change.
         switch (outcome) {
             .failed => self.sayStopped(id, ended),
             .ok, .gave_up => {},
         }
         return outcome;
+    }
+
+    /// Whether computer `id`, which is being restored, is still under the helper it had before, or was
+    /// as that helper went: its swap has not begun.
+    fn keepsHelper(self: *const HelperDriver, st: *const core.State, id: core.ids.ComputerId) bool {
+        for (st.operations.constSlice()) |*o| switch (o.work) {
+            .restore => |w| if (w.computer == id) return switch (w.before) {
+                .running, .paused => !w.save.taken or !self.beganSwap(@backingInt(id), @backingInt(o.effect), @backingInt(w.save.checkpoint)),
+                .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => false,
+            },
+            .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
+            .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+        };
+        return false;
+    }
+
+    /// Whether the restore `effect`, whose save is `save`, began to swap the disk of computer `id`,
+    /// as its lease or the mark beside it says.
+    fn beganSwap(self: *const HelperDriver, id: u64, effect: u64, save: u64) bool {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return false;
+        if (readRestoreMark(dir)) |mark| if (mark.effect == effect and mark.save == save) return true;
+        const l = readLease(dir) catch return false;
+        return l.disk == effect;
     }
 
     fn restoreLocked(self: *HelperDriver, client: *control.Client, job: *Job, e: core.effects.RestoreCheckpoint) Stopping!Outcome {
@@ -2653,20 +2845,13 @@ pub const HelperDriver = struct {
         }
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
-        var l = readLease(dir) catch return failed;
         const effect: u64 = @backingInt(job.row.id);
         const save: u64 = @backingInt(e.save);
         // The swap is this effect's own: once the lease holds it, it ran. Between the swap and
         // the lease, the marker says whose swap it is, so that a restart does not run it again.
-        if (l.disk != effect) {
-            const mine = if (readRestoreMark(dir)) |mark| mark.effect == effect and mark.save == save else false;
-            if (!mine) markRestore(dir, effect, save) catch return failed;
-            const swapped = self.swap(dir, @backingInt(e.checkpoint), save, mine);
-            switch (swapped) {
-                .ok => {},
-                .failed, .gave_up => return swapped,
-            }
-        }
+        const mine = if (readRestoreMark(dir)) |mark| mark.effect == effect and mark.save == save else false;
+        var l = readLease(dir) catch return if (mine) self.restoredUnsure(job, id, e.helper_gen) else failed;
+        const ran = l.disk == effect;
         l.disk = effect;
         l.effect = @max(l.effect, effect);
         l.generation = e.helper_gen;
@@ -2675,49 +2860,116 @@ pub const HelperDriver = struct {
             .none => false,
             .run, .pause => true,
         };
-        self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch return failed;
-        self.leaseSecrets(&l, job.snap.secrets) catch return failed;
+        // What the lease cannot hold is met before the disk is changed.
+        const fits = fits: {
+            self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch break :fits false;
+            self.leaseSecrets(&l, job.snap.secrets) catch break :fits false;
+            break :fits true;
+        };
+        if (!fits) return if (ran or mine) self.restoredUnsure(job, id, e.helper_gen) else failed;
+        if (!ran) {
+            if (!mine) markRestore(dir, effect, save) catch return failed;
+            switch (self.swap(dir, @backingInt(e.checkpoint), save, mine)) {
+                .ran => {},
+                .refused => |why| return why,
+                .unsure => return self.restoredUnsure(job, id, e.helper_gen),
+            }
+        }
+        // The disk is the checkpoint's: from here on nothing answers `failed`, which would say that
+        // the computer is where it was.
+        forgetHostKey(dir);
         self.unmarkAttached(id, job.snap.secrets);
-        self.writeLeaseCurrent(id, dir, &l) catch return failed;
+        self.writeLeaseCurrent(id, dir, &l) catch return self.restoredUnsure(job, id, e.helper_gen);
         var mark_buf: sys.PathBuf = undefined;
-        const mark = sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name }) catch return failed;
-        sys.unlink(mark) catch return failed;
-        return switch (job.snap.restart) {
-            .none => .ok,
-            .run, .pause => self.bootAndHand(client, job, dir, &l, effect, job.snap.restart),
+        if (sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name })) |mark| {
+            // The lease says whose swap it is now. One that stays is of an effect that ended.
+            sys.unlink(mark) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        } else |err| switch (err) {
+            error.NameTooLong => {},
+        }
+        switch (job.snap.restart) {
+            .none => return .ok,
+            .run, .pause => {},
+        }
+        return switch (try self.bootAndHand(client, job, dir, &l, effect, job.snap.restart)) {
+            .ok => .ok,
+            .failed => self.restoredStopped(dir, id, e.helper_gen),
+            // Its helper was killed: once its lock is free, it is gone.
+            .gave_up => if (try self.waitGone(id, self.config.cmd_timeout_ms)) self.restoredStopped(dir, id, e.helper_gen) else .gave_up,
         };
     }
 
-    /// Swaps the disk for checkpoint `target`. `mine`: this effect marked the swap before a
-    /// restart, so a swap of `save` that committed, finished now or before, is its own.
-    fn swap(self: *HelperDriver, dir: [:0]const u8, target: u64, save: u64, mine: bool) Outcome {
-        var posix = storage.io.PosixStorageIo.init(dir) catch return failed;
-        defer posix.deinit();
-        const s = posix.storage();
-        const recovered = storage.restore.recover(s) catch |err| return storageFailure(err);
-        if (mine) {
-            if (recovered) |r| if (r == save) return .ok;
-            if (storage.restore.finished(s, save) catch |err| return storageFailure(err)) return .ok;
+    /// Ends a restore whose swap ran and whose new helper, of generation `gen`, is gone: its lease
+    /// lets that one run no more, and its exit reaches the sink before the restore's result, so
+    /// that the core lands the computer stopped, at the checkpoint.
+    fn restoredStopped(self: *HelperDriver, dir: [:0]const u8, id: u64, gen: u32) Outcome {
+        if (readLease(dir)) |current| {
+            var l = current;
+            l.run = false;
+            self.writeLeaseCurrent(id, dir, &l) catch return .gave_up;
+        } else |err| switch (err) {
+            error.NotFound, error.Damaged, error.VersionNewer => return .gave_up,
         }
-        const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
-        if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .failed = .unknown_checkpoint };
-        var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
-        defer store.deinit();
-        storage.restore.run(&store, target, save) catch |err| switch (err) {
-            error.Unfinished => storage.restore.finish(&store) catch |e| return storageFailure(e),
-            else => return storageFailure(err),
+        const sink = self.sink orelse return .gave_up;
+        sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
+            // An exit always has its place.
+            error.Full => return .gave_up,
         };
         return .ok;
+    }
+
+    /// Ends a restore whose swap ran or may have, and whose computer cannot be started: whether it
+    /// went back is not known to the core. No helper runs, and one that ran before has its
+    /// successor's exit said, so that the computer is shown stopped.
+    fn restoredUnsure(self: *HelperDriver, job: *const Job, id: u64, gen: u32) Outcome {
+        switch (job.snap.restart) {
+            .none => {},
+            .run, .pause => self.sayStopped(id, .{ gen, null }),
+        }
+        return .gave_up;
+    }
+
+    const Swapped = union(enum) {
+        ran,
+        /// Nothing changed: the disk is the one that was saved.
+        refused: Outcome,
+        /// It committed, or may have, and was not seen to end.
+        unsure,
+    };
+
+    /// Swaps the disk for checkpoint `target`. `mine`: this effect marked the swap before a
+    /// restart, so a swap of `save` that committed, finished now or before, is its own.
+    fn swap(self: *HelperDriver, dir: [:0]const u8, target: u64, save: u64, mine: bool) Swapped {
+        // What a swap marked before a restart came to is not known until its folder is read.
+        const unread: Swapped = if (mine) .unsure else .{ .refused = failed };
+        var posix = storage.io.PosixStorageIo.init(dir) catch return unread;
+        defer posix.deinit();
+        const s = posix.storage();
+        const recovered = storage.restore.recover(s) catch |err| return if (mine) .unsure else .{ .refused = storageFailure(err) };
+        if (mine) {
+            if (recovered) |r| if (r == save) return .ran;
+            if (storage.restore.finished(s, save) catch return .unsure) return .ran;
+        }
+        const chain = storage.chain.Chain.load(s) catch |err| return .{ .refused = storageFailure(err) };
+        if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .refused = .{ .failed = .unknown_checkpoint } };
+        var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return .{ .refused = storageFailure(err) };
+        defer store.deinit();
+        return switch (storage.restore.swap(&store, target, save) catch |err| return .{ .refused = storageFailure(err) }) {
+            .ran => .ran,
+            .unsure => .unsure,
+        };
     }
 
     fn forkComputer(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.ForkComputer) Stopping!Outcome {
         const source: u64 = @backingInt(e.source);
         const fork: u64 = @backingInt(e.fork);
-        // Locked in the order of their ids, so that two forks never wait for each other.
-        const a = self.lockComputer(@min(source, fork));
-        defer self.unlockComputer(a);
-        const b = if (source == fork) null else self.lockComputer(@max(source, fork));
-        defer if (b) |l| self.unlockComputer(l);
+        // The source's lock, when it is taken, is taken after: a fork is always newer than its source,
+        // so no two forks wait for each other.
+        if (source >= fork) return failed;
+        const m = self.lockComputer(fork);
+        defer self.unlockComputer(m);
         const outcome = try self.forkLocked(client, job, e);
         switch (outcome) {
             .failed, .gave_up => self.removeUnmade(fork, @backingInt(job.row.id)),
@@ -2738,20 +2990,11 @@ pub const HelperDriver = struct {
         var disk_buf: sys.PathBuf = undefined;
         const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         if (!exists(disk)) {
-            // A running or paused source's store is its helper's: the helper makes the fork's
-            // disk in the fork's folder. A stopped source's is made here.
-            const by_helper: ?Outcome = switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
-                .ok => null,
-                .err, .status, .keyed => failed,
-                .absent, .lost => switch (self.life(source)) {
-                    .gone => self.forkStopped(src, dst, @backingInt(e.checkpoint), fork),
-                    .alive, .unknown => Outcome.gave_up,
-                },
-            };
-            if (by_helper) |made| switch (made) {
+            const made = try self.forkDisk(client, src, dst, e);
+            switch (made) {
                 .ok => {},
                 .failed, .gave_up => return made,
-            };
+            }
         }
         recipes.machine.copy(&sys.real, src, dst) catch return failed;
         self.provideSsh(dst, src, null) catch return failed;
@@ -2764,6 +3007,45 @@ pub const HelperDriver = struct {
             error.Damaged, error.VersionNewer => return failed,
         }
         return .ok;
+    }
+
+    /// Makes the disk of fork `e` in its folder `dst`. The store of a source that runs or is paused is its
+    /// helper's, which makes the disk. That of a stopped one is opened here, with the source's lock, so
+    /// that no helper starts on it meanwhile. A stop may end the helper in the middle of the fork, and a
+    /// start come before the lock is taken: then the other way is taken.
+    fn forkDisk(self: *HelperDriver, client: *control.Client, src: [:0]const u8, dst: [:0]const u8, e: *const core.effects.ForkComputer) Stopping!Outcome {
+        const source: u64 = @backingInt(e.source);
+        const fork: u64 = @backingInt(e.fork);
+        for (0..fork_tries) |_| {
+            switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
+                .ok => return .ok,
+                .err => |code| return self.helperFailed(source, code),
+                .status, .keyed => return failed,
+                .absent, .lost => {},
+            }
+            // A helper that ends answers nobody, and holds its computer's lock a moment longer.
+            if (!try self.waitGone(source, self.config.cmd_timeout_ms)) return .gave_up;
+            self.locksToo(fork, source);
+            defer self.locksToo(fork, null);
+            const m = self.lockComputer(source);
+            defer self.unlockComputer(m);
+            switch (self.life(source)) {
+                .gone => return self.forkStopped(src, dst, @backingInt(e.checkpoint), fork),
+                .alive, .unknown => {},
+            }
+        }
+        return .gave_up;
+    }
+
+    /// Notes that the worker making `fork` takes the lock of `source` too, or with null that it let it go:
+    /// no other worker is sent to wait for it.
+    fn locksToo(self: *HelperDriver, fork: u64, source: ?u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (&self.serving) |*one| if (one.*) |*h| if (h.disk != null and h.locks[0] == fork) {
+            h.locks[1] = source;
+        };
+        self.lookAgain();
     }
 
     /// Makes the fork's disk from a checkpoint of a stopped source, scrubbed of login tokens, and
@@ -3313,7 +3595,7 @@ pub const HelperDriver = struct {
                 var w: std.Io.Writer = .fixed(&text_buf);
                 var log_buf: sys.PathBuf = undefined;
                 const log = sys.pathZ(&log_buf, "{s}/helper.log", .{dir}) catch return error.LaunchFailed;
-                launchd.plist(&w, .{ .computer = id, .argv = argv.slices(), .log_path = log }) catch return error.LaunchFailed;
+                launchd.plist(&w, .{ .folder = self.folderTag() orelse return error.LaunchFailed, .computer = id, .argv = argv.slices(), .log_path = log }) catch return error.LaunchFailed;
                 sys.writeFileAtomic(dir, "helper.plist", w.buffered()) catch return error.LaunchFailed;
                 var plist_buf: sys.PathBuf = undefined;
                 const plist = sys.pathZ(&plist_buf, "{s}/helper.plist", .{dir}) catch return error.LaunchFailed;
@@ -3330,7 +3612,7 @@ pub const HelperDriver = struct {
                 _ = self.systemctl(.stop, id);
                 var buf: [96]u8 = undefined;
                 var args: [systemd.run_args][]const u8 = undefined;
-                const scope = systemd.runArgv(id, &buf, &args) catch return error.LaunchFailed;
+                const scope = systemd.runArgv(self.folderTag() orelse return error.LaunchFailed, id, &buf, &args) catch return error.LaunchFailed;
                 var scoped: Argv = .{};
                 scoped.add(self.config.systemd_run_path) catch return error.LaunchFailed;
                 for (scope[1..]) |a| scoped.add(a) catch return error.LaunchFailed;
@@ -3395,11 +3677,19 @@ pub const HelperDriver = struct {
         }
     }
 
+    /// What the names of this engine's scopes and jobs tell its data folder by from any other of the
+    /// machine: the folder itself, whatever path leads to it. Null when it cannot be read.
+    pub fn folderTag(self: *const HelperDriver) ?u64 {
+        var buf: sys.PathBuf = undefined;
+        const info = sys.stat(sys.pathZ(&buf, "{s}", .{self.config.data_dir}) catch return null) catch return null;
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&[2]u64{ info.dev, info.ino }));
+    }
+
     /// Runs `systemctl` for computer `id`'s scope: its exit code, or null when it did not run.
     fn systemctl(self: *HelperDriver, cmd: systemd.Command, id: u64) ?u8 {
         var unit_buf: [systemd.unit_len]u8 = undefined;
         var args: [5][]const u8 = undefined;
-        const list = systemd.argvOf(cmd, id, &unit_buf, &args);
+        const list = systemd.argvOf(cmd, self.folderTag() orelse return null, id, &unit_buf, &args);
         var argv: Argv = .{};
         argv.add(self.config.systemctl_path) catch return null;
         for (list[1..]) |a| argv.add(a) catch return null;
@@ -3412,7 +3702,7 @@ pub const HelperDriver = struct {
     fn launchctl(self: *HelperDriver, cmd: launchd.Command, id: u64, plist: []const u8) ?u8 {
         var buf: [256]u8 = undefined;
         var args: [5][]const u8 = undefined;
-        const list = launchd.argvOf(cmd, sys.geteuid(), id, plist, &buf, &args) catch return null;
+        const list = launchd.argvOf(cmd, sys.geteuid(), self.folderTag() orelse return null, id, plist, &buf, &args) catch return null;
         var argv: Argv = .{};
         argv.add(self.config.launchctl_path) catch return null;
         for (list[1..]) |a| argv.add(a) catch return null;
@@ -3431,7 +3721,9 @@ pub const HelperDriver = struct {
 
     /// Kills a helper wanted gone: the child this driver spawned, one an earlier engine spawned as
     /// the process `held` that the monitor's connection reached, or the launchd job by its label or
-    /// the scope by its unit, never a pid that may have been given to another process since.
+    /// the scope by its unit, never a pid that may have been given to another process since. An older
+    /// engine gave its jobs and scopes names that say nothing of the data folder: a helper of one is
+    /// killed as the process it is, and none is asked for by such a name, which may be another folder's.
     fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t, held: ?*const peer.Peer) void {
         switch (self.config.launch_mode) {
             .direct => if (pid) |p| {
@@ -3439,8 +3731,14 @@ pub const HelperDriver = struct {
                     error.KillFailed => {},
                 };
             } else self.killListening(id, held),
-            .launchd => _ = self.launchctl(.kill, id, ""),
-            .systemd_scope => _ = self.systemctl(.kill, id),
+            .launchd => {
+                _ = self.launchctl(.kill, id, "");
+                self.killListening(id, held);
+            },
+            .systemd_scope => {
+                _ = self.systemctl(.kill, id);
+                self.killListening(id, held);
+            },
         }
     }
 
@@ -3904,7 +4202,7 @@ pub const HelperDriver = struct {
         {
             self.stale_mutex.lock();
             defer self.stale_mutex.unlock();
-            for (&self.stale) |*st| if (st.used) {
+            for (&self.stale) |*st| if (st.used and !st.waits) {
                 ids[n] = st.computer;
                 n += 1;
             };
@@ -4165,6 +4463,22 @@ fn importSummary(s: import.Summary) api.ImportSummary {
 /// holds the effect.
 pub const restore_mark_name = "restore.effect";
 
+/// Lets go of the SSH host key pinned for the computer in `dir`, stopped, whose disk went back, when
+/// it makes its keys itself at its first boot (`fork.token`): a disk from before that boot makes
+/// others, and the pin would have every session and import refused. The helper pins the key the
+/// computer has now at its next session, over its own way in, as it did the first time. The keys of
+/// the base disk are on every disk of a computer that has them, and stay pinned.
+fn forgetHostKey(dir: [:0]const u8) void {
+    var buf: sys.PathBuf = undefined;
+    const token = sys.pathZ(&buf, "{s}/{s}", .{ dir, recipes.builder.fork_token_file }) catch return;
+    if (!exists(token)) return;
+    const pins = sys.pathZ(&buf, "{s}/ssh/known_hosts", .{dir}) catch return;
+    sys.unlink(pins) catch |err| switch (err) {
+        // The sessions are refused until it is removed; the disk went back all the same.
+        error.WriteFailed => {},
+    };
+}
+
 pub const RestoreMark = struct { effect: u64, save: u64 };
 
 /// Writes the mark of restore `effect`, with save `save`, durably, before its swap.
@@ -4233,6 +4547,13 @@ fn phaseBooted(p: control.Phase) bool {
     };
 }
 
+fn freeBytes(dir: [:0]const u8) ?u64 {
+    const s = io.xfs_store.status(dir) catch |err| switch (err) {
+        error.NotFound, error.Unavailable => return null,
+    };
+    return s.free_bytes;
+}
+
 fn storageFailure(err: anyerror) Outcome {
     return switch (err) {
         error.NoSpace => .{ .failed = .disk_too_small },
@@ -4255,13 +4576,39 @@ fn leaseMode(mode: api.NetworkMode) lease_mod.Mode {
 /// Whether `secret` is attached to `computer` in `st`, or being attached to it.
 fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, secret: core.ids.SecretId) bool {
     for (st.attachments.constSlice()) |*a| if (a.computer == computer and a.secret == secret) return true;
+    for (st.operations.constSlice()) |*op| if (attachTo(op, computer)) |change| if (change.secret == secret) return true;
+    return false;
+}
+
+/// Whether narrowing `epoch` of `computer`'s policy is under way: it is asked until it holds.
+fn narrowingAsked(st: *const core.State, computer: core.ids.ComputerId, epoch: u64) bool {
+    for (st.operations.constSlice()) |*op| {
+        const p = op.work.policyInfo() orelse continue;
+        if (p.narrowing and !p.is_secret and p.computer == computer and p.epoch == epoch) return true;
+    }
+    return false;
+}
+
+/// Whether `secret` is being detached from `computer`, or deleted there, which is asked until it holds.
+fn leaving(st: *const core.State, computer: core.ids.ComputerId, secret: core.ids.SecretId) bool {
     for (st.operations.constSlice()) |*op| switch (op.work) {
-        .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
+        .detach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
+        .delete_secret => |*w| if (w.secret == secret and std.mem.indexOfScalar(core.ids.ComputerId, w.holders.constSlice(), computer) != null) return true,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
-        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => {},
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
         .grant_service, .revoke_service => {},
     };
     return false;
+}
+
+/// The attach to `computer` that `op` carries out, or null when it is none.
+fn attachTo(op: *const core.Operation, computer: core.ids.ComputerId) ?*const api.Attach {
+    return switch (op.work) {
+        .attach_secret => |*w| if (w.change.computer == computer) &w.change else null,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => null,
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => null,
+        .grant_service, .revoke_service => null,
+    };
 }
 
 fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.ComputerRow {
@@ -4419,6 +4766,16 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => .none,
     };
     return .none;
+}
+
+/// The checkpoint the restore `op` goes back to, or null when `op` is none.
+fn targetOf(st: *const core.State, op: core.ids.OperationId) ?u64 {
+    for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
+        .restore => |w| @backingInt(w.checkpoint),
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => null,
+    };
+    return null;
 }
 
 /// The link a sign-in's callback port is bound for.

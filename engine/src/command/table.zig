@@ -577,7 +577,7 @@ pub const specs = [_]Spec{
             on("allow", "Allows each of the secret's hosts a limited computer does not allow yet, before the secret is attached, or right after when another change of secrets is under way."),
         },
         .shape = .accepted,
-        .refusals = &.{ .unknown_secret, .unknown_computer, .invalid_input },
+        .refusals = &.{ .unknown_secret, .unknown_computer, .invalid_input, .table_full },
     },
     .{
         .action = .secrets_detach,
@@ -602,7 +602,7 @@ pub const specs = [_]Spec{
         .about = "Takes a checkpoint of a computer's disk.",
         .params = &.{ computer, .{ .name = "label", .value = .{ .text = api.Label.capacity }, .flag = true, .required = false, .rule = .label, .about = "A few words that say what the checkpoint is for, in printable ASCII." } },
         .shape = .accepted,
-        .refusals = &.{ .unknown_computer, .disk_too_small },
+        .refusals = &.{ .unknown_computer, .table_full, .disk_too_small },
     },
     .{ .action = .checkpoints_list, .kind = "read", .about = "Lists a computer's checkpoints, oldest first.", .params = &.{computer}, .shape = .rows, .refusals = &.{.unknown_computer}, .empty = "No checkpoint." },
     .{
@@ -611,7 +611,7 @@ pub const specs = [_]Spec{
         .about = "Puts a computer's disk back to a checkpoint.",
         .params = &.{ computer, arg("checkpoint", .{ .id = .checkpoint }, "The checkpoint's id.") },
         .shape = .accepted,
-        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .operation_under_way },
+        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .operation_under_way, .table_full },
     },
     .{
         .action = .checkpoints_fork,

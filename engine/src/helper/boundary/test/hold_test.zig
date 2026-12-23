@@ -1546,6 +1546,87 @@ test "a request that asks its server for another method or path is another finge
     try testing.expect(seen.overridden.method and !seen.overridden.path);
 }
 
+/// Whether the helper of v0.1.0-preview.1 reads `words`, what follows the version in a late yes's
+/// line: it starts on no log with a line it does not. The first word may be any; then come a host, a
+/// method and a path, each in hex, or `-` for the path; then a service's port and tools alone.
+fn previewReads(words: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, words, ' ');
+    _ = it.next() orelse return true;
+    for (0..3) |i| {
+        const field = it.next() orelse return false;
+        if (i == 2 and std.mem.eql(u8, field, "-")) continue;
+        if (field[0] != 'x' or field.len % 2 == 0) return false;
+        for (field[1..]) |ch| if (!std.ascii.isHex(ch)) return false;
+    }
+    while (it.next()) |word| switch (word[0]) {
+        'S' => _ = std.fmt.parseInt(u16, word[1..], 10) catch return false,
+        'T' => {},
+        else => return false,
+    };
+    return true;
+}
+
+test "the helper of v0.1.0-preview.1 starts on every late yes this one writes, with an override or without" {
+    for ([_]@import("../rules.zig").Overridden{ .{}, .{ .method = true }, .{ .path = true }, .{ .method = true, .path = true } }) |asked| {
+        var dir: TmpDir = .{};
+        try dir.make("late-preview");
+        defer dir.remove();
+        var b = Fingerprint.Begun.of("x.com", 443, "POST", "/users/42");
+        if (asked.method) b.override(.method, "DELETE");
+        if (asked.path) b.override(.path, "/admin");
+        const fp = b.finish(hold.bodyHash("{}"));
+        var seen: OverrideSeen = .{};
+        {
+            var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+            defer t.deinit();
+            var w: Waiter = .{ .fp = fp };
+            _ = try t.admit(&w, .hold);
+            _ = t.wait(&w, 0, {}, never, 1); // The program gives up; your yes comes after.
+            _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        }
+        var buf: [4096]u8 = undefined;
+        const text = try logText(&dir, &buf);
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        var lates: usize = 0;
+        while (lines.next()) |line| {
+            if (line[0] != 'L') continue;
+            lates += 1;
+            // `L`, the key, the line's number and the version come first.
+            var it = std.mem.tokenizeScalar(u8, line, ' ');
+            for (0..4) |_| _ = it.next();
+            testing.expect(previewReads(it.rest())) catch |err| {
+                std.debug.print("not read by v0.1.0-preview.1: {s}\n", .{line});
+                return err;
+            };
+        }
+        try testing.expectEqual(@as(usize, 1), lates);
+        // This one reads the override back.
+        seen = .{};
+        var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+        defer t.deinit();
+        t.applyVersion(2);
+        try testing.expect(seen.asked > 0);
+        try testing.expectEqual(asked, seen.overridden);
+    }
+}
+
+test "a late yes an earlier build of this version wrote, its override a word of its own, is read with it" {
+    var dir: TmpDir = .{};
+    try dir.make("late-word");
+    defer dir.remove();
+    var b = Fingerprint.Begun.of("x.com", 443, "POST", "/u");
+    b.override(.method, "DELETE");
+    const fp = b.finish(hold.bodyHash(""));
+    var buf: [512]u8 = undefined;
+    try writeLog(&dir, try std.fmt.bufPrint(&buf, "L {x} 1 +1 R x{x} x{x} x{x} Om\n", .{ fp.key, "x.com", "POST", "/u" }));
+    var seen: OverrideSeen = .{};
+    var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expect(t.findLate(fp.key, 1) != null);
+    t.applyVersion(2);
+    try testing.expect(seen.overridden.method and !seen.overridden.path);
+}
+
 test "Table.initInPlace owns log_dir across caller buffer overwrite and breaks same-ms ties by sequence" {
     var dir: TmpDir = .{};
     try dir.make("owned-dir");
@@ -1592,6 +1673,18 @@ fn logSize(dir: *const TmpDir) !usize {
     if (fd < 0) return error.OpenFailed;
     defer _ = std.c.close(fd);
     return @intCast(std.c.lseek(fd, 0, std.c.SEEK.END));
+}
+
+/// The answers log in `dir`, in `buf`.
+fn logText(dir: *const TmpDir, buf: []u8) ![]const u8 {
+    var p: [300]u8 = undefined;
+    const path = try std.mem.printSentinel(&p, "{s}/{s}", .{ dir.path, hold.log_name }, 0);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const n = std.c.read(fd, buf.ptr, buf.len);
+    if (n < 0) return error.ReadFailed;
+    return buf[0..@intCast(n)];
 }
 
 fn numbered(i: usize) Fingerprint {

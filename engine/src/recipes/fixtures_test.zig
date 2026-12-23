@@ -29,6 +29,28 @@ pub const nar_b = "sha256-" ++ repeat("B", 43) ++ "=";
 pub const commit_a: nix.NixpkgsCommit = nix.NixpkgsCommit.init(rev_a, nar_a).?;
 pub const commit_b: nix.NixpkgsCommit = nix.NixpkgsCommit.init(rev_b, nar_b).?;
 
+/// A recipe, and the lock that v0.1.0-preview.1 made of it, byte for byte.
+pub const older_recipe = "system = \"ubuntu-26.04\"\n\n[packages]\nripgrep = \"latest\"\n";
+pub const older_lock =
+    \\{
+    \\  "lock_version": 1,
+    \\  "system": "ubuntu-26.04",
+    \\  "nix_version": "2.31.3",
+    \\  "nixpkgs_rev": "b6018f87da91d19d0ab4cf979885689b469cdd41",
+    \\  "packages": [
+    \\    {
+    \\      "name": "ripgrep",
+    \\      "version": "latest",
+    \\      "attr": "ripgrep"
+    \\    }
+    \\  ],
+    \\  "agents": [],
+    \\  "recipe_sha256": "c92ce714a4976fd92c1698061bd769b9eb857fae0808ef5b79edbb18d55f7df1",
+    \\  "content_hash": "0c6088cab7311109a14a4948aa6a52c4ef639ee9a15389b8edf33a38bd1234be"
+    \\}
+    \\
+;
+
 /// A recipe exercising every supported path: free nixpkgs (latest + pinned), unfree nixpkgs,
 /// direct GitHub release, computer bounds, allowed hosts and required secrets.
 pub const full =
