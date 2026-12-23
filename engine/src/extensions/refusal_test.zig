@@ -168,6 +168,13 @@ test "a map or a panel beside a manifest that is refused is named, with its line
     try e.expect(bytes, "p.json: a name is written twice in one object.");
     try e.put("p.json", "{\"id\":\"p\",\"title\":\"P\",\"where\":\"moon\",\"widgets\":[]}");
     try e.expect(bytes, "p.json: \"where\" has to be \"traffic\", \"computer\" or \"overview\".");
+    // A text that reads as another one than it is, in the title and in a label.
+    for ([_][]const u8{ "\"P\"", "\"Calls\"" }) |shown| {
+        const turned = try std.mem.replaceOwned(u8, gpa, good_panel, shown, "\"a\\u202eb\"");
+        defer gpa.free(turned);
+        try e.put("p.json", turned);
+        try e.expect(bytes, "p.json: a title, a label or a value is empty, is longer than 64 bytes, or holds a character that can't be seen.");
+    }
     try e.put("p.json", comptime blanks(panels.spec.spec_max + 1));
     try e.expect(bytes, "p.json: the panel is larger than the 64 KiB one may hold.");
     try e.put("p.json", good_panel);
