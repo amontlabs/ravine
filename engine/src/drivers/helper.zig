@@ -518,6 +518,8 @@ const Job = struct {
 const Deletion = struct {
     /// The holders a worker took, by their places in the effect's list.
     taken: std.StaticBitSet(core.limits.computers) = .empty,
+    /// Those whose network is kept ended until the secret is out of them (`Holds.owed`).
+    owed: std.StaticBitSet(core.limits.computers) = .empty,
     /// The workers at one now.
     under_way: usize = 0,
     /// The worst outcome so far; null once one ended without any, the driver being let go.
@@ -545,6 +547,10 @@ const Holds = struct {
     /// What it asks may take minutes: it counts among the jobs one worker is kept free of, as one that
     /// takes a lock does.
     long: bool = false,
+    /// The network of the computer it narrows is kept ended until it is carried out (`Stale.waits`), so it
+    /// may take the worker the others leave free. A mark waits for what was under way as the engine
+    /// started, and for nothing asked since.
+    owed: bool = false,
     /// The computer whose disk it reads whole or changes. One such job of a computer is out at a time, and
     /// they go in the order they were asked: a drop never takes the disk from under a fork.
     disk: ?u64 = null,
@@ -779,7 +785,8 @@ pub const HelperDriver = struct {
     ssh_names_seq: u64 = 0,
     /// The thread that writes the entries once the engine gave its view.
     ssh_writer: ?std.Thread = null,
-    /// The computers whose entry is set aside (`writeSsh`), as the entries were last written. Its
+    /// The computers whose entry is set aside (`writeSsh`): known before the entries are written, so
+    /// that `ssh <name>` is not said to reach one whose name is the user's, also when they cannot be. Its
     /// lock is held for no input or output: a list of computers asks for each of them.
     ssh_aside_mutex: sys.Mutex = .{},
     ssh_aside: api.List(u64, core.limits.computers) = .{},
@@ -1254,6 +1261,7 @@ pub const HelperDriver = struct {
             error.OutOfMemory, error.NoView => return self.notIssued(sink, row),
         };
         job.holds = holdsOf(job);
+        self.noteOwed(job);
         self.mutex.lock();
         // Only the engine's thread issues: nothing made the effect busy since the look above.
         const lane = if (is_import) &self.imports else &self.queue;
@@ -1278,6 +1286,25 @@ pub const HelperDriver = struct {
         lane.push(job);
         _ = c.pthread_cond_signal(&lane.cond);
         self.mutex.unlock();
+    }
+
+    /// Notes in `job` which computers wait for it with their network ended (`Holds.owed`).
+    fn noteOwed(self: *HelperDriver, job: *Job) void {
+        self.stale_mutex.lock();
+        defer self.stale_mutex.unlock();
+        switch (job.row.effect) {
+            .delete_secret => |*e| for (e.holders.constSlice(), 0..) |holder, i| {
+                if (self.isAwaited(@backingInt(holder))) job.deletion.owed.set(i);
+            },
+            else => |*effect| if (narrowingOf(effect)) |n| {
+                job.holds.owed = self.isAwaited(n.computer);
+            },
+        }
+    }
+
+    /// Whether the mark of computer `id` waits for a change under way. The caller holds `stale_mutex`.
+    fn isAwaited(self: *HelperDriver, id: u64) bool {
+        return if (self.staleOf(id)) |st| st.waits else false;
     }
 
     /// Marks computer `n.computer` stale (`Stale`) until its lease holds narrowing `n`, and cuts
@@ -1618,7 +1645,7 @@ pub const HelperDriver = struct {
         if (holders.len == 0) return if (self.mayTake(&job.holds)) .{ .job = job, .holds = job.holds } else null;
         for (holders, 0..) |holder, i| {
             if (job.deletion.taken.isSet(i)) continue;
-            const holds: Holds = .{ .locks = .{ @backingInt(holder), null } };
+            const holds: Holds = .{ .locks = .{ @backingInt(holder), null }, .owed = job.deletion.owed.isSet(i) };
             if (self.mayTake(&holds)) return .{ .job = job, .holds = holds, .holder = i };
         }
         return null;
@@ -1629,7 +1656,8 @@ pub const HelperDriver = struct {
     ///
     /// - One job at a time takes a computer's lock: a second would only wait for it.
     /// - Such jobs leave one worker, so that what asks a helper without a lock, an answer to a
-    ///   request held above all, never waits for them.
+    ///   request held above all, never waits for them. What a computer waits for with its network ended
+    ///   (`Holds.owed`) may take that one too.
     /// - Of these, a computer has at most half of the workers.
     /// - A doubted computer (`doubted`) has one worker for all of its jobs.
     /// - One job at a time is at a computer's disk, and none while another job has its lock, which may
@@ -1641,7 +1669,7 @@ pub const HelperDriver = struct {
             for (&self.serving) |*one| if (one.*) |*h| {
                 slow += @intFromBool(h.slow());
             };
-            if (slow >= @max(1, workers -| 1)) return false;
+            if (slow >= @max(1, workers -| 1) and !holds.owed) return false;
         }
         for (holds.locks) |one| if (one) |id| {
             if (!self.mayLock(id)) return false;
@@ -2052,11 +2080,15 @@ pub const HelperDriver = struct {
     /// Writes the SSH entries as the engine starts, of the computers `st` holds: an entry names the
     /// program of the Ravine that wrote it, which may have been moved since, and one that could not be
     /// written then, or was set aside for a name now free, is written. On a thread of its own: the
-    /// engine's waits for no drive.
+    /// engine's waits for no flush. Which are set aside is found first, for whoever asks at once.
     fn startSshWriter(self: *HelperDriver, st: *const core.State) void {
         self.finishSshStart();
         var names: Names = .{};
         const seq = self.copyNames(&names, st);
+        self.keepAside(names.constSlice(), &(self.findTaken(names.constSlice()) catch |err| switch (err) {
+            // Not found out: no name is known to be free.
+            error.OutOfMemory, error.NameTooLong => Taken{ .unread = true },
+        }), .before);
         self.ssh_writer = std.Thread.spawn(.{}, writeSshAtStart, .{ self, names, seq }) catch |err| switch (err) {
             // The next change of the computers writes them.
             error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => {
@@ -2076,6 +2108,51 @@ pub const HelperDriver = struct {
         self.ssh_writer = null;
     }
 
+    /// Which names the user's settings or a server's address take, each at the place of its computer.
+    const Taken = struct {
+        by: [core.limits.computers]bool = @splat(false),
+        /// The user's settings cannot be read as safe: no name is known to be free.
+        unread: bool = false,
+
+        fn has(t: *const Taken, i: usize) bool {
+            return t.unread or t.by[i];
+        }
+    };
+
+    fn findTaken(self: *HelperDriver, names: []const NameCopy) error{ OutOfMemory, NameTooLong }!Taken {
+        std.debug.assert(names.len <= core.limits.computers);
+        var aliases: [core.limits.computers][]const u8 = undefined;
+        for (names, aliases[0..names.len]) |*name, *alias| alias.* = name.name.slice();
+        var taken: Taken = .{};
+        if (self.config.user_ssh_config) |user_cfg| {
+            var user_cfg_buf: sys.PathBuf = undefined;
+            const path = try sys.pathZ(&user_cfg_buf, "{s}", .{user_cfg});
+            ssh.include.aliasCollisions(self.gpa, path, aliases[0..names.len], taken.by[0..names.len]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => taken.unread = true,
+            };
+        }
+        try self.takenByServers(aliases[0..names.len], taken.by[0..names.len]);
+        return taken;
+    }
+
+    /// Has the computers of `names` whose name is `taken` said to be set aside. Before their entries are
+    /// written one that was set aside stays so: its entry is in no other file yet.
+    fn keepAside(self: *HelperDriver, names: []const NameCopy, taken: *const Taken, when: enum { before, written }) void {
+        self.ssh_aside_mutex.lock();
+        defer self.ssh_aside_mutex.unlock();
+        const was_aside: []const u64 = switch (when) {
+            .before => self.ssh_aside.constSlice(),
+            .written => &.{},
+        };
+        var aside: api.List(u64, core.limits.computers) = .{};
+        for (names, 0..) |*name, i| {
+            const was = std.mem.indexOfScalar(u64, was_aside, name.id) != null;
+            if (taken.has(i) or was) aside.appendAssumeCapacity(name.id);
+        }
+        self.ssh_aside = aside;
+    }
+
     /// Writes the entries of the computers of `names`: those the user's settings include, and in a
     /// file of its own that no settings include, for `ssh -F`, each whose name a `Host` line of the
     /// user's or the address of a server takes. Its entry is set aside: `ssh <name>`, the user's and
@@ -2083,20 +2160,8 @@ pub const HelperDriver = struct {
     /// entries. When the user's settings cannot be read as safe, no name is known to be free: every
     /// entry is set aside, and the file they include stays as it is.
     fn writeSsh(self: *HelperDriver, names: []const NameCopy) !void {
-        std.debug.assert(names.len <= core.limits.computers);
-        var aliases: [core.limits.computers][]const u8 = undefined;
-        for (names, aliases[0..names.len]) |*name, *alias| alias.* = name.name.slice();
-        var taken: [core.limits.computers]bool = @splat(false);
-        const unread = if (self.config.user_ssh_config) |user_cfg| unread: {
-            var user_cfg_buf: sys.PathBuf = undefined;
-            const path = try sys.pathZ(&user_cfg_buf, "{s}", .{user_cfg});
-            ssh.include.aliasCollisions(self.gpa, path, aliases[0..names.len], taken[0..names.len]) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => break :unread true,
-            };
-            break :unread false;
-        } else false;
-        try self.takenByServers(aliases[0..names.len], taken[0..names.len]);
+        const taken = try self.findTaken(names);
+        self.keepAside(names, &taken, .before);
 
         const paths = try self.gpa.alloc([2]sys.PathBuf, names.len);
         defer self.gpa.free(paths);
@@ -2105,14 +2170,13 @@ pub const HelperDriver = struct {
         // The entries set aside are the last of `entries`, the others the first.
         var n: usize = 0;
         var aside_from: usize = names.len;
-        var aside: api.List(u64, core.limits.computers) = .{};
-        for (names, aliases[0..names.len], taken[0..names.len], paths) |*name, alias, is_taken, *path| {
+        for (names, paths, 0..) |*name, *path, i| {
+            const alias = name.name.slice();
             // A computer whose name ssh cannot take as a host has no entry.
             if (!ssh.names.validAlias(alias)) continue;
             var dir_buf: sys.PathBuf = undefined;
             const dir = self.computerDir(&dir_buf, name.id) orelse return error.NameTooLong;
-            const at = if (is_taken or unread) at: {
-                aside.appendAssumeCapacity(name.id);
+            const at = if (taken.has(i)) at: {
                 aside_from -= 1;
                 break :at aside_from;
             } else at: {
@@ -2134,16 +2198,13 @@ pub const HelperDriver = struct {
         const opts: ssh.config.Options = .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir };
         // First, so that a computer whose entry leaves the other file has one at every moment.
         var aside_buf: sys.PathBuf = undefined;
-        if (aside.len > 0 or exists(try sys.pathZ(&aside_buf, "{s}/{s}", .{ ssh_dir, ssh.include.aside_conf_name }))) {
+        const is_any_aside = aside_from < names.len;
+        if (is_any_aside or exists(try sys.pathZ(&aside_buf, "{s}/{s}", .{ ssh_dir, ssh.include.aside_conf_name }))) {
             try ssh.config.writeManaged(self.gpa, ssh_dir, ssh.include.aside_conf_name, text, opts, entries[aside_from..], null);
         }
-        if (!unread) try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, opts, entries[0..n], null);
-        {
-            self.ssh_aside_mutex.lock();
-            defer self.ssh_aside_mutex.unlock();
-            self.ssh_aside = aside;
-        }
-        if (aside.len > 0) _ = self.ssh_failures.fetchAdd(1, .monotonic);
+        if (!taken.unread) try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, opts, entries[0..n], null);
+        self.keepAside(names, &taken, .written);
+        if (is_any_aside) _ = self.ssh_failures.fetchAdd(1, .monotonic);
         if (std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
             try ssh.include.ensureRavineConf(self.gpa, self.config.data_dir);
         }
@@ -2543,8 +2604,10 @@ pub const HelperDriver = struct {
             },
             .helper_may_live => {
                 self.kill(l.computer, pid, null);
-                // The core shows the computer not observed until it is told of this helper's exit.
-                if (std.math.cast(u32, l.generation)) |gen| self.watch(l.computer, gen, pid, null);
+                // The core shows the computer not observed until it is told of this helper's exit. It is
+                // watched without the child killed above, which may not be the one that holds the lock:
+                // once that child is collected, its number is the system's to give again.
+                if (std.math.cast(u32, l.generation)) |gen| self.watch(l.computer, gen, null, null);
                 return .gave_up;
             },
         }
@@ -2604,7 +2667,7 @@ pub const HelperDriver = struct {
             },
             .alive, .unknown => {},
         }
-        switch (try self.ask(client, id, .stop)) {
+        switch (try self.askPastDisk(client, id, .stop)) {
             .ok, .err, .status, .keyed, .absent, .lost => {},
         }
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
@@ -2855,7 +2918,7 @@ pub const HelperDriver = struct {
         var service_bufs: [lease_mod.services_max][control.service_text_max]u8 = undefined;
         var services: [lease_mod.services_max][]const u8 = undefined;
         for (p.services.slice(), 0..) |*sv, i| services[i] = control.serviceText(&service_bufs[i], sv);
-        return self.ask(client, id, .{ .apply_policy = .{
+        const cmd: control.Command = .{ .apply_policy = .{
             .epoch = p.epoch,
             .mode = p.mode,
             .hosts = hosts[0..p.hosts.len],
@@ -2864,7 +2927,8 @@ pub const HelperDriver = struct {
             .rules = rules[0..p.rules.len],
             .ask_unlisted = p.ask_unlisted,
             .services = services[0..p.services.len],
-        } });
+        } };
+        return if (narrowing) self.ask(client, id, cmd) else self.askPastDisk(client, id, cmd);
     }
 
     /// Hands your answer to the helper that holds the request. It answers once the answer is
@@ -2962,7 +3026,7 @@ pub const HelperDriver = struct {
         var hosts: [api.secret_hosts_max][]const u8 = undefined;
         for (s.hosts.constSlice(), 0..) |*h, i| hosts[i] = h.slice();
         const ph = api.placeholder(@fromBackingInt(s.id));
-        return self.ask(client, id, .{ .attach_secret = .{
+        return self.askPastDisk(client, id, .{ .attach_secret = .{
             .id = s.id,
             .epoch = epoch,
             .name = s.name.slice(),
@@ -3576,6 +3640,23 @@ pub const HelperDriver = struct {
     /// meanwhile reaches the sink.
     fn ask(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command) Stopping!Asked {
         return self.askWithin(client, id, cmd, self.config.cmd_timeout_ms);
+    }
+
+    /// As `ask`, for what a helper is waited for although it is at a fork or a checkpoint. One of an
+    /// earlier Ravine answers nothing else until that is made, and then does what it was asked: a stop
+    /// given up before would cut the power of a guest that was never told, and a widening or a secret
+    /// told failed would be in force. What is narrowed is not waited for: the network is cut instead.
+    fn askPastDisk(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command) Stopping!Asked {
+        const ms = self.config.cmd_timeout_ms;
+        return self.askWithin(client, id, cmd, if (self.isAtDisk(id)) @max(ms, self.config.fork_timeout_ms, self.config.checkpoint_timeout_ms) else ms);
+    }
+
+    /// Whether a worker waits for computer `id`'s helper to make a fork or a checkpoint.
+    fn isAtDisk(self: *HelperDriver, id: u64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (&self.serving) |*one| if (one.*) |*h| if (h.disk == id and h.asks == id) return true;
+        return false;
     }
 
     /// As `ask`, with `timeout_ms` for the command in place of `cmd_timeout_ms`.

@@ -6800,3 +6800,305 @@ test "a secret whose helper's answer was lost is told not attached, and given ba
     try testing.expectEqual(@as(usize, 0), f.asked(.stop));
     try testing.expect(f.isUp());
 }
+
+/// A helper as v0.1.0-preview.1 has them, a process of its own: one lock (`Runner.mutex`) is held for
+/// the whole of a fork, so nothing else it is asked is answered until the fork is made. Told to stop, its
+/// guest writes its files out (`written`) and it ends.
+const OlderHelper = struct {
+    pid: c.pid_t,
+
+    const script =
+        \\import fcntl, os, select, signal, socket, sys, time
+        \\lock, path, status, ok, fork_ms, forking, written = sys.argv[1:8]
+        \\signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        \\held = open(lock, "a")
+        \\fcntl.flock(held, fcntl.LOCK_EX)
+        \\s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        \\s.bind(path + ".new")
+        \\s.listen(64)
+        \\os.rename(path + ".new", path)
+        \\conns = {}
+        \\while True:
+        \\    ready, _, _ = select.select([s] + list(conns), [], [])
+        \\    for r in ready:
+        \\        if r is s:
+        \\            conns[s.accept()[0]] = b""
+        \\            continue
+        \\        try:
+        \\            got = r.recv(65536)
+        \\        except OSError:
+        \\            got = b""
+        \\        lines = (conns[r] + got).split(b"\n")
+        \\        conns[r] = lines.pop()
+        \\        try:
+        \\            for line in lines:
+        \\                if b'"fork"' in line:
+        \\                    open(forking, "w").close()
+        \\                    time.sleep(int(fork_ms) / 1000)
+        \\                r.sendall((status if b'"status"' in line else ok).encode())
+        \\                if b'"stop"' in line:
+        \\                    open(written, "w").close()
+        \\                    os._exit(0)
+        \\        except OSError:
+        \\            got = b""
+        \\        if not got:
+        \\            del conns[r]
+        \\            r.close()
+        \\
+    ;
+
+    /// The one of computer `id`, whose fork takes `fork_ms`. It makes the file `forking` as a fork begins.
+    fn start(data: []const u8, id: u64, fork_ms: [:0]const u8, forking: [:0]const u8, written: [:0]const u8) !OlderHelper {
+        var dir_buf: sys.PathBuf = undefined;
+        var lock_buf: sys.PathBuf = undefined;
+        const lock = try sys.pathZ(&lock_buf, "{s}/{s}", .{ try computerDir(&dir_buf, data, id), lock_mod.file_name });
+        var sock_buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = try control.socketPath(&sock_buf, data, id);
+        var status_buf: [512:0]u8 = undefined;
+        const status = try control_json.writeLine(status_buf[0..511], control.Reply{ .status = .{ .generation = 1, .phase = .booted, .policy_epoch = 1 } });
+        status_buf[status.len] = 0;
+        var ok_buf: [64:0]u8 = undefined;
+        const yes = try control_json.writeLine(ok_buf[0..63], @as(control.Reply, .ok));
+        ok_buf[yes.len] = 0;
+        const argv = [_:null]?[*:0]const u8{ "python3", "-I", "-c", script, lock.ptr, path.ptr, &status_buf, &ok_buf, fork_ms.ptr, forking.ptr, written.ptr };
+        const pid = try helper_daemon.spawn.spawn(.{ .path = "/usr/bin/python3", .argv = &argv, .env = &helper_daemon.spawn.clean_env });
+        for (0..10_000) |_| {
+            if (exists(path)) return .{ .pid = pid };
+            sleepUs(1_000);
+        }
+        (Stubborn{ .pid = pid }).end();
+        return error.HelperDidNotStart;
+    }
+};
+
+/// Computer 1 under an `OlderHelper` that is at a fork of it, as the engine that took it over left it.
+const OlderFork = struct {
+    helper: OlderHelper,
+    fork: EffectRow,
+    written_buf: sys.PathBuf = undefined,
+
+    fn begin(o: *OlderFork, b: *Bench) !void {
+        try b.setUp(1, "main", .limited);
+        var forking_buf: sys.PathBuf = undefined;
+        const forking = try b.tmp.sub(&forking_buf, "forking");
+        o.helper = try OlderHelper.start(b.tmp.path(), 1, "2000", forking, try b.tmp.sub(&o.written_buf, "written"));
+        errdefer o.process().end();
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.sink.setLive(&.{ cid(1), cid(20) });
+        b.driver.driver().setView(b.world.view());
+        try waitSeen(b.sink, &b.seen, isReachedAt(1));
+        o.fork = rowOf(try forkOf(b, 1, 20));
+        b.driver.driver().issue(&o.fork, b.sink);
+        for (0..10_000) |_| {
+            if (exists(forking)) return;
+            sleepUs(1_000);
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    fn process(o: *const OlderFork) Stubborn {
+        return .{ .pid = o.helper.pid };
+    }
+};
+
+test "a computer under an older helper is stopped as it is forked, and writes its files out first" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 400, .fork_timeout_ms = 60_000, .workers = engine_workers });
+    defer b.deinit();
+    var o: OlderFork = undefined;
+    try o.begin(&b);
+    var gone = false;
+    defer if (!gone) o.process().end();
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    const how = (try o.process().ended()) orelse return error.TestUnexpectedResult;
+    gone = true;
+    var written_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try b.tmp.sub(&written_buf, "written")));
+    try testing.expectEqual(helper_daemon.spawn.Exit{ .code = 0 }, how);
+}
+
+test "a secret or a host given to a computer that an older helper forks is given once the fork is made" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    const Case = enum { secret, host };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .cmd_timeout_ms = 400, .fork_timeout_ms = 60_000, .workers = engine_workers });
+        defer b.deinit();
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var o: OlderFork = undefined;
+        try o.begin(&b);
+        defer o.process().end();
+        try testing.expectEqual(ok, try b.run(switch (case) {
+            .secret => .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } },
+            .host => try wideningOf("example.com", 2),
+        }));
+        try testing.expect(!b.driver.leaseStale(1));
+        const l = try b.leaseOf(1);
+        try testing.expect(switch (case) {
+            .secret => l.attaches(9),
+            .host => l.policy.epoch == 2,
+        });
+    }
+}
+
+test "what an engine still owes a computer as it starts is done at once, though four others are forked" {
+    const Case = enum { closed, deleted };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .fork_timeout_ms = kept_ms, .lifeline_retry_ms = 10, .workers = engine_workers });
+        defer b.deinit();
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var fakes: [engine_workers]Fake = undefined;
+        var up: usize = 0;
+        defer for (fakes[0..up]) |*f| f.stop();
+        const names = [engine_workers][]const u8{ "one", "two", "three", "four", "five" };
+        for (&fakes, names, 1..) |*f, name, id| {
+            try b.setUp(id, name, .open);
+            try b.fake(f, id);
+            up += 1;
+        }
+        const last = engine_workers;
+        const change: api.Attach = .{ .secret = @fromBackingInt(9), .computer = cid(last), .env_var = try api.EnvVar.init("KEY") };
+        try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = change, .epoch = 1 } }));
+        for (0..last) |i| {
+            b.computerRow(i).state = .running;
+            b.computerRow(i).helper_gen = 1;
+        }
+        // The others are forked, and what was asked of the last had not reached its lease.
+        for (1..last) |id| {
+            try b.world.computer(20 + id, names[id - 1], .setting_up, .open, 0);
+            try b.world.operation(60 + id, .{ .fork = .{ .source = cid(id), .checkpoint = @fromBackingInt(7), .fork = cid(20 + id), .name = try api.ComputerName.init(names[id - 1]) } });
+            fakes[id - 1].keep(.fork);
+        }
+        switch (case) {
+            .closed => {
+                try b.world.attach(9, last);
+                try b.world.state.computer_marks.append(core.ComputerMark.init(cid(last)));
+                b.world.state.computer_marks.items[0].last_narrowing = 5;
+                b.computerRow(last - 1).network_mode = .closed;
+                b.computerRow(last - 1).policy_epoch = 5;
+                try b.world.operation(70, .{ .set_mode = .{ .change = .{ .computer = cid(last), .mode = .closed }, .epoch = 5, .narrowing = true } });
+            },
+            .deleted => {
+                var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+                try holders.append(cid(last));
+                try b.world.operation(70, .{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } });
+            },
+        }
+        b.sink.setLive(&.{ cid(1), cid(2), cid(3), cid(4), cid(5) });
+        b.driver.driver().setView(b.world.view());
+        try testing.expect(b.driver.leaseStale(last));
+        const operations = b.world.state.operations.constSlice();
+        for (operations) |*op| b.driver.driver().issue(&op.effectRow(), b.sink);
+        for (fakes[0 .. last - 1]) |*f| try f.waitSent(.fork, 1);
+        try testing.expectEqual(ok, try b.outcomeOf(&operations[operations.len - 1].effectRow()));
+        const l = try b.leaseOf(last);
+        try testing.expect(if (case == .closed) l.policy.mode == .closed else !l.attaches(9));
+        try testing.expect(fakes[last - 1].isUp());
+        for (fakes[0 .. last - 1]) |*f| f.letGo(.fork);
+    }
+}
+
+test "a stop after a start given up reaches the helper that holds the computer, which another engine started" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 1_000, .cmd_timeout_ms = 200 });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    try writeTestFile(b.tmp.path(), "ravine-helper", "#!/bin/sh\necho $$ >&2\nexec sleep 600\n", 0o700);
+    b.driver.config.helper_bin = try b.tmp.sub(&script_buf, "ravine-helper");
+    try b.setUp(1, "main", .limited);
+    // It holds the lock, has not booted the generation asked, and ignores stop.
+    const h = try Stubborn.start(b.tmp.path(), 1);
+    var gone = false;
+    defer if (!gone) h.end();
+    b.computerRow(0).state = .starting;
+    b.computerRow(0).helper_gen = 2;
+    b.sink.setLive(&.{cid(1)});
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 2, .policy_epoch = 1 } }));
+    b.computerRow(0).state = .not_observed;
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    var log_buf: sys.PathBuf = undefined;
+    const said = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(said);
+    // The one launched was killed and collected: its number is the system's to give again.
+    try testing.expect(collected(try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10)));
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    gone = true;
+    try testing.expectEqual(@as(u32, 9), ((try h.ended()) orelse return error.TestUnexpectedResult).signal);
+}
+
+/// What the engine says of computer `id`, named `name`: whether a list gives its alias, and how ssh reaches it.
+fn sshSaid(b: *Bench, id: u64, name: []const u8) struct { alias: bool, info: api.SshInfo } {
+    const d = b.driver.driver();
+    return .{ .alias = d.ssh_alias_fn.?(d.ctx, cid(id), name) != null, .info = d.ssh_info_fn.?(d.ctx, cid(id), name).? };
+}
+
+/// Makes the driver anew over the same data, as a start of the engine does, and waits for nothing.
+fn startAgain(b: *Bench) !void {
+    const d = b.driver.driver();
+    d.setView(null);
+    d.attach(null);
+    const next = b.driver.config;
+    b.driver.deinit();
+    b.driver = try HelperDriver.init(testing.allocator, next);
+    b.driver.driver().attach(b.sink);
+    b.driver.driver().setView(b.world.view());
+}
+
+/// Computers `main` and `prod`, beside settings that include Ravine's entries and have the hosts `prod` and `stage`.
+fn besideProd(b: *Bench, user_cfg_buf: *sys.PathBuf) !void {
+    b.driver.config.user_ssh_config = try b.tmp.sub(user_cfg_buf, "user_ssh_config");
+    var text_buf: [sys.path_max + 128]u8 = undefined;
+    try writeTestFile(b.tmp.path(), "user_ssh_config", try std.fmt.bufPrint(&text_buf, "Include \"{s}/ssh/ravine.conf\"\nHost prod stage\n  HostName prod.example.com\n", .{b.tmp.path()}), 0o600);
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "prod", .limited);
+    for (0..2) |i| b.computerRow(i).state = .stopped;
+    try expectEntry(b, 1, "main", .included);
+    try expectEntry(b, 2, "prod", .aside);
+}
+
+test "as the engine starts, a computer named as a host of the user is not said to answer ssh by its name" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_cfg_buf: sys.PathBuf = undefined;
+    try besideProd(&b, &user_cfg_buf);
+    var wrong: usize = 0;
+    for (0..20) |_| {
+        try startAgain(&b);
+        // Asked at once, as the first client of the engine does.
+        const told = sshSaid(&b, 2, "prod");
+        if (told.alias or told.info.config_installed) wrong += 1;
+        b.driver.finishSshStart();
+        try expectEntry(&b, 2, "prod", .aside);
+    }
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "SSH entries that cannot be written do not hide which names are the user's, as the engine starts and as a computer is made" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_cfg_buf: sys.PathBuf = undefined;
+    try besideProd(&b, &user_cfg_buf);
+    // Nothing new can be written there, as on a full drive.
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try b.tmp.sub(&ssh_buf, "ssh");
+    try sys.chmod(ssh_dir, 0o500);
+    defer sys.chmod(ssh_dir, 0o700) catch {};
+    try startAgain(&b);
+    b.driver.finishSshStart();
+    const told = sshSaid(&b, 2, "prod");
+    try testing.expect(!told.alias and !told.info.config_installed);
+    const main = sshSaid(&b, 1, "main");
+    try testing.expect(main.alias and main.info.config_installed);
+    try b.setUp(3, "stage", .limited);
+    const made = sshSaid(&b, 3, "stage");
+    try testing.expect(!made.alias and !made.info.config_installed);
+}
