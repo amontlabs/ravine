@@ -41,6 +41,95 @@ enum CopyTemplate {
     }
 }
 
+// MARK: - Answers that take no click while their row moves
+
+/// When the answers of a row that waits for the owner take a click. Programs in a computer decide
+/// when such rows come, go and change place, and a person needs longer than that to see it: a row
+/// takes clicks once it has stood where it is for `wait`, so a click lands on the row it was
+/// aimed at or on none.
+struct RowStanding: Equatable {
+    static let wait: Duration = .milliseconds(700)
+
+    /// Where the row was last drawn; nil before it is drawn once.
+    private var place: CGFloat?
+    /// Since when it stands there: from its first moment, before it is drawn once.
+    private(set) var since: ContinuousClock.Instant
+
+    init(now: ContinuousClock.Instant = .now) {
+        since = now
+    }
+
+    /// Takes where the row is drawn now. Whether it was not there before.
+    @discardableResult
+    mutating func drawn(at y: CGFloat, now: ContinuousClock.Instant = .now) -> Bool {
+        if let place, abs(place - y) < 0.5 { return false }
+        place = y
+        since = now
+        return true
+    }
+
+    func takesClicks(now: ContinuousClock.Instant = .now) -> Bool {
+        since.duration(to: now) >= Self.wait
+    }
+}
+
+/// Dims what it is on, and lets no click through, while its row has not stood still (`RowStanding`).
+/// The keyboard and VoiceOver answer the row they are on, wherever it moved: they do not wait.
+private struct ClicksOnceStanding: ViewModifier {
+    @State private var standing = RowStanding()
+    @State private var takesClicks = false
+
+    func body(content: Content) -> some View {
+        content
+            .allowsHitTesting(takesClicks)
+            .opacity(takesClicks ? 1 : Metrics.disabledOpacity)
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { y in
+                if standing.drawn(at: y) { takesClicks = false }
+            }
+            .task(id: standing.since) {
+                do { try await Task.sleep(until: standing.since + RowStanding.wait, clock: .continuous) } catch { return }
+                if standing.takesClicks() { takesClicks = true }
+            }
+    }
+}
+
+extension View {
+    func clicksOnceStanding() -> some View { modifier(ClicksOnceStanding()) }
+}
+
+// MARK: - Texts of any length
+
+/// Its one view, a scroll view, as high as what it scrolls and never higher than it is offered: what
+/// stands above and under it in a panel stays in view.
+struct ScrollsWhenTall: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let whole = view.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: proposal.width ?? whole.width, height: min(whole.height, proposal.height ?? .infinity))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+/// A text whose length a program or a file chose: as high as it is up to `maxHeight`, and scrolled
+/// past that, so that all of it can be read and what stands under it stays in reach.
+struct CappedScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView(.vertical) {
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicatorsFlash(onAppear: true)
+        .frame(maxHeight: maxHeight)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 // MARK: - Rows and floating panels
 
 /// A row that is a button: a hover fill, a stronger fill while pressed or picked by the arrow

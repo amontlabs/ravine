@@ -68,4 +68,14 @@ describe('routes.ts', () => {
     expect(parseRoute('#suggested/42', plan)).toMatchObject({ lens: 'proposed', scrollTo: 'proposals', openKey: null });
     expect(parseRoute('#engine/engine-program-and-clients', plan)).toMatchObject({ area: 'core', openKey: 'entry-engine-program-and-clients' });
   });
+
+  it('opens a linked feature in the area it is in now, though the plan has moved it since the link was made', () => {
+    // The engine feature, linked when it stood in another part, in a part gone since, and by another area.
+    for (const hash of ['#boundary/engine-program-and-clients', '#a-part-gone/engine-program-and-clients', '#area/rules/engine-program-and-clients', '#area/gone/engine-program-and-clients']) {
+      expect(parseRoute(hash, plan), hash).toMatchObject({ area: 'core', openKey: 'entry-engine-program-and-clients' });
+    }
+    // An area that is there with a feature that is not: the area.
+    expect(parseRoute('#boundary/nothing', plan)).toMatchObject({ area: 'rules', openKey: null });
+    expect(parseRoute('#a-part-gone/nothing', plan)).toEqual(defaultRoute());
+  });
 });

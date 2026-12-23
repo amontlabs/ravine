@@ -146,25 +146,53 @@ public enum QuitPlan: Equatable, Sendable {
     case prompt(ActiveComputersSummary)
     /// One or more computers are active and the effective preference is `.keepRunning`.
     case keepRunningAndQuit
-    /// One or more computers are active and the effective preference is `.stopComputers`.
+    /// One or more computers are active, or may be for all the app knows, and the effective preference is
+    /// `.stopComputers`.
     case stopComputersAndQuit
+    /// Computers are being made from a recipe. Whatever the preference, no quit keeps that running: it is
+    /// asked first, and `then` is what the quit does after a yes.
+    indirect case confirmStopping([RecipeSetupRun.Making], then: QuitPlan)
 
+    /// `making` are the computers being made from a recipe, which the engine does not know yet.
     public static func decide(
         isLive: Bool,
         projection: RavineProjection?,
         savedBehavior: QuitBehavior,
-        override: QuitBehavior? = nil
+        override: QuitBehavior? = nil,
+        making: [RecipeSetupRun.Making] = []
     ) -> QuitPlan {
-        guard isLive, let projection else { return .quitUnconnected }
-        let summary = ActiveComputersSummary(projection: projection)
+        let plan = ofTheEngine(isLive: isLive, projection: projection, behavior: override ?? savedBehavior)
+        return making.isEmpty ? plan : .confirmStopping(making, then: plan)
+    }
+
+    private static func ofTheEngine(isLive: Bool, projection: RavineProjection?, behavior: QuitBehavior) -> QuitPlan {
+        let summary = projection.map(ActiveComputersSummary.init(projection:))
+        guard isLive, let summary else {
+            // An order to stop computers that may run is carried out, or said to fail: never let go in silence.
+            return behavior == .stopComputers && summary?.isIdle != true ? .stopComputersAndQuit : .quitUnconnected
+        }
         if summary.isIdle {
             return .stopIdleEngineAndQuit
         }
-        switch override ?? savedBehavior {
+        switch behavior {
         case .ask: return .prompt(summary)
         case .keepRunning: return .keepRunningAndQuit
         case .stopComputers: return .stopComputersAndQuit
         }
+    }
+}
+
+/// What a quit asks before it ends the making of computers from recipes.
+public enum QuitMakingWords {
+    public static func headline(_ making: [RecipeSetupRun.Making]) -> String {
+        guard making.count == 1, let one = making.first else {
+            return "\(making.count) computers are still being made from a recipe."
+        }
+        return "\(one.computer) is still being made from \(one.recipe)."
+    }
+
+    public static func detail(_ making: [RecipeSetupRun.Making]) -> String {
+        making.count == 1 ? "Quitting now stops it." : "\(making.map(\.computer).joined(separator: ", ")): quitting now stops them."
     }
 }
 
@@ -312,7 +340,8 @@ public enum StopAllOutcome: Equatable, Sendable {
 ///
 /// Reads live `store.projection` on each tick so computers started concurrently (e.g. by CLI) are
 /// also stopped, fails fast on `.settingUp` computers or failed stop actions, and never silently
-/// claims success if the connection drops or the engine switches history.
+/// claims success if the connection drops or the engine switches history. An engine that is away as it is
+/// asked is waited for, up to `timeout`.
 @MainActor
 public enum QuitStopCoordinator {
     public static func stopAllComputers(
@@ -321,10 +350,15 @@ public enum QuitStopCoordinator {
         pollInterval: Duration = .milliseconds(50),
         onProgress: @MainActor (String) -> Void = { _ in }
     ) async -> StopAllOutcome {
-        guard store.connectionState.isLive, let initialProjection = store.projection else {
-            return .failed("Lost connection to Ravine's engine.")
+        // The engine may be starting, or starting again: the stop is sent once it is there.
+        let connectBy = ContinuousClock.now + timeout
+        while !store.connectionState.isLive || store.projection == nil {
+            if Task.isCancelled { return .cancelled }
+            guard ContinuousClock.now < connectBy else { return .failed(UserText.notConnected) }
+            onProgress("Connecting to Ravine's engine…")
+            do { try await Task.sleep(for: pollInterval) } catch { return .cancelled }
         }
-        let initialHistory = initialProjection.history
+        let initialHistory = store.projection?.history
         let deadline = ContinuousClock.now + timeout
         var tracked: [UInt64: (row: ComputerRow, actionId: ActionID, askedAt: UInt64)] = [:]
         // Computers another client held or moved before the app heard of it, with the state of the
@@ -422,7 +456,8 @@ extension QuitStopCoordinator {
 
 /// What a quit does once nothing is left to ask. This Mac's engine and the remote hosts end side by
 /// side: either can wait on another process for as long as the caller lets the quit last, and
-/// neither may take the other's time. Remote engines are their hosts' own and go on running.
+/// neither may take the other's time. Remote engines are their hosts' own and go on running. A computer
+/// being made from a recipe is not: nothing is left to hear the program that makes it.
 @MainActor
 public enum QuitWork {
     /// Stops an engine this app launched if it is idle, waits for its exit, and closes every
@@ -431,10 +466,12 @@ public enum QuitWork {
         store: RavineStore, fleet: FleetStore, waitForEngineExit: @MainActor () async -> Void
     ) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
+        async let recipes: Void = fleet.stopRecipeRuns()
         let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
         await store.stop()
         if stopError == nil { await waitForEngineExit() }
         await remoteHosts
+        await recipes
     }
 
     /// Quits while the store is not connected: an engine of this app may still be starting. Stops it
@@ -450,7 +487,9 @@ public enum QuitWork {
     /// Closes every connection and leaves every engine running.
     public static func leaveEngine(store: RavineStore, fleet: FleetStore) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
+        async let recipes: Void = fleet.stopRecipeRuns()
         await store.stop()
         await remoteHosts
+        await recipes
     }
 }

@@ -457,6 +457,11 @@ struct ApertureRendererTests {
         let text = ApertureNSView.spokenText(Self.model())
         #expect(text.hasPrefix("agent-1, \(DesignCopy.StateWord.running)"))
         #expect(text.contains("1 refused"))
+        // A small mark shows nothing of what waits: VoiceOver says it.
+        #expect(text.contains("waiting for you"))
+        var quiet = Self.model()
+        quiet.isWaiting = false
+        #expect(!ApertureNSView.spokenText(quiet).contains("waiting"))
     }
 }
 

@@ -531,7 +531,7 @@ pub const MockDriver = struct {
             .failed => |f| switch (f) {
                 .source_unreadable, .import_too_large, .nothing_to_import => null,
                 .failed, .destination_exists, .source_changed, .guest_disk_full => import_summary,
-                .disk_too_small, .unknown_checkpoint, .port_busy => null,
+                .disk_too_small, .unknown_checkpoint, .port_busy, .cannot_save, .checkpoints_full => null,
             },
         };
     }

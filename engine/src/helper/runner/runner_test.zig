@@ -1151,6 +1151,17 @@ fn caseCheckpointAndFork(slot: usize) !void {
     for (token[0..16]) |ch| try testing.expect(std.ascii.isHex(ch) and !std.ascii.isUpper(ch));
     // A fork never lands over a disk that is there.
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest } }));
+    // Nobody followed the log of this disk: the fork's first start has to know, and one of a disk whose log
+    // was followed has nothing to.
+    var place_buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&place_buf, "{s}/journal.place", .{dest})));
+    try sys.writeFileAtomic(w.dir(), "journal.place", "nobody\n");
+    var doubted_buf: sys.PathBuf = undefined;
+    const doubted = try sys.pathZ(&doubted_buf, "{s}/computers/c-00000000000f0e03", .{w.data()});
+    try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = doubted, .fork_id = 6 } }));
+    const unfollowed = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&place_buf, "{s}/journal.place", .{doubted}), 4096);
+    defer testing.allocator.free(unfollowed);
+    try testing.expectEqualStrings(storage.journal_place.forked_unfollowed, unfollowed);
     // A checkpoint that was never taken forks nothing.
     var dest2_buf: sys.PathBuf = undefined;
     const dest2 = try sys.pathZ(&dest2_buf, "{s}/computers/c-00000000000f0e02", .{w.data()});
@@ -3665,14 +3676,24 @@ fn caseDiskNobodyCanReadIsOneGap(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     try expectDiskUnread(&run);
+    // Whatever the guest writes meanwhile, nobody follows.
+    try expectPlace(&w, "nobody\n");
     try run.stop();
 }
 
+fn expectPlace(w: *const World, want: []const u8) !void {
+    var pb: sys.PathBuf = undefined;
+    const kept = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.journal_place }), 4096);
+    defer gpa.free(kept);
+    try testing.expectEqualStrings(want, kept);
+}
+
 /// The next start of a computer whose log waits says a gap only when root moved the journal meanwhile:
-/// nobody followed what is written back then.
+/// nobody followed what is written back then. Once it was, the starts after say none.
 fn caseJournalMovedBetweenStarts(slot: usize) !void {
     const image = storage.image;
     const bs = storage.ext4.block_size;
+    const fake = fakeOf(slot);
     for ([_]bool{ false, true }) |moved| {
         var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
         defer w.remove();
@@ -3682,6 +3703,9 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             defer run.end();
             try run.stop();
         }
+        // The blocks themselves, and no number made of them.
+        const at_first = std.fmt.comptimePrint("{d}+{d} since 0\n", .{ image.journal_block, image.journal_blocks });
+        try expectPlace(&w, at_first);
         const disk = try gpa.alloc(u8, disk_blocks * bs);
         defer gpa.free(disk);
         try image.format(disk, true);
@@ -3697,8 +3721,9 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             defer sys.close(fd);
             try sys.pwriteAll(fd, disk, 0);
         }
-        // The start after it says it as well: what a restore brings back may be from before either.
-        for (2..4) |generation| {
+        // The first of these starts ends before its kernel wrote the log back; the second writes it back, and
+        // leaves one of its own.
+        for (2..5) |generation| {
             try w.setLease(generation, .{ .epoch = 1, .mode = .closed });
             var run: Running = undefined;
             try run.startIn(slot, &w, generation);
@@ -3706,8 +3731,16 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             const link = run.r.link orelse return error.TestUnexpectedResult;
             const tap = link.snapshot(.disk_tap);
             const said = std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null;
-            try testing.expectEqual(moved, said);
+            try testing.expectEqual(moved and generation < 4, said);
             try testing.expect(run.r.obs != null);
+            if (generation == 3) {
+                const js = disk[@intCast(base * bs)..][0..bs];
+                std.mem.writeInt(u32, js[0x18..0x1C], j.seq, .big);
+                std.mem.writeInt(u32, js[0x1C..0x20], j.head, .big);
+                image.sealJournal(js);
+                try fake.guestWrite(base * bs, js);
+            }
+            try expectPlace(&w, if (!moved) at_first else if (generation == 2) "nobody\n" else "100+16 since 0\n");
             try run.stop();
         }
     }
@@ -3994,6 +4027,129 @@ test "a command the engine gave up on is not carried out after a newer one, and 
     _ = try carryOutLate(run.r, .{ .fork = .{ .target_id = 2, .dest_dir = dest } });
     try testing.expectError(error.NotFound, sys.stat(dest));
     try run.stop();
+}
+
+/// Holds a fork at the start of each step after its clone, until the test lets it go or `patience_ms`
+/// is over.
+const ForkGate = struct {
+    vtable: storage.io.StorageIo.VTable = undefined,
+    real: *const storage.io.StorageIo.VTable = undefined,
+    /// The steps the fork came to, and those the test let go.
+    at: std.atomic.Value(u32) = .init(0),
+    let_go: std.atomic.Value(u32) = .init(0),
+    /// How many steps went on with no word of the test.
+    not_let_go: std.atomic.Value(u32) = .init(0),
+
+    const patience_ms = 1_000;
+    /// The storage's calls carry its own state alone.
+    var the: *ForkGate = undefined;
+
+    fn put(g: *ForkGate, st: *storage.Store) void {
+        g.real = st.s.vtable;
+        g.vtable = st.s.vtable.*;
+        g.vtable.open = open;
+        g.vtable.rename = rename;
+        the = g;
+        st.s.vtable = &g.vtable;
+    }
+
+    /// Laying the deltas, the scrub and the flush each open the fork's file, and the last step names it.
+    fn open(p: *anyopaque, name: []const u8) storage.io.Error!storage.io.Handle {
+        if (storage.chain.idOf(name, "fork-", ".tmp") != null) the.wait();
+        return the.real.open(p, name);
+    }
+
+    fn rename(p: *anyopaque, from: []const u8, to: []const u8) storage.io.Error!void {
+        the.wait();
+        return the.real.rename(p, from, to);
+    }
+
+    fn wait(g: *ForkGate) void {
+        const n = g.at.fetchAdd(1, .acq_rel) + 1;
+        for (0..patience_ms) |_| {
+            if (g.let_go.load(.acquire) >= n) return;
+            sys.sleepMs(1);
+        }
+        _ = g.not_let_go.fetchAdd(1, .acq_rel);
+    }
+
+    /// Waits, 10 s at most, until the fork comes to step `n`.
+    fn await(g: *ForkGate, n: u32) !void {
+        for (0..10_000) |_| {
+            if (g.at.load(.acquire) >= n) return;
+            sys.sleepMs(1);
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "the guest's writes go on while one of its checkpoints is forked, and the fork holds none of them" {
+    const bs = storage.ext4.block_size;
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const fake = fakeOf(0);
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try fake.diskPath(&disk_buf);
+    const steps = 4;
+    var before: [steps][bs]u8 = undefined;
+    for (&before, 0..) |*b, i| try readBlock(disk, 300 + i, b);
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    var gate: ForkGate = .{};
+    gate.put(&run.r.store.?);
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e01", .{w.data()});
+    const forking = try send(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest, .fork_id = 9 } });
+    defer closeClient(forking);
+    const after: [bs]u8 = @splat('X');
+    for (0..steps) |i| {
+        try gate.await(@intCast(i + 1));
+        try fake.guestWrite((300 + i) * bs, &after);
+        gate.let_go.store(@intCast(i + 1), .release);
+    }
+    try expectOk(try forking.next());
+    try testing.expectEqual(@as(u32, 0), gate.not_let_go.load(.acquire));
+    var fork_buf: sys.PathBuf = undefined;
+    const forked = try sys.pathZ(&fork_buf, "{s}/disk.raw", .{dest});
+    for (&before, 0..) |*b, i| {
+        var now: [bs]u8 = undefined;
+        try readBlock(forked, 300 + i, &now);
+        try testing.expectEqualSlices(u8, b, &now);
+        try readBlock(disk, 300 + i, &now);
+        try testing.expectEqualSlices(u8, &after, &now);
+    }
+    try run.stop();
+}
+
+test "a fork given up while it is made leaves nothing behind" {
+    // At each step after the clone.
+    for (1..5) |step| {
+        var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+        defer w.remove();
+        var run: Running = undefined;
+        try run.start(&w, 1);
+        defer run.end();
+        try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+        var gate: ForkGate = .{};
+        gate.put(&run.r.store.?);
+        gate.let_go.store(@intCast(step - 1), .release);
+        var dest_buf: sys.PathBuf = undefined;
+        const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e01", .{w.data()});
+        const forking = try send(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest, .fork_id = 9 } });
+        try gate.await(@intCast(step));
+        closeClient(forking);
+        gate.let_go.store(4, .release);
+        // It has its turn once the fork is over.
+        try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+        // The step it was given up in is the last one: only a fork at its last is made all the same.
+        if (step < 4) try testing.expectError(error.NotFound, sys.stat(dest));
+        const left = try sys.listDir(gpa, w.dir());
+        defer sys.freeNames(gpa, left);
+        for (left) |name| try testing.expect(!std.mem.startsWith(u8, name, "fork-"));
+        try run.stop();
+    }
 }
 
 test "a checkpoint given up while it waits for the guest's change is never made" {

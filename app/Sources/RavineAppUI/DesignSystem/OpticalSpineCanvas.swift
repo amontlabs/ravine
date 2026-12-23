@@ -37,6 +37,13 @@ struct OpticalSpineReadout: Equatable, Sendable {
     let title: String
     let value: String
     var isClay: Bool = false
+
+    /// The readout of the moment `ns`: `title` with its day before it when that is not today, as the
+    /// value has room for the clock alone. The day comes first, for a long title is cut at its end.
+    static func at(_ ns: Int64, title: String, value: String, nowNs: Int64 = GrainBenchClock.nowNs()) -> OpticalSpineReadout {
+        let day = WorkbenchFormat.dayUnlessToday(ns: ns, nowNs: nowNs)
+        return OpticalSpineReadout(title: [day, title].compactMap { $0 }.joined(separator: " · "), value: value)
+    }
 }
 
 /// Complete immutable snapshot handed to `OpticalSpineCanvasNSView`.
@@ -104,6 +111,15 @@ struct SpineAxis: Equatable, Sendable {
         let way = abs(delta)
         let steps = Int64(bitPattern: way >= Double(room) ? room : UInt64(way.rounded()))
         return delta >= 0 ? t0 &+ steps : t0 &- steps
+    }
+
+    /// The clock ticks of the scale, at least 62 points apart: a day's first is its date, as on
+    /// Overview's axis, and past a day apart every one is a date.
+    func ticks(calendar: Calendar = WorkbenchFormat.calendar()) -> [OverviewTimeRange.Tick] {
+        let minutes = TimelineAxis.span(t0, t1) / 60_000_000_000 < 15
+            ? [1, 2, 5, 10, 15] : [5, 10, 15, 30, 60, 120, 240, 480, 720]
+        return OverviewTimeRange(t0Ns: t0, t1Ns: t1).ticks(
+            pointsPerMinute: 60_000_000_000 / nanosecondsPerPoint, least: 62, minutes: minutes, calendar: calendar)
     }
 
     /// The moment under `x`, held between the start and the end.
@@ -328,39 +344,16 @@ private struct SpineChromePen {
         }
 
         let tickFont = RavineFonts.monoNSFont(size: 9, weight: .regular)
-        let step = tickStepNs
-        var tick = firstTick(step: step)
-        var count = 0
-        while tick <= axis.t1 && count < 200 {
-            count += 1
-            let x = roundedX(tick)
-            let (line, width) = text(WorkbenchFormat.hourMinute(ns: tick), font: tickFont, color: .ink3)
+        for tick in axis.ticks() {
+            let x = roundedX(tick.ns)
+            let (line, width) = text(tick.text, font: tickFont, color: .ink3)
             let a = x - width / 2, b = x + width / 2
             if a >= 2, b <= axis.width - 2, !taken.contains(where: { a < $0.b && b > $0.a }) {
                 fill([CGRect(x: x, y: Self.scaleTop, width: 1, height: 1.5)], palette.swatch(.ink3).opacity(0.45))
                 draw(line, at: CGPoint(x: a, y: 56.5))
                 taken.append((a - 4, b + 4))
             }
-            tick = tick &+ step
         }
-    }
-
-    /// The least round number of minutes that leaves 62 points between two ticks.
-    private var tickStepNs: Int64 {
-        let pointsPerMinute = 60_000_000_000 / axis.nanosecondsPerPoint
-        let minutes = TimelineAxis.span(axis.t0, axis.t1) / 60_000_000_000 < 15
-            ? [1, 2, 5, 10, 15] : [5, 10, 15, 30, 60, 120, 240, 480, 720, 1440]
-        let step = minutes.first { Double($0) * pointsPerMinute >= 62 } ?? minutes[minutes.count - 1]
-        return Int64(step) * 60_000_000_000
-    }
-
-    /// The first moment from the start that is a whole number of steps past midnight, local time.
-    private func firstTick(step: Int64) -> Int64 {
-        let start = Date(timeIntervalSince1970: Double(axis.t0) / 1_000_000_000)
-        let offset = Int64(TimeZone.current.secondsFromGMT(for: start)) * 1_000_000_000
-        let local = axis.t0 &+ offset
-        let past = local % step
-        return (past == 0 ? local : past > 0 ? local &+ (step - past) : local &- past) &- offset
     }
 
     private func text(_ string: String, font: NSFont, color: Palette.Token) -> (line: CTLine, width: CGFloat) {
@@ -952,16 +945,16 @@ final class OpticalSpineCanvasNSView: NSView {
         let clampedT = axis.shownTime(at: point.x)
         if point.y < Self.strataTop {
             if let mk = nearestMark(at: point.x, in: m.marks, maxDist: 5, on: axis) {
-                return OpticalSpineReadout(title: "Checkpoint", value: "#\(mk.id) · \(WorkbenchFormat.hourMinute(ns: mk.createdAtNs))")
+                return .at(mk.createdAtNs, title: "Checkpoint", value: "#\(mk.id) · \(WorkbenchFormat.hourMinute(ns: mk.createdAtNs))")
             }
-            return OpticalSpineReadout(title: "Rail", value: WorkbenchFormat.clock(ns: clampedT))
+            return .at(clampedT, title: "Rail", value: WorkbenchFormat.clock(ns: clampedT))
         }
         if point.y < Self.scaleTop {
             let st = min(4, max(0, Int((point.y - Self.strataTop) / Self.stratumPitch)))
-            return OpticalSpineReadout(title: DesignCopy.strata[st], value: WorkbenchFormat.clock(ns: clampedT))
+            return .at(clampedT, title: DesignCopy.strata[st], value: WorkbenchFormat.clock(ns: clampedT))
         }
         let seg = m.lineage.last(where: { clampedT >= $0.startNs }) ?? m.lineage.first
-        return OpticalSpineReadout(title: seg?.name ?? "", value: WorkbenchFormat.clock(ns: clampedT))
+        return .at(clampedT, title: seg?.name ?? "", value: WorkbenchFormat.clock(ns: clampedT))
     }
 
     private func updateHoverCursor(at point: CGPoint, m: OpticalSpineModel, on axis: SpineAxis) {

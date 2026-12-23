@@ -1071,7 +1071,7 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
             if (flagValue(args, &i, "--disk-mib")) |value| {
                 if (disk_mib != null) return req;
                 const mib = wholeNumber(value) orelse return req;
-                if (mib == 0 or mib > std.math.maxInt(i64) / (1024 * 1024)) return req;
+                if (mib == 0 or mib > recipes.preflight.disk_mib_max) return req;
                 disk_mib = mib;
                 continue;
             }
