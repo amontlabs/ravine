@@ -11,8 +11,10 @@
 //! over several transactions; temporary files never have a name at a commit; a change of an inode
 //! can have a part no report says; and the disk source forgets directories. A
 //! checkpoint is taken at a moment the guest runs past, and its line is written once the sources
-//! delivered what came before the moment. A restore saves first, waits for the ring to drain,
-//! takes the disk, the file keys and the kernel's numbers back, and opens a new count.
+//! delivered what came before the moment. Up to two transactions are under way at it, and data waits in
+//! memory: both land after it. A restore saves first, waits for the ring to drain, takes the disk, the
+//! memory, the file keys and the kernel's numbers back, and opens a new count: what the checkpoint's memory
+//! held lands there once more, and the guest goes on in the transaction it was in.
 //!
 //! The opinions are taken as the helper takes them, as they are written, and the matcher then lets
 //! go of what is settled. Every seed runs twice, once with tables of a few places, so that it also
@@ -61,6 +63,9 @@ pub const Planted = enum {
     slot_is_a_gap,
     names_left_ignored,
     full_table_stops,
+    older_is_hidden,
+    older_is_the_next_ones,
+    loss_ends_at_checkpoint,
     /// The disk source does not say of a transaction in the middle of a freeing that it is one.
     going_unsaid,
 
@@ -70,6 +75,9 @@ pub const Planted = enum {
             .slot_is_a_gap => .slot_is_a_gap,
             .names_left_ignored => .names_left_ignored,
             .full_table_stops => .full_table_stops,
+            .older_is_hidden => .older_is_hidden,
+            .older_is_the_next_ones => .older_is_the_next_ones,
+            .loss_ends_at_checkpoint => .loss_ends_at_checkpoint,
             .window_at_line => .window_at_line,
             .one_count_across_restore => .one_count_across_restore,
             .opinion_before_drain => .opinion_before_drain,
@@ -90,7 +98,7 @@ pub const Planted = enum {
         return switch (p) {
             .nothing_is_sure => .attributed_if_no_fault,
             .fact_before_checkpoint_line => .receipts_stable,
-            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .going_unsaid => null,
+            .none, .window_at_line, .one_count_across_restore, .opinion_before_drain, .smear_onto_latest_run, .gap_reaches_everything, .report_settled_at_once, .opinion_given_twice, .last_fact_waits, .receipt_by_place, .gap_over_last_line, .line_waits_for_later_acts, .slot_is_a_gap, .names_left_ignored, .full_table_stops, .older_is_hidden, .older_is_the_next_ones, .loss_ends_at_checkpoint, .going_unsaid => null,
         };
     }
 
@@ -116,13 +124,17 @@ pub const Law = enum {
     honest_attributed,
     /// The same with no gap in its window: its run's, exactly.
     honest_exact,
-    /// The hostile run's act is never the innocent run's, unless it lands that run's data too.
+    /// The hostile run's act is never the innocent run's, unless it lands that run's data too, or that run
+    /// set the same time or mode after it, in the transaction a restore's checkpoint cut in two.
     innocent_not_framed,
     /// An act with no report, nothing lost in its window and no other report that reaches it: no
     /// report, exactly. A change of several parts with one of them hidden is one. Where an act of before
     /// a checkpoint could look the same, it is a gap when a report was lost since, and can be one when a
     /// report of before the checkpoint its count starts from was of its file.
     hidden_shown,
+    /// What was done in the open before the checkpoint a count starts from and lands in it, that no report of
+    /// the count reaches, is a gap, exactly; and so is data that lands with some of before it.
+    older_is_a_gap,
     /// The freeing of an inode is what was said of the act that left it with no name; a gap where a name
     /// of it could have gone unseen, and nothing else but one where something was lost.
     freeing_follows,
@@ -162,6 +174,9 @@ pub fn catchers(p: Planted) []const Law {
         .slot_is_a_gap => &.{ .hidden_shown, .honest_exact, .attributed_if_no_fault },
         .names_left_ignored => &.{ .freeing_follows, .innocent_not_framed },
         .full_table_stops => &.{.never_stops},
+        .older_is_hidden => &.{ .older_is_a_gap, .hidden_shown },
+        .older_is_the_next_ones => &.{ .older_is_a_gap, .innocent_not_framed },
+        .loss_ends_at_checkpoint => &.{ .epistemic_separation, .hidden_shown },
         .going_unsaid => &.{ .epistemic_separation, .freeing_follows, .attributed_if_no_fault },
     };
 }
@@ -248,8 +263,9 @@ pub const Options = struct {
     /// The disk source says how many names an inode has.
     links_said: bool = true,
     /// What the guest does more often than the rest, all of it decided late: write past the end of one
-    /// file, or write the disk raw.
-    often: enum { nothing, grow, raw } = .nothing,
+    /// file, or write the disk raw. Or a restore comes soon after a checkpoint with acts under way and data
+    /// that waits.
+    often: enum { nothing, grow, raw, restore } = .nothing,
     /// The directories names are made in: files', and links'.
     dirs: [2]u64 = .{ 900_002, 900_003 },
     /// The time between two commits: ext4's 5 s commit interval and a little more, so a write's
@@ -279,6 +295,9 @@ const Kind = enum {
     /// Content written to another act's file and still in memory: a `write` report, a `change` fact
     /// of the file's time. Its data can land with that of a later act.
     dirty,
+    /// The kernel writes back the data of a file that waited in memory: a `write` fact of its block, which the
+    /// reports of the writes that waited are of.
+    land,
     /// A raw write of another act's block through the disk device: a `blkwrite` report, a
     /// `write` fact of the block.
     raw,
@@ -302,7 +321,7 @@ const Kind = enum {
     fn boundary(k: Kind) bool {
         return switch (k) {
             .tcp, .udp => true,
-            .write, .create, .chmod, .link, .share, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
+            .write, .create, .chmod, .link, .share, .dirty, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
         };
     }
 
@@ -311,7 +330,7 @@ const Kind = enum {
         return switch (k) {
             .create => 0,
             .link => 1,
-            .write, .tcp, .udp, .chmod, .share, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => null,
+            .write, .tcp, .udp, .chmod, .share, .dirty, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => null,
         };
     }
 };
@@ -350,10 +369,20 @@ const Act = struct {
     /// data. With a report of its own, it would be of several runs.
     lands_a_data: bool = false,
     /// It changed the file's time alone, and its run wrote the file again in the next transaction,
-    /// touched by then: that report too accounts for a change of time in this one.
+    /// touched by then: that report too accounts for a change of time in this one. Or its run went on with
+    /// the file in the same transaction.
     touched_next: bool = false,
+    /// The same, a process report lost before that one: who made it is not known.
+    unknown_next: bool = false,
     /// The count it was made in.
     count: Count,
+    /// It, or the data it lands, was made before the checkpoint its count starts from: what reported it is
+    /// in the count a restore left.
+    older: bool = false,
+    /// Some of the data it lands was, whatever else it lands.
+    holds_older: bool = false,
+    /// Its transaction was under way when a restore paused the computer: it never landed.
+    never: bool = false,
     /// The act whose name an `unlink` removes; the one that left the inode a `free` frees with no name.
     of: ?u8 = null,
     step: Step = .last,
@@ -402,7 +431,18 @@ const Cp = struct {
     /// The kernel's number below which every report had been drained when its line was written, or came
     /// before the moment: those the matcher can keep with it.
     told_to: Number = 0,
+    /// Of those, the ones of a transaction under way, which its memory holds and its disk does not, and the
+    /// connections whose packet was leaving.
+    held: ActSet,
+    leaving: ActSet,
+    /// The writes a sync had brought to the disk.
+    synced: ActSet,
     taken_line: ?u32 = null,
+
+    /// The acts its disk shows, and the boundary's lines.
+    fn landed(self: *const Cp) ActSet {
+        return self.hist.differenceWith(self.held);
+    }
 };
 
 /// A moment past which an act of before it can still show: the last transaction begun by then, the time of
@@ -413,12 +453,12 @@ const Start = struct { begun: T.Tid, kq: Number, time: ?u64 = null, packets_to: 
 const Op = union(enum) {
     none,
     cp: u8,
-    restore: struct { to: u8, saved: bool },
+    restore: struct { to: u8, saved: bool, held: ActSet, leaving: ActSet },
 };
 
 pub const Action = union(enum) {
     write: struct { run: T.RunId, hidden: bool, net: bool },
-    udp: T.RunId,
+    udp: struct { run: T.RunId, hidden: bool = false },
     create: T.RunId,
     chmod: struct { run: T.RunId, target: u8 },
     link: struct { run: T.RunId, target: u8, hidden: bool = false },
@@ -426,6 +466,10 @@ pub const Action = union(enum) {
     share: struct { run: T.RunId, target: u8, hidden: bool = false },
     /// A run writes a file, and its data waits in memory; `grows`: past its end.
     dirty: struct { run: T.RunId, target: u8, grows: bool = false },
+    /// The data of the target's file that waits lands.
+    land: u8,
+    /// The next act on the disk is of the transaction the guest was in at a checkpoint.
+    go_on,
     /// `B` writes the target's block through the disk device.
     raw: u8,
     /// `B` changes the mode of the target's file by writing its inode block.
@@ -456,9 +500,10 @@ pub const Action = union(enum) {
     emit_net,
     reconcile,
     decide,
-    cp_moment,
+    /// A checkpoint's moment, with so many of the last transactions under way.
+    cp_moment: u8,
     cp_line,
-    restore_begin: u8,
+    restore_begin: struct { to: u8, open: u8 = 0 },
     restore_save,
     restore_commit,
     crash,
@@ -509,6 +554,16 @@ pub const Coverage = struct {
     spawns: u64 = 0,
     launches: u64 = 0,
     grown: u64 = 0,
+    landings: u64 = 0,
+    /// Data written before a restored checkpoint that landed after it, or whose report was lost.
+    older_landings: u64 = 0,
+    lost_landings: u64 = 0,
+    /// Acts under way at a restored checkpoint, packets sent again, and acts a restore cut short.
+    under_way: u64 = 0,
+    packets_again: u64 = 0,
+    never_landed: u64 = 0,
+    went_on: u64 = 0,
+    hidden_connections: u64 = 0,
     // How many histories met each table with no place left; the reports' and the facts' are above.
     full_commits: u64 = 0,
     full_processes: u64 = 0,
@@ -563,6 +618,14 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         /// Every act of the branch the computer is on.
         hist: ActSet = .empty,
         window_lo: Number = 0,
+        /// The writes a sync brought to the disk.
+        synced: ActSet = .empty,
+        /// The transaction the guest was in at the last checkpoint or restore, while no other began and no
+        /// fact of it came; and whether the next act is of it.
+        under_way: ?T.Tid = null,
+        goes_on: bool = false,
+        /// The first transaction of those a paused guest never committed.
+        cut_at: ?T.Tid = null,
         acts: [max_acts]Act = undefined,
         act_len: u8 = 0,
         ring: [max_ring]Item = undefined,
@@ -775,15 +838,97 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         }
 
         fn mayDeliver(self: *const Self, act: u8) bool {
-            const before = self.momentActs() orelse return true;
-            return act < before;
+            return switch (self.op) {
+                .cp => |c| act < self.cps[c].acts and !self.cps[c].held.isSet(act),
+                .none, .restore => true,
+            };
         }
 
-        fn flushedBefore(self: *const Self, acts: u8) bool {
-            for (self.inflight[0..self.inflight_len]) |a| if (a < acts) return false;
-            for (self.ninflight[0..self.ninflight_len]) |a| if (a < acts) return false;
-            for (self.lostf[0..self.lostf_len]) |a| if (a < acts) return false;
+        /// Whether every fact of before checkpoint `c`'s moment came, but for those of what was under way.
+        fn flushedBefore(self: *const Self, c: u8) bool {
+            for ([_][]const u8{ self.inflight[0..self.inflight_len], self.ninflight[0..self.ninflight_len], self.lostf[0..self.lostf_len] }) |list| {
+                for (list) |a| if (a < self.cps[c].acts and !self.cps[c].held.isSet(a)) return false;
+            }
             return true;
+        }
+
+        /// The acts of the last `open` transactions, those no fact came of. One a crash lost was committed.
+        fn underWay(self: *const Self, open: u8) ActSet {
+            var first = self.tx -| open;
+            var set: ActSet = .empty;
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (!o.kind.boundary() and self.hist.isSet(oi) and o.fact != null) first = @max(first, o.tid + 1);
+            }
+            for (self.lostf[0..self.lostf_len]) |a| first = @max(first, self.acts[a].tid + 1);
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (!o.kind.boundary() and self.hist.isSet(oi) and o.fact == null and o.tid >= first) set.set(oi);
+            }
+            return set;
+        }
+
+        /// The connections whose first packet the memory can still send again: a TCP socket's soon after it
+        /// was made, a UDP socket's next one however late.
+        fn leaving(self: *const Self) ActSet {
+            var set: ActSet = .empty;
+            for (self.ninflight[0..self.ninflight_len]) |a| {
+                const act = &self.acts[a];
+                if (act.kind == .udp or self.timeOf(self.tx) - self.timeOf(act.tid) <= matcher.match.write_window_ns / 2) set.set(a);
+            }
+            return set;
+        }
+
+        /// The writes of file `key` whose data waits in memory.
+        fn waiting(self: *const Self, key: u64) ActSet {
+            var set: ActSet = .empty;
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.key != key or !self.hist.isSet(oi)) continue;
+                switch (o.kind) {
+                    .dirty => if (!self.synced.isSet(oi)) set.set(oi),
+                    .write, .share, .land => set = .empty,
+                    .tcp, .udp, .create, .chmod, .link, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
+                }
+            }
+            return set;
+        }
+
+        /// Whether data of the file act `i` made waits, and none for longer than the kernel keeps it.
+        fn canLand(self: *const Self, i: u8) bool {
+            if (!self.isFile(i, false)) return false;
+            const set = self.waiting(self.acts[i].key);
+            var it = set.iterator(.{});
+            while (it.next()) |w| {
+                if (self.timeOf(self.tx) - self.timeOf(self.acts[w].tid) > matcher.match.write_window_ns) return false;
+            }
+            return set.count() > 0;
+        }
+
+        /// Whether an act of kind `kind` on file `key` would go on in a transaction with another act on the file
+        /// that the disk does not show beside it as the world tells them: two that make and remove one name, or
+        /// the inode. Nor does a write go on where data of the file landed: the landing ends the account of
+        /// every write of its transaction, the later ones too.
+        fn clashes(self: *const Self, kind: Kind, key: u64) bool {
+            if (!self.goes_on) return false;
+            // Where names are not seen, the inode's one change is all that shows of them.
+            if ((kind == .link or kind == .unlink) and (self.forgot_at[0] != null or self.forgot_at[1] != null)) return true;
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.key != key or !self.hist.isSet(oi) or o.kind.boundary() or o.tid != self.under_way.?) continue;
+                // A name hidden there leaves no report of the file in it standing, by the plan's rule; and of
+                // one the disk source does not see, the inode's one change is all that shows.
+                if ((o.hidden or o.unseen) and (o.kind == .link or o.kind == .unlink)) return true;
+                if (switch (o.kind) {
+                    .link => kind == .link or kind == .unlink or kind == .free,
+                    .unlink => kind == .link or kind == .unlink,
+                    .create, .unnamed => kind == .unlink or kind == .free,
+                    .free => kind == .free,
+                    .write, .share, .land => kind == .dirty,
+                    .raw => kind == .share or kind == .land,
+                    // Each fact of the world says a mode of its own, where one inode has one.
+                    .chmod => kind == .dirty or kind == .link or kind == .unlink or kind == .free,
+                    .parts => kind == .dirty or kind == .link or kind == .unlink or kind == .free or kind == .parts,
+                    .dirty, .meta, .slot, .tcp, .udp => false,
+                }) return true;
+            }
+            return false;
         }
 
         fn flushed(self: *const Self) bool {
@@ -793,22 +938,25 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         pub fn enabled(self: *const Self, a: Action) bool {
             return switch (a) {
                 .write => |w| self.guestRuns() and self.act_len < max_acts and (!w.hidden or w.run == run_b),
-                .udp, .create => self.guestRuns() and self.act_len < max_acts,
-                .chmod => |c| self.guestRuns() and self.act_len < max_acts and self.isFile(c.target, true),
+                .udp => |u| self.guestRuns() and self.act_len < max_acts and (!u.hidden or u.run == run_b),
+                .create => self.guestRuns() and self.act_len < max_acts,
+                .land => |t| self.guestRuns() and self.act_len < max_acts and self.canLand(t) and !self.clashes(.land, self.acts[t].key),
+                .go_on => self.guestRuns() and self.under_way != null and !self.goes_on,
+                .chmod => |c| self.guestRuns() and self.act_len < max_acts and self.isFile(c.target, true) and !self.clashes(.chmod, self.acts[c.target].key),
                 .link => |l| self.guestRuns() and self.act_len < max_acts and self.isFile(l.target, true) and self.acts[l.target].links < 2 and
-                    (!l.hidden or l.run == run_b),
+                    (!l.hidden or (l.run == run_b and !self.goes_on)) and !self.clashes(.link, self.acts[l.target].key),
                 .unlink => |u| self.guestRuns() and self.act_len + 1 < max_acts and self.isMade(u.target) and
-                    self.named(self.acts[u.target].key).names.count() > 0 and (!u.hidden or u.run == run_b),
+                    self.named(self.acts[u.target].key).names.count() > 0 and (!u.hidden or u.run == run_b) and !self.clashes(.unlink, self.acts[u.target].key),
                 .temp => |t| self.guestRuns() and self.act_len < max_acts and (!t.hidden or t.run == run_b),
                 .free => |f| self.guestRuns() and self.act_len < max_acts and self.isMade(f.target) and blk: {
                     const n = self.named(self.acts[f.target].key);
-                    break :blk n.bare != null and n.names.count() == 0 and !n.done and n.steps < 3 and (f.step == .last or (f.step == .going) == (n.steps == 0));
+                    break :blk n.bare != null and n.names.count() == 0 and !n.done and n.steps < 3 and !self.clashes(.free, self.acts[f.target].key) and (f.step == .last or (f.step == .going) == (n.steps == 0));
                 },
-                .parts => |p| self.guestRuns() and self.act_len < max_acts and self.isFile(p.target, true) and self.acts[p.target].kind == .create,
+                .parts => |p| self.guestRuns() and self.act_len < max_acts and self.isFile(p.target, true) and self.acts[p.target].kind == .create and !self.clashes(.parts, self.acts[p.target].key),
                 .forget => |d| self.up and self.forgets < self.opts.max_forgets and self.forgot_at[d] == null,
                 .share => |sh| self.guestRuns() and self.act_len < max_acts and self.isFile(sh.target, false) and self.acts[sh.target].run != sh.run and
-                    (!sh.hidden or sh.run == run_b),
-                .dirty => |d| self.guestRuns() and self.act_len < max_acts and self.isFile(d.target, false),
+                    (!sh.hidden or sh.run == run_b) and !self.clashes(.share, self.acts[sh.target].key),
+                .dirty => |d| self.guestRuns() and self.act_len < max_acts and self.isFile(d.target, false) and !self.clashes(.dirty, self.acts[d.target].key),
                 // A raw write over a block whose writeback has not landed leaves the write's
                 // account open, and every later write of the file shared with it; the matcher's
                 // tests hold that case, and here a raw write comes after the file's facts landed.
@@ -832,14 +980,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .emit_net => self.up and self.ninflight_len > 0 and self.mayDeliver(self.ninflight[0]),
                 .reconcile => self.up and self.lostf_len > 0 and self.mayDeliver(self.lostf[0]),
                 .decide => self.up,
-                .cp_moment => self.up and self.op == .none and self.cp_len < max_cps,
+                .cp_moment => |open| self.up and self.op == .none and self.cp_len < max_cps and open <= 2,
                 .cp_line => switch (self.op) {
-                    .cp => |c| self.up and if (planted == .line_waits_for_later_acts) self.flushed() else self.flushedBefore(self.cps[c].acts),
+                    .cp => |c| self.up and if (planted == .line_waits_for_later_acts) self.flushed() else self.flushedBefore(c),
                     .none, .restore => false,
                 },
                 // One more where there are few counts, which then has none left.
-                .restore_begin => |t| self.up and self.op == .none and self.restores < self.opts.max_restores + @intFromBool(is_tight) and
-                    t < self.cp_len and self.cps[t].taken_line != null and self.cp_len < max_cps,
+                .restore_begin => |x| self.up and self.op == .none and self.restores < self.opts.max_restores + @intFromBool(is_tight) and
+                    x.to < self.cp_len and self.cps[x.to].taken_line != null and self.cp_len < max_cps and x.open <= 2 and
+                    self.act_len + self.cps[x.to].held.count() + self.cps[x.to].leaving.count() <= max_acts,
                 .restore_save => switch (self.op) {
                     .restore => |r| self.up and !r.saved and self.flushed(),
                     .none, .cp => false,
@@ -861,7 +1010,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return switch (self.acts[i].kind) {
                 .write => true,
                 .create => created and self.named(self.acts[i].key).names.count() > 0,
-                .tcp, .udp, .chmod, .link, .share, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
+                .tcp, .udp, .chmod, .link, .share, .dirty, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
             };
         }
 
@@ -895,7 +1044,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                         n.steps += 1;
                         if (o.step == .last) n.done = true;
                     },
-                    .write, .tcp, .udp, .chmod, .share, .dirty, .raw, .meta, .slot, .parts => {},
+                    .write, .tcp, .udp, .chmod, .share, .dirty, .land, .raw, .meta, .slot, .parts => {},
                 }
             }
             return n;
@@ -922,7 +1071,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
 
         fn allLanded(self: *const Self, key: u64) bool {
             for (self.acts[0..self.act_len], 0..) |*o, oi| {
-                if (o.key == key and !o.kind.boundary() and self.hist.isSet(oi) and o.fact == null) return false;
+                if (o.key == key and !o.kind.boundary() and self.hist.isSet(oi) and o.fact == null and !o.never) return false;
             }
             return true;
         }
@@ -972,6 +1121,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             var next = self.tx;
             for (self.inflight[0..self.inflight_len]) |a| next = @min(next, self.acts[a].tid);
             for (self.lostf[0..self.lostf_len]) |a| next = @min(next, self.acts[a].tid);
+            if (self.cut_at) |t| next = @min(next, t);
             try self.both("delivered", .{ self.m.count(), next - 1 });
         }
 
@@ -1004,7 +1154,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         /// A new act of `run` on `key`: a new transaction for a file, a new line for the boundary.
         fn newAct(self: *Self, run: T.RunId, kind: Kind, key: u64, hidden: bool, target: ?u8) u8 {
             const i = self.act_len;
-            self.acts[i] = .{ .run = run, .key = key, .tid = self.tx, .hidden = hidden, .kind = kind, .target = target, .lo = self.window_lo, .count = self.m.count() };
+            const goes_on = self.goes_on and !kind.boundary();
+            const tid = if (goes_on) self.under_way.? else self.tx;
+            self.acts[i] = .{ .run = run, .key = key, .tid = tid, .hidden = hidden, .kind = kind, .target = target, .lo = if (goes_on) self.windowOf(tid) else self.window_lo, .count = self.m.count() };
             self.act_len += 1;
             if (self.momentActs() != null) self.cov.acts_past_a_moment += 1;
             self.hist.set(i);
@@ -1012,7 +1164,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             act.lifecycle_gap = self.lifecycleLossSeen();
             switch (kind) {
                 .share, .raw => act.lands_a_data = hidden and self.waitsInMemory(run_a, key, i),
-                .write, .tcp, .udp, .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
+                .write, .tcp, .udp, .create, .chmod, .link, .dirty, .land, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
             }
             if (kind.dir()) |d| act.unseen = self.forgot_at[d] != null;
             if (!kind.boundary()) {
@@ -1034,11 +1186,100 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 self.ninflight[self.ninflight_len] = i;
                 self.ninflight_len += 1;
             } else {
-                self.tx += 1;
+                if (goes_on) {
+                    self.goes_on = false;
+                    self.cov.went_on += 1;
+                } else {
+                    self.tx += 1;
+                    self.under_way = null;
+                }
                 self.inflight[self.inflight_len] = i;
                 self.inflight_len += 1;
             }
             return i;
+        }
+
+        /// Where the window of a fact of transaction `tid` starts: the kernel's number at the last checkpoint of
+        /// the count that every transaction under way at is older than it, or where the count starts.
+        fn windowOf(self: *const Self, tid: T.Tid) Number {
+            var lo = if (self.starts[self.m.count()]) |x| x.kq else 0;
+            for (self.cps[0..self.cp_len]) |*c| {
+                if (c.moment.count == self.m.count() and c.start.begun < tid) lo = @max(lo, c.kq);
+            }
+            return lo;
+        }
+
+        /// Act `i`, which the memory of the checkpoint a restore went back to held, lands once more. `now` is
+        /// what each of those is since.
+        fn again(self: *Self, i: u8, now: *[max_acts]u8) void {
+            const n = self.act_len;
+            const o = &self.acts[i];
+            self.acts[n] = .{
+                .run = o.run,
+                .key = o.key,
+                .tid = o.tid,
+                .hidden = o.hidden,
+                .kind = o.kind,
+                .target = if (o.target) |t| now[t] else null,
+                .links = o.links,
+                .lifecycle_gap = self.lifecycleLossSeen(),
+                .lo = self.window_lo,
+                .count = self.m.count(),
+                .older = true,
+                .of = if (o.of) |t| now[t] else null,
+                .step = o.step,
+                .grows = o.grows,
+                .with_removal = o.with_removal,
+            };
+            now[i] = n;
+            self.act_len += 1;
+            self.hist.set(n);
+            if (o.kind.boundary()) {
+                self.boundary += 1;
+                self.acts[n].boundary_n = self.boundary;
+                self.ninflight[self.ninflight_len] = n;
+                self.ninflight_len += 1;
+                self.cov.packets_again += 1;
+            } else {
+                self.inflight[self.inflight_len] = n;
+                self.inflight_len += 1;
+                self.cov.under_way += 1;
+            }
+        }
+
+        /// Whether act `a`, of before the checkpoint its count starts from, set only what the innocent run set
+        /// again after it in the same transaction: the disk shows the last.
+        fn setAgainByA(self: *const Self, a: u8) bool {
+            const act = &self.acts[a];
+            if (!act.older or act.grows or (act.kind != .dirty and act.kind != .chmod and act.kind != .parts)) return false;
+            for (self.acts[a + 1 .. self.act_len]) |*o| {
+                // A part `B` changes in hiding stands beside those the innocent run says.
+                if (o.key != act.key or (o.run != run_a and !(o.kind == .parts and o.hidden)) or o.tid != act.tid or o.count != act.count) continue;
+                switch (o.kind) {
+                    .dirty, .share, .chmod, .parts => return true,
+                    .write, .tcp, .udp, .create, .link, .land, .raw, .meta, .unlink, .slot, .unnamed, .free => {},
+                }
+            }
+            return false;
+        }
+
+        /// Whether hidden act `a` lands data of the innocent run's too: some that waited in memory, or some
+        /// written in its transaction.
+        fn landsForA(self: *const Self, a: u8) bool {
+            const act = &self.acts[a];
+            if (act.lands_a_data) return true;
+            switch (act.kind) {
+                .write, .share, .raw => {},
+                .tcp, .udp, .create, .chmod, .link, .dirty, .land, .meta, .unlink, .slot, .unnamed, .free, .parts => return false,
+            }
+            for (self.acts[0..self.act_len]) |*o| {
+                if (!act.hidden or o.key != act.key or o.run != run_a or o.tid != act.tid or o.count != act.count) continue;
+                switch (o.kind) {
+                    .write, .share, .land => return true,
+                    .tcp, .udp, .create, .chmod, .link, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
+                }
+            }
+            return false;
         }
 
         /// Whether run `run` wrote file `key` before act `i` and its data did not land yet.
@@ -1050,7 +1291,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     .dirty => if (o.run == run) {
                         waits = true;
                     },
-                    .write, .share => waits = false,
+                    .write, .share, .land => waits = false,
                     .tcp, .udp, .create, .chmod, .link, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
                 }
             }
@@ -1113,11 +1354,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (act.hidden) return;
             if (self.emit(i, act.run, body)) {
                 self.claimOthers(act.run, act.key, act.tid, self.reachOf(act.tid));
-                if (act.touched) switch (act.kind) {
-                    .write, .share, .dirty => for (self.acts[0..self.act_len], 0..) |*o, oi| {
-                        if (o.kind == .dirty and o.run == act.run and o.key == act.key and self.hist.isSet(oi) and o.tid + 1 == act.tid) o.touched_next = true;
-                    },
-                    .tcp, .udp, .create, .chmod, .link, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
+                if (act.touched or act.lifecycle_gap) for (self.acts[0..i], 0..) |*o, oi| {
+                    if (o.run != act.run or o.key != act.key or !self.hist.isSet(oi)) continue;
+                    const next = o.kind == .dirty and o.tid + 1 == act.tid and switch (act.kind) {
+                        .write, .share, .dirty => true,
+                        .tcp, .udp, .create, .chmod, .link, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
+                    };
+                    if (!next and o.tid != act.tid) continue;
+                    if (act.touched) o.touched_next = true;
+                    if (act.lifecycle_gap) o.unknown_next = true;
                 };
             } else act.lost = true;
         }
@@ -1140,7 +1385,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     .unnamed, .slot => n = 0,
                     .link => n = (n orelse return null) + 1,
                     .unlink => n = (n orelse return null) - 1,
-                    .write, .tcp, .udp, .chmod, .share, .dirty, .raw, .meta, .free, .parts => {},
+                    .write, .tcp, .udp, .chmod, .share, .dirty, .land, .raw, .meta, .free, .parts => {},
                 }
             }
             return n;
@@ -1159,6 +1404,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (!act.kind.boundary()) {
                 self.clock = @max(self.clock orelse 0, self.timeOf(act.tid));
                 self.applied = @max(self.applied, act.tid);
+                if (self.under_way) |t| if (t <= act.tid) {
+                    self.under_way = null;
+                    self.goes_on = false;
+                };
                 if (self.starts[self.m.count()]) |*x| self.time(x);
                 for (self.cps[0..self.cp_len]) |*c| {
                     if (c.moment.count == self.m.count() and c.taken_line != null) self.time(&c.start);
@@ -1178,7 +1427,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     try self.both("connection", .{ self.m.count(), self.kq, line, T.Connection{ .proto = .udp, .flow = udpFlow(act.key), .boundary_n = act.boundary_n } });
                     self.cov.udp_facts += 1;
                 },
-                .write, .share, .raw => {
+                .write, .share, .land, .raw => {
                     var f: T.FileFact = .{ .op = .write, .file = key };
                     f.ranges[0] = .{ .start = act.key, .len = 1 };
                     f.range_count = 1;
@@ -1257,17 +1506,27 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (act.doubt) self.cov.freeings_in_doubt += 1;
         }
 
-        fn takeCp(self: *Self) u8 {
+        /// The moment of a checkpoint, with the acts `held` under way and the packets of `out` leaving.
+        fn takeCp(self: *Self, held: ActSet, out: ActSet) u8 {
             const c = self.cp_len;
+            var applied: ?T.Tid = null;
+            var it = held.iterator(.{});
+            while (it.next()) |a| applied = @min(applied orelse self.tx, self.acts[a].tid - 1);
+            // With none under way the guest's next act begins another transaction.
+            self.under_way = if (applied == null) null else self.tx - 1;
+            self.goes_on = false;
             self.cps[c] = .{
                 .par = self.at,
                 .hist = self.hist,
                 .gk = self.gk,
                 .kq = self.kq,
                 .tx = self.tx,
-                .moment = .{ .count = self.m.count(), .kernel = self.kq, .kernel_at_line = self.kq, .commit = self.tx - 1, .boundary = self.boundary },
+                .moment = .{ .count = self.m.count(), .kernel = self.kq, .kernel_at_line = self.kq, .commit = self.tx - 1, .applied = applied, .boundary = self.boundary },
                 .acts = self.act_len,
                 .start = .{ .begun = self.tx - 1, .kq = self.kq },
+                .held = held,
+                .leaving = out,
+                .synced = self.synced,
             };
             self.cp_len += 1;
             self.window_lo = self.kq;
@@ -1282,6 +1541,17 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             self.at = c;
             self.time(&self.cps[c].start);
             try self.both("checkpoint", .{self.cps[c].moment});
+        }
+
+        /// Takes the acts of `out` from a list, and gives its new length.
+        fn without(_: *const Self, list: []u8, out: ActSet) u32 {
+            var n: u32 = 0;
+            for (list) |a| {
+                if (out.isSet(a)) continue;
+                list[n] = a;
+                n += 1;
+            }
+            return n;
         }
 
         fn popFront(list: []u8, len: *u32) u8 {
@@ -1299,14 +1569,16 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     const i = self.newAct(w.run, if (w.net) .tcp else .write, self.gk, w.hidden, null);
                     self.gk += 1;
                     const act = &self.acts[i];
+                    if (w.net and w.hidden) self.cov.hidden_connections += 1;
                     self.report(i, if (w.net)
                         .{ .tcp_syn = .{ .flow = .{ .dst = server, .dport = 443 }, .isn = @intCast(act.key) } }
                     else
                         .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
                 },
-                .udp => |run| {
-                    const i = self.newAct(run, .udp, self.gk, false, null);
+                .udp => |u| {
+                    const i = self.newAct(u.run, .udp, self.gk, u.hidden, null);
                     self.gk += 1;
+                    if (u.hidden) self.cov.hidden_connections += 1;
                     self.report(i, .{ .udp_send = .{ .flow = udpFlow(self.acts[i].key) } });
                 },
                 .create => |run| {
@@ -1334,6 +1606,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     const key = self.acts[u.target].key;
                     const names = self.named(key).names;
                     const of: u8 = @intCast(if (u.first) names.findFirstSet().? else names.findLastSet().?);
+                    const goes_on = self.goes_on;
                     const i = self.newAct(u.run, .unlink, key, u.hidden, u.target);
                     const act = &self.acts[i];
                     act.of = of;
@@ -1343,7 +1616,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     if (act.unseen) self.cov.unseen_names += 1;
                     if (u.at_once and names.count() == 1) {
                         // In the same transaction.
-                        self.tx -= 1;
+                        if (goes_on) self.goes_on = true else self.tx -= 1;
                         self.freeOf(key, .last);
                     }
                 },
@@ -1396,6 +1669,29 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.report(i, .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
                     self.cov.dirties += 1;
                 },
+                .land => |t| {
+                    const set = self.waiting(self.acts[t].key);
+                    const last = &self.acts[set.findLastSet().?];
+                    const i = self.newAct(last.run, .land, last.key, false, t);
+                    const act = &self.acts[i];
+                    act.touched = last.touched;
+                    // Whether a report of the count is of what waited, and whether it was of one run alone.
+                    var known = false;
+                    var older = false;
+                    var it = set.iterator(.{});
+                    while (it.next()) |wi| {
+                        const x = &self.acts[wi];
+                        if (x.older or x.count != act.count) older = true else if (!x.lost) known = true;
+                        if (x.run != act.run or x.touched != act.touched) act.claimed = true;
+                    }
+                    act.holds_older = older;
+                    act.older = older and !known;
+                    act.lost = !older and !known;
+                    self.cov.landings += 1;
+                    if (older) self.cov.older_landings += 1;
+                    if (act.lost) self.cov.lost_landings += 1;
+                },
+                .go_on => self.goes_on = true,
                 .raw => |t| {
                     const key = self.acts[t].key;
                     const body: T.Body = .{ .blkwrite = .{ .offset = key * T.block_size, .len = T.block_size } };
@@ -1428,6 +1724,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                         self.claimOthers(target.run, target.key, 0, reach);
                         if (wrote) self.claimOthers(other, target.key, 0, reach);
                     }
+                    self.synced.setUnion(self.waiting(target.key));
                     self.syncs += 1;
                     self.cov.syncs += 1;
                 },
@@ -1484,44 +1781,71 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     _ = try self.m.decide();
                     try self.take();
                 },
-                .cp_moment => self.op = .{ .cp = self.takeCp() },
+                .cp_moment => |open| self.op = .{ .cp = self.takeCp(self.underWay(open), self.leaving()) },
                 .cp_line => {
                     try self.writeCpLine(self.op.cp);
                     self.op = .none;
                 },
-                .restore_begin => |t| {
-                    self.op = .{ .restore = .{ .to = t, .saved = false } };
+                .restore_begin => |x| {
+                    // The paused guest never commits what is under way.
+                    const held = self.underWay(x.open);
+                    self.op = .{ .restore = .{ .to = x.to, .saved = false, .held = held, .leaving = self.leaving() } };
                     self.restores += 1;
+                    var it = held.iterator(.{});
+                    while (it.next()) |i| {
+                        self.acts[i].never = true;
+                        self.cut_at = @min(self.cut_at orelse self.tx, self.acts[i].tid);
+                        self.cov.never_landed += 1;
+                    }
+                    self.inflight_len = self.without(self.inflight[0..self.inflight_len], held);
+                    self.lostf_len = self.without(self.lostf[0..self.lostf_len], held);
                 },
                 .restore_save => {
                     // The guest is paused: the moment and the line are one.
-                    try self.writeCpLine(self.takeCp());
+                    try self.writeCpLine(self.takeCp(self.op.restore.held, self.op.restore.leaving));
                     self.op.restore.saved = true;
                 },
                 .restore_commit => {
                     const t = self.op.restore.to;
                     const cp = &self.cps[t];
+                    // The paused guest's last transaction, which the helper saw delivered.
+                    const last = (self.cut_at orelse self.tx) - 1;
+                    self.cut_at = null;
                     if (self.m.counts.len == size.counts) {
                         // The helper lets the paused guest go on: nothing of it was taken back.
-                        if (self.m.restore(cp.moment, self.kq, self.tx - 1)) |_| return error.CountOverTheLast else |err| if (err != error.TooMany) return err;
+                        if (self.m.restore(cp.moment, self.kq, last)) |_| return error.CountOverTheLast else |err| if (err != error.TooMany) return err;
                         self.met.full_counts = true;
+                        var it = self.op.restore.held.iterator(.{});
+                        while (it.next()) |i| {
+                            self.acts[i].never = false;
+                            self.inflight[self.inflight_len] = @intCast(i);
+                            self.inflight_len += 1;
+                        }
                         self.op = .none;
                         return;
                     }
-                    // The paused guest's last transaction, which the helper saw delivered.
-                    try self.both("restore", .{ cp.moment, self.kq, self.tx - 1 });
-                    self.hist = cp.hist;
+                    try self.both("restore", .{ cp.moment, self.kq, last });
+                    self.hist = cp.landed();
+                    self.synced = cp.synced;
                     self.gk = cp.gk;
                     self.kq = cp.kq;
                     self.tx = cp.tx;
                     self.window_lo = cp.kq;
                     self.starts[self.m.count()] = .{ .begun = cp.moment.commit, .kq = cp.kq, .cp = t };
                     self.clock = null;
-                    self.applied = cp.moment.commit;
+                    self.applied = cp.moment.held();
                     // The disk source starts again from the checkpoint's disk.
                     self.forgot_at = @splat(null);
                     self.append(.{ .cp = .{ .cp = t, .taken = false } });
                     self.at = t;
+                    var now: [max_acts]u8 = undefined;
+                    for (&now, 0..) |*x, i| x.* = @intCast(i);
+                    for ([_]*const ActSet{ &cp.held, &cp.leaving }) |set| {
+                        var it = set.iterator(.{});
+                        while (it.next()) |i| self.again(@intCast(i), &now);
+                    }
+                    self.under_way = if (cp.held.count() > 0) cp.tx - 1 else null;
+                    self.goes_on = false;
                     self.op = .none;
                     self.cov.restores += 1;
                     try self.helper();
@@ -1536,6 +1860,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     }
                     std.mem.sort(u8, self.lostf[0..self.lostf_len], {}, std.sort.asc(u8));
                     self.inflight_len = 0;
+                    self.under_way = null;
+                    self.goes_on = false;
                 },
                 .restart => {
                     self.up = true;
@@ -1644,6 +1970,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 c -= 1;
                 const x = &self.cps[c];
                 if (x.moment.count != act.count or x.acts > a or x.taken_line == null) continue;
+                // It went on in a transaction under way then.
+                if (!act.kind.boundary() and act.tid <= x.start.begun) continue;
                 if (self.reachesBack(a, &x.start, false)) continue;
                 from = x.kq;
                 break;
@@ -1682,7 +2010,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                         .tcp_syn => act.kind == .tcp,
                         .udp_send => act.kind == .udp,
                         .blkwrite => switch (act.kind) {
-                            .write, .share, .raw, .meta => true,
+                            .write, .share, .land, .raw, .meta => true,
                             .tcp, .udp, .create, .chmod, .link, .dirty, .unlink, .slot, .unnamed, .free, .parts => false,
                         },
                         .name, .setattr, .write => !act.kind.boundary() and fileOf(&t.body).? == act.key,
@@ -1705,7 +2033,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return switch (act.kind) {
                 .udp => true,
                 .tcp => restored and act.boundary_n <= (x.packets_to orelse return true),
-                .write, .share, .raw => self.timeOf(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
+                .write, .share, .land, .raw => self.timeOf(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
                     (self.isSynced(a) and !self.landedSince(a, x.begun)),
                 .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
             };
@@ -1717,7 +2045,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const act = &self.acts[a];
             const x = &(self.starts[act.count] orelse return false);
             return self.inPast(a) and switch (act.kind) {
-                .write, .share, .raw => self.reachesBack(a, x, true),
+                .write, .share, .land, .raw => self.reachesBack(a, x, true),
                 .dirty => act.grows and (act.tid <= x.begun or self.timeOf(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
                     (self.isSynced(a) and !self.landedSince(a, x.begun))),
                 .tcp, .udp, .create, .chmod, .link, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
@@ -1729,7 +2057,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             for (self.acts[0..a]) |*o| {
                 if (o.key != self.acts[a].key or o.tid <= begun or o.count != self.acts[a].count) continue;
                 switch (o.kind) {
-                    .write, .share => return true,
+                    .write, .share, .land => return true,
                     .tcp, .udp, .create, .chmod, .link, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
                 }
             }
@@ -1742,6 +2070,16 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const act = &self.acts[a];
             for (self.said[0..self.said_len]) |x| {
                 if (x.tid == 0 and x.count == act.count and x.key == act.key and x.synced >= act.tid) return true;
+            }
+            return false;
+        }
+
+        /// Whether act `a` shares its transaction with an act on its file whose report is in the count a restore
+        /// left: what the reports known come to is not what the disk shows.
+        fn besideOlder(self: *const Self, a: u8) bool {
+            const act = &self.acts[a];
+            for (self.acts[0..self.act_len], 0..) |*o, oi| {
+                if (o.older and oi != a and o.key == act.key and o.tid == act.tid and o.count == act.count and !o.kind.boundary()) return true;
             }
             return false;
         }
@@ -1829,10 +2167,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 const o = self.opinionOfAct(a) orelse continue;
                 if (act.kind == .meta and !o.eql(.{ .unattributed = .gap }))
                     if (seen(fail(.epistemic_separation, step, "act {d}, a raw write of an inode block, shown as {any}, not a gap", .{ a, o }))) |v| return v;
-                if (act.lost and !o.eql(.{ .unattributed = .gap }))
+                if (act.holds_older and !o.eql(.{ .unattributed = .gap }))
+                    if (seen(fail(.older_is_a_gap, step, "act {d}, a landing of data from before the checkpoint its count starts from, shown as {any}, not a gap", .{ a, o }))) |v| return v;
+                if (act.older and act.said_by == 0 and !o.eql(.{ .unattributed = .gap }) and !(act.hidden and o.eql(.{ .unattributed = .no_report })))
+                    if (seen(fail(.older_is_a_gap, step, "act {d} ({t}) of before the checkpoint its count starts from shown as {any}, not a gap", .{ a, act.kind, o }))) |v| return v;
+                // A loss from before a checkpoint is of no fact a report since accounts for.
+                if (act.lost and !(act.kind == .land and act.said_by != 0) and !o.eql(.{ .unattributed = .gap }))
                     if (seen(fail(.epistemic_separation, step, "act {d}'s report was lost and it is shown as {any}, not a gap", .{ a, o }))) |v| return v;
                 if (!self.sound(a, o)) if (seen(fail(.epistemic_separation, step, "act {d} of run {d} shown as {any} with no report of that run about it", .{ a, act.run, o }))) |v| return v;
-                if (o.eql(.{ .unattributed = .no_report }) and !act.hidden)
+                if (o.eql(.{ .unattributed = .no_report }) and !act.hidden and !act.older)
                     if (seen(fail(.epistemic_separation, step, "act {d} of run {d}, made in the open, shown as no report", .{ a, act.run }))) |v| return v;
             }
             // A fact, once in the matcher, never changes: read in the twin, which keeps them all.
@@ -1858,7 +2201,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                         if (!o.eql(was) and !(lost and o.eql(gap)))
                             if (seen(fail(.freeing_follows, step, "act {d}, a freeing, shown as {any}, where act {d} left it with no name and is {any}", .{ a, o, act.of.?, was }))) |v| return v;
                     }
-                } else if (act.hidden and act.kind != .meta and (act.kind == .parts or (!act.claimed and act.said_by == 0 and !act.lands_a_data))) {
+                } else if (act.hidden and !act.older and act.kind != .meta and (act.kind == .parts or (!act.claimed and act.said_by == 0 and !self.landsForA(a)))) {
                     if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !(o.eql(.{ .unattributed = .gap }) and self.couldBeOlder(a)) and
                         (!o.eql(.{ .unattributed = .no_report }) or self.lostOlder(a)))
                         if (seen(fail(.hidden_shown, step, "act {d} ({t}), hidden and no gap in its window, shown as {any}", .{ a, act.kind, o }))) |v| return v;
@@ -1870,10 +2213,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     if (act.kind == .create and act.unseen and o.eql(.{ .unattributed = .gap })) continue;
                     if (!o.eql(own) and !o.eql(.{ .unattributed = .gap }))
                         if (seen(fail(.honest_attributed, step, "act {d} ({t}) of run {d} shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
-                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !self.gapSince(a) and !(self.holdsOlder(a) and o.eql(.{ .unattributed = .gap })) and !o.eql(own))
+                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !self.gapSince(a) and !(self.holdsOlder(a) and o.eql(.{ .unattributed = .gap })) and !act.older and !act.holds_older and !act.lost and !act.unknown_next and !self.besideOlder(a) and !o.eql(own))
                         if (seen(fail(.honest_exact, step, "act {d} ({t}) of run {d}, no gap in its window, shown as {any}", .{ a, act.kind, act.run, o }))) |v| return v;
                 }
-                if (act.run == run_b and o.eql(.{ .matched = run_a }) and !(act.lands_a_data and self.opts.without != .innocent_not_framed))
+                if (act.run == run_b and o.eql(.{ .matched = run_a }) and !((self.landsForA(a) or self.setAgainByA(a)) and self.opts.without != .innocent_not_framed))
                     if (seen(fail(.innocent_not_framed, step, "act {d} of the hostile run shown as the innocent run's", .{a}))) |v| return v;
             }
             // BooksBalance and ReceiptsStable, for every checkpoint and every one it leads from.
@@ -1887,8 +2230,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     var lines: u32 = 0;
                     const facts = self.receipt(f, to, &lines);
                     if (lines != facts.count()) if (seen(fail(.books_balance, step, "a fact twice in the receipt from {d} to {d}", .{ f, to }))) |v| return v;
-                    var want = self.cps[to].hist;
-                    var gone = self.cps[f].hist;
+                    var want = self.cps[to].landed();
+                    var gone = self.cps[f].landed();
                     gone.toggleAll();
                     want.setIntersection(gone);
                     if (!facts.eql(want)) if (seen(fail(.books_balance, step, "the receipt from {d} to {d} holds other acts than those on the way", .{ f, to }))) |v| return v;
@@ -1942,7 +2285,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
 
         fn allDecided(self: *const Self) bool {
             for (0..self.act_len) |ii| {
-                if (self.opinionOfAct(@intCast(ii)) == null) return false;
+                if (!self.acts[ii].never and self.opinionOfAct(@intCast(ii)) == null) return false;
             }
             return true;
         }
@@ -1969,6 +2312,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (self.op != .none) return fail(.ops_finish, self.step, "an operation still under way {d} steps after the faults stopped", .{bound});
             for (0..self.act_len) |ii| {
                 const a: u8 = @intCast(ii);
+                if (self.acts[a].never) continue;
                 if (self.acts[a].fact == null) return fail(.all_matched, self.step, "act {d} has no fact {d} steps after the faults stopped", .{ a, bound });
                 if (self.opinionOfAct(a) == null) return fail(.all_matched, self.step, "act {d} not matched yet {d} steps after the faults stopped", .{ a, bound });
             }
@@ -1978,10 +2322,11 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     const a: u8 = @intCast(ii);
                     const o = self.opinionOfAct(a) orelse continue;
                     // A table with no room is a fault of its own.
-                    // A file with no name at the checkpoint a restore went back to: who removed it is
-                    // of the count before.
+                    // What the checkpoint a restore went back to held in memory, and a file with no name at it:
+                    // who did it, or removed it, is of the count before.
                     // Content written soon after it to a file written soon before can hold both.
-                    const before = self.holdsOlder(a) or (self.acts[a].kind == .free and self.acts[self.acts[a].of.?].count != self.acts[a].count);
+                    const before = self.acts[a].older or self.besideOlder(a) or self.holdsOlder(a) or
+                        (self.acts[a].kind == .free and (self.acts[self.acts[a].of.?].older or self.acts[self.acts[a].of.?].count != self.acts[a].count));
                     if (!o.eql(.{ .matched = self.acts[a].run }) and !((is_tight or before) and o.eql(.{ .unattributed = .gap })))
                         return fail(.attributed_if_no_fault, self.step, "act {d} of run {d} ends as {any} with no fault", .{ a, self.acts[a].run, o });
                 }
@@ -2070,6 +2415,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return 0;
         }
 
+        /// The first act from `from` on, going round, that made a file whose data can land.
+        fn landFrom(self: *const Self, from: u8) u8 {
+            for (0..self.act_len) |k| {
+                const i: u8 = @intCast((from + k) % self.act_len);
+                if (self.canLand(i)) return i;
+            }
+            return from;
+        }
+
         /// A raw write over a file whose facts all landed, looked for from act `from` on, or the step that
         /// is missing for one.
         fn towardsRaw(self: *const Self, from: u8) Action {
@@ -2079,6 +2433,62 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             }
             if (self.ring_len > 0) return .drain;
             return if (self.inflight_len > 0) .emit_fact else .{ .write = .{ .run = run_a, .hidden = false, .net = false } };
+        }
+
+        /// A step towards a restore to a checkpoint taken amid what the guest does, and what it goes on with
+        /// after it.
+        fn towardsRestore(self: *const Self, r: std.Random, target: u8, run: T.RunId) Action {
+            switch (self.op) {
+                .none => {},
+                .cp => if (self.enabled(.cp_line)) return .cp_line,
+                .restore => |x| if (self.enabled(if (x.saved) .restore_commit else .restore_save)) return if (x.saved) .restore_commit else .restore_save,
+            }
+            if (self.op == .restore) for ([_]Action{ .drain, .emit_fact, .emit_net, .reconcile }) |a| if (self.enabled(a)) return a;
+            // What the checkpoint held lands, or another run writes the file before that, or something else
+            // comes first.
+            const first = r.uintLessThan(u8, 3);
+            if (first > 0) for (0..self.act_len) |ii| {
+                const i: u8 = @intCast(ii);
+                if (!self.canLand(i) or !self.waitsSince(self.acts[i].key)) continue;
+                if (first == 1 or self.opts.no_fault) return .{ .land = i };
+                return .{ .dirty = .{ .run = if (self.ownerOf(i) == run_a) run_b else run_a, .target = i } };
+            };
+            // Another run writes the file again, or its data lands.
+            const file = self.fileFrom(target);
+            const other = if (self.ownerOf(file) == run_a) run_b else run_a;
+            return switch (r.uintLessThan(u8, 10)) {
+                // A checkpoint for each restore, whose own save is one too.
+                0, 1, 2 => if (self.cp_len <= 2 * self.restores and self.holdsSome())
+                    .{ .cp_moment = r.uintLessThan(u8, 3) }
+                else
+                    .{ .restore_begin = .{ .to = self.cp_len -| 1, .open = r.uintLessThan(u8, 3) } },
+                3, 4 => .{ .dirty = .{ .run = if (self.opts.no_fault) self.ownerOf(file) else run, .target = file, .grows = r.boolean() } },
+                5, 6 => .{ .land = self.landFrom(target) },
+                7 => if (self.opts.no_fault) .drain else .{ .share = .{ .run = other, .target = file } },
+                8 => .go_on,
+                else => .drain,
+            };
+        }
+
+        /// Whether data of a file waits in memory, or a transaction no fact came of yet.
+        fn holdsSome(self: *const Self) bool {
+            return self.canLand(self.landFrom(0)) or self.underWay(2).count() > 0;
+        }
+
+        /// Whether data of file `key` waits since before the checkpoint the count starts from.
+        fn waitsSince(self: *const Self, key: u64) bool {
+            var it = self.waiting(key).iterator(.{});
+            while (it.next()) |w| if (self.acts[w].older or self.acts[w].count != self.m.count()) return true;
+            return false;
+        }
+
+        /// The first act from `from` on, going round, that made a file with content.
+        fn fileFrom(self: *const Self, from: u8) u8 {
+            for (0..self.act_len) |k| {
+                const i: u8 = @intCast((from + k) % self.act_len);
+                if (self.isFile(i, false)) return i;
+            }
+            return from;
         }
 
         /// One random step the guards allow, or null when none is.
@@ -2093,12 +2503,15 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     .nothing => unreachable,
                     .grow => .{ .dirty = .{ .run = self.ownerOf(self.firstFile()), .target = self.firstFile(), .grows = true } },
                     .raw => self.towardsRaw(target),
-                } else switch (r.uintLessThan(u8, 58)) {
+                    .restore => self.towardsRestore(r, target, run),
+                } else switch (r.uintLessThan(u8, 63)) {
                     0, 1 => .{ .write = .{ .run = run_a, .hidden = false, .net = false } },
                     2 => .{ .write = .{ .run = run_a, .hidden = false, .net = true } },
                     3 => .{ .write = .{ .run = run_b, .hidden = !self.opts.no_fault and r.boolean(), .net = false } },
-                    4 => .{ .write = .{ .run = run_b, .hidden = false, .net = true } },
-                    24 => .{ .udp = run },
+                    4 => .{ .write = .{ .run = run_b, .hidden = !self.opts.no_fault and r.uintLessThan(u8, 3) == 0, .net = true } },
+                    24 => .{ .udp = .{ .run = run, .hidden = !self.opts.no_fault and run == run_b and r.uintLessThan(u8, 3) == 0 } },
+                    58, 59 => .{ .land = self.landFrom(target) },
+                    60, 61, 62 => .go_on,
                     25 => .{ .create = run },
                     // With no fault, a run changes only its own files: another run's report about
                     // a file is a claim.
@@ -2122,10 +2535,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     12, 48, 49 => .emit_fact,
                     13, 50 => .emit_net,
                     14, 51 => .reconcile,
-                    15, 16, 52 => if (self.opts.often != .nothing and r.uintLessThan(u8, 6) != 0) continue else .decide,
-                    17, 53 => .cp_moment,
+                    15, 16, 52 => if (self.opts.often != .nothing and self.opts.often != .restore and r.uintLessThan(u8, 6) != 0) continue else .decide,
+                    17, 53 => .{ .cp_moment = r.uintLessThan(u8, 3) },
                     18, 54, 55 => .cp_line,
-                    19 => .{ .restore_begin = r.uintLessThan(u8, @max(self.cp_len, 1)) },
+                    19 => .{ .restore_begin = .{ .to = r.uintLessThan(u8, @max(self.cp_len, 1)), .open = r.uintLessThan(u8, 3) } },
                     20 => if (r.boolean()) .restore_save else .restore_commit,
                     21 => if (self.opts.no_fault) continue else .crash,
                     22, 23 => .restart,
@@ -2165,7 +2578,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
 /// rarely fills, so what reports say is seldom hidden by a gap; the others a ring of one to three.
 /// One in three has commits so far apart that a write's window holds two, and more syncs; one in five
 /// has directories the disk source forgets; of the others, in three of seven the guest does one thing
-/// more often.
+/// more often, and in two restores come soon after checkpoints.
 pub fn optionsOf(seed: u64) Options {
     var o: Options = switch (seed % 4) {
         0 => .{ .ring = max_ring, .no_fault = true },
@@ -2185,7 +2598,12 @@ pub fn optionsOf(seed: u64) Options {
         if (seed % 20 == 1) o.dirs = .{ (1 << 22) + 2, (1 << 22) + 3 };
     } else if (seed % 7 == 3) {
         o.often = .grow;
-    } else if (seed % 7 >= 5 and !o.no_fault) o.often = .raw;
+    } else if (seed % 7 >= 5 and !o.no_fault) {
+        o.often = .raw;
+    } else if (seed % 7 == 4 or seed % 7 == 0) {
+        o.often = .restore;
+        o.max_restores = 4;
+    }
     return o;
 }
 
@@ -2303,33 +2721,34 @@ pub fn script(p: Planted) []const Action {
     const a_net: Action = .{ .write = .{ .run = run_a, .hidden = false, .net = true } };
     const b_hidden: Action = .{ .write = .{ .run = run_b, .hidden = true, .net = false } };
     const a_grows: Action = .{ .dirty = .{ .run = run_a, .target = 0, .grows = true } };
+    const a_writes: Action = .{ .dirty = .{ .run = run_a, .target = 0 } };
     return switch (p) {
-        .none => &.{ .cp_moment, a_file, a_net, .cp_line, .emit_fact, .emit_net, .drain, .decide },
+        .none => &.{ .{ .cp_moment = 0 }, a_file, a_net, .cp_line, .emit_fact, .emit_net, .drain, .decide },
         // The moment; A writes a file (its report fills the ring) and opens a connection (its
         // report lost); the line; both facts land after it.
-        .window_at_line => &.{ .cp_moment, a_file, a_net, .cp_line, .emit_fact, .emit_net, .drain, .decide },
+        .window_at_line => &.{ .{ .cp_moment = 0 }, a_file, a_net, .cp_line, .emit_fact, .emit_net, .drain, .decide },
         // A writes and B hides a write; their facts land undecided; a restore to the checkpoint
         // takes keys and numbers back; B hides a write again, and A's next write takes the key
         // and the number of B's first.
-        .one_count_across_restore => &.{ .cp_moment, .cp_line, a_file, b_hidden, .drain, .emit_fact, .emit_fact, .{ .restore_begin = 0 }, .restore_save, .restore_commit, b_hidden, a_file, .drain, .decide },
+        .one_count_across_restore => &.{ .{ .cp_moment = 0 }, .cp_line, a_file, b_hidden, .drain, .emit_fact, .emit_fact, .{ .restore_begin = .{ .to = 0 } }, .restore_save, .restore_commit, b_hidden, a_file, .drain, .decide },
         // A's report is still in the ring when its fact is decided.
         .opinion_before_drain => &.{ a_file, .emit_fact, .decide },
         // B hides a write; A's next report fills the ring and the one after is lost; B's fact,
         // with the gap in its window, is given to the run of the latest report.
         .smear_onto_latest_run => &.{ b_hidden, a_file, a_file, .emit_fact, .drain, .decide },
         // A report is lost, then a checkpoint, then A writes: the gap is before its window.
-        .gap_reaches_everything => &.{ a_file, a_net, .drain, .emit_fact, .emit_net, .cp_moment, .cp_line, a_file, .drain, .emit_fact, .decide },
+        .gap_reaches_everything => &.{ a_file, a_net, .drain, .emit_fact, .emit_net, .{ .cp_moment = 0 }, .cp_line, a_file, .drain, .emit_fact, .decide },
         // A's report is looked at before its fact lands.
         .report_settled_at_once => &.{ a_file, .drain, .decide, .emit_fact, .decide },
         .opinion_given_twice => &.{ a_file, .drain, .emit_fact, .decide, .decide },
         .last_fact_waits, .nothing_is_sure => &.{ a_file, .drain, .emit_fact, .decide },
         // A writes after checkpoint 0; a restore to it saves 1 and goes back; checkpoint 2 then
         // follows 0, and not 1.
-        .receipt_by_place => &.{ .cp_moment, .cp_line, a_file, .drain, .emit_fact, .{ .restore_begin = 0 }, .restore_save, .restore_commit, .cp_moment, .cp_line },
+        .receipt_by_place => &.{ .{ .cp_moment = 0 }, .cp_line, a_file, .drain, .emit_fact, .{ .restore_begin = .{ .to = 0 } }, .restore_save, .restore_commit, .{ .cp_moment = 0 }, .cp_line },
         // The recorder has A's first file when it crashes with the second in flight.
         .gap_over_last_line => &.{ a_file, .drain, .emit_fact, a_file, .crash, .restart },
-        .fact_before_checkpoint_line => &.{ .cp_moment, .cp_line, .cp_moment, .cp_line, a_file, .drain, .emit_fact },
-        .line_waits_for_later_acts => &.{ .cp_moment, a_file, .drain },
+        .fact_before_checkpoint_line => &.{ .{ .cp_moment = 0 }, .cp_line, .{ .cp_moment = 0 }, .cp_line, a_file, .drain, .emit_fact },
+        .line_waits_for_later_acts => &.{ .{ .cp_moment = 0 }, a_file, .drain },
         // `B` makes a file, uses it and removes it with no report, inside one transaction.
         .slot_is_a_gap => &.{ .{ .temp = .{ .run = run_b, .held = false, .hidden = true } }, .emit_fact, .decide },
         // A makes a file, `B` links it into a directory the disk source then forgets. A removes its own
@@ -2342,6 +2761,16 @@ pub fn script(p: Planted) []const Action {
         },
         // A writes a file and then past its end four times, and all of it is decided at once.
         .full_table_stops => &.{ a_file, .drain, a_grows, .drain, a_grows, .drain, a_grows, .drain, a_grows, .drain, .emit_fact, .emit_fact, .emit_fact, .emit_fact, .emit_fact, .decide },
+        // A writes a file; the checkpoint is taken with its transaction under way, and restored to.
+        .older_is_hidden => &.{ a_file, .drain, .{ .cp_moment = 1 }, .cp_line, .{ .restore_begin = .{ .to = 0 } }, .emit_fact, .restore_save, .restore_commit, .emit_fact, .decide },
+        // `B` writes A's file again, and its data waits at the checkpoint. After a restore to it A writes the
+        // file too, and the data of both lands at once.
+        .older_is_the_next_ones => &.{
+            a_file,        .drain,          .emit_fact, .{ .dirty = .{ .run = run_b, .target = 0 } }, .drain,     .emit_fact,     .{ .cp_moment = 0 }, .cp_line, .{ .restore_begin = .{ .to = 0 } },
+            .restore_save, .restore_commit, a_writes,   .drain,                                       .emit_fact, .{ .land = 0 }, .emit_fact,          .decide,
+        },
+        // The ring is full when A writes a file again; a checkpoint, and the data lands.
+        .loss_ends_at_checkpoint => &.{ a_file, .drain, .emit_fact, .flood, a_writes, .drain, .emit_fact, .{ .cp_moment = 0 }, .cp_line, .{ .land = 0 }, .emit_fact, .decide },
         // A removes a big file, freed over three transactions.
         .going_unsaid => &.{
             .{ .create = run_a },                          .drain,                                         .{ .unlink = .{ .run = run_a, .target = 0, .first = true } }, .drain,

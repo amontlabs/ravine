@@ -161,6 +161,12 @@ pub const Planted = enum {
     names_left_ignored,
     /// With no place left for the runs of a file's writes, the question is refused.
     full_table_stops,
+    /// What was reported before the checkpoint a count starts from is taken for never reported.
+    older_is_hidden,
+    /// Content that can hold some of before the checkpoint a count starts from is of who wrote it since.
+    older_is_the_next_ones,
+    /// A report lost before a checkpoint is of no fact after it.
+    loss_ends_at_checkpoint,
 };
 
 pub const Size = types.Size;
@@ -1865,6 +1871,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// starts from, by whoever: then the reports known are not of all of it.
         fn holdsOlder(self: *Self, i: u32) Error!bool {
             const p = self.counts.infos[self.facts[i].count].parent orelse return false;
+            if (planted == .older_is_the_next_ones) return false;
             return self.isInPast(i) and try self.landsOlder(i, p.commit, p.time);
         }
 
@@ -1899,7 +1906,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn couldBeOlder(self: *Self, i: u32, sum: *const Summary, place: Counts.Place, lo: Number) Error!bool {
             const c = self.facts[i].count;
             const info = &self.counts.infos[c];
-            if (info.parent == null and !self.counts.gapIn(c, info.start, lo)) return false;
+            const lossy = planted != .loss_ends_at_checkpoint and self.counts.gapIn(c, info.start, lo);
+            if (info.parent == null and !lossy) return false;
             // The older a checkpoint, the fewer facts can show an act of before it.
             var at = self.counts.moment_len;
             while (at > 0) {
@@ -1907,10 +1915,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const m = &self.counts.moments[at];
                 if (m.count != c or !place.isAfter(m)) continue;
                 const from = if (planted == .window_at_line) m.kernel_at_line else m.kernel;
-                if (!try self.reachesBack(i, sum, m.commit, self.counts.times[at], false)) return self.counts.gapIn(c, from, lo);
+                if (!try self.reachesBack(i, sum, m.commit, self.counts.times[at], false)) return lossy and self.counts.gapIn(c, from, lo);
             }
-            if (info.parent) |p| if (self.isInPast(i) and try self.reachesBack(i, sum, p.commit, p.time, true)) return true;
-            return self.counts.gapIn(c, info.start, lo);
+            if (planted != .older_is_hidden) if (info.parent) |p| if (self.isInPast(i) and try self.reachesBack(i, sum, p.commit, p.time, true)) return true;
+            return lossy;
         }
 
         /// Whether an act from before a moment can be what fact `i` shows: `begun` is the last transaction
