@@ -1392,9 +1392,24 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\  # any mark, and the unit in place, when systemd does not do as asked: the engine of that unit may
     \\  # have answered since it was cut, and then nothing older may take its place.
     \\  WAITED=""
+    \\  # Whether the unit in place is the one from before.
+    \\  is_before() { same "$UNIT" "$KEPT/unit" || { [ -e "$KEPT/elsewhere" ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; }; }
+    \\  # Whether the engine of the new unit runs all the same. Systemd can still have had that unit, and then
+    \\  # whatever starts the service, which need be no install, starts it: it may have answered. The unit in
+    \\  # place is read first, so that nothing starts the new one once this has looked.
+    \\  new_one_runs() {
+    \\    if ! is_before || ! service daemon-reload >/dev/null 2>&1; then return 1; fi
+    \\    named_by "$KEPT/unit"
+    \\    FORMER="$NAMED"
+    \\    named_by "$KEPT/tried"
+    \\    see_main
+    \\    whose "$LIB/$NAMED/ravine-engine"
+    \\    if [ "$ITS" != yes ] || [ "$NAMED" = "$FORMER" ]; then return 1; fi
+    \\    true 2>/dev/null >"$KEPT/started" || true
+    \\  }
     \\  settle() {
     \\    WENT=""
-    \\    if same "$UNIT" "$KEPT/tried"; then
+    \\    if same "$UNIT" "$KEPT/tried" || new_one_runs; then
     \\      # It may have been cut before its unit was on the disk, or its link was there.
     \\      flush "$UNIT"
     \\      place tried tried-link || stop "the link to the programs could not be written, so the install that was cut on this server could not be ended"
@@ -1410,7 +1425,7 @@ pub const install_script: []const u8 = script_head ++ release_lib ++
     \\        refused) systemd_failed "$STEP" "$RELEASE" ;;
     \\        *) go_back restart ;;
     \\      esac
-    \\    elif same "$UNIT" "$KEPT/unit" || { [ -e "$KEPT/elsewhere" ] && [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ]; }; then
+    \\    elif is_before; then
     \\      go_back look
     \\    else
     \\      # An uninstall, or somebody, took its unit away.
@@ -5055,6 +5070,44 @@ test "an install that was cut stays as it is while systemd refuses to settle it"
         var next = try rig.install(gpa);
         defer next.deinit(gpa);
         try testing.expectEqual(InstallOutcome.ok, next.outcome);
+        try rig.expectNone(kept_path);
+    }
+}
+
+test "an engine that something else than an install started is not set back by the next one" {
+    const gpa = testing.allocator;
+    for ([_]struct { version: []const u8, reason: ?Reason = null }{
+        .{ .version = "0.2.0" },
+        .{ .version = "0.1.4", .reason = .newer_installed },
+    }) |row| {
+        errdefer std.debug.print("the next one is of {s}\n", .{row.version});
+        var rig: Rig = undefined;
+        try rig.make();
+        defer rig.remove();
+        try rig.serveRelease("0.1.4", false);
+        const unit = try readHome(&rig, unit_path);
+        defer gpa.free(unit);
+        // Systemd goes silent once it read the new unit. The one from before is put back, unread.
+        try rig.onSystemctl("if [ \"$2\" = enable ]; then : > \"$T/silent\"; fi\nif [ -e \"$T/silent\" ]; then exit 1; fi\n");
+        var res = try rig.install(gpa);
+        defer res.deinit(gpa);
+        try testing.expectEqual(Reason.systemd_failed, res.reason.?);
+        try rig.expectFile(unit_path, unit);
+        try rig.onSystemctl("");
+        try rig.shell("systemctl --user restart ravine-engine.service; cp '{0s}/main' '{0s}/started-by-hand'", .{rig.td.path()});
+        var runs_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.2.0", try runsThere(&rig, &runs_buf));
+
+        try rig.bundleOf(row.version);
+        var next = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = row.version, .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh });
+        defer next.deinit(gpa);
+        try testing.expectEqual(row.reason, next.reason);
+        try testing.expectEqual(if (row.reason == null) InstallOutcome.ok else .failed, next.outcome);
+        // It is the very engine that was started then, and what the machine starts next.
+        try rig.shell("cmp '{0s}/main' '{0s}/started-by-hand'", .{rig.td.path()});
+        try testing.expectEqualStrings("0.2.0", try runsThere(&rig, &runs_buf));
+        var named_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("0.2.0", try unitNames(&rig, &named_buf));
         try rig.expectNone(kept_path);
     }
 }
