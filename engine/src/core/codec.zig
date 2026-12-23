@@ -43,8 +43,9 @@ pub const state_format_uncaused: u16 = 12;
 pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// The newest format of a slot of the log this build writes, and the ones it reads. An input that
 /// needs nothing of version 9 is written in version 8.
-/// Version 9: the observation of a computer its helper holds paused, and a driver that says the
-/// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can.
+/// Version 9: the observation of a computer its helper holds paused, a driver that says the
+/// checkpoint of a drop cannot be taken, or that a computer holds all the checkpoints it can, and
+/// a held request no rule can name (`heldPastARule`).
 /// Version 8 has the layout of version 7: a fork of an open computer starts limited, and in a slot
 /// before it starts open, as its source (`forksOf`).
 /// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
@@ -584,7 +585,26 @@ pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_si
 
 /// The format of the slot `body` is written in.
 pub fn slotFormatOf(body: *const input.Body) u16 {
-    return if (slotBodyIsV7(body)) slot_format_plain else slot_format_version;
+    return if (olderReads(body)) slot_format_plain else slot_format_version;
+}
+
+/// Whether the build before reads `body` from a log.
+fn olderReads(body: *const input.Body) bool {
+    return slotBodyIsV7(body) and !heldPastARule(body);
+}
+
+/// Whether `body` is a held request whose host, method or path no rule can name: the build before
+/// refuses a log that holds one. This build reads it in every format, since builds that had no
+/// version 9 wrote it in theirs.
+fn heldPastARule(body: *const input.Body) bool {
+    return switch (body.*) {
+        .register, .request, .clock, .extension_part, .driver => false,
+        .observation => |*obs| switch (obs.*) {
+            .held => |*h| (h.service == 0 and !input.validHost(h.host.slice())) or
+                !input.validMethod(h.method.slice(), true) or !input.validRuleText(h.path.slice()),
+            .link_requested, .port_finished, .computer_exited, .computer_paused, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => false,
+        },
+    };
 }
 
 /// Encodes a log slot in format 6 (prior to port pre-grants, preview ports, and listener
@@ -688,7 +708,7 @@ fn decodeSlotBody(bytes: []const u8, slot: Slot, body: *input.Body) SlotError!vo
 /// Whether the build before does not read `slot`, which holds `body`: for its format, or for what is
 /// new in version 9 written in version 8.
 fn needsNewest(slot: Slot, body: *const input.Body) bool {
-    return slot.format_version == slot_format_version or !slotBodyIsV7(body);
+    return slot.format_version == slot_format_version or !olderReads(body);
 }
 
 /// Reads a slot of the log; its input goes into `body`.
@@ -1203,6 +1223,9 @@ test "a slot of an older format is read, and never with an observation that form
     try testing.expect(needsNewest(try decodeSlot(try encodeSlot(slot, &paused, &buf), &body), &body));
     try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, &buf), &body)).format_version);
     try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
+    // A held request no rule can name, as a build that had no version 9 wrote it.
+    const held: input.Body = .{ .observation = .{ .held = .{ .computer = computer, .helper_gen = 2, .fingerprint = @splat(1), .host = try api.Host.init("my_app.example.com"), .port = 443, .method = .{}, .path = .{}, .body_sha256 = null, .rule_version = 1 } } };
+    for ([_]u16{ 7, 8 }) |format| try testing.expect(needsNewest(try decodeSlot(try encodeSlotVersion(slot, &held, &buf, format), &body), &body));
 }
 
 test "a driver's word that a drop goes on without its checkpoint, or that a computer holds all it can, is in the newest format alone" {

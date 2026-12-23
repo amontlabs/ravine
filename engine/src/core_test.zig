@@ -1117,6 +1117,39 @@ test "a report that changes nothing is damage when it names what the state has n
     }
 }
 
+// The builds before refuse, as damaged, a log with a held request whose host, method or path no rule
+// can name. In the newest format, the store empties the log of it at once (`Store.saveIfDue`).
+test "a held request no rule can name is a slot of the newest format, and one in an older format still reads" {
+    for ([_]struct { host: []const u8 = "api.example.com", method: []const u8 = "GET", path: []const u8 = "/v1/x", format: u16 }{
+        .{ .format = codec.slot_format_plain },
+        .{ .method = "", .path = "", .format = codec.slot_format_plain },
+        .{ .host = "my_app.example.com", .method = "", .path = "", .format = codec.slot_format_version },
+        .{ .method = "patch", .format = codec.slot_format_version },
+        .{ .path = "/search?q=\"a\"", .format = codec.slot_format_version },
+    }) |k| {
+        errdefer std.debug.print("host {s}, method {s}, path {s}\n", .{ k.host, k.method, k.path });
+        var raw = try heldOf(ids.make(ids.ComputerId, 1), 1, 9, k.host, 0, 1);
+        raw.observation.held.method = try api.RuleMethod.init(k.method);
+        raw.observation.held.path = try api.RulePath.init(k.path);
+        const in = try input.validate(&raw);
+        try testing.expectEqual(k.format, codec.slotFormatOf(&in.body));
+        var bytes: [limits.log_slot_size]u8 = undefined;
+        const slot = try codec.encodeSlot(.{ .input = 1, .save = 1, .history = ids.make(ids.HistoryId, 7), .wall_ns = 0, .awake_ns = 0 }, &in.body, &bytes);
+        var body: input.Body = undefined;
+        for ([_]u16{ k.format, 8, 7 }) |format| {
+            std.mem.writeInt(u16, slot[32..34], format, .little);
+            codec.resealSlot(slot);
+            try testing.expectEqual(format, (try codec.decodeSlot(slot, &body)).format_version);
+            _ = try input.fromLog(&body);
+        }
+    }
+    // A call to a service names no host, and every build reads it.
+    var call = try heldOf(ids.make(ids.ComputerId, 1), 1, 9, "", 0, 1);
+    call.observation.held.port = 0;
+    call.observation.held.service = 11434;
+    try testing.expectEqual(codec.slot_format_plain, codec.slotFormatOf(&(try input.validate(&call)).body));
+}
+
 fn operationOf(h: *const Harness, id: ids.OperationId) ?*const core.Operation {
     for (h.state.operations.constSlice()) |*op| {
         if (op.id == id) return op;
