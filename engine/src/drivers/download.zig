@@ -173,8 +173,8 @@ const Fetch = struct {
     /// The connection under way.
     line: *Line = undefined,
 
-    /// Downloads from `url`, starting over once when the server says the partial file is past
-    /// the end of what it serves.
+    /// Downloads from `url`, starting over once when what was there from before is not the beginning
+    /// of what the server has.
     fn from(f: *Fetch, url: []const u8) Error!void {
         return f.fromEither(url) catch |err| switch (err) {
             // A connection shut because the call was cancelled fails wherever it was.
@@ -185,15 +185,15 @@ const Fetch = struct {
 
     fn fromEither(f: *Fetch, url: []const u8) Error!void {
         return f.attempt(url) catch |first| switch (first) {
-            error.PastEnd => f.attempt(url) catch |second| switch (second) {
-                error.PastEnd => error.HttpError,
+            error.StartOver => f.attempt(url) catch |second| switch (second) {
+                error.StartOver => error.HttpError,
                 else => |err| err,
             },
             else => |err| err,
         };
     }
 
-    fn attempt(f: *Fetch, url: []const u8) (Error || error{PastEnd})!void {
+    fn attempt(f: *Fetch, url: []const u8) (Error || error{StartOver})!void {
         const gpa = f.gpa;
         const opts = f.opts;
         if (opts.expected_size) |exp| {
@@ -264,7 +264,7 @@ const Fetch = struct {
 
     /// Takes the answer of the server that has the file: the rest of the partial file, or the
     /// whole one again.
-    fn receive(f: *Fetch, response: *std.http.Client.Response, status_code: u16) (Error || error{PastEnd})!void {
+    fn receive(f: *Fetch, response: *std.http.Client.Response, status_code: u16) (Error || error{StartOver})!void {
         const opts = f.opts;
         const content_length = response.head.content_length;
         var total_size: ?u64 = opts.expected_size;
@@ -297,7 +297,7 @@ const Fetch = struct {
                     return f.promote();
                 }
                 f.dropPart();
-                return error.PastEnd;
+                return error.StartOver;
             },
             else => return error.HttpError,
         }
@@ -345,7 +345,9 @@ const Fetch = struct {
         sys.flush(fd) catch return error.IoFailed;
         if (!f.part.matches(f.expected)) {
             f.dropPart();
-            return error.ChecksumMismatch;
+            // What was there from before may be the wrong part: of another image, or with an end
+            // that never reached the disk. The server's own bytes are judged by themselves.
+            return if (begun_at > 0) error.StartOver else error.ChecksumMismatch;
         }
         return f.promote();
     }
@@ -688,6 +690,8 @@ const TestServerMode = enum {
     /// A 416 to any range, the whole image otherwise.
     past_end,
     drop_after_first_half_then_resume,
+    /// The part asked for, or the whole image.
+    ranges,
     drop_without_content_length,
     corrupt_bytes,
     /// Bytes for as long as they are taken, their count never given; 64 MiB at most, so that a
@@ -870,6 +874,7 @@ const TestServer = struct {
                         writeQuiet(cfd, self.payload[0..half]);
                     } else if (range_start) |from| self.sendRest(cfd, from) else self.sendWhole(cfd);
                 },
+                .ranges => if (range_start) |from| self.sendRest(cfd, from) else self.sendWhole(cfd),
                 .drop_without_content_length => {
                     const half = self.payload.len / 2;
                     writeQuiet(cfd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
@@ -1056,6 +1061,22 @@ test "fetchVerified resumes interrupted partial download, falls back on corrupti
         var dest_buf: sys.PathBuf = undefined;
         const dest_p = try sys.pathZ(&dest_buf, "{s}/ubuntu.img", .{dir});
         try testing.expect(fileMatchesSha256(dest_p, parseHexSha256(&hex).?));
+    }
+
+    // A partial file of another image, as before an update, or with an end that a power cut left
+    // empty: the one address there is gives the whole image again.
+    for ([_]u8{ 0, 'x' }) |other| {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try makeTestDir(&dir_buf);
+        defer cleanTestDir(dir);
+        const left = try gpa.dupe(u8, payload[0 .. payload.len / 2]);
+        defer gpa.free(left);
+        @memset(left[left.len / 2 ..], other);
+        try sys.writeFileAtomic(dir, "ubuntu.img.part", left);
+        const srv = try TestServer.start(payload, .ranges, "");
+        defer srv.deinit();
+        try testing.expectEqual(@as(?Error, null), (try fetchFrom(srv, payload, dir, 60_000, null)).err);
+        try testing.expect(srv.saw_range.load(.acquire));
     }
 
     // 3. Corrupt sole mirror deletes .part and returns error.ChecksumMismatch.
