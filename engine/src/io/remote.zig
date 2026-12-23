@@ -349,19 +349,20 @@ pub fn reap(pid: Pid) void {
 pub const greeting_max = 64 * 1024;
 
 /// Reads past what the shell of the other machine printed before the command's own first word,
-/// which is `first`, and leaves that to be read. False when it does not come: the session ended, or
+/// which is `word`, and leaves that to be read. False when it does not come: the session ended, or
 /// `wait_ms` passed, or more than `greeting_max` bytes came before it.
-pub fn passGreeting(fd: Fd, first: []const u8, wait_ms: u32) bool {
+pub fn passGreeting(fd: Fd, word: []const u8, wait_ms: u32) bool {
     const deadline = socket.Deadline.afterMs(wait_ms) catch return false;
     var passed: usize = 0;
     var over_already = false;
     var buf: [512]u8 = undefined;
-    std.debug.assert(first.len > 0 and first.len < buf.len);
+    std.debug.assert(word.len > 0);
+    std.debug.assert(word.len < buf.len);
     while (true) {
         const seen = peek(fd, &buf, deadline) orelse return false;
-        const at = std.mem.indexOf(u8, seen, first);
-        // The start of `first` at the end of what came may be its beginning.
-        const before = at orelse seen.len - startOf(first, seen);
+        const at = std.mem.indexOf(u8, seen, word);
+        // The start of `word` at the end of what came may be its beginning.
+        const before = at orelse seen.len - startOf(word, seen);
         passed += before;
         if (passed > greeting_max) return false;
         if (before > 0 and (sys.readFull(fd, buf[0..before]) catch return false) != before) return false;
@@ -401,17 +402,39 @@ fn peek(fd: Fd, buf: []u8, deadline: socket.Deadline) ?[]const u8 {
     }
 }
 
-/// What a command printed, from its own first words `first` on, without what the shell of its machine
+/// What a command printed, from its own first words `words` on, without what the shell of its machine
 /// printed before them; all of it when they are not there.
-pub fn afterGreeting(said: []const u8, first: []const u8) []const u8 {
-    return said[std.mem.indexOf(u8, said, first) orelse 0 ..];
+pub fn afterGreeting(said: []const u8, words: []const u8) []const u8 {
+    return said[std.mem.indexOf(u8, said, words) orelse 0 ..];
 }
 
-/// Whether a session brings anything before it ends, or `deadline` passes: then its machine was
-/// reached. What came is left to be read.
-pub fn brings(fd: Fd, deadline: socket.Deadline) bool {
-    var one: [1]u8 = undefined;
-    return peek(fd, &one, deadline) != null;
+/// What a session came to first.
+pub const First = enum {
+    /// Bytes, which are left to be read: its machine was reached.
+    said,
+    /// Its end, or the deadline.
+    nothing,
+    /// The machine `pulse` follows gave no sign of life.
+    gone,
+};
+
+/// Waits until a session brings something, until `deadline`, and for as long as `pulse` beats.
+pub fn first(fd: Fd, deadline: socket.Deadline, pulse: *Pulse) First {
+    while (true) {
+        const left_ms = deadline.remainingMs() catch return .nothing;
+        if (left_ms == 0) return .nothing;
+        const beat_ms = pulse.waitMs();
+        var fds = [_]socket.PollFd{
+            .{ .fd = fd, .events = socket.poll_in, .revents = 0 },
+            .{ .fd = pulse.waitFd(), .events = socket.poll_in, .revents = 0 },
+        };
+        _ = socket.pollMany(&fds, if (beat_ms < 0) left_ms else @min(left_ms, beat_ms)) catch return .nothing;
+        if (fds[0].revents != 0) {
+            var one: [1]u8 = undefined;
+            return if (peek(fd, &one, deadline) != null) .said else .nothing;
+        }
+        if (!pulse.beats()) return .gone;
+    }
 }
 
 /// Sees that the machine at the other end of a session is still there when nothing comes from it.
@@ -541,7 +564,9 @@ pub const Pulse = struct {
         var n = sessionOptions(&words, knowsNewerOptions(self.ssh_path), self.connect_timeout_s, &timeout_buf) catch return null;
         const rest: []const []const u8 = switch (what) {
             .shared => &.{ "-O", "check", self.target },
-            .life => &.{ self.target, "true" },
+            // Were the shared connection full or no longer shared, ssh would make one of its own: it
+            // signs in to none for this, and an answer that it may not is one.
+            .life => &.{ "-o", "PreferredAuthentications=none", self.target, "true" },
         };
         @memcpy(words[n..][0..rest.len], rest);
         n += rest.len;

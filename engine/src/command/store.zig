@@ -218,10 +218,17 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
     });
     // All the time a connection to it may take.
     const connecting = calls.within(world.server_limits.ready(opts.ssh_connect_timeout_s));
-    const said = remote.brings(started.fd, deadline);
-    // What it prints is printed here, as it comes. A session that breaks is told by its exit.
+    var pulse: remote.Pulse = .start(opts.ssh_path, h.ssh_target, opts.ssh_connect_timeout_s, world.server_limits.pulse);
+    defer pulse.end();
+    var said = false;
     var silent = false;
-    const wrote = calls.passOn(world.out, started.fd, .text, deadline) catch |err| switch (err) {
+    switch (remote.first(started.fd, deadline, &pulse)) {
+        .said => said = true,
+        .nothing => {},
+        .gone => silent = true,
+    }
+    // What it prints is printed here, as it comes. A session that breaks is told by its exit.
+    const wrote = if (silent) true else calls.passOn(world.out, started.fd, .text, deadline) catch |err| switch (err) {
         error.ReadFailed => true,
         error.TimedOut => timed_out: {
             silent = true;

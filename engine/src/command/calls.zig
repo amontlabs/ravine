@@ -58,6 +58,8 @@ pub const ServerLimits = struct {
     /// For a recipe's disk: it may wait for another build of it, then build it, and says nothing
     /// until it is done, so the wait is as long as an honest server's can be.
     build_ms: u32 = build_defaults.lock_wait_ms + build_defaults.build_timeout_ms + 300 * 1000,
+    /// For a sign of life while it works, over a connection the user shares: ssh asks for none there.
+    pulse: io.remote.Pulse.Times = .{},
 
     const build_defaults = struct {
         const lock_wait_ms = std.meta.fieldInfo(recipes.builder.Config, .lock_wait_ms).attrs.defaultValue(u32).?;
