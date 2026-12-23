@@ -1177,6 +1177,10 @@ pub fn writeNixInstall(w: *Writer, version: []const u8) Writer.Error!void {
         \\fi
         \\
         \\stage='nix-install'
+        \\# A server that goes silent is given up: every curl from here on reads this, and none of a
+        \\# computer made from this disk does.
+        \\printf 'connect-timeout = 20\nspeed-limit = 1\nspeed-time = 60\n' > "$dir/.curlrc"
+        \\export CURL_HOME="$dir"
         \\find_nix() {{
         \\  for candidate in /nix/store/*-nix-{[v]s}/bin/nix; do
         \\    if [ -x "$candidate" ]; then
