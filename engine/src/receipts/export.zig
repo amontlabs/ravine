@@ -515,6 +515,21 @@ pub fn sectionOf(l: *const Line) Section {
     };
 }
 
+/// Whether a `host_reached` line says that the connection was refused: its host was not reached.
+pub fn refusedConnection(l: *const Line) bool {
+    if (l.object.get("denied")) |v| switch (v) {
+        .bool => |b| if (b) return true,
+        .null, .integer, .float, .number_string, .string, .array, .object => {},
+    };
+    const way = strField(l.object, "way") orelse return false;
+    return std.mem.eql(u8, way, "refused");
+}
+
+/// Whether the stored line `raw` may say so: most say neither word, and need not be read for it.
+pub fn maySayRefused(raw: []const u8) bool {
+    return std.mem.indexOf(u8, raw, "refused") != null or std.mem.indexOf(u8, raw, "denied") != null;
+}
+
 pub const HostTotal = struct {
     host: []const u8,
     /// `host` is written escaped, so it may read as another host's name does.
@@ -535,7 +550,8 @@ pub const Summary = struct {
 };
 
 /// Accumulates per-host byte totals in first-seen order using one `StringArrayHashMapUnmanaged`,
-/// a host known by its name's key (`recorder.named`).
+/// a host known by its name's key (`recorder.named`). A connection refused reached none: it is told
+/// whole, with what the boundary did (`nextRefused`).
 pub const HostAcc = struct {
     const Totals = struct { out: u64, in: u64 };
     map: std.StringArrayHashMapUnmanaged(Totals) = .empty,
@@ -556,6 +572,7 @@ pub const HostAcc = struct {
     }
 
     pub fn addLine(self: *HostAcc, arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
+        if (refusedConnection(l)) return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(arena);
         // Bytes sent to a host whose name does not read are counted under no name.
@@ -775,7 +792,21 @@ fn writeSection(jw: *json.Stringify, src: anytype, section: Section) !void {
         src.rewind(section);
         while (try src.nextRaw()) |raw| try writeRawLine(jw, raw);
     }
+    if (section == .boundary and src.summary().has(.hosts)) {
+        src.rewind(.hosts);
+        while (try nextRefused(src)) |raw| try writeRawLine(jw, raw);
+    }
     try jw.endArray();
+}
+
+/// The next line of a pass over the hosts that says a connection was refused. The boundary refused
+/// it: its line comes after the boundary's own, with the address it was for and why.
+fn nextRefused(src: anytype) !?[]const u8 {
+    while (try src.nextRaw()) |raw| {
+        if (!maySayRefused(raw)) continue;
+        if (refusedConnection(try src.parseRaw(raw))) return raw;
+    }
+    return null;
 }
 
 /// The receipt as one JSON object.
@@ -1242,6 +1273,13 @@ fn writeMdFacts(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src: 
     if (src.summary().has(section)) {
         src.rewind(section);
         while (try src.nextRaw()) |raw| {
+            if (!try writeFactMdRaw(w, scratch_buf, raw)) try writeFactMd(w, scratch_buf, try src.parseRaw(raw));
+            any = true;
+        }
+    }
+    if (section == .boundary and src.summary().has(.hosts)) {
+        src.rewind(.hosts);
+        while (try nextRefused(src)) |raw| {
             if (!try writeFactMdRaw(w, scratch_buf, raw)) try writeFactMd(w, scratch_buf, try src.parseRaw(raw));
             any = true;
         }
@@ -2956,4 +2994,23 @@ test "the bytes a host was sent are counted whatever its name: by its bytes when
         try line.appendSlice(arena, "256]}");
         try std.testing.expect(!anyString(try parseLines(arena, line.items), @as([]const u8, secret), Holds.find));
     }
+}
+
+test "a connection Ravine refused is told as refused, with its address and why, and is no host reached" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",";
+    const lines = try parseLines(arena, head ++ "\"id\":1,\"host\":\"evil.example\",\"address\":\"203.0.113.9:443\",\"way\":\"refused\",\"why\":\"denied-by-rule\",\"ech\":false,\"rule\":\"no-evil\",\"rule_version\":3,\"denied\":true}\n" ++
+        head ++ "\"id\":2,\"host\":\"\",\"address\":\"192.168.1.10:22\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\",\"ech\":false,\"denied\":true}\n" ++
+        head ++ "\"id\":3,\"host\":\"\",\"address\":\"203.0.113.7:123\",\"way\":\"refused\",\"why\":\"udp-refused\",\"ech\":false,\"denied\":true}\n" ++
+        head ++ "\"id\":4,\"host\":\"api.example.com\",\"address\":\"198.51.100.4:443\",\"way\":\"ended\",\"ech\":false,\"inside\":\"TLSv1.3\",\"outside\":\"TLSv1.3\"}\n");
+    const r: Receipt = .{ .id = 2, .computer = "main", .from_checkpoint = 1, .to_checkpoint = 2, .from_time = null, .to_time = "2026-11-28T10:00:00.000000000Z", .from_time_ns = null, .to_time_ns = 0, .lines = lines };
+    const md = try render(arena, &r, .markdown, false, false);
+    const jsonl = try render(arena, &r, .jsonl, false, false);
+    for ([_][]const u8{ md, jsonl }) |out| for ([_][]const u8{ "evil.example", "203.0.113.9:443", "denied-by-rule", "192.168.1.10:22", "destination-is-a-private-address", "203.0.113.7:123", "udp-refused", "api.example.com" }) |said| {
+        try std.testing.expect(std.mem.indexOf(u8, out, said) != null);
+    };
+    // The hosts reached are those that were.
+    try std.testing.expect(std.mem.indexOf(u8, jsonl, "\"hosts\":[{\"host\":\"api.example.com\",\"bytes_out\":0,\"bytes_in\":0}]") != null);
 }

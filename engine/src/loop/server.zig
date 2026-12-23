@@ -2408,11 +2408,12 @@ pub const Engine = struct {
         }
         if (host_acc) |acc| {
             const plain = if (said.host) |h| !said.host_marked and !std.mem.startsWith(u8, h, "\x00") else false;
-            if (plain) {
+            if (plain and !receipts.maySayRefused(raw)) {
                 // The text is the name's key.
                 try acc.add(host_arena, said.host.?, said.bytes_out, said.bytes_in);
             } else {
-                // A name its line says more of, or does not hold as text, or none.
+                // A name its line says more of, or does not hold as text, or none; or a connection
+                // that may have been refused.
                 const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Damaged => return .damaged,

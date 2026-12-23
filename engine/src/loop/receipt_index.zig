@@ -259,7 +259,7 @@ const Reader = struct {
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
             var name_buf: std.ArrayList(u8) = .empty;
             if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
-                const list = if (deniedLine(l)) &index.denied else &index.seen;
+                const list = if (receipts.refusedConnection(l)) &index.denied else &index.seen;
                 try list.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null);
             }
         }
@@ -277,16 +277,6 @@ const Reader = struct {
         return line.at.seq < r.last;
     }
 };
-
-/// Whether a `host_reached` line says the boundary refused the connection.
-fn deniedLine(l: *const receipts.Line) bool {
-    if (l.object.get("denied")) |v| switch (v) {
-        .bool => |b| if (b) return true,
-        .null, .integer, .float, .number_string, .string, .array, .object => {},
-    };
-    const way = receipts.strField(l.object, "way") orelse return false;
-    return std.mem.eql(u8, way, "refused");
-}
 
 /// Whether a checkpoint's line says it was taken, not restored.
 pub fn takenMark(l: *const receipts.Line) bool {
