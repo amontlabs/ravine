@@ -684,13 +684,15 @@ private struct DiffFileList: View {
 
     @Environment(\.palette) private var palette
 
+    private var isFiltered: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
         if rows.isEmpty && gaps.isEmpty {
             VStack(spacing: 8) {
-                Text("No changes on disk")
+                Text(LensEmptyText.diff(filtered: isFiltered))
                     .font(.ravine(.body, weight: .medium))
                     .foregroundStyle(palette.ink2)
-                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if isFiltered {
                     ActionButton(title: "Clear filter", role: .secondary, size: .compact, action: onClearFilter)
                 }
             }
@@ -711,9 +713,9 @@ private struct DiffFileList: View {
                             onDoubleClick(.path(row.file))
                         }
                     }
-                    if rows.isEmpty, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if rows.isEmpty, isFiltered {
                         VStack(spacing: 8) {
-                            Text(verbatim: "No changes on disk")
+                            Text(LensEmptyText.diff(filtered: true))
                                 .font(.ravine(.small))
                                 .foregroundStyle(palette.ink3)
                             ActionButton(title: "Clear filter", role: .secondary, size: .compact, action: onClearFilter)

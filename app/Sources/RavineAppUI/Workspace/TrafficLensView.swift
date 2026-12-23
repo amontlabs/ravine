@@ -59,7 +59,7 @@ struct TrafficLensView: View {
                     } else if !cached.hasCalls {
                         if !whole.mayLackLines {
                             centered(
-                                Text("No calls recorded")
+                                Text(LensEmptyText.traffic(filtered: false))
                                     .font(.ravine(.body, weight: .medium))
                                     .foregroundStyle(palette.ink2)
                             )
@@ -73,7 +73,7 @@ struct TrafficLensView: View {
                     } else if filteredConversations.isEmpty {
                         centered(
                             VStack(spacing: 8) {
-                                Text("No calls recorded")
+                                Text(LensEmptyText.traffic(filtered: true))
                                     .font(.ravine(.body, weight: .medium))
                                     .foregroundStyle(palette.ink2)
                                 if !effectiveFilter.isEmpty {

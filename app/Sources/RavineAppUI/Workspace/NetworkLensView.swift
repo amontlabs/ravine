@@ -53,7 +53,7 @@ struct NetworkLensView: View {
                         } else if all.isEmpty {
                             if !whole.mayLackLines {
                                 VStack(spacing: 8) {
-                                    Text("No host reached")
+                                    Text(LensEmptyText.network(filtered: false))
                                         .font(.ravine(.body, weight: .medium))
                                         .foregroundStyle(palette.ink2)
                                 }
@@ -296,7 +296,7 @@ private struct NetworkHostTable: View {
             Hairline()
             if entries.isEmpty {
                 VStack(spacing: 8) {
-                    Text("No host reached")
+                    Text(LensEmptyText.network(filtered: hasFilter))
                         .font(.ravine(.body, weight: .medium))
                         .foregroundStyle(palette.ink2)
                     if hasFilter {

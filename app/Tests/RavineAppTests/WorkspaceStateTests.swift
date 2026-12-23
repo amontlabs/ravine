@@ -128,6 +128,13 @@ import Testing
         Wire.decode(DiffRow.self, ["path": path, "kind": "added", "size_after": 1])
     }
 
+    /// A filter that hides every row does not make the lens say that there is nothing.
+    @Test func aFilterThatHidesAllSaysSo() {
+        #expect(LensEmptyText.diff(filtered: true) == "No files match" && LensEmptyText.diff(filtered: false) == "No changes on disk")
+        #expect(LensEmptyText.network(filtered: true) == "No hosts match" && LensEmptyText.network(filtered: false) == "No host reached")
+        #expect(LensEmptyText.traffic(filtered: true) == "No calls match" && LensEmptyText.traffic(filtered: false) == "No calls recorded")
+    }
+
     /// Show in Diff of a file that is not in the diff shows no other in its place.
     @Test func aFileThatIsNotInTheDiffSelectsNothing() {
         let rows = [Self.row("/a"), Self.row("/b")]

@@ -377,6 +377,13 @@ struct SpanLinesKey: Equatable {
     }
 }
 
+/// What a lens says when its list is empty. Under a filter the span can hold what the filter hides.
+enum LensEmptyText {
+    static func diff(filtered: Bool) -> String { filtered ? "No files match" : "No changes on disk" }
+    static func network(filtered: Bool) -> String { filtered ? "No hosts match" : "No host reached" }
+    static func traffic(filtered: Bool) -> String { filtered ? "No calls match" : "No calls recorded" }
+}
+
 // MARK: - A list that follows its selection
 
 /// A row a list brings into view: the one a key moved to, or that another lens asked for. A click asks for
