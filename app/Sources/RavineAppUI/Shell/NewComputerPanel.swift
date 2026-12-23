@@ -50,6 +50,12 @@ struct NewComputerPanel: View {
 
     private var hostChoices: [HostID] { fleet?.newComputerHosts ?? [] }
 
+    /// Whether every name of `hosts` can be read in a row of equal parts: with more, or longer ones,
+    /// several are cut to the same few letters, and the computer goes to the one picked.
+    static func fitsSegments(_ hosts: [HostID]) -> Bool {
+        hosts.count <= 3 && hosts.allSatisfy { $0.displayName.count <= 14 }
+    }
+
     @State private var name = ""
     @State private var choice = NetworkMode.limited
     @State private var mine: Submission?
@@ -210,9 +216,18 @@ struct NewComputerPanel: View {
             if hostChoices.count > 1 {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionHeader("Server")
-                    SegmentedGhostControl(options: hostChoices, active: host, title: \.displayName) { pickedHost = $0 }
-                        .disabled(busy)
-                        .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerHostPicker)
+                    Group {
+                        if Self.fitsSegments(hostChoices) {
+                            SegmentedGhostControl(options: hostChoices, active: host, title: \.displayName) { pickedHost = $0 }
+                        } else {
+                            MachinedMenuPicker(
+                                selection: Binding(get: { host }, set: { if let picked = $0 { pickedHost = picked } }),
+                                items: hostChoices.map { .init(value: $0, title: $0.displayName) },
+                                accessibilityTitle: "Server")
+                        }
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerHostPicker)
                 }
             }
             VStack(alignment: .leading, spacing: 6) {

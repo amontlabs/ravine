@@ -47,6 +47,13 @@ import Testing
         #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
     }
 
+    /// Six servers of like names: each is read whole before one is picked.
+    @Test func newComputerNamesEachServerWhole() {
+        #expect(NewComputerPanel.fitsSegments([.local, .remote("devbox"), .remote("mini")]))
+        #expect(!NewComputerPanel.fitsSegments([.local, .remote("prod-eu-1"), .remote("prod-eu-2"), .remote("prod-us-1")]))
+        #expect(!NewComputerPanel.fitsSegments([.local, .remote("production-eu-1"), .remote("production-eu-2")]))
+    }
+
     /// A menu of 45 secrets is no higher than one of twelve, so that every row can be reached.
     @Test func aLongMenuScrolls() {
         func size(_ n: Int, title: String = "secret") -> CGSize {
