@@ -411,6 +411,7 @@ enum DesignCopy {
         static let ruleWhy = "A rule holds it, so Allow & add is not offered."
         static let serviceCall = "call"
         static let serviceOnceOnly = "A call to a service is answered once, Allow once or Deny. Add a rule to decide more than one."
+        static let hostOnceOnly = "No rule can hold a host with a name like this, so it is answered once, Allow once or Deny."
     }
 
     enum Presets {
