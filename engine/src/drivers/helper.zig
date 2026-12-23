@@ -153,6 +153,9 @@ pub const Config = struct {
     /// How long a fork made by a running source's helper may take: a clone, its deltas laid
     /// over it and the login scrub of the whole disk.
     fork_timeout_ms: u32 = 120_000,
+    /// How long a checkpoint made by a running computer's helper may take: on a slow disk it waits for
+    /// a flush of the computer's own, then for its own flush of the whole disk.
+    checkpoint_timeout_ms: u32 = 120_000,
     /// How often a helper whose lifeline the engine does not hold is asked for one.
     lifeline_retry_ms: u32 = 500,
     /// How long `launchctl` or `systemctl` may take before it is ended: longer than systemd gives
@@ -165,8 +168,9 @@ pub const Config = struct {
     /// The bytes free on the volume of a folder, or null when the system does not say.
     free_bytes: *const fn (dir: [:0]const u8) ?u64 = freeBytes,
     /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
-    /// computer's lock (`mayTake`), and four take those, so that three computers that start, fork or
-    /// hang, for up to minutes, leave one to the stop or the narrowing of another.
+    /// computer's lock and of the checkpoints (`mayTake`), and four take those, so that three computers
+    /// that start, fork, flush a slow disk or hang, for up to minutes, leave one to the stop or the
+    /// narrowing of another.
     workers: u8 = 5,
     /// Import worker threads, from 1 to `import_threads`.
     import_workers: usize = import_threads,
@@ -457,14 +461,17 @@ const Holds = struct {
     /// The computers whose locks it takes, and may wait for their helpers with.
     locks: [2]?u64 = @splat(null),
     /// The computer whose helper it asks one thing without its lock: an answer to a request held, a
-    /// pause, a resume, a port, a fork of it.
+    /// pause, a resume, a port, a checkpoint, a fork of it.
     asks: ?u64 = null,
+    /// What it asks may take minutes: it counts among the jobs one worker is kept free of, as one that
+    /// takes a lock does.
+    long: bool = false,
     /// The computer whose disk it reads whole or changes. One such job of a computer is out at a time, and
     /// they go in the order they were asked: a drop never takes the disk from under a fork.
     disk: ?u64 = null,
 
-    fn locking(h: *const Holds) bool {
-        return h.locks[0] != null;
+    fn slow(h: *const Holds) bool {
+        return h.long or h.locks[0] != null;
     }
 
     fn locksOf(h: *const Holds, id: u64) bool {
@@ -1341,12 +1348,15 @@ pub const HelperDriver = struct {
     fn holdsOf(job: *const Job) Holds {
         return switch (job.row.effect) {
             inline .setup_computer, .start_computer, .stop_computer => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
-            inline .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null }, .disk = @backingInt(e.computer) },
+            inline .drop_computer, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null }, .disk = @backingInt(e.computer) },
             inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| .{ .locks = .{ @backingInt(e.change.computer), null } },
             // The source's lock is taken only to make the disk of a stopped source (`forkDisk`): a
             // narrowing or a stop of the source never waits for its fork, which may take minutes.
             .fork_computer => |*e| .{ .locks = .{ @backingInt(e.fork), null }, .asks = @backingInt(e.source), .disk = @backingInt(e.source) },
             inline .pause_computer, .resume_computer, .answer_ask, .open_port => |*e| .{ .asks = @backingInt(e.computer) },
+            // The core holds the computer meanwhile, but takes a narrowing of its policy: a checkpoint
+            // takes no lock, so that a narrowing never waits for the disk.
+            .create_checkpoint => |*e| .{ .asks = @backingInt(e.computer), .long = true, .disk = @backingInt(e.computer) },
             .close_port => .{ .asks = job.snap.port_computer },
             // A deletion holds up one holder a turn (`turnOf`). An import takes no lock, asks no helper,
             // and has its own threads.
@@ -1382,12 +1392,12 @@ pub const HelperDriver = struct {
     ///   start or end its helper.
     fn mayTake(self: *const HelperDriver, holds: *const Holds) bool {
         const workers: usize = @min(self.config.workers, workers_max);
-        if (holds.locking()) {
-            var locking: usize = 0;
+        if (holds.slow()) {
+            var slow: usize = 0;
             for (&self.serving) |*one| if (one.*) |*h| {
-                locking += @intFromBool(h.locking());
+                slow += @intFromBool(h.slow());
             };
-            if (locking >= @max(1, workers -| 1)) return false;
+            if (slow >= @max(1, workers -| 1)) return false;
         }
         for (holds.locks) |one| if (one) |id| {
             if (!self.mayLock(id)) return false;
@@ -2722,9 +2732,7 @@ pub const HelperDriver = struct {
                 }
             } else if (held.delta_count >= storage.chain.deltas_max) return .{ .failed = .checkpoints_full };
         }
-        const m = self.lockComputer(id);
-        defer self.unlockComputer(m);
-        switch (try self.ask(client, id, .{ .checkpoint = .{ .id = checkpoint_id } })) {
+        switch (try self.askWithin(client, id, .{ .checkpoint = .{ .id = checkpoint_id } }, self.config.checkpoint_timeout_ms)) {
             .ok => return .ok,
             .err => |code| return self.helperFailed(id, code),
             .status, .keyed => return failed,
@@ -2734,6 +2742,8 @@ pub const HelperDriver = struct {
             },
         }
         // The computer is stopped: its store is the driver's to open.
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         return self.takeStopped(dir, checkpoint_id);

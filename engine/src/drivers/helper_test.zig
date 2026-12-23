@@ -4880,17 +4880,19 @@ test "an answer for a computer two of whose changes are under way is handed over
     try testing.expect(try msSince(begun) < 700);
 }
 
-test "what three computers wait for holds up neither a narrowing, a stop nor an answer of the others" {
+test "what computers wait for holds up neither a narrowing, a stop nor an answer of the others" {
     const Case = enum {
         /// Two start, and one forks.
         starts_and_fork,
         /// Two have two answers each under way.
         answers,
+        /// Two have a checkpoint under way on a slow disk, and three start: as many as may at once.
+        checkpoints,
     };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case: {t}\n", .{case});
         var b: Bench = undefined;
-        try b.make(.{ .cmd_timeout_ms = kept_ms, .start_timeout_ms = kept_ms, .workers = engine_workers });
+        try b.make(.{ .cmd_timeout_ms = kept_ms, .checkpoint_timeout_ms = kept_ms, .start_timeout_ms = kept_ms, .workers = engine_workers });
         defer b.deinit();
         var one: Fake = undefined;
         try runFake(&b, &one, 1, "main");
@@ -4907,7 +4909,10 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
         var eleven: Fake = undefined;
         const start_eleven = try keptStart(&b, &eleven, 11, "eleven");
         defer eleven.stop();
-        b.sink.setLive(&.{ cid(1), cid(2), cid(65), cid(10), cid(11), cid(20) });
+        var twelve: Fake = undefined;
+        const start_twelve = try keptStart(&b, &twelve, 12, "twelve");
+        defer twelve.stop();
+        b.sink.setLive(&.{ cid(1), cid(2), cid(65), cid(10), cid(11), cid(12), cid(20) });
         switch (case) {
             .starts_and_fork => {
                 one.keep(.fork);
@@ -4918,6 +4923,18 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
                 try eleven.waitSent(.status, 1);
                 try one.waitSent(.fork, 1);
             },
+            .checkpoints => {
+                for ([_]*Fake{ &one, &two }) |f| {
+                    f.keep(.checkpoint);
+                    issue(&b, .{ .create_checkpoint = .{ .computer = cid(f.id), .checkpoint = @fromBackingInt(f.id), .label = null, .trigger = .asked } });
+                    try f.waitSent(.checkpoint, 1);
+                }
+                issue(&b, start_ten);
+                issue(&b, start_eleven);
+                issue(&b, start_twelve);
+                try ten.waitSent(.status, 1);
+                try eleven.waitSent(.status, 1);
+            },
             .answers => for ([_]*Fake{ &one, &two }) |f| {
                 f.keep(.answer);
                 for (0..2) |_| issue(&b, answerOf(f.id));
@@ -4926,9 +4943,44 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
         }
         // Each ends while those still wait.
         try testing.expectEqual(ok, try b.run(answerOf(65)));
+        switch (case) {
+            .starts_and_fork, .answers => {},
+            // The one worker left is for what takes no lock.
+            .checkpoints => continue,
+        }
         try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
         try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(65) } }));
     }
+}
+
+test "a checkpoint is waited for longer than another command, and holds up no narrowing of its computer meanwhile" {
+    const command_ms = 300;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = command_ms, .workers = engine_workers });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    // The disk is slow: two flushes, the guest's own and the checkpoint's, take longer than a command may.
+    f.keep(.checkpoint);
+    const begun = try sys.tryAwakeNs();
+    const checkpoint = rowOf(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } });
+    b.driver.driver().issue(&checkpoint, b.sink);
+    try f.waitSent(.checkpoint, 1);
+    try testing.expectEqual(ok, try b.run(narrowingOf(1, 2)));
+    while (try msSince(begun) < 3 * command_ms) {
+        while (b.sink.take()) |p| switch (p) {
+            .driver => |d| {
+                std.debug.print("the checkpoint ended {t} before its helper answered\n", .{d.outcome});
+                return error.TestUnexpectedResult;
+            },
+            .observation, .said => {},
+        };
+        sleepUs(2_000);
+    }
+    f.letGo(.checkpoint);
+    try testing.expectEqual(ok, try outcomeOf(b.sink, &checkpoint, &b.seen));
 }
 
 test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
