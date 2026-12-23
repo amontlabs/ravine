@@ -334,6 +334,8 @@ enum DesignCopy {
         static let readToggle = "Read traffic for"
         static let readClosed = "Closed: no traffic to read"
         static let notAllowed = "not allowed"
+        static let alwaysDenied = "always denied"
+        static let removeDeny = "Remove the rule that denies {what}"
         static let allow = "Allow"
         static let allowHost = "Allow host"
         static let readHost = "Read traffic"

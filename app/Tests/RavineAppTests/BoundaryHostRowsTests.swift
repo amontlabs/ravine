@@ -59,6 +59,33 @@ import Testing
         await h.stop()
     }
 
+    /// Always deny of a host, then Allow of it by its name: every request to it is still refused, so
+    /// its row says so, "Seen" does not offer Allow for it, and its x takes the rule back.
+    @Test func aHostAlwaysDeniedSaysSoAndIsUndoneThere() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        h.engine.autoFinish = true
+        try await answer(h, c, host: "cdn.playwright.dev", .alwaysDeny)
+
+        var row = try #require(try rows(h, c).first)
+        #expect(row.host == "cdn.playwright.dev" && row.isDenied && !row.isAllowed)
+        #expect(try seen(h, c, ["cdn.playwright.dev"]).isEmpty, "Allow there would list it and let nothing through")
+
+        await h.store.submitAnswered(.allowHost(computer: c, host: "cdn.playwright.dev"))
+        try await h.converge("allowed")
+        row = try #require(try rows(h, c).first)
+        #expect(row.isDenied && row.onList)
+
+        let undo = h.store.submitInOrder(row.revoke(computer: c))
+        try await h.eventually("undone") { h.store.sequences[undo]?.isDone == true }
+        try await h.converge("undone")
+        #expect(h.store.projection?.rules.isEmpty == true)
+        row = try #require(try rows(h, c).first)
+        #expect(!row.isDenied && row.isAllowed, "what let it through before is as it was")
+        await h.stop()
+    }
+
     /// The x of a host shows its work from the click until the last step ended, and a step refused
     /// says why beside the row, which stays: the host is still let through.
     @Test func aRevokeInTwoStepsStaysBusyAndSaysWhatStoppedIt() async throws {

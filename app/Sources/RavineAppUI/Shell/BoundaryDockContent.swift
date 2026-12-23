@@ -197,6 +197,8 @@ struct BoundaryGhosts: Equatable {
 /// One host of a computer as its host list shows it: on the list of allowed hosts, let through
 /// whole by a rule of the computer (Allow & add makes one), or read. The list and such a rule each
 /// let the host through alone, so the row says it is allowed for either, and its x takes both back.
+/// A rule that denies the host whole (Always deny makes one) wins over both: the row says the host
+/// is always denied, and its x takes that rule back.
 struct BoundaryHostRow: Equatable, Identifiable {
     let host: String
     /// On the computer's list of allowed hosts.
@@ -204,8 +206,11 @@ struct BoundaryHostRow: Equatable, Identifiable {
     var isRead = false
     /// The ids of the rules that let the whole host through.
     var allowRules: [String] = []
+    /// The ids of the rules that deny the whole host.
+    var denyRules: [String] = []
 
     var id: String { host }
+    var isDenied: Bool { !denyRules.isEmpty }
     var isAllowed: Bool { onList || !allowRules.isEmpty }
 
     /// The hosts of `computer` by name, from its row and the rules among `rules` that name one of
@@ -218,15 +223,18 @@ struct BoundaryHostRow: Equatable, Identifiable {
             let host = row.rule.host
             switch row.rule.action {
             case .allow: byHost[host, default: BoundaryHostRow(host: host)].allowRules.append(row.rule.id)
-            case .hold, .deny: break
+            case .deny: byHost[host, default: BoundaryHostRow(host: host)].denyRules.append(row.rule.id)
+            case .hold: break
             }
         }
         return byHost.values.sorted { $0.host < $1.host }
     }
 
-    /// What its x sends, one step after the other: off the list, then each rule that lets it through.
+    /// What its x sends, one step after the other: off the list, then each rule that lets it
+    /// through; for a host denied, each rule that denies it, and what lets it through stays.
     func revoke(computer: UInt64) -> [UserAction] {
-        (onList ? [.revokeHost(computer: computer, host: host)] : [])
+        if isDenied { return denyRules.map { .removeServiceRule(computer: computer, id: $0) } }
+        return (onList ? [.revokeHost(computer: computer, host: host)] : [])
             + allowRules.map { .removeServiceRule(computer: computer, id: $0) }
     }
 }
@@ -534,7 +542,13 @@ private struct BoundaryHostsSection: View {
                             .textSelection(.enabled)
                     } trailing: {
                         HStack(spacing: 8) {
-                            if limited && !isAllowed {
+                            if row.isDenied {
+                                // Before the list and the switch: neither lets a request through.
+                                Text(DesignCopy.Hosts.alwaysDenied)
+                                    .font(RavineFonts.monoFont(size: 11, weight: .medium))
+                                    .foregroundStyle(palette.carmine)
+                                    .lineLimit(1)
+                            } else if limited && !isAllowed {
                                 Text(DesignCopy.Hosts.notAllowed)
                                     .font(RavineFonts.monoFont(size: 11))
                                     .foregroundStyle(palette.amberText)
@@ -568,13 +582,16 @@ private struct BoundaryHostsSection: View {
                                 }
                                 .disabled(!live || underWay != nil || closed)
                             }
-                            if !isAllowed {
+                            if revoke.isEmpty {
                                 Color.clear.frame(width: 22, height: 22)
                             } else if store.isUnderWay(anyOf: revoke) {
                                 BusySpinner(size: 11, color: palette.ink3)
                                     .frame(width: 22, height: 22)
                             } else {
-                                BoundaryRemoveButton(title: "Revoke \(host)") {
+                                BoundaryRemoveButton(
+                                    title: row.isDenied
+                                        ? CopyTemplate.fill(DesignCopy.Hosts.removeDeny, ["what": host]) : "Revoke \(host)"
+                                ) {
                                     store.submitInOrder(revoke, history: history)
                                 }
                                 .disabled(!live || underWay != nil)

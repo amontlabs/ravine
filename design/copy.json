@@ -65,6 +65,8 @@
     "readToggle": "Read traffic for",
     "readClosed": "Closed: no traffic to read",
     "notAllowed": "not allowed",
+    "alwaysDenied": "always denied",
+    "removeDeny": "Remove the rule that denies {what}",
     "allow": "Allow",
     "allowHost": "Allow host",
     "readHost": "Read traffic",
