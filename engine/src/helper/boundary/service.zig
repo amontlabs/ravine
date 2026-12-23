@@ -370,6 +370,7 @@ const Channel = struct {
                 var plain_text: policy.RuleText = undefined;
                 if (self.registry().serviceHeadCheck(self.port, method, path, .{}, &plain_text).denied == null) f.override = overridden;
             }
+            if (early.rule.len > 0) self.noteDecided(&request, head, false);
             self.refuseByRules(f, early.rule, &text);
             return false;
         }
@@ -406,6 +407,7 @@ const Channel = struct {
         var yes: ?hold.Yes = null;
         switch (got.v.action) {
             .deny => {
+                if (got.rule.len > 0) self.noteDecided(&request, head, whole);
                 self.refuseByRules(f, got.rule, &text);
                 return false;
             },
@@ -421,6 +423,9 @@ const Channel = struct {
                 self.shared.clearShown(&b.f, method, request.target.of(head)) catch |err| switch (err) {
                     error.OutOfMemory => return error.Closed,
                 };
+                self.shared.sayAsks(&b.f, &request, head) catch |err| switch (err) {
+                    error.OutOfMemory => return error.Closed,
+                };
                 var fp = b.finish(hold.bodyHash(self.wire.items));
                 fp.keepFields(call.fields);
                 fp.heldBy(got.rule, null);
@@ -432,7 +437,7 @@ const Channel = struct {
                 if (self.deniedNow(call, yes, false)) return false;
                 f.by = if (yes) |_| "you" else "rule";
             },
-            .allow => {},
+            .allow => self.noteDecided(&request, head, whole),
         }
 
         // In flight from here until its reply ended: a newer policy whose rules no longer let it
@@ -523,6 +528,17 @@ const Channel = struct {
         }
         if (sent.origins == 0) return true;
         return self.shared.record.put("\"kind\":\"header-removed\",\"id\":{d},\"call\":{d},\"port\":{d},\"name\":\"origin\",\"count\":{d}", .{ self.id, self.calls, self.port, sent.origins });
+    }
+
+    /// Says a call the rules let through or refused at once was decided by them, when a yes is kept
+    /// whose call was not seen since the helper started and may be this one. One whose body was not
+    /// read whole is not told: its key is not known.
+    fn noteDecided(self: *Channel, request: *const http1.Request, head: []const u8, read_whole: bool) void {
+        const holds = &self.shared.holds;
+        if ((request.body.hasBody() and !read_whole) or !holds.keepsUnseen()) return;
+        var b = hold.Fingerprint.Begun.ofService(self.port, self.entry.grant, request.method.of(head), request.target.of(head));
+        b.overridesOf(request, head);
+        holds.decidedByRules(b.finish(hold.bodyHash(if (read_whole) self.wire.items else "")).key);
     }
 
     /// Gives back the yes that let a held call go when the call goes nowhere: kept for the next
@@ -3050,6 +3066,49 @@ test "a yes kept for the next copy of a held call is a yes under its grant: once
     // The copy is held again, and goes nowhere on the yes given under the old grant.
     try testing.expectEqualStrings("HTTP/1.1 403", try holdAndAnswer(&b, port, showKey(port, 3), 3, .deny, &buf));
     try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
+}
+
+test "a yes given after a restart is spent by the rule that decides its call, so taking the rule away asks again" {
+    const tags = "GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for ([_]struct { rule: []const u8, call: []const u8, reaches: bool }{
+        .{ .rule =
+        \\{"id":"r","action":"allow","host":"","service":PORT,"path_prefix":"/api/tags"}
+        , .call = tags, .reaches = true },
+        .{ .rule =
+        \\{"id":"r","action":"deny","host":"","service":PORT,"path_prefix":"/api/tags"}
+        , .call = tags, .reaches = false },
+        // Its body is read whole for the rule's field.
+        .{ .rule =
+        \\{"id":"r","action":"allow","host":"","service":PORT,"path_prefix":"/api/show","field":{"key":"model","op":"equals","values":["llama"]}}
+        , .call = show_call, .reaches = true },
+        .{ .rule =
+        \\{"id":"a","action":"allow","host":"","service":PORT},{"id":"r","action":"deny","host":"","service":PORT,"path_prefix":"/api/show","field":{"key":"model","op":"equals","values":["llama"]}}
+        , .call = show_call, .reaches = false },
+    }) |k| {
+        var service: FakeService = .{};
+        try service.start();
+        defer service.stop();
+        var b: Bench = .{ .h = undefined };
+        try b.openFor(&service, "limited", k.rule);
+        defer b.close();
+        var begun = hold.Fingerprint.Begun.ofService(service.port, 1, "GET", "/api/tags");
+        const key = if (k.call.ptr == show_call.ptr) showKey(service.port, 1) else begun.finish(hold.bodyHash("")).key;
+        _ = try b.h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        var buf: [4096]u8 = undefined;
+        try testing.expectEqualStrings(if (k.reaches) "HTTP/1.1 200" else "HTTP/1.1 403", statusOf(try b.call(service.port, k.call, &buf)));
+        try testing.expect(b.h.shared.holds.spentYes(key, 1));
+        var rules_buf: [512]u8 = undefined;
+        var cfg_buf: [1024]u8 = undefined;
+        const held = try withPort(&rules_buf,
+            \\{"id":"all","action":"hold","host":"","service":PORT}
+        , service.port);
+        try b.h.apply(try policyText(&cfg_buf, 2, "limited", service.port, 1, held), 2000);
+        const p = try b.connect(service.port);
+        defer net.close(p.fd);
+        try p.write(k.call);
+        try waitParked(b.h, 1);
+        b.h.shared.holds.endAll();
+    }
 }
 
 test "a program that ends its side once its call is sent still gets the whole reply, held or not" {

@@ -654,7 +654,7 @@ pub const Shared = struct {
     }
 
     fn holdHooks(self: *Shared) hold.Hooks {
-        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
+        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .used_up = usedUpHook, .spent_again = spentAgainHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
     }
 
     /// Writes into `f` what an ask shows of a held request, or of a held call to a service, and
@@ -678,6 +678,57 @@ pub const Shared = struct {
             f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
         }
         if (try self.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
+    }
+
+    /// Writes into `f` what its ask says the request asks for besides its method and target: that it
+    /// opens a WebSocket, and the method or path its headers or query ask its server to take instead.
+    /// The value is named when one header alone gives it.
+    pub fn sayAsks(self: *Shared, f: *hold.Fingerprint, request: *const http1.Request, head: []const u8) error{OutOfMemory}!void {
+        var w: std.Io.Writer = .fixed(&f.asks_buf);
+        if (f.opens_websocket) w.writeAll("opens a WebSocket") catch return;
+        const in_query = if (request.query) |q| http1.queryOverridesMethod(q.of(head)) else false;
+        for ([_]struct { asked: bool, many: bool, what: []const u8 }{
+            .{ .asked = f.overridden.method, .many = in_query, .what = "method" },
+            .{ .asked = f.overridden.path, .many = false, .what = "path" },
+        }) |k| {
+            if (!k.asked) continue;
+            var value: ?[]const u8 = null;
+            var many = k.many;
+            for (request.headers()) |h| {
+                const what = http1.overrideOf(h.name.of(head)) orelse continue;
+                if (!std.mem.eql(u8, @tagName(what), k.what)) continue;
+                if (value != null) many = true;
+                value = h.value.of(head);
+            }
+            if (w.end > 0) w.writeAll(", ") catch return;
+            const one = if (many) "" else value orelse "";
+            if (one.len == 0) {
+                w.print("asks for another {s}", .{k.what}) catch return;
+            } else {
+                w.writeAll("asks for ") catch return;
+                try self.writeAsked(&w, one);
+            }
+        }
+        f.asks_len = @intCast(w.end);
+    }
+
+    /// The longest value of a header an ask names, before it is cut.
+    const asked_max = 40;
+
+    /// Writes `value` with secrets taken out, cut to `asked_max`, each byte that could end the words
+    /// around it as `?`.
+    fn writeAsked(self: *Shared, w: *std.Io.Writer, value: []const u8) error{OutOfMemory}!void {
+        const text = try self.gpa.dupe(u8, value);
+        defer {
+            std.crypto.secureZero(u8, text);
+            self.gpa.free(text);
+        }
+        _ = try self.record.scrubAll(text, .{ .lines = false });
+        for (text[0..@min(text.len, asked_max)]) |ch| {
+            const plain = ch > 0x20 and ch < 0x7f and ch != '(' and ch != ')' and ch != ',';
+            w.writeByte(if (plain) ch else '?') catch return;
+        }
+        if (text.len > asked_max) w.writeAll("...") catch return;
     }
 
     fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
@@ -713,6 +764,23 @@ pub const Shared = struct {
     fn spentHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d}", .{ key, gen });
+        if (self.hold_events) |e| e.spent(e.ctx, key, gen);
+    }
+
+    /// The record says why no request went on by the yes. A Deny on a line with no yes is told
+    /// to the engine alone: the end of the request it refuses is on the record already.
+    fn usedUpHook(ctx: *anyopaque, key: hold.Key, gen: u32, why: hold.UsedUp) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        switch (why) {
+            .denied => {},
+            .you, .rule, .older => self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d},\"how\":\"{t}\"", .{ key, gen, why }),
+        }
+        if (self.hold_events) |e| e.spent(e.ctx, key, gen);
+    }
+
+    /// The engine is told; the record holds the line of when it was spent.
+    fn spentAgainHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
         if (self.hold_events) |e| e.spent(e.ctx, key, gen);
     }
 
@@ -768,7 +836,7 @@ pub const Shared = struct {
             .upstream = self.upstream,
             .cache = &self.resolved,
             .placeholders = &self.placeholders,
-            .facts = .{ .ptr = self, .lookupFn = lookupFact, .deniedFn = deniedLookupFact, .firstSeenFn = firstSeenFact },
+            .facts = .{ .ptr = self, .lookupFn = lookupFact, .deniedFn = deniedLookupFact, .firstSeenFn = firstSeenFact, .notAskedFn = notAskedFact },
         };
     }
 
@@ -784,6 +852,12 @@ pub const Shared = struct {
         self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"denied\",\"rule\":\"{s}\",\"reason\":\"{s}\",\"rule_version\":{d}", .{
             rec.esc(&esc_buf, name), qtype, rule, rec.esc(&reason_buf, reason), version,
         });
+    }
+
+    fn notAskedFact(ptr: *anyopaque, name: []const u8, qtype: u16, why: net.NotDialed) void {
+        const self: *Shared = @ptrCast(@alignCast(ptr));
+        var esc_buf: [600]u8 = undefined;
+        self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{t}\",\"why\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, dns.Outcome.failed, why.word() });
     }
 
     fn lookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, outcome: dns.Outcome) void {
@@ -1406,10 +1480,12 @@ const Connection = struct {
         }, Take{ .conn = self });
         switch (decision) {
             .refuse => |why| {
+                if (self.entry.refusedRule().len > 0) self.shared.holds.decidedByRules(hold.Fingerprint.ofConnection(self.host, self.port).key);
                 self.refuseWithRule(why, clienthello.alert_access_denied, &hello, self.entry.refusedRule(), self.entry.refused_version);
                 return;
             },
-            .read, .pass, .hold => {},
+            .pass => if (self.host.len > 0) self.shared.holds.decidedByRules(hold.Fingerprint.ofConnection(self.host, self.port).key),
+            .read, .hold => {},
         }
         var applied = self.applied orelse {
             self.refuse("no-policy", clienthello.alert_internal_error, &hello);
@@ -1539,7 +1615,12 @@ const Connection = struct {
         const limit = self.registry().limits().resolve_ms;
         if (held) return cfg.addressOf(self.host) orelse self.lookUp(hello, limit);
         switch (cfg.mode) {
-            .open => return self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(hello, null),
+            .open => {
+                // One given before you opened the computer, which it still holds, is no address.
+                const kept = if (self.asked) |a| placeholders.isPlaceholder(a) and self.shared.placeholders.standsFor(a, self.host) else false;
+                if (!kept) if (self.asked) |a| return a;
+                return cfg.addressOf(self.host) orelse self.lookUp(hello, if (kept) limit else null);
+            },
             .limited, .closed => {
                 if (cfg.addressOf(self.host)) |a| return a;
                 const asked = self.asked orelse return self.lookUp(hello, null);
@@ -1565,8 +1646,8 @@ const Connection = struct {
         fn ofDial(err: net.DialError) Unreached {
             return switch (err) {
                 error.Denied => .{ .why = "destination-is-a-private-address", .alert = clienthello.alert_access_denied },
-                error.TunnelDefault => .{ .why = "default-route-is-a-tunnel" },
-                error.NoRoute => .{ .why = "no-default-route" },
+                error.TunnelDefault => .{ .why = net.NotDialed.tunnel_default.word() },
+                error.NoRoute => .{ .why = net.NotDialed.no_route.word() },
                 error.Closed, error.TimedOut => .{ .why = "host-out-of-reach" },
             };
         }
@@ -1825,6 +1906,7 @@ const Connection = struct {
             .refused => .{ .none = .{ .why = "name-is-a-private-address", .alert = clienthello.alert_access_denied } },
             .not_found => .{ .none = .{ .why = "name-not-found", .alert = clienthello.alert_unrecognized_name } },
             .no_answer => .{ .none = .{ .why = "host-out-of-reach" } },
+            .not_dialed => |why| .{ .none = .{ .why = why.word() } },
         };
     }
 
@@ -3153,6 +3235,42 @@ const Exchange = struct {
         return out[0..n];
     }
 
+    /// What an ask says of the tools the rules hold a call for: `first`, the one its verdict
+    /// names, then every other kind of `tools` they hold, with commas between, or how many more
+    /// there are when they do not fit. A yes lets all of them go. Two or more are no kind a rule can
+    /// name, so that Always deny denies any tool of the host.
+    fn heldKinds(self: *Exchange, first: []const u8, tools: []const model.DeclaredTool, out: *[rules.tool_kind_max]u8) error{OutOfMemory}![]const u8 {
+        var n = (try self.clearKind(first, out)).len;
+        const first_len = n;
+        var more: usize = 0;
+        var left_out = false;
+        next: for (tools, 0..) |*t, i| {
+            if (std.mem.eql(u8, t.kind(), first)) continue;
+            for (tools[0..i]) |*before| if (std.mem.eql(u8, before.kind(), t.kind())) continue :next;
+            var text: policy.RuleText = undefined;
+            switch (self.toolsNow(tools[i..][0..1], false, &text).v.action) {
+                .hold => {},
+                .allow, .deny => continue,
+            }
+            more += 1;
+            var buf: [rules.tool_kind_max]u8 = undefined;
+            const kind = try self.clearKind(t.kind(), &buf);
+            if (left_out or out.len - n < 2 + kind.len) {
+                left_out = true;
+                continue;
+            }
+            out[n..][0..2].* = ", ".*;
+            @memcpy(out[n + 2 ..][0..kind.len], kind);
+            n += 2 + kind.len;
+        }
+        if (!left_out) return out[0..n];
+        var count_buf: [24]u8 = undefined;
+        const count = std.fmt.bufPrint(&count_buf, " and {d} more", .{more}) catch return out[0..first_len];
+        const at = @min(first_len, out.len - count.len);
+        @memcpy(out[at..][0..count.len], count);
+        return out[0 .. at + count.len];
+    }
+
     /// Marks each tool of `f` whose kind holds a value of a secret of the computer, so that the
     /// answers log keeps it as a tool whose kind could not be read (`Fingerprint.hideTool`).
     fn clearTools(self: *Exchange, f: *hold.Fingerprint) error{OutOfMemory}!void {
@@ -3283,10 +3401,14 @@ const Exchange = struct {
         // is, and what its ask shows, cleared of secrets. A limited computer's model call may be
         // held by its tools, which are known only once its body is read.
         var begun: ?hold.Fingerprint.Begun = null;
-        if (held_by_rule or limited_model) {
+        if (held_by_rule or limited_model or (hold_to_parse and shared.holds.keepsUnseen())) {
             var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
+            b.upgradeOf(&request);
             shared.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
+                error.OutOfMemory => return error.Cut,
+            };
+            shared.sayAsks(&b.f, &request, head) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
             begun = b;
@@ -3332,6 +3454,7 @@ const Exchange = struct {
         // A request read whole before any of it is sent: one a model provider's rules hold to be
         // parsed, and one a rule holds for your answer, whose body is part of what you answer.
         const whole = hold_to_parse or held_by_rule;
+        if (!held_by_rule) self.noteDecided(head, &request);
         if (!whole) {
             try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
@@ -3422,6 +3545,7 @@ const Exchange = struct {
                 .deny => {
                     var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
                     if (t.rule.len > 0) {
+                        self.noteWholeDecided(&begun);
                         self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"rule\":\"{s}\",\"tool\":\"{s}\",\"rule_version\":{d}", .{ t.rule, rec.esc(&kind_buf, t.kind orelse ""), t.version });
                     } else self.note("\"request-refused\",\"why\":\"tool-the-provider-runs\"", .{});
                     self.refuseTools(route, t);
@@ -3441,7 +3565,7 @@ const Exchange = struct {
                     .by_rule => {},
                     .by_you => on_way.by_you = true,
                 }
-            }
+            } else self.noteWholeDecided(&begun);
             try self.goesOn(&on_way);
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len, scratch_used);
@@ -3536,6 +3660,7 @@ const Exchange = struct {
         var override_buf: [40]u8 = undefined;
         const override_note: []const u8 = if (by_override.any()) std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{by_override.word()}) catch "" else "";
         if (if (rule_action) |a| a.denies() else true) {
+            if (ruled.rule.len > 0) self.noteDecided(head, request);
             self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}", .{ if (ruled.rule.len > 0) "denied-by-rule" else "host-not-on-the-list", ruled.rule, ruled.version, override_note });
             const why: refusal.Why = if (!by_override.any())
                 self.whyOf(ruled.rule, text.reasonText())
@@ -3551,6 +3676,26 @@ const Exchange = struct {
             .allow, .deny => false,
         } else false;
         return .{ .held = held, .rule = ruled.rule, .version = ruled.version };
+    }
+
+    /// Says a request the rules let through or refused at once was decided by them, when a yes is
+    /// kept whose request was not seen since the helper started and may be this one. One with a
+    /// body is told only when it was read whole (`noteWholeDecided`): its key is not known before.
+    fn noteDecided(self: *Exchange, head: []const u8, request: *const http1.Request) void {
+        const shared = self.conn.shared;
+        if (request.body.hasBody() or !shared.holds.keepsUnseen()) return;
+        var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
+        b.overridesOf(request, head);
+        b.upgradeOf(request);
+        shared.holds.decidedByRules(b.finish(hold.bodyHash("")).key);
+    }
+
+    /// `noteDecided` for a model call, once its body was read whole and the rules on its request and
+    /// on its tools let it through or refused it.
+    fn noteWholeDecided(self: *Exchange, begun: *const ?hold.Fingerprint.Begun) void {
+        const holds = &self.conn.shared.holds;
+        var b = begun.* orelse return;
+        if (holds.keepsUnseen()) holds.decidedByRules(b.finish(hold.bodyHash(self.held.items)).key);
     }
 
     /// The WebSocket a request asks for, kept for the reply that confirms it.
@@ -3723,7 +3868,7 @@ const Exchange = struct {
         fp.heldBy(http_rule, null);
         if (tools_hold_now) |*t| {
             var shown_buf: [rules.tool_kind_max]u8 = undefined;
-            const shown = self.clearKind(t.kind orelse "", &shown_buf) catch |err| switch (err) {
+            const shown = self.heldKinds(t.kind orelse "", if (read_tools) |*r| r.tools() else &.{}, &shown_buf) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
             fp.heldBy(t.rule, shown);
@@ -5952,6 +6097,7 @@ test "a held request ends at Ravine's limit, saying it was held and not answered
 
 /// What the engine was told of held requests, in a test.
 const HeldSeen = struct {
+    key: hold.Key = @splat(0),
     port: u16 = 0,
     path_buf: [hold.path_shown_max]u8 = undefined,
     path_len: usize = 0,
@@ -5959,20 +6105,26 @@ const HeldSeen = struct {
     rule_len: usize = 0,
     tool_buf: [rules.tool_kind_max]u8 = undefined,
     tool_len: usize = 0,
+    /// How many times the engine was told a yes was spent.
+    spent_n: usize = 0,
     fn events(self: *HeldSeen) Shared.HoldEvents {
         return .{ .ctx = self, .held = held, .spent = spent, .ended = ended };
     }
     fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
         const self: *HeldSeen = @ptrCast(@alignCast(ctx));
+        self.key = fp.key;
         self.port = fp.port;
-        self.path_len = fp.path().len;
-        @memcpy(self.path_buf[0..self.path_len], fp.path());
+        self.path_len = fp.shownTarget(&self.path_buf).len;
+        if (fp.asks_len == 0) @memcpy(self.path_buf[0..self.path_len], fp.path());
         self.rule_len = fp.heldRule().len;
         @memcpy(self.rule_buf[0..self.rule_len], fp.heldRule());
         self.tool_len = fp.heldTool().len;
         @memcpy(self.tool_buf[0..self.tool_len], fp.heldTool());
     }
-    fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
+    fn spent(ctx: *anyopaque, _: hold.Key, _: u32) void {
+        const self: *HeldSeen = @ptrCast(@alignCast(ctx));
+        self.spent_n += 1;
+    }
     fn ended(_: *anyopaque, _: hold.Key, _: hold.Ended) void {}
 };
 
@@ -6666,6 +6818,34 @@ test "a request let go is decided again on its path once its host is reached aga
     try meanwhile.join();
 }
 
+test "a computer opened after it asked on unlisted hosts reaches a host whose placeholder it still holds" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "opened");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    // The computer keeps it for a minute (`dns.placeholder_ttl_s`), whatever you set meanwhile.
+    const at = placeholders.address(h.shared.placeholders.give("new.example") orelse return error.NoPlaceholder, 443);
+    var open_buf: [256]u8 = undefined;
+    const open = try std.fmt.bufPrint(&open_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"open\",\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    try h.apply(open, 2000);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.endsWith(u8, try handOff(path, at, "new.example", &buf), "\r\n\r\nok"));
+    // It is the address of no other host.
+    h.shared.dial = .{};
+    _ = try handOff(path, at, "other.example", &buf);
+    try waitRecorded(h, "\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"");
+    try testing.expectEqual(@as(u32, 1), host.connects.load(.acquire));
+}
+
 test "an Allow & add on a held unlisted host keeps its connection: the rule that lists it lets it go on" {
     var host: MockHost = .{};
     try host.start();
@@ -6699,6 +6879,358 @@ test "an Allow & add on a held unlisted host keeps its connection: the rule that
     try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
     try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
     try testing.expect(h.shared.holds.spentYes(key, 1));
+}
+
+test "a yes for a plain request is no yes for a WebSocket on the same path: that one asks, and its own yes opens it" {
+    const h = try Harness.create(ruledPolicy("1", ",\"rules\":[{\"id\":\"all\",\"action\":\"hold\",\"host\":\"api.example.com\"}]"), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const plain = hold.Fingerprint.ofRequest("api.example.com", 443, "GET", "/live", hold.bodyHash("")).key;
+    // Your yes for the plain request, kept for its next copy.
+    _ = try h.shared.holds.answer(.{ .key = plain, .gen = 1, .answer = .once, .version = 1 });
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const ws_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    try t.program.write("GET /live HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ ws_key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    try waitParked(h, 1);
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    try testing.expect(!std.mem.eql(u8, &plain, &seen.key));
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.find(u8, try t.host.message(&hb), "Upgrade: websocket") != null);
+    try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ ws_accept ++ "\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try t.program.message(&pb), "HTTP/1.1 101"));
+}
+
+test "a yes is recorded as used when it is, once, and only the engine hears it again" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    const yes: hold.Given = .{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 };
+    _ = try h.shared.holds.answer(yes);
+    _ = try t.host.message(&hb);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    _ = try t.program.message(&pb);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    try testing.expectEqual(@as(usize, 1), seen.spent_n);
+    // The engine connects again twice, then sends the answer once more.
+    h.shared.holds.reraise();
+    h.shared.holds.reraise();
+    try testing.expectEqual(hold.Table.Applied.spent, try h.shared.holds.answer(yes));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    try testing.expectEqual(@as(usize, 4), seen.spent_n);
+}
+
+test "the record calls a yes used only by the request it let go: a Deny is none, and one used up says by what" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    // No yes was ever given: the engine closes the line, and the record holds the refusal.
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .deny, .version = 1 });
+    try testing.expect(std.mem.startsWith(u8, try t.program.message(&pb), "HTTP/1.1 403 "));
+    try testing.expectEqual(@as(usize, 1), seen.spent_n);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"hold-ended\",\"how\":\"you\"") != null);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    // A yes kept for the next copy, taken back by a Deny on its line.
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 2, .answer = .once, .version = 1 });
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 2, .answer = .deny, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"line\":2,\"how\":\"you\""));
+    // Another, whose request a new rule denies.
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 3, .answer = .once, .version = 1 });
+    try h.apply(ruledPolicy("2", ",\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\"}]"), 2000);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"line\":3,\"how\":\"rule\""));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    try testing.expectEqual(@as(usize, 3), seen.spent_n);
+}
+
+test "your yes lets a request with a path longer than is kept go on beside a deny on another path, and never one the deny names" {
+    const h = try Harness.create(ruledPolicy("1", ",\"rules\":[{\"id\":\"charges\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\"},{\"id\":\"no-admin\",\"action\":\"deny\",\"host\":\"api.example.com\",\"path_prefix\":\"/admin\"}]"), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const tail = comptime @as([hold.rule_path_max + 80]u8, @splat('a'));
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo("/verify/" ++ tail));
+        try waitParked(h, 1);
+        _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 });
+        try testing.expect(std.mem.startsWith(u8, try t.host.message(&hb), "POST /verify/aaa"));
+        try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
+        try testing.expect(h.shared.holds.spentYes(seen.key, 1));
+    }
+    // A deny put in force while such a request waits still refuses it, and its yes is used up.
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(chargeTo("/later/" ++ tail));
+    try waitParked(h, 1);
+    try h.apply(ruledPolicy("2", ",\"rules\":[{\"id\":\"charges\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\"},{\"id\":\"no-later\",\"action\":\"deny\",\"host\":\"api.example.com\",\"path_prefix\":\"/later\"}]"), 2000);
+    _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.find(u8, try t.program.message(&pb), "no-later") != null);
+    try testing.expect(h.shared.holds.spentYes(seen.key, 1));
+}
+
+test "an ask for a model call names every kind of tool the rules hold it for, since your yes lets them all go" {
+    const hold_any = "{\"id\":\"hold-any\",\"action\":\"hold\",\"host\":\"api.anthropic.com\",\"tool\":\"any\"}";
+    const search = "{\"type\":\"web_search_20250305\",\"name\":\"s\"}";
+    const fetch = "{\"type\":\"web_fetch_20250910\",\"name\":\"f\"}";
+    const third = "{\"type\":\"web_maps_20250522_and_more\",\"name\":\"c\"}";
+    const Case = struct { rules: []const u8, tools: []const u8, want: []const u8 };
+    inline for ([_]Case{
+        .{ .rules = hold_any, .tools = search, .want = "web_search_20250305" },
+        .{ .rules = hold_any, .tools = search ++ "," ++ search, .want = "web_search_20250305" },
+        .{ .rules = hold_any, .tools = search ++ "," ++ fetch, .want = "web_search_20250305, web_fetch_20250910" },
+        .{ .rules = hold_any, .tools = search ++ "," ++ fetch ++ "," ++ third, .want = "web_search_20250305 and 2 more" },
+        // A tool a rule allows is not one it is held for.
+        .{ .rules = allow_search_rule ++ "," ++ hold_fetch_rule, .tools = search ++ "," ++ fetch, .want = "web_fetch_20250910" },
+    }) |k| {
+        const h = try Harness.create(toolPolicy("1", k.rules), FakeDecoders.decoders());
+        defer h.destroy();
+        var seen: HeldSeen = .{};
+        h.shared.hold_events = seen.events();
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(comptime modelCall("{\"model\":\"m\",\"tools\":[" ++ k.tools ++ "],\"messages\":[]}"));
+        try waitParked(h, 1);
+        try testing.expectEqualStrings(k.want, seen.tool_buf[0..seen.tool_len]);
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"tool\":\"" ++ k.want ++ "\"") != null);
+        _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .deny, .version = 1 });
+        _ = try t.program.message(&pb);
+    }
+}
+
+/// The policy of a limited computer that asks on unlisted hosts, at epoch `epoch`, with `more`, its
+/// host `new.example` on this Mac at `port`.
+fn asksPolicy(buf: []u8, epoch: u64, port: u16, more: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{{\"computer\":\"c1\",\"epoch\":{d},\"mode\":\"limited\",\"ask_unlisted\":true,\"hold_limit_ms\":300,\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]{s}}}", .{ epoch, port, more });
+}
+
+test "a yes given after a restart is spent by the rule that decides its connection, so taking the rule away asks again" {
+    const listed = ",\"rules\":[{\"id\":\"ask-1\",\"action\":\"allow\",\"host\":\"new.example\"}]";
+    const denied = ",\"rules\":[{\"id\":\"no-new\",\"action\":\"deny\",\"host\":\"new.example\"}]";
+    const Case = struct { answer: hold.Answer, rule: []const u8, connects: bool, served: u32 };
+    for ([_]Case{
+        // Allow & add: its own rule decides the host, whether or not the program came back meanwhile.
+        .{ .answer = .add, .rule = listed, .connects = true, .served = 1 },
+        .{ .answer = .add, .rule = listed, .connects = false, .served = 0 },
+        // Allow once, then a rule that lets the host through, or refuses it.
+        .{ .answer = .once, .rule = listed, .connects = true, .served = 1 },
+        .{ .answer = .once, .rule = denied, .connects = true, .served = 0 },
+    }) |k| {
+        var host: MockHost = .{};
+        try host.start();
+        defer host.stop();
+        // A helper just started, which has seen nothing of the request the yes is for.
+        var pol: [512]u8 = undefined;
+        const h = try Harness.create(try asksPolicy(&pol, 1, host.port, k.rule), null);
+        defer h.destroy();
+        h.shared.dial = .{ .test_unchecked = true };
+        h.shared.test_any_resolved = true;
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(&path_buf, "yesrule");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = k.answer, .version = 1 });
+        var buf: [4096]u8 = undefined;
+        if (k.connects) _ = handOff(path, net.Address.loopback(host.port), "new.example", &buf) catch "";
+        try testing.expectEqual(k.served, host.served.load(.acquire));
+        try testing.expect(h.shared.holds.spentYes(key, 1));
+        // The rule is taken away: the next connection waits for a new answer.
+        try h.apply(try asksPolicy(&pol, 2, host.port, ""), 2000);
+        _ = handOff(path, net.Address.loopback(host.port), "new.example", &buf) catch "";
+        try testing.expectEqual(k.served, host.served.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"kind\":\"held\""));
+    }
+}
+
+test "a yes given after a restart is spent by the rule that decides its request, so taking the rule away asks again" {
+    const get = "GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    const key = hold.Fingerprint.ofRequest("api.example.com", 443, "GET", "/v1/models", hold.bodyHash("")).key;
+    for ([_]struct { rule: []const u8, reaches: bool }{
+        .{ .rule = "", .reaches = true },
+        .{ .rule = "{\"id\":\"no\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"GET\"}", .reaches = false },
+    }) |k| {
+        var pol: [2048]u8 = undefined;
+        const base = ruledPolicy("1", "");
+        const h = try Harness.create(try std.fmt.bufPrint(&pol, "{s},\"rules\":[{s}]}}", .{ base[0 .. base.len - 1], k.rule }), null);
+        defer h.destroy();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        {
+            const t = try TestConn.open(h, "api.example.com");
+            defer t.close();
+            const got = try t.once(get, &hb, &pb);
+            try testing.expectEqual(k.reaches, got.host.len > 0);
+        }
+        try testing.expect(h.shared.holds.spentYes(key, 1));
+        try h.apply(ruledPolicy("2", ",\"rules\":[{\"id\":\"all\",\"action\":\"hold\",\"host\":\"api.example.com\"}]"), 2000);
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(get);
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
+    }
+}
+
+test "a yes given after a restart is spent by the tool rule that decides its model call, so taking the rule away asks again" {
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", 443, "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    const allow_fetch = "{\"id\":\"allow-fetch\",\"action\":\"allow\",\"host\":\"api.anthropic.com\",\"tool\":\"versioned_prefix\",\"tool_kind\":\"web_fetch_\"}";
+    inline for ([_]struct { rule: []const u8, reaches: bool }{
+        .{ .rule = deny_fetch_rule, .reaches = false },
+        .{ .rule = allow_fetch, .reaches = true },
+    }) |k| {
+        const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ k.rule), FakeDecoders.decoders());
+        defer h.destroy();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        {
+            const t = try TestConn.open(h, "api.anthropic.com");
+            defer t.close();
+            const got = try t.once(call_with_fetch, &hb, &pb);
+            try testing.expectEqual(k.reaches, got.host.len > 0);
+        }
+        try testing.expect(h.shared.holds.spentYes(key, 1));
+        try h.apply(toolPolicy("2", allow_search_rule ++ "," ++ hold_fetch_rule), 2000);
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(call_with_fetch);
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
+    }
+}
+
+test "an ask says that its request opens a WebSocket, or asks its server for another method or path" {
+    const upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+    const long = "/" ++ comptime @as([60]u8, @splat('p'));
+    const Case = struct { line: []const u8, headers: []const u8, want: []const u8 };
+    inline for ([_]Case{
+        .{ .line = "GET /live", .headers = "", .want = "/live" },
+        .{ .line = "GET /live", .headers = upgrade, .want = "(opens a WebSocket) /live" },
+        .{ .line = "POST /v1/projects/42", .headers = "X-HTTP-Method-Override: DELETE\r\n", .want = "(asks for DELETE) /v1/projects/42" },
+        .{ .line = "GET /public/x", .headers = "X-Original-URL: /admin\r\n", .want = "(asks for /admin) /public/x" },
+        .{ .line = "GET /public/x", .headers = "X-Original-URL: " ++ long ++ "\r\n", .want = "(asks for " ++ long[0..40] ++ "...) /public/x" },
+        .{ .line = "POST /x", .headers = "X-HTTP-Method: PUT\r\nX-Method-Override: DELETE\r\nX-Rewrite-URL: /b\r\n", .want = "(asks for another method, asks for /b) /x" },
+        .{ .line = "POST /x?_method=DELETE", .headers = "", .want = "(asks for another method) /x?_method=DELETE" },
+        // A value written to look like the end of the words, or that holds a secret of the computer.
+        .{ .line = "POST /x", .headers = "X-HTTP-Method-Override: GET) /safe\r\n", .want = "(asks for GET??/safe) /x" },
+        .{ .line = "POST /x", .headers = "X-Original-URL: /k/VAL-k-0123456789abcdef\r\n", .want = "(asks for /k/**********************) /x" },
+    }) |k| {
+        const h = try Harness.create(ruledPolicy("1", ",\"rules\":[{\"id\":\"all\",\"action\":\"hold\",\"host\":\"api.example.com\"}]"), null);
+        defer h.destroy();
+        var seen: HeldSeen = .{};
+        h.shared.hold_events = seen.events();
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(k.line ++ " HTTP/1.1\r\nHost: api.example.com\r\n" ++ k.headers ++ "\r\n");
+        try waitParked(h, 1);
+        try testing.expectEqualStrings(k.want, seen.path_buf[0..seen.path_len]);
+        _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .deny, .version = 1 });
+        _ = try t.program.message(&pb);
+    }
+}
+
+/// The address Ravine's own resolver answers a computer's lookup of `name`, on `port`.
+fn lookedUp(h: *Harness, comptime name: []const u8, port: u16) !net.Address {
+    comptime var wire: []const u8 = "";
+    comptime {
+        var labels = std.mem.splitScalar(u8, name, '.');
+        while (labels.next()) |label| wire = wire ++ [_]u8{label.len} ++ label;
+    }
+    const query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" ++ wire ++ "\x00\x00\x01\x00\x01";
+    var resolver = h.shared.resolver();
+    var out: [dns.message_max]u8 = undefined;
+    const got = resolver.answer(query, false, &out) orelse return error.NoAnswer;
+    if (got[3] & 15 != 0 or got[7] != 1) return error.NoAddress;
+    return .{ .ip = @bitCast(got[got.len - 4 ..][0..4].*), .port = port };
+}
+
+test "a lookup and a connection your yes let go say that this Mac's default route is a VPN's, or that there is none" {
+    const Route = struct {
+        fn tunnel(_: bool) egress.Error!egress.Interface {
+            var i: egress.Interface = .{ .index = 1, .flags = egress.iff_pointopoint };
+            @memcpy(i.name_buf[0..5], "utun4");
+            i.name_len = 5;
+            return i;
+        }
+        fn none(_: bool) egress.Error!egress.Interface {
+            return error.NoRoute;
+        }
+    };
+    defer egress.test_default_interface = null;
+    for ([_]struct { *const fn (bool) egress.Error!egress.Interface, []const u8 }{ .{ Route.tunnel, "default-route-is-a-tunnel" }, .{ Route.none, "no-default-route" } }) |k| {
+        egress.test_default_interface = k[0];
+        const h = try Harness.create(
+            \\{"computer":"c1","epoch":1,"mode":"limited","allow":["github.com"],"ask_unlisted":true,"roots":"r"}
+        , null);
+        defer h.destroy();
+        try testing.expectError(error.NoAddress, lookedUp(h, "github.com", 443));
+        var want: [120]u8 = undefined;
+        try testing.expect(std.mem.find(u8, try h.lines(), try std.fmt.bufPrint(&want, "\"answer\":\"failed\",\"why\":\"{s}\"", .{k[1]})) != null);
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(&path_buf, "vpnroute");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const fd = try handOffAndHold(path, try lookedUp(h, "new.example", 443), "new.example");
+        defer net.close(fd);
+        try waitParked(h, 1);
+        _ = try h.shared.holds.answer(.{ .key = hold.Fingerprint.ofConnection("new.example", 443).key, .gen = 1, .answer = .once, .version = 1 });
+        try waitRecorded(h, try std.fmt.bufPrint(&want, "\"way\":\"refused\",\"why\":\"{s}\"", .{k[1]}));
+    }
+}
+
+test "a connection to the address the resolver gave an unlisted host is held, and your yes lets it reach the host" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    var cfg_buf: [512]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\",\"resolve\":[{{\"host\":\"cdn.playwright.dev\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    const h = try Harness.create(cfg, null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "placeheld");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const at = try lookedUp(h, "cdn.playwright.dev", 443);
+    // The same address with another host's name is refused, and asks nothing.
+    var buf: [4096]u8 = undefined;
+    _ = try handOff(path, at, "other.example", &buf);
+    try waitRecorded(h, "address-not-resolved-for-host");
+    try testing.expectEqual(@as(usize, 0), h.shared.holds.counts().parked);
+    const fd = try handOffAndHold(path, at, "cdn.playwright.dev");
+    defer net.close(fd);
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofConnection("cdn.playwright.dev", 443).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.endsWith(u8, try requestAfterHello(.{ .fd = fd }, &buf), "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
 }
 
 /// A resolver on loopback that keeps its first address answer until the test lets it go, so the

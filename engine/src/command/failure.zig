@@ -410,7 +410,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
             .invalid_input = "The engine does not take this secret as it is, and it was not kept. Check the name, the hosts and the value given: a value is one line of at least 8 bytes.",
         }),
         .network_add_rule = words(.{
-            .invalid_input = not_taken ++ "Check the id, the host and the values given.",
+            .invalid_input = not_taken ++ "Check the id, the host and the values given. A path is the part of an address before the ?, with no space and no accent, and a % in it is written %25.",
         }),
         .engine_stop = words(.{
             .operation_under_way = "An operation is under way: wait until it ends, or stop the engine anyway with --force.",
@@ -525,7 +525,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .invalid_port => "A service is on a port from 1024 to 65535: below 1024 only a program with special rights listens, and no computer is given a channel to one.",
         .service_granted => "This computer already has a channel to that port: revoke it first to grant it again, under another label for instance.",
         .unknown_service => "This computer has no channel to that port.",
-        .once_only => "A call held for a service of your Mac is answered for that call alone: allow it once, or deny it. To allow or deny more, add a rule.",
+        .once_only => "This is answered for this one request alone: allow it once, or deny it. More calls to a service of your Mac take a rule you add; a host with a name such as my_app.example.com can be in no rule.",
         .port_grant_overlaps => "The ports overlap ports already pre-granted on the computer: revoke those first.",
         .unknown_port_grant => "No pre-grant of the computer is exactly these ports: name it as it was granted.",
     };
