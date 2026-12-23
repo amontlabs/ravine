@@ -206,14 +206,20 @@ fn dumpLogTail(gpa: std.mem.Allocator, label: []const u8, path: [:0]const u8) vo
     std.debug.print("acceptance: --- {s} (tail {d}/{d} bytes) ---\n{s}\n", .{ label, data.len - start, data.len, data[start..] });
 }
 
-/// Every fact of the computer's record. More than the pages asked for is an error: a check that a
-/// value is not in the record is worth nothing on a part of it.
-fn queryAllFacts(
+/// Every fact of the computer's record.
+fn queryAllFacts(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: []const u8, computer_id: []const u8) ![]u8 {
+    return queryAll(gpa, tio, ravine_bin, data_dir, computer_id, &.{ "--is", "fact" });
+}
+
+/// Every line of the computer's record that `filter` keeps. More than the pages asked for is an
+/// error: a check that a value is not in the record is worth nothing on a part of it.
+fn queryAll(
     gpa: std.mem.Allocator,
     tio: std.Io,
     ravine_bin: []const u8,
     data_dir: []const u8,
     computer_id: []const u8,
+    filter: []const []const u8,
 ) ![]u8 {
     var all: std.ArrayList(u8) = .empty;
     errdefer all.deinit(gpa);
@@ -221,12 +227,10 @@ fn queryAllFacts(
     var pages: usize = 0;
     while (pages < 64) : (pages += 1) {
         var after_buf: [24]u8 = undefined;
-        var res = if (after == 0)
-            try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", computer_id, "--is", "fact", "--limit", "500", "--json" }, null)
-        else blk: {
-            const after_str = try std.fmt.bufPrint(&after_buf, "{d}", .{after});
-            break :blk try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", computer_id, "--is", "fact", "--limit", "500", "--after", after_str, "--json" }, null);
-        };
+        const from: []const []const u8 = if (after == 0) &.{} else &.{ "--after", try std.fmt.bufPrint(&after_buf, "{d}", .{after}) };
+        const args = try std.mem.concat(gpa, []const u8, &.{ &.{ "record", "query", computer_id }, filter, &.{ "--limit", "500", "--json" }, from });
+        defer gpa.free(args);
+        var res = try runRavineOk(gpa, tio, ravine_bin, data_dir, args, null);
         defer res.deinit(gpa);
         if (res.stdout.len == 0) break;
         try all.appendSlice(gpa, res.stdout);
@@ -366,11 +370,11 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
         var rq = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--kind", "control", "--json" }, null);
         defer rq.deinit(gpa);
         if (lineWith(rq.stdout, "\"kind\":\"files_imported\"")) |line| {
-            var all = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--json" }, null);
-            defer all.deinit(gpa);
+            const all = try queryAll(gpa, tio, ravine_bin, data_dir, "2", &.{});
+            defer gpa.free(all);
             record_line_ok = std.mem.indexOf(u8, line, "\"outcome\":{\"kind\":\"done\"}") != null and
-                std.mem.indexOf(u8, all.stdout, import_env_marker) == null and
-                std.mem.indexOf(u8, all.stdout, import_token_marker) == null;
+                std.mem.indexOf(u8, all, import_env_marker) == null and
+                std.mem.indexOf(u8, all, import_token_marker) == null;
             break;
         }
         sys.sleepMs(1000);
@@ -405,19 +409,31 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
     // Scenario: files imported, failure (nothing beyond the chosen files crosses; no replace)
     // -----------------------------------------------------------------------------------------
     var run4 = try harness.ScenarioRun.init(scenario_import_refused_at, .failure, scenarios[3].clauses);
-    var grep_all = try runSsh(gpa, tio, ssh_config, alias, "grep -rIl -e " ++ import_outside_marker ++ " -e " ++ import_env_marker ++ " -e " ++ import_ignored_marker ++ " -e " ++ import_token_marker ++ " ~ 2>/dev/null; ls -la ~/app; cat ~/app/.git/config; echo END");
-    defer grep_all.deinit(gpa);
-    const outside_absent = std.mem.indexOf(u8, grep_all.stdout, "END") != null and
-        std.mem.indexOf(u8, grep_all.stdout, import_outside_marker) == null and
-        std.mem.indexOf(u8, grep_all.stdout, "outside-link") == null and
-        std.mem.indexOf(u8, grep_all.stdout, "outside-relative") == null;
+    // Every file of the home and of the folders a copy may pass through, whatever its name and
+    // whoever owns it. The README's text is found the same way, so a search that finds nothing fails.
+    const search_command = try harness.GuestSearch.command(gpa, "sudo grep", "~ /tmp /var/tmp", &.{
+        import_outside_marker, import_env_marker, import_ignored_marker, import_token_marker, import_clean_marker,
+    });
+    defer gpa.free(search_command);
+    var searched = try runSsh(gpa, tio, ssh_config, alias, search_command);
+    defer searched.deinit(gpa);
+    const search: harness.GuestSearch = .{ .out = searched.stdout };
+    const search_works = try search.holds(import_clean_marker, "/app/README.md");
+    var folder = try runSsh(gpa, tio, ssh_config, alias, "ls -la ~/app; cat ~/app/.git/config; echo END");
+    defer folder.deinit(gpa);
+    const folder_read = std.mem.indexOf(u8, folder.stdout, "END") != null;
+    const outside_absent = search_works and folder_read and
+        !try search.holds(import_outside_marker, "") and
+        std.mem.indexOf(u8, folder.stdout, "outside-link") == null and
+        std.mem.indexOf(u8, folder.stdout, "outside-relative") == null;
     try run4.recordClause("outside-link-not-followed", outside_absent);
-    const env_absent = std.mem.indexOf(u8, grep_all.stdout, "END") != null and
-        std.mem.indexOf(u8, grep_all.stdout, import_env_marker) == null and
-        std.mem.indexOf(u8, grep_all.stdout, import_ignored_marker) == null;
+    const env_absent = search_works and
+        !try search.holds(import_env_marker, "") and
+        !try search.holds(import_ignored_marker, "");
     try run4.recordClause("env-value-never-inside", env_absent);
-    const creds_stripped = std.mem.indexOf(u8, grep_all.stdout, import_token_marker) == null and
-        std.mem.indexOf(u8, grep_all.stdout, "git@github.com:acme/app.git") != null;
+    const creds_stripped = search_works and
+        !try search.holds(import_token_marker, "") and
+        std.mem.indexOf(u8, folder.stdout, "git@github.com:acme/app.git") != null;
     try run4.recordClause("git-credentials-stripped", creds_stripped);
 
     // A file an agent made inside the destination stays: a second import to the same
@@ -444,7 +460,7 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
         std.mem.indexOf(u8, fresh_list.stdout, "FRESH_OK") != null;
     run4.recordContrast(contrast_ok);
     if (!(outside_absent and env_absent and creds_stripped and kept and contrast_ok)) {
-        std.debug.print("acceptance: import failure scenario: outside={} env={} creds={} kept={} contrast={}\n{s}\n{s}\n{s}\n{s}\n", .{ outside_absent, env_absent, creds_stripped, kept, contrast_ok, grep_all.stdout, again.stdout, again.stderr, fresh.stderr });
+        std.debug.print("acceptance: import failure scenario: outside={} env={} creds={} kept={} contrast={}\n{s}\n{s}\n{s}\n{s}\n", .{ outside_absent, env_absent, creds_stripped, kept, contrast_ok, searched.stdout, again.stdout, again.stderr, fresh.stderr });
         return error.ImportScenarioFailed;
     }
     try run4.verify();
@@ -904,7 +920,6 @@ fn runServiceScenarios(
     var fake: FakeService = .{ .record_path = record_path };
     try fake.start();
     defer fake.stop();
-
     try ensureForwarder(gpa, tio, ssh_config, ssh_alias);
 
     // The Local Model extension's rules, confirmed by the digest it shows, then the grant.
