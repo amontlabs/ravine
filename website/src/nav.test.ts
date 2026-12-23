@@ -553,6 +553,30 @@ describe('persistent shell router (nav.ts)', () => {
     expect(home.events).toEqual(['activate:home']);
   });
 
+  it('goes to the top of Home from its own brand link, and adds no step to come back from', async () => {
+    const page = mountShell('home');
+    window.history.replaceState(null, '', '/?watch=architecture');
+    const home = makeController('home', page.main);
+    // Home writes the walkthrough on its stage into a plain address, as it does when it is shown again.
+    const activate = home.controller.activate;
+    home.controller.activate = (url, ...rest) => {
+      activate.call(home.controller, url, ...rest);
+      if (!url.search) window.history.replaceState(window.history.state, '', '/?watch=architecture');
+    };
+    activeNav = installNavigation({
+      initial: home.controller,
+      loaders: { home: async () => home.controller, workshop: async () => makeController('workshop').controller },
+      prewarmOnIdle: false,
+    });
+    const steps = window.history.length;
+    for (let press = 0; press < 3; press += 1) {
+      page.homeLink.click();
+      await vi.waitFor(() => expect(home.events).toHaveLength(press + 1));
+    }
+    expect(window.history.length).toBe(steps);
+    expect(window.location.search).toBe('?watch=architecture');
+  });
+
   it('loads the document again when the page a back step leads to cannot be loaded', async () => {
     const page = mountShell('home');
     window.history.replaceState(null, '', '/workshop#built');

@@ -203,8 +203,10 @@ export function installNavigation({
     const nextHref = `${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`;
     if (mode !== 'pop') {
       const curHref = historyKey();
+      // The brand link pressed on Home goes to the top of the page shown: it is no step to come back from.
+      const toTop = next === current && next.page === 'home' && nextHref === '/';
       if (nextHref !== curHref) {
-        if (mode === 'replace') win.history.replaceState(win.history.state, '', nextHref);
+        if (mode === 'replace' || toTop) win.history.replaceState(win.history.state, '', nextHref);
         else win.history.pushState(null, '', nextHref);
       }
     }
