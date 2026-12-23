@@ -2383,9 +2383,10 @@ const in_force_ms: u64 = 30_000;
 /// `secrets attach`: with `--allow` and `--read`, each of the secret's hosts the computer does not
 /// allow (when limited) or read yet is allowed, then read, and each change is waited for before
 /// the next is asked: a change of policy is written whole, so the core takes one widening of a
-/// computer at a time. The secret is attached last. Nothing is allowed or read for an attach the
-/// engine would refuse: it is sent alone, and refused by its name. What the secret's hosts still
-/// need is said on standard error, as one JSON line each with `--json`.
+/// computer at a time. The secret is attached last, unless the state shows a reason the engine may
+/// refuse it: it is then sent first, and the hosts follow once it is taken. Nothing is allowed or
+/// read for an attach the engine refuses. What the secret's hosts still need is said on standard
+/// error, as one JSON line each with `--json`.
 fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     const secret: api.SecretId = @fromBackingInt(p.number(.secrets_attach, "secret"));
     const computer: api.ComputerId = @fromBackingInt(p.number(.secrets_attach, "computer"));
@@ -2394,13 +2395,23 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     if (!engine.core.input.validEnvVar(env_var.slice())) return notTaken(.secrets_attach, .invalid_input);
     const attach: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = secret, .computer = computer, .env_var = env_var } } };
-    const f = try s.follows();
+    var f = try s.follows();
     defer f.close();
     const allow = p.isOn(.secrets_attach, "allow");
     const read = p.isOn(.secrets_attach, "read");
-    if (!attachTaken(f.view(), &attach.secrets.attach)) return mutate(s, &attach);
-    // Both rows are there: `attachTaken` found them. Copy `hosts` by value and re-query the
-    // computer row on every iteration so no pointer into `f.view()` survives across `f.poll()`.
+    // The state names an operation under way and not its secret, so what it shows may be another
+    // secret's, which stops nothing: only the engine can say.
+    const first = !attachTaken(f.view(), &attach.secrets.attach);
+    if (first) {
+        if (try mutate(s, &attach)) |bad| return bad;
+        // The engine knows the secret and the computer, which may be newer than the state read.
+        const now = try s.follows();
+        f.close();
+        f = now;
+    }
+    // Both rows are there: the engine took the attach, or `attachTaken` found them. Copy `hosts`
+    // by value and re-query the computer row on every iteration so no pointer into `f.view()`
+    // survives across `f.poll()`.
     const hosts = (secretRow(f.view(), secret) orelse return error.ProtocolViolation).hosts;
     const initial_limited = switch ((computerRow(f.view(), computer) orelse return error.ProtocolViolation).network_mode) {
         .limited => true,
@@ -2421,7 +2432,7 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
         if (listed(&cur.read_hosts, h)) continue;
         if (try inForce(s, f, .read, computer, h)) |bad| return bad;
     };
-    if (try mutate(s, &attach)) |bad| return bad;
+    if (!first) if (try mutate(s, &attach)) |bad| return bad;
     const now = computerRow(f.view(), computer) orelse return null;
     const id = @backingInt(computer);
     switch (now.network_mode) {
@@ -2461,7 +2472,7 @@ fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Ho
     try jsonl.warningLine(s.world.err, @tagName(what), computer, if (host) |h| h.slice() else null, message);
 }
 
-/// Whether the engine would take `a` in the state `view` shows, as `secrets.attach` refuses: an
+/// Whether the engine takes `a` for sure in the state `view` shows, as `secrets.attach` refuses: an
 /// unknown secret or computer, a computer being made or dropped, an attachment or a deletion of
 /// the secret under way on it, the same secret or variable attached there already, or no room
 /// for the attachment or for its operation.

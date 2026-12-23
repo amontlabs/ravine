@@ -7004,3 +7004,43 @@ test "every held request is answered with the line and the revision list-asks pr
         try support.waitIdle(data);
     }
 }
+
+test "secrets attach with --allow and --read does both beside another change of secrets, once the engine takes the attach" {
+    for ([_][]const []const u8{ &.{ "secrets", "attach", "1", "api", "FIRST" }, &.{ "secrets", "delete", "1" } }) |before| {
+        var e: OneRunning = undefined;
+        try e.start("cmd-attach-beside");
+        defer e.stop();
+        const data = e.tmp.path();
+        for ([_][]const u8{ "first", "second" }) |name| {
+            var fds: [2]sys.Fd = undefined;
+            try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+            defer sys.close(fds[0]);
+            try sys.writeAll(fds[1], "tok_0123456789\n");
+            sys.close(fds[1]);
+            var host_buf: [32]u8 = undefined;
+            const added = try runIn(data, &.{ "secrets", "add", name, "--host", try std.fmt.bufPrint(&host_buf, "{s}.example", .{name}), "--value-stdin" }, .{ .stdin = fds[0] });
+            defer added.deinit();
+            try added.expectCode(0);
+        }
+        try support.waitIdle(data);
+        e.setMode(.hold);
+        const other = try runIn(data, before, .{});
+        defer other.deinit();
+        try other.expectCode(0);
+        // That change stays under way; the driver ends what comes after it.
+        e.setMode(.complete);
+        const ran = try runIn(data, &.{ "secrets", "attach", "2", "api", "SECOND", "--allow", "--read" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        const hosts = try runIn(data, &.{ "network", "list-hosts", "api", "--json" }, .{});
+        defer hosts.deinit();
+        try expectHolds(hosts.out, "\"allowed\":[\"second.example\"]");
+        try expectHolds(hosts.out, "\"read\":[\"second.example\"]");
+        // One the engine refuses changes no host.
+        const again = try runIn(data, &.{ "secrets", "attach", "2", "api", "THIRD", "--allow", "--read" }, .{});
+        defer again.deinit();
+        try again.expectCode(1);
+        _ = e.mock.release(.ok);
+        try support.waitIdle(data);
+    }
+}
