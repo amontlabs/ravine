@@ -334,7 +334,7 @@ struct ComputerWorkspaceView: View {
             hasNetworkCount = false
             hasTrafficCount = false
         }
-        .onChange(of: store.epoch) { lastReceipt = nil }
+        .onChange(of: store.projection?.history) { lastReceipt = nil }
         .onChange(of: lens) { previous, _ in
             lensSelectedSpan = nil
             if previous == .diff { diffPathRequest = nil }

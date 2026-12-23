@@ -852,7 +852,8 @@ struct FlightRecorderView: View {
             RecorderKey(
                 count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
                 shown: span.receiptLines.count,
-                versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
+                versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
+                history: store.projection?.history,
                 window: span.window, pill: pill, search: effectiveSearch,
                 allowedKinds: effectiveAllowedKinds, unfoldedKeys: unfoldedKeys,
                 foldEnabled: true, segments: segmentMetadata(for: span.window), host: fleetHost.host)
@@ -961,7 +962,7 @@ struct FlightRecorderView: View {
             }
         }
         .onChange(of: key) {
-            if model.key?.window != key.window || model.key?.epoch != key.epoch {
+            if model.key?.window != key.window || model.key?.history != key.history {
                 unreadableReveal = nil
                 unfoldedKeys.removeAll()
             }
@@ -1258,7 +1259,9 @@ struct RecorderKey: Hashable, Sendable {
     let shown: Int
     /// The versions of the records the span reads (`WorkspaceScoping.recordVersions`), so a line read again with other content at the same number counts as a change without the main actor reading every line.
     let versions: [UInt64]
-    let epoch: UInt64
+    /// The engine's history the lines are of: another gives other lines the same numbers. A connection
+    /// that drops and comes back changes none of them.
+    let history: String?
     let window: WorkspaceWindow
     let pill: RecordPill
     let search: String
@@ -1270,7 +1273,7 @@ struct RecorderKey: Hashable, Sendable {
 
     init(
         count: Int, firstSeq: UInt64?, lastSeq: UInt64?, shown: Int,
-        versions: [UInt64], epoch: UInt64, window: WorkspaceWindow,
+        versions: [UInt64], history: String? = nil, window: WorkspaceWindow,
         pill: RecordPill, search: String,
         allowedKinds: Set<RecordKindFilter>? = nil,
         unfoldedKeys: Set<String> = [],
@@ -1283,7 +1286,7 @@ struct RecorderKey: Hashable, Sendable {
         self.lastSeq = lastSeq
         self.shown = shown
         self.versions = versions
-        self.epoch = epoch
+        self.history = history
         self.window = window
         self.pill = pill
         self.search = search
@@ -1296,13 +1299,13 @@ struct RecorderKey: Hashable, Sendable {
 
     /// What the rows are chosen by, apart from the lines: rows added at the end under the same context are only more of the same list.
     var context: RecorderContext {
-        RecorderContext(epoch: epoch, window: window, pill: pill, search: search, allowedKinds: allowedKinds)
+        RecorderContext(history: history, window: window, pill: pill, search: search, allowedKinds: allowedKinds)
     }
 }
 
 /// The span, filter and search the table's rows are chosen by.
 struct RecorderContext: Hashable, Sendable {
-    let epoch: UInt64
+    let history: String?
     let window: WorkspaceWindow
     let pill: RecordPill
     let search: String

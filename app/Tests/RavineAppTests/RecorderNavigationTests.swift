@@ -17,7 +17,7 @@ import Testing
     static func model(_ lines: [RecordLine], only kinds: Set<RecordKindFilter>? = nil) async throws -> RecorderModel {
         let key = RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
-            versions: [1], epoch: 1, window: .live, pill: .all, search: "", allowedKinds: kinds)
+            versions: [1], window: .live, pill: .all, search: "", allowedKinds: kinds)
         return try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
     }
 
@@ -86,7 +86,7 @@ import Testing
         func words(_ shown: [RecordLine], held: [RecordLine]) async throws -> [String] {
             let key = RecorderKey(
                 count: shown.count, firstSeq: shown.first?.seq, lastSeq: shown.last?.seq, shown: shown.count,
-                versions: [1], epoch: 1, window: .live, pill: .all, search: "")
+                versions: [1], window: .live, pill: .all, search: "")
             return try #require(await RecorderModel.build(lines: shown, key: key, version: 1, held: [held])).rows.map(\.plainText)
         }
         #expect(try await words(lines, held: lines) == [
@@ -109,7 +109,7 @@ import Testing
         #expect(lines[0].fields["path"]?.stringValue == name)
         for query in [name, "write \(name)", ShownText.escaped(name)] {
             let key = RecorderKey(
-                count: 1, firstSeq: 1, lastSeq: 1, shown: 1, versions: [1], epoch: 1, window: .live, pill: .all, search: query)
+                count: 1, firstSeq: 1, lastSeq: 1, shown: 1, versions: [1], window: .live, pill: .all, search: query)
             #expect(try #require(await RecorderModel.build(lines: lines, key: key, version: 1)).rows.count == 1, "\(query)")
         }
         let report = Wire.recordLine(
