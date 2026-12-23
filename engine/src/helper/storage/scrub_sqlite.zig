@@ -1210,10 +1210,10 @@ const Scrub = struct {
             var end: u64 = 0;
             while (n < j.held) switch (try walk.next(s.room) orelse break) {
                 .head => |at| {
-                    // The rest of a header's sector is zeros, and so is what stands before one.
-                    if (!pass.looks()) continue;
-                    try s.piece(f, end, at - end);
-                    try s.piece(f, at + Journal.head_size, j.sector - Journal.head_size);
+                    // SQLite writes a header's whole sector, and passes over what stands before it.
+                    try s.stale(live, f, end, at, pass);
+                    if (pass.looks()) try s.piece(f, at + Journal.head_size, j.sector - Journal.head_size);
+                    end = at + j.sector;
                 },
                 .image => |im| {
                     try s.stood(live, .{ .file = f, .at = im.at }, im.page, pass);
@@ -1223,13 +1223,16 @@ const Scrub = struct {
             };
             from = j.after;
         }
-        // What the journal held before lies at any place in it.
-        if (name > from) {
-            s.room.text.shifted = true;
-            defer s.room.text.shifted = false;
-            try s.loose(live, f, from, name - from, pass);
-        }
+        if (name > from) try s.stale(live, f, from, name, pass);
         if (pass.looks()) try s.piece(f, f.size, f.count * block_size - f.size);
+    }
+
+    /// Goes over what journal `f` held before, from byte `from` to `to`: a journal that is kept is written
+    /// over from its start, so a page may lie at any place in it.
+    fn stale(s: *Scrub, live: *const View, f: *File, from: u64, to: u64, pass: Pass) Error!void {
+        s.room.text.shifted = true;
+        defer s.room.text.shifted = false;
+        try s.loose(live, f, from, to - from, pass);
     }
 
     /// Goes over `im`, an image of page `p` in a log or a journal, when no view read it.

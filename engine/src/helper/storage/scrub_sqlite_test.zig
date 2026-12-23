@@ -1361,6 +1361,46 @@ test "a page that holds the numbers of free ones in one state keeps them when it
     };
 }
 
+test "what a journal that is kept held before goes from between its parts when it was a part of a key" {
+    for ([_]u32{ 512, 4096 }) |page| for ([_]bool{ false, true }) |empty_part| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(page);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const states = try growing(a, r, &secrets, .{ .page = page }, 40, 10);
+        const old = (try secrets.key(30, "\n"))[40..1900];
+        const db = try a.dupe(u8, states[3]);
+        var journal = try journalOf(a, page, states[1], db, 3);
+        // With `journal_mode=persist` SQLite writes over the file as it is, and each part starts at a
+        // multiple of the sector.
+        var at: usize = 0;
+        var gaps: usize = 0;
+        while (at < journal.len) {
+            const end = at + 512 + get32(journal, at + 8) * (page + 8);
+            at = @min(std.mem.alignForward(usize, end, 512), journal.len);
+            for (journal[end..at], 0..) |*c, i| c.* = old[i % old.len];
+            gaps += @intFromBool(at > end);
+        }
+        try testing.expect(gaps > 3);
+        if (empty_part) {
+            // A part with no image: SQLite goes on with the next.
+            const head = try a.dupe(u8, journal[0..512]);
+            put32(head, 8, 0);
+            journal = try join(a, &.{ head, journal });
+        }
+        const before = try putBack(a, db, journal);
+        try testing.expect(std.mem.eql(u8, states[1], before.bytes));
+        try forkJournal(db, journal);
+        const after = try putBack(a, db, journal);
+        try testing.expectEqual(before.pages, after.pages);
+        try expectLaw(a, (try Reader.read(a, before.bytes)).rows.items, (try Reader.read(a, after.bytes)).rows.items);
+        try secrets.expectGone(db);
+        try secrets.expectGone(journal);
+    };
+}
+
 test "a journal whose database is not on the disk keeps every page and every row" {
     for (0..4) |seed| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
