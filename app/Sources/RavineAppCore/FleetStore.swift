@@ -1826,6 +1826,39 @@ public final class FleetStore {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Computers being made from a recipe
+    // -----------------------------------------------------------------------------------------
+
+    /// The runs of `ravine` that make a computer from a recipe now. The engine knows nothing of such a
+    /// computer until its disk is built, so this is where a quit finds it.
+    public private(set) var recipeRuns: [RecipeSetupRun] = []
+
+    /// Starts `run`, and keeps it until it ends whether or not the dialog that shows it stays open: one that
+    /// fails with no dialog says so in a notice.
+    public func makeFromRecipe(
+        _ run: RecipeSetupRun, computer: String, mode: NetworkMode, recipe: String, host: HostID, service: RecipeService
+    ) {
+        guard !run.isRunning else { return }
+        run.start(computer: computer, mode: mode, recipe: recipe, host: host, service: service)
+        guard run.isRunning else { return }
+        recipeRuns.append(run)
+        Task {
+            await run.ended()
+            recipeRuns.removeAll { $0 === run }
+            guard case .failed(let why) = run.phase, !run.isShown else { return }
+            (store(for: host) ?? local).recipeFailed(computer: computer, recipe: recipe, why)
+        }
+    }
+
+    /// Ends every run under way and waits until each has, as a quit does: `ravine` takes away what it was
+    /// building.
+    public func stopRecipeRuns() async {
+        let ending = recipeRuns
+        for run in ending { run.cancel() }
+        for run in ending { await run.ended() }
+    }
+
+    // -----------------------------------------------------------------------------------------
     // What the window shows
     // -----------------------------------------------------------------------------------------
 

@@ -132,9 +132,20 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             isLive: store.connectionState.isLive,
             projection: store.projection,
             savedBehavior: QuitBehavior.load(),
-            override: overrideChoice
+            override: overrideChoice,
+            making: fleet.recipeRuns.compactMap(\.making)
         )
+        carryOut(plan)
+        return .terminateLater
+    }
+
+    private func carryOut(_ plan: QuitPlan) {
         switch plan {
+        case .confirmStopping(let making, let next):
+            _ = termination.enterAsking()
+            quitTask = Task { @MainActor [weak self] in
+                self?.confirmStopping(making, then: next)
+            }
         case .quitUnconnected:
             finishQuittingApp(limit: Self.stopLimit + Self.engineExitLimit) { store, fleet, launcher in
                 await QuitWork.stopUnconnectedEngine(
@@ -152,7 +163,24 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         case .stopComputersAndQuit:
             beginStoppingComputersAndQuit()
         }
-        return .terminateLater
+    }
+
+    /// Asks before a quit ends the making of computers from recipes. They end with the quit's own work
+    /// (`QuitWork`), so a no to what is asked after this leaves them going.
+    private func confirmStopping(_ making: [RecipeSetupRun.Making], then next: QuitPlan) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = QuitMakingWords.headline(making)
+        alert.informativeText = QuitMakingWords.detail(making)
+        alert.addButton(withTitle: "Quit").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            cancelQuitOnce()
+            return
+        }
+        guard termination.enterQuittingApp() else { return }
+        carryOut(next)
     }
 
     private func runQuitPrompt(summary: ActiveComputersSummary) {
@@ -200,6 +228,8 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         showQuitProgressPanel(model: model)
         quitTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // Else one could make a computer once the others are stopped.
+            await self.fleet.stopRecipeRuns()
             let outcome = await QuitStopCoordinator.stopAllComputers(
                 in: self.store,
                 timeout: Self.computerStopLimit,

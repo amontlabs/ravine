@@ -149,14 +149,23 @@ public enum QuitPlan: Equatable, Sendable {
     /// One or more computers are active, or may be for all the app knows, and the effective preference is
     /// `.stopComputers`.
     case stopComputersAndQuit
+    /// Computers are being made from a recipe. Whatever the preference, no quit keeps that running: it is
+    /// asked first, and `then` is what the quit does after a yes.
+    indirect case confirmStopping([RecipeSetupRun.Making], then: QuitPlan)
 
+    /// `making` are the computers being made from a recipe, which the engine does not know yet.
     public static func decide(
         isLive: Bool,
         projection: RavineProjection?,
         savedBehavior: QuitBehavior,
-        override: QuitBehavior? = nil
+        override: QuitBehavior? = nil,
+        making: [RecipeSetupRun.Making] = []
     ) -> QuitPlan {
-        let behavior = override ?? savedBehavior
+        let plan = ofTheEngine(isLive: isLive, projection: projection, behavior: override ?? savedBehavior)
+        return making.isEmpty ? plan : .confirmStopping(making, then: plan)
+    }
+
+    private static func ofTheEngine(isLive: Bool, projection: RavineProjection?, behavior: QuitBehavior) -> QuitPlan {
         let summary = projection.map(ActiveComputersSummary.init(projection:))
         guard isLive, let summary else {
             // An order to stop computers that may run is carried out, or said to fail: never let go in silence.
@@ -170,6 +179,20 @@ public enum QuitPlan: Equatable, Sendable {
         case .keepRunning: return .keepRunningAndQuit
         case .stopComputers: return .stopComputersAndQuit
         }
+    }
+}
+
+/// What a quit asks before it ends the making of computers from recipes.
+public enum QuitMakingWords {
+    public static func headline(_ making: [RecipeSetupRun.Making]) -> String {
+        guard making.count == 1, let one = making.first else {
+            return "\(making.count) computers are still being made from a recipe."
+        }
+        return "\(one.computer) is still being made from \(one.recipe)."
+    }
+
+    public static func detail(_ making: [RecipeSetupRun.Making]) -> String {
+        making.count == 1 ? "Quitting now stops it." : "\(making.map(\.computer).joined(separator: ", ")): quitting now stops them."
     }
 }
 
@@ -433,7 +456,8 @@ extension QuitStopCoordinator {
 
 /// What a quit does once nothing is left to ask. This Mac's engine and the remote hosts end side by
 /// side: either can wait on another process for as long as the caller lets the quit last, and
-/// neither may take the other's time. Remote engines are their hosts' own and go on running.
+/// neither may take the other's time. Remote engines are their hosts' own and go on running. A computer
+/// being made from a recipe is not: nothing is left to hear the program that makes it.
 @MainActor
 public enum QuitWork {
     /// Stops an engine this app launched if it is idle, waits for its exit, and closes every
@@ -442,10 +466,12 @@ public enum QuitWork {
         store: RavineStore, fleet: FleetStore, waitForEngineExit: @MainActor () async -> Void
     ) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
+        async let recipes: Void = fleet.stopRecipeRuns()
         let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
         await store.stop()
         if stopError == nil { await waitForEngineExit() }
         await remoteHosts
+        await recipes
     }
 
     /// Quits while the store is not connected: an engine of this app may still be starting. Stops it
@@ -461,7 +487,9 @@ public enum QuitWork {
     /// Closes every connection and leaves every engine running.
     public static func leaveEngine(store: RavineStore, fleet: FleetStore) async {
         async let remoteHosts: Void = fleet.stopRemoteHosts()
+        async let recipes: Void = fleet.stopRecipeRuns()
         await store.stop()
         await remoteHosts
+        await recipes
     }
 }

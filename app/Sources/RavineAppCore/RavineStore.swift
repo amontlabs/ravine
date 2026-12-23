@@ -1035,6 +1035,11 @@ public final class RavineStore {
         toasts.push(.error, host.placed(ActionEnd.refused(error).text ?? error.userMessage))
     }
 
+    /// Says that making `computer` from `recipe` failed, once no dialog says it.
+    public func recipeFailed(computer: String, recipe: String, _ why: String) {
+        toasts.push(.error, UserText.recipeFailed(computer, from: recipe, why))
+    }
+
     private func keep(_ sequence: ActionSequence) {
         sequences[sequence.id] = sequence
         guard sequences.count > Self.sequenceCapacity else { return }

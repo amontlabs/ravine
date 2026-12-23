@@ -606,6 +606,22 @@ struct QuitPolicyTests {
     }
 
     /// A computer being made from a recipe is not in the engine's state, and ends with the app: whatever the
+    /// setting, the quit asks before anything else.
+    @Test func aComputerBeingMadeFromARecipeIsAskedAbout() {
+        let idle = Self.projection(computers: [(1, "main", "stopped")]), active = Self.projection(computers: [(1, "main", "running")])
+        let web = RecipeSetupRun.Making(computer: "web", recipe: "dev"), api = RecipeSetupRun.Making(computer: "api", recipe: "dev")
+        for behavior in QuitBehavior.allCases {
+            for (isLive, p) in [(true, idle), (true, active), (false, active)] {
+                let plan = QuitPlan.decide(isLive: isLive, projection: p, savedBehavior: behavior)
+                #expect(QuitPlan.decide(isLive: isLive, projection: p, savedBehavior: behavior, making: [web]) == .confirmStopping([web], then: plan))
+            }
+        }
+        #expect(QuitMakingWords.headline([web]) == "web is still being made from dev.")
+        #expect(QuitMakingWords.detail([web]) == "Quitting now stops it.")
+        #expect(QuitMakingWords.headline([web, api]) == "2 computers are still being made from a recipe.")
+        #expect(QuitMakingWords.detail([web, api]) == "web, api: quitting now stops them.")
+    }
+
     @Test func idleStopsAppEngineDirectlyWhateverTheSetting() {
         let idle = Self.projection(computers: [(1, "main", "stopped")])
         for behavior in QuitBehavior.allCases {

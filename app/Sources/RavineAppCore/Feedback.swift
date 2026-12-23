@@ -131,6 +131,12 @@ public enum UserText {
         }
     }
 
+    /// Making a computer from a recipe failed for `why`, as `ravine` said it. The computer may be there, with
+    /// less than its recipe has.
+    public static func recipeFailed(_ computer: String, from recipe: String, _ why: String) -> String {
+        "Making \(computer) from \(recipe) failed. \(why)"
+    }
+
     public static func outcomeUnknown(_ error: RavineError) -> String {
         "\(error.userMessage) The app is reading the current state again."
     }
@@ -152,6 +158,7 @@ public enum UserText {
             placeholderReady(name: "github"), placeholderReady(name: nil),
             why(.diskFull), why(.diskFailed),
             paused("web", for: .diskFull, on: .local), paused("web", for: .diskFailed, on: .local),
+            recipeFailed("web", from: "dev", "The recipe's disk was not built."),
             outcomeUnknown(.failed(.outcomeUnknown, message: "outcome_unknown")),
         ]
     }
