@@ -35,7 +35,8 @@ import Testing
         #expect(ServiceName.suggested(from: "LM Studio") == "lm-studio")
         #expect(ServiceName.suggested(from: "  9lives ") == "lives")
         #expect(ServiceName.suggested(from: "123") == "")
-        for text in ["Ollama!", "a--b", String(repeating: "x", count: 80), "über", "", "---"] {
+        let cutAtADash = String(repeating: "x", count: 31) + " y"
+        for text in ["Ollama!", "a--b", String(repeating: "x", count: 80), "über", "", "---", cutAtADash] {
             let s = ServiceName.suggested(from: text)
             #expect(s.isEmpty || ServiceName.isValid(s), "\(text) -> \(s)")
         }
@@ -542,6 +543,20 @@ import Testing
         """
         let g = try Wire.decoder().decode(ExtensionGrants.self, from: Data(text.utf8))
         #expect(g.servicePresets.isEmpty)
+    }
+
+    /// The id of a service in a manifest may start with a digit, which the name of a grant may not:
+    /// the step of the extension grants the port under a name the engine takes.
+    @Test func theStepGrantsAPortUnderANameTheEngineTakes() {
+        func name(_ id: String, _ label: String = "Renderer") -> String {
+            ServicePresetLines.grantName(ExtensionServicePreset(id: id, name: label, port: 8188))
+        }
+        #expect(name("ollama") == "ollama")
+        #expect(name("3d-renderer") == "d-renderer")
+        #expect(name("123") == "renderer" && name("123", "456") == "service-8188")
+        for id in ["ollama", "3d-renderer", "0", String(repeating: "9", count: 64), String(repeating: "a", count: 64)] {
+            #expect(ServiceName.isValid(name(id)) && ServiceName.isValid(name(id, "")), "\(id)")
+        }
     }
 
     @Test func theWordsOfTheStepNameTheComputerAndThePort() {

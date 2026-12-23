@@ -45,7 +45,8 @@ public enum ServiceName {
             }
             if out.utf8.count >= maxLength { break }
         }
-        return out
+        // A dash and the letter after it are added at once, which may pass the length by one.
+        return String(out.prefix(maxLength))
     }
 }
 

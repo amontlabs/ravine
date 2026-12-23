@@ -549,6 +549,14 @@ struct ServicePresetLines: View {
     @Environment(\.palette) private var palette
     @Environment(\.fleetHost) private var fleetHost
 
+    /// The name the port is granted under: the service's id in the manifest when it is one, else the
+    /// nearest to it. An id may start with a digit and be longer, and the engine takes no such name.
+    static func grantName(_ preset: ExtensionServicePreset) -> String {
+        if ServiceName.isValid(preset.id) { return preset.id }
+        return [preset.id, preset.name].lazy.map(ServiceName.suggested).first(where: ServiceName.isValid)
+            ?? "service-\(preset.port)"
+    }
+
     var body: some View {
         let live = store.connectionState.isLive
         let history = store.projection?.history
@@ -583,7 +591,7 @@ struct ServicePresetLines: View {
                                 ) {
                                     confirming = nil
                                     store.submit(
-                                        .grantService(computer: computer.id, port: preset.port, name: preset.id), history: history)
+                                        .grantService(computer: computer.id, port: preset.port, name: Self.grantName(preset)), history: history)
                                 }
                                 .disabled(!live)
                                 .accessibilityIdentifier("service.preset.\(preset.port).grant")
