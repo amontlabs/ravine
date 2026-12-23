@@ -1118,6 +1118,9 @@ const Reader = struct {
             const r = try self.object(item, "");
             try self.only(r, &.{ "id", "when", "action", "ask" });
             const id = try self.ident(try self.need(r, "id"), "id");
+            // The engine adds a rule of such a name for each answer to an ask, and takes none from
+            // elsewhere: no computer could ever have it.
+            if (!self.kept and std.mem.startsWith(u8, id, ask_rule_prefix)) return self.fail(error.BadId, "id", .{});
             for (out[0..i]) |earlier| {
                 if (std.mem.eql(u8, earlier.id, id)) return self.fail(error.DuplicateEntry, "id", .{});
             }
@@ -1295,6 +1298,10 @@ fn withinDepth(v: std.json.Value, depth: usize) bool {
     }
     return true;
 }
+
+/// How the name of a rule that an answer to an ask adds begins: `core.input.ask_rule_prefix`,
+/// which this module cannot import.
+pub const ask_rule_prefix = "ask-";
 
 /// An id: `[a-z0-9]`, with `-` between, up to `limits.id_bytes`.
 pub fn validId(s: []const u8) bool {

@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const extensions = @import("extensions");
 const io = @import("io");
 const table = @import("table.zig");
 
@@ -623,8 +624,35 @@ fn writeMarkedLine(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8,
     try writeRows(w, mark.words(), mark.words(), content.written(), width);
 }
 
+/// The deepest nesting of lists and objects an answer of the engine's or a line of the record is
+/// read with, as the app reads them. An engine's own nest a few levels.
+const nesting_max = 64;
+
+/// Whether the JSON `raw` nests deeper than `nesting_max`. A value read is written by a function
+/// that calls itself for each level, and a server that is no longer honest could answer with one
+/// deep enough to run out of stack.
+pub fn nestsTooDeep(raw: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (raw) |b| {
+        if (in_string) {
+            if (escaped) escaped = false else if (b == '\\') escaped = true else if (b == '"') in_string = false;
+            continue;
+        }
+        if (b == '"') {
+            in_string = true;
+        } else if (b == '[' or b == '{') {
+            depth += 1;
+            if (depth > nesting_max) return true;
+        } else if (b == ']' or b == '}') depth -|= 1;
+    }
+    return false;
+}
+
 /// The object a line of JSON holds, or null when it does not read as one.
 fn objectOfLine(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?std.json.ObjectMap {
+    if (nestsTooDeep(raw)) return null;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return null,
@@ -1088,6 +1116,13 @@ fn countOf(v: ?std.json.Value) ?i64 {
     };
 }
 
+fn isTrue(v: ?std.json.Value) bool {
+    return switch (v orelse return false) {
+        .bool => |b| b,
+        .null, .integer, .float, .number_string, .string, .array, .object => false,
+    };
+}
+
 /// A value the engine folded, as a person reads it: a number as the engine wrote it, text
 /// escaped, `""` for empty text, `-` for nothing, `yes` and `no`.
 fn writePanelValue(w: *Writer, v: std.json.Value) Error!void {
@@ -1116,12 +1151,13 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
     try w.writeAll(", ");
     try writeEscaped(w, stringOf(top.get("where")) orelse return error.NotAPanel);
     try w.writeAll(")\n");
-    try w.print("{d} lines read, {d} skipped; {d} {s} counted", .{
+    try w.print("{d} lines read, {d} skipped; {d} ", .{
         countOf(top.get("read")) orelse return error.NotAPanel,
         countOf(top.get("skipped")) orelse return error.NotAPanel,
         countOf(top.get("counted")) orelse return error.NotAPanel,
-        stringOf(top.get("rows")) orelse return error.NotAPanel,
     });
+    try writeEscaped(w, stringOf(top.get("rows")) orelse return error.NotAPanel);
+    try w.writeAll(" counted");
     const split = countOf(top.get("calls_split")) orelse return error.NotAPanel;
     if (split > 0) try w.print(", {d} split for want of room", .{split});
     try w.writeAll(".\n");
@@ -1147,6 +1183,8 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
         const rows = arrayOf(wo.get("rows")) orelse return error.NotAPanel;
         const seen = countOf(wo.get(if (table_kind) "groups" else "seen")) orelse return error.NotAPanel;
         try w.print(" ({d} {s}", .{ seen, if (table_kind) "groups" else "rows seen" });
+        // A table that keeps as many groups as it can counts the rows of every other in none.
+        if (table_kind and seen >= extensions.panel_groups_max and isTrue(wo.get("truncated"))) try w.writeAll(" or more");
         if (seen > rows.len) try w.print(", {d} shown", .{rows.len});
         try w.writeAll(")\n");
         if (rows.len == 0) {
@@ -1170,6 +1208,16 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "a panel that reaches its group limit says the count can be higher" {
+    const panel =
+        \\{"id":"p","title":"Files","where":"traffic","rows":"lines","read":257,"skipped":0,"counted":257,"calls_split":0,"widgets":[{"kind":"table","id":"paths","columns":[{"label":"Path"}],"rows":[["/a"]],"groups":256,"truncated":true}]}
+    ;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writePanel(testing.allocator, &out.writer, panel);
+    try testing.expect(std.mem.find(u8, out.written(), "paths (256 groups or more, 1 shown)") != null);
+}
 
 test "a panel is written as the engine folded it: its summaries, tables and lists, escaped" {
     const gpa = testing.allocator;

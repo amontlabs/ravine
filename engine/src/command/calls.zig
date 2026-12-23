@@ -427,6 +427,7 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .computers_import => computersImport(s, p),
         .checkpoints_diff => checkpointsDiff(s, p),
         .ports_list => portsList(s, p),
+        .network_list_asks => asksList(s, p),
         .ports_open => portsOpen(s, p),
         .ports_grant => portsGrant(s, p),
         .ports_revoke => portsRevoke(s, p),
@@ -448,7 +449,6 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .network_grant_service,
         .network_revoke_service,
         .network_list_rules,
-        .network_list_asks,
         .secrets_list,
         .secrets_detach,
         .secrets_delete,
@@ -712,6 +712,7 @@ fn readOne(s: *Session, comptime action: Action, payload: *const PayloadOf(actio
         .refused => |code| return .{ .refused = code },
     };
     try showOne(s, action, v);
+    if (table.Line(action) == api.HostLists) try sayFullLists(s, payload.computer, v);
     if (comptime table.specOf(action).passes) |field| {
         if (!@field(v.*, field)) return .check_failed;
     }
@@ -722,6 +723,18 @@ fn showOne(s: *Session, comptime action: Action, v: *const table.Line(action)) R
     const T = table.Line(action);
     if (s.json) return jsonl.line(s.world.out, T, v);
     try text.writeFields(s.world.gpa, s.world.out, T, v);
+}
+
+/// Says on standard error that a list of hosts reached or denied is full, and the command that
+/// prints every one: the engine lists the first of each, and drops those after without a count.
+fn sayFullLists(s: *Session, computer: api.ComputerId, v: *const api.HostLists) RunError!void {
+    if (!v.seen.isFull() and !v.denied.isFull()) return;
+    var buf: [512]u8 = undefined;
+    const note = std.fmt.bufPrint(&buf, "At most {d} hosts reached and {d} denied are listed, the first of each: one after them is left out. The record holds every one: ravine record query {d} --kind host-reached{f}", .{ v.seen.items.len, v.denied.items.len, @backingInt(computer), s.machine().flag() }) catch |err| switch (err) {
+        // A server's name is far shorter than what is left of the buffer.
+        error.NoSpaceLeft => return,
+    };
+    if (s.json) try jsonl.noticeLine(s.world.err, "hosts_left_out", note) else try s.world.err.print("{s}\n", .{note});
 }
 
 /// What the engine of a registered host answered: its computers, which the caller frees, or its
@@ -1052,6 +1065,7 @@ fn readChunkedText(s: *Session, comptime action: Action, payload: *const Payload
 
 /// The engine's JSON text, read: text that does not read is no answer the engine gives.
 fn parseExtensions(gpa: std.mem.Allocator, got: []const u8) RunError!std.json.Parsed(std.json.Value) {
+    if (text.nestsTooDeep(got)) return error.ProtocolViolation;
     return std.json.parseFromSlice(std.json.Value, gpa, got, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.ProtocolViolation,
@@ -1525,6 +1539,54 @@ fn portsList(s: *Session, p: *const Parsed) RunError!?Failure {
     for (list.rows.constSlice()) |*row| try text.writePort(out, row, s.machine());
     for (list.listeners.constSlice()) |*row| try text.writeListener(out, row);
     for (list.grants.constSlice()) |row| try text.writeGrant(out, row);
+    return null;
+}
+
+/// `network list-asks`: the open lines of one computer's ask, or of each computer's in turn, each
+/// with the revision that answers it. The engine takes an answer on the ask's revision, which it
+/// tells of one computer at a time; a line of its own holds that of its own last change. So each
+/// ask is read by itself, its lines and its revision at one time: a line is never printed with a
+/// revision it changed after.
+fn asksList(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .network_list_asks;
+    const gpa = s.world.gpa;
+    const one: ?api.ComputerId = if (p.optNumber(action, "computer")) |id| @fromBackingInt(id) else null;
+    const reader = try s.reads();
+    // In the order of the first line of each.
+    var asked: std.ArrayList(api.ComputerId) = .empty;
+    defer asked.deinit(gpa);
+    const shown = try gpa.create(api.AskList);
+    defer gpa.destroy(shown);
+    shown.revision = 0;
+    shown.rows.len = 0;
+    if (one) |id| try asked.append(gpa, id) else switch (try readAnswer(reader, action, &.{ .computer = null })) {
+        .ok => |every| {
+            shown.revision = every.revision;
+            for (every.rows.constSlice()) |*row| {
+                if (std.mem.indexOfScalar(api.ComputerId, asked.items, row.computer) == null) try asked.append(gpa, row.computer);
+            }
+        },
+        .refused => |code| return .{ .refused = code },
+    }
+    for (asked.items) |id| {
+        const held = switch (try readAnswer(reader, action, &.{ .computer = id })) {
+            .ok => |v| v,
+            .refused => |code| {
+                // Dropped since the first read: it asks nothing any more.
+                if (one == null and failure.isUnknownComputer(code)) continue;
+                return .{ .refused = code };
+            },
+        };
+        if (one != null) shown.revision = held.revision;
+        for (held.rows.constSlice()) |*row| {
+            // Lines opened between two reads may be more than the engine holds at one time.
+            shown.rows.append(row.*) catch |err| switch (err) {
+                error.Full => break,
+            };
+            shown.rows.items[shown.rows.len - 1].revision = held.revision;
+        }
+    }
+    try showOne(s, action, shown);
     return null;
 }
 
@@ -2017,6 +2079,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     };
     defer ready.deinit(gpa);
     const plan = ready.plan();
+    if (stopAsked(world)) return .{ .recipe = .recipe_cancelled };
     if (!s.json) {
         try world.out.print("Recipe {s} is ready: its disk {s}.\n", .{ recipe_name, if (ready.built()) "was built" else "is kept" });
         try world.out.flush();
@@ -2041,15 +2104,28 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     var left = false;
     defer if (!left) claim.release(gpa);
 
+    // A signal that came since the build ended, while the disk was checked or copied, only set
+    // the flag. The last look before the engine is asked: nothing is made for a stopped command.
+    if (stopAsked(world)) return .{ .recipe = .recipe_cancelled };
     const reply = cl.call(&setup) catch |err| {
         // The engine may have taken the setup: the computer of this name, if it holds one now,
         // is the one the stamp is for.
-        if (computerNamed(s, &name) catch null) |made| {
-            claim.asked(@backingInt(made.id)) catch |e| switch (e) {
-                error.IoFailed => {},
-            };
-            claim.leave();
-            left = true;
+        if (computerNamed(s, &name)) |found| {
+            if (found) |made| {
+                claim.asked(@backingInt(made.id)) catch |e| switch (e) {
+                    error.IoFailed => {},
+                };
+                claim.leave();
+                left = true;
+            }
+        } else |_| switch (err) {
+            error.OutcomeUnknown => {
+                // A stamp left under the name could be taken by an unrelated setup later.
+                const note = try std.fmt.allocPrint(gpa, "The engine could not be asked whether it took the setup. If ravine computers list shows {s} later, it may be made from the base system and not from recipe {s}: ravine computers drop {s} removes it.", .{ name.slice(), recipe_name, name.slice() });
+                defer gpa.free(note);
+                if (s.json) try jsonl.noticeLine(world.err, "may_lack_recipe", note) else try world.err.print("{s}\n", .{note});
+            },
+            error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => {},
         }
         return err;
     };
@@ -2102,7 +2178,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
             error.TooLong => return notTaken(.network_allow_host, .invalid_host),
         };
         if (try inForce(s, f, .allow, made.computer, &host)) |bad| {
-            try world.err.print("Computer {d} is made from recipe {s}, but {s} is not allowed yet: ravine network allow-host {d} {s} allows it.\n", .{ id, recipe_name, host.slice(), id, host.slice() });
+            try warn(s, .host_not_allowed, id, &host, "Computer {d} is made from recipe {s}, but {s} is not allowed yet: ravine network allow-host {d} {s} allows it.", .{ id, recipe_name, host.slice(), id, host.slice() });
             return bad;
         }
     }
@@ -2149,6 +2225,12 @@ fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.Compu
         if (row.name.eql(name)) return row.*;
     }
     return null;
+}
+
+/// Whether a signal asked this command to stop.
+fn stopAsked(world: *const World) bool {
+    const stop = world.stop orelse return false;
+    return stop.load(.acquire);
 }
 
 /// How an operation waited for ended.
@@ -2335,9 +2417,10 @@ const in_force_ms: u64 = 30_000;
 /// `secrets attach`: with `--allow` and `--read`, each of the secret's hosts the computer does not
 /// allow (when limited) or read yet is allowed, then read, and each change is waited for before
 /// the next is asked: a change of policy is written whole, so the core takes one widening of a
-/// computer at a time. The secret is attached last. Nothing is allowed or read for an attach the
-/// engine would refuse: it is sent alone, and refused by its name. What the secret's hosts still
-/// need is said on standard error, as one JSON line each with `--json`.
+/// computer at a time. The secret is attached last, unless the state shows a reason the engine may
+/// refuse it: it is then sent first, and the hosts follow once it is taken. Nothing is allowed or
+/// read for an attach the engine refuses. What the secret's hosts still need is said on standard
+/// error, as one JSON line each with `--json`.
 fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     const secret: api.SecretId = @fromBackingInt(p.number(.secrets_attach, "secret"));
     const computer: api.ComputerId = @fromBackingInt(p.number(.secrets_attach, "computer"));
@@ -2346,13 +2429,23 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     if (!engine.core.input.validEnvVar(env_var.slice())) return notTaken(.secrets_attach, .invalid_input);
     const attach: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = secret, .computer = computer, .env_var = env_var } } };
-    const f = try s.follows();
+    var f = try s.follows();
     defer f.close();
     const allow = p.isOn(.secrets_attach, "allow");
     const read = p.isOn(.secrets_attach, "read");
-    if (!attachTaken(f.view(), &attach.secrets.attach)) return mutate(s, &attach);
-    // Both rows are there: `attachTaken` found them. Copy `hosts` by value and re-query the
-    // computer row on every iteration so no pointer into `f.view()` survives across `f.poll()`.
+    // The state names an operation under way and not its secret, so what it shows may be another
+    // secret's, which stops nothing: only the engine can say.
+    const first = !attachTaken(f.view(), &attach.secrets.attach);
+    if (first) {
+        if (try mutate(s, &attach)) |bad| return bad;
+        // The engine knows the secret and the computer, which may be newer than the state read.
+        const now = try s.follows();
+        f.close();
+        f = now;
+    }
+    // Both rows are there: the engine took the attach, or `attachTaken` found them. Copy `hosts`
+    // by value and re-query the computer row on every iteration so no pointer into `f.view()`
+    // survives across `f.poll()`.
     const hosts = (secretRow(f.view(), secret) orelse return error.ProtocolViolation).hosts;
     const initial_limited = switch ((computerRow(f.view(), computer) orelse return error.ProtocolViolation).network_mode) {
         .limited => true,
@@ -2373,7 +2466,7 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
         if (listed(&cur.read_hosts, h)) continue;
         if (try inForce(s, f, .read, computer, h)) |bad| return bad;
     };
-    if (try mutate(s, &attach)) |bad| return bad;
+    if (!first) if (try mutate(s, &attach)) |bad| return bad;
     const now = computerRow(f.view(), computer) orelse return null;
     const id = @backingInt(computer);
     switch (now.network_mode) {
@@ -2413,7 +2506,7 @@ fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Ho
     try jsonl.warningLine(s.world.err, @tagName(what), computer, if (host) |h| h.slice() else null, message);
 }
 
-/// Whether the engine would take `a` in the state `view` shows, as `secrets.attach` refuses: an
+/// Whether the engine takes `a` for sure in the state `view` shows, as `secrets.attach` refuses: an
 /// unknown secret or computer, a computer being made or dropped, an attachment or a deletion of
 /// the secret under way on it, the same secret or variable attached there already, or no room
 /// for the attachment or for its operation.

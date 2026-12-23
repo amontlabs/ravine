@@ -4,7 +4,8 @@
 //! its log full or empty; the names are read beside it, a write landing between any two of the
 //! reader's calls. Whatever the order, a path given is one the tree has for that inode, and with
 //! nothing missed and the names read, each inode of the tree has one. With nothing missed, the
-//! names each transaction's facts say went and came are those the tree lost and took.
+//! names each transaction's facts say went and came are those the tree lost and took, and followed
+//! one after the other they leave each name to the file that has it.
 
 const std = @import("std");
 const ext4 = @import("ext4.zig");
@@ -30,7 +31,8 @@ const dir_blocks = 6;
 const inos = image.inodes - image.first_ino;
 
 const Node = struct {
-    kind: enum { free, file, dir } = .free,
+    /// A directory `held` was removed while a program is in it: it has no name and holds none.
+    kind: enum { free, file, dir, held } = .free,
     gen: u32 = 0,
     links: u16 = 0,
     /// A directory's entries, by the block they lie in.
@@ -42,7 +44,7 @@ const Node = struct {
     fn isDir(n: *const Node) bool {
         return switch (n.kind) {
             .dir => true,
-            .free, .file => false,
+            .free, .file, .held => false,
         };
     }
 
@@ -96,6 +98,9 @@ const Guest = struct {
     rand: std.Random,
     gen: u32 = 10,
     text: [64][24]u8 = undefined,
+    /// The entry that went last: another file often takes its name. The same one does not, as it would in
+    /// the block it left: ext4 finds that by the name.
+    left: ?Entry = null,
     /// The last writes, landing one at a time.
     landing: std.ArrayList(u64) = .empty,
     bytes: std.ArrayList(ext4.Block) = .empty,
@@ -143,7 +148,7 @@ const Guest = struct {
         switch (n.kind) {
             .free => image.clearInode(g.logical, ino),
             .file => image.writeInode(g.logical, ino, 0x81A4, g.gen, n.links, 0, 0, n.gen),
-            .dir => {
+            .dir, .held => {
                 const size = @as(u64, n.blocks) * bs;
                 if (n.blocks <= 4) {
                     image.writeInode(g.logical, ino, 0x41ED, size, n.links, blockOf(ino, 0), n.blocks, n.gen);
@@ -193,7 +198,8 @@ const Guest = struct {
     fn addEntry(g: *Guest, dir: u32, ino: u32) !void {
         const d = &g.nodes[dir];
         const t = &g.text[g.rand.uintLessThan(usize, g.text.len)];
-        const name = t[0 .. 4 + g.rand.uintLessThan(usize, 20)];
+        const left = if (g.rand.uintLessThan(u8, 3) == 0) g.left else null;
+        const name = if (left) |l| (if (l.ino == ino) return else l.name) else t[0 .. 4 + g.rand.uintLessThan(usize, 20)];
         for (0..d.count()) |i| if (std.mem.eql(u8, d.entry(i).name, name)) return;
         const part = &d.parts[g.rand.uintLessThan(usize, d.blocks)];
         const at = g.rand.uintAtMost(usize, part.items.len);
@@ -214,6 +220,7 @@ const Guest = struct {
         const d = &g.nodes[dir];
         const part, const k = d.at(i);
         const e = d.parts[part].orderedRemove(k);
+        g.left = e;
         g.nodes[e.ino].links -= 1;
         try g.put(dir);
         return e.ino;
@@ -237,23 +244,35 @@ const Guest = struct {
                 g.nodes[e.ino].links -= 1;
                 if (g.nodes[e.ino].isDir() or g.nodes[e.ino].links == 0) try g.removeTree(e.ino) else try g.put(e.ino);
             }
-            for (0..dir_span) |i| {
-                const b = blockOf(ino, i);
-                if (i >= n.written and !(i == dir_span - 1 and n.written > 4)) continue;
-                _ = g.dirty.swapRemove(b);
-                try g.freed.put(gpa, b, {});
+            if (g.rand.uintLessThan(u8, 3) == 0) {
+                // Its blocks stay, emptied one name after the other.
+                for (&n.parts) |*x| x.clearRetainingCapacity();
+                n.kind = .held;
+                n.links = 0;
+                return g.put(ino);
             }
-            n.clear();
+            try g.freeBlocks(ino);
         }
         n.kind = .free;
         n.links = 0;
         try g.put(ino);
     }
 
+    fn freeBlocks(g: *Guest, ino: u32) !void {
+        const n = &g.nodes[ino];
+        for (0..dir_span) |i| {
+            const b = blockOf(ino, i);
+            if (i >= n.written and !(i == dir_span - 1 and n.written > 4)) continue;
+            _ = g.dirty.swapRemove(b);
+            try g.freed.put(gpa, b, {});
+        }
+        n.clear();
+    }
+
     fn change(g: *Guest) !void {
         const dir = g.aDir();
         const d = &g.nodes[dir];
-        switch (g.rand.uintLessThan(u8, 12)) {
+        switch (g.rand.uintLessThan(u8, 15)) {
             0...3 => if (g.pick(.free)) |ino| {
                 g.nodes[ino].kind = .file;
                 g.nodes[ino].gen = g.gen;
@@ -288,6 +307,27 @@ const Guest = struct {
                 if (g.nodes[ino].isDir() and g.nodes[ino].count() > 0 and g.rand.uintLessThan(u8, 3) > 0) return;
                 _ = try g.dropEntry(dir, i);
                 if (g.nodes[ino].links == 0) try g.removeTree(ino) else try g.put(ino);
+            },
+            11, 12 => if (d.count() > 1) {
+                // Moved over another file of the directory, which loses the name.
+                const i = g.rand.uintLessThan(usize, d.count());
+                const onto = g.rand.uintLessThan(usize, d.count());
+                const ino = d.entry(i).ino;
+                const was = d.entry(onto).ino;
+                if (was == ino or g.nodes[ino].isDir() or g.nodes[was].isDir()) return;
+                const part, const k = d.at(onto);
+                d.parts[part].items[k].ino = ino;
+                g.nodes[ino].links += 1;
+                g.nodes[was].links -= 1;
+                _ = try g.dropEntry(dir, i);
+                try g.put(ino);
+                if (g.nodes[was].links == 0) try g.removeTree(was) else try g.put(was);
+            },
+            13 => if (g.pick(.held)) |ino| {
+                // The program leaves it.
+                try g.freeBlocks(ino);
+                g.nodes[ino].kind = .free;
+                try g.put(ino);
             },
             else => if (g.pick(.file)) |ino| try g.put(ino),
         }
@@ -435,6 +475,23 @@ const Said = struct {
         try s.lines.append(gpa, l);
     }
 
+    /// Whether no name is taken away after another file was given it: who reads the lines in their
+    /// order is left with the names the tree has.
+    fn inOrder(s: *const Said) bool {
+        for (s.lines.items, 0..) |given, i| {
+            if (given[0] != '+') continue;
+            for (s.lines.items[i + 1 ..]) |l| {
+                if (l[0] == '-' and std.mem.eql(u8, nameIn(l), nameIn(given))) return false;
+            }
+        }
+        return true;
+    }
+
+    /// The `dir/name` of a line.
+    fn nameIn(line: []const u8) []const u8 {
+        return line[1 .. std.mem.lastIndexOfScalar(u8, line, ' ') orelse line.len];
+    }
+
     fn less(_: void, a: []u8, b: []u8) bool {
         return std.mem.lessThan(u8, a, b);
     }
@@ -525,6 +582,7 @@ const Run = struct {
             var want = r.g.said.orderedRemove(0);
             defer want.deinit();
             if (want.seq != seq) continue;
+            if (!r.heard.inOrder()) r.wrong = true;
             if (!r.exact) return;
             if (!r.unsure) {
                 if (!r.heard.same(&want)) r.wrong = true;
