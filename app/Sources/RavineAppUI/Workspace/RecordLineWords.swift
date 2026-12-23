@@ -248,13 +248,27 @@ enum RecordLineWords {
         guard let after = f["after"]?.whole else {
             // What no line of the record says (`engine/src/receipts/export.zig`, `unsaidTexts`).
             switch f["cause"]?.stringValue {
-            case "not_yet_recorded": return "Changes are still on their way to the record"
-            case "source_died": return "Changes may be missing: Ravine stopped seeing the disk"
+            case "not_yet_recorded": return "\(lacking(f["source"])) are still on their way to the record"
+            case "source_died":
+                return "\(lacking(f["source"])) may be missing: the computer stopped before they were all in the record"
             default: return nil
             }
         }
         return "Lines missing from the record after a source's line \(WorkbenchFormat.number(after))"
             + why(f["cause"]?.stringValue)
+    }
+
+    /// What is missing when lines of a source are, as an engine's receipt says it (`Which.lacks` in
+    /// `engine/src/receipts/tap.zig`). An engine that names no source speaks of files alone.
+    private static func lacking(_ source: JSONValue?) -> String {
+        guard case .object(let named)? = source else { return "File changes" }
+        return switch named["outside"]?.stringValue ?? named["inside"]?.stringValue {
+        case "disk_tap": "File changes"
+        case "boundary": "Hosts and calls"
+        case "kernel_ring": "Reports of Ravine's kernel"
+        case "cli_report": "Reports of programs"
+        default: "Lines"
+        }
     }
 
     private static func diskGap(_ f: [String: JSONValue]) -> RecordPhrase {

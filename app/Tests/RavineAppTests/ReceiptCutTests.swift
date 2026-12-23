@@ -51,17 +51,30 @@ import Testing
             add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(parent), "taken": taken])
         }
 
-        /// A line of the disk tap or of the recorder, as a helper's link has them written.
+        /// A line of a helper's source or of the recorder, as a helper's link has them written.
         mutating func outside(_ source: String, _ kind: String, _ fields: [String: Any]) {
             let seq = UInt64(lines.count + 1)
-            lines.append(Wire.recordLine(
+            let inside = ["kernel_ring", "cli_report"].contains(source)
+            var line = Wire.recordLine(
                 seq: seq, history: ReceiptCutTests.h, eventSeq: 0, computer: computer,
-                timeNs: 1_764_000_000_000_000_000 + Int64(seq), kind: kind, fields: fields, outside: source))
+                timeNs: 1_764_000_000_000_000_000 + Int64(seq), kind: kind, is: inside ? "report" : "fact", fields: fields, outside: source)
+            // A program inside is named so, in lines of the second version.
+            if inside {
+                let raw = line.raw.replacingOccurrences(of: "\"outside\"", with: "\"inside\"").replacingOccurrences(of: "\"v\":1", with: "\"v\":2")
+                line = try! RecordLine.decode(line: raw)
+            }
+            lines.append(line)
+        }
+
+        /// A count of `source` opens, in a helper of the process `process`.
+        mutating func opens(_ source: String, _ count: Int, process: Int, version: Int = 2) {
+            let named = ["kernel_ring", "cli_report"].contains(source) ? "inside" : "outside"
+            outside("recorder", "mark", ["mark": "count_open", "count": ["id": count, "source": [named: source]], "process": process, "source_version": version])
         }
 
         /// A helper's count of the disk tap opens: its process names the helper.
         mutating func tapOpens(_ count: Int, process: Int, version: Int = 2) {
-            outside("recorder", "mark", ["mark": "count_open", "count": ["id": count, "source": ["outside": "disk_tap"]], "process": process, "source_version": version])
+            opens("disk_tap", count, process: process, version: version)
         }
 
         /// The mark of the moment checkpoint `since` was taken.
@@ -128,6 +141,38 @@ import Testing
         #expect(Self.files(.init(from: 1, to: 2), b.log) == ["/b", "/later"])
         #expect(Self.files(.init(from: 1, to: 3), b.log) == ["/b", "/later", "/c"])
         #expect(Self.files(.init(endingAt: 3), b.log) == ["/c"])
+    }
+
+    /// So is a line of any source of the helper's: a host reached and a program started just before a
+    /// checkpoint are of that checkpoint's receipt, though their lines come after its own.
+    @Test func aLineOfEachSourceIsInTheReceiptOfTheCheckpointItNames() {
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        let sources = [("boundary", "request", 7), ("kernel_ring", "exec", 8), ("cli_report", "program_account", 9)]
+        for (source, _, count) in sources {
+            b.opens(source, count, process: 70)
+            b.outside(source, "control", ["control": "checkpoint_moment", "since": 0, "count": ["id": count, "n": 1]])
+        }
+        b.taken(1)
+        for (source, kind, count) in sources {
+            b.outside(source, kind, ["what": "late", "since": 0, "count": ["id": count, "n": 2]])
+            b.outside(source, "control", ["control": "checkpoint_moment", "since": 1, "count": ["id": count, "n": 3]])
+            b.outside(source, kind, ["what": "next", "since": 1, "count": ["id": count, "n": 4]])
+            // Lost and sent again: the record holds it.
+            b.opens(source, count + 10, process: 70)
+            b.outside(source, kind, ["what": "late", "since": 0, "count": ["id": count + 10, "n": 1]])
+        }
+        b.taken(2)
+        let log = b.log
+        func held(_ span: ReceiptSpan) -> [String] {
+            guard case .cut(let cut) = Self.cut(span, of: 1, logs: [1: log], origins: [1: .setUp]) else { return ["not cut"] }
+            return ReceiptCut.lines(of: cut.segments) { _ in log }.compactMap { line in
+                line.fields["what"]?.stringValue.map { "\(line.kind.rawValue) \($0)" }
+            }
+        }
+        #expect(held(.init(endingAt: 1)) == ["request late", "exec late", "program_account late"])
+        #expect(held(.init(from: 1, to: 2)) == ["request next", "exec next", "program_account next"])
     }
 
     /// Lines an older helper wrote name no checkpoint, and are placed by where they are.

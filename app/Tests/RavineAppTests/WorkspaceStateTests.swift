@@ -160,9 +160,17 @@ import Testing
         let receipt = [PresentedFact(kind: .gap, factKind: .gap, text: other)]
         let items = DiffGapItem.of(lines: [line], receiptGaps: receipt, diff: diff, computer: 1, pin: nil)
         #expect(items.map(\.text) == [
-            "2 lines missing from the record", "1 line missing from the record", "Changes are still on their way to the record",
-            "Changes may be missing: Ravine stopped seeing the disk", "3 more gaps",
+            "2 lines missing from the record", "1 line missing from the record", "File changes are still on their way to the record",
+            "File changes may be missing: the computer stopped before they were all in the record", "3 more gaps",
         ])
+        // A receipt waits for each source of the computer's helper, and names it.
+        func words(_ source: String) -> String? {
+            RecordLineWords.gap(named: #"{"missing":null,"cause":"not_yet_recorded","source":\#(source)}"#)
+        }
+        #expect(words(#"{"outside":"disk_tap"}"#) == "File changes are still on their way to the record")
+        #expect(words(#"{"outside":"boundary"}"#) == "Hosts and calls are still on their way to the record")
+        #expect(words(#"{"inside":"kernel_ring"}"#) == "Reports of Ravine's kernel are still on their way to the record")
+        #expect(words(#"{"inside":"cli_report"}"#) == "Reports of programs are still on their way to the record")
         #expect(items.map(\.seq) == [4, nil, nil, nil, nil])
     }
 

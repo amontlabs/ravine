@@ -1,13 +1,39 @@
 import RavineClient
 
-/// What the lines of one computer's record say of where its file changes belong, read a line at a
-/// time in the order of the record, as the engine reads them (`engine/src/receipts/disk_tap.zig`,
-/// whose names these are). A file's line comes to the record by another road than the line of the
-/// checkpoint that holds the file, so where it stands says nothing: a disk tap names in each of its
-/// lines the checkpoint the change came after.
+/// What the lines of one computer's record say of where the lines of its helper's sources belong, read
+/// a line at a time in the order of the record, as the engine reads them (`Taps` in
+/// `engine/src/receipts/tap.zig`, whose names these are). What a source says comes to the record by
+/// another road than the line of the checkpoint that holds it, so where a line stands says nothing: a
+/// source names in each of its lines the checkpoint that what it says came after.
 ///
-/// Only the lines about files are placed here. What is missing of them is the engine's to say.
-struct DiskPlaces: Sendable {
+/// Only the lines of the sources are placed here. What is missing of them is the engine's to say.
+struct LinePlaces: Sendable {
+    /// A source of the helper's.
+    enum Which: CaseIterable, Sendable {
+        case boundary, diskTap, kernelRing, programAccount
+
+        /// The source that wrote a line; nil for the engine, the recorder and any other.
+        init?(_ source: RecordSource) {
+            switch source {
+            case .outside("boundary"): self = .boundary
+            case .outside("disk_tap"): self = .diskTap
+            case .inside("kernel_ring"): self = .kernelRing
+            case .inside("cli_report"): self = .programAccount
+            default: return nil
+            }
+        }
+
+        /// The source a count's opening names.
+        init?(opening count: [String: JSONValue]) {
+            guard case .object(let source)? = count["source"] else { return nil }
+            if let who = source["outside"]?.stringValue {
+                self.init(.outside(who))
+            } else if let who = source["inside"]?.stringValue {
+                self.init(.inside(who))
+            } else { return nil }
+        }
+    }
+
     /// A checkpoint taken: what comes after `before`, the one taken just before it on the same
     /// computer or 0, up to it. `restored`: the computer went back to its parent in between.
     struct Stretch: Hashable, Sendable {
@@ -17,8 +43,82 @@ struct DiskPlaces: Sendable {
         let restored: Bool
     }
 
-    /// The version from which a disk tap's lines name checkpoints.
+    /// The version from which a source's lines name checkpoints.
     private static let taggedVersion: UInt64 = 2
+
+    private var taps: [Which: LineTap] = Dictionary(uniqueKeysWithValues: Which.allCases.map { ($0, LineTap()) })
+
+    init() {}
+
+    init(_ lines: [RecordLine]) {
+        for line in lines { take(line) }
+    }
+
+    mutating func take(_ line: RecordLine) {
+        switch line.source {
+        case .engineEvent: for which in Which.allCases { taps[which]!.engineLine(line) }
+        case .outside("recorder"): countLine(line)
+        case .outside, .inside:
+            guard let which = Which(line.source) else { return }
+            taps[which]!.ownLine(line)
+        }
+    }
+
+    private mutating func countLine(_ line: RecordLine) {
+        guard line.kind == .mark, line.fields["mark"]?.stringValue == "count_open",
+              case .object(let count)? = line.fields["count"], let id = count["id"]?.uint64Value, let which = Which(opening: count)
+        else { return }
+        let tagged = (line.fields["source_version"]?.uint64Value ?? 0) >= Self.taggedVersion
+        taps[which]!.opened(id, seq: line.seq, process: line.fields["process"]?.uint64Value, tagged: tagged)
+        // An older helper may lack a source: nothing is waited for of one that would name no
+        // checkpoint. The disk tap named them before the others did, so one of those says nothing of it.
+        if !tagged {
+            for other in Which.allCases where other != .diskTap || which == .diskTap { taps[other]!.namesNone() }
+        }
+    }
+
+    /// Whether some line of the record names a checkpoint, or may: else each stretch is cut by the
+    /// places of its lines.
+    var names: Bool { taps.values.contains(where: \.names) }
+
+    /// The checkpoint `id`, taken on this computer. The engine's lines alone say it, so it is the same
+    /// for each source.
+    func stretch(of id: UInt64) -> Stretch? { taps[.diskTap]!.stretch(of: id) }
+
+    /// Whether `line` belongs to one of `stretches`, which follow one another, the oldest first; nil for a
+    /// line that is cut by its place, as all others are. One stretch alone can hold it: the first that ends
+    /// after the checkpoint the line names.
+    func holds(_ line: RecordLine, amongOldestFirst stretches: [Stretch]) -> Bool? {
+        guard let which = Which(line.source) else { return nil }
+        if line.isMomentMark { return false }
+        guard let since = line.fields["since"]?.uint64Value else { return nil }
+        let at = stretches.partitionPoint { $0.id <= since }
+        return at < stretches.count && taps[which]!.holds(line, since: since, stretches[at])
+    }
+
+    /// Whether `line` says that changes of the disk are missing: a gap of a disk tap's count, or one it
+    /// says itself.
+    func saysFilesMissing(_ line: RecordLine) -> Bool {
+        switch (line.kind, line.source) {
+        case (.diskGap, .outside("disk_tap")): return true
+        case (.gap, .outside("recorder")):
+            guard case .object(let count)? = line.fields["count"], let id = count["id"]?.uint64Value else { return false }
+            return taps[.diskTap]!.counts(id)
+        default: return false
+        }
+    }
+
+    /// The lines that hold all `holds` may keep for `s`, the first and the last.
+    func window(_ s: Stretch) -> ClosedRange<UInt64>? {
+        taps.values.compactMap { $0.window(s) }.reduce(nil) { out, w in
+            min(out?.lowerBound ?? w.lowerBound, w.lowerBound)...max(out?.upperBound ?? w.upperBound, w.upperBound)
+        }
+    }
+}
+
+/// What a record says of the lines of one source.
+private struct LineTap: Sendable {
+    typealias Stretch = LinePlaces.Stretch
 
     /// The time of one helper: whether it may still run, the line it began at, the newest checkpoint
     /// before it, and the helper once it is heard.
@@ -47,7 +147,7 @@ struct DiskPlaces: Sendable {
         var born: UInt64?
     }
 
-    /// A count of a disk tap; its helper, nil when its lines name no checkpoint; and the newest mark
+    /// A count of the source; its helper, nil when its lines name no checkpoint; and the newest mark
     /// read of the helper before the count opened: an older line in it is one sent again.
     private struct Count {
         let helper: Int?
@@ -71,23 +171,12 @@ struct DiskPlaces: Sendable {
     /// By `since`.
     private var spans: [Span] = []
 
-    init() {}
-
-    init(_ lines: [RecordLine]) {
-        for line in lines { take(line) }
-    }
-
     // MARK: The record's lines
 
-    mutating func take(_ line: RecordLine) {
-        switch line.source {
-        case .engineEvent: engineLine(line)
-        case .outside("disk_tap"):
-            guard let count = Self.count(of: line), let since = line.fields["since"]?.uint64Value else { return }
-            if line.isMomentMark { mark(count: count, since: since) } else { fact(seq: line.seq, since: since) }
-        case .outside("recorder"): countLine(line)
-        case .outside, .inside: return
-        }
+    /// Takes in a line of the source.
+    mutating func ownLine(_ line: RecordLine) {
+        guard let count = Self.count(of: line), let since = line.fields["since"]?.uint64Value else { return }
+        if line.isMomentMark { mark(count: count, since: since) } else { fact(seq: line.seq, since: since) }
     }
 
     private static func count(of line: RecordLine) -> UInt64? {
@@ -104,7 +193,7 @@ struct DiskPlaces: Sendable {
         }
     }
 
-    private mutating func engineLine(_ line: RecordLine) {
+    mutating func engineLine(_ line: RecordLine) {
         switch line.kind {
         case .event(.computerState):
             switch line.fields["state"]?.stringValue {
@@ -127,16 +216,6 @@ struct DiskPlaces: Sendable {
             if line.taken == true { checkpoint(id, seq: line.seq) } else { back() }
         default: return
         }
-    }
-
-    private mutating func countLine(_ line: RecordLine) {
-        guard line.kind == .mark, line.fields["mark"]?.stringValue == "count_open",
-              case .object(let count)? = line.fields["count"], let id = count["id"]?.uint64Value,
-              case .object(let source)? = count["source"], source["outside"]?.stringValue == "disk_tap"
-        else { return }
-        opened(
-            id, seq: line.seq, process: line.fields["process"]?.uint64Value,
-            tagged: (line.fields["source_version"]?.uint64Value ?? 0) >= Self.taggedVersion)
     }
 
     // MARK: What the engine says
@@ -168,9 +247,9 @@ struct DiskPlaces: Sendable {
         time = Time(on: runs, from: save.seq, floor: save.id)
     }
 
-    // MARK: What the recorder says of a disk tap's counts
+    // MARK: What the recorder says of the source's counts
 
-    private mutating func opened(_ id: UInt64, seq: UInt64, process: UInt64?, tagged: Bool) {
+    mutating func opened(_ id: UInt64, seq: UInt64, process: UInt64?, tagged: Bool) {
         guard tagged else {
             counts[id] = Count(helper: nil, held: nil)
             time = Time(on: true, from: time.on ? time.from : seq, floor: lastTaken, heard: true)
@@ -190,7 +269,12 @@ struct DiskPlaces: Sendable {
         time.heard = true
     }
 
-    // MARK: What the disk tap says
+    /// The helper that runs names no checkpoint, if it has the source at all.
+    mutating func namesNone() {
+        if time.helper == nil { time.heard = true }
+    }
+
+    // MARK: What the source says
 
     private mutating func mark(count: UInt64, since: UInt64) {
         guard let helper = counts[count]?.helper else { return }
@@ -216,56 +300,29 @@ struct DiskPlaces: Sendable {
 
     // MARK: The answers
 
-    /// Whether some line of the record names a checkpoint, or may: else each stretch is cut by the
-    /// places of its lines.
     var names: Bool { !helpers.isEmpty }
 
-    /// The checkpoint `id`, taken on this computer.
+    /// Whether `id` is a count of the source.
+    func counts(_ id: UInt64) -> Bool { counts[id] != nil }
+
     func stretch(of id: UInt64) -> Stretch? {
         let at = taken.partitionPoint { $0.id < id }
         return at < taken.count && taken[at].id == id ? taken[at] : nil
     }
 
-    /// Whether `line` belongs to the stretch `s`; nil for a line that is cut by its place, as all
-    /// others are.
-    func holds(_ line: RecordLine, _ s: Stretch) -> Bool? {
-        guard line.source == .outside("disk_tap") else { return nil }
-        if line.isMomentMark { return false }
-        guard let since = line.fields["since"]?.uint64Value else { return nil }
+    /// Whether `line` of the source, which names the checkpoint `since`, belongs to the stretch `s`.
+    func holds(_ line: RecordLine, since: UInt64, _ s: Stretch) -> Bool {
         guard since >= s.before, since < s.id else { return false }
         // A count that opened before the lines the app holds is taken at its word.
         guard let count = Self.count(of: line).flatMap({ counts[$0] }) else { return true }
         // One sent again in a new count names an older checkpoint than a mark the record held of an
         // earlier one, and so held the line before it.
         if let held = count.held, since < held { return false }
-        // What a helper from before the save wrote after it was put away.
+        // What a helper from before the save did after it was put away.
         if s.restored, let helper = count.helper, let born = helpers[helper].born, born < s.before { return false }
         return true
     }
 
-    /// Whether `line` belongs to one of `stretches`, which follow one another; nil as `holds` says. One
-    /// alone can hold it: the first that ends after the checkpoint the line names.
-    func holds(_ line: RecordLine, amongOldestFirst stretches: [Stretch]) -> Bool? {
-        guard line.source == .outside("disk_tap") else { return nil }
-        if line.isMomentMark { return false }
-        guard let since = line.fields["since"]?.uint64Value else { return nil }
-        let at = stretches.partitionPoint { $0.id <= since }
-        return at < stretches.count ? holds(line, stretches[at]) : false
-    }
-
-    /// Whether `line` says that changes of the disk are missing: a gap of a disk tap's count, or one it
-    /// says itself.
-    func saysMissing(_ line: RecordLine) -> Bool {
-        switch (line.kind, line.source) {
-        case (.diskGap, .outside("disk_tap")): return true
-        case (.gap, .outside("recorder")):
-            guard case .object(let count)? = line.fields["count"], let id = count["id"]?.uint64Value else { return false }
-            return counts[id] != nil
-        default: return false
-        }
-    }
-
-    /// The lines that hold all `holds` may keep for `s`, the first and the last.
     func window(_ s: Stretch) -> ClosedRange<UInt64>? {
         var out: ClosedRange<UInt64>?
         for span in spans[spans.partitionPoint { $0.since < s.before }...] {

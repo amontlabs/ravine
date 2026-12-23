@@ -13,15 +13,15 @@ public struct ReceiptCut: Hashable, Sendable {
         public let computer: UInt64
         public let afterSeq: UInt64?
         public let throughSeq: UInt64
-        /// The checkpoints whose stretches these lines are, oldest first: a line about a file is of the
-        /// one it names, wherever it is.
-        let stretches: [DiskPlaces.Stretch]
+        /// The checkpoints whose stretches these lines are, oldest first: a line of a helper's source is of
+        /// the one it names, wherever it is.
+        let stretches: [LinePlaces.Stretch]
 
         public init(computer: UInt64, afterSeq: UInt64?, throughSeq: UInt64) {
             self.init(computer: computer, afterSeq: afterSeq, throughSeq: throughSeq, stretches: [])
         }
 
-        init(computer: UInt64, afterSeq: UInt64?, throughSeq: UInt64, stretches: [DiskPlaces.Stretch]) {
+        init(computer: UInt64, afterSeq: UInt64?, throughSeq: UInt64, stretches: [LinePlaces.Stretch]) {
             self.computer = computer
             self.afterSeq = afterSeq
             self.throughSeq = throughSeq
@@ -45,7 +45,7 @@ public struct ReceiptCut: Hashable, Sendable {
     public let segments: [Segment]
 
     /// The lines of `segments`, each computer's in the order of its record. A restore makes several
-    /// stretches of one computer, and a file's line can come after lines of a later one.
+    /// stretches of one computer, and a line can come after lines of a later one.
     public static func lines(of segments: [Segment], log: (UInt64) -> RecordLog?) -> [RecordLine] {
         var out: [RecordLine] = [], start = 0
         for (at, segment) in segments.enumerated() {

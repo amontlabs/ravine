@@ -603,12 +603,12 @@ extension RavineE2ETests {
             }
         }
 
-        /// The lines about files come to the record late, twice, or after the computer went back: the
-        /// app puts each in the receipt the engine puts it in, whatever two checkpoints it is between.
+        /// The lines of a helper's sources come to the record late, twice, or after the computer went back:
+        /// the app puts each in the receipt the engine puts it in, whatever two checkpoints it is between.
         /// What is missing of them is the engine's to say, and is left out of both sides here.
         /// `RAVINE_TAP_HISTORIES` is how many histories to make, for a longer run.
         @MainActor @Test func theAppAndTheEnginePutEachLineInTheSameReceipt() async throws {
-            let histories = ProcessInfo.processInfo.environment["RAVINE_TAP_HISTORIES"].flatMap(UInt64.init) ?? 4
+            let histories = ProcessInfo.processInfo.environment["RAVINE_TAP_HISTORIES"].flatMap(UInt64.init) ?? 3
             try await E2EEnvironment.run(.mock) { env in
                 let seeds = Array(1...histories)
                 for start in stride(from: 0, to: seeds.count, by: 10) {
@@ -1111,14 +1111,24 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
     }
 }
 
-/// A computer whose files, checkpoints, restores and helpers are made at random, and at times a fork
-/// of it. Its helpers' disk taps send their lines as the real one does (`managed_record.zig`): a mark
-/// before the first change after each checkpoint, each change with the newest checkpoint the disk
-/// held, some of it late, and again when the recorder may not have taken it.
+/// A computer whose acts, checkpoints, restores and helpers are made at random, and at times a fork of
+/// it. Its helpers' sources send their lines as the real ones do (`managed_record.zig`): a mark before
+/// the first line after each checkpoint, each line with the newest checkpoint the disk held, some of it
+/// late, and again when the recorder may not have taken it. Each source by itself.
 @MainActor private struct TapHistory {
     private enum Line {
         case moment(UInt64)
         case change(UInt64, String)
+    }
+
+    private nonisolated static let sources = ["boundary", "disk_tap", "kernel_ring", "program_account"]
+
+    private struct Source {
+        /// A count is open; the lines it may not have sent, and those the recorder may not have
+        /// acknowledged among those it did.
+        var isOpen = false
+        var waiting: [Line] = []
+        var sent: [Line] = []
     }
 
     private struct Machine {
@@ -1126,10 +1136,7 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
         /// The newest checkpoint its disk holds.
         var newest: UInt64
         var process = 0
-        /// A count is open, and how many of `sent` the recorder may not have acknowledged.
-        var isOpen = false
-        var waiting: [Line] = []
-        var sent: [Line] = []
+        var sources = Array(repeating: Source(), count: TapHistory.sources.count)
         var runs = false
         /// The checkpoints taken on it.
         var taken: [UInt64] = []
@@ -1157,40 +1164,40 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
             let at = below(machines.count)
             switch below(16) {
             case 0...4: for _ in 0...below(3) { change(at) }
-            case 5...7: try send(at, below(6))
+            case 5...7: for _ in 0..<2 { try send(at, below(4), below(6)) }
             case 8...10: try await checkpoint(at)
             case 11: try await power(at)
-            case 12: try lose(at)
+            case 12: try lose(at, below(4))
             case 13, 14: try await restore(at)
             default: if machines.count == 1, !machines[at].taken.isEmpty { try await fork(at) }
             }
             if !machines[at].runs, below(2) == 0 { try await power(at) }
         }
-        for at in machines.indices { try send(at, .max) }
+        for at in machines.indices { for source in Self.sources.indices { try send(at, source, .max) } }
     }
 
     private mutating func change(_ at: Int) {
         guard machines[at].runs else { return }
         files += 1
-        machines[at].waiting.append(.change(machines[at].newest, "/f\(files)"))
+        machines[at].sources[below(4)].waiting.append(.change(machines[at].newest, "/f\(files)"))
     }
 
-    /// The recorder takes the next `most` lines, once a count is open.
-    private mutating func send(_ at: Int, _ most: Int) throws {
-        guard machines[at].process > 0, !machines[at].waiting.isEmpty, most > 0 else { return }
-        let id = machines[at].id
-        if !machines[at].isOpen {
-            try tell("tap \(id) open \(machines[at].process)")
-            machines[at].isOpen = true
+    /// The recorder takes the next `most` lines of a source, once a count is open.
+    private mutating func send(_ at: Int, _ source: Int, _ most: Int) throws {
+        guard machines[at].process > 0, !machines[at].sources[source].waiting.isEmpty, most > 0 else { return }
+        let tap = "tap \(machines[at].id) \(Self.sources[source])"
+        if !machines[at].sources[source].isOpen {
+            try tell("\(tap) open \(machines[at].process)")
+            machines[at].sources[source].isOpen = true
         }
-        for line in machines[at].waiting.prefix(most) {
+        for line in machines[at].sources[source].waiting.prefix(most) {
             switch line {
-            case .moment(let since): try tell("tap \(id) moment \(since)")
-            case .change(let since, let path): try tell("tap \(id) change \(since) \(path)")
+            case .moment(let since): try tell("\(tap) moment \(since)")
+            case .change(let since, let path): try tell("\(tap) line \(since) \(path)")
             }
-            machines[at].sent.append(line)
+            machines[at].sources[source].sent.append(line)
         }
-        machines[at].waiting.removeFirst(min(most, machines[at].waiting.count))
+        machines[at].sources[source].waiting.removeFirst(min(most, machines[at].sources[source].waiting.count))
     }
 
     private func tell(_ line: String) throws {
@@ -1201,7 +1208,8 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
     private mutating func moment(_ at: Int, _ id: UInt64) {
         machines[at].newest = id
         machines[at].taken.append(id)
-        if machines[at].runs { machines[at].waiting.append(.moment(id)) }
+        guard machines[at].runs else { return }
+        for source in Self.sources.indices { machines[at].sources[source].waiting.append(.moment(id)) }
     }
 
     private mutating func checkpoint(_ at: Int) async throws {
@@ -1222,25 +1230,22 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
     private mutating func helper(_ at: Int) {
         processes += 1
         machines[at].process = processes
-        machines[at].waiting = [.moment(machines[at].newest)]
-        machines[at].sent = []
-        machines[at].isOpen = false
+        machines[at].sources = Array(repeating: Source(waiting: [.moment(machines[at].newest)]), count: Self.sources.count)
     }
 
     private mutating func gone(_ at: Int) {
         machines[at].process = 0
-        machines[at].waiting = []
-        machines[at].isOpen = false
+        machines[at].sources = Array(repeating: Source(), count: Self.sources.count)
     }
 
     /// The link is cut: the count ends, and the lines not acknowledged come again in another.
-    private mutating func lose(_ at: Int) throws {
-        guard machines[at].isOpen else { return }
-        try tell("tap \(machines[at].id) lost")
-        machines[at].isOpen = false
-        let again = machines[at].sent.suffix(below(4))
-        machines[at].waiting.insert(contentsOf: again, at: 0)
-        machines[at].sent.removeLast(again.count)
+    private mutating func lose(_ at: Int, _ source: Int) throws {
+        guard machines[at].sources[source].isOpen else { return }
+        try tell("tap \(machines[at].id) \(Self.sources[source]) lost")
+        machines[at].sources[source].isOpen = false
+        let again = machines[at].sources[source].sent.suffix(below(4))
+        machines[at].sources[source].waiting.insert(contentsOf: again, at: 0)
+        machines[at].sources[source].sent.removeLast(again.count)
     }
 
     /// The disk is saved as the helper runs, then goes back; the helper writes on until it is stopped.
@@ -1256,8 +1261,8 @@ private func written(_ result: Result<ExportOutput, ExportFailure>, at path: Str
         }
         moment(at, saved)
         guard machines[at].runs else { return }
-        for _ in 0..<below(3) { change(at) }
-        try send(at, below(8))
+        for _ in 0..<below(5) { change(at) }
+        for source in Self.sources.indices { try send(at, source, below(6)) }
         helper(at)
     }
 

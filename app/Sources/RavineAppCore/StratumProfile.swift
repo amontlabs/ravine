@@ -314,8 +314,8 @@ public struct ReceiptApertureSlots: Equatable, Sendable {
 }
 
 extension RecordLog {
-    /// The lines of `segment`, oldest first. A line about a file is of the checkpoint it names, whose
-    /// own line can come before it.
+    /// The lines of `segment`, oldest first. A line of a helper's source is of the checkpoint it names,
+    /// whose own line can come before it.
     public func lines(in segment: ReceiptCut.Segment) -> ArraySlice<RecordLine> {
         func slice(after: UInt64?, through: UInt64) -> ArraySlice<RecordLine> {
             let start = after.map { after in lines.partitionPoint { $0.seq <= after } } ?? 0
@@ -336,7 +336,7 @@ extension RecordLog {
 
     /// The lines held that say changes of files are missing. Which checkpoints they reach is the
     /// engine's to say.
-    public var fileGaps: [RecordLine] { lines.filter(places.saysMissing) }
+    public var fileGaps: [RecordLine] { lines.filter(places.saysFilesMissing) }
 
     func timeAnchor(for unreadable: UnreadableRecordLine) -> Int64? {
         let next = lines.partitionPoint { RecordEntry.line($0).position < unreadable.position }
