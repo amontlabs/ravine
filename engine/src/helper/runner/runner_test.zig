@@ -576,7 +576,7 @@ fn options(w: *const World, generation: u64) managed.Options {
         .pty = false,
         .lock_poll_ms = 5,
         .tick_ms = 10,
-        .record = .{ .bytes_max = 16 * 1024, .entries_max = 64, .boundary_scale = 1 },
+        .record = .{ .bytes_max = 16 * 1024, .entries_max = 64, .disk_scale = 1, .boundary_scale = 1 },
     };
 }
 
@@ -1108,6 +1108,92 @@ fn caseCheckpointAndFork(slot: usize) !void {
     defer testing.allocator.free(said);
     try testing.expectEqualStrings("fork 5 was not made: removing the logins: reading the filesystem's layout: NotExt4\n", said);
     try run.stop();
+}
+
+/// The lines a source of `link` holds, the kind of each before its fields.
+fn linesOf(link: *managed_record.Link, s: managed_record.Stream, out: *std.ArrayList(u8)) ![]const u8 {
+    link.mutex.lock();
+    defer link.mutex.unlock();
+    out.clearRetainingCapacity();
+    const kept = &link.streams[@backingInt(s)];
+    for (0..kept.len) |i| {
+        const e = &kept.entries[(kept.head + i) % kept.entries.len];
+        const body = kept.bytes[@intCast(e.off % kept.bytes.len)..][0..e.len];
+        try out.print(testing.allocator, "{d} {s} {s}\n", .{ e.n, body[1..][0..body[0]], body[1 + @as(usize, body[0]) ..] });
+    }
+    return out.items;
+}
+
+/// A checkpoint of a computer whose kernel reports what its programs do: each source's lines name the
+/// checkpoint they came after, its mark goes in between, and an opinion on a report still names the
+/// report's own line.
+fn caseMomentOfEverySource(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    fake.ring = rings.buf;
+    defer fake.ring = null;
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    for ([_]u32{ 40, 41 }) |ino| {
+        var buf: [256]u8 = undefined;
+        hook.line_fn(hook.ctx, try std.fmt.bufPrint(&buf, "{{\"t\":1,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":{d},\"host\":\"h.example\",\"way\":\"ended\"}}\n", .{ino}));
+        hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"0000000000000001\",\"kind\":\"model\",\"id\":3,\"side\":\"request\",\"fact\":\"program.messages=3\"}\n");
+        // Nothing reads the rings from before the program's report until the moment is said.
+        run.r.bridge_mutex.lock();
+        const asked = blk: {
+            defer run.r.bridge_mutex.unlock();
+            rings.write(ino, managed.root_devs[0], ino);
+            if (ino == 41) break :blk null;
+            const cl = try send(run.r, .{ .checkpoint = .{ .id = 1 } });
+            errdefer closeClient(cl);
+            for (0..2000) |_| {
+                link.mutex.lock();
+                const at = link.disk_at;
+                link.mutex.unlock();
+                if (at == 1) break;
+                sys.sleepMs(5);
+            } else return error.TestUnexpectedResult;
+            break :blk cl;
+        };
+        if (asked) |cl| {
+            defer closeClient(cl);
+            try expectOk(try cl.next());
+        }
+    }
+    for ([_]u32{ 40, 41 }) |ino| {
+        obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = ino, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = ino, .gen = 1 } }, .checksum_unchecked = false } });
+        obs.sink.emit(obs.sink.ctx, .{ .commit = ino });
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for ([_]managed_record.Stream{ .boundary, .disk_tap, .kernel_ring, .program_account }) |s| {
+        var it = std.mem.tokenizeScalar(u8, try linesOf(link, s, &out), '\n');
+        // The two files were changed after the checkpoint.
+        const all = [_][]const u8{ "checkpoint_moment\",\"since\":0}", ",\"since\":0}", "checkpoint_moment\",\"since\":1}", ",\"since\":1}", ",\"since\":1}" };
+        const wanted: []const []const u8 = switch (s) {
+            .disk_tap => &.{ all[0], all[2], all[3], all[4] },
+            .boundary, .kernel_ring, .program_account => all[0..4],
+        };
+        for (wanted, 1..) |ends, n| {
+            const line = it.next() orelse return error.TestUnexpectedResult;
+            try testing.expect(std.mem.endsWith(u8, line, ends));
+            const number = std.mem.sliceTo(line, ' ');
+            try testing.expectEqual(n, try std.fmt.parseInt(usize, number, 10));
+        }
+        try testing.expectEqual(null, it.next());
+    }
+    try run.stop();
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    for ([_][]const u8{ "\"report_n\":2,", "\"report_n\":4," }) |line| try testing.expect(std.mem.indexOf(u8, said, line) != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, said, "\"report_n\":"));
 }
 
 fn caseForkTokenCmdline(slot: usize) !void {
@@ -2656,32 +2742,33 @@ fn caseOpinionsNameTheirLines(slot: usize) !void {
     var run: Running = undefined;
     try run.startIn(slot, &w, 1);
     defer run.end();
-    // Two reports: lines 1 and 2 of the kernel's. The second's file is on the disk.
+    // Two reports: lines 2 and 3 of the kernel's, after the mark of where the disk is. The second's
+    // file is on the disk.
     rings.write(40, 0x99, 1);
     rings.write(41, managed.root_devs[0], 1);
     run.r.region = rings.buf;
     const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
-    // The disk tap's line 2, after the mark of where the disk is, and the boundary's line 1.
+    // The disk tap's line 2 and the boundary's, each after its own mark.
     hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
     obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 1, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = 41, .gen = 1 } }, .checksum_unchecked = false } });
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const link = run.r.link orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 3), link.snapshot(.kernel_ring).next_n);
+    try testing.expectEqual(@as(u64, 4), link.snapshot(.kernel_ring).next_n);
     var text: [4096]u8 = undefined;
     const said = try opinionsText(&w, &text);
     var matched: usize = 0;
     var it = std.mem.splitScalar(u8, said, '\n');
     while (it.next()) |line| {
         if (std.mem.indexOf(u8, line, "\"report_n\"") == null) continue;
-        const of_second = std.mem.indexOf(u8, line, "\"report_n\":2,") != null;
-        try testing.expect(of_second or std.mem.indexOf(u8, line, "\"report_n\":1,") != null);
+        const of_second = std.mem.indexOf(u8, line, "\"report_n\":3,") != null;
+        try testing.expect(of_second or std.mem.indexOf(u8, line, "\"report_n\":2,") != null);
         const is_matched = std.mem.indexOf(u8, line, "\"opinion\":\"matched\"") != null;
         try testing.expectEqual(of_second, is_matched);
         if (is_matched) matched += 1;
     }
     try testing.expectEqual(@as(usize, 1), matched);
-    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"boundary\"") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":2,\"fact_source\":\"boundary\"") != null);
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":2,\"fact_source\":\"disk_tap\"") != null);
     try run.stop();
 }
@@ -2709,8 +2796,8 @@ fn caseConnectionReadsItsReport(slot: usize) !void {
     var text: [4096]u8 = undefined;
     const said = try opinionsText(&w, &text);
     // The process that made it is of no run, which only its report says.
-    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":0,\"fact_line\":1,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_run\"}") != null);
-    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":1,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_key\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":0,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_run\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":1,\"fact_line\":3,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_key\"}") != null);
     try run.stop();
 }
 
@@ -2742,9 +2829,10 @@ fn caseConnectionAfterCheckpoint(slot: usize) !void {
     after(hook.ctx);
     var text: [4096]u8 = undefined;
     const said = try opinionsText(&w, &text);
+    // The marks of where the disk is, at the start and at the checkpoint, took the first two lines.
     for ([_][]const u8{ "gap", "no_report" }, 0..) |why, i| {
         var buf: [160]u8 = undefined;
-        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"boundary\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 1, why });
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"boundary\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 3, why });
         try testing.expect(std.mem.indexOf(u8, said, want) != null);
     }
     try run.stop();
@@ -3468,6 +3556,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseCallbackPortAndContract,
         caseCaSockHalfClose,
         caseCheckpointAndFork,
+        caseMomentOfEverySource,
         caseUnreadDiskIsSaid,
         caseLinkDelayedSender,
         caseCaDelayedReader,
@@ -4030,9 +4119,10 @@ test "a connection recorded while another thread lets the matcher go is heard, w
         try testing.expect(line > before);
         before = line;
     }
-    // With no engine to take them, the record drops the lines it has no room for: those have none.
+    // With no engine to take them, the record drops the lines it has no room for: those have none, nor
+    // has the mark of where the disk was at the start.
     const kept = link.snapshot(.boundary);
-    try testing.expectEqual(kept.numbered - kept.dropped, said);
+    try testing.expectEqual(kept.numbered - kept.dropped - 1, said);
     try run.stop();
 }
 

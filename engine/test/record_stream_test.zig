@@ -579,7 +579,7 @@ test "a checkpoint's diff and receipt hold the files it holds though their lines
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const main = try b.startMain();
-    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200, .disk_moments = true });
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200, .moments = true });
     defer link.destroy();
     link.diskAt(0);
     try link.start();
@@ -600,7 +600,7 @@ test "a checkpoint's diff and receipt hold the files it holds though their lines
         const told = try Told.of(&b, arena, main, 1, 2);
         try testing.expectEqual(@as(usize, 0), told.added.len);
         try testing.expectEqual(@as(usize, 1), told.gaps.len);
-        try testing.expectEqualStrings("{\"missing\":null,\"cause\":\"not_yet_recorded\"}", told.gaps[0]);
+        try testing.expectEqualStrings("{\"missing\":null,\"cause\":\"not_yet_recorded\",\"source\":{\"outside\":\"disk_tap\"}}", told.gaps[0]);
     }
     holdDisk(link, false);
     try waitHeld(link, &.{.disk_tap});
@@ -625,6 +625,84 @@ test "a checkpoint's diff and receipt hold the files it holds though their lines
     try testing.expectEqualStrings("Until checkpoint 2, late", receipt.summary.title.slice());
 }
 
+/// While held, the link keeps the lines of every source.
+fn holdAll(link: *rec.Link, held: bool) void {
+    link.mutex.lock();
+    for (&link.streams) |*s| s.welcomed = !held;
+    link.mutex.unlock();
+    link.wake.signal();
+}
+
+/// What the receipt of checkpoint `id` says of a program that started, called a tool, reached a host
+/// and wrote a file: the letters of the hosts, tools, programs and files it lists, sorted, then the
+/// sources it says are missing lines.
+fn receiptLetters(b: *Bench, arena: std.mem.Allocator, computer: u64, id: u64) ![]const u8 {
+    const lines = try receipts.parseLines(arena, try b.record(arena, computer));
+    const r = try receipts.receiptAlongOf(arena, "c1", lines, try receipts.causalMarks(arena, lines), null, id, true);
+    // The engine cuts out of its index what the receipts module cuts out of the whole record.
+    const got = try b.reads.?.read(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(id) }, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } });
+    defer got.deinit(gpa);
+    var name_buf: [24]u8 = undefined;
+    var named = r;
+    named.computer = recorder.scopeName(&name_buf, computer);
+    try testing.expectEqualStrings(try receipts.render(arena, &named, .markdown, true, true), got.bytes);
+    try testing.expect(std.mem.indexOf(u8, got.bytes, rec.moment_control) == null);
+    var out: std.ArrayList(u8) = .empty;
+    for (r.lines) |*l| {
+        if (receipts.strField(l.object, "host")) |host| try out.append(arena, host[0]);
+        if (receipts.strField(l.object, "fact")) |fact| try out.append(arena, fact["tool_use ".len]);
+        if (l.object.get("argv")) |argv| try out.append(arena, argv.array.items[0].string[0]);
+        if (receipts.intField(l.object, "ino")) |ino| try out.append(arena, @intCast(ino));
+    }
+    std.mem.sort(u8, out.items, {}, std.sort.asc(u8));
+    var buf: [receipts.unsaid_max][]const u8 = undefined;
+    for (receipts.unsaidTexts(&r.unsaid, &buf)) |_| try out.append(arena, '?');
+    return out.items;
+}
+
+test "a host reached, a tool called and a program started just before a checkpoint are in its receipt with the file they made, though their lines come late, and in no later one" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.start("record-sources", diffDriver(&b));
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const main = try b.startMain();
+    const create: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } };
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200, .moments = true });
+    defer link.destroy();
+    link.diskAt(0);
+    try link.start();
+    try waitHeld(link, &all_streams);
+    const tap = link.kernelTap();
+    // The recorder is behind while the program works and the checkpoint is taken.
+    holdAll(link, true);
+    for ([_]struct { *const [1:0]u8, *const [1:0]u8, []const u8, u8 }{ .{ "c", "t", "h", 'f' }, .{ "D", "U", "I", 'G' } }, 1..) |did, id| {
+        const exec = kernelRecord(.exec, 7, did[0], 0);
+        tap.record(tap.ctx, &exec);
+        const hook = link.boundaryHook();
+        var buf: [256]u8 = undefined;
+        hook.line_fn(hook.ctx, try std.fmt.bufPrint(&buf, "{{\"t\":1,\"computer\":\"00000000000000aa\",\"kind\":\"model\",\"id\":3,\"side\":\"reply\",\"fact\":\"tool_use {s}\"}}\n", .{did[1]}));
+        hook.line_fn(hook.ctx, try std.fmt.bufPrint(&buf, "{{\"t\":1,\"computer\":\"00000000000000aa\",\"kind\":\"connection\",\"id\":1,\"host\":\"{s}.example\",\"way\":\"ended\"}}\n", .{did[2]}));
+        _ = link.diskEvent(diskFact(.create, did[3], 1), null);
+        // The disk's moment, then what the program does before the checkpoint's line is written.
+        if (id == 1) link.diskAt(1);
+    }
+    try b.call(create);
+    try testing.expectEqualStrings("????", try receiptLetters(&b, arena, main, 1));
+    holdAll(link, false);
+    try waitHeld(link, &all_streams);
+    try testing.expectEqualStrings("cfht", try receiptLetters(&b, arena, main, 1));
+    link.diskAt(2);
+    try b.call(create);
+    try waitHeld(link, &all_streams);
+    try testing.expectEqualStrings("DGIU", try receiptLetters(&b, arena, main, 2));
+    link.diskAt(3);
+    try b.call(create);
+    try waitHeld(link, &all_streams);
+    try testing.expectEqualStrings("", try receiptLetters(&b, arena, main, 3));
+}
+
 test "a helper from before its lines named checkpoints is cut as it was, and one updated between two checkpoints leaves out no file of either" {
     var b: Bench = .{ .tmp = undefined };
     try b.start("record-updated", diffDriver(&b));
@@ -647,7 +725,7 @@ test "a helper from before its lines named checkpoints is cut as it was, and one
         _ = old.diskEvent(diskFact(.create, 3, 1), null);
         try waitHeld(old, &.{.disk_tap});
     }
-    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200, .disk_moments = true });
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200, .moments = true });
     defer link.destroy();
     link.diskAt(2);
     _ = link.diskEvent(diskFact(.create, 4, 1), null);
@@ -675,7 +753,7 @@ test "a file made after a moment whose mark found no room, and dropped before th
     const arena = arena_state.allocator();
     const main = try b.startMain();
     const create: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } };
-    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 50, .entries_max = 8, .disk_moments = true });
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 50, .entries_max = 8, .disk_scale = 1, .moments = true });
     defer link.destroy();
     link.diskAt(0);
     try link.start();
@@ -724,7 +802,7 @@ const Run = struct {
     /// A helper started on a disk whose newest checkpoint is `since`, its link started or not. One
     /// whose link fails tries again only when told to (`again`).
     fn helper(r: *Run, since: u64, heard: bool) !void {
-        const link = try rec.Link.create(gpa, r.b.tmp.path(), r.main, .{ .retry_ms = 60_000, .heartbeat_ms = 50, .disk_moments = true });
+        const link = try rec.Link.create(gpa, r.b.tmp.path(), r.main, .{ .retry_ms = 60_000, .heartbeat_ms = 50, .moments = true });
         r.link = link;
         link.diskAt(since);
         if (!heard) return;
@@ -770,7 +848,7 @@ const Run = struct {
         const told = try Told.of(&r.b, arena, r.main, from, to);
         var out: std.ArrayList(u8) = .empty;
         for (told.added) |ino| try out.print(arena, "{d} ", .{ino});
-        for (told.gaps) |g| try out.append(arena, if (std.mem.eql(u8, g, receipts.waits_text)) '?' else if (std.mem.eql(u8, g, receipts.lost_text)) '!' else '-');
+        for (told.gaps) |g| try out.append(arena, if (std.mem.eql(u8, g, receipts.waitsText(.disk_tap))) '?' else if (std.mem.eql(u8, g, receipts.lostText(.disk_tap))) '!' else '-');
         return out.items;
     }
 
@@ -867,7 +945,7 @@ test "a helper gone that the engine never heard is a gap in each checkpoint of i
     r.powerOff();
     try r.call("stop");
     try testing.expectEqualStrings("!", try r.says(1, 2));
-    try testing.expect(try r.receiptSays(2, "stopped before every line about its files was in the record"));
+    try testing.expect(try r.receiptSays(2, "stopped before every line was in the record"));
     try r.call("start");
     try r.helper(2, true);
     try r.checkpoint();
@@ -977,7 +1055,7 @@ const History = struct {
     fn mayMissUnread(h: *History, link: *rec.Link) void {
         link.mutex.lock();
         const tap = &link.streams[1];
-        const read = tap.acked + 1 == tap.next_n and link.disk_mark == .kept;
+        const read = tap.acked + 1 == tap.next_n and link.marks[1] == .in;
         link.mutex.unlock();
         if (!h.heard or !read) for (h.started_at + 1..h.taken + 1) |id| h.gapped.set(id);
     }
@@ -998,7 +1076,7 @@ const History = struct {
     /// The helper of a start: heard at once, or only later, as when the engine is away.
     fn launch(h: *History) !void {
         // Room for few lines, so that a held link fills it.
-        h.link = try rec.Link.create(gpa, h.b.tmp.path(), h.computer, .{ .retry_ms = 5, .heartbeat_ms = 20, .entries_max = 12, .disk_moments = true });
+        h.link = try rec.Link.create(gpa, h.b.tmp.path(), h.computer, .{ .retry_ms = 5, .heartbeat_ms = 20, .entries_max = 12, .disk_scale = 1, .moments = true });
         h.heard = false;
         h.started_at = h.taken;
         h.link.?.diskAt(h.newest);
@@ -1245,6 +1323,412 @@ test "random files, checkpoints, restores, power-offs, links cut, helpers not he
     }
 }
 
+/// A program whose acts each rest on those before it, on paper: the link, the reader of the kernel's
+/// rings and the reader of receipts are the real ones, and the test is the guest's kernel, the
+/// recorder and the engine, one step at a time. After each step its receipts are held to what was
+/// done (`check`), as the model of the sources' moment has it.
+const Paper = struct {
+    const Kind = enum { process, send, host, account, file };
+    const kinds = std.enums.values(Kind);
+    const cps_max = 6;
+    const nslots = 4;
+    const region_len = ring_drain.data_off_min + 2 * nslots * ring_drain.rec_size;
+
+    /// An act: the checkpoints given before it and asked for by then, and the newest on the disk.
+    const Act = struct { kind: Kind, lo: u64, hi: u64, disk: u64 };
+
+    /// The laws a receipt keeps, by the one it broke.
+    const Broken = error{ WrongClaim, SilentMiss, CauseMissing, ToldTwice, MissingForNothing, OutOfMemory, TestUnexpectedResult };
+
+    arena: std.mem.Allocator,
+    random: std.Random,
+    planted: rec.Planted,
+    region: []align(8) u8,
+    text: std.ArrayList(u8) = .empty,
+    seq: u64 = 0,
+    /// The helper that runs, and whether the record has heard it.
+    link: ?*rec.Link = null,
+    heard: bool = false,
+    reader: ?ring_drain.Reader = null,
+    /// The kernel's rings: the next place of each, and the reports dropped since its last one; and a
+    /// place reserved whose report is not written yet.
+    next: [2]u32 = .{ 0, 0 },
+    drops: [2]u32 = .{ 0, 0 },
+    unwritten: ?struct { at: usize, rec: [ring_drain.rec_size]u8 } = null,
+    /// The recorder's count of each source, the last number it holds, and whose each count is.
+    count: [rec.stream_count]u64 = @splat(0),
+    held: [rec.stream_count]u64 = @splat(0),
+    count_of: std.ArrayList(receipts.tap.Which) = .empty,
+    acts: std.ArrayList(Act) = .empty,
+    asked: u64 = 0,
+    on_disk: u64 = 0,
+    given: u64 = 0,
+    /// Something was lost, or may have been: a receipt may then say so.
+    lossy: bool = false,
+    /// Nothing ends a count, holds up a report or ends a wait early: with those, what one gap should
+    /// say, another often does.
+    calm: bool,
+
+    fn whichOf(kind: Kind) receipts.tap.Which {
+        return switch (kind) {
+            .process, .send => .kernel_ring,
+            .host => .boundary,
+            .account => .program_account,
+            .file => .disk_tap,
+        };
+    }
+
+    fn write(p: *Paper, source: []const u8, kind: []const u8, comptime fields: []const u8, args: anytype) !void {
+        p.seq += 1;
+        const inside = std.mem.startsWith(u8, source, "{\"inside\"");
+        const v: u8, const is: []const u8 = if (inside) .{ 2, "report" } else .{ 1, "fact" };
+        try p.text.print(p.arena, "{{\"v\":{d},\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\"," ++ fields ++ "}}\n", .{ v, p.seq, source, is, kind } ++ args);
+    }
+
+    const by_engine = "{\"engine_event\":1}";
+    const by_recorder = "{\"outside\":\"recorder\"}";
+
+    // --- The computer.
+
+    fn start(p: *Paper) !void {
+        try p.write(by_engine, "computer_state", "\"computer_id\":1,\"state\":\"running\"", .{});
+        const link = try rec.Link.create(gpa, "/nowhere-ravine-test", 1, .{ .bytes_max = 16 * 1024, .entries_max = 16, .disk_scale = 1, .boundary_scale = 1, .moments = true, .moment_wait_ms = std.math.maxInt(u32), .planted = p.planted });
+        p.link = link;
+        p.heard = false;
+        link.diskAt(p.on_disk);
+        @memset(p.region, 0);
+        p.next = .{ 0, 0 };
+        p.drops = .{ 0, 0 };
+        p.unwritten = null;
+        p.reader = null;
+        link.readsRings(p.region);
+        if (p.random.boolean()) p.layOut();
+        if (p.random.boolean()) try p.hear();
+    }
+
+    fn layOut(p: *Paper) void {
+        const put = std.mem.writeInt;
+        put(u32, p.region[8..12], ring_drain.version, .little);
+        put(u32, p.region[12..16], ring_drain.rec_size, .little);
+        put(u32, p.region[16..20], ring_drain.rings, .little);
+        put(u64, p.region[56..64], ring_drain.data_off_min, .little);
+        put(u64, p.region[64..72], ring_drain.data_off_min + nslots * ring_drain.rec_size, .little);
+        put(u64, p.region[72..80], nslots, .little);
+        put(u64, p.region[80..88], nslots, .little);
+        put(u64, p.region[0..8], ring_drain.magic, .little);
+    }
+
+    fn word(p: *Paper, ring: usize, off: usize) *[8]u8 {
+        return p.region[ring_drain.ring_ctl_off + ring * ring_drain.ring_ctl_size + off ..][0..8];
+    }
+
+    /// The kernel reports act `id` in `ring`, or drops the report when the ring is full. It may leave
+    /// the place it reserved unwritten for now.
+    fn report(p: *Paper, ring: usize, kind: ring_drain.Kind, id: usize) void {
+        if (std.mem.readInt(u64, p.region[0..8], .little) != ring_drain.magic) p.layOut();
+        const tail: u32 = @truncate(std.mem.readInt(u64, p.word(ring, ring_drain.tail_off), .little));
+        const seq = p.next[ring];
+        if (seq -% tail >= nslots) {
+            p.drops[ring] += 1;
+            p.lossy = true;
+        } else {
+            var r: [ring_drain.rec_size]u8 = @splat(0);
+            std.mem.writeInt(u64, r[0..8], @as(u64, seq) + 1, .little);
+            std.mem.writeInt(u16, r[8..10], @backingInt(kind), .little);
+            std.mem.writeInt(u32, r[12..16], p.drops[ring], .little);
+            std.mem.writeInt(u32, r[24..28], @intCast(id), .little);
+            const at = ring_drain.data_off_min + (ring * nslots + seq % nslots) * ring_drain.rec_size;
+            if (!p.calm and p.unwritten == null and p.random.uintLessThan(u8, 8) == 0) {
+                p.unwritten = .{ .at = at, .rec = r };
+                p.lossy = true;
+            } else @memcpy(p.region[at..][0..r.len], &r);
+            p.next[ring] = seq + 1;
+            p.drops[ring] = 0;
+        }
+        std.mem.writeInt(u64, p.word(ring, ring_drain.head_off), p.next[ring] | @as(u64, p.drops[ring]) << 32, .little);
+    }
+
+    fn act(p: *Paper, kind: Kind) !void {
+        const link = p.link orelse return;
+        const id = p.acts.items.len;
+        var buf: [160]u8 = undefined;
+        const hook = link.boundaryHook();
+        const dropped = p.droppedLines();
+        switch (kind) {
+            .process => p.report(0, .exec, id),
+            .send => p.report(1, .connect, id),
+            .host => hook.line_fn(hook.ctx, try std.fmt.bufPrint(&buf, "{{\"t\":1,\"computer\":\"01\",\"kind\":\"connection\",\"id\":{d},\"host\":\"a\",\"way\":\"ended\"}}\n", .{id})),
+            .account => hook.line_fn(hook.ctx, try std.fmt.bufPrint(&buf, "{{\"t\":1,\"computer\":\"01\",\"kind\":\"model\",\"id\":{d},\"fact\":\"program.a\"}}\n", .{id})),
+            .file => {
+                link.diskAt(p.on_disk);
+                _ = link.diskEvent(diskFact(.create, id, 1), null);
+            },
+        }
+        p.lossy = p.lossy or p.droppedLines() > dropped;
+        try p.acts.append(p.arena, .{ .kind = kind, .lo = p.given, .hi = p.asked, .disk = p.on_disk });
+    }
+
+    // --- The helper.
+
+    fn droppedLines(p: *Paper) u64 {
+        const link = p.link orelse return 0;
+        var n: u64 = 0;
+        for (&link.streams) |*s| n += s.dropped;
+        return n;
+    }
+
+    fn readRings(p: *Paper, whole: bool) void {
+        const link = p.link orelse return;
+        if (p.reader == null) p.reader = ring_drain.Reader.init(p.region) catch null;
+        const dropped = p.droppedLines();
+        if (p.reader) |*reader| for ([_]ring_drain.Ring{ .proc, .file }) |ring| {
+            if (!whole and p.random.boolean()) continue;
+            _ = reader.drain(p.region, ring, if (whole) 64 else 1 + p.random.uintLessThan(usize, 6), link.kernelTap());
+        };
+        // The bound may fire at any time.
+        const fires = !p.calm and !whole and p.random.uintLessThan(u8, 6) == 0;
+        link.opts.moment_wait_ms = if (fires) 0 else std.math.maxInt(u32);
+        link.ringsRead(if (p.reader) |*reader| .of(reader) else null);
+        p.lossy = p.lossy or p.droppedLines() > dropped;
+    }
+
+    /// The report whose place was reserved is written, however late.
+    fn writeLate(p: *Paper) void {
+        const u = p.unwritten orelse return;
+        @memcpy(p.region[u.at..][0..u.rec.len], &u.rec);
+        p.unwritten = null;
+    }
+
+    // --- The recorder.
+
+    fn sourceOf(i: usize) receipts.tap.Which {
+        return switch (@as(rec.Stream, @fromBackingInt(@intCast(i)))) {
+            .boundary => .boundary,
+            .disk_tap => .disk_tap,
+            .kernel_ring => .kernel_ring,
+            .program_account => .program_account,
+        };
+    }
+
+    /// The helper says hello: a count of each source opens, a new one of a source heard before.
+    fn hear(p: *Paper) !void {
+        const link = p.link orelse return;
+        if (p.heard) return;
+        p.heard = true;
+        for (&link.streams, 0..) |*s, i| {
+            const which = sourceOf(i);
+            try p.count_of.append(p.arena, which);
+            const id = p.count_of.items.len;
+            try p.write(by_recorder, "mark", "\"mark\":\"count_open\",\"count\":{{\"id\":{d},\"source\":{s}}},\"process\":{d},\"source_version\":2", .{ id, which.json(), link.process >> 1 });
+            if (s.count) |old| s.answer(.{ .stream = @fromBackingInt(@intCast(i)), .what = .{ .stale = .{ .count = old } } }, link.process);
+            s.answer(.{ .stream = @fromBackingInt(@intCast(i)), .what = .{ .welcome = .{ .count = id, .last_held = 0, .process = link.process } } }, link.process);
+            p.count[i] = id;
+            p.held[i] = 0;
+        }
+    }
+
+    /// The recorder takes at most `most` lines of source `i`, the last number after them, and says
+    /// what it holds, or not yet.
+    fn deliver(p: *Paper, i: usize, most: usize, says: bool) !void {
+        const link = p.link orelse return;
+        if (!p.heard) return;
+        // As the link does before it sends: a mark there was no room for goes in.
+        link.mutex.lock();
+        link.mark(@fromBackingInt(@intCast(i)));
+        link.mutex.unlock();
+        const s = &link.streams[i];
+        var taken: usize = 0;
+        for (0..s.len) |k| {
+            const e = &s.entries[(s.head + k) % s.entries.len];
+            if (e.n <= p.held[i]) continue;
+            if (taken == most) break;
+            taken += 1;
+            try p.missing(i, e.n - 1);
+            const body = s.bytes[@intCast(e.off % s.bytes.len)..][0..e.len];
+            const fields = body[1 + @as(usize, body[0]) ..];
+            try p.write(sourceOf(i).json(), body[1..][0..body[0]], "\"count\":{{\"id\":{d},\"n\":{d}}},{s}", .{ p.count[i], e.n, fields[1 .. fields.len - 1] });
+            p.held[i] = e.n;
+        } else try p.missing(i, s.next_n - 1);
+        if (says) s.answer(.{ .stream = @fromBackingInt(@intCast(i)), .what = .{ .ack = .{ .count = p.count[i], .last = p.held[i] } } }, link.process);
+    }
+
+    /// The numbers of source `i` up to `upto` that no line came for.
+    fn missing(p: *Paper, i: usize, upto: u64) !void {
+        if (upto <= p.held[i]) return;
+        try p.write(by_recorder, "gap", "\"count\":{{\"id\":{d}}},\"first\":{d},\"missing\":{d}", .{ p.count[i], p.held[i] + 1, upto - p.held[i] });
+        p.held[i] = upto;
+    }
+
+    /// Every count ends with no last number: its link broke, or its helper is gone.
+    fn countsDie(p: *Paper) !void {
+        if (!p.heard) return;
+        p.heard = false;
+        p.lossy = true;
+        for (p.count, p.held) |id, held_n| try p.write(by_recorder, "gap", "\"count\":{{\"id\":{d}}},\"after\":{d},\"missing\":null,\"cause\":\"source_died\"", .{ id, held_n });
+    }
+
+    fn powerOff(p: *Paper) !void {
+        const link = p.link orelse return;
+        // A moment taken that no one said: the store holds it, and the engine's answer never comes.
+        p.lossy = true;
+        try p.countsDie();
+        try p.write(by_engine, "computer_state", "\"computer_id\":1,\"state\":\"stopped\"", .{});
+        link.destroy();
+        p.link = null;
+    }
+
+    // --- The engine.
+
+    /// The next step of a checkpoint: asked for, the disk's moment, then said to the link and given.
+    fn checkpoint(p: *Paper) !void {
+        const link = p.link orelse return;
+        if (p.asked == p.given) {
+            if (p.asked == cps_max) return;
+            p.asked += 1;
+            try p.write(by_engine, "operation_started", "\"op\":1,\"computer_id\":1,\"operation_kind\":\"create_checkpoint\"", .{});
+        } else if (p.on_disk < p.asked) {
+            p.on_disk = p.asked;
+        } else {
+            link.diskAt(p.asked);
+            p.given = p.asked;
+            try p.write(by_engine, "computer_checkpoint", "\"checkpoint\":{d},\"parent\":{?d},\"taken\":true", .{ p.given, if (p.given == 1) null else p.given - 1 });
+        }
+    }
+
+    fn step(p: *Paper) !void {
+        switch (p.random.uintLessThan(u8, 40)) {
+            // Often the same again: a ring or a stream fills.
+            0...12 => {
+                const kind = kinds[p.random.uintLessThan(usize, kinds.len)];
+                for (0..1 + p.random.uintLessThan(usize, 5)) |_| try p.act(kind);
+            },
+            13...19 => p.readRings(false),
+            20...27 => try p.deliver(p.random.uintLessThan(usize, rec.stream_count), 1 + p.random.uintLessThan(usize, 5), p.random.boolean()),
+            28...35 => try p.checkpoint(),
+            36 => p.writeLate(),
+            37 => try p.hear(),
+            38 => if (!p.calm and p.random.boolean()) try p.countsDie(),
+            // Never between a checkpoint's moment and its line: that one is the live tests'.
+            else => if (!p.calm and p.asked == p.given and p.random.uintLessThan(u8, 3) == 0) {
+                try p.powerOff();
+                try p.start();
+            },
+        }
+    }
+
+    /// Everything on its way comes.
+    fn settle(p: *Paper) !void {
+        while (p.asked > p.given) try p.checkpoint();
+        try p.checkpoint();
+        while (p.asked > p.given) try p.checkpoint();
+        try p.hear();
+        p.writeLate();
+        // As many reads as a place that was never written holds one up, and more.
+        for (0..4 * ring_drain.stall_drains_max) |_| p.readRings(true);
+        for (0..2) |_| for (0..rec.stream_count) |i| try p.deliver(i, 1000, true);
+    }
+
+    /// Whether receipt `r` says that lines of `which` may be missing.
+    fn lacks(p: *const Paper, r: *const receipts.Receipt, which: receipts.tap.Which) bool {
+        const said = r.unsaid.of.get(which);
+        if (said.waits or said.lost) return true;
+        for (r.lines) |*l| {
+            if (!std.mem.eql(u8, l.kind, "gap")) continue;
+            const id = receipts.intField(l.object.get("count").?.object, "id").?;
+            if (p.count_of.items[@intCast(id - 1)] == which) return true;
+        }
+        return false;
+    }
+
+    /// Holds every receipt to what was done:
+    /// - it claims no act of another span: none from after its checkpoint was given, or from before the
+    ///   one before it was asked for, and of files exactly its own;
+    /// - an act from before a checkpoint was asked for is in its receipt or an earlier one, or one that
+    ///   may hold it says that its source lacks lines;
+    /// - what it shows, it shows with all that was done before, or says what it lacks;
+    /// - no act is in two;
+    /// - once everything came and nothing was lost, none lacks anything.
+    fn check(p: *Paper, settled: bool) Broken!void {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const lines = receipts.parseLines(arena, p.text.items) catch return error.TestUnexpectedResult;
+        const all = receipts.causalMarks(arena, lines) catch return error.TestUnexpectedResult;
+        const in = try arena.alloc(u64, p.acts.items.len);
+        @memset(in, 0);
+        // The first receipt that lacks lines of each source, and each receipt that does.
+        var first: std.EnumArray(receipts.tap.Which, u64) = .initFill(std.math.maxInt(u64));
+        var lacking: [cps_max + 2]std.EnumSet(receipts.tap.Which) = @splat(.empty);
+        for (1..p.given + 1) |x| {
+            const r = receipts.receiptAlongOf(arena, "c1", lines, all, null, x, true) catch return error.TestUnexpectedResult;
+            for (r.lines) |*l| {
+                if (receipts.tap.Which.of(l) == null) continue;
+                const field = if (std.mem.eql(u8, l.kind, "file_change")) "ino" else if (l.is_fact or std.mem.eql(u8, l.kind, "program_account")) "id" else "pid";
+                const id: usize = @intCast(receipts.intField(l.object, field) orelse return error.TestUnexpectedResult);
+                const a = &p.acts.items[id];
+                if (a.lo > x - 1 or a.hi < x - 1 or (a.kind == .file and a.disk != x - 1)) return error.WrongClaim;
+                if (in[id] != 0 and in[id] != x) return error.ToldTwice;
+                in[id] = x;
+            }
+            for (std.enums.values(receipts.tap.Which)) |w| if (p.lacks(&r, w)) {
+                lacking[x].insert(w);
+                first.set(w, @min(first.get(w), x));
+            };
+        }
+        for (p.acts.items, in) |*a, told| {
+            if (a.hi < p.given and told == 0) {
+                for (a.lo + 1..a.hi + 2) |y| {
+                    if (lacking[y].contains(whichOf(a.kind))) break;
+                } else return error.SilentMiss;
+            }
+        }
+        // By the latest receipt that shows something, all done before it is shown or said missing.
+        for (in, 0..) |x, id| if (x != 0) for (p.acts.items[0..id], in[0..id]) |*c, told| {
+            if ((told == 0 or told > x) and first.get(whichOf(c.kind)) > x) return error.CauseMissing;
+        };
+        if (settled and !p.lossy) for (1..p.given + 1) |x| if (lacking[x].count() > 0) return error.MissingForNothing;
+    }
+
+    /// One history, and the first law a receipt of it broke.
+    fn run(seed: u64, planted: rec.Planted) !void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const region = try gpa.alignedAlloc(u8, .@"8", region_len);
+        defer gpa.free(region);
+        var p: Paper = .{ .arena = arena.allocator(), .random = prng.random(), .planted = planted, .region = region, .calm = seed % 2 == 0 };
+        defer if (p.link) |l| l.destroy();
+        try p.start();
+        for (0..70) |i| {
+            try p.step();
+            if (i % 14 == 13) try p.check(false);
+        }
+        try p.settle();
+        try p.check(true);
+    }
+};
+
+test "random acts of every kind, a ring that wraps, places never written, no room, links that break and power-offs: no receipt shows an effect without its cause unless it says what it lacks" {
+    for (0..150) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        try Paper.run(seed, .{});
+    }
+    // Each rule left out is caught.
+    inline for (@typeInfo(rec.Planted).@"struct".field_names) |rule| {
+        var planted: rec.Planted = .{};
+        @field(planted, rule) = true;
+        for (0..400) |seed| {
+            Paper.run(seed, planted) catch |err| switch (err) {
+                error.WrongClaim, error.SilentMiss, error.CauseMissing, error.ToldTwice, error.MissingForNothing => break,
+                else => return err,
+            };
+        } else {
+            std.debug.print("{s} was left out, and nothing caught it\n", .{rule});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "a fork's diff from the checkpoint it was made of holds its files whose lines come late, and none of its parent's later ones" {
     var b: Bench = .{ .tmp = undefined };
     try b.start("record-fork-late", diffDriver(&b));
@@ -1252,7 +1736,7 @@ test "a fork's diff from the checkpoint it was made of holds its files whose lin
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const main = try b.startMain();
-    const opts: rec.Options = .{ .retry_ms = 20, .heartbeat_ms = 200, .disk_moments = true };
+    const opts: rec.Options = .{ .retry_ms = 20, .heartbeat_ms = 200, .moments = true };
     const parent = try rec.Link.create(gpa, b.tmp.path(), main, opts);
     defer parent.destroy();
     parent.diskAt(0);

@@ -18,8 +18,9 @@
 //! recorder writes an exact gap for it (`record-under-a-flood`): no line is lost unsaid, and none
 //! already kept is pushed out for a newer one. A quarter of each ring is kept for the lines a
 //! flood of others must not crowd out (`Class.kept`): the boundary's decisions, its model traffic
-//! and the requests it routed to a reading map, the disk tap's gaps, and the kernel's process lifecycle, which the runs are built from. The
-//! boundary, whose decisions they are, has the largest ring.
+//! and the requests it routed to a reading map, the disk tap's gaps, and the kernel's process
+//! lifecycle, which the runs are built from. The boundary, whose decisions they are, and the disk
+//! tap, which may be told of thousands of files at once, have the largest rings.
 //!
 //! The link (`Link`) runs on a thread of its own. It says hello for each source, sends the lines
 //! from the number after the last the recorder holds, forgets what it acknowledges, sends the last
@@ -28,12 +29,19 @@
 //! away is tried again: a count the recorder still holds is taken up where it stopped, and one it
 //! does not hold is opened anew, its lines numbered again from 1.
 //!
-//! A file fact comes to the record by another road than the line of the checkpoint that holds it,
-//! which the engine writes once the helper answered. So the disk tap's lines name the checkpoint
-//! their change came after (`since`), and a line of its own, the mark of a moment
-//! (`moment_control`), goes in before the first line after a checkpoint's moment: a reader puts
-//! each file under the checkpoint that holds it wherever its line is, and knows by the mark that
-//! every line before the moment has come (`Link.diskAt`).
+//! These lines come to the record by another road than the line of the checkpoint that holds what
+//! they say, which the engine writes once the helper answered. So each names the checkpoint that
+//! what it says came after (`since`), and in each source's count a line of its own, the mark of a
+//! moment (`moment_control`), goes in before the first line after a checkpoint's moment: a reader
+//! puts each line under the checkpoint it belongs to wherever it is, and knows by the mark that
+//! every line of that source from before the moment has come. One step makes a moment known to all
+//! the sources, under the link's lock (`Link.diskAt`), so what a program did after another thing
+//! never names an earlier checkpoint than that.
+//!
+//! What the kernel says is read out of its rings later than it was said. So the same step reads
+//! where the rings stand, a report belongs before the moment when its place in its ring does, and
+//! the kernel's mark waits until the rings were read up to there (`Link.ringsRead`), or until
+//! `Options.moment_wait_ms` has passed: a guest that never finishes a report holds up no receipt.
 //!
 //! What the matcher decides of each fact is an opinion, kept apart from the record
 //! (`opinion-stored-apart`): `Opinions` appends it to `{computer}/opinions.jsonl`, outside
@@ -113,9 +121,9 @@ fn streamOf(kind: u8, tag: u8) ?Stream {
 
 /// The version of the helper's sources, which the recorder's mark of each count names.
 pub const source_version: u32 = 1;
-/// The version of a disk tap whose lines name the checkpoint they came after, and whose count
-/// holds the marks of moments (`Options.disk_moments`).
-pub const disk_moments_version: u32 = 2;
+/// The version of the helper's sources whose lines name the checkpoint they came after, and whose
+/// counts hold the marks of moments (`Options.moments`).
+pub const moments_version: u32 = 2;
 /// What the mark of a moment says it is, in the field `control` of a `control` line.
 pub const moment_control = "checkpoint_moment";
 /// A frame's length, its computer and its origin.
@@ -123,10 +131,14 @@ pub const envelope_size = 4 + 8 + 2;
 /// The bytes of an answer after its length: computer, origin, what, and three numbers.
 pub const reply_body_size = 8 + 2 + 1 + 24;
 pub const reply_size = 4 + reply_body_size;
-/// The longest line a source keeps: its kind and fields.
+/// The longest line a source gives: its kind and fields.
 pub const line_max = 16 * 1024;
+/// The most bytes the checkpoint a line came after takes in it (`Link.withSince`).
+const since_max = ",\"since\":18446744073709551615".len;
+/// The longest line a source keeps: no line is too long for want of room to name its checkpoint.
+const kept_line_max = line_max + since_max;
 /// The longest frame the link sends: one line.
-const frame_max = envelope_size + 1 + 8 + 8 + line_max;
+const frame_max = envelope_size + 1 + 8 + 8 + kept_line_max;
 
 /// What the recorder answers a source (`recorder.counts.Reply`).
 pub const Reply = struct {
@@ -257,7 +269,7 @@ pub const Numbered = struct {
     /// Where a line of `kind` and `fields` would go, counted as `byte_hi`; null when it does not
     /// fit.
     fn placeOf(self: *const Numbered, kind: []const u8, fields: []const u8, class: Class) ?u64 {
-        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > line_max or self.len == self.entries.len) return null;
+        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > kept_line_max or self.len == self.entries.len) return null;
         const len = 1 + kind.len + fields.len;
         const cap: u64 = self.bytes.len;
         switch (class) {
@@ -355,7 +367,7 @@ pub const Numbered = struct {
     }
 
     /// Takes in one answer of the recorder for this source, from a process of id `process`.
-    fn answer(self: *Numbered, r: Reply, process: u64) void {
+    pub fn answer(self: *Numbered, r: Reply, process: u64) void {
         switch (r.what) {
             .welcome => |w| {
                 // A welcome for another process never gives this one its count.
@@ -450,19 +462,88 @@ const Out = struct {
 
 pub const Options = struct {
     /// The bytes and lines each source keeps until the recorder holds them; the boundary's
-    /// decisions have room of their own, four times as large.
+    /// decisions have room of their own, four times as large, and so has the disk tap: one write of
+    /// the guest's may hold the changes of thousands of files, told with no time to send any.
     bytes_max: usize = 1 << 20,
     entries_max: usize = 4096,
     boundary_scale: usize = 4,
+    disk_scale: usize = 4,
     /// How long a source with nothing new waits before it says its last number again.
     heartbeat_ms: u32 = 10_000,
     /// How long the link waits before it tries the recorder again.
     retry_ms: u32 = 500,
     /// How long a stop waits for the recorder to take the last lines and end each count.
     end_wait_ms: u32 = 3_000,
-    /// The disk tap is told where the disk is (`Link.diskAt`), and its count says so.
-    disk_moments: bool = false,
+    /// The link is told where the disk is (`Link.diskAt`), and each count says so.
+    moments: bool = false,
+    /// How long after a moment the kernel's mark waits for the reports from before it.
+    moment_wait_ms: u32 = 2_000,
+    planted: Planted = .{},
 };
+
+/// The rules of the moments, each left out where true, for a test to show that its checks catch it.
+/// Never set in the helper.
+pub const Planted = struct {
+    /// A report names the checkpoint that was newest when it was read.
+    report_named_when_read: bool = false,
+    /// The kernel's rings are looked at when they are next read, not in the step of the moment.
+    rings_looked_at_late: bool = false,
+    /// The kernel's mark waits for no report.
+    mark_waits_for_none: bool = false,
+    /// What the kernel dropped before a moment is said only by its next report.
+    drops_after_the_mark: bool = false,
+    /// A mark behind a line from after its moment does not say so.
+    late_unsaid: bool = false,
+    /// A mark still to come is put in though something from after a later moment came before it.
+    marks_each_put_in: bool = false,
+    /// A moment is over once its mark is in, though reports from before it are still to be read.
+    forced_mark_ends_moment: bool = false,
+};
+
+/// A checkpoint's moment, as the kernel's stream keeps it until its reports are read.
+const Moment = struct {
+    /// The checkpoint.
+    id: u64,
+    /// By ring, the place of the first report after it, and how many the kernel had dropped since the
+    /// last one before it.
+    at: [ring_drain.rings]u32 = @splat(0),
+    drops: [ring_drain.rings]u32 = @splat(0),
+    told_ns: u64 = 0,
+    /// `at` was held against what a ring holds.
+    checked: bool = false,
+    /// `at` is still to be read (`Planted.rings_looked_at_late`).
+    unread: bool = false,
+    /// Every report from before it was read, or none will be.
+    passed: bool = false,
+    /// A line from after it took a number before its mark.
+    late: bool = false,
+    /// Its mark waits for no report, and goes in once there is room; and it is in, itself or as a
+    /// later one.
+    due: bool = false,
+    in: bool = false,
+
+    /// The mark of `m` stands for that of `earlier`, not in yet: a gap ends at the first mark after
+    /// it, so none may come between what `m` is late for and the mark of `m`.
+    fn standsFor(m: *Moment, earlier: *Moment) void {
+        earlier.in = true;
+        m.late = true;
+        m.told_ns = @min(m.told_ns, earlier.told_ns);
+    }
+
+    /// Whether the place `seq` of ring `ring` comes after it.
+    fn before(m: *const Moment, ring: usize, seq: u64) bool {
+        return reached(m.at[ring], seq);
+    }
+
+    /// Whether `seq`, a place counted past 32 bits, is `at` or past it. A ring holds 2^31 records at
+    /// most, so two places of one that are both of now are never further apart.
+    fn reached(at: u32, seq: u64) bool {
+        return @as(u32, @truncate(seq)) -% at < 1 << 31;
+    }
+};
+
+/// The most moments the kernel's stream keeps at once.
+const moments_max = 16;
 
 /// Callback invoked when the boundary recorded a connection fact (`host_reached`), so the helper
 /// feeds `Matcher.connection(...)` (`B15`): once the record's lock is let go, with the fact to be
@@ -507,13 +588,31 @@ pub const Link = struct {
     conns_at: usize = 0,
     /// Those that found no memory to wait in: the matcher never hears them.
     conns_lost: u64 = 0,
-    /// The newest checkpoint the disk's changes now come after, 0 for none; null until told.
+    /// The newest checkpoint what happens now comes after, 0 for none; null until told.
     disk_at: ?u64 = null,
-    /// Whether the disk tap's lines hold the mark of `disk_at`: `late` when it found no room, so
-    /// that lines after the moment may have been dropped before it.
-    disk_mark: enum { kept, owed, late } = .kept,
+    /// Whether each source's lines hold the mark of `disk_at`: `late` when it found no room, so that
+    /// lines after the moment may have been dropped before it. The kernel's are in `moments`.
+    marks: [stream_count]enum { in, owed, late } = @splat(.in),
     /// Nothing reads the disk's changes: said after each mark, so in the span of each checkpoint.
     disk_unread: bool = false,
+    /// The kernel's report rings, while something reads them; and whether the guest's kernel laid
+    /// them out.
+    rings: ?ring_drain.Region = null,
+    rings_laid_out: bool = false,
+    /// How far they were read last.
+    rings_read: ?RingsRead = null,
+    /// The moments whose reports are not all read, or whose mark is not in, oldest first; and the
+    /// checkpoint a report from before all of them came after, while that is known.
+    moments: [moments_max]Moment = undefined,
+    moments_len: usize = 0,
+    kernel_base: ?u64 = null,
+    kernel_base_known: bool = true,
+    /// By ring, how many lost reports were said before a mark: the next record says them again.
+    kernel_told: [ring_drain.rings]u64 = @splat(0),
+    /// The place of the line the last record of the rings took, 0 for none.
+    kernel_line: u64 = 0,
+    /// The last awake time read under the lock.
+    moment_ns: u64 = 0,
     // For the helper's own counters and the tests.
     connects: u64 = 0,
     replies: u64 = 0,
@@ -542,7 +641,8 @@ pub const Link = struct {
         for (&l.streams, 0..) |*s, i| {
             const scale: usize = switch (streamAt(i)) {
                 .boundary => opts.boundary_scale,
-                .disk_tap, .kernel_ring, .program_account => 1,
+                .disk_tap => opts.disk_scale,
+                .kernel_ring, .program_account => 1,
             };
             s.* = try Numbered.init(gpa, scale * opts.bytes_max, scale * opts.entries_max);
             made += 1;
@@ -551,7 +651,7 @@ pub const Link = struct {
         errdefer gpa.free(l.out.buf);
         l.scratch = try gpa.alloc(u8, 8 * line_max);
         errdefer gpa.free(l.scratch);
-        l.fields_buf = try gpa.alloc(u8, line_max);
+        l.fields_buf = try gpa.alloc(u8, kept_line_max);
         errdefer gpa.free(l.fields_buf);
         l.wake = sys.Wake.init() catch return error.NoWake;
         return l;
@@ -589,11 +689,13 @@ pub const Link = struct {
         if (!l.wake_armed.swap(true, .acq_rel)) l.wake.signal();
     }
 
-    /// One line of source `s`, whatever the recorder's state: kept, or dropped with its number.
+    /// One line of source `s`, as it is, whatever the recorder's state: kept, or dropped with its
+    /// number.
     pub fn put(l: *Link, s: Stream, kind: []const u8, fields: []const u8) void {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
+            l.mark(s);
             l.streams[indexOf(s)].put(kind, fields);
         }
         l.notify();
@@ -605,6 +707,7 @@ pub const Link = struct {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
+            l.mark(s);
             l.streams[indexOf(s)].skip(k);
         }
         l.notify();
@@ -667,57 +770,284 @@ pub const Link = struct {
 
     fn boundaryLocked(l: *Link, text: []const u8, conn_out: *?ConnEvent) bool {
         var kind_buf: [64]u8 = undefined;
-        const m = boundaryLine(l.scratch, l.fields_buf, &kind_buf, text) orelse {
+        const m = boundaryLine(l.scratch, l.lineBuf(), &kind_buf, text) orelse {
+            l.mark(.boundary);
             l.streams[indexOf(.boundary)].skip(1);
             return true;
         };
+        // The mark first: it takes a place of its own.
+        const fields = l.withSince(m.fields, l.disk_at);
         if (m.is_report) {
-            l.streams[indexOf(.program_account)].putAs(m.kind, m.fields, .ordinary);
+            l.mark(.program_account);
+            l.streams[indexOf(.program_account)].putAs(m.kind, fields, .ordinary);
         } else {
+            l.mark(.boundary);
             const line_n = l.streams[indexOf(.boundary)].nextPlace();
-            l.streams[indexOf(.boundary)].putAs(m.kind, m.fields, m.class);
+            l.streams[indexOf(.boundary)].putAs(m.kind, fields, m.class);
             if (m.connection) |conn| conn_out.* = .{ .conn = conn, .line_n = l.streams[indexOf(.boundary)].keptAt(line_n) };
         }
         return true;
     }
 
-    /// The disk's changes from now on come after checkpoint `since`, the newest the store holds.
-    /// Told with each change, under the store's lock, which a moment takes too, and at each
-    /// moment: whichever comes first puts the mark in, before every line of a change after it.
+    /// What happens from now on comes after checkpoint `since`, the newest the store holds. Told with
+    /// each change of the disk, under the store's lock, which a moment takes too, and at each
+    /// moment: whichever comes first puts the marks in, before every line of what comes after it, and
+    /// sees where the kernel's rings stand.
     pub fn diskAt(l: *Link, since: u64) void {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
             if (l.disk_at) |at| if (since <= at) return;
             l.disk_at = since;
-            l.disk_mark = .owed;
-            l.markDisk();
+            for ([_]Stream{ .boundary, .disk_tap, .program_account }) |s| {
+                l.marks[indexOf(s)] = .owed;
+                l.mark(s);
+            }
+            l.kernelMoment(since);
         }
         l.notify();
     }
 
-    /// Puts the mark of `disk_at` among the disk tap's lines, once there is room: under the lock.
-    /// A mark with no room takes no number, for no fact is missing by it.
-    fn markDisk(l: *Link) void {
-        const late = switch (l.disk_mark) {
-            .kept => return,
+    /// Puts the marks source `s` owes among its lines, once there is room: under the lock, and before
+    /// every line of it. A mark with no room takes no number, for nothing is missing by it.
+    pub fn mark(l: *Link, s: Stream) void {
+        switch (s) {
+            .kernel_ring => return l.kernelMarks(),
+            .boundary, .disk_tap, .program_account => {},
+        }
+        const state = &l.marks[indexOf(s)];
+        const late = switch (state.*) {
+            .in => return,
             .owed => false,
             .late => true,
         };
         const since = l.disk_at orelse return;
-        var buf: [96]u8 = undefined;
-        const fields = std.fmt.bufPrint(&buf, "{{\"control\":\"" ++ moment_control ++ "\",\"since\":{d}{s}}}", .{ since, if (late) ",\"late\":true" else "" }) catch |err| switch (err) {
-            // A number of 64 bits fits: with none that did, the mark would stay owed.
-            error.NoSpaceLeft => return,
-        };
-        const s = &l.streams[indexOf(.disk_tap)];
-        if (s.placeOf("control", fields, .kept) == null) {
-            l.disk_mark = .late;
+        if (!l.putMark(s, since, late)) {
+            state.* = .late;
             return;
         }
-        s.putAs("control", fields, .kept);
-        l.disk_mark = .kept;
-        if (l.disk_unread) l.ownGap(@tagName(observer.GapReason.journal));
+        state.* = .in;
+        switch (s) {
+            .disk_tap => if (l.disk_unread) l.ownGap(@tagName(observer.GapReason.journal)),
+            .boundary, .kernel_ring, .program_account => {},
+        }
+    }
+
+    /// The mark of checkpoint `since` among the lines of source `s`; false with no room for it.
+    fn putMark(l: *Link, s: Stream, since: u64, late: bool) bool {
+        var buf: [96]u8 = undefined;
+        const says = late and !l.opts.planted.late_unsaid;
+        const fields = std.fmt.bufPrint(&buf, "{{\"control\":\"" ++ moment_control ++ "\",\"since\":{d}{s}}}", .{ since, if (says) ",\"late\":true" else "" }) catch |err| switch (err) {
+            // A number of 64 bits fits: with none that did, the mark would stay owed.
+            error.NoSpaceLeft => return false,
+        };
+        const stream = &l.streams[indexOf(s)];
+        if (stream.placeOf("control", fields, .kept) == null) return false;
+        stream.putAs("control", fields, .kept);
+        return true;
+    }
+
+    // --- The moments of the kernel's reports.
+
+    /// The rings `region` hold what the guest's kernel reports from now on, and something reads them
+    /// (`ringsRead`); null once nothing does. `region` stays until then.
+    pub fn readsRings(l: *Link, region: ?ring_drain.Region) void {
+        {
+            l.mutex.lock();
+            defer l.mutex.unlock();
+            if (region == null) l.sayUnread();
+            l.rings = region;
+            l.rings_laid_out = false;
+            l.rings_read = null;
+            if (region == null) {
+                // What was not read of them never will be.
+                for (0..l.moments_len) |i| {
+                    l.moments[i].passed = true;
+                    if (!l.moments[i].in and !l.moments[i].due) l.markDue(i, true, null);
+                }
+                l.kernelMarks();
+            }
+        }
+        l.notify();
+    }
+
+    /// Nothing reads the rings again: a gap for what lies in them unread, for what was passed over
+    /// since the last record handed on, and for what the kernel dropped since its last report, which
+    /// only a next one would have said. A place unread may be a piece of a report: the gap may be wider
+    /// than what was lost, never narrower. Under the lock.
+    fn sayUnread(l: *Link) void {
+        const region = l.rings orelse return;
+        const read = l.rings_read orelse return;
+        for ([_]ring_drain.Ring{ .proc, .file }) |ring| {
+            const i = @backingInt(ring);
+            const head = ring_drain.headWord(region, ring);
+            const ahead: u32 = @as(u32, @truncate(head)) -% @as(u32, @truncate(read.cursor[i]));
+            // Further on than the ring holds, it is the guest's own making.
+            const theirs = if (ahead <= read.nslots[i]) ahead + ((head >> 32) & ring_drain.drops_max) else 0;
+            l.streams[indexOf(.kernel_ring)].skip((read.unsaid[i] + theirs) -| l.kernel_told[i]);
+            l.kernel_told[i] = 0;
+        }
+    }
+
+    /// The moment of checkpoint `since`, for the kernel's stream: under the lock.
+    fn kernelMoment(l: *Link, since: u64) void {
+        if (l.moments_len == moments_max) {
+            // The oldest is over, and which reports came before it is no longer known.
+            if (!l.moments[0].in and !l.moments[0].due) l.markDue(0, true, null);
+            if (!l.moments[0].in) l.moments[1].standsFor(&l.moments[0]);
+            l.dropMoment();
+        }
+        const m = &l.moments[l.moments_len];
+        m.* = .{ .id = since, .told_ns = l.momentNow() };
+        l.moments_len += 1;
+        const region = l.rings orelse {
+            m.passed = true;
+            return l.markFree();
+        };
+        // Seen once, for good: the guest may write there what it likes later.
+        if (!l.rings_laid_out) l.rings_laid_out = ring_drain.laidOut(region);
+        if (!l.rings_laid_out) {
+            // Nothing was reported yet.
+            m.passed = true;
+            return l.markFree();
+        }
+        if (l.opts.planted.rings_looked_at_late) m.unread = true else lookAtRings(m, region);
+        if (l.opts.planted.mark_waits_for_none) l.markFree();
+    }
+
+    /// The newest moment waits for no report.
+    fn markFree(l: *Link) void {
+        l.markDue(l.moments_len - 1, false, null);
+        l.kernelMarks();
+    }
+
+    /// Where the rings stand, for `m`. The file ring's first: a process is reported before what it
+    /// does, so none of its acts is then before `m` with the process after it.
+    fn lookAtRings(m: *Moment, region: ring_drain.Region) void {
+        for ([_]ring_drain.Ring{ .file, .proc }) |ring| {
+            const head = ring_drain.headWord(region, ring);
+            const i = @backingInt(ring);
+            m.at[i] = @truncate(head);
+            m.drops[i] = @intCast((head >> 32) & ring_drain.drops_max);
+        }
+        m.unread = false;
+    }
+
+    /// The awake time, or the last one read when the clock cannot be read: under the lock.
+    fn momentNow(l: *Link) u64 {
+        if (sys.tryAwakeNs()) |t| {
+            l.moment_ns = @max(l.moment_ns, t);
+        } else |err| switch (err) {
+            error.ClockFailed => {},
+        }
+        return l.moment_ns;
+    }
+
+    /// How far the rings are read: by ring, the next place to read, the losses before it that no
+    /// record handed on said, and the records the ring holds.
+    pub const RingsRead = struct {
+        cursor: [ring_drain.rings]u64,
+        unsaid: [ring_drain.rings]u64,
+        nslots: [ring_drain.rings]u64,
+
+        pub fn of(reader: *const ring_drain.Reader) RingsRead {
+            return .{ .cursor = reader.cursor, .unsaid = .{ reader.unsaid(0), reader.unsaid(1) }, .nslots = reader.layout.nslots };
+        }
+    };
+
+    /// The rings were read, up to `read`, or could not be: puts in the mark of each moment whose
+    /// reports were all read. Called each time the rings are looked at, also when nothing was there.
+    pub fn ringsRead(l: *Link, read: ?RingsRead) void {
+        {
+            l.mutex.lock();
+            defer l.mutex.unlock();
+            if (read) |r| l.rings_read = r;
+            if (l.moments_len == 0) return;
+            const now_ns = l.momentNow();
+            for (l.moments[0..l.moments_len]) |*m| {
+                if (m.unread) if (l.rings) |region| lookAtRings(m, region);
+                if (read) |*r| pass(m, r);
+            }
+            for (l.moments[0..l.moments_len], 0..) |*m, i| {
+                if (m.in or m.due) continue;
+                const waited = now_ns -| m.told_ns >= @as(u64, l.opts.moment_wait_ms) * std.time.ns_per_ms;
+                if (!m.passed and !waited) break;
+                l.markDue(i, !m.passed, if (read) |*r| r else null);
+            }
+            l.kernelMarks();
+        }
+        l.notify();
+    }
+
+    /// Whether the rings are read past `m`. A head further on than its ring holds is the guest's own
+    /// making, and nothing of it is waited for: a real one is within the ring's size of the reader's
+    /// place at the moment, which has only moved on since.
+    fn pass(m: *Moment, r: *const RingsRead) void {
+        var all = true;
+        for (&m.at, &m.drops, r.cursor, r.nslots) |*at, *drops, cursor, nslots| {
+            const ahead = at.* -% @as(u32, @truncate(cursor));
+            if (!m.checked and ahead < 1 << 31 and ahead > nslots) {
+                at.* = @truncate(cursor);
+                drops.* = 0;
+            }
+            all = all and Moment.reached(at.*, cursor);
+        }
+        m.checked = true;
+        m.passed = m.passed or all;
+    }
+
+    /// Says what was lost before `m`, whose reports are read, and no record said yet: a gap before
+    /// its mark. Under the lock.
+    fn sayDrops(l: *Link, m: *Moment, r: *const RingsRead) void {
+        if (l.opts.planted.drops_after_the_mark) return;
+        for (m.at, m.drops, r.cursor, r.unsaid, &l.kernel_told) |at, drops, cursor, unsaid, *told| {
+            // The kernel's drops at the moment are of its next record, unless one was read since.
+            const none_since = @as(u32, @truncate(cursor)) == at;
+            const gone = unsaid + if (none_since) drops else 0;
+            if (gone <= told.*) continue;
+            // Of the slots passed over, some may be past the moment.
+            if (!none_since) m.late = true;
+            l.streams[indexOf(.kernel_ring)].skip(gone - told.*);
+            told.* = gone;
+        }
+    }
+
+    /// The mark of moment `i` waits no longer: what is known lost before it is said, or, `forced`,
+    /// that reports from before it did not come, and it goes in once there is room. A mark before it
+    /// that has none has nothing left to end. Under the lock.
+    fn markDue(l: *Link, i: usize, forced: bool, read: ?*const RingsRead) void {
+        const m = &l.moments[i];
+        if (i > 0 and !l.moments[i - 1].in and !l.opts.planted.marks_each_put_in) m.standsFor(&l.moments[i - 1]);
+        if (forced) {
+            l.streams[indexOf(.kernel_ring)].skip(1);
+            m.late = true;
+        } else if (read) |r| l.sayDrops(m, r);
+        m.due = true;
+        l.putOwed(m);
+    }
+
+    fn putOwed(l: *Link, m: *Moment) void {
+        if (l.putMark(.kernel_ring, m.id, m.late)) m.in = true else m.late = true;
+    }
+
+    /// Puts in the mark there was no room for, and lets go of the moments that are over: under the
+    /// lock.
+    fn kernelMarks(l: *Link) void {
+        for (l.moments[0..l.moments_len]) |*m| if (m.due and !m.in) l.putOwed(m);
+        while (l.moments_len > 0) {
+            const m = &l.moments[0];
+            const over = m.passed or l.opts.planted.forced_mark_ends_moment or l.opts.planted.mark_waits_for_none;
+            if (!m.in or !over) break;
+            l.dropMoment();
+        }
+    }
+
+    /// Lets go of the oldest moment.
+    fn dropMoment(l: *Link) void {
+        l.kernel_base = l.moments[0].id;
+        l.kernel_base_known = l.moments[0].passed or l.opts.planted.forced_mark_ends_moment;
+        l.moments_len -= 1;
+        std.mem.copyForwards(Moment, l.moments[0..l.moments_len], l.moments[1..][0..l.moments_len]);
     }
 
     /// No observer reads this disk, which the disk tap said once: from now on a gap says it again
@@ -732,14 +1062,21 @@ pub const Link = struct {
     fn ownGap(l: *Link, comptime reason: []const u8) void {
         const fields = "{\"reason\":\"" ++ reason ++ "\",\"block\":0,\"commit\":0,\"ino\":0}";
         @memcpy(l.fields_buf[0..fields.len], fields);
-        l.streams[indexOf(.disk_tap)].putAs("disk_gap", l.withSince(l.fields_buf[0..fields.len]) orelse fields, .kept);
+        l.streams[indexOf(.disk_tap)].putAs("disk_gap", l.withSince(l.fields_buf[0..fields.len], l.disk_at), .kept);
     }
 
-    /// `fields`, an object at the start of `fields_buf`, with the checkpoint its change came after.
-    fn withSince(l: *Link, fields: []const u8) ?[]const u8 {
-        const since = l.disk_at orelse return fields;
-        const more = std.fmt.bufPrint(l.fields_buf[fields.len - 1 ..], ",\"since\":{d}}}", .{since}) catch |err| switch (err) {
-            error.NoSpaceLeft => return null,
+    /// Where a line's fields are made: `withSince` has room after them.
+    fn lineBuf(l: *Link) []u8 {
+        return l.fields_buf[0 .. l.fields_buf.len - since_max];
+    }
+
+    /// `fields`, an object at the start of `lineBuf`, with the checkpoint `since` that what it says
+    /// came after, last.
+    fn withSince(l: *Link, fields: []const u8, since: ?u64) []const u8 {
+        const id = since orelse return fields;
+        const more = std.fmt.bufPrint(l.fields_buf[fields.len - 1 ..], ",\"since\":{d}}}", .{id}) catch |err| switch (err) {
+            // `kept_line_max` holds any: a line that named none would be put by its number.
+            error.NoSpaceLeft => return fields,
         };
         return l.fields_buf[0 .. fields.len - 1 + more.len];
     }
@@ -764,31 +1101,25 @@ pub const Link = struct {
             defer l.mutex.unlock();
             const s = &l.streams[indexOf(.disk_tap)];
             // The mark first: it takes a place of its own.
-            l.markDisk();
+            l.mark(.disk_tap);
             const n = s.nextPlace();
             switch (ev) {
                 .fact => |f| {
-                    const fields = fileChange(l.fields_buf, f.commit, &f.fact, f.checksum_unchecked, obs) orelse {
+                    const fields = fileChange(l.lineBuf(), f.commit, &f.fact, f.checksum_unchecked, obs) orelse {
                         s.skip(1);
                         break :blk 0;
                     };
-                    s.put("file_change", l.withSince(fields) orelse {
-                        s.skip(1);
-                        break :blk 0;
-                    });
+                    s.put("file_change", l.withSince(fields, l.disk_at));
                 },
                 .gap => |g| switch (g.reason) {
                     // Numbers taken with no line: the recorder writes a gap of as many.
                     .left_out => s.skip(g.events),
                     else => {
-                        const fields = diskGap(l.fields_buf, g) orelse {
+                        const fields = diskGap(l.lineBuf(), g) orelse {
                             s.skip(1);
                             break :blk 0;
                         };
-                        s.putAs("disk_gap", l.withSince(fields) orelse {
-                            s.skip(1);
-                            break :blk 0;
-                        }, .kept);
+                        s.putAs("disk_gap", l.withSince(fields, l.disk_at), .kept);
                     },
                 },
                 // A commit applied changes no line of its own.
@@ -806,7 +1137,7 @@ pub const Link = struct {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
-            l.markDisk();
+            l.mark(.disk_tap);
             l.ownGap("paused_by_fault");
         }
         l.notify();
@@ -817,44 +1148,65 @@ pub const Link = struct {
         return .{ .ctx = l, .record = onKernelRecord };
     }
 
-    /// Where the lines of the kernel's reports stand.
+    /// Where the line of each record of the rings is.
     pub fn kernelLines(l: *Link) ring_matcher.LinesAt {
-        return .{ .ctx = l, .last = lastKernelPlace };
+        return .{ .ctx = l, .line = lastKernelLine };
     }
 
-    fn lastKernelPlace(ctx: *anyopaque) ring_matcher.LinesAt.Last {
+    fn lastKernelLine(ctx: *anyopaque) u64 {
         const l: *Link = @ptrCast(@alignCast(ctx));
         l.mutex.lock();
         defer l.mutex.unlock();
-        const s = &l.streams[indexOf(.kernel_ring)];
-        const place = s.nextPlace() - 1;
-        return .{ .place = place, .kept = s.keptAt(place) };
+        return l.kernel_line;
     }
 
     fn onKernelRecord(ctx: *anyopaque, r: *const ring_drain.Record) void {
         const l: *Link = @ptrCast(@alignCast(ctx));
-        line: {
+        {
             l.mutex.lock();
             defer l.mutex.unlock();
-            const s = &l.streams[indexOf(.kernel_ring)];
-            // The records the kernel dropped, or the reader passed over, just before this one.
-            s.skip(@as(u64, r.gap_before) + @intFromBool(r.gap_more) + r.passed_over_before);
-            // A record reserved before a restore or a fork belongs to the count before it.
-            if (r.stale) return;
-            if (kernelKind(r) == null) return;
-            const m = kernelLine(l.fields_buf, r) orelse {
-                // Its fields do not fit a line: the record says one is missing.
-                s.skip(1);
-                break :line;
-            };
-            // A process's life keeps room a flood of file and network reports cannot take.
-            const class: Numbered.Class = switch (r.ring) {
-                .proc => .kept,
-                .file => .ordinary,
-            };
-            s.putAs(m.kind, m.fields, class);
+            l.kernelRecord(r);
         }
         l.notify();
+    }
+
+    fn kernelRecord(l: *Link, r: *const ring_drain.Record) void {
+        const s = &l.streams[indexOf(.kernel_ring)];
+        const ring: usize = @backingInt(r.ring);
+        l.kernel_line = 0;
+        l.mark(.kernel_ring);
+        // The newest checkpoint whose moment is before its place in its ring, whenever it is read.
+        var since = l.kernel_base;
+        var known = l.kernel_base_known;
+        for (l.moments[0..l.moments_len], 0..) |*m, i| {
+            if (m.unread) if (l.rings) |region| lookAtRings(m, region);
+            if (!m.passed and !m.before(ring, r.seq)) break;
+            since = m.id;
+            known = true;
+            if (m.in) continue;
+            m.late = true;
+            if (i > 0 and !l.moments[i - 1].in and !l.opts.planted.marks_each_put_in) m.standsFor(&l.moments[i - 1]);
+        }
+        if (l.opts.planted.report_named_when_read) since = l.disk_at;
+        // The records the kernel dropped, or the reader passed over, just before this one, less those
+        // a mark's gap said.
+        const told = l.kernel_told[ring];
+        l.kernel_told[ring] = 0;
+        s.skip((@as(u64, r.gap_before) + @intFromBool(r.gap_more) + r.passed_over_before) -| told);
+        // A record reserved before a restore or a fork belongs to the count before it.
+        if (r.stale or kernelKind(r) == null) return;
+        // No line says something of a wrong checkpoint: the record says one is missing.
+        if (!known) return s.skip(1);
+        // Its fields may not fit a line: the same.
+        const m = kernelLine(l.lineBuf(), r) orelse return s.skip(1);
+        // A process's life keeps room a flood of file and network reports cannot take.
+        const class: Numbered.Class = switch (r.ring) {
+            .proc => .kept,
+            .file => .ordinary,
+        };
+        const place = s.nextPlace();
+        s.putAs(m.kind, l.withSince(m.fields, since), class);
+        l.kernel_line = s.keptAt(place);
     }
 
     // --- The link's thread.
@@ -984,20 +1336,14 @@ pub const Link = struct {
         }
     }
 
-    fn versionOf(l: *const Link, which: Stream) u32 {
-        return switch (which) {
-            .disk_tap => if (l.opts.disk_moments) disk_moments_version else source_version,
-            .boundary, .kernel_ring, .program_account => source_version,
-        };
+    fn version(l: *const Link) u32 {
+        return if (l.opts.moments) moments_version else source_version;
     }
 
     fn fill(l: *Link, s: *Numbered, which: Stream, t: u64, ending: bool) void {
         if (s.ended) return;
-        switch (which) {
-            // A mark that found no room goes in once the recorder took lines.
-            .disk_tap => l.markDisk(),
-            .boundary, .kernel_ring, .program_account => {},
-        }
+        // A mark that found no room goes in once the recorder took lines.
+        l.mark(which);
         // A source that never had a count and has no line has nothing to end.
         if (ending and s.count == null and s.next_n == 1) return;
         if (s.hello_owed) {
@@ -1005,7 +1351,7 @@ pub const Link = struct {
             l.out.envelope(l.computer, which, 21);
             l.out.int(u8, 1);
             l.out.int(u64, l.process);
-            l.out.int(u32, l.versionOf(which));
+            l.out.int(u32, l.version());
             l.out.int(u64, s.count orelse 0);
             s.hello_owed = false;
             s.last_frame_ns = t;
@@ -1150,9 +1496,10 @@ fn boundaryClass(kind: []const u8, o: *const std.json.ObjectMap) Numbered.Class 
     return .ordinary;
 }
 
-/// The fields every line of the record carries, which a source's line never names, and the
-/// boundary's own time and computer, which the record's line carries in its own way.
-const dropped_fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind", "count", "t" };
+/// The fields every line of the record carries, which a source's line never names, the boundary's
+/// own time and computer, which the record's line carries in its own way, and the checkpoint each
+/// line came after, which the link alone says.
+const dropped_fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind", "count", "t", "since" };
 
 fn droppedField(name: []const u8) bool {
     for (dropped_fields) |d| if (std.mem.eql(u8, d, name)) return true;
@@ -2250,7 +2597,7 @@ test "a kernel record that makes no line it should is a gap, never a line lost u
     var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 11, .dev = 0, .aux32 = 0, .aux = 0, .text = "sh", .text_whole = true, .passed_over_before = 0 };
     // No room for the fields.
     const room = link.fields_buf;
-    link.fields_buf = room[0..16];
+    link.fields_buf = room[0 .. 16 + since_max];
     tap.record(tap.ctx, &r);
     link.fields_buf = room;
     var k = link.snapshot(.kernel_ring);
@@ -2273,7 +2620,7 @@ test "a file fact names its path, or its inode, and a gap its reason" {
 }
 
 test "the mark of a moment goes in before the first line after it, once; with no room it takes no number, and comes late" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 8, .disk_moments = true });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 8, .disk_scale = 1, .moments = true });
     defer link.destroy();
     const s = &link.streams[indexOf(.disk_tap)];
     const fact: observer.Event = .{ .fact = .{ .commit = 9, .fact = .{ .op = .write, .file = .{ .dev = 1, .ino = 40, .gen = 2 }, .size = 1 }, .checksum_unchecked = false } };
@@ -2303,6 +2650,251 @@ test "the mark of a moment goes in before the first line after it, once; with no
     try testing.expectEqual(s.at(s.len - 1).n, link.diskLine(place).?.n);
     try testing.expectEqualStrings("\x07control{\"control\":\"checkpoint_moment\",\"since\":4,\"late\":true}", s.body(s.at(s.len - 2)));
     try testing.expect(std.mem.endsWith(u8, s.body(s.at(s.len - 1)), ",\"since\":4}"));
+}
+
+/// The report rings of a guest, one of `nslots` places each, which a test writes.
+const TestRings = struct {
+    region: []align(8) u8,
+    next: [2]u32 = .{ 0, 0 },
+
+    const nslots = 8;
+
+    fn make() !TestRings {
+        const region = try testing.allocator.alignedAlloc(u8, .@"8", ring_drain.data_off_min + 2 * nslots * ring_drain.rec_size);
+        @memset(region, 0);
+        const put = std.mem.writeInt;
+        put(u32, region[8..12], ring_drain.version, .little);
+        put(u32, region[12..16], ring_drain.rec_size, .little);
+        put(u32, region[16..20], ring_drain.rings, .little);
+        put(u64, region[56..64], ring_drain.data_off_min, .little);
+        put(u64, region[64..72], ring_drain.data_off_min + nslots * ring_drain.rec_size, .little);
+        put(u64, region[72..80], nslots, .little);
+        put(u64, region[80..88], nslots, .little);
+        put(u64, region[0..8], ring_drain.magic, .little);
+        return .{ .region = region };
+    }
+
+    fn head(t: *TestRings, ring: usize, value: u64) void {
+        std.mem.writeInt(u64, t.region[ring_drain.ring_ctl_off + ring * ring_drain.ring_ctl_size + ring_drain.head_off ..][0..8], value, .little);
+    }
+
+    /// Reserves the next place of `ring`; the program `pid` started, once written there.
+    fn reserve(t: *TestRings, ring: usize) u32 {
+        const seq = t.next[ring];
+        t.next[ring] = seq + 1;
+        t.head(ring, t.next[ring]);
+        return seq;
+    }
+
+    fn write(t: *TestRings, ring: usize, seq: u32, pid: u32) void {
+        const slot = t.region[ring_drain.data_off_min + (ring * nslots + seq % nslots) * ring_drain.rec_size ..][0..ring_drain.rec_size];
+        @memset(slot, 0);
+        const kind: ring_drain.Kind = if (ring == 0) .exit else .connect;
+        std.mem.writeInt(u16, slot[8..10], @backingInt(kind), .little);
+        std.mem.writeInt(u32, slot[24..28], pid, .little);
+        std.mem.writeInt(u64, slot[0..8], @as(u64, seq) + 1, .little);
+    }
+
+    /// Reads them as the helper's loop does.
+    fn read(t: *TestRings, reader: *ring_drain.Reader, link: *Link) void {
+        for ([_]ring_drain.Ring{ .proc, .file }) |ring| _ = reader.drain(t.region, ring, 64, link.kernelTap());
+        link.ringsRead(.of(reader));
+    }
+};
+
+/// The kernel's lines `link` holds: `m` and the checkpoint of a mark, `late` after it, or the pid of
+/// a report and the checkpoint it names; and for each gap, how many numbers it takes.
+fn kernelSays(link: *Link, out: *std.ArrayList(u8)) ![]const u8 {
+    out.clearRetainingCapacity();
+    const s = &link.streams[indexOf(.kernel_ring)];
+    var n: u64 = 1;
+    for (0..s.len) |i| {
+        const e = s.at(i);
+        if (e.n > n) try out.print(testing.allocator, "gap {d}, ", .{e.n - n});
+        n = e.n + 1;
+        const body = s.body(e);
+        const fields = body[1 + @as(usize, body[0]) ..];
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, fields, .{});
+        defer parsed.deinit();
+        const o = parsed.value.object;
+        const since = if (o.get("since")) |v| v.integer else -1;
+        if (o.get("control") != null) {
+            try out.print(testing.allocator, "m{d}{s}, ", .{ since, if (o.get("late") != null) " late" else "" });
+        } else try out.print(testing.allocator, "{d}@{d}, ", .{ if (o.get("pid")) |v| v.integer else -1, since });
+    }
+    if (s.next_n > n) try out.print(testing.allocator, "gap {d}, ", .{s.next_n - n});
+    return out.items;
+}
+
+test "a report names the checkpoint before its place in its ring, whenever it is read, and the kernel's mark waits for it" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true });
+    defer link.destroy();
+    var t = try TestRings.make();
+    defer testing.allocator.free(t.region);
+    link.diskAt(0);
+    link.readsRings(t.region);
+    defer link.readsRings(null);
+    var reader = try ring_drain.Reader.init(t.region);
+    try testing.expectEqualStrings("m0, ", try kernelSays(link, &out));
+    // One program of before the moment and one of after it, neither read.
+    t.write(0, t.reserve(0), 10);
+    link.diskAt(1);
+    t.write(0, t.reserve(0), 11);
+    try testing.expectEqualStrings("m0, ", try kernelSays(link, &out));
+    t.read(&reader, link);
+    try testing.expectEqualStrings("m0, 10@0, 11@1, m1 late, ", try kernelSays(link, &out));
+    // Nothing to wait for: the mark goes in with no report after it, once the rings are looked at.
+    link.diskAt(2);
+    t.read(&reader, link);
+    try testing.expectEqualStrings("m0, 10@0, 11@1, m1 late, m2, ", try kernelSays(link, &out));
+}
+
+test "what the kernel dropped after its last report, or reserved and never wrote, is a gap once nothing reads the rings any more" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true });
+    defer link.destroy();
+    var t = try TestRings.make();
+    defer testing.allocator.free(t.region);
+    link.diskAt(0);
+    link.readsRings(t.region);
+    var reader = try ring_drain.Reader.init(t.region);
+    t.write(0, t.reserve(0), 10);
+    // Three of one ring for want of room, and one of the other never written.
+    t.head(0, t.next[0] | @as(u64, 3) << 32);
+    _ = t.reserve(1);
+    t.read(&reader, link);
+    try testing.expectEqualStrings("m0, 10@0, ", try kernelSays(link, &out));
+    link.readsRings(null);
+    try testing.expectEqualStrings("m0, 10@0, gap 4, ", try kernelSays(link, &out));
+}
+
+test "a guest that never writes a report it reserved, says its ring is further on than it can be, or whose rings do not read holds up no mark past its time" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for ([_]enum { unwritten, no_pin_left, forged, unreadable }{ .unwritten, .no_pin_left, .forged, .unreadable }) |how| {
+        errdefer std.debug.print("{t}: {s}\n", .{ how, out.items });
+        const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true, .moment_wait_ms = std.math.maxInt(u32) });
+        defer link.destroy();
+        var t = try TestRings.make();
+        defer testing.allocator.free(t.region);
+        link.diskAt(0);
+        if (how == .unreadable) t.region[8] = 9;
+        link.readsRings(t.region);
+        var reader: ?ring_drain.Reader = ring_drain.Reader.init(t.region) catch null;
+        var held: u32 = 0;
+        switch (how) {
+            .unwritten => held = t.reserve(0),
+            .no_pin_left => {
+                held = t.reserve(0);
+                // As when every place it may pass over is one it already did.
+                reader.?.pins[0] = .{ .items = @splat(.{ .from = 0, .end = 1, .header_unseen = false }), .len = ring_drain.pins_cap };
+            },
+            // As far on as a number of 32 bits says: two whole rings.
+            .forged => t.head(1, 1 + 2 * TestRings.nslots),
+            .unreadable => _ = t.reserve(0),
+        }
+        link.diskAt(1);
+        for (0..2) |_| if (reader) |*r| t.read(r, link) else link.ringsRead(null);
+        switch (how) {
+            // Nothing of a head like that is waited for.
+            .forged => {
+                try testing.expectEqualStrings("m0, m1, ", try kernelSays(link, &out));
+                link.readsRings(null);
+                continue;
+            },
+            else => try testing.expectEqualStrings("m0, ", try kernelSays(link, &out)),
+        }
+        // Its time is up.
+        link.opts.moment_wait_ms = 0;
+        if (reader) |*r| t.read(r, link) else link.ringsRead(null);
+        try testing.expectEqualStrings("m0, gap 1, m1 late, ", try kernelSays(link, &out));
+        // Once written it still came before the checkpoint, and one after it did not.
+        if (how == .unwritten) {
+            t.write(0, held, 10);
+            t.write(0, t.reserve(0), 11);
+            t.read(&reader.?, link);
+            try testing.expectEqualStrings("m0, gap 1, m1 late, 10@0, 11@1, ", try kernelSays(link, &out));
+        }
+        link.readsRings(null);
+        try testing.expectEqual(@as(usize, 0), link.moments_len);
+    }
+}
+
+test "more checkpoints than the link keeps the moments of, taken while one report holds up the rings: the last mark goes in, and no report names a checkpoint nobody knows it came after" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true, .moment_wait_ms = std.math.maxInt(u32) });
+    defer link.destroy();
+    var t = try TestRings.make();
+    defer testing.allocator.free(t.region);
+    link.diskAt(0);
+    link.readsRings(t.region);
+    var reader = try ring_drain.Reader.init(t.region);
+    const held = t.reserve(0);
+    for (1..moments_max + 3) |id| {
+        link.diskAt(id);
+        // It is read, but for the ring that is held up.
+        t.write(1, t.reserve(1), @intCast(100 + id));
+        t.read(&reader, link);
+        if (id == 6) reader.stalls[0] = 0;
+        if (id == 12) reader.stalls[0] = 0;
+    }
+    const s = &link.streams[indexOf(.kernel_ring)];
+    for (0..s.len) |i| try testing.expect(std.mem.indexOf(u8, s.body(s.at(i)), "\"pid\":10,") == null);
+    t.write(0, held, 10);
+    t.read(&reader, link);
+    const said = try kernelSays(link, &out);
+    errdefer std.debug.print("{s}\n", .{said});
+    // Each report of the other ring names its own checkpoint, and the one held up none.
+    for (1..moments_max + 3) |id| {
+        var buf: [32]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, said, try std.fmt.bufPrint(&buf, " {d}@{d}, ", .{ 100 + id, id })) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, said, " 10@") == null);
+    try testing.expect(std.mem.endsWith(u8, said, "gap 1, m18 late, "));
+    try testing.expectEqual(@as(usize, 0), link.moments_len);
+    link.readsRings(null);
+}
+
+test "nine thousand files made at once, told in one write with no time to send any, are all in the record" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .moments = true });
+    defer link.destroy();
+    link.diskAt(1);
+    // Their folder too, and what the observer could not see in between: 9,615 lines in all.
+    for (0..9_615) |i| {
+        if (i % 16 == 15) {
+            _ = link.diskEvent(.{ .gap = .{ .reason = .table_full, .block = i } }, null);
+        } else _ = link.diskEvent(.{ .fact = .{ .commit = 9, .fact = .{ .op = .create, .file = .{ .dev = 1, .ino = 1_000_000 + i, .gen = 2 }, .size = 4096, .mode = 0o100644 }, .checksum_unchecked = false } }, null);
+    }
+    const tap = link.snapshot(.disk_tap);
+    try testing.expectEqual(@as(u64, 0), tap.dropped);
+    try testing.expectEqual(@as(usize, 9_616), tap.len);
+}
+
+test "a line as long as a source gives still names its checkpoint, and is kept" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .moments = true });
+    defer link.destroy();
+    link.diskAt(std.math.maxInt(u64));
+    const before = link.snapshot(.boundary);
+    // As many bytes as a line may take with its kind, then one more.
+    const start = "{\"kind\":\"lookup\",\"name\":\"";
+    var text: [2 * line_max]u8 = undefined;
+    const around = 1 + "lookup".len + "{\"name\":\"\"}".len;
+    const room = line_max - around;
+    for ([_]usize{ room, room + 1 }, [_]u64{ 0, 1 }) |len, lost| {
+        const hook = link.boundaryHook();
+        @memcpy(text[0..start.len], start);
+        @memset(text[start.len..][0..len], 'n');
+        @memcpy(text[start.len + len ..][0..2], "\"}");
+        hook.line_fn(hook.ctx, text[0 .. start.len + len + 2]);
+        try testing.expectEqual(before.dropped + lost, link.snapshot(.boundary).dropped);
+    }
+    const s = &link.streams[indexOf(.boundary)];
+    try testing.expectEqual(@as(usize, 2), s.len);
+    try testing.expect(std.mem.endsWith(u8, s.body(s.at(1)), "nnn\",\"since\":18446744073709551615}"));
 }
 
 test "an opinion is one line naming the matcher, the fact and what it decided" {
@@ -2346,7 +2938,7 @@ test "a flood of ordinary lines leaves the room kept for the lines that must not
 }
 
 test "a flood of the kernel's file reports never crowds out a process's life, and the boundary's decisions keep their room" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64, .disk_scale = 1 });
     defer link.destroy();
     const tap = link.kernelTap();
     var r: ring_drain.Record = .{ .ring = .file, .seq = 0, .kind = .write, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 5, .gen = 1, .tid = 3, .dev = 1, .aux32 = 0, .aux = 0, .text = "", .text_whole = true, .passed_over_before = 0 };
@@ -2369,7 +2961,7 @@ test "a flood of the kernel's file reports never crowds out a process's life, an
 }
 
 test "a request the boundary routed to a reading map keeps its room after a flood of other lines; one it did not route does not" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64, .disk_scale = 1 });
     defer link.destroy();
     const hook = link.boundaryHook();
     for (0..400) |_| hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"x\",\"kind\":\"lookup\",\"name\":\"a.example\",\"type\":1,\"answer\":\"allowed\"}");
@@ -2564,7 +3156,7 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
 }
 
 test "events of the disk left out of a transaction take as many numbers, with no line" {
-    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64, .disk_scale = 1 });
     defer link.destroy();
     const s = &link.streams[indexOf(.disk_tap)];
     _ = link.diskEvent(.{ .gap = .{ .reason = .structure, .commit = 3 } }, null);
@@ -2667,7 +3259,7 @@ fn flood(n: u64, takes: usize) !Flood {
     for (0..n) |i| {
         const bytes = s.byte_hi;
         tap.record(tap.ctx, &rec);
-        const place = at.last(at.ctx).kept;
+        const place = at.line(at.ctx);
         out.line_bytes += s.byte_hi - bytes;
         try m.report(.{ .count = 0, .n = i, .pser = 10, .line = place, .body = .{ .connect = .{ .proto = .tcp, .flow = .{ .dst = 1, .dport = 443 } } } });
         if (i % 1000 != 999) continue;

@@ -165,6 +165,17 @@ fn storeRelease(region: Region, at: usize, v: u64) void {
     @atomicStore(u64, word, v, .release);
 }
 
+/// Whether the guest's kernel laid the rings out in `region`: it reports nothing before.
+pub fn laidOut(region: Region) bool {
+    return region.len >= data_off_min and loadAcquire(region, 0) == magic;
+}
+
+/// Where ring `ring` stands as the guest's kernel has it now: the number its next record gets, how
+/// many were dropped since its last one, and the host's generation, all in the one word.
+pub fn headWord(region: Region, ring: Ring) u64 {
+    return loadAcquire(region, ring_ctl_off + @as(usize, @backingInt(ring)) * ring_ctl_size + head_off);
+}
+
 pub const LayoutError = error{ TooSmall, BadMagic, BadVersion, BadRecordSize, BadRingCount, BadRing, Unaligned };
 
 /// Where each ring lies, read once from the control block and checked against the region.
@@ -412,6 +423,12 @@ pub const Reader = struct {
         const head = loadAcquire(region, ring_ctl_off + ri * ring_ctl_size + head_off);
         const dist = ((head & seq_mask) -% (seq & seq_mask)) & seq_mask;
         return dist != 0 and dist <= r.layout.nslots[ri];
+    }
+
+    /// What the next record of ring `ri` will say was lost before it, as far as it is known now: the
+    /// slots passed over, and the drops of headers passed over.
+    pub fn unsaid(r: *const Reader, ri: usize) u64 {
+        return r.passed_over[ri] + r.carried_gap[ri] + @intFromBool(r.carried_more[ri]);
     }
 
     /// Reads ring `ring`'s committed records, inspecting at most `budget` slots, handing each

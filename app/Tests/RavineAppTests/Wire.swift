@@ -131,15 +131,16 @@ enum Wire {
     /// A line of the record for an engine event, as `engine/src/recorder/recorder.zig` writes it.
     static func recordLine(
         seq: UInt64, history: String, eventSeq: UInt64, computer: UInt64?, timeNs: Int64,
-        kind: String, is isText: String = "fact", fields: [String: Any], outside: String? = nil
+        kind: String, is isText: String = "fact", fields: [String: Any], outside: String? = nil, inside: String? = nil
     ) -> RecordLine {
         var object: [String: Any] = fields
-        object["v"] = 1
+        object["v"] = inside == nil ? 1 : 2
         object["seq"] = seq
         object["prev"] = String(repeating: "0", count: 64)
         object["time"] = rfc3339(timeNs)
         object["computer"] = computer.map { "c\($0)" } ?? "engine"
         object["source"] = outside.map { ["outside": $0] as [String: Any] }
+            ?? inside.map { ["inside": $0] as [String: Any] }
             ?? ["engine_event": eventSeq, "history": history] as [String: Any]
         object["is"] = isText
         object["kind"] = kind
