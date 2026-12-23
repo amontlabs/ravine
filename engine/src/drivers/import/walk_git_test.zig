@@ -2703,3 +2703,235 @@ test "files imported: a repository whose objects are elsewhere is not one sent w
     defer walked.deinit();
     try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
 }
+
+/// Commits all that Git takes of `repo`, and `forced` whatever ignores it.
+fn commitAll(repo: []const u8, forced: []const []const u8) !void {
+    try fixture.expectRun(&.{ "git", "-C", repo, "add", "-A" });
+    for (forced) |rel| try fixture.expectRun(&.{ "git", "-C", repo, "add", "-f", rel });
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "all" });
+}
+
+/// Makes the tree `archive` holds in the folder `into` of `tmp`, and gives where its `item` is. A
+/// computer's tar makes each name as it is written, where the Mac's own takes its accents apart.
+fn unpack(tmp: *fixture.Tmp, archive: []const u8, into: []const u8) ![:0]const u8 {
+    const a = tmp.arena.allocator();
+    _ = try tmp.mkdir(into);
+    var reader: std.Io.Reader = .fixed(archive);
+    var name_buf: [4096]u8 = undefined;
+    var link_buf: [4096]u8 = undefined;
+    var it: std.tar.Iterator = .init(&reader, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
+    while (try it.next()) |file| {
+        const rel = try std.fmt.allocPrint(a, "{s}/{s}", .{ into, std.mem.trimEnd(u8, file.name, "/") });
+        switch (file.kind) {
+            .directory => _ = try tmp.mkdir(rel),
+            .sym_link => try fixture.symlink(file.link_name, try tmp.path(rel)),
+            .file => {
+                var bytes: Writer.Allocating = .init(a);
+                try it.streamRemaining(file, &bytes.writer);
+                _ = try tmp.writeFile(rel, bytes.written());
+            },
+        }
+    }
+    return tmp.join(into, "item");
+}
+
+/// What `git status` says of `repo` when it takes each name byte for byte, as on a computer.
+fn expectStatus(want: []const u8, repo: []const u8) !void {
+    const ran = try fixture.run(testing.allocator, &.{ "git", "-C", repo, "-c", "core.precomposeUnicode=false", "-c", "core.quotePath=false", "status", "--porcelain" }, "", null);
+    defer testing.allocator.free(ran.out);
+    try testing.expectEqualStrings(want, ran.out);
+}
+
+test "files imported: a repository's logs go without the credentials in them, and nothing else of it is changed" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const id = "0123456789012345678901234567890123456789";
+    const who = id ++ " " ++ id ++ " A U <a@u.example> 1700000000 +0000\t";
+    const plain = who ++ "commit: say what a token: is, see https://h.example/x\n" ++ who ++ "clone: from ssh://git@h.example/x.git\n";
+    const pack = "\x00https://u:PACK-BYTES@h.example/\xff";
+    _ = try tmp.mkdir("repo");
+    try makeGitDir(&tmp, "repo/.git");
+    for ([_][]const u8{ "repo/.git/logs", "repo/.git/logs/refs", "repo/.git/logs/refs/heads", "repo/.git/modules" }) |rel| _ = try tmp.mkdir(rel);
+    _ = try tmp.writeFile("repo/.git/logs/HEAD", plain ++ who ++ "clone: from https://alice:LOG-PASS@h.example/x.git\n" ++ who ++ "pull https://LOG-USER@h.example/x main: Fast-forward\n");
+    _ = try tmp.writeFile("repo/.git/logs/refs/heads/main", who ++ "commit: use ghp_0123456789abcdefghijLOGKEY0123456789\n" ++ who ++ "fetch https://h.example/x?private_token=LOG-QUERY&a=b: done\n");
+    // A submodule may be named as the folder of the logs is, and what it holds is no log.
+    try makeGitDir(&tmp, "repo/.git/modules/logs");
+    _ = try tmp.writeFile("repo/.git/modules/logs/objects/pack", pack);
+    _ = try tmp.mkdir("repo/.git/modules/logs/logs");
+    _ = try tmp.writeFile("repo/.git/modules/logs/logs/HEAD", who ++ "clone: from https://LOG-MODULE@h.example/x.git\n");
+    for ([_]struct { []const u8, u16 }{ .{ "repo", 5 }, .{ "repo/.git", 5 }, .{ "repo/.git/logs", 4 }, .{ "repo/.git/logs/refs", 2 }, .{ "repo/.git/logs/HEAD", 2 } }) |case| {
+        errdefer std.debug.print("chosen: {s}\n", .{case[0]});
+        var walked = try walkTo(try tmp.path(case[0]), &.{});
+        defer walked.deinit();
+        for ([_][]const u8{ "LOG-PASS", "LOG-USER", "LOGKEY", "LOG-QUERY", "LOG-MODULE" }) |secret| try testing.expect(!walked.holds(secret));
+        try testing.expectEqual(case[1], walked.summary.credentials_removed);
+        if (case[1] != 2 or std.mem.endsWith(u8, case[0], "HEAD")) {
+            try testing.expect(walked.holds(plain ++ who ++ "clone: from https://h.example/x.git\n" ++ who ++ "pull https://h.example/x main: Fast-forward\n"));
+        }
+        if (case[1] == 5) try testing.expect(walked.holds(pack));
+    }
+}
+
+test "files imported: env files asked for are sent though Git ignores them, and stay when they are not though Git tracks them" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("repo/.gitignore", ".env*\n*.log\nout/\n");
+    for ([_][]const u8{ "app", "out", ".env.d" }) |name| _ = try tmp.mkdir(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{name}));
+    _ = try tmp.writeFile("repo/.env", "ENV-TOP");
+    _ = try tmp.writeFile("repo/app/.env.local", "ENV-BELOW");
+    _ = try tmp.writeFile("repo/app/.env.test", "ENV-TRACKED");
+    _ = try tmp.writeFile("repo/app/a.log", "A-LOG");
+    // Git looks into no folder it ignores, and neither does the walk.
+    _ = try tmp.writeFile("repo/out/.env", "ENV-IN-IGNORED");
+    _ = try tmp.writeFile("repo/.env.d/lib", "ENV-FOLDER");
+    try commitAll(repo, &.{"app/.env.test"});
+    {
+        var walked = try walkTo(repo, &.{ .include_env = true });
+        defer walked.deinit();
+        for ([_][]const u8{ "ENV-TOP", "ENV-BELOW", "ENV-TRACKED" }) |sent| try testing.expect(walked.holds(sent));
+        for ([_][]const u8{ "A-LOG", "ENV-IN-IGNORED", "ENV-FOLDER" }) |left| try testing.expect(!walked.holds(left));
+        try testing.expectEqual(@as(u32, 3), walked.summary.skipped_ignored);
+        try testing.expectEqual(@as(u32, 0), walked.summary.skipped_env);
+    }
+    for ([_]bool{ false, true }) |include_ignored| {
+        var walked = try walkTo(repo, &.{ .include_ignored = include_ignored });
+        defer walked.deinit();
+        for ([_][]const u8{ "ENV-TOP", "ENV-BELOW", "ENV-TRACKED", "ENV-FOLDER" }) |left| try testing.expect(!walked.holds(left));
+        try testing.expectEqual(include_ignored, walked.holds("A-LOG"));
+    }
+}
+
+test "files imported: what Git tracks is sent though a pattern ignores it, and only that of an ignored folder" {
+    // Each way Git writes its index: its versions, and the longer names of its objects.
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q" },
+        &.{ "git", "-c", "init.defaultRefFormat=files", "init", "-q", "--object-format=sha256" },
+    }) |init| for ([_][]const u8{ "2", "4" }) |version| {
+        errdefer std.debug.print("{s}, index version {s}\n", .{ init[init.len - 1], version });
+        var tmp = try fixture.Tmp.make();
+        defer tmp.remove();
+        const a = tmp.arena.allocator();
+        const repo = try tmp.mkdir("repo");
+        try fixture.expectRun(try std.mem.concat(a, []const u8, &.{ init, &.{repo} }));
+        _ = try tmp.writeFile("repo/.gitignore", "dist/\n*.key\n");
+        for ([_][]const u8{ "repo/dist", "repo/dist/deep", "repo/dist/other", "repo/src", "repo/plain" }) |rel| _ = try tmp.mkdir(rel);
+        _ = try tmp.writeFile("repo/dist/logo.svg", "TRACKED-LOGO");
+        _ = try tmp.writeFile("repo/dist/deep/font.woff", "TRACKED-FONT");
+        _ = try tmp.writeFile("repo/src/test.key", "TRACKED-KEY");
+        try commitAll(repo, &.{ "dist/logo.svg", "dist/deep/font.woff", "src/test.key" });
+        try fixture.expectRun(&.{ "git", "-C", repo, "update-index", "--index-version", version });
+        _ = try tmp.writeFile("repo/dist/bundle.js", "BUILT-BUNDLE");
+        _ = try tmp.writeFile("repo/dist/deep/font.map", "BUILT-MAP");
+        _ = try tmp.writeFile("repo/dist/other/chunk.js", "BUILT-CHUNK");
+        _ = try tmp.writeFile("repo/src/own.key", "OWN-KEY");
+        // What stands below an ignored folder is no repository of the walk's.
+        try fixture.expectRun(&.{ "git", "init", "-q", try tmp.path("repo/dist/deep/nested") });
+        _ = try tmp.writeFile("repo/dist/deep/nested/file", "NESTED-FILE");
+        for ([_][]const u8{ repo, try tmp.path("repo/src") }) |chosen| {
+            var walked = try walkTo(chosen, &.{});
+            defer walked.deinit();
+            const whole = chosen.len == repo.len;
+            try testing.expect(walked.holds("TRACKED-KEY") and !walked.holds("OWN-KEY"));
+            for ([_][]const u8{ "TRACKED-LOGO", "TRACKED-FONT" }) |sent| try testing.expectEqual(whole, walked.holds(sent));
+            for ([_][]const u8{ "BUILT-BUNDLE", "BUILT-MAP", "BUILT-CHUNK", "NESTED-FILE" }) |left| try testing.expect(!walked.holds(left));
+            try testing.expectEqual(@as(u32, if (whole) 5 else 1), walked.summary.skipped_ignored);
+            if (whole) try expectStatus("", try unpack(&tmp, walked.archive, "out"));
+        }
+    };
+}
+
+test "files imported: a submodule in an ignored folder is sent as the repository it is" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const lib = try tmp.mkdir("lib");
+    try fixture.expectRun(&.{ "git", "init", "-q", lib });
+    _ = try tmp.writeFile("lib/.gitignore", "*.o\n");
+    _ = try tmp.writeFile("lib/a.c", "LIB-SOURCE");
+    try commitAll(lib, &.{});
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("repo/.gitignore", "vendor/\n");
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "-f", lib, "vendor/lib" });
+    _ = try tmp.writeFile("repo/vendor/lib/a.o", "LIB-BUILT");
+    _ = try tmp.writeFile("repo/vendor/lib/new.c", "LIB-NEW");
+    _ = try tmp.writeFile("repo/vendor/notes", "VENDOR-NOTES");
+    var walked = try walkTo(repo, &.{});
+    defer walked.deinit();
+    try testing.expect(walked.holds("LIB-SOURCE") and walked.holds("LIB-NEW"));
+    try testing.expect(!walked.holds("LIB-BUILT") and !walked.holds("VENDOR-NOTES"));
+}
+
+test "files imported: an index that does not read as Git writes it takes nothing back in" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    _ = try tmp.writeFile("repo/.gitignore", "*.key\n");
+    _ = try tmp.writeFile("repo/a.key", "TRACKED-KEY");
+    try commitAll(repo, &.{"a.key"});
+    const whole = try tmp.readFile(testing.allocator, "repo", ".git/index");
+    defer testing.allocator.free(whole);
+    for (0..whole.len + 1) |len| {
+        _ = try tmp.writeFile("repo/.git/index", whole[0..len]);
+        var walked = try walkTo(repo, &.{});
+        defer walked.deinit();
+        try testing.expectEqual(len == whole.len, walked.holds("TRACKED-KEY"));
+    }
+}
+
+test "files imported: a file goes under the name Git tracks it by, whichever way the Mac spelled its accents" {
+    // Off a Mac a name is its bytes, and Git tracks it by them.
+    if (!sys.is_darwin) return;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    for ([_][]const u8{ "true", "false" }, [_][]const u8{ apart, acute }) |composes, given| {
+        errdefer std.debug.print("core.precomposeUnicode={s}\n", .{composes});
+        const top = try std.fmt.allocPrint(a, "repo-{s}", .{composes});
+        const repo = try tmp.mkdir(top);
+        try fixture.expectRun(&.{ "git", "init", "-q", repo });
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/.gitignore", .{top}), "*.log\n");
+        // Its folder and it, and one that a pattern ignores.
+        _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/d{s}", .{ top, apart }));
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/d{s}/caf{s}.txt", .{ top, apart, apart }), "CAFE");
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/caf{s}.log", .{ top, apart }), "CAFE-LOG");
+        try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.precomposeUnicode", composes });
+        try commitAll(repo, &.{try std.fmt.allocPrint(a, "caf{s}.log", .{apart})});
+        // The disk may spell it the other way than the index, either way round.
+        if (std.mem.eql(u8, given, acute)) {
+            try fixture.rename(try tmp.path(try std.fmt.allocPrint(a, "{s}/caf{s}.log", .{ top, apart })), try tmp.path("aside"));
+            try fixture.rename(try tmp.path("aside"), try tmp.path(try std.fmt.allocPrint(a, "{s}/caf{s}.log", .{ top, acute })));
+        }
+        _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/new{s}.txt", .{ top, apart }), "NEW");
+        for ([_]bool{ false, true }) |include_ignored| {
+            var walked = try walkTo(repo, &.{ .include_ignored = include_ignored });
+            defer walked.deinit();
+            try testing.expect(walked.holds("CAFE-LOG"));
+            const out = try unpack(&tmp, walked.archive, try std.fmt.allocPrint(a, "out-{s}-{}", .{ composes, include_ignored }));
+            // One that Git does not track keeps the name it has.
+            try expectStatus("?? new" ++ apart ++ ".txt\n", out);
+        }
+    }
+}
+
+test "files imported: a name Git tracks both ways is sent once, as the disk has it" {
+    if (!sys.is_darwin) return;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    try fixture.expectRun(&.{ "git", "-C", repo, "config", "core.precomposeUnicode", "false" });
+    const file = try tmp.writeFile("repo/caf" ++ apart, "CAFE");
+    const id = try fixture.run(testing.allocator, &.{ "git", "-C", repo, "hash-object", "-w", file }, "", null);
+    defer testing.allocator.free(id.out);
+    for ([_][]const u8{ "caf" ++ apart, "caf" ++ acute }) |name| {
+        const info = try std.fmt.allocPrint(tmp.arena.allocator(), "100644,{s},{s}", .{ std.mem.trimEnd(u8, id.out, "\n"), name });
+        try fixture.expectRun(&.{ "git", "-C", repo, "update-index", "--add", "--cacheinfo", info });
+    }
+    var walked = try walkTo(repo, &.{});
+    defer walked.deinit();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, walked.archive, "item/caf" ++ apart));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, walked.archive, "item/caf" ++ acute));
+}

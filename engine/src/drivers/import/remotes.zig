@@ -10,8 +10,12 @@
 //!     `https.proxy`, `http.<url>.proxy` and `remote.<name>.proxy`, which Git hands to curl as
 //!     an `http://` URL;
 //!   - every `http.*.extraheader` entry, every entry of a `credential` section, and the
-//!     passwords Git keeps in plain text for mail: `sendemail.*.smtpPass` and `imap.pass`. A
-//!     section is known by its older header too, `[section.subsection]`.
+//!     password Git keeps in plain text for mail, `sendemail.*.smtpPass`. A section is known by its
+//!     older header too, `[section.subsection]`;
+//!   - every entry of any section whose key is `token`, `password`, `pass` or `secret`, where other
+//!     programs keep theirs (`github.token`), and `imap.pass`;
+//!   - what a comment holds, or a line that does not read, of the same: a line left out by a `#`
+//!     keeps its secret (`free_text.zig`).
 //! - SSH remotes are counted: a `url` or `pushurl` that is scp-like (`[user@]host:path`) or an
 //!   `ssh://` URL. The computer has no key for them. When asked, each is rewritten to HTTPS:
 //!   `git@host:owner/repo.git` to `https://host/owner/repo.git`, `ssh://[user@]host/path` to
@@ -24,6 +28,7 @@
 //! and one that Git may read otherwise says so (`Line.odd`).
 
 const std = @import("std");
+const free_text = @import("free_text.zig");
 
 pub const Options = struct { https_remotes: bool };
 
@@ -62,6 +67,8 @@ pub const Entry = struct {
     /// The value as Git reads it up to 2.44, when that is another: with a space for each tab that
     /// stands inside it in no quotes.
     value_before_2_45: ?[]const u8,
+    /// Where the comment that ends the line starts in the text; null when it has none.
+    comment: ?usize,
 };
 
 pub const Header = struct {
@@ -69,6 +76,8 @@ pub const Header = struct {
     sub: ?[]const u8,
     /// Where the subsection's quoted text sits in the line, to rewrite it.
     sub_span: ?[2]usize = null,
+    /// After its bracket.
+    end: usize = 0,
 };
 
 /// Reads the logical lines of a config, one at a time. Decoded values live in `buf` until the
@@ -117,7 +126,7 @@ pub const Reader = struct {
         // A key may follow the header on the same line.
         if (i < t.len and std.ascii.isAlphabetic(t[i])) {
             // The header and the key, as one line whose key starts after the header.
-            if (try r.parseEntry(i)) |entry| return .{ .start = start, .end = entry.end, .odd = r.odd, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = i, .value = entry.value, .value_before_2_45 = entry.spaced } } };
+            if (try r.parseEntry(i)) |entry| return .{ .start = start, .end = entry.end, .odd = r.odd, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = i, .value = entry.value, .value_before_2_45 = entry.spaced, .comment = entry.comment } } };
         }
         if (!r.endsAt(i) and t[i] != '#' and t[i] != ';') r.oddAt(i);
         return r.skipLine(start, if (headed) .{ .section = r.header } else .other);
@@ -152,7 +161,7 @@ pub const Reader = struct {
         while (i < t.len and (std.ascii.isAlphanumeric(t[i]) or t[i] == '-' or t[i] == '.')) i += 1;
         const name = t[name_start..i];
         if (name.len == 0) return null;
-        if (i < t.len and t[i] == ']') return .{ .header = .{ .name = name, .sub = null }, .after = i + 1 };
+        if (i < t.len and t[i] == ']') return .{ .header = .{ .name = name, .sub = null, .end = i + 1 }, .after = i + 1 };
         if (i >= t.len or (t[i] != ' ' and t[i] != '\t')) return null;
         while (i < t.len and (t[i] == ' ' or t[i] == '\t')) i += 1;
         if (i >= t.len or t[i] != '"') return null;
@@ -174,10 +183,10 @@ pub const Reader = struct {
         const quote_end = i + 1;
         if (quote_end >= t.len or t[quote_end] != ']') return null;
         std.mem.swap(std.ArrayList(u8), &r.sub_buf, &r.spare_buf);
-        return .{ .header = .{ .name = name, .sub = r.sub_buf.items, .sub_span = .{ quote_start, quote_end } }, .after = quote_end + 1 };
+        return .{ .header = .{ .name = name, .sub = r.sub_buf.items, .sub_span = .{ quote_start, quote_end }, .end = quote_end + 1 }, .after = quote_end + 1 };
     }
 
-    const ParsedEntry = struct { key: []const u8, value: ?[]const u8, spaced: ?[]const u8 = null, end: usize };
+    const ParsedEntry = struct { key: []const u8, value: ?[]const u8, spaced: ?[]const u8 = null, comment: ?usize = null, end: usize };
 
     fn parseEntry(r: *Reader, key_start: usize) error{OutOfMemory}!?ParsedEntry {
         const t = r.text;
@@ -189,7 +198,7 @@ pub const Reader = struct {
         if (t[i] == '#' or t[i] == ';') {
             // Git takes a comment here for an error.
             r.oddAt(i);
-            return .{ .key = key, .value = null, .end = r.skipLine(key_start, .other).end };
+            return .{ .key = key, .value = null, .comment = i, .end = r.skipLine(key_start, .other).end };
         }
         if (t[i] != '=') return null;
         i += 1;
@@ -197,7 +206,7 @@ pub const Reader = struct {
         r.value_buf.clearRetainingCapacity();
         r.spaced_buf.clearRetainingCapacity();
         var quote = false;
-        var comment = false;
+        var comment: ?usize = null;
         // How much of it counts: all but the white space it ends with.
         var len: usize = 0;
         while (i < t.len) {
@@ -208,7 +217,7 @@ pub const Reader = struct {
                 r.oddAt(at);
                 return null;
             }
-            if (comment) continue;
+            if (comment != null) continue;
             if (ch == 0 or (ch == '\r' and !quote)) r.oddAt(at);
             if ((ch == ' ' or ch == '\t' or ch == '\r') and !quote) {
                 if (r.value_buf.items.len > 0) {
@@ -218,7 +227,7 @@ pub const Reader = struct {
                 continue;
             }
             if (!quote and (ch == ';' or ch == '#')) {
-                comment = true;
+                comment = at;
                 continue;
             }
             const kept: ?u8 = switch (ch) {
@@ -253,7 +262,7 @@ pub const Reader = struct {
         r.pos = i;
         const value = r.value_buf.items[0..len];
         const spaced = r.spaced_buf.items[0..len];
-        return .{ .key = key, .value = value, .spaced = if (std.mem.eql(u8, value, spaced)) null else spaced, .end = i };
+        return .{ .key = key, .value = value, .spaced = if (std.mem.eql(u8, value, spaced)) null else spaced, .comment = comment, .end = i };
     }
 
     /// The byte at `i`, which goes past it; a carriage return and its newline are one newline.
@@ -296,17 +305,22 @@ pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOf
     try out.appendSlice(gpa, text[0..r.pos]);
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(gpa);
+    var scratch_comment: std.ArrayList(u8) = .empty;
+    defer scratch_comment.deinit(gpa);
     while (try r.next()) |line| {
         const raw = text[line.start..line.end];
         switch (line.kind) {
-            .other => try out.appendSlice(gpa, raw),
-            .section => |h| try writeHeaderLine(gpa, &out, text, line, h, &result, null),
+            .other => result.credentials_removed +|= try free_text.strip(gpa, &out, raw, .comment),
+            .section => |h| {
+                try writeHeader(gpa, &out, text, line, h, &result, h.end);
+                result.credentials_removed +|= try free_text.strip(gpa, &out, text[h.end..line.end], .comment);
+            },
             .entry => |e| {
                 const value = e.value;
                 // The header, when the key shares its line.
                 const header_part = text[line.start..e.key_start];
                 const has_header = std.mem.indexOfScalar(u8, header_part, '[') != null;
-                if (has_header) try writeHeaderLine(gpa, &out, text, line, e.header, &result, e.key_start);
+                if (has_header) try writeHeader(gpa, &out, text, line, e.header, &result, e.key_start);
                 const section = e.header.name;
                 const lead = if (has_header) "" else header_part;
                 if (isCredentialEntry(section, e.key)) {
@@ -315,14 +329,16 @@ pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOf
                     continue;
                 }
                 // The line as it is, its indentation kept; after a header, from its key.
-                const whole = text[if (has_header) e.key_start else line.start..line.end];
+                const comment = e.comment orelse line.end;
+                const whole = text[if (has_header) e.key_start else line.start..comment];
                 const v = value orelse {
                     try out.appendSlice(gpa, whole);
+                    result.credentials_removed +|= try free_text.strip(gpa, &out, text[comment..line.end], .comment);
                     continue;
                 };
                 scratch.clearRetainingCapacity();
                 // The credentials go first: what a rewriting drops is counted all the same.
-                const cut = try withoutUserinfo(gpa, &scratch, v, isProxyEntry(section, e.key));
+                const cut = try withoutUserinfo(gpa, &scratch, v, if (isProxyEntry(section, e.key)) .proxy else .value);
                 var changed = cut > 0;
                 result.credentials_removed +|= cut;
                 var current: []const u8 = scratch.items;
@@ -340,8 +356,12 @@ pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOf
                 }
                 if (!changed) {
                     try out.appendSlice(gpa, whole);
+                    result.credentials_removed +|= try free_text.strip(gpa, &out, text[comment..line.end], .comment);
                     continue;
                 }
+                // A line written anew has no comment: a credential in it goes all the same.
+                scratch_comment.clearRetainingCapacity();
+                result.credentials_removed +|= try free_text.strip(gpa, &scratch_comment, text[comment..line.end], .comment);
                 try out.appendSlice(gpa, lead);
                 try out.appendSlice(gpa, e.key);
                 try out.appendSlice(gpa, " = ");
@@ -354,14 +374,12 @@ pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOf
     return result;
 }
 
-/// Writes a section's line, its subsection's credentials taken out; up to `until` when a key
-/// follows on the line.
-fn writeHeaderLine(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, line: Line, h: Header, result: *Scanned, until: ?usize) error{OutOfMemory}!void {
-    const end = until orelse line.end;
+/// Writes a section's line up to `end`, its subsection's credentials taken out.
+fn writeHeader(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, line: Line, h: Header, result: *Scanned, end: usize) error{OutOfMemory}!void {
     const sub = h.sub orelse return out.appendSlice(gpa, text[line.start..end]);
     var clean: std.ArrayList(u8) = .empty;
     defer clean.deinit(gpa);
-    const cut = try withoutUserinfo(gpa, &clean, sub, false);
+    const cut = try withoutUserinfo(gpa, &clean, sub, .value);
     if (cut == 0) return out.appendSlice(gpa, text[line.start..end]);
     const q = h.sub_span.?;
     result.credentials_removed +|= cut;
@@ -457,11 +475,13 @@ fn sectionOf(name: []const u8) []const u8 {
 /// Whether the entry `key` under the header `name` is a credential as a whole: removed, never
 /// rewritten.
 fn isCredentialEntry(name: []const u8, key: []const u8) bool {
+    for ([_][]const u8{ "token", "password", "pass", "secret" }) |secret| {
+        if (std.ascii.eqlIgnoreCase(key, secret)) return true;
+    }
     const section = sectionOf(name);
     if (std.ascii.eqlIgnoreCase(section, "credential")) return true;
     if (std.ascii.eqlIgnoreCase(section, "http")) return std.ascii.eqlIgnoreCase(key, "extraheader");
     if (std.ascii.eqlIgnoreCase(section, "sendemail")) return std.ascii.eqlIgnoreCase(key, "smtppass");
-    if (std.ascii.eqlIgnoreCase(section, "imap")) return std.ascii.eqlIgnoreCase(key, "pass");
     return false;
 }
 
@@ -477,14 +497,23 @@ fn isSchemeChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '-' or ch == '.';
 }
 
+/// What a text with URLs is: a value of a config; one that names a proxy, which is read as an
+/// authority, as curl reads it, when it starts with no URL; or words, among which a URL ends with its
+/// own.
+pub const Shape = enum { value, proxy, prose };
+
 /// Appends `value` to `out` with the userinfo of each of its URLs cut out, and gives how many
-/// were: `user:pass@` whole for any scheme, but in an SSH URL only `:pass`, its user kept. A value
-/// that starts with no URL is read as an authority, as curl reads a proxy, when `schemeless`.
-fn withoutUserinfo(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8, schemeless: bool) error{OutOfMemory}!u16 {
+/// were: `user:pass@` whole for any scheme, but in an SSH URL only `:pass`, its user kept.
+pub fn withoutUserinfo(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8, shape: Shape) error{OutOfMemory}!u16 {
     var cut: u16 = 0;
     var kept: usize = 0;
     var from: usize = 0;
-    if (schemeless) {
+    const is_proxy, const is_prose = switch (shape) {
+        .value => .{ false, false },
+        .proxy => .{ true, false },
+        .prose => .{ false, true },
+    };
+    if (is_proxy) {
         const first = std.mem.indexOf(u8, value, "://");
         const has_scheme = if (first) |sep| schemeStart(value, sep) == 0 and sep > 0 else false;
         if (!has_scheme) if (userinfoSpan(value, 0, true, false)) |span| {
@@ -498,7 +527,7 @@ fn withoutUserinfo(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: []con
         const scheme = value[schemeStart(value, sep)..sep];
         // A value that is one URL, a transport before it or not, is read to its first `/`. One
         // among other words ends with its word: an `@` further on is not its own.
-        const whole = std.mem.indexOfAny(u8, value[0..sep], &word_ends) == null;
+        const whole = !is_prose and std.mem.indexOfAny(u8, value[0..sep], &word_ends) == null;
         const keep_user = for (ssh_schemes) |s| {
             if (std.ascii.eqlIgnoreCase(scheme, s[0 .. s.len - 3])) break true;
         } else false;
@@ -724,6 +753,45 @@ test "a credential goes wherever a value holds a URL, and from the older header 
         "[http.work]\n" ++
         "\tproxy = proxy:3128\n";
     const s = try scan(gpa, kept, .{ .https_remotes = false });
+    defer gpa.free(s.text);
+    try testing.expectEqualStrings(kept, s.text);
+    try testing.expectEqual(@as(u16, 0), s.credentials_removed);
+}
+
+test "a key named as a secret goes from any section, and so do the credentials of comments and of lines that do not read" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { in: []const u8, out: []const u8, removed: u16, https: bool = false }{
+        .{ .in = "[github]\n\ttoken = S1\n\tuser = me\n", .out = "[github]\n\tuser = me\n", .removed = 1 },
+        .{ .in = "[auth]\n\tpassword = S1\n", .out = "[auth]\n", .removed = 1 },
+        .{ .in = "[x \"y\"]\n\tpass = \"S1 \\\n S2\"\n[foo]\n\tSECRET = S3\n", .out = "[x \"y\"]\n[foo]\n", .removed = 2 },
+        .{ .in = "[gitlab] Token = S1\n\tuser = me\n", .out = "[gitlab] \n\tuser = me\n", .removed = 1 },
+        // A line in a comment, a comment after a value, a header or a key alone.
+        .{ .in = "[a]\n# url = https://me:S1@h/x\n\t; see ssh://git:S2@h/x too\n", .out = "[a]\n# url = https://h/x\n\t; see ssh://git@h/x too\n", .removed = 2 },
+        .{ .in = "#token=S1\n; Password = S1 S2\r\n# GITHUB_TOKEN: S3\n# old accessToken=S4\n", .out = "#token=\n; Password =\r\n# GITHUB_TOKEN:\n# old accessToken=\n", .removed = 4 },
+        .{ .in = "[a] # pass = S1\n\tb = c ; use ghp_S10123456789abcdefghij here\n\td ; secret=S2\n", .out = "[a] # pass =\n\tb = c ; use  here\n\td ; secret=\n", .removed = 3 },
+        .{ .in = "#\textraheader = AUTHORIZATION: basic S1\n", .out = "#\textraheader =\n", .removed = 1 },
+        .{ .in = "# token=S1 password=S2", .out = "# token=", .removed = 2 },
+        // The comment of a remote that is rewritten goes with its line, its credential counted.
+        .{ .in = "[remote \"o\"]\n\turl = git@h:a/b # was https://S1@h/a\n", .out = "[remote \"o\"]\n\turl = https://h/a/b\n", .removed = 1, .https = true },
+        // A quote that never ends, and a header that does.
+        .{ .in = "[a]\n\tpassword = \"S1\n[b\ntoken = S2\\q\n[c] secret = \"S3\n", .out = "[a]\n\tpassword =\n[b\ntoken =\n[c] secret =\n", .removed = 3 },
+    };
+    for (cases) |cs| {
+        errdefer std.debug.print("config: {s}\n", .{cs.in});
+        const s = try scan(gpa, cs.in, .{ .https_remotes = cs.https });
+        defer gpa.free(s.text);
+        try testing.expectEqualStrings(cs.out, s.text);
+        try testing.expectEqual(cs.removed, s.credentials_removed);
+    }
+    // What only looks like one stays as it was written.
+    const kept =
+        "# a token is asked for: see https://h/x or me@h, not https://h (ask me@h)\n" ++
+        "; compass = north, bypass=yes, tokens = 3, password =\n" ++
+        "# ghp_ and sk-learn-is-a-name-of-many-words and task-0123456789abcdefghij\n" ++
+        "[token \"password\"] ; git@h:x/y\n" ++
+        "\ttokens = 3 # the most\n" ++
+        "\tpassphrase\n";
+    const s = try scan(gpa, kept, .{ .https_remotes = true });
     defer gpa.free(s.text);
     try testing.expectEqualStrings(kept, s.text);
     try testing.expectEqual(@as(u16, 0), s.credentials_removed);

@@ -15,11 +15,12 @@
 //! - FIFOs, sockets and devices are left behind without being opened for reading, and so are
 //!   AppleDouble files (`._name` starting with `00 05 16 07`). An entry the system will not let
 //!   the walk read is left behind and counted.
-//! - Env files (`.env`, `.envrc`, `.env.*`) and Git-ignored entries are left behind unless asked
-//!   for; an ignored folder is not entered. A root is an env file by the name it was given or by
-//!   the name its links lead to. On a volume that does not tell case apart, those names are
-//!   matched without regard to case, and so is a pattern, which is matched exactly too unless the
-//!   configs say that Git does not.
+//! - Env files (`.env`, `.envrc`, `.env.*`) are left behind unless asked for, and then go though Git
+//!   ignores them. Other Git-ignored entries are left behind unless asked for, but for what Git
+//!   tracks all the same (`index.zig`): an ignored folder is entered only for that. A root is an env
+//!   file by the name it was given or by the name its links lead to. On a volume that does not tell
+//!   case apart, those names are matched without regard to case, and so is a pattern, which is
+//!   matched exactly too unless the configs say that Git does not.
 //! - Git's patterns are read where Git reads them: `.gitignore` files, `info/exclude` of the
 //!   repository's Git directory (found through a `.git` file and a `commondir` for a linked
 //!   worktree or a submodule), and the excludes file its configs name (`Settings`). Git reads one
@@ -34,9 +35,12 @@
 //!   alone, never as patterns.
 //! - A file that changes while it is read (size, time, inode) ends the walk: what was sent is not
 //!   a copy of any state the file was in.
+//! - An entry is sent under the name Git tracks it by, when the Mac spells its accents another way:
+//!   a computer takes the two for two files.
 //! - Git configs are sent without their credentials, and with their SSH remotes rewritten to
 //!   HTTPS when asked (`remotes.zig`): `config` and `config.worktree` in a Git directory or below
-//!   one (`Place`), and a root that is a Git config of its own (`isGitConfigFile`).
+//!   one (`Place`), and a root that is a Git config of its own (`isGitConfigFile`). So are the logs
+//!   of a Git directory, whose messages hold the URLs of clones and pulls (`free_text.zig`).
 //! - Nothing found in the source is ever run: no git, no hooks, no filters.
 //!
 //! The walk runs twice: a plan that counts what would be sent under the bounds, and the stream,
@@ -47,7 +51,9 @@ const builtin = @import("builtin");
 const io = @import("io");
 const tar = @import("tar.zig");
 const compose = @import("compose.zig");
+const free_text = @import("free_text.zig");
 const ignore = @import("ignore.zig");
+const Index = @import("index.zig").Index;
 const remotes = @import("remotes.zig");
 
 const c = std.c;
@@ -70,6 +76,10 @@ pub const Limits = struct {
     depth: u32 = 64,
     /// One file of patterns or one Git config read whole.
     ignore_file: u32 = 1 << 20,
+    /// The index of a repository. One that is larger is not read.
+    index_file: u32 = 256 << 20,
+    /// One log of a Git directory, read whole for its credentials. One that is larger stays behind.
+    log_file: u32 = 64 << 20,
 };
 
 /// What the Mac sent and what it left behind.
@@ -487,8 +497,8 @@ pub const Root = struct {
     fold: bool,
     /// Where the root sits with regard to Git's own files, when it is a folder.
     place: Place = .{},
-    /// The root is a file and a Git config (`isGitConfigFile`).
-    git_config: bool = false,
+    /// What the root is when it is a file (`isGitConfigFile`, `isLogFile`).
+    content: Content = .plain,
     /// The root's path from the top of the repository that holds it ("" when it is the top or
     /// in none), and the `.gitignore` files from that top down to the root's folder.
     prefix: compose.Path = .{},
@@ -544,7 +554,7 @@ pub const Root = struct {
         errdefer root.freeContext();
         if (isDirectory(meta.kind)) {
             root.place = placeOf(fd, meta, opts.limits.depth);
-            if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
+            if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true, .gitdir_top = true };
             root.place.git_named = sameName(name, "git", fold) or sameName(real_name, "git", fold);
             if (root.place.dot_git and !root.isDotGit() and !opts.include_ignored and try inWorktree(gpa, fd, meta, opts)) root.place.dot_git = false;
             // Inside a `.git` folder no pattern applies: none is read from above. The top of a
@@ -555,7 +565,9 @@ pub const Root = struct {
                 if (!plain) try root.findRepository(opts);
             }
         } else {
-            root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
+            root.content = if (sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits))
+                .git_config
+            else if (isLogFile(meta, real, opts.limits)) .git_log else .plain;
         }
         return root;
     }
@@ -866,6 +878,27 @@ const Repository = struct {
         return r.head_buf[0 .. r.head_len orelse return null];
     }
 
+    /// What it tracks. Without an index that can be read, nothing: what a pattern ignores stays
+    /// behind.
+    fn readIndex(r: Repository, gpa: std.mem.Allocator, opts: *const Options) Error!Index {
+        const m = statAt(r.gitdir, "index") catch return .{};
+        switch (m.kind) {
+            .file => {},
+            .symlink, .directory, .other => return .{},
+        }
+        if (m.dataless or m.size > opts.limits.index_file) return .{};
+        const fd = openAt(r.gitdir, "index", .file) catch return .{};
+        defer sys.close(fd);
+        const now = statAt(fd, null) catch return .{};
+        const bytes = readWhole(gpa, fd, now, opts.limits.index_file) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SourceChanged => return error.SourceChanged,
+            error.Unreadable => return .{},
+        };
+        defer gpa.free(bytes);
+        return Index.read(gpa, bytes) catch |err| composeError(err);
+    }
+
     /// The patterns of its `info/exclude`, each link on the way followed.
     fn infoExclude(r: Repository, gpa: std.mem.Allocator, opts: *const Options, reach: *const Reach) Error!?[]u8 {
         const info = (try openDirFollowing(r.shared(), "info", opts)) orelse return null;
@@ -987,6 +1020,8 @@ const Settings = struct {
     /// What Git goes by, which only what is said of the folder chosen asks: its one excludes file,
     /// and its way to match case, both where Ravine cannot tell.
     git: struct { excludes: ?usize = null, exact: bool = true, folded: bool = false } = .{},
+    /// What the repository tracks, whatever its patterns say.
+    index: Index = .{},
 
     /// The patterns of one file, which apply from the top of the repository.
     const Patterns = struct {
@@ -1014,6 +1049,7 @@ const Settings = struct {
         for (s.excludes.items) |*e| e.deinit(gpa);
         s.excludes.deinit(gpa);
         if (s.info) |*info| info.deinit(gpa);
+        s.index.deinit();
     }
 
     /// Reads them for the repository whose top is `top`; with none, only the user's.
@@ -1082,6 +1118,7 @@ const Settings = struct {
                 }
             }
         }
+        if (repository) |r| s.index = try r.readIndex(gpa, opts);
         if (repository) |r| if (try r.infoExclude(gpa, opts, &reach.?)) |bytes| {
             s.info = try patternsOf(gpa, bytes);
         };
@@ -1824,7 +1861,8 @@ fn isSubmodules(gitdir: []const u8) bool {
 /// folder above it on its volume is one, and in a `.git` folder when it or a folder above it is
 /// the `.git` of its parent. At most `max_up` folders above it are looked at.
 fn placeOf(fd: Fd, meta: Meta, max_up: u32) Place {
-    var place: Place = .{ .gitdir = isGitDir(fd) };
+    const is_top = isGitDir(fd);
+    var place: Place = .{ .gitdir = is_top, .gitdir_top = is_top };
     var cur_fd = fd;
     var cur = meta;
     var owned: ?Fd = null;
@@ -1842,9 +1880,16 @@ fn placeOf(fd: Fd, meta: Meta, max_up: u32) Place {
         }
         const dot_git: ?Meta = statAt(parent, ".git") catch null;
         if (dot_git) |g| if (g.sameFile(cur)) {
-            place = .{ .dot_git = true, .gitdir = true };
+            place.dot_git = true;
+            place.gitdir = true;
         };
-        if (isGitDir(parent)) place.gitdir = true;
+        if (isGitDir(parent)) {
+            place.gitdir = true;
+            const logs: ?Meta = statAt(parent, "logs") catch null;
+            if (logs) |l| if (l.sameFile(cur)) {
+                place.logs = true;
+            };
+        }
         if (owned) |o| sys.close(o);
         owned = parent;
         cur_fd = parent;
@@ -1895,6 +1940,14 @@ fn isGitConfigFile(path: []const u8, fold: bool, limits: Limits) bool {
     defer sys.close(fd);
     const m = statAt(fd, null) catch return true;
     return placeOf(fd, m, limits.depth).gitdir;
+}
+
+/// Whether the file `meta` describes, whose real path is `path`, is a log of a Git directory.
+fn isLogFile(meta: Meta, path: []const u8, limits: Limits) bool {
+    const folder = openThrough(std.fs.path.dirnamePosix(path) orelse return false) catch return false;
+    defer sys.close(folder);
+    const m = statAt(folder, null) catch return false;
+    return hasFile(folder, std.fs.path.basenamePosix(path), meta) and placeOf(folder, m, limits.depth).logs;
 }
 
 const NameSpan = struct { off: u32, len: u32 };
@@ -1997,6 +2050,9 @@ fn listInto(slab: *NameSlab, gpa: std.mem.Allocator, fd: Fd, max: u32, fold: boo
     return .{ .start = m.spans, .end = slab.spans.items.len, .has = has };
 }
 
+/// What a file is, for what is taken out of it.
+const Content = enum { plain, git_config, git_log };
+
 /// Where a folder sits with regard to Git's own files.
 const Place = struct {
     /// At or below a `.git` folder: Git's patterns do not apply there. The top of a worktree that
@@ -2005,14 +2061,35 @@ const Place = struct {
     /// At or below a Git directory (`isGitDir`, or a `.git` folder): its `config` and
     /// `config.worktree` files are Git configs, sent without their credentials.
     gitdir: bool = false,
+    /// The Git directory itself.
+    gitdir_top: bool = false,
+    /// At or below the `logs` of a Git directory: its files are logs, sent without their
+    /// credentials.
+    logs: bool = false,
     /// A folder named `git`, as `$XDG_CONFIG_HOME/git`: its `config` is the user's Git config.
     git_named: bool = false,
+    /// Whether Git ignores the folder and tracks something in it: only that is sent of it. A
+    /// submodule goes as the repository it is.
+    ignored: enum { no, but_for_tracked, but_for_submodule } = .no,
 
     /// The place of the folder `name` below this one, by its name alone: whether it is a Git
     /// directory by what it holds is `walkDir`'s to add, once it is listed.
     fn child(p: Place, name: []const u8, fold: bool) Place {
         const is_dot_git = sameName(name, ".git", fold);
-        return .{ .dot_git = p.dot_git or is_dot_git, .gitdir = p.gitdir or is_dot_git, .git_named = sameName(name, "git", fold) };
+        return .{
+            .dot_git = p.dot_git or is_dot_git,
+            .gitdir = p.gitdir or is_dot_git,
+            .gitdir_top = is_dot_git,
+            .logs = p.logs or (p.gitdir_top and sameName(name, "logs", fold)),
+            .git_named = sameName(name, "git", fold),
+            .ignored = p.ignored,
+        };
+    }
+
+    /// What the file `name` here is.
+    fn content(p: Place, name: []const u8, fold: bool) Content {
+        if (p.logs) return .git_log;
+        return if (p.gitConfig(name, fold)) .git_config else .plain;
     }
 
     /// Whether the file `name` here is a Git config, sent without its credentials: a Git
@@ -2145,6 +2222,8 @@ const Walker = struct {
     set: ignore.Set,
     /// The repository in force; null where no pattern applies.
     scope: ?*const Scope = null,
+    /// The repository whose index says the names that entries are sent under; null in none.
+    named_by: ?struct { top: compose.Path.Length, index: *const Index } = null,
     /// The folders being walked, the root first: where a link's text is read from.
     dirs: std.ArrayList(Fd) = .empty,
     /// Reusable slab holding null-terminated names across directories.
@@ -2175,15 +2254,45 @@ const Walker = struct {
         if (w.opts.stopping) |s| if (s.load(.acquire)) return error.Stopping;
     }
 
+    /// How Git takes an entry: what a pattern ignores may be tracked, or be a folder of what is.
+    const Taken = enum { taken, ignored, tracked, submodule };
+
     /// Whether the entry `full` is at is ignored, in any of the ways Git may read its name, the
-    /// settings of its repository, and which repository that is.
-    fn ignored(w: *Walker, is_dir: bool) Error!bool {
+    /// settings of its repository, and which repository that is. `inside` an ignored folder, all is
+    /// that Git does not track.
+    fn takenAs(w: *Walker, is_dir: bool, inside: bool) Error!Taken {
+        var taken: Taken = .taken;
         var each = w.scope;
         while (each) |scope| : (each = scope.around) {
-            if (try w.ignoredSpelled(scope, .written, is_dir)) return true;
-            if (!w.full.below(scope.top).isOne() and try w.ignoredSpelled(scope, .composed, is_dir)) return true;
+            const rel = w.full.below(scope.top);
+            const by_pattern = inside or try w.ignoredSpelled(scope, .written, is_dir) or
+                (!rel.isOne() and try w.ignoredSpelled(scope, .composed, is_dir));
+            if (!by_pattern) continue;
+            const tracked = scope.settings.index.find(rel.composed) orelse return .ignored;
+            if (is_dir and tracked.submodule) {
+                taken = .submodule;
+            } else if (if (is_dir) tracked.folder else tracked.file) {
+                taken = .tracked;
+            } else return .ignored;
         }
-        return false;
+        return taken;
+    }
+
+    /// The name the entry `name` of `dir`, which `meta` describes, is sent under: the one Git tracks
+    /// it by, `full` being its path. Only where the disk takes the two for one name, and no entry
+    /// beside it has that one: no two are then sent under one name.
+    fn sentName(w: *const Walker, dir: Fd, name: []const u8, meta: Meta, listed: ListedDir) []const u8 {
+        const by = w.named_by orelse return name;
+        const tracked = by.index.find(w.full.below(by.top).composed) orelse return name;
+        const other = std.fs.path.basenamePosix(tracked.path orelse return name);
+        if (std.mem.eql(u8, other, name) or !hasFile(dir, other, meta)) return name;
+        const bytes = w.names.bytes.items;
+        const found = std.sort.binarySearch(NameSpan, w.names.spans.items[listed.start..listed.end], .{ bytes, other }, struct {
+            fn order(looked: struct { []const u8, []const u8 }, span: NameSpan) std.math.Order {
+                return std.mem.order(u8, looked[1], looked[0][span.off..][0..span.len]);
+            }
+        }.order);
+        return if (found == null) other else name;
     }
 
     /// Whether Git itself ignores the folder that was chosen, `full` being its path: that folder, or
@@ -2295,8 +2404,12 @@ const Walker = struct {
         for (root.holders, scopes) |*holder, *scope| {
             scope.* = .{ .top = holder.top, .first = w.set.firstOf(holder.first), .settings = &holder.settings, .around = w.scope };
             w.scope = scope;
+            w.named_by = .{ .top = holder.top, .index = &holder.settings.index };
         }
-        defer w.scope = null;
+        defer {
+            w.scope = null;
+            w.named_by = null;
+        }
         switch (root.meta.kind) {
             .directory => {
                 switch (w.mode) {
@@ -2323,10 +2436,12 @@ const Walker = struct {
         const set_mark = w.set.mark();
         defer w.set.popTo(set_mark);
         const around = w.scope;
+        const named_around = w.named_by;
         var own_settings: Settings = .{};
         var own: Scope = undefined;
         defer {
             w.scope = around;
+            w.named_by = named_around;
             own_settings.deinit(w.gpa);
         }
         try w.dirs.append(w.gpa, fd);
@@ -2335,19 +2450,38 @@ const Walker = struct {
         defer w.names.popTo(slab_mark);
         const listed = try listInto(&w.names, w.gpa, fd, w.opts.limits.entries, w.root.fold);
         var dir_place = place;
-        if (!dir_place.gitdir and listed.has.head and (listed.has.commondir or (listed.has.objects and listed.has.refs))) {
-            if (isGitDir(fd)) dir_place.gitdir = true;
+        if (!dir_place.gitdir_top and listed.has.head and (listed.has.commondir or (listed.has.objects and listed.has.refs))) {
+            if (isGitDir(fd)) {
+                dir_place.gitdir = true;
+                dir_place.gitdir_top = true;
+            }
         }
         // A worktree that stands below a `.git` folder is one like any other.
         if (dir_place.dot_git and listed.has.dot_git and !w.opts.include_ignored and try topOf(w.gpa, fd, w.opts) != null) dir_place.dot_git = false;
-        if (!dir_place.dot_git and !w.opts.include_ignored) {
+        const only_tracked = switch (dir_place.ignored) {
+            .no, .but_for_submodule => false,
+            .but_for_tracked => true,
+        };
+        if (!dir_place.dot_git and w.opts.include_ignored and listed.has.dot_git) {
+            // No pattern is asked, and nothing its Git files say ends the walk.
+            own_settings.index = try w.indexOf(fd);
+            w.named_by = .{ .top = w.full.length(), .index = &own_settings.index };
+        }
+        if (!dir_place.dot_git and !w.opts.include_ignored and !only_tracked) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
             if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts)) |repository| {
                 defer repository.close();
                 own_settings = try Settings.read(w.gpa, w.opts, &repository, fd);
                 own = .{ .top = w.full.length(), .first = w.set.patterns.items.len, .settings = &own_settings, .around = if (repository.plain) null else around };
                 w.scope = &own;
+                w.named_by = .{ .top = own.top, .index = &own_settings.index };
+                if (repository.plain) dir_place.ignored = .no;
             };
+            // A submodule's folder that holds no repository is one that Git ignores.
+            switch (dir_place.ignored) {
+                .no, .but_for_tracked => {},
+                .but_for_submodule => dir_place.ignored = .but_for_tracked,
+            }
             if (listed.has.gitignore) {
                 if (try readPatterns(w.gpa, fd, ".gitignore", w.opts, .not_followed, null)) |bytes| {
                     defer w.gpa.free(bytes);
@@ -2361,11 +2495,23 @@ const Walker = struct {
         var idx = listed.start;
         while (idx < listed.end) : (idx += 1) {
             const span = w.names.spans.items[idx];
-            try w.entry(fd, span, depth, dir_place);
+            try w.entry(fd, span, depth, dir_place, listed);
         }
     }
 
-    fn entry(w: *Walker, dir: Fd, span: NameSpan, depth: u32, place: Place) Error!void {
+    /// What the repository whose top is open on `fd` tracks; nothing when it cannot be told.
+    fn indexOf(w: *Walker, fd: Fd) Error!Index {
+        var quiet = w.opts.*;
+        quiet.why = null;
+        const repository = Repository.open(w.gpa, fd, &quiet) catch |err| switch (err) {
+            error.SourceUnreadable => return .{},
+            else => |e| return e,
+        } orelse return .{};
+        defer repository.close();
+        return repository.readIndex(w.gpa, &quiet);
+    }
+
+    fn entry(w: *Walker, dir: Fd, span: NameSpan, depth: u32, place: Place, listed: ListedDir) Error!void {
         try w.checkStop();
         switch (w.mode) {
             .stream => if (w.opts.hooks.between) |h| h(w.opts.hooks.ctx),
@@ -2393,13 +2539,25 @@ const Walker = struct {
             w.path.shrinkRetainingCapacity(path_mark);
             w.full.shrinkTo(full_mark);
         }
-        try w.path.append(w.gpa, '/');
-        try w.path.appendSlice(w.gpa, name);
         w.full.push(w.gpa, name) catch |err| return composeError(err);
-        if (!place.dot_git and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
-            if (try w.ignored(isDirectory(meta.kind))) {
-                w.summary.skipped_ignored += 1;
-                return;
+        try w.path.append(w.gpa, '/');
+        try w.path.appendSlice(w.gpa, if (place.dot_git) name else w.sentName(dir, name, meta, listed));
+        const is_dir = isDirectory(meta.kind);
+        var below = place.child(name, fold);
+        const inside = switch (place.ignored) {
+            .no => false,
+            .but_for_tracked, .but_for_submodule => true,
+        };
+        if (!place.dot_git and !w.opts.include_ignored and (inside or !sameName(name, ".git", fold))) {
+            switch (try w.takenAs(is_dir, inside)) {
+                .taken => {},
+                .tracked => below.ignored = .but_for_tracked,
+                .submodule => below.ignored = .but_for_submodule,
+                // Asked for by its name, an env file is sent whatever pattern lists it.
+                .ignored => if (inside or is_dir or !isEnvName(name, fold)) {
+                    w.summary.skipped_ignored += 1;
+                    return;
+                },
             }
         }
         // Asked only of what is sent: reading it would fetch it.
@@ -2432,7 +2590,7 @@ const Walker = struct {
                 w.summary.dirs += 1;
                 if (!place.dot_git and sameName(name, ".git", fold) and !borrows(sub)) w.summary.repositories +|= 1;
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
-                try w.walkDir(sub, depth + 1, place.child(name, fold));
+                try w.walkDir(sub, depth + 1, below);
             },
             .file => try w.sendFile(dir, meta, z, name, place),
             .symlink => {
@@ -2466,9 +2624,15 @@ const Walker = struct {
     /// Ends the walk over an entry of `dir` whose name the computer's disk does not take: its
     /// archive would fail there only once all of it was sent.
     fn fits(w: *Walker, dir: Fd, name: []const u8) Error!void {
-        if (name.len <= guest_name_max) return;
+        const len = w.sentLen();
+        if (len <= guest_name_max) return;
         var dir_buf: [sys.path_max]u8 = undefined;
-        return stop(w.opts, "{s}/{s} has a name of {d} bytes, and a computer's disk takes at most {d}: give it a shorter one, then import again.", .{ realPathOf(dir, &dir_buf) orelse "", name, name.len, guest_name_max });
+        return stop(w.opts, "{s}/{s} has a name of {d} bytes, and a computer's disk takes at most {d}: give it a shorter one, then import again.", .{ realPathOf(dir, &dir_buf) orelse "", name, len, guest_name_max });
+    }
+
+    /// How long the name is that the entry `path` is at is sent under.
+    fn sentLen(w: *const Walker) usize {
+        return std.fs.path.basenamePosix(w.path.items).len;
     }
 
     /// Whether a link in the folder being walked, with text `text`, reaches outside the root once
@@ -2486,11 +2650,16 @@ const Walker = struct {
 
     /// Sends a regular file: `z` named under `dir`, or `dir` itself, open, when `z` is null.
     fn sendFile(w: *Walker, dir: Fd, meta: Meta, z: ?[:0]const u8, name: []const u8, place: Place) Error!void {
-        const git_config = if (z == null) w.root.git_config else place.gitConfig(name, w.root.fold);
+        const content = if (z == null) w.root.content else place.content(name, w.root.fold);
+        const is_config, const is_log = switch (content) {
+            .plain => .{ false, false },
+            .git_config => .{ true, false },
+            .git_log => .{ false, true },
+        };
         switch (w.mode) {
             // A name too long ends the import only when its file is one that is sent, which takes
             // opening it to know.
-            .plan => if (name.len <= guest_name_max and (!git_config or !w.opts.https_remotes)) {
+            .plan => if (w.sentLen() <= guest_name_max and (!is_config or !w.opts.https_remotes)) {
                 try w.count(meta.size);
                 w.summary.files += 1;
                 return;
@@ -2525,27 +2694,39 @@ const Walker = struct {
             }
         }
         try w.fits(dir, name);
-        if (git_config) {
-            const bytes = readWhole(w.gpa, fd, before, w.opts.limits.ignore_file) catch |err| switch (err) {
+        if (is_config or is_log) {
+            const max = if (is_log) w.opts.limits.log_file else w.opts.limits.ignore_file;
+            if (is_log and before.size > max) {
+                w.summary.skipped_unreadable += 1;
+                return;
+            }
+            const bytes = readWhole(w.gpa, fd, before, max) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.SourceChanged => return error.SourceChanged,
                 error.Unreadable => return error.SourceUnreadable,
             };
             defer w.gpa.free(bytes);
-            const scanned = try remotes.scan(w.gpa, bytes, .{ .https_remotes = w.opts.https_remotes });
-            defer w.gpa.free(scanned.text);
-            w.summary.ssh_remotes +|= scanned.ssh_remotes;
-            w.summary.remotes_rewritten +|= scanned.remotes_rewritten;
-            w.summary.credentials_removed +|= scanned.credentials_removed;
-            try w.count(scanned.text.len);
+            const text = if (is_log) blk: {
+                const stripped = try free_text.stripAll(w.gpa, bytes, .log);
+                w.summary.credentials_removed +|= stripped.removed;
+                break :blk stripped.text;
+            } else blk: {
+                const scanned = try remotes.scan(w.gpa, bytes, .{ .https_remotes = w.opts.https_remotes });
+                w.summary.ssh_remotes +|= scanned.ssh_remotes;
+                w.summary.remotes_rewritten +|= scanned.remotes_rewritten;
+                w.summary.credentials_removed +|= scanned.credentials_removed;
+                break :blk scanned.text;
+            };
+            defer w.gpa.free(text);
+            try w.count(text.len);
             w.summary.files += 1;
             switch (w.mode) {
                 .plan => return,
                 .stream => {},
             }
-            try w.header(.{ .path = w.path.items, .kind = .file, .mode = before.mode, .mtime = mtimeOf(before), .size = scanned.text.len });
-            try w.data(scanned.text);
-            try w.pad(scanned.text.len);
+            try w.header(.{ .path = w.path.items, .kind = .file, .mode = before.mode, .mtime = mtimeOf(before), .size = text.len });
+            try w.data(text);
+            try w.pad(text.len);
             return;
         }
         try w.count(before.size);
@@ -2615,6 +2796,8 @@ const fixture = @import("fixture_test.zig");
 
 test {
     _ = compose;
+    _ = free_text;
+    _ = @import("index.zig");
     _ = @import("walk_git_test.zig");
 }
 
@@ -2722,7 +2905,11 @@ fn reference(a: std.mem.Allocator, nodes: []const Node, ignored: *const std.Stri
             s.skipped_env += 1;
             continue;
         }
-        if (ignored.contains(n.rel) and !opts.include_ignored) {
+        const env_file = env and switch (n.kind) {
+            .dir => false,
+            .file, .link, .fifo, .socket => true,
+        };
+        if (ignored.contains(n.rel) and !opts.include_ignored and !env_file) {
             s.skipped_ignored += 1;
             continue;
         }
