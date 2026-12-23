@@ -314,6 +314,49 @@ import Testing
         await h.stop()
     }
 
+    /// A program whose held requests come and go moves no sign-in link: the link of another computer stands
+    /// where it was, and its answers take a click meanwhile.
+    @Test func heldRequestsThatComeAndGoLeaveALinkWhereItIs() async throws {
+        let h = Harness()
+        try await h.start()
+        let web = try await h.setUpComputer("web", mode: .limited)
+        let api = try await h.setUpComputer("api", mode: .limited)
+        _ = try #require(h.engine.requestLink(web))
+        try await h.converge("the link")
+        let strip = ShellWaitingAsksStrip(store: h.store, narrow: false, maxHeight: 400)
+        let hosted = HostedView(VStack(spacing: 0) { strip; Spacer(minLength: 0) }, width: 900, height: 700)
+        defer { hosted.close() }
+        await hosted.settle { hosted.middle(ofButton: "Open in browser") != nil }
+        let place = try #require(hosted.middle(ofButton: "Open in browser"))
+
+        // Each request is a new one, gone a moment later: for longer than a row waits to take clicks.
+        var moved: [CGFloat] = []
+        let began = ContinuousClock.now
+        var n = 0
+        while n < 6 || began.duration(to: .now) < RowStanding.wait * 3 {
+            n += 1
+            let line = try #require(h.engine.holdRequest(api, host: "example.com", path: "/" + String(repeating: "a", count: n)))
+            try await h.converge("held")
+            await hosted.settle { hosted.reads("GET /" + String(repeating: "a", count: n)) }
+            #expect(hosted.reads("GET /" + String(repeating: "a", count: n)), "the request is listed beside the link")
+            if let y = hosted.middle(ofButton: "Open in browser")?.y, abs(y - place.y) >= 0.5 { moved.append(y - place.y) }
+            h.engine.endHold(api, line: line)
+            let ended = try #require(h.engine.currentState.askLines.first { $0.line == line })
+            await h.store.submitAnswered(.dismissAsk(computer: api, fingerprint: ended.fingerprint, line: line))
+            try await h.converge("gone")
+            await hosted.settle(for: 5)
+        }
+        #expect(moved.isEmpty, "the link moved by \(moved)")
+
+        // One more has just come: the answers of the link take a click at once.
+        _ = h.engine.holdRequest(api, host: "example.com", path: "/last")
+        try await h.converge("held")
+        await hosted.settle { hosted.reads("GET /last") }
+        try hosted.click(try #require(hosted.middle(ofButton: "Open in browser")))
+        #expect(h.store.actions.underWay.contains { $0.kind == .approveLink } || h.store.projection?.links.isEmpty == true)
+        await h.stop()
+    }
+
     /// A server that is off is named, and nobody is told to start this Mac's engine for it.
     @Test func aServerOutOfReachIsNamed() {
         let unreachable = RavineError.failed(.engineUnreachable, message: "")

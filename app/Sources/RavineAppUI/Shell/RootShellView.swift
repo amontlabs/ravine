@@ -1057,8 +1057,10 @@ private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: Vie
 
 // MARK: - Waiting asks strip
 
-/// What waits for the owner: requests a limited computer held for an answer, then browser
-/// sign-in links. Global on Overview and scoped to the active computer in Workspace. Capped at
+/// What waits for the owner: browser sign-in links, then requests a limited computer held for an
+/// answer. Links come first because a program makes held requests come and go as fast as it likes:
+/// above a link they would move it each time, and its answers take no click until it stood still
+/// (`RowStanding`). Global on Overview and scoped to the active computer in Workspace. Capped at
 /// 3 visible rows with an expand row for the rest, and at a third of the window, past which they
 /// scroll: programs choose how many wait and how long each is, and the screen under them stays.
 struct ShellWaitingAsksStrip: View {
@@ -1091,8 +1093,8 @@ struct ShellWaitingAsksStrip: View {
     private var visibleItems: [WaitingItem] {
         guard let p = store.projection, !p.computers.isEmpty else { return [] }
         let scoped = { (computer: UInt64) in store.activeComputerId.map { $0 == computer } ?? true }
-        let held = p.askLines.filter { scoped($0.computer) }
-        return held.map(WaitingItem.held) + p.links.filter { scoped($0.computer) }.map(WaitingItem.link)
+        return p.links.filter { scoped($0.computer) }.map(WaitingItem.link)
+            + p.askLines.filter { scoped($0.computer) }.map(WaitingItem.held)
     }
 
     var body: some View {
