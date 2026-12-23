@@ -456,6 +456,16 @@ const World = struct {
         try w.log(some);
     }
 
+    /// The kernel writes the data of file `ino` in place, over what was there.
+    fn writeData(w: *World, ino: u32) !void {
+        const at = image.inodeBytes(w.mem.img, ino);
+        const b = ext4.le32(at, 60);
+        if (ext4.le16(at, 0) == 0 or ext4.le16(at, 26) == 0 or b < 26 or b >= other or w.inLog(b)) return;
+        w.next_file += 1;
+        for ([_]*Disk{ &w.mem, &w.own }) |d| std.mem.writeInt(u32, d.of(b)[0..4], w.next_file, .little);
+        try w.put(b, w.own.of(b));
+    }
+
     /// The kernel writes its superblock in place, outside the log, with the time.
     fn superInPlace(w: *World) !void {
         w.next_file += 1;
@@ -595,7 +605,7 @@ const World = struct {
         const rand = w.rand;
         const pos = 1 + rand.uintLessThan(u32, w.len - 1);
         const spare = w.spare.of(0);
-        switch (rand.uintLessThan(u8, 20)) {
+        switch (rand.uintLessThan(u8, 21)) {
             // A block as it was, in its place or over a copy in the journal, or in both.
             0...3 => {
                 const x = w.past.items[rand.uintLessThan(usize, w.past.items.len)];
@@ -679,12 +689,36 @@ const World = struct {
             15, 16 => try w.round(),
             17 => try w.moveJournal(),
             // The superblock with another first inode, in place, or given by a transaction where the next one
-            // goes.
+            // goes. The kernel may write its own over it then, and root say that the log is empty.
             18 => {
                 @memcpy(w.spare.img, w.mem.img);
                 w.spare.of(w.at).* = w.own.of(w.at).*;
                 std.mem.writeInt(u32, w.spare.of(0)[1024 + 0x54 ..][0..4], 11 + rand.uintLessThan(u32, 3), .little);
-                if (rand.boolean()) try w.put(0, w.spare.of(0)) else try w.give(&.{0});
+                if (rand.boolean()) try w.put(0, w.spare.of(0)) else {
+                    try w.give(&.{0});
+                    if (rand.boolean()) try w.superInPlace();
+                    if (rand.boolean()) {
+                        const js = w.spare.of(w.at);
+                        std.mem.writeInt(u32, js[0x18..0x1C], w.j.seq + 1, .big);
+                        std.mem.writeInt(u32, js[0x1C..0x20], 0, .big);
+                        image.sealJournal(js);
+                        try w.put(w.at, js);
+                    }
+                }
+            },
+            // A file's inode with another block, in its place, and the kernel writes the one it had.
+            19 => {
+                if (rand.boolean()) {
+                    try w.checkpoint(w.txns.items.len);
+                    try w.moveTail();
+                }
+                const ino = image.first_ino + rand.uintLessThan(u32, 24);
+                const b = image.inodeBlock(ino);
+                @memcpy(w.spare.img, w.mem.img);
+                const start_at = image.inodeBytes(w.spare.img, ino)[60..64];
+                std.mem.writeInt(u32, start_at, 26 + rand.uintLessThan(u32, 20), .little);
+                try w.put(b, w.spare.of(b));
+                try w.writeData(ino);
             },
             // Anything, anywhere but over the superblock.
             else => {
@@ -922,9 +956,10 @@ fn play(seed: u64) !void {
     w.tears = seed % 4 == 1;
     try w.start();
     for (0..60) |_| {
-        switch (rand.uintLessThan(u8, 17)) {
+        switch (rand.uintLessThan(u8, 20)) {
             0...5 => try w.commit(),
             16 => try w.superInPlace(),
+            17...19 => try w.writeData(image.first_ino + rand.uintLessThan(u32, 24)),
             6, 7 => {
                 const n = rand.uintAtMost(usize, w.txns.items.len);
                 try w.checkpoint(n);
