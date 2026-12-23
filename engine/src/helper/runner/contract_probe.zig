@@ -152,9 +152,9 @@ pub fn probe(path: []const u8) !void {
     try expectAnswer(path, .{ .apply_policy = .{ .epoch = 5, .mode = .limited, .hosts = &.{"not a host"} } }, .bad_command);
     try expectAnswer(path, .{ .open_port = .{ .port_id = 7, .link_url = "https://a.example/\x01" } }, .bad_command);
 
-    // Held by its state: a checkpoint's id is newer than the last.
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .ok);
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .failed);
+    // Held by its state: a checkpoint's id is newer than the last. Asked again for one it made, by an
+    // engine that did not hear so, it says so again.
+    for (0..2) |_| try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .ok);
     try expectAnswer(path, .{ .checkpoint = .{ .id = 39 } }, .failed);
     // A policy older than the one applied: a widening fails, a narrowing is already in force.
     try expectAnswer(path, .{ .apply_policy = .{ .epoch = 50, .mode = .limited } }, .ok);

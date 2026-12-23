@@ -284,8 +284,8 @@ const StubOpener = struct {
 /// `managed.Runner.command` gives them (`fakes-share-contract-tests`, held to the same probes,
 /// `helper_runner.contract_probe`): a policy older than the one applied is a widening refused or
 /// a narrowing already in force; one at the epoch applied is applied only as far as both allow,
-/// and answered ok only when that is the policy sent; a checkpoint's id is newer than the last; a
-/// fork is of a checkpoint taken, onto a folder with no disk yet; a sign-in port is opened once,
+/// and answered ok only when that is the policy sent; a checkpoint's id is newer than the last, or
+/// that of one made; a fork is of a checkpoint taken, onto a folder with no disk yet; a sign-in port is opened once,
 /// on a link that parses, whatever the machine's phase, as the runner takes ports before it
 /// looks at its state, and asked again for the same link it is open already; pause and resume of a computer already there change nothing; a restore
 /// waits for the helper to be stopped; the lifeline is handed over once.
@@ -420,6 +420,7 @@ const HelperModel = struct {
                 .waiting, .holding, .exited => refused,
             },
             .checkpoint => |k| blk: {
+                if (slotOf(m.taken[0..m.taken_len], k.id) != null) break :blk ok;
                 if (k.id <= m.last_checkpoint or m.taken_len == m.taken.len) break :blk failed;
                 m.last_checkpoint = k.id;
                 m.taken[m.taken_len] = k.id;
@@ -1133,7 +1134,7 @@ test "planted fault: the contract helper's real socket server refuses invalid co
         try stamp.start();
         defer stamp.stop();
         try testing.expectError(error.ContractAnswerWrong, contract_probe.probe(try stamp.socketPath(&sb)));
-        // What it lets through: a repeated checkpoint, a repeated port, a fork of nothing.
+        // What it lets through: an older checkpoint, a port of another link, a fork of nothing.
         try testing.expectError(error.ContractAnswerWrong, contract_probe.expectAnswer(try stamp.socketPath(&sb), .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/x" } }, .refused));
     }
     // Planted fault: a helper that gives a preview still open another key each time is caught.

@@ -1850,7 +1850,11 @@ pub const Runner = struct {
                 return !w.r.stopping.load(.acquire) and peerThere(w.asker);
             }
         };
-        const made = r.hook.takeMomentIf(id, Waiting{ .r = r, .asker = asker }, Waiting.wanted) catch return failed;
+        const made = r.hook.takeMomentIf(id, Waiting{ .r = r, .asker = asker }, Waiting.wanted) catch |err| return switch (err) {
+            // Asked again by an engine that did not hear of it: the same request, the same answer.
+            error.Stale => if (r.holdsCheckpoint(id)) .ok else failed,
+            else => failed,
+        };
         if (!made) return refused;
         // Only of a moment made: a mark says that the lines from before its checkpoint have come.
         if (r.link) |l| l.diskAt(id);
@@ -1864,6 +1868,17 @@ pub const Runner = struct {
         // With no boundary to ask, no connection is known to begin after this.
         r.bridge.checkpoint(if (r.net.shared) |s| s.lastNumber() else std.math.maxInt(u64));
         return .ok;
+    }
+
+    /// Whether checkpoint `id` was made and is on the disk: it is in the chain, and no flush that was
+    /// to take it is still to come or failed. The disk's turn is held.
+    fn holdsCheckpoint(r: *Runner, id: u64) bool {
+        const store = if (r.store) |*s| s else return false;
+        r.hook.enter();
+        defer r.hook.leave();
+        if (store.disk_unsure or std.mem.indexOfScalar(u64, store.moments[0..store.moment_count], id) != null) return false;
+        const chain = storage.chain.Chain.load(store.s) catch return false;
+        return std.mem.indexOfScalar(u64, chain.deltaIds(), id) != null or std.mem.indexOfScalar(u64, chain.baseIds(), id) != null;
     }
 
     fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64, asker: Fd) control.Reply {

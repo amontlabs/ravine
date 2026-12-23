@@ -1115,8 +1115,9 @@ fn caseCheckpointAndFork(slot: usize) !void {
     var now: [storage.ext4.block_size]u8 = undefined;
     try readBlock(disk, block, &now);
     try testing.expectEqualSlices(u8, &after, &now);
-    // A checkpoint's id must be newer than the last.
-    try expectErr(.failed, try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    // Asked again, as by an engine that did not hear the answer, it is the same checkpoint: what it holds
+    // and its moment stay.
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
     // The disk tap's lines, which no recorder took yet: where the disk was at the start, then the
     // moment, once. A change after it names it.
     {
