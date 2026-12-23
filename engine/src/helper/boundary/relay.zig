@@ -1438,7 +1438,7 @@ const Connection = struct {
             const now = self.registry().verdict(.{ .host = self.host }, false, &rule_text);
             if (now.v.denies() and !self.listedOrAllowed(now.v)) {
                 self.shared.holds.useUp(y);
-                self.refuseWithRule("denied-by-rule", clienthello.alert_access_denied, &hello, now.rule, now.version);
+                self.refuseWithRule(policy.refusalOf(now.v), clienthello.alert_access_denied, &hello, now.rule, now.version);
                 return;
             }
         }
@@ -1678,11 +1678,14 @@ const Connection = struct {
                 // A connection Ravine does not read carries no words: it is refused in TLS's own
                 // terms. One whose program left is told nothing.
                 switch (why) {
-                    .closed => self.endClient(false),
+                    .closed => if (self.entry.isCut())
+                        self.refuse("policy-narrowed", clienthello.alert_access_denied, hello)
+                    else
+                        self.endClient(false),
                     .rule => {
                         var rt: policy.RuleText = undefined;
                         const now = self.registry().verdict(.{ .host = self.host }, false, &rt);
-                        self.refuseWithRule("denied-by-rule", clienthello.alert_access_denied, hello, now.rule, now.version);
+                        self.refuseWithRule(policy.refusalOf(now.v), clienthello.alert_access_denied, hello, now.rule, now.version);
                     },
                     .you => self.refuse("denied-by-you", clienthello.alert_access_denied, hello),
                     .other_copy => self.refuse("another-copy-went-on", clienthello.alert_access_denied, hello),
@@ -2830,12 +2833,17 @@ const Exchange = struct {
             .refuse => |why| {
                 self.note("\"hold-ended\",\"how\":\"{t}\",\"fingerprint\":\"{x}\"", .{ why, fp.key });
                 switch (why) {
-                    // Nobody listens: nothing comes back (`program-gives-up-first`).
-                    .closed => return error.Closed,
+                    // Nobody listens: nothing comes back (`program-gives-up-first`). A newer policy
+                    // may have cut the connection instead: the record says which.
+                    .closed => {
+                        if (self.conn.entry.isCut()) self.note("\"request-refused\",\"why\":\"policy-narrowed\"", .{});
+                        return error.Closed;
+                    },
                     .rule => {
                         var http_text: policy.RuleText = undefined;
                         var tool_text: policy.RuleText = undefined;
                         const now = self.decidedNow(fp, facts, &http_text, &tool_text);
+                        self.noteNoRule(&now);
                         self.refuseNow(&now, route);
                     },
                     .you => self.refuseRequest(route, .{ .you_denied = self.conn.host }),
@@ -2878,8 +2886,11 @@ const Exchange = struct {
                     self.note("\"request-refused\",\"why\":\"tool-the-provider-runs\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{ fp.key, t.version }),
             }
         } else switch (at) {
-            .release => self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.http.rule, now.version }),
-            .forward => self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.http.rule, now.version }),
+            .release => {
+                self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.http.rule, now.version });
+                self.noteNoRule(&now);
+            },
+            .forward => self.note("\"request-refused\",\"why\":\"{s}\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ now.http.why, fp.key, now.http.rule, now.version }),
         }
         self.refuseNow(&now, route);
         return null;
@@ -2899,7 +2910,8 @@ const Exchange = struct {
     /// What the rules in force say of a request a hold let go or ended: the verdict on its host,
     /// method and path, and, on a model call the tool rules decide, the verdict on its tools.
     const Now = struct {
-        http: struct { action: ?rules.Action, rule: []const u8, reason: []const u8 },
+        /// `why` is what a refusal by it says in the record.
+        http: struct { action: ?rules.Action, rule: []const u8, reason: []const u8, why: []const u8 },
         version: u64,
         tools: ?ToolsNow,
 
@@ -2923,10 +2935,17 @@ const Exchange = struct {
     fn decidedNow(self: *Exchange, fp: *const hold.Fingerprint, facts: rules.Facts, http_text: *policy.RuleText, tool_text: *policy.RuleText) Now {
         const got = self.conn.registry().verdict(facts, false, http_text);
         return .{
-            .http = .{ .action = self.actionOf(got.v), .rule = got.rule, .reason = http_text.reasonText() },
+            .http = .{ .action = self.actionOf(got.v), .rule = got.rule, .reason = http_text.reasonText(), .why = policy.refusalOf(got.v) },
             .version = got.version,
             .tools = if (fp.tools_ruled) self.toolsNow(fp.tools[0..fp.tools_len], fp.tools_overflow, tool_text) else null,
         };
+    }
+
+    /// Says why a held request ended, when it is that no rule or list lets its host through any more:
+    /// the record holds the end of a hold as a rule's.
+    fn noteNoRule(self: *Exchange, now: *const Now) void {
+        if (now.http.rule.len > 0 or now.byTools() != null) return;
+        self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"\",\"rule_version\":{d}", .{ now.http.why, now.version });
     }
 
     /// The verdict of the tool rules in force on a model call that turns on `tools` past the
@@ -6921,6 +6940,66 @@ fn waitNoneLive(h: *Harness) !void {
         _ = net.leftMs(deadline) catch return error.StillServed;
         pauseMs(2);
     }
+}
+
+/// The `why` of the first `kind` line of the record that has one, empty when none does.
+fn whyIn(lines: []const u8, comptime kind: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |line| {
+        if (std.mem.find(u8, line, "\"kind\":\"" ++ kind ++ "\"") == null) continue;
+        const start = "\"why\":\"";
+        const at = (std.mem.find(u8, line, start) orelse continue) + start.len;
+        return line[at .. std.mem.findScalarPos(u8, line, at, '"') orelse line.len];
+    }
+    return "";
+}
+
+test "a held connection that a setting ended is recorded with that reason, and with a rule only when one denies it" {
+    const asks = "\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\"";
+    const holds = "\"rules\":[{\"id\":\"ask\",\"action\":\"hold\",\"host\":\"new.example\"}],\"roots\":\"r\"";
+    const cases = [_]struct { first: []const u8, next: []const u8, why: []const u8 }{
+        .{ .first = asks, .next = "\"mode\":\"closed\",\"roots\":\"r\"", .why = "network-closed" },
+        .{ .first = asks, .next = "\"mode\":\"limited\",\"roots\":\"r\"", .why = "host-not-on-the-list" },
+        .{ .first = asks, .next = asks ++ ",\"rules\":[{\"id\":\"no\",\"action\":\"deny\",\"host\":\"new.example\"}]", .why = "denied-by-rule" },
+        // Held still by the same rule: only the network's setting ends it.
+        .{ .first = "\"mode\":\"open\"," ++ holds, .next = "\"mode\":\"limited\",\"allow\":[\"new.example\"]," ++ holds, .why = "policy-narrowed" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.next});
+        var buf: [512]u8 = undefined;
+        const h = try Harness.create(try std.fmt.bufPrint(&buf, "{{\"computer\":\"c1\",\"epoch\":1,{s}}}", .{case.first}), null);
+        defer h.destroy();
+        h.shared.test_any_resolved = true;
+        var path_buf: [128]u8 = undefined;
+        const path = try testSocketPath(&path_buf, "heldwhy");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const fd = try handOffAndHold(path, net.Address.loopback(9), "new.example");
+        defer net.close(fd);
+        try waitParked(h, 1);
+        try h.apply(try std.fmt.bufPrint(&buf, "{{\"computer\":\"c1\",\"epoch\":2,\"rule_version\":2,{s}}}", .{case.next}), 3000);
+        const why = whyIn(try h.lines(), "connection");
+        errdefer std.debug.print("said: {s}\n", .{why});
+        // Cut by the setting before the hold was decided again, or decided again first.
+        if (!std.mem.eql(u8, why, "policy-narrowed")) try testing.expectEqualStrings(case.why, why);
+    }
+}
+
+test "a held request that a setting ended is recorded with that reason" {
+    var r: ReadRig = undefined;
+    try r.start(read_new, true);
+    defer r.stop();
+    var p = try r.tls.program(r.path, r.host.port);
+    defer p.end(false);
+    try p.writeAll(post_x, 3000);
+    try waitParked(r.h, 1);
+    try r.h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","read":["new.example"],"roots":"r"}
+    , 3000);
+    const why = whyIn(try r.h.lines(), "request-refused");
+    errdefer std.debug.print("said: {s}\n", .{why});
+    if (!std.mem.eql(u8, why, "policy-narrowed")) try testing.expectEqualStrings("host-not-on-the-list", why);
 }
 
 test "a request whose program left while its host was reached is not sent, and its yes lets the next copy go" {

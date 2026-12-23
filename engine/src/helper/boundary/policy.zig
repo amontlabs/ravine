@@ -141,7 +141,7 @@ pub const RuleText = struct {
 };
 
 /// What a refusal by `v` says in the record.
-fn refusalOf(v: rules.Verdict) []const u8 {
+pub fn refusalOf(v: rules.Verdict) []const u8 {
     return switch (v.by) {
         .rule => "denied-by-rule",
         .closed => "network-closed",

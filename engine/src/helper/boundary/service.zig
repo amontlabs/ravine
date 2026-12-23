@@ -616,8 +616,9 @@ const Channel = struct {
                 switch (why) {
                     // Nobody listens, or a newer policy cut the connection.
                     .closed => {
+                        if (self.entry.isCut()) return self.cutCall(call.method orelse "", call.path orelse "");
                         self.told(f);
-                        return if (self.entry.isCut()) error.Cut else error.Closed;
+                        return error.Closed;
                     },
                     .rule => {
                         var text: policy.RuleText = undefined;
@@ -2244,6 +2245,26 @@ test "a call or a reply that stops half way is told to the record" {
     var buf: [4096]u8 = undefined;
     while (try p.readSome(&buf) != 0) {}
     try testing.expect(std.mem.find(u8, try b.lines(), "\"why\":\"nothing-moved-in-time\"") != null);
+}
+
+test "a held call that a revoke ended is recorded as cut by it, not as closed by its program" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", local_rules);
+    defer b.close();
+    const p = try b.connect(service.port);
+    defer net.close(p.fd);
+    try p.write("POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}");
+    try waitParked(b.h, 1);
+    // The port is taken away, and the rules that hold the call stay.
+    var rules_buf: [2048]u8 = undefined;
+    var cfg_buf: [4096]u8 = undefined;
+    try b.h.apply(try policyText(&cfg_buf, 2, "limited", service.port, 0, try withPort(&rules_buf, local_rules, service.port)), 3000);
+    const lines = try b.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"verdict\":\"cut\",\"why\":\"grant-revoked\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"closed\"") == null);
 }
 
 test "a call whose fact cannot be written is refused and never reaches the service" {
