@@ -223,6 +223,8 @@ pub const Engine = struct {
     /// While set, the listening socket is not waited on, until this awake time: a connection
     /// that could not be taken stays waiting, and would wake the loop again at once.
     accept_paused_until: ?u64 = null,
+    /// The last remove of an extension each session made that let its manifest go (`noteLetGo`).
+    let_go: [core.limits.sessions]CallName = @splat(.{}),
     // Buffers, made once at start.
     out_buf: *socket.FrameBuf,
     read_request: *api.Read,
@@ -1133,7 +1135,30 @@ pub const Engine = struct {
                 return self.callRefused(c, msg, .unknown_extension);
             }
         }
-        try self.handToCore(c, msg, 0, RemoveSink{ .call = .{ .engine = self, .c = c, .msg = msg }, .id = id.* });
+        const sink: CallSink = .{ .engine = self, .c = c, .msg = msg };
+        // A repeat of a remove that was carried out whole lets nothing go: what the store holds under
+        // that name now was imported since.
+        if (self.hasLetGo(msg)) return self.handToCore(c, msg, 0, sink);
+        try self.handToCore(c, msg, 0, RemoveSink{ .call = sink, .id = id.* });
+    }
+
+    /// A call by its session and its number in it. No session is numbered 0.
+    const CallName = struct { session: u64 = 0, number: u64 = 0 };
+
+    fn hasLetGo(self: *const Engine, msg: *const socket.Message) bool {
+        for (self.let_go) |n| if (n.session == msg.header.session and n.number == msg.header.number) return true;
+        return false;
+    }
+
+    /// Notes that the remove `msg` let its manifest go. A session's last call alone is ever
+    /// repeated, so each session has one place, and one that is over gives its place back.
+    fn noteLetGo(self: *Engine, msg: *const socket.Message) void {
+        const place = for (&self.let_go) |*n| {
+            if (n.session == msg.header.session) break n;
+        } else for (&self.let_go) |*n| {
+            if (indexOf(&self.rt.store.state.sessions, @as(api.SessionId, @fromBackingInt(n.session))) == null) break n;
+        } else return;
+        place.* = .{ .session = msg.header.session, .number = msg.header.number };
     }
 
     /// A remove's answer: once the core accepted it, the manifest leaves the store, and so the
@@ -1150,7 +1175,10 @@ pub const Engine = struct {
             switch (a) {
                 .reply => |reply| switch (reply) {
                     .accepted => |acc| switch (acc) {
-                        .extension_removed => s.call.engine.letGo(s.id.slice()) catch return s.call.answer(.{ .reply = .{ .refused = .write_failed } }),
+                        .extension_removed => {
+                            s.call.engine.letGo(s.id.slice()) catch return s.call.answer(.{ .reply = .{ .refused = .write_failed } });
+                            s.call.engine.noteLetGo(s.call.msg);
+                        },
                         .unchanged, .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .ports_granted, .ports_revoked => {},
                     },
                     .refused => {},
@@ -9604,4 +9632,58 @@ test "a diff across a checkpoint whose line is lost says of no file that it was 
     // One that does not cross what is missing is as it was.
     _ = try a.diff(30, 31, null);
     _ = try a.diff(1, 2, null);
+}
+
+test "a removal of an extension sent again leaves the one imported since" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    const h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.sink = .{};
+    e.conns = @splat(.{});
+    e.let_go = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    e.registry = .init(gpa);
+    defer e.registry.deinit();
+    e.store_refused = null;
+    e.registry.store = .{ .io = std.testing.io, .dir = tmp.dir };
+    const q = try gpa.create(api.ExtensionImport);
+    defer gpa.destroy(q);
+    q.* = .{ .manifest = try api.ManifestBytes.init(store_test_manifest) };
+    _ = try e.extensionImport(q);
+    try std.testing.expect(e.registry.find("acme") != null);
+
+    const acme = try api.ExtensionId.init("acme");
+    const body = try gpa.create([api.body_size_max]u8);
+    defer gpa.destroy(body);
+    const request: api.Request = .{ .history = e.rt.state().history, .call = .{ .extensions = .{ .remove = .{ .id = acme } } } };
+    const bytes = try api.encodeToBuffer(api.Request, &request, body);
+    const msg: socket.Message = .{ .header = HostCalls.header(.request, h.session, h.number, bytes), .body = bytes };
+    // Its caller is gone before the answer.
+    var gone: Conn = .{};
+    try e.extensionRemove(&gone, &msg, request.history, &acme);
+    try std.testing.expect(e.reply.call == .accepted);
+    try std.testing.expect(e.registry.find("acme") == null);
+    // Someone imports it again, and then the first caller sends its removal again.
+    _ = try e.extensionImport(q);
+    try e.extensionRemove(&gone, &msg, request.history, &acme);
+    try std.testing.expect(e.reply.call == .accepted);
+    try std.testing.expect(e.registry.find("acme") != null);
+    // A removal of its own takes that one out too.
+    const later: socket.Message = .{ .header = HostCalls.header(.request, h.session, h.number + 1, bytes), .body = bytes };
+    try e.extensionRemove(&gone, &later, request.history, &acme);
+    try std.testing.expect(e.reply.call == .accepted);
+    try std.testing.expect(e.registry.find("acme") == null);
 }
