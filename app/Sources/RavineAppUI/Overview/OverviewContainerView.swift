@@ -16,6 +16,9 @@ struct OverviewContainerView: View {
 
     @State private var selectedEntryId: HistoryEntry.ID?
     @State private var confirmingEntryId: HistoryEntry.ID?
+    /// The restore sent from the question asked. Kept here: its row offers none while the restore runs, and
+    /// may offer it again long after.
+    @State private var restoreSent: Submission?
     /// The entry whose question to restore can be seen.
     @State private var seenQuestion: HistoryEntry.ID?
     @State private var sightRequest: HistorySightRequest?
@@ -156,6 +159,7 @@ struct OverviewContainerView: View {
                         }
                     ),
                     confirmingEntryId: $confirmingEntryId,
+                    restoreSent: $restoreSent,
                     seenQuestion: $seenQuestion,
                     sightRequest: sightRequest
                 )
@@ -219,6 +223,10 @@ struct OverviewContainerView: View {
         .onChange(of: searchQuery) { _, _ in
             if searchFieldFocused { searchSuggestionsOpen = true }
         }
+        .onChange(of: OverviewInlineRestore.isAnswered(store.sent(restoreSent))) { _, answered in
+            if answered { confirmingEntryId = nil }
+        }
+        .onChange(of: confirmingEntryId) { restoreSent = nil }
         .onChange(of: selected == nil) { _, gone in
             if gone, selectedEntryId != nil { selectedEntryId = nil }
         }
@@ -389,6 +397,10 @@ struct HistorySightRequest: Equatable {
 
 /// The restore a row of History asks to confirm.
 enum OverviewInlineRestore {
+    /// Whether the restore sent from a question ended done: the question is then answered for good. One
+    /// that failed is asked again, with why.
+    static func isAnswered(_ sent: SentAction?) -> Bool { sent?.isDone == true }
+
     /// The restore the entry `id` can ask to confirm.
     private static func asked(
         _ id: HistoryEntry.ID, in all: [HistoryEntry]

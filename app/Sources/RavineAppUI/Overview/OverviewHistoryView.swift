@@ -97,6 +97,7 @@ struct OverviewHistoryView: View {
     let isFiltered: Bool
     let selectedEntryId: Binding<HistoryEntry.ID?>
     let confirmingEntryId: Binding<HistoryEntry.ID?>
+    let restoreSent: Binding<Submission?>
     /// The entry whose question to restore can be seen, as the list scrolls.
     let seenQuestion: Binding<HistoryEntry.ID?>
     let sightRequest: HistorySightRequest?
@@ -123,6 +124,7 @@ struct OverviewHistoryView: View {
                                     entry: entry,
                                     selected: selectedEntryId.wrappedValue == entry.id,
                                     confirmingRestore: confirmingEntryId.wrappedValue == entry.id,
+                                    restoreMine: restoreSent,
                                     narrow: narrow,
                                     extraNarrow: extraNarrow,
                                     onSelect: {
@@ -234,6 +236,7 @@ private struct HistoryRow: View {
     let entry: HistoryEntry
     let selected: Bool
     let confirmingRestore: Bool
+    @Binding var restoreMine: Submission?
     let narrow: Bool
     let extraNarrow: Bool
     let onSelect: @MainActor () -> Void
@@ -243,7 +246,6 @@ private struct HistoryRow: View {
     let onQuestionSeen: @MainActor (Bool) -> Void
 
     @State private var hovering = false
-    @State private var restoreMine: Submission?
     @State private var lastTapTime: TimeInterval = 0
     @Environment(\.palette) private var palette
 
@@ -359,10 +361,7 @@ private struct HistoryRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button("Cancel") {
-                    restoreMine = nil
-                    onCancelRestore()
-                }
+                Button("Cancel") { onCancelRestore() }
                 .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
 
                 ActionButton(title: "Restore", role: .primary, size: .compact, isBusy: busy) {
@@ -380,12 +379,6 @@ private struct HistoryRow: View {
         }
         .padding(.top, 6)
         .padding(.leading, timeWidth)
-        .onChange(of: sent?.isDone == true) { _, done in
-            if done {
-                restoreMine = nil
-                onCancelRestore()
-            }
-        }
     }
 
     @ViewBuilder
