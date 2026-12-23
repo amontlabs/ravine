@@ -1757,6 +1757,9 @@ pub const SecretSummary = struct {
     name: SecretName,
     allowed_hosts: SecretHosts,
     attached_computers: List(ComputerId, 32),
+    /// The engine no longer has the secret's value, as after a move to another Mac: until it is deleted,
+    /// or its value is there again, nothing that might show a value is handed out, of any computer.
+    value_missing: bool = false,
 };
 /// A page of rows; `next` is what to pass as `after` for the next page, when there is one.
 pub const SecretList = struct { rows: List(SecretSummary, 16), next: ?SecretId };
@@ -2205,6 +2208,31 @@ fn decodeHostListsV9(r: *Reader, out: *HostLists) DecodeError!void {
     }
 }
 
+const secret_v10_field = "value_missing";
+
+/// Encodes `list` in the layout of protocols 8 and 9, which do not say that a value is missing.
+fn encodeSecretListV9(w: anytype, list: *const SecretList) EncodeError!void {
+    try writeInt(w, u16, list.rows.len);
+    for (list.rows.constSlice()) |*row| {
+        inline for (@typeInfo(SecretSummary).@"struct".field_names, @typeInfo(SecretSummary).@"struct".field_types) |name, F| {
+            if (comptime !std.mem.eql(u8, name, secret_v10_field)) try encode(w, F, &@field(row, name));
+        }
+    }
+    try encode(w, ?SecretId, &list.next);
+}
+
+fn decodeSecretListV9(r: *Reader, out: *SecretList) DecodeError!void {
+    const count = try r.int(u16);
+    if (count > @TypeOf(out.rows).capacity) return error.TooLong;
+    out.rows.len = count;
+    for (out.rows.items[0..count]) |*row| {
+        inline for (@typeInfo(SecretSummary).@"struct".field_names, @typeInfo(SecretSummary).@"struct".field_types) |name, F| {
+            if (comptime std.mem.eql(u8, name, secret_v10_field)) @field(row, name) = false else try decodeInto(F, r, &@field(row, name));
+        }
+    }
+    try decodeInto(?SecretId, r, &out.next);
+}
+
 /// The state `ev` says a computer is in now; null of any other event.
 pub fn stateTold(ev: *const Event) ?*const ComputerStateChanged {
     return switch (eventV8Kind(tagOf(Event, ev))) {
@@ -2390,7 +2418,7 @@ fn eventV8Kind(tag: std.meta.Tag(Event)) EventV8Kind {
 }
 
 /// The replies whose layout an older protocol has otherwise, each by itself.
-const ReadReplyOlderKind = enum { ports_list, computers_list, computers_get, network_list_hosts, common };
+const ReadReplyOlderKind = enum { ports_list, computers_list, computers_get, network_list_hosts, secrets_list, common };
 
 fn readReplyOlderKind(tag: std.meta.Tag(ReadReply)) ReadReplyOlderKind {
     return switch (tag) {
@@ -2398,7 +2426,8 @@ fn readReplyOlderKind(tag: std.meta.Tag(ReadReply)) ReadReplyOlderKind {
         .computers_list => .computers_list,
         .computers_get => .computers_get,
         .network_list_hosts => .network_list_hosts,
-        .engine_status, .ports_preview_key, .computers_ssh_info, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
+        .secrets_list => .secrets_list,
+        .engine_status, .ports_preview_key, .computers_ssh_info, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
     };
 }
 
@@ -2507,6 +2536,11 @@ fn encodeReplyBodyOlder(comptime older: u16, body: *const ReplyBody, buf: []u8) 
                     try writeInt(&w, u8, @backingInt(RTag.network_list_hosts));
                     try encodeHostListsV9(&w, constCaseOf(ReadReply, "network_list_hosts", read_reply));
                 },
+                .secrets_list => {
+                    try writeInt(&w, u8, @backingInt(Tag.read));
+                    try writeInt(&w, u8, @backingInt(RTag.secrets_list));
+                    try encodeSecretListV9(&w, constCaseOf(ReadReply, "secrets_list", read_reply));
+                },
                 .common => try encode(&w, ReplyBody, body),
             }
         },
@@ -2558,6 +2592,10 @@ fn decodeReplyBodyOlder(comptime older: u16, bytes: []const u8, out: *ReplyBody)
                 .network_list_hosts => {
                     rr.* = .{ .network_list_hosts = undefined };
                     try decodeHostListsV9(&r, caseOf(ReadReply, "network_list_hosts", rr));
+                },
+                .secrets_list => {
+                    rr.* = .{ .secrets_list = undefined };
+                    try decodeSecretListV9(&r, caseOf(ReadReply, "secrets_list", rr));
                 },
                 .common => {
                     try decodeUnionPayload(ReadReply, rtag, &r, rr);
@@ -2993,6 +3031,34 @@ test "an older protocol is sent the hosts of a computer without how many are lef
     inline for (.{ encodeReplyBodyV9, encodeReplyBodyV8 }, .{ decodeReplyBodyV9, decodeReplyBodyV8 }) |encodeOlder, decodeOlder| {
         const bytes = try encodeOlder(body, bufs[size..][0..size]);
         try testing.expectEqual(unsaid.len - 2 * 4, bytes.len);
+        try decodeOlder(bytes, back);
+        try testing.expectEqualSlices(u8, unsaid, try encodeToBuffer(ReplyBody, back, bufs[2 * size ..]));
+    }
+}
+
+test "an older protocol is sent the secrets without which of them has no value" {
+    const gpa = testing.allocator;
+    const body = try gpa.create(ReplyBody);
+    defer gpa.destroy(body);
+    const back = try gpa.create(ReplyBody);
+    defer gpa.destroy(back);
+    const size = comptime maxEncodedSize(ReplyBody);
+    const bufs = try gpa.alloc(u8, 3 * size);
+    defer gpa.free(bufs);
+    body.* = .{ .read = .{ .secrets_list = .{ .rows = .{}, .next = ids.make(SecretId, 2) } } };
+    const rows = &body.read.secrets_list.rows;
+    for ([_][]const u8{ "github", "openai" }, 1..) |name, id| {
+        try rows.append(.{ .id = ids.make(SecretId, id), .name = try SecretName.init(name), .allowed_hosts = .{}, .attached_computers = .{}, .value_missing = id == 1 });
+        try rows.items[id - 1].allowed_hosts.append(try Host.init("api.example.com"));
+    }
+    const whole = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    try decodeAll(ReplyBody, whole, back);
+    try testing.expect(back.read.secrets_list.rows.items[0].value_missing);
+    rows.items[0].value_missing = false;
+    const unsaid = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    inline for (.{ encodeReplyBodyV9, encodeReplyBodyV8 }, .{ decodeReplyBodyV9, decodeReplyBodyV8 }) |encodeOlder, decodeOlder| {
+        const bytes = try encodeOlder(body, bufs[size..][0..size]);
+        try testing.expectEqual(unsaid.len - 2, bytes.len);
         try decodeOlder(bytes, back);
         try testing.expectEqualSlices(u8, unsaid, try encodeToBuffer(ReplyBody, back, bufs[2 * size ..]));
     }

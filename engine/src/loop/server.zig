@@ -1858,7 +1858,7 @@ pub const Engine = struct {
                                 error.Full => break,
                             };
                         }
-                        out.rows.append(.{ .id = row.id, .name = row.name, .allowed_hosts = row.hosts, .attached_computers = attached }) catch |err| switch (err) {
+                        out.rows.append(.{ .id = row.id, .name = row.name, .allowed_hosts = row.hosts, .attached_computers = attached, .value_missing = !self.rt.vault.has(row.id) }) catch |err| switch (err) {
                             error.Full => break,
                         };
                     }
@@ -7084,8 +7084,14 @@ test "with a secret whose value the vault does not hold, the hosts seen and the 
         }
     }
     const secret = e.rt.state().secrets.items[0].id;
+    const secrets: api.ReadCall = .{ .secrets = .{ .list = .{ .after = null } } };
+    try expectReply(try e.answerFor(&secrets, api.version));
+    try std.testing.expect(!e.reply.read.secrets_list.rows.items[0].value_missing);
     e.rt.vault.remove(secret);
     try std.testing.expect(!e.rt.vaultComplete());
+    // The list of secrets says which one it is: deleting it is the way out.
+    try expectReply(try e.answerFor(&secrets, api.version));
+    try std.testing.expect(e.reply.read.secrets_list.rows.items[0].value_missing);
     for (&reads) |*call| {
         try expectReply(try e.answerFor(call, api.version));
         switch (e.reply.read) {
