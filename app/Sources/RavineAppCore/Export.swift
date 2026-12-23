@@ -16,7 +16,7 @@ public enum ExportFailure: Error, Equatable, Sendable {
 
     public var userMessage: String {
         switch self {
-        case .engine(let e): e.userMessage
+        case .engine(let e): e.code == .notAllowed ? UserText.exportNotAllowed : e.userMessage
         case .notConnected: UserText.notConnectedForAction
         case .otherHistory: UserText.otherHistory
         case .pathNotAbsolute: UserText.exportPathNotAbsolute

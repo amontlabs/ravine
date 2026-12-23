@@ -79,6 +79,9 @@ public enum UserText {
     public static let extensionAlreadyEnabled = "This extension is already enabled on this computer."
     /// A secret's value is already on its way with another secret.
     public static let secretValueInUse = "This value is already being sent with another secret. Nothing was changed."
+    /// An export the engine does not write: where to, or what is in it.
+    public static let exportNotAllowed =
+        "Ravine does not write this: the place is in its own data or behind a link, or the text might show a secret's value."
     /// Why a secret could not be attached, found before anything was sent.
     public static let attachUnknownSecret = "This secret no longer exists. Nothing was changed."
     public static let attachUnknownComputer = "This computer no longer exists. Nothing was changed."
@@ -142,7 +145,7 @@ public enum UserText {
             secretValueInUse,
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
             attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
-            exportWritten, exportCopied,
+            exportWritten, exportCopied, exportNotAllowed,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),
             why(.diskFull), why(.diskFailed),

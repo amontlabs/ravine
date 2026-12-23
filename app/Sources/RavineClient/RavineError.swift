@@ -299,5 +299,12 @@ public enum RavineError: Error, LocalizedError, Sendable, Equatable {
         }
     }
 
+    /// `userMessage`, of a read. The engine hands out no text that might show a secret's value, nor
+    /// any while it does not know the value of each secret, and has one code for that and for a call
+    /// that is not the person's to make.
+    public var readMessage: String {
+        code == .notAllowed ? "Ravine does not show this: it might show a secret's value." : userMessage
+    }
+
     public var errorDescription: String? { userMessage }
 }

@@ -518,7 +518,7 @@ final class WorkspaceSpanCache {
         StateStamp(
             isLoading: state?.isLoading == true,
             hasValue: state?.value != nil,
-            errorMessage: state?.error?.userMessage,
+            errorMessage: state?.error?.readMessage,
             unsupportedReason: state?.unsupportedReason)
     }
 
@@ -1257,7 +1257,7 @@ enum WorkspaceScoping {
 
     /// What the engine's refusal of a receipt means.
     static func receiptErrorText(_ error: RavineError) -> String {
-        error.userMessage
+        error.readMessage
     }
 
     /// `lines` without the marks Ravine writes to itself (`RecordLine.isMomentMark`).
@@ -1529,7 +1529,7 @@ struct WorkspaceRecordState: View {
             WorkspaceNotice(symbol: "info.circle", text: reason)
         } else if let error = span.error {
             VStack(spacing: 8) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadRecords(computer: computerId, full: true) }
                 }

@@ -104,6 +104,19 @@ import Testing
         #expect(DiffPaneView.changesSeen(in: [change(1, is: "fact"), change(2, is: "report")]).map(\.line.seq) == [1])
     }
 
+    // MARK: Reads refused
+
+    /// The engine hands out no text that might show a secret's value, as while the Keychain is locked:
+    /// one code says so of a read and of an export, and neither is an action the person may not take.
+    @Test func aReadKeptBackForASecretSaysSo() {
+        let kept = RavineError.failed(.notAllowed, message: "not_allowed")
+        #expect(WorkspaceScoping.receiptErrorText(kept) == "Ravine does not show this: it might show a secret's value.")
+        #expect(ExportFailure.engine(kept).userMessage
+            == "Ravine does not write this: the place is in its own data or behind a link, or the text might show a secret's value.")
+        let other = RavineError.failed(.logDamaged, message: "log_damaged")
+        #expect(WorkspaceScoping.receiptErrorText(other) == other.userMessage && ExportFailure.engine(other).userMessage == other.userMessage)
+    }
+
     // MARK: Gaps
 
     /// What a diff is missing is the engine's to say: gaps no line of the record tells, and those whose

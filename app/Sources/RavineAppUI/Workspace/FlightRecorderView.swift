@@ -1794,7 +1794,7 @@ private struct RecordStaleBand: View {
                     .font(.ravine(.small, weight: .medium))
                     .foregroundStyle(palette.ink)
                     .layoutPriority(1)
-                Text(error.userMessage)
+                Text(error.readMessage)
                     .font(.ravine(.small))
                     .foregroundStyle(palette.ink2)
                     .lineLimit(3)

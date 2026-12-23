@@ -325,7 +325,7 @@ struct DiffPaneView: View {
                 .workspaceHardScrollTop()
             } else if let error = state?.error {
                 VStack(spacing: 8) {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                         .fixedSize()
                     ActionButton(title: "Try again", role: .secondary, size: .compact) {
                         Task { await store.loadDiff(key) }
@@ -359,7 +359,7 @@ struct DiffPaneView: View {
             WorkspaceNotice(symbol: "info.circle", text: reason)
         } else if state?.value == nil, let error = state?.error {
             VStack(alignment: .leading, spacing: 8) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadCheckpoints(computer: computerId) }
                 }

@@ -109,13 +109,13 @@ struct ExtensionPanelView: View {
             }
             if let view = state?.value {
                 if let error = state?.error {
-                    StaleNotice(text: "\(DesignCopy.Panels.stale) · \(error.userMessage)") {
+                    StaleNotice(text: "\(DesignCopy.Panels.stale) · \(error.readMessage)") {
                         Task { await store.loadPanel(key) }
                     }
                 }
                 PanelWidgets(view: view)
             } else if let error = state?.error {
-                Text("\(DesignCopy.Panels.notRead) · \(error.userMessage)")
+                Text("\(DesignCopy.Panels.notRead) · \(error.readMessage)")
                     .font(.ravine(.small))
                     .foregroundStyle(palette.carmine)
                     .fixedSize(horizontal: false, vertical: true)
