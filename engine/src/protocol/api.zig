@@ -1747,6 +1747,10 @@ pub const HostLists = struct {
     /// The ports of your Mac the computer is granted, each on its own channel: the port, the
     /// label you gave it and the grant's id.
     services: List(ServiceGrant, services_max) = .{},
+    /// `seen` and `denied` hold the hosts the record names last. At least this many more are in the
+    /// record alone, of each.
+    seen_left_out: u32 = 0,
+    denied_left_out: u32 = 0,
 };
 pub const SecretSummary = struct {
     id: SecretId,
@@ -2149,7 +2153,7 @@ pub fn encodeToBuffer(comptime T: type, value: *const T, buf: []u8) EncodeError!
 // and by v8's: what version 10 added, neither has
 // ---------------------------------------------------------------------------------------------
 
-/// The one field version 10 added, to the rows that hold a computer's state and to its event.
+/// The field version 10 added to the rows that hold a computer's state and to its event.
 const v10_field = "pause_cause";
 
 /// Encodes a value of a type that has a `pause_cause` in protocol v9 / state v12 layout: without it.
@@ -2181,6 +2185,24 @@ pub fn decodeListUncaused(r: *Reader, out: anytype) DecodeError!void {
     if (count > List_.capacity) return error.TooLong;
     out.len = count;
     for (out.items[0..count]) |*item| try decodeUncaused(List_.Item, r, item);
+}
+
+/// Whether version 10 added field `name` to `HostLists`.
+fn hostListsSinceV10(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "seen_left_out") or std.mem.eql(u8, name, "denied_left_out");
+}
+
+/// Encodes `lists` in the layout of protocols 8 and 9, which do not say how many hosts are left out.
+fn encodeHostListsV9(w: anytype, lists: *const HostLists) EncodeError!void {
+    inline for (@typeInfo(HostLists).@"struct".field_names, @typeInfo(HostLists).@"struct".field_types) |name, F| {
+        if (comptime !hostListsSinceV10(name)) try encode(w, F, &@field(lists, name));
+    }
+}
+
+fn decodeHostListsV9(r: *Reader, out: *HostLists) DecodeError!void {
+    inline for (@typeInfo(HostLists).@"struct".field_names, @typeInfo(HostLists).@"struct".field_types) |name, F| {
+        if (comptime hostListsSinceV10(name)) @field(out, name) = 0 else try decodeInto(F, r, &@field(out, name));
+    }
 }
 
 /// The state `ev` says a computer is in now; null of any other event.
@@ -2368,14 +2390,15 @@ fn eventV8Kind(tag: std.meta.Tag(Event)) EventV8Kind {
 }
 
 /// The replies whose layout an older protocol has otherwise, each by itself.
-const ReadReplyOlderKind = enum { ports_list, computers_list, computers_get, common };
+const ReadReplyOlderKind = enum { ports_list, computers_list, computers_get, network_list_hosts, common };
 
 fn readReplyOlderKind(tag: std.meta.Tag(ReadReply)) ReadReplyOlderKind {
     return switch (tag) {
         .ports_list => .ports_list,
         .computers_list => .computers_list,
         .computers_get => .computers_get,
-        .engine_status, .ports_preview_key, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
+        .network_list_hosts => .network_list_hosts,
+        .engine_status, .ports_preview_key, .computers_ssh_info, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => .common,
     };
 }
 
@@ -2479,6 +2502,11 @@ fn encodeReplyBodyOlder(comptime older: u16, body: *const ReplyBody, buf: []u8) 
                     try writeInt(&w, u8, @backingInt(RTag.computers_get));
                     try encodeUncaused(&w, ComputerSummary, constCaseOf(ReadReply, "computers_get", read_reply));
                 },
+                .network_list_hosts => {
+                    try writeInt(&w, u8, @backingInt(Tag.read));
+                    try writeInt(&w, u8, @backingInt(RTag.network_list_hosts));
+                    try encodeHostListsV9(&w, constCaseOf(ReadReply, "network_list_hosts", read_reply));
+                },
                 .common => try encode(&w, ReplyBody, body),
             }
         },
@@ -2526,6 +2554,10 @@ fn decodeReplyBodyOlder(comptime older: u16, bytes: []const u8, out: *ReplyBody)
                 .computers_get => {
                     rr.* = .{ .computers_get = undefined };
                     try decodeUncaused(ComputerSummary, &r, caseOf(ReadReply, "computers_get", rr));
+                },
+                .network_list_hosts => {
+                    rr.* = .{ .network_list_hosts = undefined };
+                    try decodeHostListsV9(&r, caseOf(ReadReply, "network_list_hosts", rr));
                 },
                 .common => {
                     try decodeUnionPayload(ReadReply, rtag, &r, rr);
@@ -2935,6 +2967,34 @@ test "protocol 9 has every word of why a computer is paused left out, and nothin
             try testing.expectEqual(null, row.pause_cause);
             try testing.expect(row.name.eql(&summary.name));
         }
+    }
+}
+
+test "an older protocol is sent the hosts of a computer without how many are left out" {
+    const gpa = testing.allocator;
+    const body = try gpa.create(ReplyBody);
+    defer gpa.destroy(body);
+    const back = try gpa.create(ReplyBody);
+    defer gpa.destroy(back);
+    const size = comptime maxEncodedSize(ReplyBody);
+    const bufs = try gpa.alloc(u8, 3 * size);
+    defer gpa.free(bufs);
+    body.* = .{ .read = .{ .network_list_hosts = .{ .allowed = .{}, .read = .{}, .seen = .{}, .denied = .{}, .seen_left_out = 210, .denied_left_out = 3 } } };
+    const lists = &body.read.network_list_hosts;
+    try lists.seen.append(try Host.init("pypi.org"));
+    try lists.denied.append(try Host.init("evil.example"));
+    try lists.services.append(.{ .port = 5432, .name = try ServiceName.init("db"), .grant = 1 });
+    const whole = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    try decodeAll(ReplyBody, whole, back);
+    try testing.expectEqualSlices(u8, whole, try encodeToBuffer(ReplyBody, back, bufs[size..][0..size]));
+    lists.seen_left_out = 0;
+    lists.denied_left_out = 0;
+    const unsaid = try encodeToBuffer(ReplyBody, body, bufs[0..size]);
+    inline for (.{ encodeReplyBodyV9, encodeReplyBodyV8 }, .{ decodeReplyBodyV9, decodeReplyBodyV8 }) |encodeOlder, decodeOlder| {
+        const bytes = try encodeOlder(body, bufs[size..][0..size]);
+        try testing.expectEqual(unsaid.len - 2 * 4, bytes.len);
+        try decodeOlder(bytes, back);
+        try testing.expectEqualSlices(u8, unsaid, try encodeToBuffer(ReplyBody, back, bufs[2 * size ..]));
     }
 }
 

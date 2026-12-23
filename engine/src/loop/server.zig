@@ -2970,7 +2970,7 @@ pub const Engine = struct {
     };
 
     /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
-    /// reached and was refused.
+    /// reached and was refused, or the last of them and how many are left out.
     fn listHosts(self: *Engine, computer: api.ComputerId) RecordError!Answered {
         const st = self.rt.store.state;
         const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
@@ -2984,26 +2984,36 @@ pub const Engine = struct {
         const out = &self.reply.read.network_list_hosts;
         const held = self.guard();
         const guarded = if (held) |*g| g else null;
-        for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
-            var names: Names = .{ .arena = arena.allocator(), .guard = guarded, .max = api.Host.capacity };
+        const lists = [_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64), *u32 }{
+            .{ &p.index.seen, &out.seen, &out.seen_left_out },
+            .{ &p.index.denied, &out.denied, &out.denied_left_out },
+        };
+        for (lists) |pair| {
+            const hosts, const into, const left_out = pair;
+            // The hosts named last, for a program can name any number before the one that matters.
+            var shown_buf: [@TypeOf(into.*).capacity]recorder.named.Shown = undefined;
+            var shown: std.ArrayList(recorder.named.Shown) = .initBuffer(&shown_buf);
             // Hosts that are one with the values taken out are listed once.
             var listed: std.StringHashMapUnmanaged(void) = .empty;
-            for (pair[0].items.items) |*host| {
-                var name = try recorder.named.shown(arena.allocator(), host.key);
+            var left = hosts.items.count();
+            while (left > 0 and shown.items.len < shown_buf.len) : (left -= 1) {
+                var name = try recorder.named.shown(arena.allocator(), hosts.items.keys()[left - 1]);
                 // A host recorded before a secret whose value it holds was added: refused, as a
                 // page of the record that holds it is. One that no line holds as plain text is
                 // shown with the value taken out, as that page shows it.
-                if (host.text_at != null and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
+                if (hosts.items.values()[left - 1].text_at != null and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
                 name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
                 const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
                 if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
-                pair[1].append(api.Host.init(try names.give(&name, name.escaped)) catch |err| switch (err) {
-                    // `Names` gives at most the bound.
-                    error.TooLong => unreachable,
-                }) catch |err| switch (err) {
-                    error.Full => break,
-                };
+                shown.appendAssumeCapacity(name);
             }
+            left_out.* = @intCast(left + @intFromBool(hosts.past_at != null));
+            // In the order the record first names them.
+            var names: Names = .{ .arena = arena.allocator(), .guard = guarded, .max = api.Host.capacity };
+            while (shown.pop()) |name| into.appendAssumeCapacity(api.Host.init(try names.give(&name, name.escaped)) catch |err| switch (err) {
+                // `Names` gives at most the bound.
+                error.TooLong => unreachable,
+            });
         }
         return .reply;
     }
@@ -9400,6 +9410,30 @@ const RecordOfOne = struct {
 fn holdsHost(list: []const api.Host, name: []const u8) bool {
     for (list) |*host| if (std.mem.eql(u8, host.slice(), name)) return true;
     return false;
+}
+
+test "the list of hosts holds the host reached last and the one refused last, whatever came before them" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    for ([_][]const u8{ "passed", "refused" }) |way| {
+        for (0..200) |i| {
+            var buf: [96]u8 = undefined;
+            try a.line("host_reached", .{ .outside_fact = .boundary }, try std.fmt.bufPrint(&buf, "host=\"junk{d}.example\";way=\"{s}\"", .{ i, way }));
+        }
+        var buf: [96]u8 = undefined;
+        try a.line("host_reached", .{ .outside_fact = .boundary }, try std.fmt.bufPrint(&buf, "host=\"{s}.paste.example\";way=\"{s}\"", .{ way, way }));
+    }
+    const lists = try a.hosts();
+    try std.testing.expect(holdsHost(lists.seen.constSlice(), "passed.paste.example"));
+    try std.testing.expect(holdsHost(lists.denied.constSlice(), "refused.paste.example"));
+    // It says how many it leaves out: those named first.
+    for ([_]*const api.List(api.Host, 64){ &lists.seen, &lists.denied }, [_]u32{ lists.seen_left_out, lists.denied_left_out }) |list, left_out| {
+        try std.testing.expectEqual(@as(u32, 201 - 64), left_out);
+        try std.testing.expectEqual(@as(usize, 64), list.len);
+        try std.testing.expectEqualStrings("junk137.example", list.items[0].slice());
+        try std.testing.expectEqualStrings("junk199.example", list.items[62].slice());
+    }
 }
 
 test "a connection refused before it named a host is no host of the list" {
