@@ -218,9 +218,12 @@ const World = struct {
                 },
                 // Nothing is missing, so it stands for no change.
                 .written_back => w.written_back = true,
-                else => |reason| {
+                else => {
                     w.gap = true;
-                    if (reason == .journal) w.journal_said = true;
+                    switch (g.reason) {
+                        .journal => w.journal_said = true,
+                        else => {},
+                    }
                     if (g.commit != 0) w.named.append(gpa, @truncate(g.commit)) catch {
                         w.failed = error.OutOfMemory;
                     };
@@ -235,17 +238,17 @@ const World = struct {
                         w.said[@intCast(r.start + k)] = true;
                     };
                 };
-                // Data written in place is told as a file's only while the file's inode says that it is.
-                if (f.fact.op == .write) if (f.fact.file) |k| for (f.fact.blocks()) |r| {
-                    if (!w.holds(@intCast(k.ino), r.start)) w.failed = error.WrongFile;
-                };
                 // Its making says the inode too.
                 switch (f.fact.op) {
                     .create => if (f.fact.file) |k| {
                         w.made_ino = k.ino;
                         if (k.ino <= image.inodes) w.said[@intCast(image.inodeBlock(@intCast(k.ino)))] = true;
                     },
-                    .write, .change, .unowned, .link, .unlink, .rename => {},
+                    // Data written in place is told as a file's only while its inode says that it is.
+                    .write => if (f.fact.file) |k| for (f.fact.blocks()) |r| {
+                        if (!w.holds(@intCast(k.ino), r.start)) w.failed = error.WrongFile;
+                    },
+                    .change, .unowned, .link, .unlink, .rename => {},
                 }
             },
             .commit => |c| {

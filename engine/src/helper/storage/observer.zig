@@ -1143,10 +1143,9 @@ pub const Observer = struct {
     fn goesBy(self: *const Observer, b: u64) bool {
         if (self.jinode == null) return false;
         if (b == 0 or self.geo.describes(b)) return true;
-        if (self.geo.inodeLoc(self.geo.journal_ino)) |at| {
-            if (at.block == b) return true;
-        } else |_| {}
-        return std.mem.indexOfScalar(u64, self.jtree, b) != null;
+        const listed_there = std.mem.indexOfScalar(u64, self.jtree, b) != null;
+        const at = self.geo.inodeLoc(self.geo.journal_ino) catch return listed_there;
+        return at.block == b or listed_there;
     }
 
     /// Whether `data`, as block `b`, says that they are elsewhere than at the start. A running kernel does
@@ -1540,10 +1539,13 @@ pub const Observer = struct {
         var passed: u32 = 0;
         while (passed < span) {
             const l = &self.links[pos];
-            if (l.is == .unseen) {
-                if (self.links_read >= self.landed +| links_spare) return .unsure;
-                self.links_read += 1;
-                l.* = .of(sup, self.next.seq, self.logBlock(pos) orelse return .unsure);
+            switch (l.is) {
+                .unseen => {
+                    if (self.links_read >= self.landed +| links_spare) return .unsure;
+                    self.links_read += 1;
+                    l.* = .of(sup, self.next.seq, self.logBlock(pos) orelse return .unsure);
+                },
+                .none, .commit, .leads => {},
             }
             switch (l.is) {
                 .unseen => return .unsure,
@@ -4636,8 +4638,6 @@ test "a copy the log holds past the last commit seen, written over once it was l
         r.write(&obs, image.journal_block + 4, &desc);
         try testing.expectEqual(@as(usize, 2), r.rec.gaps());
         r.write(&obs, image.root_block, &forged);
-        errdefer rigSaid(r);
-        errdefer std.debug.print("refused {}\n", .{refused});
         try testing.expectEqual(@as(usize, 3), r.rec.events.items.len);
         try testing.expect(std.mem.eql(u8, &logGives(r.disk, image.root_block).?, &forged));
         try testing.expect(obs.names.of(12) == null);
@@ -6914,7 +6914,7 @@ test "blocks planted for the transactions to come cost the kernel none of its co
             try r.makeFile(ino, try std.fmt.bufPrint(&name, "f{d}", .{i}), 40);
             try j.commit(r.logical, r.disk, &some, &r.touched, testing.allocator);
             r.feed(&obs, &.{});
-            errdefer rigSaid(r);
+            errdefer std.debug.print("{f}\n", .{Said{ .r = r }});
             try testing.expectEqual(@as(usize, 1), r.facts(.create));
             var buf: [path_max]u8 = undefined;
             var want: [8]u8 = undefined;
@@ -6933,14 +6933,18 @@ test "blocks planted for the transactions to come cost the kernel none of its co
     };
 }
 
-fn rigSaid(r: *const Rig) void {
-    for (r.rec.events.items) |e| switch (e) {
-        .fact => |f| std.debug.print(" {t}", .{f.fact.op}),
-        .gap => |g| std.debug.print(" gap:{t}({d}, {d})", .{ g.reason, g.block, g.commit }),
-        .commit => |c| std.debug.print(" commit:{d}", .{c}),
-    };
-    std.debug.print("\n", .{});
-}
+/// The events of `r` in a line, as many as fit.
+const Said = struct {
+    r: *const Rig,
+
+    pub fn format(x: Said, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (x.r.rec.events.items) |e| switch (e) {
+            .fact => |f| try w.print(" {t}", .{f.fact.op}),
+            .gap => |g| try w.print(" gap:{t}({d}, {d})", .{ g.reason, g.block, g.commit }),
+            .commit => |c| try w.print(" commit:{d}", .{c}),
+        };
+    }
+};
 
 test "a commit of the kernel's whose blocks were broken on their way is named, with each after it until the log starts past it" {
     const r = try Rig.init(64, true);
@@ -7086,7 +7090,7 @@ test "what moves the journal or the filesystem's tables is one gap, and the log 
         }
         var obs = try r.observer(.{ .journal_blocks = 8 });
         defer obs.deinit();
-        errdefer rigSaid(r);
+        errdefer std.debug.print("{f}\n", .{Said{ .r = r }});
         try r.readNames(&obs);
         switch (by) {
             .transaction => {
@@ -7181,7 +7185,7 @@ test "a log found where the disk's journal was not at first is a gap at its star
         try r.readNames(&next);
         r.write(&next, image.inodeBlock(11), &setuidTable(r));
         r.write(&next, jb, &logFrom(r, jb, 2, 0));
-        errdefer rigSaid(r);
+        errdefer std.debug.print("{f}\n", .{Said{ .r = r }});
         try testing.expectEqual(@as(usize, 1), r.gapsOf(.written_back));
         try testing.expectEqual(@as(usize, if (m.moves()) 1 else 0), r.gapsOf(.journal));
         try testing.expect(next.known());

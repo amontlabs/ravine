@@ -542,7 +542,10 @@ pub const Runner = struct {
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
         var first_start = false;
         const place = r.firstPlace() catch |err| blk: {
-            if (err == error.NotFound) first_start = true else r.sayLine("where the disk's journal was at first is not known: {t}", .{err});
+            switch (err) {
+                error.NotFound => first_start = true,
+                else => r.sayLine("where the disk's journal was at first is not known: {t}", .{err}),
+            }
             break :blk null;
         };
         if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = place })) |o| {
