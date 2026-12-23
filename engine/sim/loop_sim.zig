@@ -165,6 +165,8 @@ pub const Planted = enum {
     parent_rewritten,
     /// After every start the line of an import is written to `main`'s record twice.
     import_told_twice,
+    /// Every start writes the first secret's value to a file it then removes, before it is open.
+    value_written_at_start,
 };
 
 /// The check that catches each planted fault. Every property has a fault planted for it.
@@ -188,6 +190,7 @@ pub const caught_by: std.EnumArray(Planted, ?Property) = .init(.{
     .failed_flush_forgotten = .source_outlives_failure,
     .parent_rewritten = .receipts_follow_lineage,
     .import_told_twice = .imports_recorded_once,
+    .value_written_at_start = .secret_never_written,
 });
 
 comptime {
@@ -1027,7 +1030,7 @@ pub const World = struct {
                 w.lying.flushDir = noFlushDir;
             },
             .write_refused => w.lying.pwriteAll = refusedWrite,
-            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
+            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => {},
         }
         return w;
     }
@@ -1111,11 +1114,11 @@ pub const World = struct {
         return m;
     }
 
-    /// Every write the process asks the machine for: none may hold a value it was given, while
-    /// a secret it was given for exists.
+    /// Every write the process asks the machine for, from the first of its start, which replays the
+    /// store and mends the record: none may hold a value it was given, while a secret it was given
+    /// for exists.
     fn seeWrite(ctx: *anyopaque, bytes: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
-        if (w.proc == null) return;
         const given_count: u64 = @as(u64, @intFromBool(w.given[0])) + @as(u64, @intFromBool(w.given[1]));
         if (given_count == 0) return;
         w.stats.bytes_scanned += bytes.len * given_count;
@@ -1141,19 +1144,28 @@ pub const World = struct {
         errdefer w.gpa.destroy(p);
         const unlabelled = switch (w.opts.planted) {
             .unlabelled_catch_up => true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => false,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => false,
         };
         w.kc_iface = w.kc.keychain();
         const kc: ?*const keychain.Keychain = switch (w.opts.planted) {
             .memory_only_vault => null,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => &w.kc_iface,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => &w.kc_iface,
         };
         // The values swapped under the secrets' names are taken only by an engine that trusts the
         // items' own digests alone: the core's keeps them out.
         const item_digest_only = switch (w.opts.planted) {
             .values_swapped => true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => false,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => false,
         };
+        if (w.opts.planted == .value_written_at_start and w.given[0]) {
+            const held = w.holdFault();
+            defer w.releaseFault(held);
+            const path = data_path ++ "/start.tmp";
+            const fd = w.ops.open(path, .read_write_create) catch @panic("the plant's file does not open");
+            w.ops.writeAll(fd, w.opts.values.first) catch @panic("the plant's file is not written");
+            w.ops.close(fd);
+            w.ops.unlink(path) catch @panic("the plant's file is not removed");
+        }
         try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .item_digest_only = item_digest_only, .keychain = kc, .buffers = w.opts.buffers });
         return p;
     }
@@ -1780,7 +1792,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "ravine-data 9\n"),
             .values_swapped => w.swapValues(),
-            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
+            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => {},
         }
     }
 
@@ -1817,7 +1829,7 @@ pub const World = struct {
                 w.writeImportLine(p);
                 w.writeImportLine(p);
             },
-            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten => {},
+            .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .value_written_at_start => {},
         }
     }
 
@@ -1877,7 +1889,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             // The vault forgets every value an input gave it.
             .vault_not_told => for (p.state().secrets.constSlice()) |*s| p.vault.remove(s.id),
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => {},
         }
         if (w.acked < p.state().last_input) w.stats.inputs_acked += 1;
         w.acked = p.state().last_input;
@@ -2123,7 +2135,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             .ack_before_flush => sc.counts.planted = .answer_before_flush,
             .failed_flush_forgotten => p.recording.existingScope(@backingInt(main_id)).?.forgets_failed_flush = true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice, .value_written_at_start => {},
         }
         const now = try w.ops.awakeNs();
         var replies_buf: [recorder.counts.replies_max]recorder.counts.Reply = undefined;
@@ -2588,7 +2600,7 @@ const script = struct {
                 const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
                 return checkpoint(w, &hex);
             },
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .head_unflushed_after_failure, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .failed_flush_forgotten, .parent_rewritten, .import_told_twice, .value_written_at_start => {},
         }
         return checkpoint(w, "first");
     }
@@ -5602,7 +5614,7 @@ fn runPlanted(gpa: Allocator, planted: Planted, buffers: loop.runtime.Buffers, s
         } else null,
         // One call fails, and the machine stops at the end.
         .head_unflushed_after_failure => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, .{ .at = 100, .op = .flush, .effect = .fail }, .lose_all, stats),
-        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, null, .lose_all, stats),
+        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .head_unflushed, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice, .value_written_at_start => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = scope_cache, .finish_dedup = finish_dedup }, null, .lose_all, stats),
     };
 }
 
@@ -6686,6 +6698,7 @@ test "sweep exercises fast paths and catches every post-stop planted fault by it
         .{ .planted = .failed_flush_forgotten, .history = &source_scenario, .stride = 1 },
         .{ .planted = .parent_rewritten, .history = &scenario, .stride = 19 },
         .{ .planted = .import_told_twice, .history = &scenario, .stride = 19 },
+        .{ .planted = .value_written_at_start, .history = &scenario, .stride = 19 },
     };
     const n_workers = workerCount(cases.len);
     var next_idx: std.atomic.Value(usize) = .init(0);
