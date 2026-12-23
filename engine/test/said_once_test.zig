@@ -1,4 +1,4 @@
-//! What a helper says once, a sign-in link and the end of a held request, reaches the engine
+//! What a helper says once, a sign-in link, a held request and its end, reaches the engine
 //! whatever stood in its way: a queue that was full, a start under way, a vault that waits for a
 //! value, a log that could not be written. The helper's socket is served by the real server
 //! (`helper_runner.serve`) over its real lists (`helper_runner.owed`), and read by the real driver.
@@ -15,6 +15,7 @@ const support = @import("support");
 const helper_daemon = @import("helper_daemon");
 const helper_runner = @import("helper_runner");
 const signin = @import("signin");
+const hold = @import("boundary").hold;
 
 const api = engine.api;
 const core = engine.core;
@@ -45,7 +46,7 @@ const Helper = struct {
     lock: ?lock_mod.Lock = null,
     numbers: owed.Numbers = .{},
     links: owed.Links = undefined,
-    ends: owed.Ends = undefined,
+    asks: owed.Asks = undefined,
     /// Its lifeline is handed over only once this is set: a start is not done without it.
     gives_line: std.atomic.Value(bool) = .init(true),
     asked_again: std.atomic.Value(u32) = .init(0),
@@ -58,10 +59,12 @@ const Helper = struct {
     /// `loses_done` says, and never answered.
     loses: std.atomic.Value(u32) = .init(0),
     loses_done: bool = false,
+    /// The requests held for you.
+    holds: hold.Table = undefined,
 
     fn start(h: *Helper, data: []const u8) !void {
         h.links = .{ .numbers = &h.numbers };
-        h.ends = .{ .numbers = &h.numbers };
+        h.asks = .init(&h.numbers);
         var buf: sys.PathBuf = undefined;
         try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/h", .{data}));
         try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/computers", .{data}));
@@ -78,6 +81,7 @@ const Helper = struct {
         };
         const callback = try (control.Sockets{ .data_dir = data, .computer = h.computer }).path(&sb, .callback);
         try h.ports.init(gpa, &h.server, callback);
+        try h.holds.initInPlace(gpa, .{ .ctx = h, .held = onHeld, .spent = onSpent, .decide = decide, .ended = onEnded }, 1, null);
         try h.guest.start(callback);
         try h.server.start();
     }
@@ -85,7 +89,9 @@ const Helper = struct {
     fn stop(h: *Helper) void {
         h.ports.closeAll();
         h.guest.stop();
+        h.holds.endAll();
         h.server.stop();
+        h.holds.deinit();
         h.links.end();
         if (h.lock) |*l| l.release();
         if (h.line) |fds| sys.close(fds[0]);
@@ -111,14 +117,19 @@ const Helper = struct {
             .status => return .{ .status = .{ .generation = h.generation, .phase = .booted, .policy_epoch = 1 } },
             .ask_again => {
                 h.links.again(&h.server, now());
-                h.ends.again(&h.server, now());
+                h.asks.again(&h.server, now());
+                h.holds.reraise();
                 if (!h.older) h.ports.finishedAgain();
                 _ = h.asked_again.fetchAdd(1, .release);
                 return .ok;
             },
             .taken => |t| {
                 h.links.taken(t.n);
-                h.ends.taken(t.n);
+                h.asks.taken(t.n);
+                return .ok;
+            },
+            .answer => |a| {
+                _ = h.holds.answer(.{ .key = a.key().?, .gen = a.line, .version = 0, .answer = if (a.answer == .allow_once) .once else .deny }) catch return .{ .err = .{ .code = .failed } };
                 return .ok;
             },
             else => return .ok,
@@ -127,6 +138,38 @@ const Helper = struct {
 
     fn connect(_: *anyopaque, _: u16) ?serve.Fd {
         return null;
+    }
+
+    fn onHeld(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
+        const h: *Helper = @ptrCast(@alignCast(ctx));
+        h.asks.isHeld(&h.server, fp, 1, copies, now());
+    }
+
+    fn onSpent(ctx: *anyopaque, key: hold.Key, line: u32) void {
+        const h: *Helper = @ptrCast(@alignCast(ctx));
+        h.asks.spent(&h.server, key, line, now());
+    }
+
+    fn onEnded(ctx: *anyopaque, fp: *const hold.Fingerprint, why: hold.Ended) void {
+        const h: *Helper = @ptrCast(@alignCast(ctx));
+        h.asks.ended(&h.server, fp.key, why, now());
+    }
+
+    fn stillHeld(h: *Helper, fp: *const hold.Fingerprint, version: u64, copies: u16) void {
+        h.asks.stillHeld(&h.server, fp, version, copies, now(), beat_ns);
+    }
+
+    /// A rule holds each of them.
+    fn decide(_: *anyopaque, _: *const hold.Fingerprint) ?hold.Action {
+        return .hold;
+    }
+
+    /// A program of the computer sends the request `w`, which a rule holds.
+    fn holdRequest(h: *Helper, w: *hold.Waiter) !void {
+        switch (try h.holds.admit(w, .hold)) {
+            .parked => {},
+            .go, .refuse => return error.TestUnexpectedResult,
+        }
     }
 
     fn lifeline(ctx: *anyopaque) ?serve.Fd {
@@ -145,16 +188,22 @@ const Helper = struct {
     /// The supervisor's tick.
     fn beat(h: *Helper) void {
         h.links.beatAt(&h.server, now(), beat_ns);
-        h.ends.beatAt(&h.server, now(), beat_ns);
+        h.asks.beatAt(&h.server, now(), beat_ns);
+        h.holds.eachParked(h, stillHeld);
     }
 
     /// Whether nothing is owed any more.
     fn quit(h: *Helper) anyerror!bool {
         h.links.mutex.lock();
         defer h.links.mutex.unlock();
-        h.ends.mutex.lock();
-        defer h.ends.mutex.unlock();
-        return h.links.len == 0 and h.ends.len == 0;
+        h.asks.ends.mutex.lock();
+        defer h.asks.ends.mutex.unlock();
+        h.asks.spents.mutex.lock();
+        defer h.asks.spents.mutex.unlock();
+        h.asks.held.mutex.lock();
+        defer h.asks.held.mutex.unlock();
+        for (h.asks.held.told[0..h.asks.held.len]) |*t| if (!t.taken) return false;
+        return h.links.len == 0 and h.asks.ends.len == 0 and h.asks.spents.len == 0;
     }
 
     fn sayLink(h: *Helper) void {
@@ -168,7 +217,7 @@ const Helper = struct {
     }
 
     fn sayEnd(h: *Helper) void {
-        h.ends.say(&h.server, &owed.End.init(@splat(0xab), .closed), now());
+        h.asks.ended(&h.server, @splat(0xab), .closed, now());
     }
 };
 
@@ -421,7 +470,7 @@ const World = struct {
     }
 };
 
-test "a link and the end of a hold said into a full queue come once it has room" {
+test "a link, a request held and the end of a hold said into a full queue come once it has room" {
     var tmp = try support.TmpDir.make("so-full");
     defer tmp.remove();
     var h: Helper = .{ .computer = 9, .generation = 3 };
@@ -429,6 +478,8 @@ test "a link and the end of a hold said into a full queue come once it has room"
     defer h.stop();
     h.sayLink();
     h.sayEnd();
+    var w: hold.Waiter = .{ .fp = .ofConnection("api.example.com", 443) };
+    try h.holdRequest(&w);
     var world: World = .{ .state = try gpa.create(core.State) };
     defer gpa.destroy(world.state);
     world.state.init(@fromBackingInt(1));
@@ -450,7 +501,7 @@ test "a link and the end of a hold said into a full queue come once it has room"
     // The helper was reached, and what it said found no room.
     try until(&h, d, struct {
         fn f(x: *drivers.HelperDriver) anyerror!bool {
-            return x.events_dropped.load(.acquire) >= 3;
+            return x.events_dropped.load(.acquire) >= 4;
         }
     }.f);
     while (sink.take()) |_| {}
@@ -459,24 +510,26 @@ test "a link and the end of a hold said into a full queue come once it has room"
         d: *drivers.HelperDriver,
         links: usize = 0,
         ends: usize = 0,
+        held: usize = 0,
 
-        fn both(s: *@This()) anyerror!bool {
+        fn all(s: *@This()) anyerror!bool {
             while (s.sink.take()) |p| switch (p) {
                 .said => |x| {
                     switch (x.observation) {
                         .link_requested => s.links += 1,
                         .hold_ended => s.ends += 1,
+                        .held => s.held += 1,
                         else => return error.TestUnexpectedResult,
                     }
                     s.d.driver().taken(x.said);
                 },
                 .observation, .driver => {},
             };
-            return s.links > 0 and s.ends > 0;
+            return s.links > 0 and s.ends > 0 and s.held > 0;
         }
     };
     var seen: Seen = .{ .sink = sink, .d = d };
-    try until(&h, &seen, Seen.both);
+    try until(&h, &seen, Seen.all);
     try until(&h, &h, Helper.quit);
 }
 
@@ -680,4 +733,132 @@ test "a port whose close was lost with its connection is closed on the next one"
         // The browser reads its page only now that the port is gone: it gets it whole.
         try SignIns.page(fd);
     };
+}
+
+/// The hosts whose held requests you are asked about now.
+const Asked = struct {
+    cl: *client_mod.ReadClient,
+    want: usize,
+
+    fn rows(cl: *client_mod.ReadClient) !*api.ReadReply {
+        return cl.readReply(&.{ .network = .{ .list_asks = .{ .computer = null } } });
+    }
+
+    fn there(a: Asked) anyerror!bool {
+        const p = try rows(a.cl);
+        defer gpa.destroy(p);
+        return held(p) == a.want;
+    }
+
+    fn held(p: *const api.ReadReply) usize {
+        var n: usize = 0;
+        for (p.network_list_asks.rows.constSlice()) |*row| n += @intFromBool(row.status == .held);
+        return n;
+    }
+
+    fn of(cl: *client_mod.ReadClient, host: []const u8) !?api.AskLineRow {
+        const p = try rows(cl);
+        defer gpa.destroy(p);
+        for (p.network_list_asks.rows.constSlice()) |row| if (std.mem.eql(u8, row.host.slice(), host)) return row;
+        return null;
+    }
+};
+
+test "a request held while a start is under way is asked about once the start is done" {
+    var tmp = try support.TmpDir.make("so-hstart");
+    defer tmp.remove();
+    var h: Helper = .{ .computer = try starting(tmp.path()), .generation = 1, .gives_line = .init(false) };
+    try h.start(tmp.path());
+    defer h.stop();
+    var w: hold.Waiter = .{ .fp = .ofConnection("api.example.com", 443) };
+    try h.holdRequest(&w);
+    const d = try driverOf(tmp.path());
+    defer d.deinit();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = d.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+    defer stopEngine(r);
+    const cl = try client_mod.ReadClient.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    try until(&h, &h, struct {
+        fn f(x: *Helper) anyerror!bool {
+            return x.asked_again.load(.acquire) > 0;
+        }
+    }.f);
+    h.gives_line.store(true, .release);
+    try until(&h, Asked{ .cl = cl, .want = 1 }, Asked.there);
+}
+
+test "a request held while the vault waits for a value is asked about once it waits no more" {
+    var tmp = try support.TmpDir.make("so-hvault");
+    defer tmp.remove();
+    const made = try running(tmp.path(), true);
+    var h: Helper = .{ .computer = made.computer, .generation = 1 };
+    try h.start(tmp.path());
+    defer h.stop();
+    var w: hold.Waiter = .{ .fp = .ofConnection("api.example.com", 443) };
+    try h.holdRequest(&w);
+    const d = try driverOf(tmp.path());
+    defer d.deinit();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = d.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+    defer stopEngine(r);
+    try until(&h, r, struct {
+        fn f(x: *support.Running) anyerror!bool {
+            return @atomicLoad(u64, &x.engine.rt.stats.gated, .monotonic) > 0;
+        }
+    }.f);
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+    defer cl.close();
+    _ = try accepted(try cl.call(&.{ .secrets = .{ .delete = .{ .secret = made.secret.? } } }));
+    const reader = try client_mod.ReadClient.open(gpa, tmp.path(), .{});
+    defer reader.close();
+    try until(&h, Asked{ .cl = reader, .want = 1 }, Asked.there);
+}
+
+test "a request held while every line of its computer waits is asked about once one of them is answered" {
+    var x: SignedIn = undefined;
+    try x.start("so-hroom", false);
+    defer x.end();
+    const h = &x.h;
+    const share = core.limits.ask_lines_per_computer;
+    var held: [share + 1]hold.Waiter = undefined;
+    for (&held, 0..) |*w, i| {
+        var host: [32]u8 = undefined;
+        w.* = .{ .fp = .ofConnection(try std.fmt.bufPrint(&host, "h{d}.example.com", .{i}), 443) };
+        try h.holdRequest(w);
+    }
+    const d = try driverOf(x.tmp.path());
+    defer d.deinit();
+    const r = try x.engineOf(d);
+    defer stopEngine(r);
+    const cl = try client_mod.Client.open(gpa, x.tmp.path(), .{ .retries = 0 });
+    defer cl.close();
+    const reader = try client_mod.ReadClient.open(gpa, x.tmp.path(), .{});
+    defer reader.close();
+    try until(h, Asked{ .cl = reader, .want = share }, Asked.there);
+    const missing = for (&held) |*w| {
+        if (try Asked.of(reader, w.fp.host()) == null) break w;
+    } else return error.TestUnexpectedResult;
+    const answered = if (missing == &held[0]) &held[1] else &held[0];
+    const line = (try Asked.of(reader, answered.fp.host())).?;
+    _ = try accepted(try cl.call(&.{ .network = .{ .answer_ask = .{ .computer = line.computer, .fingerprint = line.fingerprint, .line = line.line, .action = .allow_once, .revision = line.revision } } }));
+    // Its program goes on with your yes, and the line closes.
+    const Goes = struct {
+        h: *Helper,
+        w: *hold.Waiter,
+
+        fn on(g: @This()) anyerror!bool {
+            if (g.h.holds.parked(g.w)) return false;
+            return g.h.holds.spend(g.w.outcome.?.go.?);
+        }
+    };
+    try until(h, Goes{ .h = h, .w = answered }, Goes.on);
+    const Now = struct {
+        cl: *client_mod.ReadClient,
+        host: []const u8,
+
+        fn asked(n: @This()) anyerror!bool {
+            return (try Asked.of(n.cl, n.host)) != null;
+        }
+    };
+    try until(h, Now{ .cl = reader, .host = missing.fp.host() }, Now.asked);
+    try testing.expect(try Asked.there(.{ .cl = reader, .want = share }));
 }

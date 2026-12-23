@@ -29,9 +29,10 @@
 //!   whichever connection it comes on. The monitor keeps one connection to each running helper,
 //!   opened with `ping`, and probes each helper's lock: once it is free, the helper's exit reaches
 //!   the sink as `computer_exited`. A helper the driver stops itself is no longer watched first:
-//!   its end is the stop's result. What a helper says once, a link or the end of a hold, it says with
-//!   a number and again until it is told `taken` (`helper_runner.owed`), which it is once the engine
-//!   has it in its log: a full sink, a start not done yet or a crash loses none.
+//!   its end is the stop's result. What a helper says once, a link, a request held for you, a yes
+//!   spent or the end of a hold, it says with a number and again until it is told `taken`
+//!   (`helper_runner.owed`), which it is once the engine has it in its log: a full sink, a start not
+//!   done yet or a crash loses none.
 //! - **A port whose sign-in is done is let go.** Its helper holds it until it is closed. The monitor
 //!   has it closed once the engine has the sign-in's end in its log, and asks again on the next
 //!   connection for a close that was not answered (`Watched.finished`). The next sign-in finds the
@@ -3407,8 +3408,8 @@ pub const HelperDriver = struct {
     /// The number of what the helper says until it is told `taken`; 0 of anything else.
     fn numberOf(r: control.Reply) u64 {
         return switch (r) {
-            inline .link_requested, .hold_ended => |e| e.n,
-            .ok, .err, .status, .port_finished, .paused_by_fault, .held, .yes_spent, .listeners, .preview_opened => 0,
+            inline .link_requested, .held, .yes_spent, .hold_ended => |e| e.n,
+            .ok, .err, .status, .port_finished, .paused_by_fault, .listeners, .preview_opened => 0,
         };
     }
 

@@ -489,6 +489,12 @@ pub const Net = struct {
         shared.holds.reraise();
     }
 
+    /// Calls `each` for every request held now (`hold.Table.eachParked`).
+    pub fn eachHeld(n: *Net, ctx: anytype, comptime each: fn (@TypeOf(ctx), fp: *const boundary.hold.Fingerprint, version: u64, copies: u16) void) void {
+        const shared = n.shared orelse return;
+        shared.holds.eachParked(ctx, each);
+    }
+
     /// Ends every held request: the computer is paused or stopping. Their lines stay open.
     pub fn endHolds(n: *Net) void {
         const shared = n.shared orelse return;

@@ -148,6 +148,8 @@ pub const Options = struct {
     /// How long the start waits for the names of the disk, which give the guest's first changes
     /// their paths. A disk with more names than are read by then starts with the rest unread.
     names_wait_ms: u32 = 1000,
+    /// How long after something was said once it is said again to an engine that has not said it has it.
+    owed_beat_ns: u64 = owed.beat_ns,
     /// The link of the computer's lines to the engine's recorder.
     record: record_mod.Options = .{},
     /// What a sender of a sign-in link has to finish its frame.
@@ -310,7 +312,7 @@ pub const Runner = struct {
     /// What is said once, kept until the engine has it.
     owed_numbers: owed.Numbers = .{},
     owed_links: owed.Links,
-    owed_ends: owed.Ends,
+    owed_asks: owed.Asks,
     ports: signin_mod.Ports = undefined,
     ports_ready: bool = false,
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
@@ -339,7 +341,7 @@ pub const Runner = struct {
             .helper = .init(opts.computer, opts.generation),
             .attached = .{ .computer = opts.computer },
             .owed_links = .{ .numbers = &r.owed_numbers },
-            .owed_ends = .{ .numbers = &r.owed_numbers },
+            .owed_asks = .init(&r.owed_numbers),
             .net = .{ .gpa = gpa, .computer_text = undefined, .roots = opts.roots, .ca_send_timeout_ms = opts.ca_send_timeout_ms },
         };
         lease.hex16(&r.hex, opts.computer);
@@ -1091,8 +1093,15 @@ pub const Runner = struct {
     fn sayOwed(r: *Runner) void {
         if (!r.serving) return;
         const now = sys.tryAwakeNs() catch return;
-        r.owed_links.beatAt(&r.server, now, owed.beat_ns);
-        r.owed_ends.beatAt(&r.server, now, owed.beat_ns);
+        r.owed_links.beatAt(&r.server, now, r.opts.owed_beat_ns);
+        r.owed_asks.beatAt(&r.server, now, r.opts.owed_beat_ns);
+        r.net.eachHeld(r, stillHeld);
+    }
+
+    /// A request held at this beat.
+    fn stillHeld(r: *Runner, fp: *const boundary.hold.Fingerprint, version: u64, copies: u16) void {
+        const now = sys.tryAwakeNs() catch return;
+        r.owed_asks.stillHeld(&r.server, fp, version, copies, now, r.opts.owed_beat_ns);
     }
 
     /// gvproxy that ended, started again (GvLease): with the newest of the policy the helper
@@ -1317,41 +1326,19 @@ pub const Runner = struct {
     fn heldEvent(ctx: *anyopaque, fp: *const boundary.hold.Fingerprint, version: u64, copies: u16) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        var key_hex: [64]u8 = undefined;
-        var body_hex: [64]u8 = undefined;
-        const body: []const u8 = if (fp.read) hexOf(&body_hex, fp.body) else "";
-        var shown: [boundary.hold.path_shown_max]u8 = undefined;
-        owed.heldAgain(&r.owed_ends, fp.key);
-        r.server.push(.{ .held = .{
-            .fingerprint = hexOf(&key_hex, fp.key),
-            .host = fp.host(),
-            .port = fp.port,
-            .method = fp.method(),
-            .path = fp.shownTarget(&shown),
-            .body_sha256 = body,
-            .rule_version = version,
-            .copies = copies,
-            .rule = fp.heldRule(),
-            .tool = fp.heldTool(),
-            .service = fp.service,
-        } });
+        r.owed_asks.isHeld(&r.server, fp, version, copies, sys.tryAwakeNs() catch 0);
     }
 
     fn spentEvent(ctx: *anyopaque, key: boundary.hold.Key, gen: u32) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        var key_hex: [64]u8 = undefined;
-        r.server.push(.{ .yes_spent = .{ .fingerprint = hexOf(&key_hex, key), .line = gen } });
+        r.owed_asks.spent(&r.server, key, gen, sys.tryAwakeNs() catch 0);
     }
 
     fn endedEvent(ctx: *anyopaque, key: boundary.hold.Key, why: boundary.hold.Ended) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
-        r.owed_ends.say(&r.server, &.init(key, why), sys.tryAwakeNs() catch 0);
-    }
-
-    fn hexOf(buf: *[64]u8, bytes: [32]u8) []const u8 {
-        return std.fmt.bufPrint(buf, "{x}", .{bytes}) catch buf[0..0];
+        r.owed_asks.ended(&r.server, key, why, sys.tryAwakeNs() catch 0);
     }
 
     // --- Commands.
@@ -1364,7 +1351,7 @@ pub const Runner = struct {
             .numbered => return .ok,
             .taken => |t| {
                 r.owed_links.taken(t.n);
-                r.owed_ends.taken(t.n);
+                r.owed_asks.taken(t.n);
                 return .ok;
             },
             // The ports keep their own lock: a slow callback never holds up another command.
@@ -1416,7 +1403,7 @@ pub const Runner = struct {
                 // What no engine said it has. The ends come before the requests held now.
                 const now = sys.tryAwakeNs() catch 0;
                 r.owed_links.again(&r.server, now);
-                r.owed_ends.again(&r.server, now);
+                r.owed_asks.again(&r.server, now);
                 r.net.askAgain();
                 r.ports.finishedAgain();
                 // The engine came back: it learns the computer's listeners again too.

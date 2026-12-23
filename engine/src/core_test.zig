@@ -4941,6 +4941,16 @@ test "what a helper says until it is told is taken now, later or never, as the c
         const ended = try input.validate(&.{ .observation = .{ .hold_ended = .{ .computer = b.computer, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
         const end_want: core.Fate = if (newer < 0) .settled else if (newer > 0) .later else .now;
         try testing.expectEqual(end_want, core.fateOf(b.h.state, &ended.body.observation));
+        const spent = try input.validate(&.{ .observation = .{ .yes_spent = .{ .computer = b.computer, .helper_gen = gen, .fingerprint = @splat(1), .line = 1 } } });
+        try testing.expectEqual(end_want, core.fateOf(b.h.state, &spent.body.observation));
+        // A request held for you is taken as a link is, and joins its line when it comes again.
+        const held = try heldOf(b.computer, gen, 1, "api.example.com", 1, 1);
+        const held_in = try input.validate(&held);
+        try testing.expectEqual(want, core.fateOf(b.h.state, &held_in.body.observation));
+        const lines = linesOf(&b.h, b.computer);
+        try b.h.run(held);
+        try testing.expectEqual(lines + @intFromBool(want == .now), linesOf(&b.h, b.computer));
+        try testing.expectEqual(want, core.fateOf(b.h.state, &held_in.body.observation));
         const gone = try input.validate(&try askedGen(@fromBackingInt(999), gen, "https://example.com/login"));
         try testing.expectEqual(core.Fate.settled, core.fateOf(b.h.state, &gone.body.observation));
     };
@@ -5000,6 +5010,27 @@ test "the one sign-in link of a computer is never pushed out by a computer that 
 fn linkIndex(h: *const Harness, link: ids.LinkId) ?usize {
     for (h.state.links.constSlice(), 0..) |*row, i| if (row.id == link) return i;
     return null;
+}
+
+test "a held request there is no line for is told again until there is one, and never counts twice" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    const share = limits.ask_lines_per_computer;
+    for (0..share) |i| try h.run(try heldOf(m.base, gen, @intCast(i + 1), "api.example.com", 0, 1));
+    const late = try input.validate(&try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1));
+    const known = try input.validate(&try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try testing.expectEqual(core.Fate.later, core.fateOf(h.state, &late.body.observation));
+    // One that has its line is taken, and changes nothing you see.
+    try testing.expectEqual(core.Fate.now, core.fateOf(h.state, &known.body.observation));
+    // One of them ends unanswered: its line makes room.
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(2), .how = .limit } } });
+    try testing.expectEqual(core.Fate.now, core.fateOf(h.state, &late.body.observation));
+    try h.run(try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, share + 1) != null);
+    try testing.expect(lineAt(&h, m.base, 2) == null);
+    try testing.expectEqual(@as(usize, share), linesOf(&h, m.base));
 }
 
 test "a running computer its helper holds paused is shown paused, once, and a resume takes it on" {

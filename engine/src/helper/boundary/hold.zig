@@ -1338,6 +1338,18 @@ pub const Table = struct {
         (t.hooks.spent_again orelse t.hooks.spent)(t.hooks.ctx, key, gen);
     }
 
+    /// Calls `each` for every request parked now, once, with its newest copy, the rule version in
+    /// force and how many copies wait. As the hooks, it is called with the table's lock held, and may
+    /// not call back into the table: what it says of a request comes before the word of its end.
+    pub fn eachParked(t: *Table, ctx: anytype, comptime each: fn (@TypeOf(ctx), fp: *const Fingerprint, version: u64, copies: u16) void) void {
+        t.lock();
+        defer t.unlock();
+        var it = t.head;
+        while (it) |w| : (it = w.next) {
+            if (t.newestParked(w.fp.key) == w) each(ctx, &w.fp, t.version, t.copiesOf(&w.fp.key));
+        }
+    }
+
     // --- after a request was released
 
     /// Spends the yes a request carries, durably, before it is forwarded. Called once the rules

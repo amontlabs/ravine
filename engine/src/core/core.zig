@@ -1489,7 +1489,8 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
         try closeLine(ctx, at);
     }
     // A computer holding its share makes room with its oldest line not answered; one whose lines
-    // all wait shows no new line, and the request ends at Ravine's limit.
+    // all wait shows no new line. A helper that is told `taken` says the request again until there
+    // is room (`fateOf`); one of an older helper ends at Ravine's limit.
     if (askLinesOf(state, h.computer) >= limits.ask_lines_per_computer) {
         if (oldestNotAnswered(state, h.computer)) |oldest| {
             try closeLine(ctx, oldest);
@@ -1497,7 +1498,7 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
             return;
         }
     }
-    // A full table shows no new line: the request still waits, and ends at Ravine's limit.
+    // A full table shows no new line either.
     if (state.ask_lines.isFull()) return;
     const line_no = state.next_ask_line;
     state.next_ask_line = checked.add(u32, line_no, 1) catch |err| switch (err) {
@@ -3677,8 +3678,8 @@ pub const Fate = enum {
     settled,
 };
 
-/// The fate of a link or of the end of a hold, in `state` as it is between two inputs. Anything else
-/// a helper says is `now`.
+/// The fate of a link, of a held request, of its yes spent and of its end, in `state` as it is
+/// between two inputs. Anything else a helper says is `now`.
 pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
     switch (o.*) {
         .link_requested => |*l| {
@@ -3687,25 +3688,30 @@ pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
                 .closed => return .settled,
                 .open, .limited => {},
             }
-            // The helper a restore launches speaks before the restore is done.
-            if (l.helper_gen != c.helper_gen) return if (l.helper_gen > c.helper_gen) .later else .settled;
-            switch (c.state) {
-                .running, .pausing, .paused, .resuming => {},
-                // An operation that fails leaves the computer to the run it had.
-                .setting_up, .starting, .stopping, .restoring, .not_observed => return .later,
-                .stopped, .dropping => return .settled,
+            switch (fateInRun(c, l.helper_gen)) {
+                .now => {},
+                .later, .settled => |fate| return fate,
             }
             for (state.links.constSlice()) |*row| {
                 if (row.computer == l.computer and std.mem.eql(u8, row.url.slice(), l.url.slice())) return .settled;
             }
             return if (takesOnlyLink(state, l.computer)) .later else .now;
         },
-        .hold_ended => |*e| {
+        .held => |*h| {
+            const c = &state.computers.items[state_mod.indexOf(&state.computers, h.computer) orelse return .settled];
+            switch (fateInRun(c, h.helper_gen)) {
+                .now => {},
+                .later, .settled => |fate| return fate,
+            }
+            if (state_mod.askLineIndex(state.ask_lines.constSlice(), h.computer, &h.fingerprint) != null) return .now;
+            return if (roomForLine(state, h.computer)) .now else .later;
+        },
+        inline .yes_spent, .hold_ended => |*e| {
             const c = &state.computers.items[state_mod.indexOf(&state.computers, e.computer) orelse return .settled];
             if (e.helper_gen != c.helper_gen) return if (e.helper_gen > c.helper_gen) .later else .settled;
             return .now;
         },
-        .port_finished, .computer_exited, .held, .yes_spent, .helper_listening, .listeners_seen, .computer_paused => return .now,
+        .port_finished, .computer_exited, .helper_listening, .listeners_seen, .computer_paused => return .now,
     }
 }
 
@@ -3720,6 +3726,25 @@ fn takesOnlyLink(state: *const State, computer: ids.ComputerId) bool {
     const own = countOf(&state.links, computer);
     // At its share, its own oldest makes room.
     return own > 0 and own < limits.links_per_computer;
+}
+
+/// The fate of what a program of `c`, in the run of its helper of generation `gen`, asks of you.
+fn fateInRun(c: *const api.ComputerRow, gen: u32) Fate {
+    // The helper a restore launches speaks before the restore is done.
+    if (gen != c.helper_gen) return if (gen > c.helper_gen) .later else .settled;
+    return switch (c.state) {
+        .running, .pausing, .paused, .resuming => .now,
+        // An operation that fails leaves the computer to the run it had.
+        .setting_up, .starting, .stopping, .restoring, .not_observed => .later,
+        .stopped, .dropping => .settled,
+    };
+}
+
+/// Whether a held request of `computer` can have a line of its own (`heldSeen`): one is left of its
+/// share and of the table, or its oldest line not answered makes room.
+fn roomForLine(state: *const State, computer: ids.ComputerId) bool {
+    if (askLinesOf(state, computer) >= limits.ask_lines_per_computer) return oldestNotAnswered(state, computer) != null;
+    return !state.ask_lines.isFull();
 }
 
 fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {

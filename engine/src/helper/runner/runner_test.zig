@@ -1423,6 +1423,52 @@ test "a link asked for and a request given up are told to each engine that asks 
     try run.stop();
 }
 
+test "a held request is told again to an engine that is there, until it has it, and no more once it ended" {
+    const hold = @import("boundary").hold;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    var opts = options(&w, 1);
+    opts.owed_beat_ns = 10 * std.time.ns_per_ms;
+    opts.tick_ms = 5;
+    try run.startWith(&w, opts);
+    defer run.end();
+    const holds = &(run.r.net.shared orelse return error.TestUnexpectedResult).holds;
+    const mon = try monitorWith(run.r, true);
+    defer closeClient(mon);
+    var held: [2]hold.Waiter = .{ .{ .fp = .ofConnection("api.example.com", 443) }, .{ .fp = .ofConnection("cdn.example.com", 443) } };
+    errdefer holds.endAll();
+    try testing.expect(try holds.admit(&held[0], .hold) == .parked);
+    var n: u64 = 0;
+    for (0..3) |i| {
+        const h = (try mon.next()).held;
+        try testing.expectEqualStrings("api.example.com", h.host);
+        try testing.expect(h.n != 0 and (i == 0 or h.n == n));
+        n = h.n;
+    }
+    try mon.send(.{ .taken = .{ .n = n } });
+    // What was said before the helper read it comes before the answer.
+    while (true) switch (try mon.next()) {
+        .ok => break,
+        .held => {},
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expect(try holds.admit(&held[1], .hold) == .parked);
+    for (0..3) |_| try testing.expectEqualStrings("cdn.example.com", (try mon.next()).held.host);
+    // Decided again, no rule holds them any more: they end, the word of it is said, and no other.
+    holds.applyVersion(std.math.maxInt(u64));
+    var ends: usize = 0;
+    try mon.send(.ping);
+    while (true) switch (try mon.next()) {
+        .ok => break,
+        .held => try testing.expectEqual(@as(usize, 0), ends),
+        .hold_ended => ends += 1,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expect(ends >= 2);
+    try run.stop();
+}
+
 fn portFinished(r: *managed.Runner) bool {
     r.ports.mutex.lock();
     defer r.ports.mutex.unlock();
