@@ -1086,6 +1086,7 @@ const Bench = struct {
     tmp: Tmp,
     base_buf: sys.PathBuf = undefined,
     bin_buf: sys.PathBuf = undefined,
+    tool_buf: sys.PathBuf = undefined,
     world: World,
     sink: *Sink,
     driver: *HelperDriver,
@@ -1380,8 +1381,8 @@ const KeptDisk = struct {
 fn launchdStarted(b: *Bench, f: *Fake) !void {
     try b.make(.{ .launch_mode = .launchd });
     errdefer b.deinit();
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "launchctl");
+    // The driver runs it for as long as the bench is there, past the return from here.
+    const script = try b.tmp.sub(&b.tool_buf, "launchctl");
     try writeTestFile(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n", 0o700);
     b.driver.config.launchctl_path = script;
     try b.setUp(1, "main", .open);
