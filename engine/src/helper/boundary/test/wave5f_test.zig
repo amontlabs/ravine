@@ -828,7 +828,7 @@ test "held: a name in another notation of an address is checked as the address t
     for (names) |name| {
         switch (dns.resolveHost(up, name, 443)) {
             .found => return error.TestUnexpectedResult,
-            .not_found, .refused, .no_answer => {},
+            .not_found, .refused, .no_answer, .not_dialed => {},
         }
     }
 }

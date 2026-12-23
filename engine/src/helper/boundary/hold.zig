@@ -69,6 +69,8 @@ pub const usual_port = 443;
 pub const host_max = 253;
 pub const method_max = 16;
 pub const path_shown_max = 256;
+/// The longest of what an ask says a request asks for besides (`Fingerprint.asks`).
+pub const asks_max = 128;
 /// The longest path the rules are asked about again once the request's head is gone. A longer
 /// one is not decided here: its request stays held, and the relay decides it on the whole path.
 pub const rule_path_max = 1024;
@@ -108,6 +110,13 @@ pub const Fingerprint = struct {
     /// Whether the request asks its server to take another method or path than `method` and
     /// the rule path: the rules then match it as one whose method or path is not known.
     overridden: rules.Overridden = .{},
+    /// The request asks to turn its connection into a WebSocket: let through, every message after
+    /// it passes too, with no rule and no ask.
+    opens_websocket: bool = false,
+    /// What it asks for besides its method and target, in the words of an ask, with secrets taken
+    /// out: a WebSocket, another method, another path. A yes lets that pass too.
+    asks_buf: [asks_max]u8 = undefined,
+    asks_len: u8 = 0,
     /// The id of the rule that holds it, as its ask names it; empty when asking on unlisted
     /// hosts holds it. Not part of the key: it is what the ask shows of why.
     held_rule_buf: [rules.id_max]u8 = undefined,
@@ -221,6 +230,21 @@ pub const Fingerprint = struct {
     pub fn path(f: *const Fingerprint) []const u8 {
         return f.path_buf[0..f.path_len];
     }
+    pub fn asks(f: *const Fingerprint) []const u8 {
+        return f.asks_buf[0..f.asks_len];
+    }
+
+    /// What an ask shows after the method: the target, and before it, in brackets, what the request
+    /// asks for besides. A target starts with `/`, so none reads as those words; they come first, so
+    /// that a long one does not push them out of sight.
+    pub fn shownTarget(f: *const Fingerprint, buf: *[path_shown_max]u8) []const u8 {
+        if (f.asks_len == 0) return f.path();
+        const said = std.fmt.bufPrint(buf, "({s}) ", .{f.asks()}) catch return f.path();
+        const n = @min(f.path_len, buf.len - said.len);
+        @memcpy(buf[said.len..][0..n], f.path_buf[0..n]);
+        return buf[0 .. said.len + n];
+    }
+
     /// The path the rules match, or null when it was too long to keep.
     pub fn rulePath(f: *const Fingerprint) ?[]const u8 {
         if (f.rule_cut) return null;
@@ -340,6 +364,17 @@ pub const Fingerprint = struct {
                 .method => b.override(.method, h.value.of(head)),
                 .path => b.override(.path, h.value.of(head)),
             };
+        }
+
+        /// Says the request asks for another protocol on its connection (`Upgrade`): the key then
+        /// holds that, so that a yes for the plain request is not a yes for the channel, whether or
+        /// not the rest of its handshake is there.
+        pub fn upgradeOf(b: *Begun, request: *const http1.Request) void {
+            if (request.fields.upgrade_websocket) {
+                part(&b.h, "upgrade-websocket");
+                b.f.opens_websocket = true;
+            }
+            if (request.fields.upgrade_other) part(&b.h, "upgrade-other");
         }
 
         pub fn finish(b: *Begun, body_sha: [32]u8) Fingerprint {
@@ -490,8 +525,14 @@ pub const Hooks = struct {
     ctx: *anyopaque,
     /// A request is held: it opens or joins a line of the computer's open ask.
     held: *const fn (ctx: *anyopaque, fp: *const Fingerprint, copies: u16) void,
-    /// A yes was spent, or used up by a deny: the engine marks its line done.
+    /// A yes was spent by the request it let go: the engine marks its line done.
     spent: *const fn (ctx: *anyopaque, key: Key, gen: u32) void,
+    /// A line is done though no request went on by a yes of it, and why: the engine marks it done.
+    /// Null: said by `spent`.
+    used_up: ?*const fn (ctx: *anyopaque, key: Key, gen: u32, why: UsedUp) void = null,
+    /// The same yes said spent again, to an engine that may not have heard it: nothing happened
+    /// now. Null: said by `spent`.
+    spent_again: ?*const fn (ctx: *anyopaque, key: Key, gen: u32) void = null,
     /// The action the rules in force give a request with this fingerprint now, or null when no
     /// rule matches.
     decide: *const fn (ctx: *anyopaque, fp: *const Fingerprint) ?Action,
@@ -504,6 +545,18 @@ pub const Hooks = struct {
 };
 
 pub const Action = enum { allow, hold, deny };
+
+/// What closed an answered line without a request going on by its yes.
+pub const UsedUp = enum {
+    /// Your Deny, on a line that had no yes.
+    denied,
+    /// Your Deny, on a line whose yes was not used yet.
+    you,
+    /// The rules decide the request the yes was for.
+    rule,
+    /// An older helper kept the yes under a name no request has any more.
+    older,
+};
 
 /// The most late yeses one helper keeps, the most answers that wait for their rule version, and
 /// the most requests it holds at once. Spent yeses are all kept: each is one answer you gave, and one forgotten could let its
@@ -770,7 +823,7 @@ pub const Table = struct {
                 const sp: Spent = .{ .key = l.key, .gen = l.gen };
                 t.spent.putAssumeCapacity(sp, {});
                 t.owed.appendAssumeCapacity(sp);
-                t.hooks.spent(t.hooks.ctx, l.key, l.gen);
+                t.sayUsedUp(l.key, l.gen, .older);
             } else if (damaged or t.late.items.len >= late_max) {
                 t.letGo(l.key, l.gen);
                 let_go = true;
@@ -1065,9 +1118,13 @@ pub const Table = struct {
         if (t.hooks.let_go) |f| f(t.hooks.ctx, key, gen);
     }
 
-    fn useUpLateAt(t: *Table, idx: usize) void {
+    fn useUpLateAt(t: *Table, idx: usize, why: UsedUp) void {
         const l = t.late.orderedRemove(idx);
-        t.useUpLocked(l.key, l.gen);
+        t.useUpLocked(l.key, l.gen, why);
+    }
+
+    fn sayUsedUp(t: *Table, key: Key, gen: u32, why: UsedUp) void {
+        if (t.hooks.used_up) |f| f(t.hooks.ctx, key, gen, why) else t.hooks.spent(t.hooks.ctx, key, gen);
     }
 
     /// Whether the rules in force decide a request with this fingerprint without holding it: a
@@ -1094,12 +1151,12 @@ pub const Table = struct {
     /// Spends the yes `key`, `gen`, whatever the disk does, and tells the engine: a rule decided
     /// its request, or you denied it. What the log could not take is written once it can. Room for
     /// it was made when the yes came (`reserveYes`).
-    fn useUpLocked(t: *Table, key: Key, gen: u32) void {
+    fn useUpLocked(t: *Table, key: Key, gen: u32, why: UsedUp) void {
         if (t.isSpent(key, gen)) return;
         t.spent.putAssumeCapacity(.{ .key = key, .gen = gen }, {});
         const forget = builtin.is_test and t.faults.forget_used_up;
         if (!forget and !t.writeSpent(key, gen) and t.log_fd >= 0) t.owed.appendAssumeCapacity(.{ .key = key, .gen = gen });
-        t.hooks.spent(t.hooks.ctx, key, gen);
+        t.sayUsedUp(key, gen, why);
     }
 
     // --- a request reaches the boundary
@@ -1115,11 +1172,11 @@ pub const Table = struct {
         // anyway, and a deny uses the yes up (`hold-sentence`).
         if (action) |a| switch (a) {
             .allow => {
-                if (late) |i| t.useUpLateAt(i);
+                if (late) |i| t.useUpLateAt(i, .rule);
                 return .{ .go = null };
             },
             .deny => {
-                if (late) |i| t.useUpLateAt(i);
+                if (late) |i| t.useUpLateAt(i, .rule);
                 return .{ .refuse = .rule };
             },
             .hold => {},
@@ -1143,6 +1200,24 @@ pub const Table = struct {
         t.remember(&w.fp);
         t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
         return .parked;
+    }
+
+    /// Whether a late yes is kept whose request was not seen since the helper started: no newer
+    /// rule can decide it, so its copies are told to `decidedByRules`.
+    pub fn keepsUnseen(t: *Table) bool {
+        t.lock();
+        defer t.unlock();
+        for (t.late.items) |*l| if (l.fp == null) return true;
+        return false;
+    }
+
+    /// The rules let a request with this key through, or a rule refused it, without holding it: a
+    /// late yes for it is spent, as `admit` spends it. Taking the rule away later brings no yes
+    /// back.
+    pub fn decidedByRules(t: *Table, key: Key) void {
+        t.lock();
+        defer t.unlock();
+        while (t.lateFor(key)) |i| t.useUpLateAt(i, .rule);
     }
 
     /// How many requests of fingerprint `key` are parked now: told with each, so a copy told
@@ -1254,9 +1329,13 @@ pub const Table = struct {
         // told after, so it opens a line of its own rather than joining one about to close.
         const keys = t.spent.keys();
         const told = keys[keys.len -| reraised_spent_max..];
-        for (told) |sp| t.hooks.spent(t.hooks.ctx, sp.key, sp.gen);
+        for (told) |sp| t.saySpentAgain(sp.key, sp.gen);
         var it = t.head;
         while (it) |w| : (it = w.next) t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
+    }
+
+    fn saySpentAgain(t: *Table, key: Key, gen: u32) void {
+        (t.hooks.spent_again orelse t.hooks.spent)(t.hooks.ctx, key, gen);
     }
 
     // --- after a request was released
@@ -1287,7 +1366,7 @@ pub const Table = struct {
         t.settleOwed();
         const i = t.findGoing(y.key, y.gen) orelse return;
         _ = t.going.orderedRemove(i);
-        t.useUpLocked(y.key, y.gen);
+        t.useUpLocked(y.key, y.gen, .rule);
         t.askAgain(y.key);
     }
 
@@ -1313,7 +1392,7 @@ pub const Table = struct {
         }
         late.fp = fp.*;
         if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return;
-        if (t.rulesDecide(fp)) return t.useUpLocked(y.key, y.gen);
+        if (t.rulesDecide(fp)) return t.useUpLocked(y.key, y.gen, .rule);
         // A copy parked while the yes was on its way goes on with it now.
         if (t.newestParked(y.key)) |w| return t.release(w, late);
         t.keepLate(late);
@@ -1341,13 +1420,13 @@ pub const Table = struct {
         defer t.unlock();
         t.settleOwed();
         if (t.isSpent(g.key, g.gen)) {
-            t.hooks.spent(t.hooks.ctx, g.key, g.gen);
+            t.saySpentAgain(g.key, g.gen);
             return .spent;
         }
         // A Deny on a line whose yes is kept for the next copy, or waits for its version, uses
         // that yes up: the same line answered again is never let through by the earlier answer.
         if (t.findLate(g.key, g.gen)) |i| {
-            if (!g.answer.yes()) t.useUpLateAt(i);
+            if (!g.answer.yes()) t.useUpLateAt(i, .you);
             return .applied;
         }
         // The line's yes is on its way with a released request: the same yes again changes
@@ -1356,7 +1435,7 @@ pub const Table = struct {
         if (t.findGoing(g.key, g.gen)) |i| {
             if (!g.answer.yes()) {
                 _ = t.going.orderedRemove(i);
-                t.useUpLocked(g.key, g.gen);
+                t.useUpLocked(g.key, g.gen, .you);
                 t.endKey(g.key, .{ .refuse = .you }, null);
             }
             return .applied;
@@ -1364,7 +1443,7 @@ pub const Table = struct {
         if (t.findPending(g.key, g.gen)) |i| {
             if (g.answer.yes() or !t.pending.items[i].answer.yes()) return .waiting;
             _ = t.pending.orderedRemove(i);
-            t.useUpLocked(g.key, g.gen);
+            t.useUpLocked(g.key, g.gen, .you);
             t.endKey(g.key, .{ .refuse = .you }, null);
             return .applied;
         }
@@ -1409,7 +1488,7 @@ pub const Table = struct {
         switch (g.answer) {
             .deny, .always => {
                 t.endKey(g.key, .{ .refuse = .you }, null);
-                t.useUpLocked(g.key, g.gen);
+                t.useUpLocked(g.key, g.gen, .denied);
             },
             .once, .add => {
                 const late: Late = .{ .key = g.key, .gen = g.gen, .version = g.version };
@@ -1417,8 +1496,14 @@ pub const Table = struct {
                     // The hold ended already: the yes waits for the next exact copy, unless the
                     // rules in force let that copy through (an Allow & add whose rule is in
                     // force) or deny it, when it is spent now.
-                    const f = t.seenFp(g.key) orelse return t.keepLate(late);
-                    if (t.rulesDecide(f)) return t.useUpLocked(g.key, g.gen);
+                    // Of a request not seen since the helper started nothing is known but its key:
+                    // an Allow & add is spent all the same, since the version in force came with
+                    // the rule it added, and that rule decides the next copy.
+                    const f = t.seenFp(g.key) orelse return switch (g.answer) {
+                        .add => t.useUpLocked(g.key, g.gen, .rule),
+                        .once, .deny, .always => t.keepLate(late),
+                    };
+                    if (t.rulesDecide(f)) return t.useUpLocked(g.key, g.gen, .rule);
                     var known = late;
                     known.fp = f.*;
                     return t.keepLate(known);
@@ -1429,7 +1514,7 @@ pub const Table = struct {
                 switch (now) {
                     .deny => if (!(builtin.is_test and t.faults.release_under_deny)) {
                         t.endKey(g.key, .{ .refuse = .rule }, null);
-                        return t.useUpLocked(g.key, g.gen);
+                        return t.useUpLocked(g.key, g.gen, .rule);
                     },
                     .allow, .hold => {},
                 }
@@ -1502,16 +1587,16 @@ pub const Table = struct {
             } else false;
             if (denied and !(builtin.is_test and t.faults.release_under_deny)) {
                 const gone = t.going.orderedRemove(i);
-                t.useUpLocked(gone.key, gone.gen);
+                t.useUpLocked(gone.key, gone.gen, .rule);
             } else i += 1;
         }
         // A late yes the rules now decide is spent: a deny uses it up, and an allow lets its
         // next copy through anyway. One whose request was not seen since the helper started is
-        // decided when that copy comes.
+        // decided when that copy comes (`decidedByRules`).
         i = 0;
         while (i < t.late.items.len) {
             const decided = if (t.late.items[i].fp) |*f| t.rulesDecide(f) else false;
-            if (decided) t.useUpLateAt(i) else i += 1;
+            if (decided) t.useUpLateAt(i, .rule) else i += 1;
         }
         // Every answer that waited for this version. A yes there is no room to keep is let go.
         i = 0;

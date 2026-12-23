@@ -78,6 +78,25 @@ request {
   on string begin number bool null tools.type { take tool.kind }
   on string tools.name { add tool.name piece }
 
+  # A tool defined inside the conversation, by a `tool_addition` block or by a `compaction` block
+  # that gives one again. It is what an element of `tools` is, and Anthropic turns it on the same.
+  on begin messages.content.tool.definition, messages.content.tool_changes.tool.definition if object {
+    reset tool.kind, tool.name
+  }
+  on begin messages.content.tool.definition, messages.content.tool_changes.tool.definition { declare unknown "" }
+  on end messages.content.tool.definition, messages.content.tool_changes.tool.definition if object {
+    declare tool_kind tool.kind
+  }
+  on string messages.content.tool.definition, messages.content.tool_changes.tool.definition if last { declare unknown "" }
+  on number bool null messages.content.tool.definition, messages.content.tool_changes.tool.definition { declare unknown "" }
+  on string begin number bool null messages.content.tool.definition.type,
+      messages.content.tool_changes.tool.definition.type {
+    take tool.kind
+  }
+  on string messages.content.tool.definition.name, messages.content.tool_changes.tool.definition.name {
+    add tool.name piece
+  }
+
   # An MCP server Anthropic connects to itself.
   on begin mcp_servers if object and at(1) { reset tool.kind, tool.name }
   on begin mcp_servers if at(1) or object { declare provider "mcp_servers" }
@@ -248,6 +267,8 @@ reply {
   }
 
   on string model { whole { fact model_answered text } }
+  # A `fallback` block hands the rest of the reply to another model, which is the one that answers.
+  on string content_block.to.model, content.to.model { whole { fact model_answered text } }
   on string id { whole { fact reply_id text } }
   on string stop_reason, delta.stop_reason { whole { fact stop text } }
   on string usage.service_tier { whole { fact tier_answered text } }

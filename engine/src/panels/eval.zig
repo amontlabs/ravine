@@ -32,7 +32,9 @@
 //!   `count_where` counts a call once for them. Only a line with a `fact` opens a call: a `request`
 //!   line, or a line of what the boundary did not read (`not_read`) or of a reply's header, joins
 //!   the call when it is open and makes none, so a request whose map read nothing of it is no
-//!   model call. The `requests_max` routed requests used last are kept, so a call folded early
+//!   model call. A WebSocket carries several calls, numbered on from the request that opened it: a
+//!   call with no `request` line takes the format of the last one before it on its connection.
+//!   The `requests_max` routed requests used last are kept, so a call folded early
 //!   and opened again by its later lines still has its format. A connection's `ended` line
 //!   begins it: calls still open under its id are an earlier connection's, as when the helper
 //!   starts again and numbers its connections from 1, and are folded first. At most
@@ -41,6 +43,7 @@
 //!   (`calls_split`). The rest are folded at `finish`, in the order they began. A WebSocket is
 //!   one request that carries many calls, one after another: what its program asks once the
 //!   reply before told its counts, its end or its failure begins the next call, and is no split.
+//!   That is how a record written before each of them had a number of its own is read.
 //!
 //! The host of a connection is kept from its `host_reached` line until the connection is
 //! `closed`, for the calls whose lines come after. Of `conns_max` connections kept, the ones
@@ -671,15 +674,20 @@ pub const Evaluator = struct {
         }
     }
 
-    fn routedOf(ev: *const Evaluator, key: *const CallKey) ?*const Routed {
+    /// The routed request a call is of: its own, else the last before it on its connection, which
+    /// opened the WebSocket whose turns are calls with no request line of their own.
+    fn routedOf(ev: *Evaluator, key: *const CallKey) ?*Routed {
+        var last: ?*Routed = null;
         for (ev.routed[0..ev.n_routed]) |*r| {
-            if (r.key.eql(key)) return r;
+            if (r.key.request == request_gone or r.key.request > key.request) continue;
+            if (r.key.id != key.id or !r.key.computer.eql(&key.computer)) continue;
+            if (last == null or r.key.request > last.?.key.request) last = r;
         }
-        return null;
+        return last;
     }
 
     /// The host of a call's connection, else the one its routed request named.
-    fn hostOf(ev: *const Evaluator, key: *const CallKey) Scalar {
+    fn hostOf(ev: *Evaluator, key: *const CallKey) Scalar {
         for (ev.conns[0..ev.n_conns]) |*c| {
             if (c.id == key.id and c.computer.eql(&key.computer)) return c.host;
         }
@@ -688,7 +696,7 @@ pub const Evaluator = struct {
     }
 
     /// Gives a call the host and format it has none of yet.
-    fn fillCall(ev: *const Evaluator, c: *Call) void {
+    fn fillCall(ev: *Evaluator, c: *Call) void {
         if (ev.host_field) |h| switch (c.row[h]) {
             .null => c.row[h] = ev.hostOf(&c.key),
             .num, .str, .bool => {},
@@ -741,9 +749,7 @@ pub const Evaluator = struct {
             ev.foldCall(c - &ev.calls[0]);
         }
         // A call opened, or opened again, uses its routed request.
-        for (ev.routed[0..ev.n_routed]) |*r| {
-            if (r.key.eql(&key)) r.seen = ev.tick;
-        }
+        if (ev.routedOf(&key)) |r| r.seen = ev.tick;
         // The last of its key that was folded, when one was: a call that goes on after it is split
         // from it, and one asked after its reply ended is the next of its request.
         var before: ?bool = null;

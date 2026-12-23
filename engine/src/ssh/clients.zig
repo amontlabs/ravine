@@ -240,6 +240,11 @@ pub fn ensureIdentity(gpa: std.mem.Allocator, base_dir: []const u8, out: *[line_
     var lock = try takeLock(base_dir);
     defer lock.release();
     // The preparation of a base image may have made the pair before the lock was taken.
+    return ensureIdentityLocked(gpa, base_dir, out);
+}
+
+/// `ensureIdentity`, for a caller that holds the lock of `base_dir`, which is there.
+pub fn ensureIdentityLocked(gpa: std.mem.Allocator, base_dir: []const u8, out: *[line_len]u8) IdentityError![]const u8 {
     if (try publicOf(gpa, base_dir, out)) |line| return line;
     var dir_buf: sys.PathBuf = undefined;
     const dir = sys.pathZ(&dir_buf, "{s}", .{base_dir}) catch return error.NameTooLong;

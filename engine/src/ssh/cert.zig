@@ -89,12 +89,18 @@ pub const CaError = error{
     Damaged,
     /// Existing CA file is a symlink, not a regular file, another user's, or too permissive.
     Untrusted,
+    /// The server has no CA, and a base image older than the CA: its computers trust none.
+    ImageTrustsNone,
     EntropyFailed,
     ReadFailed,
     WriteFailed,
     NameTooLong,
     OutOfMemory,
 };
+
+/// What `ravine server sign-key` says of `ImageTrustsNone`, which the machine that asked reads
+/// (`sync.zig`): its key is then let in instead, and what that is good for is said there.
+pub const image_trusts_none = "the base image here is older than the key that signs others, so its computers trust no signing key: nothing was signed.";
 
 pub const SignError = CaError || error{
     /// Subject public key line is not a valid `ssh-ed25519` public key.
@@ -136,7 +142,7 @@ pub fn ensureCa(gpa: std.mem.Allocator, data_dir: []const u8) CaError!Ca {
         // Looked at again under `prep.lock`: a creator may be between the two halves, or was stopped
         // there.
         error.Damaged, error.ReadFailed => {},
-        error.Busy, error.EntropyFailed, error.WriteFailed => return err,
+        error.Busy, error.ImageTrustsNone, error.EntropyFailed, error.WriteFailed => return err,
     }
 
     try makeBase(&sys.real, data_z, base_z);
@@ -187,7 +193,9 @@ fn makeDir(ops: *const sys.Sys, path: [:0]const u8, parent: []const u8) CaError!
 /// alone it is written again, for the flush of its name may have failed, and then the public half.
 ///
 /// Until a base image is there nothing trusts a public half: one that is alone, or not the private
-/// half's, is replaced. Once one is there its computers trust that key, and it is `Damaged`.
+/// half's, is replaced. Once one is there its computers trust that key, and it is `Damaged`. An
+/// image with neither half beside it trusts none, and none is made: what it signed would let nobody
+/// in, and say that it does.
 pub fn ensureCaInBaseLocked(gpa: std.mem.Allocator, base_dir: []const u8) CaError!Ca {
     return ensureCaOn(gpa, &sys.real, base_dir);
 }
@@ -203,7 +211,7 @@ fn ensureCaOn(gpa: std.mem.Allocator, ops: *const sys.Sys, base_dir: []const u8)
     } else |err| switch (err) {
         // Halves that do not go together: which of them is there says what can be done.
         error.Damaged => {},
-        error.Busy, error.Untrusted, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong, error.OutOfMemory => return err,
+        error.Busy, error.Untrusted, error.ImageTrustsNone, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong, error.OutOfMemory => return err,
     }
 
     const private = try readCaFile(gpa, ops, dir_z, ca_private_name, true);
@@ -212,7 +220,7 @@ fn ensureCaOn(gpa: std.mem.Allocator, ops: *const sys.Sys, base_dir: []const u8)
         gpa.free(p);
     };
     const public = try fileThere(ops, dir_z, ca_public_name);
-    if (public and try imageThere(ops, dir_z)) return error.Damaged;
+    if ((public or private == null) and try imageThere(ops, dir_z)) return if (public) error.Damaged else error.ImageTrustsNone;
 
     var gen = if (private) |pem| blk: {
         var kp = keygen.parsePrivateKey(gpa, pem) catch |err| switch (err) {
@@ -966,7 +974,7 @@ test "verifyClientCert rejects tampered signatures, wrong subject, wrong CA, wro
 }
 
 test "a server is given one signing key, whatever call of making it fails or stops, and is refused none while no image trusts one" {
-    const From = enum { no_folder, folder_not_flushed, nothing, public_alone, private_alone, both, two_keys, image_and_both, image_and_private, image_and_public, image_and_two_keys };
+    const From = enum { no_folder, folder_not_flushed, nothing, public_alone, private_alone, both, two_keys, image_and_both, image_and_private, image_and_public, image_and_two_keys, image_alone };
     const Public = [Ed25519.PublicKey.encoded_length]u8;
     const dir = "/data/base";
     const effects = std.enums.values(io.sim_sys.Effect);
@@ -1007,15 +1015,15 @@ test "a server is given one signing key, whatever call of making it fails or sto
                     }
                     const private = switch (from) {
                         .private_alone, .both, .two_keys, .image_and_both, .image_and_private, .image_and_two_keys => true,
-                        .no_folder, .folder_not_flushed, .nothing, .public_alone, .image_and_public => false,
+                        .no_folder, .folder_not_flushed, .nothing, .public_alone, .image_and_public, .image_alone => false,
                     };
                     const public: ?[]const u8 = switch (from) {
                         .both, .image_and_both, .public_alone, .image_and_public => mine.public_line,
                         .two_keys, .image_and_two_keys => other.public_line,
-                        .no_folder, .folder_not_flushed, .nothing, .private_alone, .image_and_private => null,
+                        .no_folder, .folder_not_flushed, .nothing, .private_alone, .image_and_private, .image_alone => null,
                     };
                     const image = switch (from) {
-                        .image_and_both, .image_and_private, .image_and_public, .image_and_two_keys => true,
+                        .image_and_both, .image_and_private, .image_and_public, .image_and_two_keys, .image_alone => true,
                         .no_folder, .folder_not_flushed, .nothing, .public_alone, .private_alone, .both, .two_keys => false,
                     };
                     if (private) sim.writeDurable(dir ++ "/" ++ ca_private_name, mine.private_pem);
@@ -1044,6 +1052,8 @@ test "a server is given one signing key, whatever call of making it fails or sto
                         } else |err| switch (from) {
                             // Its computers trust a key whose private half is gone, or is not this one.
                             .image_and_public, .image_and_two_keys => try testing.expect(err == error.Damaged or (sim.struck and !before)),
+                            // Its computers trust no key.
+                            .image_alone => try testing.expect(err == error.ImageTrustsNone or (sim.struck and !before)),
                             else => try testing.expect(sim.struck and !before and (err == error.WriteFailed or err == error.ReadFailed)),
                         }
                         if (sim.crashed) sim.restart() else if (call % 2 == turn) {
@@ -1058,6 +1068,10 @@ test "a server is given one signing key, whatever call of making it fails or sto
                             // Refused each time, and left as they were.
                             try testing.expectEqualStrings(public.?, sim.contents(dir ++ "/" ++ ca_public_name).?);
                             try testing.expectError(error.Damaged, ensureCaOn(gpa, &ops, dir));
+                        },
+                        .image_alone => {
+                            try testing.expect(given == null and sim.contents(dir ++ "/" ++ ca_private_name) == null);
+                            try testing.expectError(error.ImageTrustsNone, ensureCaOn(gpa, &ops, dir));
                         },
                         else => try testing.expect(given != null),
                     }

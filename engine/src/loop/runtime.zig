@@ -591,7 +591,10 @@ pub const Runtime = struct {
             },
         }
         const in = input.validate(&raw) catch |err| switch (err) {
-            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
+            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => {
+                rt.stats.dropped += 1;
+                return;
+            },
         };
         try rt.applyInput(&in, null, sink);
         try rt.publish(sink);
