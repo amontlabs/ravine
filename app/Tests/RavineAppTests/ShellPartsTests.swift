@@ -45,6 +45,15 @@ import Testing
         #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
     }
 
+    /// The name and the mode were sent with the setup: neither can be changed while a recipe is built or
+    /// a folder copied in, when the computer that opens would not have them.
+    @Test func newComputerKeepsWhatItSentUntilItIsMade() {
+        #expect(!NewComputerPanel.isTaken(sending: false, copyingIn: false, fromRecipe: false))
+        #expect(NewComputerPanel.isTaken(sending: true, copyingIn: false, fromRecipe: false))
+        #expect(NewComputerPanel.isTaken(sending: false, copyingIn: true, fromRecipe: false))
+        #expect(NewComputerPanel.isTaken(sending: false, copyingIn: false, fromRecipe: true))
+    }
+
     @Test func theHostHighlightedInTheBoundaryIsTheOneItLists() {
         let shell = ShellState()
         for host in ["api.example.com:443", "api.example.com", "2001:db8::1", "::1", "x:", ""] {

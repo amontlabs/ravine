@@ -81,6 +81,14 @@ struct NewComputerPanel: View {
         sendingOwn || chainComputer != nil || store.actions[.newComputer(name: trimmedName)] != nil || recipeBusy
     }
 
+    /// Whether the name and the mode are taken: from the setup this dialog sent until it closes. A name
+    /// that another setup uses is not this one's, and stays editable.
+    static func isTaken(sending: Bool, copyingIn: Bool, fromRecipe: Bool) -> Bool { sending || copyingIn || fromRecipe }
+
+    private var isTaken: Bool {
+        Self.isTaken(sending: sendingOwn, copyingIn: chainComputer != nil, fromRecipe: recipeBusy)
+    }
+
     /// The recipe picked, among those registered.
     private var pickedRecipe: RecipeEntry? {
         guard let name = source?.recipeName else { return nil }
@@ -214,7 +222,7 @@ struct NewComputerPanel: View {
                     accessibilityIdentifier: RavineAccessibilityID.panelNewComputerNameField,
                     onSubmit: create
                 )
-                .disabled(sendingOwn)
+                .disabled(isTaken)
             }
             if !recipes.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -233,7 +241,7 @@ struct NewComputerPanel: View {
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Network")
                 SegmentedGhostControl(options: [.closed, .limited, .open], active: choice, title: \.title) { choice = $0 }
-                    .disabled(sendingOwn)
+                    .disabled(isTaken)
                 HStack(spacing: 6) {
                     Image(systemName: choice.symbol)
                         .font(.system(size: 10, weight: .medium))
