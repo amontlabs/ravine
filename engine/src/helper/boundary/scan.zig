@@ -1,13 +1,18 @@
 //! Finds, in a stream of bytes, every window of `w` bytes that is one of a set of windows.
 //!
-//! The set is cut from patterns: every window of each pattern, or only its first. Two bytes in a
-//! row that stand in no window rule out every window over them, so most of the haystack is
-//! stepped over. A window whose last two bytes stand in one is held against a filter over its
-//! last eight, and then against the windows themselves: a wrong hit costs time and is never
-//! reported.
+//! The set is cut from patterns: every window of each pattern, or only its first. The patterns are
+//! secret, and who sends the haystack may time the search. So its work is the same whatever the
+//! haystack holds, short of a whole window of the set: every window is hashed whole, with keys
+//! drawn at random for the table, and its hash is held against one bucket of the table, all of it.
+//! No step is left out, or added, for a window that shares some bytes with one of the set, two in
+//! a row or `w - 1`, and which bucket is read tells of the haystack and the keys alone.
+//! A window whose hash is there is held against the windows themselves. Those are the windows of
+//! the set, and by chance one of some billions of others.
 //! The table is built once, when the secrets of a host are known, and is read-only afterwards.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const net = @import("net.zig");
 
 pub const window_min = 8;
 pub const window_max = 24;
@@ -28,34 +33,30 @@ pub const Which = enum {
     first_window,
 };
 
-/// A set of two bytes in a row: bit `b0 | (b1 << 8)` for `b0` then `b1`.
-pub const Pairs = [1024]u64;
-
-pub fn hasPair(pairs: *const Pairs, b0: u8, b1: u8) bool {
-    const bg = @as(u16, b0) | (@as(u16, b1) << 8);
-    return (pairs[bg >> 6] >> @intCast(bg & 63)) & 1 != 0;
-}
-
-fn addPairs(pairs: *Pairs, text: []const u8) void {
-    for (text[0 .. text.len - 1], text[1..]) |b0, b1| {
-        const bg = @as(u16, b0) | (@as(u16, b1) << 8);
-        pairs[bg >> 6] |= @as(u64, 1) << @intCast(bg & 63);
-    }
-}
+/// What the searches of this thread did, counted in tests alone: a search of a right guess at a
+/// secret must do what the search of a wrong one does.
+pub const Work = struct {
+    /// Windows hashed and held against their bucket.
+    windows: u64 = 0,
+    /// Windows held against the windows of a set.
+    compared: u64 = 0,
+};
+pub threadlocal var work: if (builtin.is_test) Work else void = if (builtin.is_test) .{} else {};
 
 pub const Table = struct {
     w: u8,
     grams: []Gram,
-    /// Open addressing over the hash of a window: gram index + 1, or 0.
-    slots: []u32,
-    /// Every two bytes in a row of any indexed window. Two that are not in it lie in no window,
-    /// which lets `scan` skip `w - 1` bytes.
-    bigrams: Pairs,
-    /// The same for every pattern whole: in `first_window`, `bigrams` holds their starts alone.
-    pattern_bigrams: Pairs,
-    /// Two-bit bloom filter over the last 8 bytes of each window.
-    filter: []u64,
-    filter_shift: u6,
+    /// The table: of each window of the set, 32 bits of its hash (`tags`) and its gram's index + 1
+    /// (`places`), in the bucket that the top bits of the hash name. A place not taken is 0 in both.
+    tags: []Tags,
+    places: [][bucket_len]u32,
+    bucket_shift: u6,
+    keys: [3]u64,
+
+    const bucket_len = 8;
+    const Tags = @Vector(bucket_len, u32);
+    /// How many windows are searched before it is asked whether one of them was found.
+    const block = 16;
 
     pub const Error = error{ OutOfMemory, WindowOutOfRange, PatternShorterThanWindow, TooManyWindows };
 
@@ -72,131 +73,157 @@ pub const Table = struct {
         if (count > 1 << 24) return error.TooManyWindows;
 
         const grams = try gpa.alloc(Gram, count);
-        errdefer gpa.free(grams);
-        const slot_count = std.math.ceilPowerOfTwo(usize, @max(16, count * 2)) catch return error.TooManyWindows;
-        const slots = try gpa.alloc(u32, slot_count);
-        errdefer gpa.free(slots);
-        @memset(slots, 0);
-        // About 32 bits per window with 2 hash bits per window for a low false-positive rate.
-        const filter_bits = std.math.ceilPowerOfTwo(usize, std.math.clamp(count * 32, 1 << 12, 1 << 24)) catch return error.TooManyWindows;
-        const filter = try gpa.alloc(u64, filter_bits / 64);
-        errdefer gpa.free(filter);
-        @memset(filter, 0);
-
-        var t: Table = .{
-            .w = @intCast(w),
-            .grams = grams,
-            .slots = slots,
-            .bigrams = @splat(0),
-            .pattern_bigrams = @splat(0),
-            .filter = filter,
-            .filter_shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, filter_bits)),
-        };
-        var n: u32 = 0;
+        errdefer {
+            std.crypto.secureZero(Gram, grams);
+            gpa.free(grams);
+        }
+        var n: usize = 0;
         for (patterns, 0..) |p, pi| {
-            addPairs(&t.pattern_bigrams, p);
             const last = switch (which) {
                 .every_window => p.len - w,
                 .first_window => 0,
             };
-            var off: usize = 0;
-            while (off <= last) : (off += 1) {
-                var g: Gram = .{ .bytes = @splat(0), .pattern = @intCast(pi), .offset = @intCast(off) };
-                @memcpy(g.bytes[0..w], p[off..][0..w]);
-                grams[n] = g;
-                t.insert(n);
+            for (0..last + 1) |off| {
+                grams[n] = .{ .bytes = @splat(0), .pattern = @intCast(pi), .offset = @intCast(off) };
+                @memcpy(grams[n].bytes[0..w], p[off..][0..w]);
                 n += 1;
             }
         }
+        // One bucket for each window, or up to twice as many. More windows in one than it takes is
+        // rare: the keys are drawn again then, and the table is twice as large.
+        var buckets = std.math.ceilPowerOfTwo(usize, @max(16, count)) catch return error.TooManyWindows;
+        while (true) : (buckets *= 2) {
+            var t = try initBuckets(gpa, w, grams, buckets);
+            if (t.insertAll()) return t;
+            t.freeBuckets(gpa);
+        }
+    }
+
+    fn initBuckets(gpa: std.mem.Allocator, w: usize, grams: []Gram, buckets: usize) error{OutOfMemory}!Table {
+        const tags = try gpa.alloc(Tags, buckets);
+        errdefer gpa.free(tags);
+        const places = try gpa.alloc([bucket_len]u32, buckets);
+        @memset(tags, @splat(0));
+        @memset(places, @splat(0));
+        var t: Table = .{
+            .w = @intCast(w),
+            .grams = grams,
+            .tags = tags,
+            .places = places,
+            .bucket_shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, buckets)),
+            .keys = undefined,
+        };
+        net.entropy(std.mem.asBytes(&t.keys));
         return t;
     }
 
+    fn freeBuckets(t: *Table, gpa: std.mem.Allocator) void {
+        std.crypto.secureZero(Tags, t.tags);
+        std.crypto.secureZero([bucket_len]u32, t.places);
+        std.crypto.secureZero(u64, &t.keys);
+        gpa.free(t.tags);
+        gpa.free(t.places);
+    }
+
     pub fn deinit(t: *Table, gpa: std.mem.Allocator) void {
+        t.freeBuckets(gpa);
         std.crypto.secureZero(Gram, t.grams);
-        std.crypto.secureZero(u64, &t.bigrams);
-        std.crypto.secureZero(u64, &t.pattern_bigrams);
-        std.crypto.secureZero(u64, t.filter);
         gpa.free(t.grams);
-        gpa.free(t.slots);
-        gpa.free(t.filter);
         t.* = undefined;
     }
 
-    fn filterHashes(t: *const Table, last8: u64) struct { usize, usize } {
-        const shift: u6 = t.filter_shift;
-        return .{
-            @intCast((last8 *% 0x9E3779B97F4A7C15) >> shift),
-            @intCast((last8 *% 0xBF58476D1CE4E5B9) >> shift),
-        };
-    }
-
-    fn slotOf(t: *const Table, window: []const u8) usize {
-        return @intCast(std.hash.Wyhash.hash(0x51105110, window) & (t.slots.len - 1));
-    }
-
-    fn insert(t: *Table, index: u32) void {
-        const g = &t.grams[index];
-        const window = g.bytes[0..t.w];
-        addPairs(&t.bigrams, window);
-        const f1, const f2 = t.filterHashes(std.mem.readInt(u64, window[t.w - 8 ..][0..8], .little));
-        t.filter[f1 >> 6] |= @as(u64, 1) << @intCast(f1 & 63);
-        t.filter[f2 >> 6] |= @as(u64, 1) << @intCast(f2 & 63);
-        var slot = t.slotOf(window);
-        while (true) : (slot = (slot + 1) & (t.slots.len - 1)) {
-            const held = t.slots[slot];
-            if (held == 0) {
-                t.slots[slot] = index + 1;
-                return;
-            }
-            const first = &t.grams[held - 1];
-            if (std.mem.eql(u8, first.bytes[0..t.w], window)) {
+    /// Puts every gram in its bucket. False when one does not take them all.
+    fn insertAll(t: *Table) bool {
+        for (t.grams) |*g| g.next = 0;
+        for (t.grams, 0..) |*g, i| {
+            const window = g.bytes[0..t.w];
+            if (t.lookup(window)) |first| {
                 // The same bytes cut from another place: chained behind the first.
-                var tail = first;
+                var tail = &t.grams[first];
                 while (tail.next != 0) tail = &t.grams[tail.next - 1];
-                tail.next = index + 1;
-                return;
+                tail.next = @intCast(i + 1);
+                continue;
             }
+            const h = t.hashAny(window.ptr);
+            const at: usize = @intCast(h >> t.bucket_shift);
+            const lane = for (t.places[at], 0..) |place, lane| {
+                if (place == 0) break lane;
+            } else return false;
+            t.places[at][lane] = @intCast(i + 1);
+            var tags: [bucket_len]u32 = t.tags[at];
+            tags[lane] = @truncate(h);
+            t.tags[at] = tags;
         }
+        return true;
+    }
+
+    fn load(from: [*]const u8) u64 {
+        return std.mem.readInt(u64, from[0..8], .little);
+    }
+
+    /// Both halves of a product, one over the other: each bit of it hangs on every bit of both.
+    fn fold(a: u64, b: u64) u64 {
+        const product = @as(u128, a) * b;
+        return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+    }
+
+    /// The hash of the whole window at `at`. `long`: it is of more than 16 bytes, which its first
+    /// eight and its last eight do not cover.
+    inline fn hash(t: *const Table, comptime long: bool, at: [*]const u8) u64 {
+        const h = fold(load(at) ^ t.keys[0], load(at + t.w - 8) ^ t.keys[1]);
+        return if (long) fold(h ^ load(at + 8), t.keys[2]) else h;
+    }
+
+    fn hashAny(t: *const Table, at: [*]const u8) u64 {
+        return if (t.w > 16) t.hash(true, at) else t.hash(false, at);
     }
 
     /// The first gram whose bytes are `window`, if any. The others follow by `next`.
     pub fn lookup(t: *const Table, window: []const u8) ?u32 {
         std.debug.assert(window.len == t.w);
-        var slot = t.slotOf(window);
-        while (true) : (slot = (slot + 1) & (t.slots.len - 1)) {
-            const held = t.slots[slot];
-            if (held == 0) return null;
-            if (std.mem.eql(u8, t.grams[held - 1].bytes[0..t.w], window)) return held - 1;
+        const h = t.hashAny(window.ptr);
+        const at: usize = @intCast(h >> t.bucket_shift);
+        const tags: [bucket_len]u32 = t.tags[at];
+        for (tags, t.places[at]) |tag, place| {
+            if (place == 0 or tag != @as(u32, @truncate(h))) continue;
+            if (std.mem.eql(u8, t.grams[place - 1].bytes[0..t.w], window)) return place - 1;
         }
-    }
-
-    fn check(t: *const Table, hay: []const u8, i: usize, sink: anytype) void {
-        if (t.lookup(hay[i + 1 - t.w .. i + 1])) |g| sink.hit(i, g);
+        return null;
     }
 
     /// Calls `sink.hit(end, gram)` for every window of `hay` that is in the set, in order. `end`
     /// is the index in `hay` of the window's last byte, and `gram` the first gram with its bytes.
     pub fn scan(t: *const Table, hay: []const u8, sink: anytype) void {
-        const w: usize = t.w;
-        if (hay.len < w) return;
-        const shift: u6 = t.filter_shift;
-        const filter = t.filter;
-        const bigrams = &t.bigrams;
-        var i: usize = w - 1;
-        while (i < hay.len) {
-            const bg = std.mem.readInt(u16, hay[i - 1 ..][0..2], .little);
-            if ((bigrams[bg >> 6] >> @intCast(bg & 63)) & 1 == 0) {
-                i += w - 1;
-                continue;
+        if (hay.len < t.w) return;
+        if (t.w > 16) t.scanWindows(true, hay, sink) else t.scanWindows(false, hay, sink);
+    }
+
+    fn scanWindows(t: *const Table, comptime long: bool, hay: []const u8, sink: anytype) void {
+        const windows = hay.len - t.w + 1;
+        // A copy, which no call of `sink` can change: the loop need not read the table's fields again.
+        const own = t.*;
+        var from: usize = 0;
+        while (from < windows) {
+            const n = @min(block, windows - from);
+            var met: Tags = @splat(0);
+            for (0..n) |k| {
+                const h = own.hash(long, hay.ptr + from + k);
+                const tag: Tags = @splat(@truncate(h));
+                const same = own.tags.ptr[@intCast(h >> own.bucket_shift)] == tag;
+                met |= @select(u32, same, @as(Tags, @splat(std.math.maxInt(u32))), @as(Tags, @splat(0)));
             }
-            const last8 = std.mem.readInt(u64, hay[i - 7 ..][0..8], .little);
-            const f1: usize = @intCast((last8 *% 0x9E3779B97F4A7C15) >> shift);
-            const f2: usize = @intCast((last8 *% 0xBF58476D1CE4E5B9) >> shift);
-            if (((filter[f1 >> 6] >> @intCast(f1 & 63)) & (filter[f2 >> 6] >> @intCast(f2 & 63)) & 1) != 0) {
-                // The rare path is kept out of the loop: inlined, it slows every position.
-                @call(.never_inline, check, .{ t, hay, i, sink });
-            }
-            i += 1;
+            if (builtin.is_test) work.windows += n;
+            // Kept out of the loop: inlined, it slows every window.
+            if (@reduce(.Or, met) != 0) @call(.never_inline, compare, .{ t, hay, from, n, sink });
+            from += n;
+        }
+    }
+
+    /// Tells `sink` which of the `n` windows of `hay` from `from` on are in the set.
+    fn compare(t: *const Table, hay: []const u8, from: usize, n: usize, sink: anytype) void {
+        if (builtin.is_test) work.compared += n;
+        for (from..from + n) |at| {
+            if (t.lookup(hay[at..][0..t.w])) |g| sink.hit(at + t.w - 1, g);
         }
     }
 };
@@ -266,6 +293,62 @@ test "the scan agrees with a plain search on random haystacks" {
             }
         }
         try testing.expectEqual(want, c.ends.items.len);
+    }
+}
+
+test "every length of window is told whole: a byte changed anywhere in it is no match" {
+    var prng = std.Random.DefaultPrng.init(12);
+    const rnd = prng.random();
+    var pattern: [64]u8 = undefined;
+    rnd.bytes(&pattern);
+    for (window_min..window_max + 1) |w| {
+        var t = try Table.init(testing.allocator, w, &.{&pattern}, .every_window);
+        defer t.deinit(testing.allocator);
+        for (0..w) |changed| {
+            var hay: [window_max]u8 = undefined;
+            @memcpy(hay[0..w], pattern[20..][0..w]);
+            var c: Collect = .{};
+            defer c.deinit();
+            t.scan(hay[0..w], &c);
+            try testing.expectEqualSlices(usize, &.{w - 1}, c.ends.items);
+            hay[changed] ^= 1;
+            t.scan(hay[0..w], &c);
+            try testing.expectEqual(@as(usize, 1), c.ends.items.len);
+        }
+    }
+}
+
+test "every window of the haystack is searched, and none compared short of a match, whatever it holds" {
+    const pattern = "Kq7mXw2RzLp9TnYs4HjGv6UcBd8NfWe3ZtMx5QyA";
+    var t = try Table.init(testing.allocator, 12, &.{pattern}, .every_window);
+    defer t.deinit(testing.allocator);
+    var c: Collect = .{};
+    defer c.deinit();
+    // The longest part that is no match, from each place, repeated, for each length of the end.
+    for (0..pattern.len - 11) |from| for (1000..1000 + Table.block) |len| {
+        var hay: [1000 + Table.block]u8 = undefined;
+        for (hay[0..len], 0..) |*b, i| b.* = if (i % 13 < 11) pattern[from + i % 13] else ' ';
+        work = .{};
+        t.scan(hay[0..len], &c);
+        try testing.expectEqual(Work{ .windows = len - 11 }, work);
+    };
+    try testing.expectEqual(@as(usize, 0), c.ends.items.len);
+}
+
+test "a table of many windows, some of them many times over, finds each" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(4);
+    const rnd = prng.random();
+    const pattern = try gpa.alloc(u8, 40_000);
+    defer gpa.free(pattern);
+    rnd.bytes(pattern);
+    @memset(pattern[1000..2000], 'a');
+    var t = try Table.init(gpa, 12, &.{pattern}, .every_window);
+    defer t.deinit(gpa);
+    for (0..pattern.len - 11) |at| {
+        var next = (t.lookup(pattern[at..][0..12]) orelse return error.TestUnexpectedResult) + 1;
+        while (next != 0 and t.grams[next - 1].offset != at) next = t.grams[next - 1].next;
+        try testing.expect(next != 0);
     }
 }
 

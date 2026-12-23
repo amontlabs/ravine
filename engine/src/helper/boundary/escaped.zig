@@ -70,9 +70,7 @@ pub const Detector = struct {
     found_any: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, set: *const match.Set, opts: Options) error{OutOfMemory}!Detector {
-        var all = opts;
-        if (opts.hex) all.near = redact.nearOf(set);
-        return .{ .un = .{ .opts = all }, .det = try redact.Detector.init(gpa, set) };
+        return .{ .un = .{ .opts = opts }, .det = try redact.Detector.init(gpa, set) };
     }
 
     pub fn deinit(d: *Detector, gpa: std.mem.Allocator) void {
@@ -137,8 +135,7 @@ pub const Detector = struct {
         return d.det.m.holdFrom() >= view_at;
     }
 
-    /// Whether anything was found in the view. A detector of hex passes over what no pair of digits
-    /// is near, so it may leave out a value written as it is, which the search of the text finds.
+    /// Whether anything was found in the view, written as it is or in escapes.
     pub fn foundAny(d: *const Detector) bool {
         return d.found_any;
     }
@@ -173,12 +170,6 @@ pub const Detector = struct {
             rest = rest[n..];
             if (d.batch_len == d.batch.len) d.flush();
         }
-    }
-
-    /// The view goes on further in the text: no match holds what is left out.
-    pub fn skipped(d: *Detector) void {
-        d.flush();
-        redact.breakOff(&d.det.m);
     }
 
     fn flush(d: *Detector) void {
@@ -418,7 +409,7 @@ pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, remo
             _ = try w.pass(reads);
         };
     }
-    if (redact.nearOf(set).next(text, 0) < text.len) {
+    if (Unescaper.hasHexPair(text)) {
         _ = try w.pass(.{ .hex = true });
         _ = try w.pass(.{ .hex = true, .hex_odd = true });
     }
@@ -569,61 +560,40 @@ const Collect = struct {
     }
 };
 
-test "the hex detectors find what they find when every byte is read" {
-    // The hex views leave out a value written as it is, which `foundAny` says of each alone. The
-    // guard asks all its detectors at once, and the others search that value: its answer is the
-    // same after every piece.
+test "text full of hex digits is searched as a reader of hex reads it, held whole or compressed" {
     const SecretDetectors = @import("guard.zig").SecretDetectors;
     try redact.eachHexText(struct {
         fn check(set: *const match.Set, text: []const u8, rnd: std.Random) !void {
-            var near = try SecretDetectors.init(testing.allocator, set);
-            defer near.deinit(testing.allocator);
+            const from = rnd.uintLessThan(usize, text.len);
+            const some = text[from..][0..@min(text.len - from, 1 + rnd.uintLessThan(usize, 3000))];
+            const want = try testing.allocator.dupe(u8, some);
+            defer testing.allocator.free(want);
+            const any = try redact.markHexMatches(set, some, want);
+
+            const held = try testing.allocator.dupe(u8, some);
+            defer testing.allocator.free(held);
+            var removals: redact.Removals = .{};
+            try redactAll(testing.allocator, set, held, &removals, .{});
+            for (want, held, 0..) |w, h, at| {
+                if (w == h) continue;
+                // Text held whole is read again once a part of it is replaced, and digits beside that
+                // part may be of a match then.
+                try testing.expectEqual(@as(u8, '*'), h);
+                const beside = std.mem.findScalarLast(u8, want[0..at], '*') orelse return error.NoMatchBeside;
+                for (want[beside + 1 .. at]) |ch| try testing.expect(std.ascii.isHex(ch));
+            }
+            try testing.expectEqual(any, removals.count() > 0);
+
             var all = try SecretDetectors.init(testing.allocator, set);
             defer all.deinit(testing.allocator);
-            all.hex.un.opts.near = null;
-            all.hex_odd.un.opts.near = null;
-            // Where the last pieces ended, in each.
-            var places: [4][2]SecretDetectors.Place = @splat(.{ all.place(), near.place() });
             var at: usize = 0;
-            while (at < text.len) {
-                const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 2500));
-                near.feedPlain(text[at..][0..n]);
-                all.feedPlain(text[at..][0..n]);
+            while (at < some.len) {
+                const n = @min(some.len - at, 1 + rnd.uintLessThan(usize, 900));
+                all.feedPlain(some[at..][0..n]);
                 at += n;
-                try same(&all, &near);
-                // What waits is the same, whether the text is near a pair of the value or not.
-                for (&places, 0..) |*p, k| {
-                    if (k > 0) try testing.expectEqual(all.isPast(&p[0]), near.isPast(&p[1]));
-                }
-                std.mem.copyBackwards([2]SecretDetectors.Place, places[1..], places[0..3]);
-                places[0] = .{ all.place(), near.place() };
             }
-            near.finish();
             all.finish();
-            try same(&all, &near);
-        }
-
-        fn same(all: *const SecretDetectors, near: *const SecretDetectors) !void {
-            for ([_]*const Detector{ &all.hex, &all.hex_odd }, [_]*const Detector{ &near.hex, &near.hex_odd }) |a, n| {
-                try testing.expectEqual(a.found_escaped, n.found_escaped);
-            }
-            try testing.expectEqual(all.found(), near.found());
-        }
-    }.check);
-}
-
-test "text held whole is left out of the hex views only when they find nothing in it" {
-    try redact.eachHexText(struct {
-        fn check(set: *const match.Set, text: []const u8, rnd: std.Random) !void {
-            const at = rnd.uintLessThan(usize, text.len);
-            const some = text[at..][0..@min(text.len - at, 1 + rnd.uintLessThan(usize, 600))];
-            if (redact.nearOf(set).next(some, 0) < some.len) return;
-            const copy = try testing.allocator.dupe(u8, some);
-            defer testing.allocator.free(copy);
-            var removals: redact.Removals = .{};
-            try redactWhole(testing.allocator, set, copy, &removals, .{ .hex = true });
-            try redactWhole(testing.allocator, set, copy, &removals, .{ .hex = true, .hex_odd = true });
-            try testing.expectEqualStrings(some, copy);
+            try testing.expectEqual(any, all.found());
         }
     }.check);
 }

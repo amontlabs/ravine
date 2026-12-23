@@ -143,11 +143,6 @@ const Extent = struct {
 /// it, where one of them ends, gives up to 11 characters of it, as a body that ends there does.
 pub const end_wait_ms = 20;
 
-/// What a search for `set` needs of a view of hex.
-pub fn nearOf(set: *const Set) unescape.Near {
-    return .{ .pairs = &set.table.pattern_bigrams, .span = set.holdMax() };
-}
-
 /// Forgets what `m` has under way: the bytes it is given next do not follow the last ones, and
 /// no match crosses that place.
 pub fn breakOff(m: *match.Matcher) void {
@@ -321,17 +316,14 @@ pub const Redactor = struct {
             const margin = f.r.set.holdMax();
             if (run.len > 2 * margin + 1) {
                 f.emitSlice(run[0..margin], from, dropped);
-                f.skipped();
+                // The view goes on further in the content: no match holds what is left out.
+                f.r.flushView(f.v);
+                breakOff(&f.v.vm);
                 const tail_off = run.len - (margin + 1);
                 f.emitSlice(run[tail_off..], from + tail_off, false);
                 return;
             }
             f.emitSlice(run, from, dropped);
-        }
-        /// The view goes on further in the content: no match holds what is left out.
-        pub fn skipped(f: *ViewFeed) void {
-            f.r.flushView(f.v);
-            breakOff(&f.v.vm);
         }
     };
 
@@ -445,11 +437,9 @@ pub const Redactor = struct {
         errdefer gpa.free(verifiers);
         const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + View.batch_len + View.map_spare);
         const maps = try gpa.alloc(ViewByte, view_count * map_len);
-        const near = nearOf(set);
         var views: [view_count]View = undefined;
         for (&views, view_options, 0..) |*v, opts, k| {
             v.* = View.init(set, verifiers[(1 + k) * n ..][0..n], maps[k * map_len ..][0..map_len], opts);
-            if (opts.hex) v.un.opts.near = near;
         }
         return .{
             .set = set,
@@ -1176,38 +1166,189 @@ pub fn eachHexText(check: anytype) !void {
     }
 }
 
-test "the hex views remove what they remove when every byte is read" {
+/// Writes `*` in `out`, a copy of `text`, over every match of a value of `set` whose mask is `*`
+/// throughout: as it is, and read from hex from either digit of each run. Found byte by byte, with
+/// none of the code that searches a reply. Returns whether there was any.
+pub fn markHexMatches(set: *const Set, text: []const u8, out: []u8) !bool {
+    const Read = struct { byte: u8, from: usize, to: usize };
+    var view: std.ArrayList(Read) = .empty;
+    defer view.deinit(testing.allocator);
+    var any = false;
+    for ([_]?usize{ null, 0, 1 }) |odd| {
+        view.clearRetainingCapacity();
+        var i: usize = 0;
+        while (i < text.len) {
+            var end = i;
+            while (odd != null and end < text.len and std.ascii.isHex(text[end])) end += 1;
+            // The run's digits, two to a byte from its first or its second one.
+            if (end > i and odd == 1) {
+                try view.append(testing.allocator, .{ .byte = text[i], .from = i, .to = i + 1 });
+                i += 1;
+            }
+            while (i + 1 < end) : (i += 2) {
+                try view.append(testing.allocator, .{ .byte = try std.fmt.parseInt(u8, text[i..][0..2], 16), .from = i, .to = i + 2 });
+            }
+            if (i < text.len and i >= end -| 1) {
+                try view.append(testing.allocator, .{ .byte = text[i], .from = i, .to = i + 1 });
+                i += 1;
+            }
+        }
+        const value = set.forms[0].text;
+        const n = if (match.isWhole(set.mode)) value.len else set.w;
+        for (0..view.items.len -| (n - 1)) |at| {
+            const here = view.items[at..][0..n];
+            for (0..value.len - n + 1) |from| {
+                const same = for (here, value[from..][0..n]) |r, ch| {
+                    if (r.byte != ch) break false;
+                } else true;
+                if (!same) continue;
+                @memset(out[here[0].from..here[n - 1].to], '*');
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+test "a reply full of hex digits loses each match a reader of hex gets, in any pieces, and no other byte" {
     try eachHexText(struct {
         fn check(set: *const Set, text: []const u8, rnd: std.Random) !void {
-            var outs: [2]std.ArrayList(u8) = @splat(.empty);
-            defer for (&outs) |*o| o.deinit(testing.allocator);
-            var near = try Redactor.init(testing.allocator, set, 4096);
-            defer near.deinit(testing.allocator);
-            var all = try Redactor.init(testing.allocator, set, 4096);
-            defer all.deinit(testing.allocator);
-            for (&all.views) |*v| v.un.opts.near = null;
+            const want = try testing.allocator.dupe(u8, text);
+            defer testing.allocator.free(want);
+            _ = try markHexMatches(set, text, want);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            var r = try Redactor.init(testing.allocator, set, 4096);
+            defer r.deinit(testing.allocator);
+            const most = ([_]usize{ 7, 300, 2500 })[rnd.uintLessThan(usize, 3)];
             var at: usize = 0;
             while (at < text.len) {
-                const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 2500));
-                for ([_]*Redactor{ &near, &all }, &outs) |r, *out| {
-                    try r.content(text[at..][0..n]);
-                    try out.appendSlice(testing.allocator, r.ready());
-                    r.consume(r.ready().len);
-                }
-                at += n;
-                // What is held back is the same too: no byte goes on sooner or later.
-                try testing.expectEqualStrings(outs[1].items, outs[0].items);
-            }
-            for ([_]*Redactor{ &near, &all }, &outs) |r, *out| {
-                r.finish();
+                const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, most));
+                try r.content(text[at..][0..n]);
                 try out.appendSlice(testing.allocator, r.ready());
                 r.consume(r.ready().len);
+                at += n;
             }
-            try testing.expectEqualStrings(outs[1].items, outs[0].items);
-            try testing.expectEqualDeep(all.removals.slice(), near.removals.slice());
-            try testing.expectEqual(all.removals.more, near.removals.more);
+            r.finish();
+            try out.appendSlice(testing.allocator, r.ready());
+            r.consume(r.ready().len);
+            try testing.expectEqualStrings(want, out.items);
         }
     }.check);
+}
+
+/// The ways a host may write back what a program guessed.
+const Writing = enum { as_is, hex, hex_upper, base64, percent, percent_twice, unicode, utf16, utf16_percent };
+
+fn writeAs(gpa: std.mem.Allocator, how: Writing, part: []const u8, out: *std.ArrayList(u8)) !void {
+    for (part) |ch| switch (how) {
+        .as_is => try out.append(gpa, ch),
+        .hex => try out.print(gpa, "{x:0>2}", .{ch}),
+        .hex_upper => try out.print(gpa, "{X:0>2}", .{ch}),
+        .percent => try out.print(gpa, "%{X:0>2}", .{ch}),
+        .percent_twice => try out.print(gpa, "%25{X:0>2}", .{ch}),
+        .unicode => try out.print(gpa, "\\u{x:0>4}", .{ch}),
+        .utf16 => try out.appendSlice(gpa, &.{ ch, 0 }),
+        .utf16_percent => {
+            var enc: [3]u8 = undefined;
+            for (try std.fmt.bufPrint(&enc, "%{X:0>2}", .{ch})) |e| try out.appendSlice(gpa, &.{ e, 0 });
+        },
+        .base64 => {},
+    };
+    switch (how) {
+        .base64 => {
+            var enc: [64]u8 = undefined;
+            try out.appendSlice(gpa, std.base64.standard_no_pad.Encoder.encode(&enc, part));
+        },
+        else => {},
+    }
+}
+
+/// What each search of `text` for `set` does: of a reply that streams, of a compressed one, and of
+/// text held whole.
+fn workOf(set: *const Set, text: []const u8) ![3]scan.Work {
+    const gpa = testing.allocator;
+    var did: [3]scan.Work = undefined;
+    scan.work = .{};
+    var r = try Redactor.init(gpa, set, 4096);
+    defer r.deinit(gpa);
+    try r.content(text);
+    r.finish();
+    did[0] = scan.work;
+    scan.work = .{};
+    var d = try @import("guard.zig").SecretDetectors.init(gpa, set);
+    defer d.deinit(gpa);
+    d.feedPlain(text);
+    d.finish();
+    did[1] = scan.work;
+    scan.work = .{};
+    const copy = try gpa.dupe(u8, text);
+    defer gpa.free(copy);
+    var removals: Removals = .{};
+    try @import("escaped.zig").redactAll(gpa, set, copy, &removals, .{});
+    did[2] = scan.work;
+    return did;
+}
+
+test "the search of a reply does the same work whether what a program guessed stands in a value or not" {
+    // A program has a host send back what it guesses, times the reply, and would read the value out
+    // of the time one pair of characters after the other. So one text is searched for the value it
+    // holds a part of and for another value, and each search must do the same, window for window.
+    const gpa = testing.allocator;
+    const values = [_][]const u8{ "Kq7mXw2RzLp9TnYs4HjGv6UcBd8NfWe3ZtMx5QyA", "gT5hVb1JrDk0WcEu3PxCn9SaMo4QiFy7RzKe2LwB" };
+    const mask_: [40]u8 = @splat('*');
+    var sets: [2]Set = undefined;
+    for (&sets, values) |*set, v| set.* = try Set.init(gpa, &.{.{ .value = v, .mask = &mask_ }}, .{});
+    defer for (&sets) |*set| set.deinit(gpa);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (std.enums.values(Writing)) |how| for ([_]usize{ 2, 3, 8, 11 }) |known| for ([_]usize{ 0, 4, 29 }) |from| {
+        // Eight characters in base64 are 11 of a form at most, as 11 of the value are.
+        const n = if (how == .base64) @min(known, 8) else known;
+        text.clearRetainingCapacity();
+        while (text.items.len < 2000) {
+            try writeAs(gpa, how, values[0][from..][0..n], &text);
+            try writeAs(gpa, if (how == .utf16 or how == .utf16_percent) .utf16 else .as_is, "  ", &text);
+        }
+        errdefer std.debug.print("{d} characters from {d} on, {t}\n", .{ n, from, how });
+        const right = try workOf(&sets[0], text.items);
+        const wrong = try workOf(&sets[1], text.items);
+        for (right, wrong) |a, b| {
+            try testing.expect(a.windows >= text.items.len - 11);
+            try testing.expectEqual(b, a);
+            try testing.expectEqual(@as(u64, 0), a.compared);
+        }
+    };
+    // A whole match is told apart: the program sees it replaced.
+    for ([_]Writing{ .as_is, .hex, .percent, .unicode, .utf16 }) |how| {
+        text.clearRetainingCapacity();
+        try writeAs(gpa, how, values[0][0..12], &text);
+        for (try workOf(&sets[0], text.items)) |did| try testing.expect(did.compared > 0);
+    }
+}
+
+test "no pair of characters written in hex through a reply is told from another by the work of its search" {
+    const gpa = testing.allocator;
+    const value = "Kq7mXw2RzLp9TnYs4HjGv6UcBd8NfWe3ZtMx5QyA";
+    const mask_: [value.len]u8 = @splat('*');
+    var set = try Set.init(gpa, &.{.{ .value = value, .mask = &mask_ }}, .{});
+    defer set.deinit(gpa);
+    var r = try Redactor.init(gpa, &set, 4096);
+    defer r.deinit(gpa);
+    const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    var text: [600]u8 = @splat(' ');
+    var first: ?scan.Work = null;
+    for (letters) |x| for (letters) |y| {
+        for (0..text.len / 12) |i| _ = try std.fmt.bufPrint(text[12 * i ..], "{x:0>2}{x:0>2}", .{ x, y });
+        r.reset();
+        scan.work = .{};
+        try r.content(&text);
+        r.finish();
+        r.consume(r.ready().len);
+        errdefer std.debug.print("{c}{c}\n", .{ x, y });
+        try testing.expectEqual(first orelse scan.work, scan.work);
+        first = scan.work;
+    };
 }
 
 test "text that comes in pieces is changed as the same text in one piece, whatever a value is written in" {
