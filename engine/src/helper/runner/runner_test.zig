@@ -3985,6 +3985,12 @@ test "a command the engine gave up on is not carried out after a newer one, and 
     try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
     _ = try carryOutLate(run.r, .{ .apply_policy = .{ .epoch = 13, .mode = .closed } });
     try testing.expectEqual(@as(u64, 13), (try status(run.r)).policy_epoch);
+    // One that takes a widening back at its own number is given up: the engine that started since asked
+    // for the widening again, and was told that it is applied.
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 14, .mode = .open, .narrowing = false } }));
+    _ = try carryOutLate(run.r, .{ .apply_policy = .{ .epoch = 14, .mode = .closed } });
+    try testing.expectEqual(boundaryMode(.open), run.r.net.shared.?.policies.current.cfg.mode);
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 14, .mode = .closed } }));
     // A checkpoint given up is in no list of the engine's: none is made, and nothing is forked.
     _ = try carryOutLate(run.r, .{ .checkpoint = .{ .id = 1 } });
     try testing.expectEqual(@as(?u64, null), run.r.store.?.openId());
@@ -4631,4 +4637,82 @@ test "a computer starts in the default data folder of a Mac's account, whatever 
         defer run.end();
         try run.stop();
     }
+}
+
+test "a widening told failed for want of gvproxy's start is in force nowhere, then or at a later tick" {
+    if (!is_darwin) return;
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startGvproxy(&w, 1);
+    defer run.end();
+    const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
+    // The system starts no guard of gvproxy, once.
+    const program = setGuardProgram(run.r, "/nowhere/gvguard");
+    const said = try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .open, .narrowing = false } });
+    _ = setGuardProgram(run.r, program);
+    try expectErr(.failed, said);
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    // The tick starts it again, closed as it was.
+    _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+    {
+        run.r.mutex.lock();
+        defer run.r.mutex.unlock();
+        try testing.expectEqual(lease.Mode.closed, run.r.net.supervisor.?.policy.mode);
+        try testing.expectEqual(lease.Mode.closed, run.r.helper.applied.mode);
+        try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    }
+    // Asked again, it is applied.
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 3, .mode = .open, .narrowing = false } }));
+    try testing.expectEqual(@as(u64, 3), (try status(run.r)).policy_epoch);
+    // A narrowing whose gvproxy does not start is in force all the same, and stays so.
+    _ = setGuardProgram(run.r, "/nowhere/gvguard");
+    const closed = try ask(run.r, .{ .apply_policy = .{ .epoch = 4, .mode = .closed } });
+    _ = setGuardProgram(run.r, program);
+    try expectErr(.failed, closed);
+    try testing.expectEqual(@as(u64, 4), (try status(run.r)).policy_epoch);
+    _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+    run.r.mutex.lock();
+    const mode = run.r.net.supervisor.?.policy.mode;
+    run.r.mutex.unlock();
+    try testing.expectEqual(lease.Mode.closed, mode);
+    try run.stop();
+}
+
+/// Has gvproxy's guard started from `program`, and returns what it was started from before.
+fn setGuardProgram(r: *managed.Runner, program: [*:0]const u8) [*:0]const u8 {
+    r.mutex.lock();
+    defer r.mutex.unlock();
+    const guard = if (r.net.supervisor) |*sup| if (sup.config.guard) |*g| g else return program else return program;
+    defer guard.program = program;
+    return guard.program;
+}
+
+test "a widening the engine takes back at its own number leaves what was applied before it, its own holds gone too" {
+    var w = try World.make(1, try limited(1, &.{"api.example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    // An extension's: a host, and a rule that denies.
+    const deny = "deny\tx-deny\tapi.example.com\t\t\t";
+    const wide: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{ "api.example.com", "api.new.com" }, .rules = &.{deny}, .narrowing = false } };
+    const back: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{"api.example.com"} } };
+    try expectOk(try ask(run.r, wide));
+    try testing.expect((try boundaryReads(run.r, "api.new.com")).allowed);
+    try expectOk(try ask(run.r, back));
+    try testing.expect(!(try boundaryReads(run.r, "api.new.com")).allowed);
+    {
+        run.r.mutex.lock();
+        defer run.r.mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), run.r.helper.applied.rules.slice().len);
+        try testing.expectEqual(@as(u64, 2), run.r.helper.applied.epoch);
+    }
+    // A copy of the widening that comes late finds its number taken.
+    try expectErr(.failed, try ask(run.r, wide));
+    try testing.expect(!(try boundaryReads(run.r, "api.new.com")).allowed);
+    // The next change goes on from there.
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 3, .mode = .limited, .hosts = &.{ "api.example.com", "api.new.com" }, .narrowing = false } }));
+    try testing.expect((try boundaryReads(run.r, "api.new.com")).allowed);
+    try run.stop();
 }
