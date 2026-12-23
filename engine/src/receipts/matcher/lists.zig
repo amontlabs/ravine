@@ -24,6 +24,7 @@ const Number = types.Number;
 const Tid = types.Tid;
 const FileKey = types.FileKey;
 const Change = files_mod.Change;
+const Ended = files_mod.Ended;
 
 pub const nil = std.math.maxInt(u32);
 const most = std.math.maxInt(Number);
@@ -40,6 +41,8 @@ pub const Shown = struct {
     /// The names made and removed, and whether any was.
     names: Change = .{},
     named: bool = false,
+    /// The file was made in it, whether it was gone again by then or not.
+    made: bool = false,
     /// Data landed.
     lands: bool = false,
     did: Did = .{},
@@ -56,6 +59,11 @@ pub const Shown = struct {
     removal: ?u32 = null,
     last_end: ?u32 = null,
     last_content: ?u32 = null,
+    /// The last that cut the file or removed its last name.
+    cut: Ended,
+    /// Whether the rest of a write can land in it, once asked for its facts with the mark `mark`, of data
+    /// written in place or not.
+    rest: ?struct { mark: Number, in_place: bool, lands: bool } = null,
     /// What accounts for those of its facts asked for, the last asked for first.
     answers: u32 = nil,
 
@@ -76,17 +84,6 @@ pub const Shown = struct {
     };
 };
 
-/// The last commit that ended the account of a file's reports, those of its own transaction only
-/// when numbered below `below`.
-pub const Ended = struct {
-    at: Tid,
-    below: Number,
-
-    pub fn ends(self: Ended, tid: Tid, n: Number) bool {
-        return tid < self.at or (tid == self.at and n < self.below);
-    }
-};
-
 /// What a file's name and attribute reports of one transaction come to beside what the disk shows.
 pub const Fold = enum {
     matched,
@@ -97,6 +94,9 @@ pub const Fold = enum {
     kernel_gap,
     /// The disk never said what they are to be held against.
     nothing,
+    /// The file was made in the transaction with no report of it: which names it had before those the
+    /// reports made, moved or removed is not known.
+    made_unsaid,
 };
 
 /// The lists of one file.
@@ -112,6 +112,8 @@ pub const List = struct {
     names: Span = .{},
     attributes: Span = .{},
     syncs: Span = .{},
+    /// Its last report of its making.
+    making: u32 = nil,
     /// The writes by transaction before this one had their account ended by facts let go.
     open_from: u32 = 0,
     shown: Span = .{},

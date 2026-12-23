@@ -419,7 +419,8 @@ const World = struct {
                 w.told[b] = if (w.said[b]) now else if (needs) 0 else w.told[b];
                 continue;
             }
-            if (needs and !w.said[b] and w.told[b] != w.is[b] and w.told[b] != now) w.failed = error.Silent;
+            // A block no file holds waits for the commits that can say whose it is.
+            if (needs and !w.said[b] and !w.obs.waitsForOwner(b) and w.told[b] != w.is[b] and w.told[b] != now) w.failed = error.Silent;
             if (w.said[b]) w.told[b] = now;
         }
         if (w.gap and w.commits and x.n == 1) w.applied();

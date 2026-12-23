@@ -74,5 +74,7 @@ test {
     _ = journal_place;
     _ = observer;
     _ = diskprep;
+    _ = @import("loose.zig");
+    _ = @import("observer_data_test.zig");
     _ = @import("fuzz_test.zig");
 }
