@@ -650,16 +650,12 @@ public final class FleetStore {
     /// The transport each registered host gets in the app: one `ssh` per connection.
     public static let sshTransports: TransportFactory = { SSHRelayTransport(endpoint: $0.endpoint) }
 
-    /// `ssh` ends a session whose other machine stopped answering in about this long, but not one that goes
-    /// through a connection the person's own settings share: nothing then says that the server is gone.
-    static let silenceLimit: Duration = .seconds(45)
-
     /// A store of its own for a remote host: no tracer (the trace follows this Mac's store) and no
     /// base image status, which is read from this Mac's data directory.
     public static func defaultStore(_ entry: HostEntry, _ transport: any RemoteHostTransport) -> RavineStore {
         RavineStore(
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
-            silenceLimit: silenceLimit, defaults: .standard, peerTabOrderKey: "ravine.peerTabOrder.\(entry.name)")
+            defaults: .standard, peerTabOrderKey: "ravine.peerTabOrder.\(entry.name)")
     }
 
     // -----------------------------------------------------------------------------------------

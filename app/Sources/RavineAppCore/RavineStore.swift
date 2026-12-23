@@ -318,7 +318,6 @@ public final class RavineStore {
         clientFactory: @escaping EngineSessionController.ClientFactory,
         followTimeoutMs: Int32 = 1000,
         reconnectBackoff: ReconnectPolicy = .standard,
-        silenceLimit: Duration? = nil,
         defaults: UserDefaults? = nil,
         peerTabOrderKey: String = "ravine.peerTabOrder",
         tracer: AppTracer? = nil,
@@ -326,8 +325,7 @@ public final class RavineStore {
         baseImagePollInterval: Duration = .milliseconds(250)
     ) {
         session = EngineSessionController(
-            clientFactory: clientFactory, followTimeoutMs: followTimeoutMs, reconnectBackoff: reconnectBackoff,
-            silenceLimit: silenceLimit)
+            clientFactory: clientFactory, followTimeoutMs: followTimeoutMs, reconnectBackoff: reconnectBackoff)
         self.defaults = defaults
         self.peerTabOrderKey = peerTabOrderKey
         self.tracer = tracer
