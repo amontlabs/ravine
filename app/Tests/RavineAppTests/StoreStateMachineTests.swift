@@ -20,6 +20,8 @@ final class Harness {
     private(set) var shownCount = 0
     /// Each projection shown that was not a state the engine had, or went back within a history.
     private(set) var violations: [String] = []
+    /// The computers paused for their disk whose notice newer ones pushed out.
+    private var pushedOut: Set<UInt64> = []
     private var last: RavineProjection?
     private var nextWaiterId: UInt64 = 0
     private var waiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
@@ -136,8 +138,10 @@ final class Harness {
         }
         let paused = (store.projection?.computers ?? []).filter { $0.pauseCause != nil }.map(\.id)
         #expect(Set(told).count == told.count && Set(told).isSubset(of: paused), "told \(told), paused \(paused)")
-        // Those pushed out by newer notices are the only ones not told.
-        #expect(store.toasts.items.count == ToastQueue.capacity || Set(told) == Set(paused), "told \(told), paused \(paused)")
+        // As many of them as there is room for: a newer notice pushed out the oldest, which is not told again.
+        if paused.count >= ToastQueue.capacity { pushedOut.formUnion(Set(paused).subtracting(told)) }
+        pushedOut.formIntersection(paused)
+        #expect(Set(paused).subtracting(told).isSubset(of: pushedOut), "told \(told), paused \(paused), pushed out \(pushedOut)")
     }
 
     /// Every rule of the protocol that holds whenever the store is converged and no call is

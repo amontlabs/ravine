@@ -173,7 +173,8 @@ public struct ToastItem: Hashable, Sendable, Identifiable {
     public let about: Subject?
 }
 
-/// The notices shown, newest last, at most `capacity`.
+/// The notices shown, newest last, at most `capacity`. For a new one the oldest that only says what
+/// happened goes; one that stands for something that still holds goes when there is no other.
 public struct ToastQueue: Equatable, Sendable {
     public static let capacity = 5
 
@@ -190,7 +191,9 @@ public struct ToastQueue: Equatable, Sendable {
         nextId += 1
         if let about { items.removeAll { $0.about == about } }
         items.append(ToastItem(id: id, kind: kind, message: message, detail: detail, about: about))
-        if items.count > Self.capacity { items.removeFirst(items.count - Self.capacity) }
+        if items.count > Self.capacity {
+            items.remove(at: items.dropLast().firstIndex { $0.about == nil } ?? 0)
+        }
         return id
     }
 
