@@ -622,6 +622,44 @@ import Testing
         #expect(models([asked, starting, mark(4, process: 77, seq: 4), answered]).count == 2)
     }
 
+    /// A WebSocket is one request that carries many calls, one after another: each is a call of the
+    /// list, with its own model, status and tokens, as the panels count them.
+    @MainActor
+    @Test func eachCallOfAWebSocketIsACall() throws {
+        func turn(_ first: UInt64, asks: String, answers: String, stop: String = "completed", tokens: (Int, Int)) -> [RecordLine] {
+            [
+                Self.call("model_asked=\(asks)", seq: first, side: "request"),
+                Self.call("tool_declared index=0 runs=program kind=function name=exec", seq: first + 1, side: "request"),
+                Self.call("model_answered=\(answers)", seq: first + 2),
+                Self.call("stop=\(stop)", seq: first + 3),
+                Self.call("tokens.input=\(tokens.0)", seq: first + 4), Self.call("tokens.output=\(tokens.1)", seq: first + 5),
+            ]
+        }
+        let lines = [
+            Self.line("host_reached", ["id": 7, "host": "api.openai.com", "way": "ended"], seq: 1, outside: "boundary"),
+            Self.line("reply", ["status": 101, "coding": "", "body": "", "id": 7, "request": 1, "host": "api.openai.com"], seq: 2, outside: "boundary"),
+        ] + turn(10, asks: "gpt-6", answers: "gpt-6-a", tokens: (1000, 10))
+            + turn(20, asks: "gpt-6-mini", answers: "gpt-6-mini-a", stop: "incomplete", tokens: (2000, 20))
+            // Refused with an error, then asked again.
+            + [Self.call("model_asked=gpt-6", seq: 30, side: "request"), Self.call("failure=rate_limit_exceeded", seq: 31)]
+            + turn(40, asks: "gpt-6", answers: "gpt-6-a", tokens: (3000, 30))
+        let requests = Self.conversations(lines).flatMap(\.requests)
+        #expect(requests.map(\.modelAsked) == ["gpt-6", "gpt-6", "gpt-6-mini", "gpt-6"], "newest first")
+        #expect(requests.map(\.modelAnswered) == ["gpt-6-a", nil, "gpt-6-mini-a", "gpt-6-a"])
+        #expect(requests.map(\.tokensIn) == [3000, nil, 2000, 1000])
+        #expect(requests.map(\.tokensOut) == [30, nil, 20, 10])
+        #expect(requests.allSatisfy { $0.provider == "api.openai.com" })
+        #expect(Set(requests.map(\.id)).count == 4 && Set(requests.map(\.requestText)).count == 4, "each is named apart")
+        // What the program adds while a reply is under way belongs to its call.
+        let steered = Self.conversations([
+            Self.call("model_asked=gpt-6", seq: 1, side: "request"), Self.call("model_answered=gpt-6-a", seq: 2),
+            Self.call("effort=high", seq: 3, side: "request"), Self.call("tokens.output=5", seq: 4),
+        ]).flatMap(\.requests)
+        #expect(steered.count == 1 && steered.first?.tokensOut == 5)
+        // The tab counts what the lens lists.
+        #expect(TrafficConversation.callCount(lines) == 4)
+    }
+
     // MARK: Reports
 
     /// A program inside can report a model call of any model: it is not among what Ravine saw.

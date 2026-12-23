@@ -422,11 +422,31 @@ struct TrafficCallKey: Hashable {
     var text: String { connection.map { "\($0.number)·\(request)" } ?? request }
 }
 
+/// Tells apart the calls one request carries: a WebSocket is one request, and its program sends call after
+/// call over it. What it asks once the reply before told its counts, its end or its failure begins the
+/// next, as the engine's panels count them (`engine/src/panels/eval.zig`).
+struct TrafficCallTurns {
+    private var replied: Set<TrafficCallKey> = []
+
+    /// Whether `line` of the call `key`, which comes after the others read, begins another.
+    mutating func begins(_ line: RecordLine, _ key: TrafficCallKey) -> Bool {
+        guard let fact = line.fields["fact"]?.stringValue else { return false }
+        switch line.fields["side"]?.stringValue {
+        case "request": return replied.remove(key) != nil
+        case "reply":
+            if ["tokens.", "stop=", "failure="].contains(where: fact.hasPrefix) { replied.insert(key) }
+            return false
+        default: return false
+        }
+    }
+}
+
 /// One request within a conversation (`model_call` request/reply pair + its `tool_call` lines).
 struct TrafficRequestEntry: Identifiable {
     let id: String
     let computerScope: RecordScope
     let conversation: String
+    /// `7·2`, and `7·2·3` for the third call of a request that carries several.
     let requestText: String
     var reqLine: PresentedRecordLine?
     var repLine: PresentedRecordLine?
@@ -507,9 +527,16 @@ struct TrafficConversation: Identifiable {
 
         var requests: [TrafficRequestEntry] = []
         var indexByCall: [TrafficCallKey: Int] = [:]
+        var turns = TrafficCallTurns()
+        var turnsOfCall: [TrafficCallKey: Int] = [:]
         for (order, line) in lines.enumerated() where line.kind == .modelCall || line.kind == .toolCall {
             let f = line.fields
             let key = TrafficCallKey(line, in: runs)
+            if let key, turns.begins(line, key) {
+                indexByCall[key] = nil
+                turnsOfCall[key, default: 1] += 1
+            }
+            let turn = key.flatMap { turnsOfCall[$0] }
             let at: Int
             if let known = key.flatMap({ indexByCall[$0] }) {
                 at = known
@@ -519,7 +546,7 @@ struct TrafficConversation: Identifiable {
                 requests.append(TrafficRequestEntry(
                     // Its first line names it: no other call holds that one.
                     id: "\(line.computer)|\(line.seq)",
-                    computerScope: line.computer, conversation: name ?? "—", requestText: key?.text ?? "\(line.seq)",
+                    computerScope: line.computer, conversation: name ?? "—", requestText: (key?.text ?? "\(line.seq)") + (turn.map { "·\($0)" } ?? ""),
                     reqLine: nil, repLine: nil, toolLines: [], toolRequestCount: 0, lines: [], newestOrder: order,
                     provider: key?.connection.flatMap { hosts[$0] },
                     status: key.flatMap { statuses[$0] }))
@@ -579,6 +606,20 @@ struct TrafficConversation: Identifiable {
                 requests: group.requests)
         }
         .sorted { ($0.requests.first?.newestOrder ?? 0) > ($1.requests.first?.newestOrder ?? 0) }
+    }
+
+    /// How many calls `build` makes of `lines`.
+    static func callCount(_ lines: [RecordLine]) -> Int {
+        let runs = HelperRuns(lines)
+        var calls: Set<TrafficCallKey> = []
+        var turns = TrafficCallTurns()
+        var count = 0
+        for line in lines where line.is == .fact && (line.kind == .modelCall || line.kind == .toolCall) {
+            guard let key = TrafficCallKey(line, in: runs) else { count += 1; continue }
+            if calls.insert(key).inserted { count += 1 }
+            if turns.begins(line, key) { count += 1 }
+        }
+        return count
     }
 
     /// The request that holds `line`.

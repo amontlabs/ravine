@@ -584,18 +584,13 @@ final class WorkspaceLensCountCache {
         if cachedKey == key { return cachedCounts }
 
         let lines = span.receiptLines
-        let runs = HelperRuns(lines)
         var hosts = Set<String>()
-        var calls = Set<TrafficCallKey>()
-        var callsWithoutKey = 0
         for line in lines where line.is == .fact {
             switch line.kind {
             case .hostReached:
                 if let host = line.reachedHost {
                     hosts.insert(host)
                 }
-            case .modelCall, .toolCall:
-                if let call = TrafficCallKey(line, in: runs) { calls.insert(call) } else { callsWithoutKey += 1 }
             default:
                 break
             }
@@ -606,7 +601,7 @@ final class WorkspaceLensCountCache {
                 WorkspaceScoping.span(store: store, computer: computerId, scope: .receipt($0), receiptShown: false)
             } ?? span),
             network: hosts.count,
-            traffic: calls.count + callsWithoutKey)
+            traffic: TrafficConversation.callCount(lines))
         cachedKey = key
         cachedCounts = next
         return next
