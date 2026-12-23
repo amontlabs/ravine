@@ -531,6 +531,7 @@ pub const Root = struct {
             root.place = placeOf(fd, meta, opts.limits.depth);
             if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
             root.place.git_named = sameName(name, "git", fold) or sameName(real_name, "git", fold);
+            if (root.place.dot_git and !root.isDotGit() and try inWorktree(gpa, fd, meta, opts)) root.place.dot_git = false;
             // Inside a `.git` folder no pattern applies: none is read from above. The top of a
             // repository reads its own when it is walked.
             const plain = !root.place.dot_git and (try topOf(gpa, fd, opts) orelse false);
@@ -1806,6 +1807,31 @@ fn placeOf(fd: Fd, meta: Meta, max_up: u32) Place {
     return place;
 }
 
+/// Whether the folder open on `fd`, which `meta` describes and which is below a `.git` folder, is
+/// the top of a repository or below one that starts under that folder: Git lets a linked worktree
+/// stand there, and its patterns hold in it as anywhere.
+fn inWorktree(gpa: std.mem.Allocator, fd: Fd, meta: Meta, opts: *const Options) Error!bool {
+    var cur_fd = fd;
+    var cur = meta;
+    var owned: ?Fd = null;
+    defer if (owned) |o| sys.close(o);
+    var up: u32 = 0;
+    while (up < opts.limits.depth) : (up += 1) {
+        if (try topOf(gpa, cur_fd, opts) != null) return true;
+        const parent = openAbove(cur_fd) catch return false;
+        const old = owned;
+        owned = parent;
+        if (old) |o| sys.close(o);
+        const pm = statAt(parent, null) catch return false;
+        if (pm.sameFile(cur) or pm.dev != meta.dev) return false;
+        const dot_git: ?Meta = statAt(parent, ".git") catch null;
+        if (dot_git) |g| if (g.sameFile(cur)) return false;
+        cur_fd = parent;
+        cur = pm;
+    }
+    return false;
+}
+
 /// Whether the file at `path`, chosen as the root, is a Git config: `config` or
 /// `config.worktree` in a Git directory or below one, or `config` in a folder `git`, where
 /// `$XDG_CONFIG_HOME` keeps the user's. Its folder is opened, its links followed, only to look at
@@ -1927,7 +1953,8 @@ fn listInto(slab: *NameSlab, gpa: std.mem.Allocator, fd: Fd, max: u32, fold: boo
 
 /// Where a folder sits with regard to Git's own files.
 const Place = struct {
-    /// At or below a `.git` folder: Git's patterns do not apply there, and no repository starts.
+    /// At or below a `.git` folder: Git's patterns do not apply there. The top of a worktree that
+    /// stands below one ends it.
     dot_git: bool = false,
     /// At or below a Git directory (`isGitDir`, or a `.git` folder): its `config` and
     /// `config.worktree` files are Git configs, sent without their credentials.
@@ -2249,6 +2276,8 @@ const Walker = struct {
         if (!dir_place.gitdir and listed.has.head and (listed.has.commondir or (listed.has.objects and listed.has.refs))) {
             if (isGitDir(fd)) dir_place.gitdir = true;
         }
+        // A worktree that stands below a `.git` folder is one like any other.
+        if (dir_place.dot_git and listed.has.dot_git and try topOf(w.gpa, fd, w.opts) != null) dir_place.dot_git = false;
         if (!dir_place.dot_git) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
             if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts)) |repository| {

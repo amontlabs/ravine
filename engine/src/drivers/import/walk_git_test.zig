@@ -2492,3 +2492,25 @@ test "files imported: the folder ~/.config/git chosen itself goes without its cr
         try testing.expectEqual(@as(u32, 2), walked.summary.credentials_removed);
     }
 }
+
+test "files imported: a linked worktree below .git keeps what it ignores on the Mac" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init" });
+    const wt = try tmp.path("repo/.git/wt/x");
+    try fixture.expectRun(&.{ "git", "-C", repo, "worktree", "add", "-q", wt });
+    _ = try tmp.writeFile("repo/.git/wt/x/.gitignore", "secrets.json\n");
+    _ = try tmp.writeFile("repo/.git/wt/x/secrets.json", "WT-SECRET");
+    _ = try tmp.mkdir("repo/.git/wt/x/below");
+    _ = try tmp.writeFile("repo/.git/wt/x/below/secrets.json", "WT-SECRET");
+    _ = try tmp.writeFile("repo/.git/wt/x/below/kept.txt", "WT-KEPT");
+    try fixture.expectRun(&.{ "git", "-C", wt, "check-ignore", "-q", "secrets.json" });
+    for ([_][]const u8{ repo, wt, try tmp.path("repo/.git/wt/x/below"), try tmp.path("repo/.git/wt") }) |chosen| {
+        var walked = try walkTo(chosen, &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("WT-SECRET"));
+        try testing.expect(walked.holds("WT-KEPT"));
+    }
+}
