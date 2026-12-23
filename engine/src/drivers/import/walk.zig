@@ -1542,7 +1542,7 @@ const Config = struct {
             const slash = std.mem.indexOfScalar(u8, value, '/') orelse value.len;
             var user_buf: [4096]u8 = undefined;
             const home = if (slash == 1) g.opts.home orelse return null else homeOf(value[1..slash], &user_buf) orelse
-                return stop(g.opts, "Line {d} of {s} names {s}, and this Mac has no user of that name.", .{ by.line, by.config, value });
+                return stop(g.opts, "Line {d} of {s} names {s}, and this machine has no user of that name.", .{ by.line, by.config, value });
             return try std.fmt.allocPrint(g.gpa, "{s}{s}", .{ home, value[slash..] });
         }
         return try std.fmt.allocPrint(g.gpa, "{s}/{s}", .{ dir orelse return null, value });
