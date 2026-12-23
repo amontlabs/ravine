@@ -774,7 +774,7 @@ pub const Shared = struct {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         switch (why) {
             .denied => {},
-            .you, .rule, .older => self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d},\"how\":\"{t}\"", .{ key, gen, why }),
+            .withdrawn, .rule, .older => self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d},\"how\":\"{t}\"", .{ key, gen, why }),
         }
         if (self.hold_events) |e| e.spent(e.ctx, key, gen);
     }
@@ -1498,7 +1498,17 @@ const Connection = struct {
                 return;
             },
             .pass => if (self.host.len > 0) self.shared.holds.decidedByRules(hold.Fingerprint.ofConnection(self.host, self.port).key),
-            .read, .hold => {},
+            // Its requests are held one by one, also while a rule holds the whole host: a yes for the
+            // connection is spent only by rules that let the host through.
+            .read => {
+                const fp = hold.Fingerprint.ofConnection(self.host, self.port);
+                const lets_through = if (Shared.decideHook(self.shared, &fp)) |a| switch (a) {
+                    .allow => true,
+                    .hold, .deny => false,
+                } else false;
+                if (lets_through) self.shared.holds.decidedByRules(fp.key);
+            },
+            .hold => {},
         }
         var applied = self.applied orelse {
             self.refuse("no-policy", clienthello.alert_internal_error, &hello);
@@ -3414,7 +3424,7 @@ const Exchange = struct {
         // is, and what its ask shows, cleared of secrets. A limited computer's model call may be
         // held by its tools, which are known only once its body is read.
         var begun: ?hold.Fingerprint.Begun = null;
-        if (held_by_rule or limited_model or (hold_to_parse and shared.holds.keepsUnseen())) {
+        if (held_by_rule or limited_model or (hold_to_parse and shared.holds.keepsLate())) {
             var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
             b.overridesOf(&request, head);
             b.upgradeOf(&request);
@@ -3692,11 +3702,10 @@ const Exchange = struct {
     }
 
     /// Says a request the rules let through or refused at once was decided by them, when a yes is
-    /// kept whose request was not seen since the helper started and may be this one. One with a
-    /// body is told only when it was read whole (`noteWholeDecided`): its key is not known before.
+    /// kept that may be for this one. One with a body is told only when it was read whole (`noteWholeDecided`): its key is not known before.
     fn noteDecided(self: *Exchange, head: []const u8, request: *const http1.Request) void {
         const shared = self.conn.shared;
-        if (request.body.hasBody() or !shared.holds.keepsUnseen()) return;
+        if (request.body.hasBody() or !shared.holds.keepsLate()) return;
         var b = hold.Fingerprint.Begun.of(self.conn.host, self.conn.port, request.method.of(head), request.target.of(head));
         b.overridesOf(request, head);
         b.upgradeOf(request);
@@ -3708,7 +3717,7 @@ const Exchange = struct {
     fn noteWholeDecided(self: *Exchange, begun: *const ?hold.Fingerprint.Begun) void {
         const holds = &self.conn.shared.holds;
         var b = begun.* orelse return;
-        if (holds.keepsUnseen()) holds.decidedByRules(b.finish(hold.bodyHash(self.held.items)).key);
+        if (holds.keepsLate()) holds.decidedByRules(b.finish(hold.bodyHash(self.held.items)).key);
     }
 
     /// The WebSocket a request asks for, kept for the reply that confirms it.
@@ -5762,6 +5771,42 @@ test "a program never reads a key out of a host that gives back what it is sent"
     try testing.expectEqual(prefix.len, k);
 }
 
+test "a value with two dots that is no signed token is searched for whole" {
+    const gpa = testing.allocator;
+    // The parts only its owner knows are the whole of each.
+    const values = [_][]const u8{
+        // An access token of Zoho.
+        "1000." ++ "8cb99d3f5e7a1b2c4d6e8f9012349be9." ++ "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        // A session of Salesforce.
+        "00DB0000000TfcR!AQQAQFhoK8vTMgXrKA8esrJ2bCsqOOIj." ++ "JglX9Cx6O.KqjZmHMLOyVbtU61BU9tm4Yp7Lr2Ws8Dv3",
+        // An address with a password in it, and a password.
+        "https://ci:Zq7b4Fk0aN2uVxR9@git.example.com/acme-org/deploy-configuration",
+        "kJ4+mQ9vXr2LpZ7wTn.B8sYd3FhGc6R.0a1B2c3D4e5F6g7H8i9J0k1L2m3N",
+    };
+    for (values) |value| {
+        const text = try attachedAs(gpa, "api.example.com", value);
+        defer gpa.free(text);
+        const h = try Harness.create(text, null);
+        defer h.destroy();
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [8192]u8 = undefined;
+        var pb: [8192]u8 = undefined;
+        try t.program.write("GET /me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer ravine-secret-0000000000000001\r\n\r\n");
+        const at_host = try t.host.message(&hb);
+        try testing.expect(std.mem.find(u8, at_host, value) != null);
+        const reply = try std.fmt.allocPrint(gpa, "HTTP/1.1 401 Unauthorized\r\nContent-Length: {d}\r\n\r\nnot known: {s}", .{ value.len + 11, value });
+        defer gpa.free(reply);
+        try t.host.write(reply);
+        const back = try t.program.message(&pb);
+        const body = back[std.mem.find(u8, back, "\r\n\r\n").? + 4 ..];
+        errdefer std.debug.print("the program reads: {s}\n", .{body});
+        try testing.expect(std.mem.allEqual(u8, body["not known: ".len..], '*'));
+        // The pipe the record is read from is emptied: the relay waits on a full one.
+        _ = try h.lines();
+    }
+}
+
 test "a reply that says how a key starts, or holds another token of its kind, passes as it came" {
     const header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUi";
     const cases = [_]struct { value: []const u8, reply: []const u8 }{
@@ -6963,10 +7008,10 @@ test "the record calls a yes used only by the request it let go: a Deny is none,
     try testing.expectEqual(@as(usize, 1), seen.spent_n);
     try testing.expect(std.mem.find(u8, try h.lines(), "\"hold-ended\",\"how\":\"you\"") != null);
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
-    // A yes kept for the next copy, taken back by a Deny on its line.
+    // A yes kept for the next copy, taken back: the engine sends a Deny of its line.
     _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 2, .answer = .once, .version = 1 });
     _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 2, .answer = .deny, .version = 1 });
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"line\":2,\"how\":\"you\""));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"line\":2,\"how\":\"withdrawn\""));
     // Another, whose request a new rule denies.
     _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 3, .answer = .once, .version = 1 });
     try h.apply(ruledPolicy("2", ",\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\"}]"), 2000);
@@ -7622,6 +7667,113 @@ fn whyIn(lines: []const u8, comptime kind: []const u8) []const u8 {
         return line[at .. std.mem.findScalarPos(u8, line, at, '"') orelse line.len];
     }
     return "";
+}
+
+test "a yes given after a restart is spent by the list, also when Ravine reads the host" {
+    const get = "GET /v1/models HTTP/1.1\r\nHost: new.example\r\n\r\n";
+    const limit = ",\"hold_limit_ms\":300";
+    const listed = limit ++ ",\"allow\":[\"new.example\"]";
+    for ([_][]const u8{ listed, listed ++ read_new }) |more| {
+        errdefer std.debug.print("{s}\n", .{more});
+        var r: ReadRig = undefined;
+        try r.start(more, true);
+        defer r.stop();
+        // A helper just started, which has seen nothing of the connection the yes is for.
+        const key = hold.Fingerprint.ofConnection("new.example", r.host.port).key;
+        _ = try r.h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = r.h.shared.holds.version });
+        var buf: [4096]u8 = undefined;
+        {
+            var p = try r.tls.program(r.path, r.host.port);
+            defer p.end(false);
+            try p.writeAll(get, 3000);
+            try testing.expect(std.mem.endsWith(u8, try replyOf(&p, &buf), "ok"));
+        }
+        try testing.expect(r.h.shared.holds.spentYes(key, 1));
+        // The host is taken off the list, and read no more: the next connection waits for a new answer.
+        var pol: [512]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&pol, 2, r.host.port, limit), 3000);
+        const before = r.reached();
+        if (r.tls.program(r.path, r.host.port)) |s| {
+            var p = s;
+            p.end(false);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try testing.expectEqual(before, r.reached());
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try r.h.lines(), "\"kind\":\"held\""));
+    }
+}
+
+test "a yes for a connection stays while a rule holds its host, read or not, seen or not" {
+    const limit = ",\"hold_limit_ms\":300";
+    const held_host = limit ++ ",\"rules\":[{\"id\":\"ask-new\",\"action\":\"hold\",\"host\":\"new.example\"}]";
+    for ([_]bool{ true, false }) |seen_before| {
+        errdefer std.debug.print("seen before: {}\n", .{seen_before});
+        var r: ReadRig = undefined;
+        try r.start(held_host, true);
+        defer r.stop();
+        const key = hold.Fingerprint.ofConnection("new.example", r.host.port).key;
+        // The program is held and gives up, so that the helper knows what the yes is for.
+        if (seen_before) if (r.tls.program(r.path, r.host.port)) |s| {
+            var p = s;
+            p.end(false);
+        } else |_| {};
+        try waitNoneLive(r.h);
+        _ = try r.h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = r.h.shared.holds.version });
+        var pol: [512]u8 = undefined;
+        try r.h.apply(try ReadRig.policyText(&pol, 2, r.host.port, read_new ++ ",\"allow\":[\"new.example\"]" ++ held_host), 3000);
+        {
+            var p = try r.tls.program(r.path, r.host.port);
+            p.end(false);
+            try waitNoneLive(r.h);
+        }
+        try testing.expectEqual(@as(usize, 1), r.h.shared.holds.counts().late);
+        // Read no more, the host still held by the rule: the yes is for this connection.
+        try r.h.apply(try ReadRig.policyText(&pol, 3, r.host.port, held_host), 3000);
+        var p = try r.tls.program(r.path, r.host.port);
+        p.end(false);
+        try testing.expect(r.h.shared.holds.spentYes(key, 1));
+    }
+}
+
+test "a yes is spent by a rule that decides its request, however long its path" {
+    const hold_all = ",\"rules\":[{\"id\":\"all\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"GET\"}]";
+    const deny_all = ",\"rules\":[{\"id\":\"no\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"GET\"}]";
+    const short: [80]u8 = @splat('a');
+    const long: [hold.rule_path_max + 80]u8 = @splat('a');
+    inline for (.{ short, long }) |tail| {
+        errdefer std.debug.print("a path of {d} bytes\n", .{tail.len + 8});
+        const get = "GET /verify/" ++ tail ++ " HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        const h = try Harness.create(ruledPolicy("1", hold_all), null);
+        defer h.destroy();
+        var seen: HeldSeen = .{};
+        h.shared.hold_events = seen.events();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        {
+            const t = try TestConn.open(h, "api.example.com");
+            defer t.close();
+            try t.program.write(get);
+            try waitParked(h, 1);
+            h.shared.holds.endAll();
+            _ = try t.program.message(&pb);
+        }
+        _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 });
+        try h.apply(ruledPolicy("2", deny_all), 2000);
+        {
+            const t = try TestConn.open(h, "api.example.com");
+            defer t.close();
+            const got = try t.once(get, &hb, &pb);
+            try testing.expectEqual(@as(usize, 0), got.host.len);
+        }
+        try testing.expect(h.shared.holds.spentYes(seen.key, 1));
+        // The deny is gone: the next copy asks.
+        try h.apply(ruledPolicy("3", hold_all), 2000);
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(get);
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
+    }
 }
 
 test "a held connection that a setting ended is recorded with that reason, and with a rule only when one denies it" {

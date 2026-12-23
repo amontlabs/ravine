@@ -108,6 +108,12 @@ const kinds = [_]Kind{
     // `{"k":"` in base64.
     .{ "eyJrIjoi", .nothing },
     .{ "hvs.", .nothing },
+    .{ "SG.", .nothing },
+    // The name of the environment stands before the last dot of a service's token.
+    .{ "dp.st.", .{ .through_last = '.' } },
+    .{ "dp.pt.", .nothing },
+    .{ "dp.ct.", .nothing },
+    .{ "dp.sa.", .nothing },
     .{ "dapi", .nothing },
     .{ "key-", .nothing },
 };
@@ -137,13 +143,25 @@ pub fn publicStart(value: []const u8) usize {
 
 /// A token of parts joined by dots. One of three ends with its signature, and what it says of its
 /// owner, or their number, is plain base64 before it: a JWT, a Discord bot's token. Of an encrypted
-/// JWT, five parts, only the first is.
+/// JWT, five parts, only the first is. Any other value with dots, a password or an address among
+/// them, says nothing of what is public in it.
 fn signed(value: []const u8) ?usize {
     const first = std.mem.findScalar(u8, value, '.') orelse return null;
     const last = std.mem.findScalarLast(u8, value, '.') orelse return null;
     const signature_min = 27;
-    if (std.mem.countScalar(u8, value, '.') == 2 and value.len - last > signature_min) return last + 1;
-    return if (std.mem.startsWith(u8, value, "eyJ")) first + 1 else null;
+    const jwt = std.mem.startsWith(u8, value, "eyJ");
+    if (std.mem.countScalar(u8, value, '.') == 2 and value.len - last > signature_min and (jwt or isNumber(value[0..first]))) return last + 1;
+    return if (jwt) first + 1 else null;
+}
+
+/// Whether `part` is a number of 15 to 24 digits in base64, as the number of a Discord bot is.
+fn isNumber(part: []const u8) bool {
+    var buf: [24]u8 = undefined;
+    const base64 = std.base64.url_safe_no_pad.Decoder;
+    const n = base64.calcSizeForSlice(part) catch return false;
+    if (n < 15 or n > buf.len) return false;
+    base64.decode(buf[0..n], part) catch return false;
+    return std.mem.findNone(u8, buf[0..n], "0123456789") == null;
 }
 
 /// A Telegram bot's token: the bot's number, which its name gives to anyone, then `:AA`.
@@ -190,6 +208,15 @@ test "what is public of each kind of key" {
         .{ "Bearer sk-ant-" ++ "api03-" ++ a40, 20 },
         .{ "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYSJ9." ++ a40, 38 },
         .{ "eyJhbGciOiJkaXIifQ..aXY." ++ a40 ++ ".tag", 19 },
+        // A Discord bot's, whose first part is its number.
+        .{ "MTIzNDU2Nzg5MDEyMzQ1Njc4.GaBcDe." ++ a40, 32 },
+        .{ "SG." ++ "0a1B2c3D4e5F6g7H8i9J0k." ++ a40, 3 },
+        .{ "dp.st." ++ "production." ++ a40, 17 },
+        .{ "dp.st." ++ a40, 6 },
+        .{ "dp.pt." ++ a40, 6 },
+        // Two dots and a long end are no signed token by themselves.
+        .{ "1000." ++ "8cb99d3f5e7a1b2c4d6e8f9012349be9." ++ "0a1b2c3d4e5f60718293a4b5c6d7e8f9", 0 },
+        .{ "https://ci:Zq7b4Fk0aN2uVxR9@git.example.com/acme-org/deploy-configuration", 0 },
         // No kind of key: a password, a number, a name with dots.
         .{ "correct-horse-battery-staple", 0 },
         .{ "123456789012345678901234", 0 },

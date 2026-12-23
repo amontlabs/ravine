@@ -46,13 +46,15 @@ pub fn read(body: []const u8, keys: []const []const u8, out: []rules.FieldFact, 
 /// `read`, of a body whose head says it is `content_type`: null when it does not say. A service may
 /// go by that and read the same bytes in another way than as JSON, so a key is unclear when such a
 /// reader finds it in them too, and every key is when its text is in a charset that does not write
-/// ASCII as it is.
+/// ASCII as it is. A body whose head names no type may be read as a form: Rack reads a POST so.
 pub fn readAs(content_type: ?[]const u8, body: []const u8, keys: []const []const u8, out: []rules.FieldFact, bufs: *Bufs) void {
     read(body, keys, out, bufs);
-    const said = content_type orelse return;
+    const said = content_type orelse "";
+    // Its parameters, past a `;` or a `,`, name no type.
+    const names_type = std.mem.trim(u8, said[0 .. std.mem.findAny(u8, said, ";,") orelse said.len], " \t").len > 0;
     if (!writesAscii(said)) {
         for (out[0..keys.len]) |*o| o.read = .unclear;
-    } else if (std.ascii.findIgnoreCase(said, "x-www-form-urlencoded") != null) {
+    } else if (!names_type or std.ascii.findIgnoreCase(said, "x-www-form-urlencoded") != null) {
         for (keys, out[0..keys.len]) |k, *o| if (inForm(body, k)) {
             o.read = .unclear;
         };
@@ -516,7 +518,7 @@ test "a key is unclear when a reader that goes by the body's content type finds 
     const form = "application/x-www-form-urlencoded";
     const cases = [_]struct { said: ?[]const u8, body: []const u8, one: bool }{
         // JSON, and JSON that `curl -d` sends as a form without a word.
-        .{ .said = null, .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = true },
+        .{ .said = null, .body = "{\"action\":\"status\"}", .one = true },
         .{ .said = "application/json", .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = true },
         .{ .said = form, .body = "{\"action\":\"status\"}", .one = true },
         .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&reaction=1&actions=2;y&act=3\"}", .one = true },
@@ -530,6 +532,11 @@ test "a key is unclear when a reader that goes by the body's content type finds 
         .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&+action%00z=delete&y=\"}", .one = false },
         .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&action\"}", .one = true },
         .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&action&\"}", .one = false },
+        // A head that names no type leaves a service to read a form.
+        .{ .said = null, .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = false },
+        .{ .said = " ", .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = false },
+        .{ .said = " ; charset=utf-8", .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = false },
+        .{ .said = " ; charset=utf-8", .body = "{\"action\":\"status\"}", .one = true },
         // A charset that writes ASCII as it is, and those that do not.
         .{ .said = "application/json; charset=utf-8", .body = "{\"action\":\"status\"}", .one = true },
         .{ .said = "application/json; charset=\"ISO-8859-1\"", .body = "{\"action\":\"status\"}", .one = true },

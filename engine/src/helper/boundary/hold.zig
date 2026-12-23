@@ -553,9 +553,11 @@ pub const Action = enum { allow, hold, deny };
 pub const UsedUp = enum {
     /// Your Deny, on a line that had no yes.
     denied,
-    /// Your Deny, on a line whose yes was not used yet.
-    you,
-    /// The rules decide the request the yes was for.
+    /// The answer was taken back before its yes was used: you set its line aside, or the rule an
+    /// Allow & add adds failed. The engine says so with a Deny of the line.
+    withdrawn,
+    /// Your rules or your network settings decide the request the yes was for: a rule that names it,
+    /// its host on the list, or the network open or closed.
     rule,
     /// An older helper kept the yes under a name no request has any more.
     older,
@@ -1234,13 +1236,13 @@ pub const Table = struct {
         return .parked;
     }
 
-    /// Whether a late yes is kept whose request was not seen since the helper started: no newer
-    /// rule can decide it, so its copies are told to `decidedByRules`.
-    pub fn keepsUnseen(t: *Table) bool {
+    /// Whether a late yes is kept. While one is, each request the rules decide is told to
+    /// `decidedByRules`: a new version of them may leave a yes whose request it decides, one not
+    /// seen since the helper started, or one with a path or fields too long to keep.
+    pub fn keepsLate(t: *Table) bool {
         t.lock();
         defer t.unlock();
-        for (t.late.items) |*l| if (l.fp == null) return true;
-        return false;
+        return t.late.items.len > 0;
     }
 
     /// The rules let a request with this key through, or a rule refused it, without holding it: a
@@ -1472,7 +1474,7 @@ pub const Table = struct {
         // A Deny on a line whose yes is kept for the next copy, or waits for its version, uses
         // that yes up: the same line answered again is never let through by the earlier answer.
         if (t.findLate(g.key, g.gen)) |i| {
-            if (!g.answer.yes()) t.useUpLateAt(i, .you);
+            if (!g.answer.yes()) t.useUpLateAt(i, .withdrawn);
             return .applied;
         }
         // The line's yes is on its way with a released request: the same yes again changes
@@ -1481,7 +1483,7 @@ pub const Table = struct {
         if (t.findGoing(g.key, g.gen)) |i| {
             if (!g.answer.yes()) {
                 _ = t.going.orderedRemove(i);
-                t.useUpLocked(g.key, g.gen, .you);
+                t.useUpLocked(g.key, g.gen, .withdrawn);
                 t.endKey(g.key, .{ .refuse = .you }, null);
             }
             return .applied;
@@ -1489,7 +1491,7 @@ pub const Table = struct {
         if (t.findPending(g.key, g.gen)) |i| {
             if (g.answer.yes() or !t.pending.items[i].answer.yes()) return .waiting;
             _ = t.pending.orderedRemove(i);
-            t.useUpLocked(g.key, g.gen, .you);
+            t.useUpLocked(g.key, g.gen, .withdrawn);
             t.endKey(g.key, .{ .refuse = .you }, null);
             return .applied;
         }
@@ -1637,8 +1639,8 @@ pub const Table = struct {
             } else i += 1;
         }
         // A late yes the rules now decide is spent: a deny uses it up, and an allow lets its
-        // next copy through anyway. One whose request was not seen since the helper started is
-        // decided when that copy comes (`decidedByRules`).
+        // next copy through anyway. One whose request is not known whole is decided when that copy
+        // comes (`decidedByRules`).
         i = 0;
         while (i < t.late.items.len) {
             const decided = if (t.late.items[i].fp) |*f| t.rulesDecide(f) else false;

@@ -53,6 +53,9 @@ pub const Why = union(enum) {
         /// What the request asks its host to take in place of what it sends, when that is why
         /// the rule matched it: `method`, `path` or `method and path`; empty otherwise.
         overridden: []const u8 = "",
+        /// The field the rule reads of the body, when the body was read and did not give it as one
+        /// value; empty otherwise.
+        unread: []const u8 = "",
     };
 
     pub const Overridden = struct {
@@ -94,6 +97,12 @@ fn ruleText(r: Why.Rule, buf: *[text_max]u8) error{NoSpaceLeft}![]const u8 {
         const lead: []const u8 = if (reason.len > 0) "" else "requests to ";
         const what = if (reason.len > 0) reason else host;
         return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}{s}; the request asks {s} to take another {s} than it sends", .{ id, lead, what, host, cut(r.overridden, 16) });
+    }
+    if (r.unread.len > 0) {
+        // It matched because the field may hold anything: what makes it readable is said too.
+        const lead: []const u8 = if (reason.len > 0) "" else "requests to ";
+        const what = if (reason.len > 0) reason else host;
+        return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}{s}; the field {s} of its body could not be read as one value: send it once, as a string, in a JSON object with Content-Type: application/json", .{ id, lead, what, cut(r.unread, 64) });
     }
     if (reason.len > 0) return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}", .{ id, reason });
     const kind = r.tool orelse return std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): requests to {s}", .{ id, host });
@@ -224,6 +233,8 @@ test "the longest refusal by a rule says all of it, in every format" {
         const why: Why = .{ .rule = .{ .id = &id, .host = &host, .reason = reason, .overridden = "method and path" } };
         var t: [text_max]u8 = undefined;
         try testing.expect(std.mem.endsWith(u8, text(why, &t), "h to take another method and path than it sends"));
+        const field: [64]u8 = @splat('f');
+        try testing.expect(std.mem.endsWith(u8, text(.{ .rule = .{ .id = &id, .host = &host, .reason = reason, .unread = &field } }, &t), "with Content-Type: application/json"));
         var buf: [reply_max]u8 = undefined;
         try testing.expect(std.mem.endsWith(u8, bodyOf(plain(why, &buf)), "than it sends\n"));
         for ([_]Provider{ .anthropic, .openai, .google }) |p| {

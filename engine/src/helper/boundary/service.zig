@@ -129,6 +129,8 @@ const Fact = struct {
     /// for it: null when unclear.
     field: []const u8 = "",
     value: ?[]const u8 = null,
+    /// Whether the body was read for that field and did not give it as one value.
+    unread: bool = false,
     /// What let a held call go: `you` or `rule`; empty for a call that was not held.
     by: []const u8 = "",
     /// What the call asks the service to take in place of what it sends, when that is why it was
@@ -531,11 +533,10 @@ const Channel = struct {
     }
 
     /// Says a call the rules let through or refused at once was decided by them, when a yes is kept
-    /// whose call was not seen since the helper started and may be this one. One whose body was not
-    /// read whole is not told: its key is not known.
+    /// that may be for this one. One whose body was not read whole is not told: its key is not known.
     fn noteDecided(self: *Channel, request: *const http1.Request, head: []const u8, read_whole: bool) void {
         const holds = &self.shared.holds;
-        if ((request.body.hasBody() and !read_whole) or !holds.keepsUnseen()) return;
+        if ((request.body.hasBody() and !read_whole) or !holds.keepsLate()) return;
         var b = hold.Fingerprint.Begun.ofService(self.port, self.entry.grant, request.method.of(head), request.target.of(head));
         b.overridesOf(request, head);
         holds.decidedByRules(b.finish(hold.bodyHash(if (read_whole) self.wire.items else "")).key);
@@ -572,7 +573,7 @@ const Channel = struct {
         const where = std.fmt.bufPrint(&where_buf, "the service on port {d}", .{self.port}) catch "the service";
         if (rule.len > 0) {
             var t: [refusal.text_max]u8 = undefined;
-            self.refuse(f, "403 Forbidden", refusal.text(.{ .rule = .{ .id = rule, .host = where, .reason = text.reasonText(), .overridden = f.override.words() } }, &t));
+            self.refuse(f, "403 Forbidden", refusal.text(.{ .rule = .{ .id = rule, .host = where, .reason = text.reasonText(), .overridden = f.override.words(), .unread = if (f.unread) f.field else "" } }, &t));
         } else if (f.override.any()) {
             var t: [refusal.text_max]u8 = undefined;
             self.refuse(f, "403 Forbidden", refusal.text(.{ .overridden = .{ .host = where, .what = f.override.words() } }, &t));
@@ -1146,14 +1147,16 @@ const ReadFields = struct {
     facts: [rules.rules_max]rules.FieldFact,
 
     /// Reads the fields the rules in force on `port` name from the body `json`, whose head says it
-    /// is `content_type`. A null `json`, a body not read whole or not as it is, gives none of them.
+    /// is `content_type`. None for a null `json`, a body not read whole or not as it is: the rules
+    /// take each of them as unclear (`rules.ServiceFacts.fieldOf`).
     fn of(r: *ReadFields, registry: *policy.Registry, port: u16, content_type: ?[]const u8, json: ?[]const u8) []const rules.FieldFact {
+        const body = json orelse return &.{};
         var lens: [rules.rules_max]usize = undefined;
         const n = registry.serviceKeys(port, &r.key_store, &lens);
         var keys: [rules.rules_max][]const u8 = undefined;
         for (keys[0..n], r.key_store[0..n], lens[0..n]) |*k, *stored, len| k.* = stored[0..len];
         const facts = r.facts[0..n];
-        if (json) |body| fields.readAs(content_type, body, keys[0..n], facts, &r.values) else for (keys[0..n], facts) |k, *f| f.* = .{ .key = k, .read = .unclear };
+        fields.readAs(content_type, body, keys[0..n], facts, &r.values);
         return facts;
     }
 };
@@ -1168,6 +1171,8 @@ fn factOf(call: rules.ServiceFacts, text: *const policy.RuleText, version: u64, 
             .one => |v| v,
             .unclear => null,
         };
+        // A body not read gives no field at all.
+        f.unread = f.value == null and call.fields.len > 0;
     }
     return f;
 }
@@ -2235,6 +2240,26 @@ test "a rule on a field is not passed by a form that reads as JSON" {
     try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, Call.of("{\"action\":\"status\"}"), &buf)));
 }
 
+test "a rule on a field is not passed by a form whose head does not say what it is" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", "{\"id\":\"status\",\"action\":\"allow\",\"host\":\"\",\"service\":PORT,\"method\":\"POST\",\"path_prefix\":\"/run\",\"field\":{\"key\":\"action\",\"op\":\"equals\",\"values\":[\"status\"]}}");
+    defer b.close();
+    const two_ways = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}";
+    const plain = "{\"action\":\"status\"}";
+    var buf: [4096]u8 = undefined;
+    inline for (.{ "", "Content-Type: \r\n", "Content-Type: ;charset=utf-8\r\n" }, 0..) |said, i| {
+        errdefer std.debug.print("said: {s}\n", .{said});
+        const head = "POST /run HTTP/1.1\r\nHost: localhost\r\n" ++ said ++ "Content-Length: {d}\r\n\r\n";
+        try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, std.fmt.comptimePrint(head, .{two_ways.len}) ++ two_ways, &buf)));
+        // JSON that no reader of forms finds the field in goes on.
+        try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, std.fmt.comptimePrint(head, .{plain.len}) ++ plain, &buf)));
+        try testing.expectEqual(@as(u32, i + 1), service.calls.load(.acquire));
+    }
+}
+
 test "a service that does not begin its reply in time is told to the program and to the record" {
     var service: FakeService = .{};
     try service.start();
@@ -2521,6 +2546,39 @@ test "the Local Model extension's shipped rules, in the boundary, answer a local
     const lines = try b.lines();
     try testing.expect(std.mem.find(u8, lines, "\"method\":\"POST\",\"path\":\"/api/chat\",\"path_bytes\":9,\"verdict\":\"allow\",\"why\":\"\",\"rule\":\"allow-ollama-chat-model\",\"rule_version\":1,\"field\":\"model\",\"value\":\"llama3.2\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"method\":\"GET\",\"path\":\"/api/tags\",\"path_bytes\":9,\"verdict\":\"allow\",\"why\":\"\",\"rule\":\"allow-ollama-list-models\",\"rule_version\":1") != null);
+}
+
+test "a refusal says when the body did not give the field its rule reads as one value" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    const rules_json = try ollamaRulesOf(arena_state.allocator(), @embedFile("shipped_local_model"), service.port);
+    const cfg_buf = try arena_state.allocator().alloc(u8, rules_json.len + 512);
+    var b: Bench = .{ .h = undefined };
+    try b.open(try policyText(cfg_buf, 1, "closed", service.port, 1, rules_json));
+    defer b.close();
+    const words = "the field model of its body could not be read as one value";
+    // A prompt that holds `&model=`, sent as `curl -d` sends it.
+    const prompt = "{\"model\":\"llama3.2\",\"prompt\":\"Why does GET /cars?year=2024&model=3 answer 500?\"}";
+    const cloud = "{\"model\":\"llama3.2:cloud\"}";
+    const Case = struct { request: []const u8, said: bool };
+    for ([_]Case{
+        .{ .request = std.fmt.comptimePrint("POST /api/generate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n", .{prompt.len}) ++ prompt, .said = true },
+        .{ .request = ollamaCall("POST", "/api/chat", "{\"messages\":[]}"), .said = true },
+        // Its model was read.
+        .{ .request = ollamaCall("POST", "/api/chat", cloud), .said = false },
+        // Refused by its head alone, and one whose body is compressed: neither body was read for the field.
+        .{ .request = ollamaCall("POST", "/api/pull", "{\"model\":\"llama3.2\"}"), .said = false },
+        .{ .request = std.fmt.comptimePrint("POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{cloud.len}) ++ cloud, .said = false },
+    }) |k| {
+        var buf: [4096]u8 = undefined;
+        const got = try b.call(service.port, k.request, &buf);
+        errdefer std.debug.print("{s}\n{s}\n", .{ k.request, got });
+        try testing.expectEqualStrings("HTTP/1.1 403", statusOf(got));
+        try testing.expectEqual(k.said, std.mem.find(u8, got, words) != null);
+    }
 }
 
 /// `template` with each `PORT` written as `port`.
