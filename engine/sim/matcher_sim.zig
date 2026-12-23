@@ -1252,11 +1252,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     }
                 }
             }
-            if (run == run_a) {
-                for (self.touched_at[0..self.touched_len]) |t| {
-                    if (self.m.counts.visible(self.m.count(), t.count, t.n)) act.touched = true;
-                }
-            }
+            act.touched = run == run_a and self.isTouched();
             if (kind.boundary()) {
                 self.boundary += 1;
                 act.boundary_n = self.boundary;
@@ -1455,6 +1451,35 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return (1 << 20) + key;
         }
 
+        /// Notes on what run `run` did to the file before that its report of act `i` can account for it too, and
+        /// is not the run's alone: its process was `touched` by then, or a process report was lost.
+        fn goesOn(self: *Self, i: u8, run: T.RunId, touched: bool) void {
+            const act = &self.acts[i];
+            const tid = act.tid + @intFromBool(act.ahead);
+            if (touched or act.lifecycle_gap) for (self.acts[0..i], 0..) |*o, oi| {
+                if (o.run != run or o.key != act.key or !self.hist.isSet(oi)) continue;
+                if (o.tid + 1 == tid) switch (o.kind) {
+                    .write, .share, .land => o.lands_next = true,
+                    .tcp, .udp, .create, .chmod, .link, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
+                };
+                const next = o.kind == .dirty and o.tid + 1 == act.tid and switch (act.kind) {
+                    .write, .share, .dirty => true,
+                    .tcp, .udp, .create, .chmod, .link, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
+                };
+                if (!next and o.tid != act.tid) continue;
+                if (touched) o.touched_next = true;
+                if (act.lifecycle_gap) o.unknown_next = true;
+            };
+        }
+
+        /// Whether another process touched `A`'s, in the past of the branch the computer is on.
+        fn isTouched(self: *const Self) bool {
+            for (self.touched_at[0..self.touched_len]) |t| {
+                if (self.m.counts.visible(self.m.count(), t.count, t.n)) return true;
+            }
+            return false;
+        }
+
         /// Emits the report of act `i`, unless it is hidden.
         fn report(self: *Self, i: u8, body: T.Body) void {
             const act = &self.acts[i];
@@ -1462,20 +1487,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (self.emit(i, act.run, body)) {
                 const tid = act.tid + @intFromBool(act.ahead);
                 self.claimOthers(act.run, act.key, tid, self.reachOf(tid));
-                if (act.touched or act.lifecycle_gap) for (self.acts[0..i], 0..) |*o, oi| {
-                    if (o.run != act.run or o.key != act.key or !self.hist.isSet(oi)) continue;
-                    if (o.tid + 1 == tid) switch (o.kind) {
-                        .write, .share, .land => o.lands_next = true,
-                        .tcp, .udp, .create, .chmod, .link, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
-                    };
-                    const next = o.kind == .dirty and o.tid + 1 == act.tid and switch (act.kind) {
-                        .write, .share, .dirty => true,
-                        .tcp, .udp, .create, .chmod, .link, .land, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
-                    };
-                    if (!next and o.tid != act.tid) continue;
-                    if (act.touched) o.touched_next = true;
-                    if (act.lifecycle_gap) o.unknown_next = true;
-                };
+                self.goesOn(i, act.run, act.touched);
             } else act.lost = true;
         }
 
@@ -1781,6 +1793,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                         self.report(i, body);
                     } else if (self.emit(i, run_a, body)) {
                         self.claimOthers(run_a, act.key, act.tid, self.reachOf(act.tid));
+                        self.goesOn(i, run_a, self.isTouched());
                     }
                     self.cov.parts += 1;
                     if (p.hidden) self.cov.hidden_parts += 1;
