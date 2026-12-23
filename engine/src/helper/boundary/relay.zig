@@ -4051,7 +4051,8 @@ const Exchange = struct {
     /// The headers and query parameters a credential sits in, whatever its format. A header's
     /// name is compared with `_` read as `-`, as some servers read it.
     const credential_headers = [_][]const u8{ "authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key" };
-    const credential_params = [_][]const u8{ "key", "api_key", "apikey", "access_token", "token" };
+    /// `$key` and `oauth_token` are Google's other names for `key` and `access_token`.
+    const credential_params = [_][]const u8{ "key", "$key", "api_key", "apikey", "access_token", "oauth_token", "token" };
     /// Cookies a host behind Cloudflare sets for bot management, which every program sends back:
     /// they sign nobody in.
     const benign_cookies = [_][]const u8{ "__cf_bm", "cf_clearance" };
@@ -7067,6 +7068,9 @@ test "a limited computer sends a model host no credential but its own" {
         // A key in the query, as Gemini takes one, and the forms that would hide one.
         .{ .request = "GET /v1beta/models/gemini-x:generateContent?alt=sse&key=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", .sent = false },
         .{ .request = "GET /v1/models?%6Bey=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", .sent = false },
+        .{ .request = "GET /v1/models?$key=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", .sent = false },
+        .{ .request = "GET /v1/models?%24key=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", .sent = false },
+        .{ .request = "GET /v1/models?oauth_token=AIzaFOREIGN HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", .sent = false },
         .{ .request = modelGet("cookie: __cf_bm=abc, sessionKey=foreign-cookie-xyz\r\n"), .sent = false },
         .{ .request = modelGet("cookie: a=PH-ant-0123456789abcd, sessionKey=foreign-cookie-xyz\r\n"), .sent = false },
         .{ .request = modelGet("x_api_key: foreign-token-xyz\r\n"), .sent = false },
