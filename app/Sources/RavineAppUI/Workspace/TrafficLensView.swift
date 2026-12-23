@@ -505,6 +505,7 @@ struct TrafficConversation: Identifiable {
         let lines = lines.filter { $0.is == .fact }
         var conversations: [TrafficCallKey: String] = [:]
         var statuses: [TrafficCallKey: String] = [:]
+        var replies: [TrafficCallKey: RecordLine] = [:]
         var hosts: [TrafficCallKey.Connection: String] = [:]
         for line in lines {
             switch line.kind {
@@ -515,6 +516,8 @@ struct TrafficConversation: Identifiable {
             case .reply:
                 if let key = TrafficCallKey(line, in: runs), let status = line.fields["status"] {
                     statuses[key] = WorkspaceRecordText.scalar(status)
+                    // The reply to a request for a WebSocket opens it, and answers none of its calls.
+                    if statuses[key] != "101" { replies[key] = line }
                 }
                 fallthrough
             case .hostReached, .request:
@@ -580,6 +583,10 @@ struct TrafficConversation: Identifiable {
             } else if fact == nil || requests[at].repLine == nil {
                 requests[at].repLine = presented
             }
+        }
+        // A reply with nothing in it to note has its own line and no other.
+        for (key, at) in indexByCall where requests[at].repLine == nil {
+            requests[at].repLine = replies[key].map(PresentedRecordLine.init)
         }
 
         var groups: [String: Group] = [:]

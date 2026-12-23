@@ -660,6 +660,23 @@ import Testing
         #expect(TrafficConversation.callCount(lines) == 4)
     }
 
+    /// A reply of which the boundary noted nothing but that it came is a reply.
+    @MainActor
+    @Test func aCallAnsweredWithNothingToReadHasItsReply() throws {
+        func answered(_ status: Int) -> [RecordLine] {
+            [
+                Self.call("model_asked=gpt-6", seq: 1, side: "request"),
+                Self.line("reply", ["status": status, "coding": "", "body": "length", "id": 7, "request": 1, "host": "gw.example"], seq: 2, outside: "boundary"),
+            ]
+        }
+        let call = try #require(Self.conversations(answered(404)).first?.requests.first)
+        #expect(call.status == "404" && call.repLine?.line.seq == 2)
+        // The line of a reply that came with more is the first that says something of it.
+        let more = Self.conversations(answered(200) + [Self.call("model_answered=gpt-6-a", seq: 3)]).first?.requests.first
+        #expect(more?.status == "200" && more?.repLine?.line.seq == 3)
+        #expect(Self.conversations([Self.call("model_asked=gpt-6", seq: 1, side: "request")]).first?.requests.first?.repLine == nil)
+    }
+
     // MARK: Reports
 
     /// A program inside can report a model call of any model: it is not among what Ravine saw.
