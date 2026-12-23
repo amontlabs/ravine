@@ -422,6 +422,9 @@ const Channel = struct {
                 self.shared.clearShown(&b.f, method, request.target.of(head)) catch |err| switch (err) {
                     error.OutOfMemory => return error.Closed,
                 };
+                self.shared.sayAsks(&b.f, &request, head) catch |err| switch (err) {
+                    error.OutOfMemory => return error.Closed,
+                };
                 var fp = b.finish(hold.bodyHash(self.wire.items));
                 fp.keepFields(call.fields);
                 fp.heldBy(got.rule, null);

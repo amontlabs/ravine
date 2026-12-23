@@ -646,6 +646,57 @@ pub const Shared = struct {
         if (try self.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
     }
 
+    /// Writes into `f` what its ask says the request asks for besides its method and target: that it
+    /// opens a WebSocket, and the method or path its headers or query ask its server to take instead.
+    /// The value is named when one header alone gives it.
+    pub fn sayAsks(self: *Shared, f: *hold.Fingerprint, request: *const http1.Request, head: []const u8) error{OutOfMemory}!void {
+        var w: std.Io.Writer = .fixed(&f.asks_buf);
+        if (f.opens_websocket) w.writeAll("opens a WebSocket") catch return;
+        const in_query = if (request.query) |q| http1.queryOverridesMethod(q.of(head)) else false;
+        for ([_]struct { asked: bool, many: bool, what: []const u8 }{
+            .{ .asked = f.overridden.method, .many = in_query, .what = "method" },
+            .{ .asked = f.overridden.path, .many = false, .what = "path" },
+        }) |k| {
+            if (!k.asked) continue;
+            var value: ?[]const u8 = null;
+            var many = k.many;
+            for (request.headers()) |h| {
+                const what = http1.overrideOf(h.name.of(head)) orelse continue;
+                if (!std.mem.eql(u8, @tagName(what), k.what)) continue;
+                if (value != null) many = true;
+                value = h.value.of(head);
+            }
+            if (w.end > 0) w.writeAll(", ") catch return;
+            const one = if (many) "" else value orelse "";
+            if (one.len == 0) {
+                w.print("asks for another {s}", .{k.what}) catch return;
+            } else {
+                w.writeAll("asks for ") catch return;
+                try self.writeAsked(&w, one);
+            }
+        }
+        f.asks_len = @intCast(w.end);
+    }
+
+    /// The longest value of a header an ask names, before it is cut.
+    const asked_max = 40;
+
+    /// Writes `value` with secrets taken out, cut to `asked_max`, each byte that could end the words
+    /// around it as `?`.
+    fn writeAsked(self: *Shared, w: *std.Io.Writer, value: []const u8) error{OutOfMemory}!void {
+        const text = try self.gpa.dupe(u8, value);
+        defer {
+            std.crypto.secureZero(u8, text);
+            self.gpa.free(text);
+        }
+        _ = try self.record.scrubAll(text, .{ .lines = false });
+        for (text[0..@min(text.len, asked_max)]) |ch| {
+            const plain = ch > 0x20 and ch < 0x7f and ch != '(' and ch != ')' and ch != ',';
+            w.writeByte(if (plain) ch else '?') catch return;
+        }
+        if (text.len > asked_max) w.writeAll("...") catch return;
+    }
+
     fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         const version = self.holds.version;
@@ -3167,6 +3218,9 @@ const Exchange = struct {
             shared.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
+            shared.sayAsks(&b.f, &request, head) catch |err| switch (err) {
+                error.OutOfMemory => return error.Cut,
+            };
             begun = b;
         }
         // A credential of the program's own is noted on every host Ravine reads
@@ -5587,8 +5641,8 @@ const HeldSeen = struct {
         const self: *HeldSeen = @ptrCast(@alignCast(ctx));
         self.key = fp.key;
         self.port = fp.port;
-        self.path_len = fp.path().len;
-        @memcpy(self.path_buf[0..self.path_len], fp.path());
+        self.path_len = fp.shownTarget(&self.path_buf).len;
+        if (fp.asks_len == 0) @memcpy(self.path_buf[0..self.path_len], fp.path());
         self.rule_len = fp.heldRule().len;
         @memcpy(self.rule_buf[0..self.rule_len], fp.heldRule());
         self.tool_len = fp.heldTool().len;
@@ -6452,6 +6506,37 @@ test "a yes given after a restart is spent by the rule that decides its request,
         defer t.close();
         try t.program.write(get);
         try waitParked(h, 1);
+    }
+}
+
+test "an ask says that its request opens a WebSocket, or asks its server for another method or path" {
+    const upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+    const long = "/" ++ comptime @as([60]u8, @splat('p'));
+    const Case = struct { line: []const u8, headers: []const u8, want: []const u8 };
+    inline for ([_]Case{
+        .{ .line = "GET /live", .headers = "", .want = "/live" },
+        .{ .line = "GET /live", .headers = upgrade, .want = "(opens a WebSocket) /live" },
+        .{ .line = "POST /v1/projects/42", .headers = "X-HTTP-Method-Override: DELETE\r\n", .want = "(asks for DELETE) /v1/projects/42" },
+        .{ .line = "GET /public/x", .headers = "X-Original-URL: /admin\r\n", .want = "(asks for /admin) /public/x" },
+        .{ .line = "GET /public/x", .headers = "X-Original-URL: " ++ long ++ "\r\n", .want = "(asks for " ++ long[0..40] ++ "...) /public/x" },
+        .{ .line = "POST /x", .headers = "X-HTTP-Method: PUT\r\nX-Method-Override: DELETE\r\nX-Rewrite-URL: /b\r\n", .want = "(asks for another method, asks for /b) /x" },
+        .{ .line = "POST /x?_method=DELETE", .headers = "", .want = "(asks for another method) /x?_method=DELETE" },
+        // A value written to look like the end of the words, or that holds a secret of the computer.
+        .{ .line = "POST /x", .headers = "X-HTTP-Method-Override: GET) /safe\r\n", .want = "(asks for GET??/safe) /x" },
+        .{ .line = "POST /x", .headers = "X-Original-URL: /k/VAL-k-0123456789abcdef\r\n", .want = "(asks for /k/**********************) /x" },
+    }) |k| {
+        const h = try Harness.create(ruledPolicy("1", ",\"rules\":[{\"id\":\"all\",\"action\":\"hold\",\"host\":\"api.example.com\"}]"), null);
+        defer h.destroy();
+        var seen: HeldSeen = .{};
+        h.shared.hold_events = seen.events();
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(k.line ++ " HTTP/1.1\r\nHost: api.example.com\r\n" ++ k.headers ++ "\r\n");
+        try waitParked(h, 1);
+        try testing.expectEqualStrings(k.want, seen.path_buf[0..seen.path_len]);
+        _ = try h.shared.holds.answer(.{ .key = seen.key, .gen = 1, .answer = .deny, .version = 1 });
+        _ = try t.program.message(&pb);
     }
 }
 

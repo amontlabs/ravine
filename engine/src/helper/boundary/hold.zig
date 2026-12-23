@@ -69,6 +69,8 @@ pub const usual_port = 443;
 pub const host_max = 253;
 pub const method_max = 16;
 pub const path_shown_max = 256;
+/// The longest of what an ask says a request asks for besides (`Fingerprint.asks`).
+pub const asks_max = 128;
 /// The longest path the rules are asked about again once the request's head is gone. A longer
 /// one is not decided here: its request stays held, and the relay decides it on the whole path.
 pub const rule_path_max = 1024;
@@ -111,6 +113,10 @@ pub const Fingerprint = struct {
     /// The request asks to turn its connection into a WebSocket: let through, every message after
     /// it passes too, with no rule and no ask.
     opens_websocket: bool = false,
+    /// What it asks for besides its method and target, in the words of an ask, with secrets taken
+    /// out: a WebSocket, another method, another path. A yes lets that pass too.
+    asks_buf: [asks_max]u8 = undefined,
+    asks_len: u8 = 0,
     /// The id of the rule that holds it, as its ask names it; empty when asking on unlisted
     /// hosts holds it. Not part of the key: it is what the ask shows of why.
     held_rule_buf: [rules.id_max]u8 = undefined,
@@ -224,6 +230,21 @@ pub const Fingerprint = struct {
     pub fn path(f: *const Fingerprint) []const u8 {
         return f.path_buf[0..f.path_len];
     }
+    pub fn asks(f: *const Fingerprint) []const u8 {
+        return f.asks_buf[0..f.asks_len];
+    }
+
+    /// What an ask shows after the method: the target, and before it, in brackets, what the request
+    /// asks for besides. A target starts with `/`, so none reads as those words; they come first, so
+    /// that a long one does not push them out of sight.
+    pub fn shownTarget(f: *const Fingerprint, buf: *[path_shown_max]u8) []const u8 {
+        if (f.asks_len == 0) return f.path();
+        const said = std.fmt.bufPrint(buf, "({s}) ", .{f.asks()}) catch return f.path();
+        const n = @min(f.path_len, buf.len - said.len);
+        @memcpy(buf[said.len..][0..n], f.path_buf[0..n]);
+        return buf[0 .. said.len + n];
+    }
+
     /// The path the rules match, or null when it was too long to keep.
     pub fn rulePath(f: *const Fingerprint) ?[]const u8 {
         if (f.rule_cut) return null;
