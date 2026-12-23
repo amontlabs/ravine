@@ -1425,7 +1425,7 @@ fn stopEngineOn(
 // Reads answered a page at a time
 // ---------------------------------------------------------------------------------------------
 
-/// The most pages one paged read takes. Each page is also held to be a step past the one
+/// The most pages a read of a list's rows takes. Each page is also held to be a step past the one
 /// before, so the pages end; this bounds an engine that would hand out pages for ever.
 pub const pages_max = 1 << 16;
 
@@ -1572,7 +1572,8 @@ pub fn diffGaps(reads: *ReadClient, d: *const api.Diff) Error!Result(?*const api
 const LinePageKind = enum { record_query, record_opinions };
 
 /// Line-paged reads (`record.query` and `record.opinions`), page after page, advancing the cursor
-/// after each page until EOF or `limit` is reached.
+/// after each page until EOF or `limit` is reached. A record has no greatest size, so neither has
+/// the number of pages (`pages_max` is for lists of rows): each page must go past the one before.
 pub fn LinePages(comptime kind: LinePageKind) type {
     const action: std.meta.Tag(api.RecordRead) = switch (kind) {
         .record_query => .query,
@@ -1595,7 +1596,6 @@ pub fn LinePages(comptime kind: LinePageKind) type {
         query: Query,
         limit: ?u32,
         lines: u64 = 0,
-        pages: usize = 0,
         ended: bool = false,
 
         pub fn init(reads: *ReadClient, query: Query) Self {
@@ -1606,8 +1606,6 @@ pub fn LinePages(comptime kind: LinePageKind) type {
 
         pub fn next(self: *Self) Error!?Result([]const u8) {
             if (self.ended) return null;
-            if (self.pages == pages_max) return error.ProtocolViolation;
-            self.pages += 1;
             const r = try self.reads.readActionReplyBorrowed(.record, action, &self.query);
             const page = switch (replyAs(reply_tag, r)) {
                 .answer => |p| p,
@@ -2164,6 +2162,8 @@ const RebuiltEngine = struct {
     faults: [faults_max]Fault = @splat(.none),
     /// How many of the next registers are answered by closing the connection.
     refuse_registers: u32 = 0,
+    /// The lines of every record, each answered as a page of its own.
+    record_lines: u64 = 0,
     counts: Counts = .{},
 
     fn historyId(n: u64) api.HistoryId {
@@ -2517,8 +2517,22 @@ const RebuiltEngine = struct {
                 } }),
                 .snapshot => self.sendWhole(fd, historyId(h)),
             },
-            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels, .extensions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
+            .record => |r| switch (r) {
+                .query => |q| self.sendLine(fd, (q.after_seq orelse 0) + 1),
+                .head, .verify, .opinions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
+            },
+            .computers, .network, .secrets, .checkpoints, .links, .ports, .receipts, .panels, .extensions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
         };
+    }
+
+    /// Answers a record query with its line `seq` alone.
+    fn sendLine(self: *RebuiltEngine, fd: sys.Fd, seq: u64) bool {
+        self.reply.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = if (seq < self.record_lines) seq else null } } };
+        const page = &self.reply.read.record_query;
+        page.lines.len = 2;
+        page.lines.bytes[0..2].* = "x\n".*;
+        socket.sendMessage(fd, self.buf, .reply, 0, 0, &socket.no_nonce, self.reply) catch return false;
+        return true;
     }
 
     /// A header the protocol refuses, its reserved bytes not zero, whose body is a whole frame:
@@ -3475,6 +3489,23 @@ test "an event of a row the client holds already is not followed, and nothing of
     try testing.expectEqual(whole.computers.len, f.view().computers.len);
     try testing.expect(core.invariants.projectionHolds(f.view()));
 }
+
+test "a record of more pages than a list of rows may have is read to its end" {
+    var fake: RebuiltEngine = .{ .record_lines = pages_max + 10 };
+    try fake.start();
+    defer fake.stop();
+    const reader = try fake.openReader(0);
+    defer reader.close();
+    var pages: RecordPages = .init(reader, .{ .computer = @fromBackingInt(1), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null });
+    defer pages.deinit();
+    var read: u64 = 0;
+    while (try pages.next()) |page| switch (page) {
+        .ok => read += 1,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(fake.record_lines, read);
+}
+
 test "appendChunk rejects mixed chunk stream kinds with ProtocolViolation" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
