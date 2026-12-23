@@ -1875,7 +1875,7 @@ const Connection = struct {
 
 /// Whether the peer of `fd` left, even with bytes of it still unread: a held connection's hello
 /// stays in the socket while it waits. A reset or an error always says so; the end of what the
-/// peer sends only when `end_is_gone`. Uses `EV_EOF` of kqueue on macOS, and `poll` elsewhere.
+/// peer sends only when `end_is_gone`. Uses `EV_EOF` of kqueue on macOS, and `poll` on Linux.
 pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
     if (builtin.os.tag.isDarwin()) {
         const kq = c.kqueue();
@@ -1890,7 +1890,8 @@ pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
         // `fflags` holds the socket's error on a reset.
         return end_is_gone or got[0].fflags != 0;
     }
-    const rdhup: i16 = if (@hasDecl(c.POLL, "RDHUP")) c.POLL.RDHUP else 0;
+    // `POLLRDHUP`, which Zig's `std` does not name: `HUP` comes only once both sides ended.
+    const rdhup: i16 = 0x2000;
     const ended: i16 = if (end_is_gone) rdhup else 0;
     var p = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN | ended, .revents = 0 }};
     if (c.poll(&p, 1, 0) <= 0) return false;
@@ -6415,6 +6416,62 @@ test "a request let go after its host closed the idle connection reaches it on a
         try testing.expect(!h.shared.holds.spentYes(key, 2));
         try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
     }
+}
+
+test "a peer that ended its side is told from one that is there, whether what it sent was read or not" {
+    for ([_]bool{ false, true }) |tcp| {
+        for ([_]bool{ false, true }) |unread| {
+            const pair = try connectedPair(tcp);
+            defer net.close(pair[0]);
+            var peer = pair[1];
+            defer if (peer >= 0) net.close(peer);
+            if (unread) try (Peer{ .fd = peer }).write("x");
+            try testing.expect(!peerGone(pair[0], true));
+            // It ends only what it sends: it may still read.
+            _ = c.shutdown(peer, c.SHUT.WR);
+            const deadline = net.deadlineIn(2000);
+            while (!peerGone(pair[0], true)) {
+                _ = net.leftMs(deadline) catch return error.NotSeen;
+                pauseMs(1);
+            }
+            try testing.expect(!peerGone(pair[0], false));
+            net.close(peer);
+            peer = -1;
+            try testing.expect(peerGone(pair[0], true));
+        }
+    }
+}
+
+test "a request let go after its host only closed its TCP connection reaches it on a new one" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    h.tcp = true;
+    h.shared.dial = .{ .test_unchecked = true };
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const listener = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(listener);
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    t.conn.dialed = net.Address.loopback(net.boundPort(listener));
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    // Closed as a host closes an idle connection, the other side still open.
+    net.close(t.host.fd);
+    t.host.fd = -1;
+    const deadline = net.deadlineIn(2000);
+    while (!peerGone(t.conn.upstream.fd, true)) {
+        _ = net.leftMs(deadline) catch return error.NotSeen;
+        pauseMs(1);
+    }
+    _ = try h.shared.holds.answer(.{ .key = heldKey(h), .gen = 1, .answer = .once, .version = 1 });
+    var pfd = [1]c.pollfd{.{ .fd = listener, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expect(c.poll(&pfd, 1, 2000) == 1);
+    const fresh: Peer = .{ .fd = net.accept(listener) orelse return error.NoAccept };
+    defer net.close(fresh.fd);
+    try testing.expect(std.mem.endsWith(u8, try fresh.message(&hb), charge_body));
+    try fresh.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
 }
 
 test "a request let go is decided again on its path once its host is reached again: a deny put in force meanwhile wins" {
