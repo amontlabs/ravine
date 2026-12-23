@@ -2,7 +2,8 @@
 //! `receipts.*` and `network.list_hosts` without reading the whole record for each read
 //! (`mvp-api`): the checkpoints its record shows taken, where each one's line is, where its first
 //! `computer_added` line is, the time of its first line, and the hosts its boundary's
-//! `host_reached` facts name, seen and denied. Of a line's text it keeps only those hosts, which
+//! `host_reached` facts name, seen and denied, and where its disk tap's marks and gaps are. Of a
+//! line's text it keeps only those hosts, which
 //! reached the record through the secret vault's filter: a secret's value in one was replaced
 //! before it was written. It is made the first time a read needs it, then brought up to the
 //! record's last line before each read: every line is read once, through the scope's checked
@@ -107,12 +108,15 @@ pub const Index = struct {
     /// The hosts the computer reached, and those the boundary refused it.
     seen: Hosts = .{},
     denied: Hosts = .{},
+    /// What the disk tap's marks and gaps say of where each checkpoint's file changes are.
+    disk: receipts.DiskTap = .{},
 
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         self.taken.deinit(gpa);
         self.restored.deinit(gpa);
         self.seen.deinit(gpa);
         self.denied.deinit(gpa);
+        self.disk.deinit(gpa);
         self.* = .{};
     }
 
@@ -178,8 +182,12 @@ const Reader = struct {
         }
         const interesting = std.mem.eql(u8, line.kind_name, "computer_checkpoint") or
             (!line.is_report and std.mem.eql(u8, line.kind_name, "host_reached")) or
+            (!line.is_report and receipts.DiskTap.reads(line.kind_name)) or
             (index.added == null and !line.is_report and std.mem.eql(u8, line.kind_name, "computer_added"));
         if (!interesting) {
+            if (!line.is_report and (std.mem.eql(u8, line.kind_name, "file_change") or std.mem.eql(u8, line.kind_name, "disk_gap"))) {
+                if (receipts.DiskTap.sinceOf(line.bytes)) |since| try index.disk.fact(r.gpa, line.at.seq, since);
+            }
             if (index.first_time_ns == null) index.first_time_ns = line.time_ns;
             index.upto = line.at.seq;
             return true;
@@ -200,6 +208,9 @@ const Reader = struct {
             return false;
         }
         const l = &lines[0];
+        // The disk tap takes it whole or not at all, and before the index lists the checkpoint: with
+        // no memory for the line, neither has it, and the next read takes it again.
+        try index.disk.take(r.gpa, l);
         // A checkpoint's line, or a computer's first, counts only from the engine: the same kind
         // from any other source takes no checkpoint, goes back to none, and adds no computer.
         if (receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint")) {

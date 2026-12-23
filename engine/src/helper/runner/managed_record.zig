@@ -28,6 +28,13 @@
 //! away is tried again: a count the recorder still holds is taken up where it stopped, and one it
 //! does not hold is opened anew, its lines numbered again from 1.
 //!
+//! A file fact comes to the record by another road than the line of the checkpoint that holds it,
+//! which the engine writes once the helper answered. So the disk tap's lines name the checkpoint
+//! their change came after (`since`), and a line of its own, the mark of a moment
+//! (`moment_control`), goes in before the first line after a checkpoint's moment: a reader puts
+//! each file under the checkpoint that holds it wherever its line is, and knows by the mark that
+//! every line before the moment has come (`Link.diskAt`).
+//!
 //! What the matcher decides of each fact is an opinion, kept apart from the record
 //! (`opinion-stored-apart`): `Opinions` appends it to `{computer}/opinions.jsonl`, outside
 //! `{data}/record/`.
@@ -106,6 +113,11 @@ fn streamOf(kind: u8, tag: u8) ?Stream {
 
 /// The version of the helper's sources, which the recorder's mark of each count names.
 pub const source_version: u32 = 1;
+/// The version of a disk tap whose lines name the checkpoint they came after, and whose count
+/// holds the marks of moments (`Options.disk_moments`).
+pub const disk_moments_version: u32 = 2;
+/// What the mark of a moment says it is, in the field `control` of a `control` line.
+pub const moment_control = "checkpoint_moment";
 /// A frame's length, its computer and its origin.
 pub const envelope_size = 4 + 8 + 2;
 /// The bytes of an answer after its length: computer, origin, what, and three numbers.
@@ -217,36 +229,12 @@ pub const Numbered = struct {
         const n = self.next_n;
         self.next_n += 1;
         self.numbered += 1;
-        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > line_max or self.len == self.entries.len) {
+        const off = self.placeOf(kind, fields, class) orelse {
             self.dropped += 1;
             return;
-        }
+        };
         const len = 1 + kind.len + fields.len;
         const cap: u64 = self.bytes.len;
-        switch (class) {
-            .ordinary => if (self.ordinary_len >= self.entries.len - self.entries.len / 4 or self.ordinary_bytes + len > cap - cap / 4) {
-                self.dropped += 1;
-                return;
-            },
-            .kept => {},
-        }
-        const pos = self.byte_hi % cap;
-        const pad: u64 = if (pos + len > cap) cap - pos else 0;
-        const used = self.byte_hi + pad + len - self.byte_lo;
-        if (used > cap) {
-            self.dropped += 1;
-            return;
-        }
-        // The bytes a wrap leaves unused count as taken: an ordinary line leaves the kept quarter
-        // free whatever padding it costs.
-        switch (class) {
-            .ordinary => if (cap - used < cap / 4) {
-                self.dropped += 1;
-                return;
-            },
-            .kept => {},
-        }
-        const off = self.byte_hi + pad;
         const dst = self.bytes[@intCast(off % cap)..][0..len];
         dst[0] = @intCast(kind.len);
         @memcpy(dst[1..][0..kind.len], kind);
@@ -261,6 +249,29 @@ pub const Numbered = struct {
             },
             .kept => {},
         }
+    }
+
+    /// Where a line of `kind` and `fields` would go, counted as `byte_hi`; null when it does not
+    /// fit.
+    fn placeOf(self: *const Numbered, kind: []const u8, fields: []const u8, class: Class) ?u64 {
+        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > line_max or self.len == self.entries.len) return null;
+        const len = 1 + kind.len + fields.len;
+        const cap: u64 = self.bytes.len;
+        switch (class) {
+            .ordinary => if (self.ordinary_len >= self.entries.len - self.entries.len / 4 or self.ordinary_bytes + len > cap - cap / 4) return null,
+            .kept => {},
+        }
+        const pos = self.byte_hi % cap;
+        const pad: u64 = if (pos + len > cap) cap - pos else 0;
+        const used = self.byte_hi + pad + len - self.byte_lo;
+        if (used > cap) return null;
+        // The bytes a wrap leaves unused count as taken: an ordinary line leaves the kept quarter
+        // free whatever padding it costs.
+        switch (class) {
+            .ordinary => if (cap - used < cap / 4) return null,
+            .kept => {},
+        }
+        return self.byte_hi + pad;
     }
 
     /// `k` numbers taken by lines the source could not give: the recorder writes them as a gap.
@@ -441,6 +452,8 @@ pub const Options = struct {
     retry_ms: u32 = 500,
     /// How long a stop waits for the recorder to take the last lines and end each count.
     end_wait_ms: u32 = 3_000,
+    /// The disk tap is told where the disk is (`Link.diskAt`), and its count says so.
+    disk_moments: bool = false,
 };
 
 /// Callback invoked when the boundary recorded a connection fact (`host_reached`), so the helper
@@ -486,6 +499,13 @@ pub const Link = struct {
     conns_at: usize = 0,
     /// Those that found no memory to wait in: the matcher never hears them.
     conns_lost: u64 = 0,
+    /// The newest checkpoint the disk's changes now come after, 0 for none; null until told.
+    disk_at: ?u64 = null,
+    /// Whether the disk tap's lines hold the mark of `disk_at`: `late` when it found no room, so
+    /// that lines after the moment may have been dropped before it.
+    disk_mark: enum { kept, owed, late } = .kept,
+    /// Nothing reads the disk's changes: said after each mark, so in the span of each checkpoint.
+    disk_unread: bool = false,
     // For the helper's own counters and the tests.
     connects: u64 = 0,
     replies: u64 = 0,
@@ -653,6 +673,69 @@ pub const Link = struct {
         return true;
     }
 
+    /// The disk's changes from now on come after checkpoint `since`, the newest the store holds.
+    /// Told with each change, under the store's lock, which a moment takes too, and at each
+    /// moment: whichever comes first puts the mark in, before every line of a change after it.
+    pub fn diskAt(l: *Link, since: u64) void {
+        {
+            l.mutex.lock();
+            defer l.mutex.unlock();
+            if (l.disk_at) |at| if (since <= at) return;
+            l.disk_at = since;
+            l.disk_mark = .owed;
+            l.markDisk();
+        }
+        l.notify();
+    }
+
+    /// Puts the mark of `disk_at` among the disk tap's lines, once there is room: under the lock.
+    /// A mark with no room takes no number, for no fact is missing by it.
+    fn markDisk(l: *Link) void {
+        const late = switch (l.disk_mark) {
+            .kept => return,
+            .owed => false,
+            .late => true,
+        };
+        const since = l.disk_at orelse return;
+        var buf: [96]u8 = undefined;
+        const fields = std.fmt.bufPrint(&buf, "{{\"control\":\"" ++ moment_control ++ "\",\"since\":{d}{s}}}", .{ since, if (late) ",\"late\":true" else "" }) catch |err| switch (err) {
+            // A number of 64 bits fits: with none that did, the mark would stay owed.
+            error.NoSpaceLeft => return,
+        };
+        const s = &l.streams[indexOf(.disk_tap)];
+        if (s.placeOf("control", fields, .kept) == null) {
+            l.disk_mark = .late;
+            return;
+        }
+        s.putAs("control", fields, .kept);
+        l.disk_mark = .kept;
+        if (l.disk_unread) l.ownGap(@tagName(observer.GapReason.journal));
+    }
+
+    /// No observer reads this disk, which the disk tap said once: from now on a gap says it again
+    /// after each mark.
+    pub fn diskUnread(l: *Link) void {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        l.disk_unread = true;
+    }
+
+    /// A gap of the disk tap's that the helper found itself: under the lock.
+    fn ownGap(l: *Link, comptime reason: []const u8) void {
+        const fields = "{\"reason\":\"" ++ reason ++ "\",\"block\":0,\"commit\":0,\"ino\":0}";
+        @memcpy(l.fields_buf[0..fields.len], fields);
+        l.streams[indexOf(.disk_tap)].putAs("disk_gap", l.withSince(l.fields_buf[0..fields.len]) orelse fields, .kept);
+    }
+
+    /// `fields`, an object at the start of `fields_buf`, with the checkpoint its change came after.
+    fn withSince(l: *Link, fields: []const u8) ?[]const u8 {
+        const since = l.disk_at orelse return fields;
+        const more = std.fmt.bufPrint(l.fields_buf[fields.len - 1 ..], ",\"since\":{d}}}", .{since}) catch |err| switch (err) {
+            error.NoSpaceLeft => return null,
+        };
+        return l.fields_buf[0 .. fields.len - 1 + more.len];
+    }
+
     /// What the record calls the disk tap's line at `place` now (`Numbered.lineAt`).
     pub fn diskLine(l: *Link, place: u64) ?Numbered.Line {
         l.mutex.lock();
@@ -668,6 +751,8 @@ pub const Link = struct {
             l.mutex.lock();
             defer l.mutex.unlock();
             const s = &l.streams[indexOf(.disk_tap)];
+            // The mark first: it takes a place of its own.
+            l.markDisk();
             const n = s.nextPlace();
             switch (ev) {
                 .fact => |f| {
@@ -675,7 +760,10 @@ pub const Link = struct {
                         s.skip(1);
                         break :blk n;
                     };
-                    s.put("file_change", fields);
+                    s.put("file_change", l.withSince(fields) orelse {
+                        s.skip(1);
+                        break :blk n;
+                    });
                 },
                 .gap => |g| switch (g.reason) {
                     // Numbers taken with no line: the recorder writes a gap of as many.
@@ -685,7 +773,10 @@ pub const Link = struct {
                             s.skip(1);
                             break :blk n;
                         };
-                        s.putAs("disk_gap", fields, .kept);
+                        s.putAs("disk_gap", l.withSince(fields) orelse {
+                            s.skip(1);
+                            break :blk n;
+                        }, .kept);
                     },
                 },
                 // A commit applied changes no line of its own.
@@ -703,8 +794,8 @@ pub const Link = struct {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
-            const s = &l.streams[indexOf(.disk_tap)];
-            s.putAs("disk_gap", "{\"reason\":\"paused_by_fault\",\"block\":0,\"commit\":0,\"ino\":0}", .kept);
+            l.markDisk();
+            l.ownGap("paused_by_fault");
         }
         l.notify();
     }
@@ -867,8 +958,20 @@ pub const Link = struct {
         }
     }
 
+    fn versionOf(l: *const Link, which: Stream) u32 {
+        return switch (which) {
+            .disk_tap => if (l.opts.disk_moments) disk_moments_version else source_version,
+            .boundary, .kernel_ring, .program_account => source_version,
+        };
+    }
+
     fn fill(l: *Link, s: *Numbered, which: Stream, t: u64, ending: bool) void {
         if (s.ended) return;
+        switch (which) {
+            // A mark that found no room goes in once the recorder took lines.
+            .disk_tap => l.markDisk(),
+            .boundary, .kernel_ring, .program_account => {},
+        }
         // A source that never had a count and has no line has nothing to end.
         if (ending and s.count == null and s.next_n == 1) return;
         if (s.hello_owed) {
@@ -876,7 +979,7 @@ pub const Link = struct {
             l.out.envelope(l.computer, which, 21);
             l.out.int(u8, 1);
             l.out.int(u64, l.process);
-            l.out.int(u32, source_version);
+            l.out.int(u32, l.versionOf(which));
             l.out.int(u64, s.count orelse 0);
             s.hello_owed = false;
             s.last_frame_ns = t;
@@ -2094,6 +2197,39 @@ test "a file fact names its path, or its inode, and a gap its reason" {
     try testing.expectEqualStrings("{\"op\":\"write\",\"path\":\"<inode 40>\",\"ino\":40,\"gen\":2,\"commit\":9,\"size\":512,\"mode\":33188,\"metadata\":false,\"checksum_unchecked\":true}", fields);
     const g = diskGap(&out, .{ .reason = .journal }) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("{\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0}", g);
+}
+
+test "the mark of a moment goes in before the first line after it, once; with no room it takes no number, and comes late" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 8, .disk_moments = true });
+    defer link.destroy();
+    const s = &link.streams[indexOf(.disk_tap)];
+    const fact: observer.Event = .{ .fact = .{ .commit = 9, .fact = .{ .op = .write, .file = .{ .dev = 1, .ino = 40, .gen = 2 }, .size = 1 }, .checksum_unchecked = false } };
+    // Told nothing, a line names no checkpoint.
+    _ = link.diskEvent(fact, null);
+    try testing.expect(std.mem.indexOf(u8, s.body(s.at(0)), "since") == null);
+    link.diskAt(3);
+    link.diskAt(3);
+    link.diskAt(2);
+    _ = link.diskEvent(fact, null);
+    try testing.expectEqual(@as(usize, 3), s.len);
+    try testing.expectEqualStrings("\x07control{\"control\":\"checkpoint_moment\",\"since\":3}", s.body(s.at(1)));
+    try testing.expect(std.mem.endsWith(u8, s.body(s.at(2)), ",\"since\":3}"));
+    // The ring is full to its last place: neither the mark nor the lines after it are kept, and
+    // only the lines are numbered.
+    while (s.len < 8) s.putAs("disk_gap", "{}", .kept);
+    const n = s.next_n;
+    link.diskAt(4);
+    _ = link.diskEvent(fact, null);
+    _ = link.diskEvent(fact, null);
+    try testing.expectEqual(n + 2, s.next_n);
+    // Room again: the mark first, late, then the line.
+    s.count = 1;
+    s.answer(.{ .stream = .disk_tap, .what = .{ .ack = .{ .count = 1, .last = 6 } } }, link.process);
+    // The place a fact is told is its own line's, not the mark's.
+    const place = link.diskEvent(fact, null);
+    try testing.expectEqual(s.at(s.len - 1).n, link.diskLine(place).?.n);
+    try testing.expectEqualStrings("\x07control{\"control\":\"checkpoint_moment\",\"since\":4,\"late\":true}", s.body(s.at(s.len - 2)));
+    try testing.expect(std.mem.endsWith(u8, s.body(s.at(s.len - 1)), ",\"since\":4}"));
 }
 
 test "an opinion is one line naming the matcher, the fact and what it decided" {

@@ -425,6 +425,7 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .panels_show => panelsShow(s, p),
         .computers_setup => computersSetup(s, p),
         .computers_import => computersImport(s, p),
+        .checkpoints_diff => checkpointsDiff(s, p),
         .ports_list => portsList(s, p),
         .ports_open => portsOpen(s, p),
         .ports_grant => portsGrant(s, p),
@@ -455,7 +456,6 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .checkpoints_list,
         .checkpoints_restore,
         .checkpoints_fork,
-        .checkpoints_diff,
         .links_list_pending,
         .links_approve,
         .links_deny,
@@ -887,6 +887,52 @@ fn listPages(s: *Session, comptime action: Action, first: *const PayloadOf(actio
         }
     }
     if (!s.json) try t.print(s.world.out, table.specOf(action).empty);
+    return null;
+}
+
+/// `checkpoints diff`: what the record is missing of the files that differ, then the files. As
+/// JSON, a line for each; as text, the gaps under the files, where a long list ends.
+fn checkpointsDiff(s: *Session, p: *const Parsed) RunError!?Failure {
+    var asked: api.Diff = undefined;
+    payloadOf(.checkpoints_diff, p, &asked) catch |err| switch (err) {
+        error.TooLong => return notTaken(.checkpoints_diff, .invalid_input),
+    };
+    const reads = try s.reads();
+    const out = s.world.out;
+    const gaps = try s.world.gpa.create(api.Receipt);
+    defer s.world.gpa.destroy(gaps);
+    switch (try client_mod.diffGaps(reads, &asked)) {
+        .ok => |found| if (found) |g| {
+            gaps.* = g.*;
+        } else {
+            gaps.facts.len = 0;
+            gaps.omitted_facts = 0;
+        },
+        .refused => |code| return .{ .refused = code },
+    }
+    if (s.json) {
+        for (gaps.facts.constSlice()) |*f| try jsonl.line(out, api.Fact, f);
+        if (gaps.omitted_facts > 0) {
+            var more: api.Fact = .{ .kind = .gap, .text = .{} };
+            var w: Writer = .fixed(&more.text.bytes);
+            try w.print("{{\"omitted_gaps\":{d}}}", .{gaps.omitted_facts});
+            more.text.len = @intCast(w.buffered().len);
+            try jsonl.line(out, api.Fact, &more);
+        }
+    }
+    var pages = client_mod.Pages(.checkpoints_diff).init(reads, asked);
+    defer pages.deinit();
+    var t: text.Table(api.DiffRow) = .init(s.world.gpa);
+    defer t.deinit();
+    while (try pages.next()) |got| switch (got) {
+        .ok => |page| for (page.rows.constSlice()) |*row| {
+            if (s.json) try jsonl.line(out, api.DiffRow, row) else try t.add(row);
+        },
+        .refused => |code| return .{ .refused = code },
+    };
+    if (s.json) return null;
+    try t.print(out, if (gaps.facts.len > 0) "No file differs among those the record holds." else table.specOf(.checkpoints_diff).empty);
+    try text.writeDiffGaps(out, gaps, s.world.width);
     return null;
 }
 
@@ -2595,6 +2641,8 @@ test "every read the command prints whole is answered by the reply named as its 
                 // ports, whose three lists the command prints one after the other.
                 .extensions_list => {},
                 .ports_list => try testing.expect(client_mod.PageOf(replyOf(action)) == api.PortList),
+                // A diff, whose gaps the command reads apart from its rows.
+                .checkpoints_diff => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == @FieldType(table.DiffLine, "row")),
                 // The computers, whose rows the command prints each with its host.
                 .computers_list => try testing.expect(client_mod.PageOf(replyOf(action)) == api.ComputerList),
                 inline else => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),

@@ -1134,13 +1134,13 @@ enum WorkspaceScoping {
     static func span(store: RavineStore, computer: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
         let state = store.recordsByComputer[computer]
         let window = window(store: store, computer: computer, scope: scope)
-        let own = slice(state?.value, window: window)
+        let own = withoutMarks(slice(state?.value, window: window))
         let receiptLines: [RecordLine]
         if window.isLive {
             receiptLines = own
         } else {
             let above = window.ancestors.flatMap { segment in
-                sliceSegment(store.recordsByComputer[segment.computer]?.value, segment: segment)
+                withoutMarks(sliceSegment(store.recordsByComputer[segment.computer]?.value, segment: segment))
             }
             receiptLines = above.isEmpty ? own : (above + own)
         }
@@ -1242,6 +1242,11 @@ enum WorkspaceScoping {
     /// What the engine's refusal of a receipt means.
     static func receiptErrorText(_ error: RavineError) -> String {
         error.userMessage
+    }
+
+    /// `lines` without the marks Ravine writes to itself (`RecordLine.isMomentMark`).
+    static func withoutMarks(_ lines: [RecordLine]) -> [RecordLine] {
+        lines.contains(where: \.isMomentMark) ? lines.filter { !$0.isMomentMark } : lines
     }
 
     /// The lines of `log` in `window`, oldest first. Lines are held in `seq` order, so bounds by `seq` are searched for; the clock can go back between two lines, so bounds by time are checked line by line.
