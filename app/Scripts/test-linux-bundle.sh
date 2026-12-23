@@ -319,4 +319,26 @@ if ZIG="$fakes/zig" "$stage" --bins-only --out "$tmp/mine" >"$tmp/mine.log" 2>&1
   exit 1
 fi
 
+# 9. bundle-app.sh release refuses a libkrun that vm/stage.sh --local-libkrun staged, and takes the
+# pinned one: it then stops at the missing Linux server bundle.
+for source in local pinned; do
+  printf '{\n  "libkrun_source": "%s"\n}\n' "$source" >"$fake_vm/MANIFEST.json"
+  if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+     RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+     RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+     RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
+     "$bundle" release >/dev/null 2>"$tmp/err-$source"; then
+    echo "test-linux-bundle.sh: bundle-app.sh release succeeded with a $source libkrun and no Linux bundle" >&2
+    exit 1
+  fi
+done
+if ! grep -Fq 'is a local libkrun build' "$tmp/err-local"; then
+  echo "test-linux-bundle.sh: bundle-app.sh release did not refuse a local libkrun" >&2
+  exit 1
+fi
+if ! grep -Fq 'missing Linux x86_64 server bundle' "$tmp/err-pinned"; then
+  echo "test-linux-bundle.sh: bundle-app.sh release refused a pinned libkrun" >&2
+  exit 1
+fi
+
 echo "test-linux-bundle.sh: all checks passed"

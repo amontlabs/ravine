@@ -10,6 +10,11 @@
 //! below, called `SimSys.crash`, then wrote `SimSys.files`. They are frozen: no build but that one
 //! can write them again.
 //!
+//! Those of `fixtures/log-4a713b6c1/` and `fixtures/log-b624ef145/` were left the same way by the
+//! engines of those commits. The first writes every slot in format 8, where a fork of an open computer
+//! is limited. The second makes such a fork open, and writes a slot in format 7, or in format 8 when it
+//! says that a computer is paused for its disk.
+//!
 //! A file: `RVNDIR1\n`, then for each file its path (a length, then the bytes), its size, and each
 //! run of bytes that is not all zeros: its offset, its length and its bytes, up to a length of 0.
 //! Every number is 4 bytes, little-endian.
@@ -46,7 +51,11 @@ const Case = struct {
 };
 
 fn case(comptime name: []const u8, last_input: u64, last_event: u64, next_operation: u64, next_effect: u64, rules: usize) Case {
-    return .{ .bytes = @embedFile("fixtures/log-preview-1/" ++ name ++ ".bin"), .last_input = last_input, .last_event = last_event, .next_operation = next_operation, .next_effect = next_effect, .rules = rules };
+    return of("log-preview-1", name, last_input, last_event, next_operation, next_effect, rules);
+}
+
+fn of(comptime build: []const u8, comptime name: []const u8, last_input: u64, last_event: u64, next_operation: u64, next_effect: u64, rules: usize) Case {
+    return .{ .bytes = @embedFile("fixtures/" ++ build ++ "/" ++ name ++ ".bin"), .last_input = last_input, .last_event = last_event, .next_operation = next_operation, .next_effect = next_effect, .rules = rules };
 }
 
 const Reader = struct {
@@ -90,19 +99,14 @@ fn inTodaysFormat(written: []const u8) ![]u8 {
     return gpa.dupe(u8, try core.codec.encodeState(st, saved.save, buf));
 }
 
-/// Starts this engine on the directory of `c`, and holds it to what the older one held.
-fn replays(c: Case) !void {
+/// Lays the directory of `c` on `sim`, and gives the state its engine held, in today's format.
+fn lay(sim: *SimSys, c: Case) ![]u8 {
     const magic = "RVNDIR1\n";
     try testing.expectEqualStrings(magic, c.bytes[0..magic.len]);
     var r: Reader = .{ .bytes = c.bytes, .at = magic.len };
     const written = (try r.file()).?;
     defer gpa.free(written.bytes);
     try testing.expectEqualStrings("held", written.path);
-    const held = try inTodaysFormat(written.bytes);
-    defer gpa.free(held);
-
-    var sim: SimSys = .init(gpa, .{});
-    defer sim.deinit();
     while (try r.file()) |f| {
         defer gpa.free(f.bytes);
         var end: usize = 1;
@@ -111,6 +115,15 @@ fn replays(c: Case) !void {
         }
         sim.writeDurable(f.path, f.bytes);
     }
+    return inTodaysFormat(written.bytes);
+}
+
+/// Starts this engine on the directory of `c`, and holds it to what the older one held.
+fn replays(c: Case) !void {
+    var sim: SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const held = try lay(&sim, c);
+    defer gpa.free(held);
     const ops = sim.ops();
     const buf = try gpa.alloc(u8, core.codec.state_size_max);
     defer gpa.free(buf);
@@ -181,6 +194,51 @@ test "logs of preview.1 with a close asked again after its port finished replay 
     try replays(case("close-failed", 17, 28, 7, 8, 0));
 }
 
+// An open computer with a rule that denies a host is forked. The fork is opened, or limited where it was
+// made open; a host is being allowed when it is closed. In the other, the fork is narrowed while a host is
+// being allowed: closed, or limited where it was made open.
+test "logs with a fork of an open computer replay to the state each build held, the fork in the mode it made it in" {
+    try replays(of("log-4a713b6c1", "fork", 13, 27, 8, 8, 1));
+    try replays(of("log-4a713b6c1", "fork-narrowed", 13, 26, 7, 7, 1));
+    try replays(of("log-b624ef145", "fork", 13, 27, 8, 8, 1));
+    try replays(of("log-b624ef145", "fork-narrowed", 13, 26, 7, 7, 1));
+}
+
+// The clock asks a bind again whose port finished, its answer ends it, and a limited computer is forked.
+test "a log of format 8 with a bind asked again after its port finished replays to the state that build held" {
+    if (!limits_as_shipped) return;
+    try replays(of("log-4a713b6c1", "bind-again", 15, 26, 7, 8, 1));
+}
+
+// A computer is paused for a full disk and another is set up. In the first, a fork was made before and
+// nothing is saved since; in the second, the engine saved while the computer was paused.
+test "logs with a computer paused for its disk in format 8 replay to the state that build held" {
+    try replays(of("log-b624ef145", "paused", 14, 27, 7, 7, 1));
+    try replays(of("log-b624ef145", "paused-saved", 12, 23, 6, 6, 1));
+}
+
+test "the build before opens a directory with a pause in format 8 once the computer goes on" {
+    for ([_]Case{ of("log-b624ef145", "paused", 14, 27, 7, 7, 1), of("log-b624ef145", "paused-saved", 12, 23, 6, 6, 1) }) |left| {
+        var sim: SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        gpa.free(try lay(&sim, left));
+        try testing.expect(!try buildBeforeOpens(&sim));
+        const ops = sim.ops();
+        const rt = try gpa.create(Runtime);
+        defer gpa.destroy(rt);
+        const c = try gpa.create(Caller);
+        defer gpa.destroy(c);
+        c.* = .{ .rt = rt };
+        try rt.open(gpa, &ops, .{ .data = "/data" });
+        defer rt.close(.crash);
+        try testing.expect(!try buildBeforeOpens(&sim));
+        try c.send(.register, "");
+        try c.call(.{ .computers = .{ .@"resume" = .{ .computer = rt.state().computers.items[0].id } } });
+        try testing.expectEqual(api.ComputerState.running, rt.state().computers.items[0].state);
+        try testing.expect(try buildBeforeOpens(&sim));
+    }
+}
+
 /// A caller of this engine's runtime on the simulated machine, whose driver does all it is asked.
 const Caller = struct {
     rt: *Runtime,
@@ -221,8 +279,8 @@ const Caller = struct {
 };
 
 /// Whether the build before this one, which reads states of format 11 and 12 and slots of format 6
-/// and 7, opens the directory: it refuses one where either saved file or any slot whose checksum
-/// holds is of another, whichever save the slot is of.
+/// to 8, opens the directory: it refuses one where either saved file or any slot whose checksum
+/// holds is of another, or holds what that build does not know, whichever save the slot is of.
 fn buildBeforeOpens(sim: *SimSys) !bool {
     for ([_][]const u8{ "/data/engine/state.a", "/data/engine/state.b" }) |path| {
         const format = std.mem.readInt(u16, (sim.contents(path) orelse continue)[8..10], .little);
@@ -231,11 +289,20 @@ fn buildBeforeOpens(sim: *SimSys) !bool {
     const log = sim.contents("/data/engine/log").?;
     var at: usize = 0;
     while (at < log.len) : (at += core.limits.log_slot_size) {
-        const slot = core.codec.decodeSlotHeader(log[at..@min(log.len, at + core.limits.log_slot_size)]) catch |err| switch (err) {
+        var body: core.input.Body = undefined;
+        const slot = core.codec.decodeSlot(log[at..@min(log.len, at + core.limits.log_slot_size)], &body) catch |err| switch (err) {
             error.Torn => continue,
             error.LogDamaged, error.VersionUnsupported => return err,
         };
-        if (slot.format_version != 6 and slot.format_version != 7) return false;
+        if (slot.format_version < 6 or slot.format_version > 8) return false;
+        switch (body) {
+            .observation => |*seen| if (seen.* == .computer_paused) return false,
+            .driver => |*said| switch (said.outcome) {
+                .failed => |why| if (why == .cannot_save or why == .checkpoints_full) return false,
+                .ok, .gave_up => {},
+            },
+            .register, .request, .clock, .extension_part => {},
+        }
     }
     return true;
 }

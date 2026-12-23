@@ -1476,6 +1476,16 @@ private struct SpineSshDetailsPopover: View {
     }
 }
 
+/// What the network of a fork starts with, given the mode of the computer it is made from. The
+/// engine copies nothing of that computer's network: a fork of a closed computer is closed, and any
+/// other is limited, never open. The design workbench's `forkStartingNetworkNote` says the same.
+func forkStartingNetworkNote(for mode: NetworkMode) -> String {
+    switch mode {
+    case .open, .limited: "The fork starts in limited mode with no hosts, rules, services or secrets."
+    case .closed: "The fork starts in closed mode with no hosts, rules, services or secrets."
+    }
+}
+
 private struct SpineInlineForkPopover: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -1547,6 +1557,11 @@ private struct SpineInlineForkPopover: View {
                 .buttonStyle(.plain)
                 .disabled(trimmed.isEmpty || !sameHistory || !store.connectionState.isLive || busy)
             }
+
+            Text(forkStartingNetworkNote(for: computer.networkMode))
+                .font(.ravine(.small))
+                .foregroundStyle(palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
 
             if let text = sent?.text {
                 Text(text)

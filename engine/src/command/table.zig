@@ -616,7 +616,7 @@ pub const specs = [_]Spec{
     .{
         .action = .checkpoints_fork,
         .kind = "granting",
-        .about = "Makes a new computer, a fork, from a checkpoint of a computer.",
+        .about = "Makes a new computer, a fork, from a checkpoint of a computer. It takes none of its source's hosts, rules, services or secrets. It starts closed when its source is closed, and limited otherwise, so it reaches nothing until you allow a host.",
         .params = &.{ computer, arg("checkpoint", .{ .id = .checkpoint }, "The checkpoint's id."), textArg("name", name_max, .computer_name, "The fork's name: lowercase letters, digits and -, starting with a letter.") },
         .shape = .accepted,
         .refusals = &.{ .unknown_computer, .unknown_checkpoint, .table_full, .disk_too_small },

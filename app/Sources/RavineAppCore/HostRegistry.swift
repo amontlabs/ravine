@@ -379,18 +379,21 @@ public struct HostRegistry: Sendable {
         }
     }
 
-    /// Records that `name` was reached at `nowNs`, and optionally its OS/architecture.
-    /// An unknown host is left alone. Whether the file was written.
+    /// Records that `name`, at `sshTarget`, was reached at `nowNs`, and optionally its
+    /// OS/architecture. An unknown host is left alone, and so is another host that has taken the
+    /// name since: this is called after the host answered, when it may have been replaced. Whether
+    /// the file was written.
     @discardableResult
     public func noteSeen(
         name: String,
+        sshTarget: String,
         nowNs: Int64,
         os: String? = nil,
         arch: String? = nil
     ) throws(HostRegistryError) -> Bool {
         try withFileLock { () throws(HostRegistryError) -> Bool in
             var hosts = try loadToChange()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return false }
+            guard let index = hosts.firstIndex(where: { $0.name == name && $0.sshTarget == sshTarget }) else { return false }
             hosts[index].lastSeenNs = nowNs
             if let os, Self.validMeta(os), hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
             if let arch, Self.validMeta(arch) { hosts[index].arch = arch }
@@ -399,14 +402,15 @@ public struct HostRegistry: Sendable {
         }
     }
 
-    /// Updates `remoteRavinePath` for `name` in `hosts.json` under the registry lock.
-    /// An unknown host is left alone. Whether the file was written.
+    /// Updates `remoteRavinePath` for `name`, at `sshTarget`, in `hosts.json` under the registry
+    /// lock. An unknown host, or another that has taken the name since, is left alone. Whether the
+    /// file was written.
     @discardableResult
-    public func updateRemoteRavinePath(name: String, path: String) throws(HostRegistryError) -> Bool {
+    public func updateRemoteRavinePath(name: String, sshTarget: String, path: String) throws(HostRegistryError) -> Bool {
         guard SSHEndpoint.validRemoteDataDir(path) else { throw .invalidRemoteDataDir(path) }
         return try withFileLock { () throws(HostRegistryError) -> Bool in
             var hosts = try loadToChange()
-            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return false }
+            guard let index = hosts.firstIndex(where: { $0.name == name && $0.sshTarget == sshTarget }) else { return false }
             hosts[index].remoteRavinePath = path
             try save(hosts)
             return true

@@ -1,6 +1,6 @@
 //! The write hook over the delta store and the journal's observer, called as libkrun's disk
 //! worker calls it: `before` each change, then `written` with the bytes of a captured write once
-//! they landed, which the test lands itself where libkrun would, then `done` (patch 0024).
+//! they landed, which the test lands itself where libkrun would, then `done`.
 
 const std = @import("std");
 const daemon = @import("helper_daemon");

@@ -1271,10 +1271,12 @@ final class FakeEngine: @unchecked Sendable {
         guard source.parentCheckpoint == cp || checkpoints[c]?.contains(where: { $0.id == cp }) ?? false
         else { throw .failed(.unknownCheckpoint, message: "") }
         let f = id()
+        // Closed when its source is, and limited otherwise: a fork is never open.
+        let mode: NetworkMode = source.networkMode == .closed ? .closed : .limited
         state.computers.append(.init(
-            id: f, name: name, state: .settingUp, networkMode: source.networkMode, parentComputer: c, parentCheckpoint: cp))
+            id: f, name: name, state: .settingUp, networkMode: mode, parentComputer: c, parentCheckpoint: cp))
         let added: (RavineEventKind, [String: Any]) = (.computerAdded, [
-            "computer": f, "name": name, "state": "setting_up", "network_mode": source.networkMode.rawValue,
+            "computer": f, "name": name, "state": "setting_up", "network_mode": mode.rawValue,
             "parent_computer": c, "parent_checkpoint": cp, "op": NSNull(),
         ])
         let op = start(.fork, computer: f, holds: true, first: [added]) { e, outcome in

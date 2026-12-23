@@ -61,9 +61,9 @@ Each of the three changes below would randomize part of it. None of them is buil
 | A kernel patch sets `KASLR_FLAG` in `init_pvh_bootparams()` | The direct map, vmalloc, vmemmap and the CPU entry areas | The kernel image stays at its linked address. Upstream sets the flag only in the decompressor. |
 | libkrun loads `vmlinux` at a random physical address, which its `XEN_ELFNOTE_PHYS32_RELOC` note allows | The kernel image's physical address | A libkrun patch. Every virtual address stays the same. |
 
-This was read in the Linux 6.12.119 source and in libkrun at the commit pinned in
-[`../libkrun/README.md`](../libkrun/README.md), and seen on x86_64 Ubuntu 26.04 with KVM: the
-staged `vmlinux` has `CONFIG_RANDOMIZE_BASE=y`, `CONFIG_RANDOMIZE_MEMORY=y`, the type `EXEC`
+This was read in the Linux 6.12.119 source and in libkrun at upstream commit `715c1c98` (`main`,
+23 November 2026), before Ravine moved to libkrun v2.0.0, and seen on x86_64 Ubuntu 26.04 with KVM:
+the staged `vmlinux` has `CONFIG_RANDOMIZE_BASE=y`, `CONFIG_RANDOMIZE_MEMORY=y`, the type `EXEC`
 and no relocation section, and a boot of it under libkrun printed `Kernel Offset: disabled`.
 The three changes in the table were not built or tried.
 

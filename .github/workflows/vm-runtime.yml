@@ -6,7 +6,13 @@ name: VM Runtime
 # each with its kernel config and THIRD_PARTY_NOTICES.txt, plus the GPL-2.0-only corresponding
 # source archive for Linux 6.12.119, all attached to one release.
 #
-# Tag format: vm-runtime-<16-hex-vm-tree-hash>
+# libkrun comes prebuilt from the release of the fork that vm/libkrun/PIN names, checked against the
+# SHA-256 in PIN. While PIN has none, it is built here from the pinned commit.
+#
+# The two kernels are built only when vm/kernel changes. They are kept in a release of their own,
+# which later runs take them from.
+#
+# Tag formats: vm-runtime-<16-hex-vm-tree-hash> and vm-kernel-<16-hex-vm/kernel-hash>
 on:
   push:
     branches: [main]
@@ -20,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: 'Rebuild and overwrite an existing release for this vm/ tree hash; then commit the new lines of vm/release-sums.sha256 this run prints'
+        description: 'Rebuild and overwrite the existing runtime and kernel releases for this vm/ tree; then commit the new lines of vm/release-sums.sha256 this run prints'
         type: boolean
         default: false
 
@@ -33,24 +39,31 @@ concurrency:
 
 jobs:
   meta:
-    name: Compute VM tree hash
+    name: Compute VM tree and kernel hashes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       hash: ${{ steps.hash.outputs.hash }}
       tag: ${{ steps.hash.outputs.tag }}
       needed: ${{ steps.check.outputs.needed }}
+      kernel_hash: ${{ steps.hash.outputs.kernel_hash }}
+      kernel_tag: ${{ steps.hash.outputs.kernel_tag }}
+      kernel_cached: ${{ steps.kernel.outputs.kernel_cached }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Compute deterministic hash
+      - name: Compute deterministic hashes
         id: hash
         run: |
           hash="$(vm/stage.sh --print-hash)"
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
           echo "tag=vm-runtime-$hash" >> "$GITHUB_OUTPUT"
           echo "VM tree hash: $hash"
+          kernel_hash="$(vm/stage.sh --print-kernel-hash)"
+          echo "kernel_hash=$kernel_hash" >> "$GITHUB_OUTPUT"
+          echo "kernel_tag=vm-kernel-$kernel_hash" >> "$GITHUB_OUTPUT"
+          echo "Kernel hash: $kernel_hash"
       - name: Check whether release already exists
         id: check
         env:
@@ -67,6 +80,28 @@ jobs:
           else
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Check whether the kernels are already built
+        id: kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KERNEL_TAG: ${{ steps.hash.outputs.kernel_tag }}
+          FORCE: ${{ inputs.force_rebuild == true && 'true' || 'false' }}
+        run: |
+          # A release that misses any of its files does not count: the kernels are built again.
+          cached=false
+          if [[ "$FORCE" != "true" ]] &&
+             assets="$(gh release view "$KERNEL_TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')"; then
+            cached=true
+            for f in Image config-arm64 vmlinux config-x86_64 linux-6.12.119.tar.xz kernel-recipe.tar SHA256SUMS; do
+              if ! grep -Fxq "$f" <<< "$assets"; then
+                echo "Release $KERNEL_TAG has no $f."
+                cached=false
+              fi
+            done
+          fi
+          echo "kernel_cached=$cached" >> "$GITHUB_OUTPUT"
+          echo "Kernels of $KERNEL_TAG already built: $cached"
 
   build-macos:
     name: Build libkrun and gvproxy (macOS arm64)
@@ -93,7 +128,20 @@ jobs:
           go_hash=$(go version | shasum -a 256 | awk '{print substr($1, 1, 12)}')
           echo "rustc_hash=$rustc_hash" >> "$GITHUB_OUTPUT"
           echo "go_hash=$go_hash" >> "$GITHUB_OUTPUT"
+      - name: Fetch the prebuilt libkrun.dylib
+        id: libkrun
+        run: |
+          # Exit 2: PIN has no SHA-256 for this library, so the next steps build it. Any other
+          # failure, a wrong SHA-256 included, ends the job.
+          status=0
+          vm/stage.sh --target darwin-arm64 --fetch-libkrun "$RUNNER_TEMP/out/libkrun.dylib" || status=$?
+          case "$status" in
+            0) echo "prebuilt=true" >> "$GITHUB_OUTPUT" ;;
+            2) echo "prebuilt=false" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
       - name: Cache Cargo dependencies and build artifacts
+        if: steps.libkrun.outputs.prebuilt != 'true'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
@@ -101,7 +149,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ~/.cache/ravine/libkrun-target
-          key: vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('vm/libkrun/**') }}
+          key: vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('vm/libkrun/PIN') }}
           restore-keys: |
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-
@@ -116,21 +164,30 @@ jobs:
           restore-keys: |
             vm-runtime-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.go_hash }}-
             vm-runtime-go-${{ runner.os }}-${{ runner.arch }}-
-      - name: Patch, test and build libkrun.dylib
+      - name: Test and build libkrun.dylib from the pinned commit
+        if: steps.libkrun.outputs.prebuilt != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/out" "$HOME/.cache/ravine/libkrun-target"
           export CARGO_TARGET_DIR="$HOME/.cache/ravine/libkrun-target"
           # GitHub-hosted macOS runners are VMs without nested Hypervisor.framework, so run
           # the non-hypervisor crate tests here and build libkrun.dylib directly.
-          vm/libkrun/verify-patches.sh --keep "$RUNNER_TEMP/libkrun"
-          (cd "$RUNNER_TEMP/libkrun" && cargo test -p krun-utils && cargo test -p krun-arch && cargo test -p krun-devices --features blk,net)
+          vm/stage.sh --clone-libkrun "$RUNNER_TEMP/libkrun"
+          cd "$RUNNER_TEMP/libkrun"
+          cargo test --locked -p krun-utils
+          cargo test --locked -p krun-arch
+          cargo test --locked -p krun-devices --features blk,net
           rm -f "$CARGO_TARGET_DIR/release/libkrun.dylib"
-          (cd "$RUNNER_TEMP/libkrun" && cargo build --release -p libkrun --features blk,net,ffi)
+          cargo build --locked --release -p libkrun --features blk,net,ffi
           cp "$CARGO_TARGET_DIR/release/libkrun.dylib" "$RUNNER_TEMP/out/libkrun.dylib"
           chmod 0755 "$RUNNER_TEMP/out/libkrun.dylib"
           install_name_tool -id @executable_path/../Frameworks/libkrun.dylib \
             "$RUNNER_TEMP/out/libkrun.dylib"
           codesign --force --sign - "$RUNNER_TEMP/out/libkrun.dylib"
+      - name: Verify the install name and signature of libkrun.dylib
+        run: |
+          test "$(lipo -archs "$RUNNER_TEMP/out/libkrun.dylib")" = "arm64"
+          test "$(otool -D "$RUNNER_TEMP/out/libkrun.dylib" | tail -n 1)" = "@executable_path/../Frameworks/libkrun.dylib"
+          codesign --verify --strict "$RUNNER_TEMP/out/libkrun.dylib"
       - name: Patch, test and build gvproxy
         run: |
           vm/gvproxy/verify-patches.sh --test --keep "$RUNNER_TEMP/gvproxy"
@@ -149,7 +206,7 @@ jobs:
   build-kernel:
     name: Build arm64 Linux kernel (6.12.119)
     needs: meta
-    if: needs.meta.outputs.needed == 'true'
+    if: needs.meta.outputs.needed == 'true' && needs.meta.outputs.kernel_cached != 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -161,33 +218,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev curl patch xz-utils
-      - name: Build arm64 Linux Image and package GPLv2 corresponding source
-        env:
-          VM_HASH: ${{ needs.meta.outputs.hash }}
+      - name: Build arm64 Linux Image
         run: |
           mkdir -p "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/out"
           vm/kernel/build.sh --arch arm64 "$RUNNER_TEMP/kernel"
-          cp "$RUNNER_TEMP/kernel/Image" "$RUNNER_TEMP/out/Image"
-          cp "$RUNNER_TEMP/kernel/config" "$RUNNER_TEMP/out/config"
-
-          # Bundle complete GPL-2.0-only corresponding source archive alongside the binary release.
-          src_pkg="$RUNNER_TEMP/kernel-source"
-          mkdir -p "$src_pkg/patches"
-          cp "$RUNNER_TEMP/kernel/linux-6.12.119.tar.xz" "$src_pkg/"
-          cp "$RUNNER_TEMP/kernel/config" "$src_pkg/config"
-          cp vm/kernel/ravine-arm64.config vm/kernel/ravine-x86_64.config vm/kernel/build.sh vm/kernel/check-config.sh "$src_pkg/"
-          cp vm/kernel/patches/*.patch "$src_pkg/patches/"
-          cp app/Resources/THIRD_PARTY_NOTICES.txt "$src_pkg/"
-          tar -C "$src_pkg" -cf "$RUNNER_TEMP/out/ravine-linux-kernel-source-$VM_HASH.tar" .
-          (cd "$RUNNER_TEMP/out" && sha256sum "ravine-linux-kernel-source-$VM_HASH.tar" > "ravine-linux-kernel-source-$VM_HASH.tar.sha256")
+          # build.sh checked the archive's SHA-256 before it built from it.
+          cp "$RUNNER_TEMP/kernel/Image" "$RUNNER_TEMP/kernel/config" \
+            "$RUNNER_TEMP/kernel/linux-6.12.119.tar.xz" "$RUNNER_TEMP/out/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vm-runtime-kernel-${{ needs.meta.outputs.hash }}
           path: |
             ${{ runner.temp }}/out/Image
             ${{ runner.temp }}/out/config
-            ${{ runner.temp }}/out/ravine-linux-kernel-source-${{ needs.meta.outputs.hash }}.tar
-            ${{ runner.temp }}/out/ravine-linux-kernel-source-${{ needs.meta.outputs.hash }}.tar.sha256
+            ${{ runner.temp }}/out/linux-6.12.119.tar.xz
           if-no-files-found: error
           retention-days: 7
 
@@ -206,16 +250,18 @@ jobs:
           go-version: '1.26'
           cache: false
       - name: Install kernel build dependencies
+        if: needs.meta.outputs.kernel_cached != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev libelf-dev curl patch xz-utils file
+            build-essential bc bison flex libssl-dev libelf-dev curl patch xz-utils
       - name: Verify host architecture and toolchains
         id: toolchain
         run: |
-          # stage.sh builds the linux-x86_64 runtime only natively: nothing is cross-compiled.
+          # The linux-x86_64 runtime is only built natively: nothing is cross-compiled.
           test "$(uname -s)" = "Linux"
           test "$(uname -m)" = "x86_64"
+          file --version
           rustc --version
           cargo --version
           go version
@@ -223,16 +269,27 @@ jobs:
           go_hash=$(go version | sha256sum | awk '{print substr($1, 1, 12)}')
           echo "rustc_hash=$rustc_hash" >> "$GITHUB_OUTPUT"
           echo "go_hash=$go_hash" >> "$GITHUB_OUTPUT"
-      # stage.sh copies libkrun.so from the ephemeral clone's target/release/, so cache Cargo's
-      # registry and git caches without overriding CARGO_TARGET_DIR.
+      - name: Fetch the prebuilt libkrun.so
+        id: libkrun
+        run: |
+          # Exit 2: PIN has no SHA-256 for this library, so the next steps build it. Any other
+          # failure, a wrong SHA-256 included, ends the job.
+          status=0
+          vm/stage.sh --target linux-x86_64 --fetch-libkrun "$RUNNER_TEMP/staged/libkrun.so" || status=$?
+          case "$status" in
+            0) echo "prebuilt=true" >> "$GITHUB_OUTPUT" ;;
+            2) echo "prebuilt=false" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
       - name: Cache Cargo registry and git dependencies
+        if: steps.libkrun.outputs.prebuilt != 'true'
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('vm/libkrun/**') }}
+          key: vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-${{ hashFiles('vm/libkrun/PIN') }}
           restore-keys: |
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-
@@ -246,10 +303,65 @@ jobs:
           restore-keys: |
             vm-runtime-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.go_hash }}-
             vm-runtime-go-${{ runner.os }}-${{ runner.arch }}-
-      - name: Build and stage libkrun.so, gvproxy and vmlinux from source
+      - name: Test and build libkrun.so from the pinned commit
+        if: steps.libkrun.outputs.prebuilt != 'true'
         run: |
-          vm/stage.sh --target linux-x86_64 --from-source --out "$RUNNER_TEMP/staged"
-          vm/stage.sh --target linux-x86_64 --check --out "$RUNNER_TEMP/staged"
+          mkdir -p "$RUNNER_TEMP/staged"
+          # The x86_64 tests of krun-arch open /dev/kvm, which the runner's user may not by default.
+          if [[ ! -e /dev/kvm ]]; then
+            echo "::error::this runner has no /dev/kvm, which the tests of krun-arch need"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
+          vm/stage.sh --clone-libkrun "$RUNNER_TEMP/libkrun"
+          cd "$RUNNER_TEMP/libkrun"
+          cargo test --locked -p krun-utils
+          cargo test --locked -p krun-arch
+          cargo test --locked -p krun-devices --features blk,net
+          cargo build --locked --release -p libkrun --features blk,net,ffi
+          cp target/release/libkrun.so "$RUNNER_TEMP/staged/libkrun.so"
+      - name: Patch and build static gvproxy
+        run: |
+          vm/gvproxy/verify-patches.sh --keep "$RUNNER_TEMP/gvproxy"
+          # Without cgo the binary is static: it runs whatever C library the machine has.
+          (cd "$RUNNER_TEMP/gvproxy" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$RUNNER_TEMP/staged/gvproxy" ./cmd/gvproxy)
+      - name: Download the x86_64 kernel already built
+        if: needs.meta.outputs.kernel_cached == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KERNEL_TAG: ${{ needs.meta.outputs.kernel_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernel-release"
+          gh release download "$KERNEL_TAG" --dir "$RUNNER_TEMP/kernel-release" \
+            --pattern vmlinux --pattern config-x86_64 --pattern SHA256SUMS
+          cd "$RUNNER_TEMP/kernel-release"
+          # Each file on its own: sha256sum fails when SHA256SUMS does not list it.
+          for f in vmlinux config-x86_64; do
+            awk -v f="$f" '$2 == f' SHA256SUMS | sha256sum --strict -c -
+          done
+          cp vmlinux "$RUNNER_TEMP/staged/vmlinux"
+          cp config-x86_64 "$RUNNER_TEMP/staged/config"
+      - name: Build x86_64 Linux vmlinux
+        if: needs.meta.outputs.kernel_cached != 'true'
+        run: |
+          vm/kernel/build.sh --arch x86_64 "$RUNNER_TEMP/kernel-out"
+          cp "$RUNNER_TEMP/kernel-out/vmlinux" "$RUNNER_TEMP/kernel-out/config" "$RUNNER_TEMP/staged/"
+          mkdir -p "$RUNNER_TEMP/kernel-upload"
+          cp "$RUNNER_TEMP/kernel-out/vmlinux" "$RUNNER_TEMP/kernel-upload/vmlinux"
+          cp "$RUNNER_TEMP/kernel-out/config" "$RUNNER_TEMP/kernel-upload/config-x86_64"
+      - name: Upload the x86_64 kernel for its release
+        if: needs.meta.outputs.kernel_cached != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-runtime-kernel-x86_64-${{ needs.meta.outputs.hash }}
+          path: |
+            ${{ runner.temp }}/kernel-upload/vmlinux
+            ${{ runner.temp }}/kernel-upload/config-x86_64
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify libkrun.so, gvproxy and vmlinux
+        run: |
           file "$RUNNER_TEMP/staged/libkrun.so" | tee /dev/stderr | grep -q 'ELF 64-bit LSB shared object, x86-64'
           file "$RUNNER_TEMP/staged/gvproxy" | tee /dev/stderr | grep -q 'statically linked'
           file "$RUNNER_TEMP/staged/vmlinux" | tee /dev/stderr | grep -q 'ELF 64-bit LSB executable, x86-64'
@@ -275,7 +387,17 @@ jobs:
   publish:
     name: Package and publish VM runtime release
     needs: [meta, build-macos, build-kernel, build-linux]
-    if: needs.meta.outputs.needed == 'true'
+    # Only main publishes: a manual run on another branch builds and stops there. build-kernel is
+    # skipped when the kernels are already built, and without !cancelled() a skipped job would skip
+    # this one too.
+    if: >-
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      needs.meta.outputs.needed == 'true' &&
+      needs.build-macos.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      ((needs.meta.outputs.kernel_cached == 'true' && needs.build-kernel.result == 'skipped') ||
+       (needs.meta.outputs.kernel_cached != 'true' && needs.build-kernel.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -290,25 +412,102 @@ jobs:
           path: ${{ runner.temp }}/staged
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: vm-runtime-kernel-${{ needs.meta.outputs.hash }}
-          path: ${{ runner.temp }}/staged
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
           name: vm-runtime-linux-x86_64-${{ needs.meta.outputs.hash }}
           path: ${{ runner.temp }}/linux-release
+      - name: Download the arm64 kernel built by this run
+        if: needs.meta.outputs.kernel_cached != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-runtime-kernel-${{ needs.meta.outputs.hash }}
+          path: ${{ runner.temp }}/kernel
+      - name: Download the x86_64 kernel built by this run
+        if: needs.meta.outputs.kernel_cached != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-runtime-kernel-x86_64-${{ needs.meta.outputs.hash }}
+          path: ${{ runner.temp }}/kernel
       - name: Verify linux-x86_64 archive checksum
         env:
           VM_HASH: ${{ needs.meta.outputs.hash }}
         run: (cd "$RUNNER_TEMP/linux-release" && sha256sum -c "ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz.sha256")
-      - name: Package versioned VM runtime archive
+      - name: Download the kernels already built
+        if: needs.meta.outputs.kernel_cached == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KERNEL_TAG: ${{ needs.meta.outputs.kernel_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernel"
+          gh release download "$KERNEL_TAG" --dir "$RUNNER_TEMP/kernel" \
+            --pattern Image --pattern config-arm64 --pattern config-x86_64 \
+            --pattern linux-6.12.119.tar.xz --pattern SHA256SUMS
+          cd "$RUNNER_TEMP/kernel"
+          # Each file on its own: sha256sum fails when SHA256SUMS does not list it.
+          for f in Image config-arm64 config-x86_64 linux-6.12.119.tar.xz; do
+            awk -v f="$f" '$2 == f' SHA256SUMS | sha256sum --strict -c -
+          done
+          # SHA256SUMS comes from the same release as the files. The Linux archive is also checked
+          # against the SHA-256 that vm/kernel/build.sh pins.
+          LINUX_SHA256="$(sed -n 's/^checksum=\([0-9a-f]\{64\}\)$/\1/p' "$GITHUB_WORKSPACE/vm/kernel/build.sh")"
+          if [[ ! "$LINUX_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::vm/kernel/build.sh does not pin exactly one SHA-256 for the Linux archive"
+            exit 1
+          fi
+          printf '%s  %s\n' "$LINUX_SHA256" linux-6.12.119.tar.xz | sha256sum --strict -c -
+      - name: Publish the kernels built by this run
+        if: needs.meta.outputs.kernel_cached != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KERNEL_HASH: ${{ needs.meta.outputs.kernel_hash }}
+          KERNEL_TAG: ${{ needs.meta.outputs.kernel_tag }}
+        run: |
+          cd "$RUNNER_TEMP/kernel"
+          mv config config-arm64
+          # With the Linux archive beside it, the recipe is the GPL-2.0-only corresponding source
+          # of the two kernels: patches, configurations and build scripts.
+          tar -C "$GITHUB_WORKSPACE/vm/kernel" -cf kernel-recipe.tar .
+          files=(Image config-arm64 vmlinux config-x86_64 linux-6.12.119.tar.xz kernel-recipe.tar)
+          sha256sum "${files[@]}" > SHA256SUMS
+          if gh release view "$KERNEL_TAG" >/dev/null 2>&1; then
+            # Only a forced rebuild, or a release that misses files, gets here. A release without
+            # SHA256SUMS does not count as built (see meta), so SHA256SUMS goes first and comes back
+            # last: a run cut short in between leaves no release that mixes two builds and passes.
+            gh release delete-asset "$KERNEL_TAG" SHA256SUMS -y || true
+            assets="$(gh release view "$KERNEL_TAG" --json assets --jq '.assets[].name')"
+            if grep -Fxq SHA256SUMS <<< "$assets"; then
+              echo "::error::could not delete SHA256SUMS from $KERNEL_TAG"
+              exit 1
+            fi
+            gh release upload "$KERNEL_TAG" --clobber "${files[@]}"
+            gh release upload "$KERNEL_TAG" --clobber SHA256SUMS
+          else
+            gh release create "$KERNEL_TAG" --latest=false --target "$GITHUB_SHA" \
+              --title "VM Kernel ($KERNEL_HASH)" \
+              --notes "Linux 6.12.119 built from \`vm/kernel\` at hash \`$KERNEL_HASH\`, for arm64 (\`Image\`, \`config-arm64\`) and x86_64 (\`vmlinux\`, \`config-x86_64\`). \`linux-6.12.119.tar.xz\` and \`kernel-recipe.tar\` (Ravine's patches, configurations and build scripts) are the complete GPL-2.0-only corresponding source. VM runtime releases take their kernels from here." \
+              "${files[@]}" SHA256SUMS
+          fi
+      - name: Package GPLv2 corresponding source
         env:
           VM_HASH: ${{ needs.meta.outputs.hash }}
         run: |
+          # The complete GPL-2.0-only corresponding source goes with every binary release, whether
+          # this run built the kernels or not.
+          src_pkg="$RUNNER_TEMP/kernel-source"
+          mkdir -p "$src_pkg" "$RUNNER_TEMP/release"
+          cp -R vm/kernel/. "$src_pkg/"
+          cp "$RUNNER_TEMP/kernel/linux-6.12.119.tar.xz" "$RUNNER_TEMP/kernel/config-arm64" \
+            "$RUNNER_TEMP/kernel/config-x86_64" "$src_pkg/"
+          cp app/Resources/THIRD_PARTY_NOTICES.txt "$src_pkg/"
+          tar -C "$src_pkg" -cf "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar" .
+          (cd "$RUNNER_TEMP/release" && sha256sum "ravine-linux-kernel-source-$VM_HASH.tar" > "ravine-linux-kernel-source-$VM_HASH.tar.sha256")
+      - name: Package versioned VM runtime archive
+        run: |
           # This runner is x86_64 Linux, whose own target is linux-x86_64: name the Mac's.
+          cp "$RUNNER_TEMP/kernel/Image" "$RUNNER_TEMP/staged/Image"
+          cp "$RUNNER_TEMP/kernel/config-arm64" "$RUNNER_TEMP/staged/config"
           chmod 0755 "$RUNNER_TEMP/staged/gvproxy" "$RUNNER_TEMP/staged/libkrun.dylib"
           vm/stage.sh --target darwin-arm64 --package "$RUNNER_TEMP/staged" "$RUNNER_TEMP/release"
-          cp "$RUNNER_TEMP/staged/ravine-linux-kernel-source-$VM_HASH.tar" "$RUNNER_TEMP/release/"
-          cp "$RUNNER_TEMP/staged/ravine-linux-kernel-source-$VM_HASH.tar.sha256" "$RUNNER_TEMP/release/"
           # Smoke-test staging back from the packaged archive before publishing.
           RAVINE_VM_RUNTIME_BASE_URL="file://$RUNNER_TEMP/release" \
           RAVINE_VM_RUNTIME_CACHE="$RUNNER_TEMP/cache" \
@@ -347,7 +546,7 @@ jobs:
               echo "Release $TAG already published."
             fi
           else
-            gh release create "$TAG" \
+            gh release create "$TAG" --target "$GITHUB_SHA" \
               --title "VM Runtime ($VM_HASH)" \
               --notes "Pinned Ravine VM runtime assets for \`vm/\` hash \`$VM_HASH\`: darwin-arm64 (\`libkrun.dylib\`, \`gvproxy\`, arm64 Linux 6.12.119 \`Image\`) and linux-x86_64 (\`libkrun.so\`, static \`gvproxy\`, x86_64 Linux 6.12.119 \`vmlinux\`), each with its kernel \`config\` and \`THIRD_PARTY_NOTICES.txt\`, plus the complete GPL-2.0-only corresponding kernel source archive." \
               "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz" \

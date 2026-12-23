@@ -34,7 +34,7 @@
   font: italic 400 clamp(30px, 3.4vw, 42px)/1.12 var(--serif);
   letter-spacing: -0.022em;
   color: var(--ink);
-  max-width: 24ch;
+  max-width: 28ch;
   text-wrap: balance;
 }
 

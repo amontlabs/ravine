@@ -74,6 +74,7 @@ pub const Law = enum {
     restored_disk_is_the_checkpoint,
     fork_holds_its_source,
     grandchild_holds_its_source,
+    fork_never_reaches_more_than_its_source,
     checkpoints_read_back_as_taken,
     ports_end_once_their_time_passed,
     policy_converges,
@@ -140,6 +141,7 @@ pub const registry: std.EnumArray(Law, Entry) = .init(.{
     .restored_disk_is_the_checkpoint = .{ .kind = .safety, .says = "A restore that ends done leaves its computer at the checkpoint it restored, gone back to it." },
     .fork_holds_its_source = .{ .kind = .safety, .says = "A fork is made only of a source that is not being made, dropped or restored, and whose state is known." },
     .grandchild_holds_its_source = .{ .kind = .safety, .says = "A fork of a fork is made only once that fork is made." },
+    .fork_never_reaches_more_than_its_source = .{ .kind = .safety, .says = "A fork starts in a mode no wider than its source's and never open, for the rules that deny or hold stay with its source, and with no host, no service, no rule and no asking on unlisted hosts: it reaches nothing until you allow it something." },
     .checkpoints_read_back_as_taken = .{ .kind = .safety, .says = "A computer is never at a checkpoint whose creation failed, and a checkpoint is told taken only when its driver made it." },
     .ports_end_once_their_time_passed = .{ .kind = .liveness, .says = "Once a one-shot port's time has passed, within `bounds.expiry_ticks` ticks of the clock it is closing or gone." },
     .policy_converges = .{ .kind = .liveness, .says = "Once every driver answers done, within `bounds.drain_answers` answers no policy change is under way and each computer's confirmed policy number is its last one, or the one before its first change that failed." },
@@ -842,6 +844,7 @@ pub const transition_laws = [_]TransitionLaw{
     .{ .law = .restored_disk_is_the_checkpoint, .holds = restoredDiskIsTheCheckpoint },
     .{ .law = .fork_holds_its_source, .holds = forkHoldsItsSource },
     .{ .law = .grandchild_holds_its_source, .holds = grandchildHoldsItsSource },
+    .{ .law = .fork_never_reaches_more_than_its_source, .holds = forkNeverReachesMoreThanItsSource },
     .{ .law = .checkpoints_read_back_as_taken, .holds = checkpointsReadBackAsTaken },
     .{ .law = .parts_are_staged_in_order, .holds = partsAreStagedInOrder },
     .{ .law = .import_only_asked, .holds = importOnlyAsked },
@@ -1855,9 +1858,7 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
                     const parent = now.parent_checkpoint orelse return "a fork has no parent checkpoint";
                     if (parent != a.checkpoint) return "a fork's parent is another checkpoint than the one it was made from";
                     if (checkpointRefused(t.before, a.checkpoint)) return "a fork was made from a checkpoint that failed, is being made or was never made";
-                    const source = rowOf(&t.before.computers, a.computer) orelse return "a fork was made from a computer the state does not hold";
-                    if (now.network_mode != source.network_mode) return "a fork did not take its source's network mode";
-                    if (now.hosts.len != 0) return "a fork starts with allowed hosts";
+                    if (rowOf(&t.before.computers, a.computer) == null) return "a fork was made from a computer the state does not hold";
                 },
                 .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return "a computer was added by a call that makes none",
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => return "a computer was added by a call that makes none",
@@ -2196,8 +2197,18 @@ pub fn endsRunOf(t: *const Transition, computer: ids.ComputerId) bool {
     }
 }
 
+/// Whether the tick ended a waiting bind of `link`.
+fn bindEnded(t: *const Transition, link: ids.LinkId) bool {
+    for (t.before.operations.constSlice()) |*op| switch (op.work) {
+        .bind_callback => |*w| if (w.link.link == link and endedOnTick(t, op.id) != null and rowOf(&t.after.operations, op.id) == null) return true,
+        else => {},
+    };
+    return false;
+}
+
 fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
     var expired: usize = 0;
+    var with_their_bind: usize = 0;
     var it = eventsOf(t);
     while (it.next()) |record| {
         switch (record.event) {
@@ -2256,6 +2267,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                     },
                     .expired => {
                         expired += 1;
+                        if (bindEnded(t, e.link)) with_their_bind += 1;
                         switch (t.input.*) {
                             // Its time has passed.
                             .clock => if (!due(t.after.awake_ns, was)) return "the clock expired a link whose time had not passed",
@@ -2310,7 +2322,9 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                     if (was.computer == now.computer and was.line == now.line and !was.shown and now.shown) shown += 1;
                 }
             }
-            if (expired + shown > limits.link_expiries_per_tick) return "one tick expired more links than its bound";
+            // The binds the tick ends have a bound of their own, and each may take its link with it.
+            const by_binds: usize = @min(with_their_bind, limits.waits_ended_per_tick);
+            if (expired + shown > limits.link_expiries_per_tick + by_binds) return "one tick expired more links than its bound";
             // A reading older than the state's clock is not a tick: it changes nothing.
             if (c.awake_ns >= t.before.awake_ns and expired + shown < limits.link_expiries_per_tick) {
                 for (t.after.links.constSlice()) |*link| {
@@ -2425,6 +2439,15 @@ fn modeRank(mode: api.NetworkMode) u8 {
     };
 }
 
+/// The mode a fork of a computer in `source` mode starts in, for the calls' own law: closed when
+/// its source is, and limited otherwise.
+fn forkedMode(source: api.NetworkMode) api.NetworkMode {
+    return switch (source) {
+        .closed => .closed,
+        .limited, .open => .limited,
+    };
+}
+
 /// Whether an install or an enable under way staged `host` as one of `tag`.
 fn stagesHost(before: *const Before, change: *const core.effects.ExtensionChange, host: *const api.Host, comptime tag: std.meta.Tag(input.ExtensionItem)) bool {
     const staged = stagedBefore(before, change) orelse return false;
@@ -2500,6 +2523,27 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
         },
         else => {},
     };
+    return null;
+}
+
+fn forkNeverReachesMoreThanItsSource(t: *const Transition, its_case: *bool) ?[]const u8 {
+    for (t.after.computers.constSlice()) |*now| {
+        if (rowOf(&t.before.computers, now.id) != null) continue;
+        const parent = now.parent_computer orelse continue;
+        its_case.* = true;
+        const source = rowOf(&t.before.computers, parent) orelse return "a fork was made from a computer the state does not hold";
+        if (modeRank(now.network_mode) > modeRank(source.network_mode)) return "a fork starts in a wider mode than its source's";
+        switch (now.network_mode) {
+            .open => return "a fork starts open, with none of the rules that narrow its source",
+            .limited, .closed => {},
+        }
+        if (now.hosts.len != 0 or now.read_hosts.len != 0) return "a fork starts with a host";
+        if (now.services.len != 0) return "a fork starts with a service";
+        if (now.ask_unlisted) return "a fork starts asking on unlisted hosts";
+        for (t.after.rules.constSlice()) |*r| {
+            if (r.computer == now.id) return "a fork starts with a rule";
+        }
+    }
     return null;
 }
 
@@ -6307,11 +6351,11 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             c.started = .{ .restore = .{ .computer = a.computer, .checkpoint = a.checkpoint, .before = was.state, .save = save, .helper_gen = was.helper_gen } };
             return .{ .op = op };
         },
-        // A fork takes its source's network mode, and nothing else of it.
+        // A fork takes nothing of its source but a closed network: any other one starts limited.
         .checkpoints_fork => |*a| {
             const source = rowOf(&before.computers, a.computer) orelse return null;
             const computer = ids.make(ids.ComputerId, before.next.computer);
-            c.added = .{ .name = a.name, .network_mode = source.network_mode, .parent_computer = a.computer, .parent_checkpoint = a.checkpoint };
+            c.added = .{ .name = a.name, .network_mode = forkedMode(source.network_mode), .parent_computer = a.computer, .parent_checkpoint = a.checkpoint };
             c.started = .{ .fork = .{ .source = a.computer, .checkpoint = a.checkpoint, .fork = computer, .name = a.name } };
             return .{ .computer = .{ .op = op, .computer = computer } };
         },
@@ -7276,6 +7320,8 @@ pub const Planted = enum {
     restored_elsewhere,
     fork_of_a_source_being_restored,
     grandchild_of_a_fork_being_made,
+    fork_of_an_open_computer_starts_open,
+    fork_of_a_closed_computer_starts_limited,
     failed_checkpoint_read_back,
     import_started_unasked,
     import_recorded_twice,
@@ -7343,6 +7389,7 @@ pub fn caughtBy(fault: Planted) Law {
         .restored_elsewhere => .restored_disk_is_the_checkpoint,
         .fork_of_a_source_being_restored => .fork_holds_its_source,
         .grandchild_of_a_fork_being_made => .grandchild_holds_its_source,
+        .fork_of_an_open_computer_starts_open, .fork_of_a_closed_computer_starts_limited => .fork_never_reaches_more_than_its_source,
         .failed_checkpoint_read_back => .checkpoints_read_back_as_taken,
         .part_staged_twice => .parts_are_staged_in_order,
         .fork_takes_its_source_grant => .grant_given_by_name,
@@ -7476,6 +7523,9 @@ pub fn plant(fault: Planted, b: *Bench) void {
         .restored_elsewhere => state.computers.items[0].last_checkpoint = ids.make(ids.CheckpointId, 2),
         .fork_of_a_source_being_restored, .grandchild_of_a_fork_being_made => answerAs(b, .{ .accepted = .{ .computer = .{ .op = ids.make(ids.OperationId, 99), .computer = ids.make(ids.ComputerId, 99) } } }),
         .failed_checkpoint_read_back => state.computers.items[0].last_checkpoint = state.failed_checkpoints.items[state.failed_checkpoints.len - 1],
+        // The fork takes the mode of its source, whose rules it has none of.
+        .fork_of_an_open_computer_starts_open => state.computers.items[1].network_mode = state.computers.items[0].network_mode,
+        .fork_of_a_closed_computer_starts_limited => state.computers.items[1].network_mode = .limited,
         // The fork is made with the grant its source holds.
         .fork_takes_its_source_grant => state.computers.items[1].services = state.computers.items[0].services,
         // The revoke just asked is counted in force, though no helper applied it.
@@ -7611,6 +7661,7 @@ pub fn plantedIn(fault: Planted) Where {
         .restored_elsewhere => .transition,
         .fork_of_a_source_being_restored => .transition,
         .grandchild_of_a_fork_being_made => .transition,
+        .fork_of_an_open_computer_starts_open, .fork_of_a_closed_computer_starts_limited => .transition,
         .failed_checkpoint_read_back => .transition,
         .part_staged_twice => .transition,
         .import_started_unasked, .import_recorded_twice, .stop_taken_while_importing => .transition,
@@ -7888,6 +7939,20 @@ pub fn reachFor(fault: Planted, b: *Bench) Bench.Error!void {
             _ = try b.call(.{ .computers_import = .{ .computer = computer, .spec = testSpec() } });
             _ = try b.call(.{ .computers_stop = .{ .computer = computer } });
         },
+        // A computer opened with a rule that denies a host, or closed, then a fork of it.
+        .fork_of_an_open_computer_starts_open, .fork_of_a_closed_computer_starts_limited => {
+            const computer = try setUp(b, name);
+            const mode: api.NetworkMode = if (fault == .fork_of_an_open_computer_starts_open) .open else .closed;
+            _ = try reachAccepted(try b.call(.{ .network_set_mode = .{ .computer = computer, .mode = mode } }));
+            try b.drive(.ok);
+            _ = try reachAccepted(try b.call(.{ .network_add_rule = .{ .computer = computer, .rule = try reachDeny() } }));
+            try b.drive(.ok);
+            const checkpoint = try reachCheckpoint(b, computer);
+            const fork_name = api.ComputerName.init("fork") catch |err| switch (err) {
+                error.TooLong => return error.InvalidInput,
+            };
+            _ = try reachAccepted(try b.call(.{ .checkpoints_fork = .{ .computer = computer, .checkpoint = checkpoint, .name = fork_name } }));
+        },
         // A service granted to the computer, then a fork of it.
         .fork_takes_its_source_grant => {
             const computer = try setUp(b, name);
@@ -8122,6 +8187,18 @@ fn reachServiceName() Bench.Error!api.ServiceName {
     };
 }
 
+/// A rule that denies a host, for `reachFor`.
+fn reachDeny() Bench.Error!api.Rule {
+    return .{
+        .id = api.RuleId.init("no-pastebin") catch return error.InvalidInput,
+        .action = .deny,
+        .host = api.Host.init("pastebin.com") catch return error.InvalidInput,
+        .method = .{},
+        .path = .{},
+        .reason = .{},
+    };
+}
+
 /// Takes a checkpoint of `computer` and lets its driver make it, for `reachFor`.
 fn reachCheckpoint(b: *Bench, computer: ids.ComputerId) Bench.Error!ids.CheckpointId {
     const made = try reachAccepted(try b.call(.{ .checkpoints_create = .{ .computer = computer, .label = null } }));
@@ -8189,7 +8266,7 @@ test "every fault planted in a transition is caught by its law, and the same tra
         try testing.expect(b.check() != null);
         caught += 1;
     }
-    try testing.expectEqual(@as(usize, 46), caught);
+    try testing.expectEqual(@as(usize, 48), caught);
 }
 
 test "a port of your Mac refused as busy moves the next open to another, and every law holds" {
@@ -8207,6 +8284,40 @@ test "a port of your Mac refused as busy moves the next open to another, and eve
     _ = try b.call(open);
     try testing.expect(b.check() == null);
     try testing.expectEqual(limits.host_port_first + 1, b.state.ports.items[0].host_port);
+}
+
+test "a tick that expires all the links it may also ends a waiting bind, whose link expires with it, and every law holds" {
+    var b = try Bench.init(testing.allocator);
+    defer b.deinit();
+    const count = limits.link_expiries_per_tick + 1;
+    var computer: ids.ComputerId = undefined;
+    for (0..count) |i| {
+        if (i % limits.links_per_computer == 0) {
+            var name_buf: [16]u8 = undefined;
+            const name = try api.ComputerName.init(try std.fmt.bufPrint(&name_buf, "box-{d}", .{i}));
+            _ = try b.call(.{ .computers_setup = .{ .name = name, .network_mode = .limited } });
+            try b.drive(.ok);
+            computer = b.state.computers.items[b.state.computers.len - 1].id;
+            _ = try b.call(.{ .computers_start = .{ .computer = computer } });
+            try b.drive(.ok);
+        }
+        // The last link, past those the tick expires by itself, names a port to bind.
+        var url_buf: [96]u8 = undefined;
+        const url = if (i + 1 < count) try std.fmt.bufPrint(&url_buf, "https://example.com/{d}", .{i}) else "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb";
+        try b.observe(.{ .link_requested = .{ .computer = computer, .helper_gen = 1, .url = try api.Url.init(url) } });
+        try testing.expect(b.check() == null);
+    }
+    const last = b.state.links.items[count - 1].id;
+    _ = try b.call(.{ .links_approve = .{ .link = last } });
+    try b.drive(.{ .failed = .port_busy });
+    try testing.expect(b.check() == null);
+    try testing.expectEqual(@as(u16, 1), b.state.operations.len);
+    try b.tick(limits.link_ttl_ns);
+    try testing.expectEqual(@as(u16, 0), b.state.links.len);
+    if (b.check()) |violation| {
+        std.debug.print("{t}: {s}\n", .{ violation.law, violation.detail });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "every law read from one transition has its own planted fault" {
@@ -8943,6 +9054,7 @@ test "a law is counted only for a transition that is one of its cases" {
             .ask_lines_follow_the_helper => 0,
             .restore_swaps_only_after_its_save, .restored_disk_is_the_checkpoint, .fork_holds_its_source => 0,
             .grandchild_holds_its_source, .checkpoints_read_back_as_taken, .ports_end_once_their_time_passed => 0,
+            .fork_never_reaches_more_than_its_source => 0,
             .policy_converges, .a_fault_free_sign_in_completes, .checkpoint_work_settles => 0,
             .operations_succeed_without_faults, .parts_are_staged_in_order, .grant_given_by_name, .revoke_in_force_once_applied => 0,
             .import_only_asked, .imports_recorded_once, .import_holds_its_computer, .every_import_ends, .a_fault_free_import_is_done => 0,

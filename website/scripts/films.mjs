@@ -214,7 +214,7 @@ function swap(page, from, to) {
 
 // The site's share picture and its alt text, as on the home page.
 const SHARE_IMAGE = 'https://ravine.sh/og.png';
-const SHARE_ALT = 'Ravine: Computers for agents, built on deterministic primitives.';
+const SHARE_ALT = 'Ravine: Isolated computers for agents, built on deterministic primitives.';
 
 /** The head lines every page of the site has, for a film's page: description, canonical address, share tags, theme colour and icons. */
 function filmHead(film) {

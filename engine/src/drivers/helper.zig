@@ -1198,15 +1198,22 @@ pub const HelperDriver = struct {
         };
     }
 
-    /// Hands the engine the result of `row`, whoever carried it out or could not. The engine takes no
-    /// pause of a computer an operation holds: what its helper said meanwhile was let go, and it is
-    /// asked again now, after the result.
+    /// Hands the engine the result of `row`, whoever carried it out or could not, and ends the
+    /// effect. The engine takes no pause of a computer an operation holds: what its helper said
+    /// meanwhile was let go, and it is asked again now, after the result.
     fn answer(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome, summary: ?api.ImportSummary) void {
-        sink.completeWith(row, outcome, summary) catch |err| switch (err) {
-            error.Full => {
-                _ = self.dropped.fetchAdd(1, .monotonic);
-            },
-        };
+        {
+            // The result and the end of the effect are one step: whoever takes the result may
+            // issue the same effect again at once, and `issue` lets go of one still under way.
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            sink.completeWith(row, outcome, summary) catch |err| switch (err) {
+                error.Full => {
+                    _ = self.dropped.fetchAdd(1, .monotonic);
+                },
+            };
+            self.unmarkBusy(row.id);
+        }
         if (heldBy(&row.effect)) |computer| self.lookAt(@backingInt(computer));
     }
 
@@ -1297,7 +1304,8 @@ pub const HelperDriver = struct {
                 job.snap.restart = restartOf(st, row.op);
             },
             .fork_computer => |e| {
-                job.snap.policy = policyOf(st, e.fork) orelse policyOf(st, e.source);
+                // The fork's own, never its source's: with no row its lease stays closed.
+                job.snap.policy = policyOf(st, e.fork);
                 try self.snapNames(job, st);
             },
             .open_port => job.snap.link_url = linkOf(st, row.op),
@@ -1516,7 +1524,8 @@ pub const HelperDriver = struct {
             }
         }
         self.mutex.lock();
-        self.unmarkBusy(job.row.id);
+        // Already done where its result was handed over (`answer`): this is for one with none.
+        if (outcome == null or self.sink == null) self.unmarkBusy(job.row.id);
         if (at) |i| {
             self.serving[i] = null;
             self.lookAgain();

@@ -1939,6 +1939,9 @@ final class Harness {
         await h.store.submitAnswered(.fork(computer: base, checkpoint: cp1, name: "fork"))
         try await h.converge("fork")
         let fork = try #require(h.store.projection?.computers.first { $0.name == "fork" }).id
+        // As the engine makes it: a fork of an open computer is limited.
+        #expect(h.store.projection?.computer(base)?.networkMode == .open)
+        #expect(h.store.projection?.computer(fork)?.networkMode == .limited)
         await h.store.submitAnswered(.drop(computer: base))
         try await h.converge("base dropped")
         #expect(h.store.projection?.computer(base) == nil)
