@@ -846,6 +846,7 @@ pub fn writeManifest(w: *Writer) Error!void {
         "A call returns once the engine has accepted it: an operation it starts ends later, and engine follow shows when.",
         "With --json, a field X_ns that holds a time of the wall clock in nanoseconds since 1970 is followed by a field X, the same time as RFC 3339 text in UTC with nine digits of fraction, or null when X_ns is null. A reader that takes numbers as doubles, as jq and JavaScript do, loses the last digits of X_ns past 2^53: X keeps them. A time on the awake clock has no such field.",
         "engine follow, stopped by a signal, exits 0 when every line it printed is whole, and 4 (cut_line) when a reader that did not read held it in a write: what it printed may then end inside a line, which a program that reads the lines drops.",
+        "Ctrl-C while computers import, or computers setup --import, waits for the copy exits 130: the copy goes on in the engine, and engine follow tells when it ends.",
     });
     try jw.objectField("flags");
     try writeGlobalFlags(&jw);

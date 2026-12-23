@@ -1618,6 +1618,9 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
         try sys.writeFileAtomic(dir, "calls.rvn", "reading calls\nroute ends \"/calls\"\nframing json\nrequest {\n  on string model { }\n}\n");
         _ = try live.one("extensions", "import", &.{maps});
         _ = try live.one("extensions", "remove", &.{"maps"});
+        // What was read of its files is not used yet, which is said where the import is.
+        try expectHolds(try live.text("extensions", "import", &.{maps}), "Its reading maps and the panels in files of their own were checked and are not used yet: only a panel written in the manifest is shown.\n");
+        _ = try live.one("extensions", "remove", &.{"maps"});
     }
 
     {
@@ -3812,11 +3815,11 @@ test "an import no longer waited for says so, with --json as a line of JSON" {
     const stop: std.atomic.Value(bool) = .init(true);
     const text = try runIn(tmp.path(), &.{ "computers", "import", "7", file }, .{ .stop = &stop });
     defer text.deinit();
-    try text.expectCode(0);
+    try text.expectCode(130);
     try expectHolds(text.err, "Stopped waiting. The copy goes on in the engine");
     const json = try runIn(tmp.path(), &.{ "computers", "import", "7", file, "--json" }, .{ .stop = &stop });
     defer json.deinit();
-    try json.expectCode(0);
+    try json.expectCode(130);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const said = try jsonLines(arena_state.allocator(), json.err);

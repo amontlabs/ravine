@@ -178,7 +178,7 @@ fn writeRavineHelp(w: *Writer) Error!void {
         try w.splatByteAll(' ', 13 - name.len);
         try w.print("{s}\n", .{table.groupAbout(g)});
     }
-    try w.writeAll("\nravine proxy <computer> is no group: ssh runs it as the ProxyCommand of the entries Ravine writes\nfor your SSH settings, and it checks each connection before it hands it over. Beside LANG, LC_* and\nGIT_PROTOCOL, it sends no variable of your Mac unless it is given --allow-env <pattern>.\n");
+    try w.writeAll("\nravine proxy <computer> is no group: ssh runs it as the ProxyCommand of the entries Ravine writes\nfor your SSH settings, and it checks each connection before it hands it over. Beside LANG, LC_*,\nGIT_PROTOCOL, COLORTERM and NO_COLOR, it sends no variable of your Mac unless it is given --allow-env <pattern>.\n");
     try w.writeAll(
         \\
         \\ravine server manages remote Ravine servers (alias: ravine host):

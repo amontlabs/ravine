@@ -530,7 +530,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .invalid_port => "A service is on a port from 1024 to 65535: below 1024 only a program with special rights listens, and no computer is given a channel to one.",
         .service_granted => "This computer already has a channel to that port: revoke it first to grant it again, under another label for instance.",
         .unknown_service => "This computer has no channel to that port.",
-        .once_only => "This is answered for this one request alone: allow it once, or deny it. More calls to a service of your Mac take a rule you add; a host with a name such as my_app.example.com can be in no rule.",
+        .once_only => "This is answered for this one request alone: allow it once, or deny it. More calls to a service of your Mac take a rule you add; a host with a name such as _app.example.com can be in no rule.",
         .port_grant_overlaps => "The ports overlap ports already pre-granted on the computer: revoke those first.",
         .unknown_port_grant => "No pre-grant of the computer is exactly these ports: name it as it was granted.",
     };

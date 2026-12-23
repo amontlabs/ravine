@@ -12,7 +12,8 @@
 //! with a named error, by the engine or before it is sent when the engine's validation refuses
 //! its input whatever its state, or a check failed; 2 on wrong arguments or another failure; 3
 //! when no engine answers; 4 when `engine follow`, stopped by a signal, may end inside a line it
-//! was printing. The root of the `command` module, and of the program `ravine`.
+//! was printing; 130 when Ctrl-C ends it before its answer, also while it waits for an import, whose
+//! copy goes on in the engine. The root of the `command` module, and of the program `ravine`.
 //!
 //! An action is carried out by this machine's engine, or by the engine of a host the user
 //! registered (`multi-host-fleet`): `--host <name>`, or a computer written `name.host`, sends it
@@ -52,6 +53,9 @@ const Writer = std.Io.Writer;
 
 pub const World = calls.World;
 
+/// What a command stopped by Ctrl-C before its answer exits with, as a shell has it.
+const interrupted_exit: u8 = 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.INT)));
+
 /// Carries out one command line, without the program's name, and returns its exit code. A
 /// failure is said on the world's standard error: in a sentence, or as one JSON line with
 /// `--json`.
@@ -72,7 +76,7 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
     }
     var failed = executeRaw(world, &req) catch |err| switch (err) {
         error.OutOfMemory => @as(?Failure, .out_of_memory),
-        error.Interrupted => return 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.INT))),
+        error.Interrupted => return interrupted_exit,
         error.Quit => return 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.QUIT))),
     };
     // What was printed goes out, every byte of it, before what went wrong is said.
@@ -299,6 +303,8 @@ pub const FdWriter = struct {
 /// Set by a signal while `engine follow` runs, which then stops.
 var stop: std.atomic.Value(bool) = .init(false);
 var following: std.atomic.Value(bool) = .init(false);
+/// Set beside `following` while an import is waited for.
+var copy_awaited: std.atomic.Value(bool) = .init(false);
 var building_recipe: std.atomic.Value(bool) = .init(false);
 /// Whether standard output may end inside a line: a write of it is held, or what was written
 /// ends inside one.
@@ -313,7 +319,8 @@ const stop_grace_s = 1;
 /// throwing away what was typed: no part of a secret's value is left for the shell. `engine
 /// follow` then finishes the line it was printing and stops at its next look, with 0, and
 /// `onAlarm` ends it after `stop_grace_s` if anything holds it, with 4 when that may cut a line;
-/// a recipe build stops after it has ended its helper. Other commands end at once.
+/// the wait for an import stops the same way, with 130; a recipe build stops after it has ended its
+/// helper. Other commands end at once.
 fn onSignal(sig: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
     if (following.load(.acquire)) {
@@ -333,14 +340,16 @@ fn onSignal(sig: std.posix.SIG) callconv(.c) void {
 /// reader that does not read, ends here. With 0 as a stop does when every line printed is
 /// whole; with `cut_line` (4) when the output may end inside a line, so a program that reads
 /// the lines knows to drop a last one with no newline. A held write may have sent any part of
-/// its bytes, so one under way counts as a cut line.
+/// its bytes, so one under way counts as a cut line. A wait for an import has no answer yet: it
+/// ends with 130, whatever holds it.
 fn onAlarm(_: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
-    std.c._exit(alarmExit(out_line_open.load(.acquire)));
+    std.c._exit(alarmExit(out_line_open.load(.acquire), copy_awaited.load(.acquire)));
 }
 
-/// The exit code of `engine follow` ended by `onAlarm`.
-fn alarmExit(line_open: bool) c_int {
+/// The exit code of `engine follow`, or of the wait for an import, ended by `onAlarm`.
+fn alarmExit(line_open: bool, for_copy: bool) c_int {
+    if (for_copy) return interrupted_exit;
     return @backingInt(if (line_open) table.Exit.cut_line else table.Exit.done);
 }
 
@@ -448,6 +457,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .stop = &stop,
         .building_recipe = &building_recipe,
         .following = &following,
+        .copy_awaited = &copy_awaited,
         .follow_fd = &follow_fd,
         .width = if (sys.terminalColumns(std.c.STDOUT_FILENO)) |cols| @max(cols, text.width_min) else 100,
     };
@@ -455,8 +465,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 }
 
 test "engine follow ended while its output is inside a line exits 4, else 0" {
-    try std.testing.expectEqual(@as(c_int, 4), alarmExit(true));
-    try std.testing.expectEqual(@as(c_int, 0), alarmExit(false));
+    try std.testing.expectEqual(@as(c_int, 4), alarmExit(true, false));
+    try std.testing.expectEqual(@as(c_int, 0), alarmExit(false, false));
+    // The wait for an import that Ctrl-C ended is never taken for a copy that is done.
+    for ([_]bool{ false, true }) |line_open| try std.testing.expectEqual(@as(c_int, 130), alarmExit(line_open, true));
 }
 
 test "FdWriter suppresses new lines on stop only for stdout while following, never stderr" {

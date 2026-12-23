@@ -122,10 +122,22 @@ const LockedRegistry = struct {
 fn act(world: *const World, data: []const u8, registry: *hosts.Registry, args: parse.HostArgs) (Writer.Error || error{OutOfMemory})!u8 {
     return switch (args) {
         .add => |a| add(world, data, registry, a.name, a.ssh_target, a.remote_data, a.remote_ravine),
-        .list => list(world, registry),
+        .list => code: {
+            const code = try list(world, registry);
+            try sayHiddenDomains(world, registry, null);
+            break :code code;
+        },
         .remove => |name| remove(world, data, registry, name),
-        .status => |name| status(world, data, registry, name),
-        .sync_ssh => |name| host_ssh.syncSsh(world, data, registry, name),
+        .status => |name| code: {
+            const code = try status(world, data, registry, name);
+            try sayHiddenDomains(world, registry, name);
+            break :code code;
+        },
+        .sync_ssh => |name| code: {
+            const code = try host_ssh.syncSsh(world, data, registry, name);
+            try sayHiddenDomains(world, registry, name);
+            break :code code;
+        },
         .setup => |s| setupServer(world, data, registry, s.name, s.ssh_target, s.bundle, s.remote_data, s.ssh_path),
         .update => |u| updateServer(world, data, registry, u.name, u.bundle, u.ssh_path),
         .uninstall => |u| switch (u) {
@@ -139,6 +151,60 @@ fn act(world: *const World, data: []const u8, registry: *hosts.Registry, args: p
     };
 }
 
+/// Endings of domains people reach over ssh, which no new server is named. A computer `alice` of
+/// a server `dev` is the entry `alice.dev`, so `ssh alice.dev` would no longer reach the
+/// domain. `local` and `localhost` are no server's name at all (`hosts.validName`).
+const domain_endings = [_][]const u8{
+    "ai", "app", "biz", "cc", "cloud", "co", "com", "dev", "edu", "gg", "gov", "info", "internal", "io", "lan", "me", "net", "org", "sh", "tech", "tv", "xyz",
+};
+
+fn isDomainEnding(name: []const u8) bool {
+    for (domain_endings) |ending| {
+        if (std.mem.eql(u8, name, ending)) return true;
+    }
+    return false;
+}
+
+/// Refuses a new server whose name, or whose address, would have ssh reach one host in place of
+/// another. The exit code, said; null when neither does.
+fn refuseShadowing(world: *const World, data: []const u8, name: []const u8, target: []const u8) error{OutOfMemory}!?u8 {
+    if (isDomainEnding(name)) return failWith(world, "domains end in .{s}, and a server of that name would hide them: ssh alice.{s} would reach its computer alice, not the domain. Give the server another name, such as {s}-box.", .{ name, name, name });
+    const address = if (std.mem.indexOfScalar(u8, target, '@')) |at| target[at + 1 ..] else target;
+    if (try reachesComputerHere(world.gpa, data, address)) return failWith(world, "{s} is the name of a computer of this machine: ssh would reach that computer, not the server. Give the server's full name or its IP address, or another name you give it in your SSH settings.", .{address});
+    return null;
+}
+
+/// Whether `ssh <address>` reaches a computer of this machine: one of the entries the engine keeps
+/// in the data directory has that name. The file is read, not the engine asked, so that a server is
+/// registered while none runs. Entries that do not read name no computer.
+fn reachesComputerHere(gpa: std.mem.Allocator, data: []const u8, address: []const u8) error{OutOfMemory}!bool {
+    var path_buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&path_buf, "{s}/ssh/{s}", .{ std.mem.trimEnd(u8, data, "/"), ssh.include.local_conf_name }) catch |err| switch (err) {
+        error.NameTooLong => return false,
+    };
+    const entries = sys.readFileAlloc(gpa, path, ssh.config.text_max) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge, error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed => return false,
+    };
+    defer gpa.free(entries);
+    var lines = std.mem.splitScalar(u8, entries, '\n');
+    while (lines.next()) |line| {
+        // ssh compares a host with a pattern in any case.
+        if (std.mem.startsWith(u8, line, "Host ") and std.ascii.eqlIgnoreCase(line["Host ".len..], address)) return true;
+    }
+    return false;
+}
+
+/// Says of each server registered under the ending of a domain, or of `only`, what its name hides.
+fn sayHiddenDomains(world: *const World, registry: *const hosts.Registry, only: ?[]const u8) Writer.Error!void {
+    for (registry.hosts.items) |*h| {
+        if (only) |name| if (!std.mem.eql(u8, h.name, name)) continue;
+        if (!isDomainEnding(h.name)) continue;
+        try world.err.print("ravine host: server {s} has the name of a domain ending. It works as before, but ssh <computer>.{s} reaches its computer, never a domain of that name. To change it: ravine server remove {s}, then ravine server add under another name.\n", .{ h.name, h.name, h.name });
+    }
+    try world.err.flush();
+}
+
 fn add(world: *const World, data: []const u8, registry: *hosts.Registry, name: []const u8, target: []const u8, remote_data: ?[]const u8, remote_ravine: ?[]const u8) (Writer.Error || error{OutOfMemory})!u8 {
     if (!hosts.validName(name)) return fail(world, "a host's name is 1 to 32 lowercase letters, digits and -, starting with a letter, and never local or localhost, which name this machine.", .refused);
     if (!hosts.validSshTarget(target)) return fail(world, "the ssh target is what ssh is given to reach the host, host or user@host: letters, digits, ., _ and -. A port or another option of the host goes in your SSH settings, under that name.", .refused);
@@ -148,6 +214,8 @@ fn add(world: *const World, data: []const u8, registry: *hosts.Registry, name: [
     if (remote_ravine) |p| {
         if (!hosts.validRemoteData(p)) return fail(world, "--remote-ravine is the ravine program's path on the host: an absolute path of letters, digits, ., _, - and /.", .refused);
     }
+    // One already registered is said to be so, whatever its name.
+    if (registry.find(name) == null) if (try refuseShadowing(world, data, name, target)) |code| return code;
     const now = sys.tryWallNs() catch |err| switch (err) {
         error.ClockFailed => return fail(world, "the clock could not be read.", .failed),
     };
@@ -358,6 +426,14 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
 /// Says `message` on standard error, and gives the exit code.
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
     return calls.failMsg(world, "ravine host", message, exit);
+}
+
+/// `fail` of a refusal, with what it names written into the message.
+fn failWith(world: *const World, comptime message: []const u8, args: anytype) u8 {
+    var buf: [1024]u8 = undefined;
+    return fail(world, std.fmt.bufPrint(&buf, message, args) catch |err| switch (err) {
+        error.NoSpaceLeft => "the server's name or address is not one it can have.",
+    }, .refused);
 }
 
 fn worldWithSshPath(world: *const World, ssh_path_arg: ?[]const u8, buf: *sys.PathBuf) ?World {
@@ -592,6 +668,8 @@ fn setupServer(
     }
     if (bundle.len == 0) return fail(world, "--bundle must name a directory.", .refused);
     if (registry.find(name) != null) return fail(world, "a server is already registered under this name: ravine server remove takes it out first.", .refused);
+    // Before anything is asked of the server or put on it.
+    if (try refuseShadowing(world, data, name, ssh_target)) |code| return code;
 
     var ssh_buf: sys.PathBuf = undefined;
     const sync_world = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
@@ -899,6 +977,78 @@ fn removeData(dir: [:0]const u8) void {
         sys.unlink(child) catch continue;
     }
     sys.rmdir(dir) catch return;
+}
+
+test "a server is not registered under the ending of a domain, and one that was keeps working, with a word on it" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    for ([_][]const u8{ "dev", "app", "io", "com", "ai", "sh", "internal" }) |name| {
+        const setup: parse.HostArgs = .{ .setup = .{ .name = name, .ssh_target = "me@box", .bundle = "/nowhere", .remote_data = null, .ssh_path = "/nonexistent/ssh" } };
+        for ([_]parse.HostArgs{ .{ .add = .{ .name = name, .ssh_target = "me@box", .remote_data = null } }, setup }) |args| {
+            const ran = try runHost(data, args, null);
+            defer ran.deinit();
+            try testing.expectEqual(@as(u8, 1), ran.code);
+            try testing.expectEqualStrings("", ran.out);
+            var want: [128]u8 = undefined;
+            try testing.expect(std.mem.indexOf(u8, ran.err, try std.fmt.bufPrint(&want, "domains end in .{s}", .{name})) != null);
+        }
+    }
+    for ([_][]const u8{ "devbox", "dev-1", "apps", "studio" }) |name| try testing.expect(!isDomainEnding(name));
+
+    // One registered under such a name before is listed as ever, and its name is spoken of apart.
+    {
+        var reg = try hosts.Registry.load(testing.allocator, data);
+        defer reg.deinit();
+        try reg.add(.{ .name = "dev", .ssh_target = "me@box", .added_at_ns = 1 });
+        try reg.add(.{ .name = "mini", .ssh_target = "mini", .added_at_ns = 2 });
+        try reg.save(testing.allocator, data);
+    }
+    const listed = try runHost(data, .list, null);
+    defer listed.deinit();
+    try testing.expectEqual(@as(u8, 0), listed.code);
+    try testing.expect(std.mem.indexOf(u8, listed.out, "dev ") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, listed.err, "\n"));
+    try testing.expect(std.mem.startsWith(u8, listed.err, "ravine host: server dev has the name of a domain ending"));
+    // Asked of another server, nothing is said of it.
+    const other = try runHost(data, .{ .status = "mini" }, "/nonexistent/ssh");
+    defer other.deinit();
+    try testing.expectEqualStrings("", other.err);
+    const asked = try runHost(data, .{ .status = "dev" }, "/nonexistent/ssh");
+    defer asked.deinit();
+    try testing.expect(std.mem.indexOf(u8, asked.err, "server dev has the name of a domain ending") != null);
+}
+
+test "a server is not registered at the name of a computer of this machine, which ssh would reach in its place" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
+    try sys.mkdirPrivate(ssh_dir);
+    defer removeData(ssh_dir);
+    // The entries as the engine writes them.
+    var text_buf: [8192]u8 = undefined;
+    try ssh.config.writeManaged(testing.allocator, ssh_dir, ssh.include.local_conf_name, &text_buf, .{ .ravine = "/usr/local/bin/ravine" }, &.{
+        .{ .alias = "main", .user = "u", .identity_file = "/k", .known_hosts_file = "/h", .computer = 1 },
+        .{ .alias = "web", .user = "u", .identity_file = "/k", .known_hosts_file = "/h", .computer = 2 },
+    }, null);
+    for ([_][]const u8{ "web", "me@web", "me@WEB" }) |target| {
+        const setup: parse.HostArgs = .{ .setup = .{ .name = "box", .ssh_target = target, .bundle = "/nowhere", .remote_data = null, .ssh_path = "/nonexistent/ssh" } };
+        for ([_]parse.HostArgs{ .{ .add = .{ .name = "box", .ssh_target = target, .remote_data = null } }, setup }) |args| {
+            const ran = try runHost(data, args, null);
+            defer ran.deinit();
+            try testing.expectEqual(@as(u8, 1), ran.code);
+            try testing.expectEqualStrings("", ran.out);
+            try testing.expect(std.mem.indexOf(u8, ran.err, "is the name of a computer of this machine: ssh would reach that computer, not the server.") != null);
+        }
+    }
+    // An address that only holds the name is another host's, and so is the user before the @.
+    for ([_][]const u8{ "web.example.com", "web@box", "website" }, [_][]const u8{ "a", "b", "c" }) |target, name| {
+        const ran = try runHost(data, .{ .add = .{ .name = name, .ssh_target = target, .remote_data = null } }, null);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 0), ran.code);
+    }
 }
 
 test "a host is added once, listed, and removed, and adding one says who reads its secrets" {

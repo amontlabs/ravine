@@ -10,9 +10,10 @@
 //! - `Tunnel` anything but `no`: a network device in the Mac (`-w`);
 //! - `ControlMaster` anything but `no`, or a `ControlPath` other than `none`: a later `ssh -O
 //!   forward` through the shared connection starts no `ravine proxy` and passes no check (S3);
-//! - a `SendEnv` or `SetEnv` of anything beyond `LANG`, `LC_*` and `GIT_PROTOCOL` (git sends it
-//!   so that a server speaks protocol 2), which the policy lists as allowed: values of the Mac
-//!   would be sent to a computer whose `sshd` accepts them (S5);
+//! - a `SendEnv` or `SetEnv` of anything beyond `LANG`, `LC_*`, `GIT_PROTOCOL` (git sends it so
+//!   that a server speaks protocol 2), `COLORTERM` and `NO_COLOR` (how the terminal shows colour),
+//!   and what the policy lists as allowed: values of the Mac would be sent to a computer whose
+//!   `sshd` accepts them (S5);
 //! - the escape command line (`~C`), through which a forward is added in a running session, unless
 //!   it is off or the escape character is none;
 //! - a way to sign in other than the key (a password, a keyboard prompt the computer writes), a
@@ -30,8 +31,8 @@ const std = @import("std");
 
 /// What the user allows beyond the locale, and which computer the connection is for.
 pub const Policy = struct {
-    /// Names or patterns of variables that may be sent besides `LANG`, `LC_*` and git's
-    /// `GIT_PROTOCOL`, as ssh writes them in `SendEnv`. None unless the user said so.
+    /// Names or patterns of variables that may be sent besides those of `isDefaultEnv`, as ssh
+    /// writes them in `SendEnv`. None unless the user said so.
     extra_env: []const []const u8 = &.{},
     /// The computer `ravine proxy` was given: the connection must run the proxy of that computer.
     /// Null for an ssh that only jumped through one, which runs no proxy of Ravine's.
@@ -93,10 +94,14 @@ fn same(a: []const u8, b: []const u8) bool {
 }
 
 /// Whether a `SendEnv` pattern or a `SetEnv` name is one that is always sent: the locale (`LANG`,
-/// `LC_*`, or one `LC_` variable written out), and `GIT_PROTOCOL`, which git (2.26 and later)
-/// sends so that a server speaks protocol version 2. Its value is a version tag.
+/// `LC_*`, or one `LC_` variable written out), `GIT_PROTOCOL`, which git (2.26 and later) sends
+/// so that a server speaks protocol version 2 (its value is a version tag), and `COLORTERM` and
+/// `NO_COLOR`, which say how the terminal shows colour and which Debian and Ubuntu send from the
+/// system's own settings, where the user's cannot take them back.
 pub fn isDefaultEnv(name: []const u8) bool {
-    if (std.mem.eql(u8, name, "LANG") or std.mem.eql(u8, name, "LC_*") or std.mem.eql(u8, name, "GIT_PROTOCOL")) return true;
+    for ([_][]const u8{ "LANG", "LC_*", "GIT_PROTOCOL", "COLORTERM", "NO_COLOR" }) |sent| {
+        if (std.mem.eql(u8, name, sent)) return true;
+    }
     if (!std.mem.startsWith(u8, name, "LC_") or name.len == 3) return false;
     for (name[3..]) |ch| {
         if (!(std.ascii.isUpper(ch) or std.ascii.isDigit(ch) or ch == '_')) return false;
@@ -323,8 +328,8 @@ pub fn describe(w: *std.Io.Writer, r: Refusal) std.Io.Writer.Error!void {
         .remote_forward => try w.print("the connection asks for a remote forward ({s} {s}), which would let the computer use your Mac's network. Run it without -R.", .{ r.key, r.value }),
         .tunnel => try w.print("the connection asks for a tunnel device ({s} {s}). Run it without -w.", .{ r.key, r.value }),
         .control_master, .control_path => try w.print("the connection is shared with others ({s} {s}). Run it with ControlMaster no and ControlPath none, without -M and -S.", .{ r.key, r.value }),
-        .send_env => try w.print("the connection sends the variable {s} to the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are sent, and what you allow with --allow-env. Remove it from SendEnv, or, where /etc/ssh/ssh_config sends it, leave that file out: ssh -F with ssh/ravine.conf of Ravine's data directory.", .{ r.value, r.key }),
-        .set_env => try w.print("the connection sets the variable {s} in the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are set, and what you allow with --allow-env. Remove it from SetEnv.", .{ r.value, r.key }),
+        .send_env => try w.print("the connection sends the variable {s} to the computer ({s}). Only LANG, LC_*, GIT_PROTOCOL, COLORTERM and NO_COLOR are sent, and what you allow with --allow-env. Remove it from SendEnv, or, where /etc/ssh/ssh_config sends it, leave that file out: ssh -F with ssh/ravine.conf of Ravine's data directory.", .{ r.value, r.key }),
+        .set_env => try w.print("the connection sets the variable {s} in the computer ({s}). Only LANG, LC_*, GIT_PROTOCOL, COLORTERM and NO_COLOR are set, and what you allow with --allow-env. Remove it from SetEnv.", .{ r.value, r.key }),
         // An ssh before 9.2 has the command line on and stops at the option that turns it off.
         .escape_commandline => try w.print("the connection allows the escape command line ({s} {s}), through which a forward can be added later. Run it with {s}.", .{ r.key, r.value, if (same(r.key, "escapechar")) "EscapeChar none" else "EnableEscapeCommandline no" }),
         .password_login, .keyboard_login, .login_methods => try w.print("the connection may sign in with a password or a keyboard prompt the computer writes ({s} {s}). Only the key is used: run it without that option.", .{ r.key, r.value }),
@@ -1171,13 +1176,24 @@ test "the proxy command must run the proxy of the machine the computer is on" {
 }
 
 test "a variable the system's own ssh settings send is refused with a way that works there" {
-    // The line of `/etc/ssh/ssh_config` on Debian 13 and Ubuntu 26.04, which no setting of the user's
-    // takes back: theirs is read first.
-    for ([_][]const u8{ "sendenv COLORTERM\n", "setenv COLORTERM=truecolor\n" }, [_]bool{ true, false }) |line, sent| {
+    // As a line of `/etc/ssh/ssh_config`, which no setting of the user's takes back: theirs is read
+    // first.
+    for ([_][]const u8{ "sendenv LANGUAGE\n", "setenv LANGUAGE=fr\n" }, [_]bool{ true, false }) |line, sent| {
         var buf: [512]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try describe(&w, judge(with(line), .{ .computer = 1 }).refused);
         try testing.expectEqual(sent, std.mem.indexOf(u8, w.buffered(), "ssh -F") != null);
+    }
+}
+
+test "the two variables that say how a terminal shows colour are sent, and none beside them" {
+    // Debian 13 and Ubuntu 26.04 send both from `/etc/ssh/ssh_config`.
+    switch (judge(with("sendenv COLORTERM\nsendenv NO_COLOR\nsetenv COLORTERM=truecolor\nsetenv NO_COLOR=1\n"), .{ .computer = 1 })) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
+    for ([_][]const u8{ "COLOR*", "COLORTERM*", "COLORTERM_KEY", "NO_*", "NO_COLOR_KEY", "NO_PROXY", "FORCE_COLOR", "colorterm", "TERM_PROGRAM" }) |name| {
+        try testing.expect(!isDefaultEnv(name));
     }
 }
 

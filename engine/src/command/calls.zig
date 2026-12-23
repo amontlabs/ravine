@@ -90,9 +90,11 @@ pub const World = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     /// Set while a local recipe build owns a helper, so a signal lets it clean up.
     building_recipe: ?*std.atomic.Value(bool) = null,
-    /// Set while `engine follow` runs, so that a signal asks it to stop rather than ending the
-    /// process at once.
+    /// Set while `engine follow` runs, or an import is waited for, so that a signal asks it to
+    /// stop rather than ending the process at once.
     following: ?*std.atomic.Value(bool) = null,
+    /// Set while an import is waited for: a signal then ends the command before its answer.
+    copy_awaited: ?*std.atomic.Value(bool) = null,
     /// How the client connects, and how long it tries again.
     client: client_mod.Options = .{ .role = .command },
     /// How long a command waits for a server it runs a command on over ssh.
@@ -1329,6 +1331,7 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
                 try text.writeEscaped(s.world.out, x.id.slice());
                 try s.world.out.print("{f}\n", .{s.machine().flag()});
             }
+            if (try extensions.refusal.namesFiles(gpa, bytes)) try s.world.out.writeAll("Its reading maps and the panels in files of their own were checked and are not used yet: only a panel written in the manifest is shown.\n");
         },
     }
     return null;
@@ -2325,7 +2328,8 @@ fn computersImport(s: *Session, p: *const Parsed) RunError!?Failure {
 
 /// Asks for `c`, prints what was accepted, and waits for the line that tells the copy's end:
 /// the import's, or the copy-in's whose setup or start ended with no import. Prints it, or the
-/// failure it names. Ctrl-C stops the wait, never the copy.
+/// failure it names. Ctrl-C stops the wait, never the copy, and the command ends as one stopped
+/// before its answer (130): a script must not take the copy for done.
 fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     const world = s.world;
     _ = try s.calls();
@@ -2355,6 +2359,8 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
         },
     };
     try world.out.flush();
+    if (world.copy_awaited) |flag| flag.store(true, .release);
+    defer if (world.copy_awaited) |flag| flag.store(false, .release);
     if (world.following) |flag| flag.store(true, .release);
     defer if (world.following) |flag| flag.store(false, .release);
     defer if (world.follow_fd) |slot| slot.store(-1, .release);
@@ -2364,7 +2370,8 @@ fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
             .stopped => {
                 const left = "Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.";
                 if (s.json) try jsonl.noticeLine(world.err, "not_waited_for", left) else try world.err.writeAll(left ++ "\n");
-                return null;
+                try world.err.flush();
+                return error.Interrupted;
             },
             .retry => continue,
             .unreachable_exhausted => return .outcome_unknown,

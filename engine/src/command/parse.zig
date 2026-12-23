@@ -1677,6 +1677,13 @@ test "a text the engine refuses carries the engine's name: invalid_host for a ho
     try testing.expectEqual(@as(?api.ErrorCode, null), parse(&.{ "computers", "get", "0" }).what.usage.refusal());
 }
 
+test "a host with an underscore inside a part of its name is taken, and one that starts or ends a part is not" {
+    try testing.expectEqualStrings("my_app.example.com", (try run(&.{ "network", "allow_host", "1", "my_app.example.com" })).text(.network_allow_host, "host"));
+    for ([_][]const u8{ "_app.example.com", "app_.example.com", "my_app", "app.example_com" }) |host| {
+        try testing.expectEqual(@as(?api.ErrorCode, .invalid_host), parse(&.{ "network", "allow_host", "1", host }).what.usage.refusal());
+    }
+}
+
 test "a secret's value is never taken from the command line, and the word after the flag is passed over" {
     for ([_][]const []const u8{
         &.{ "secrets", "add", "gh", "--host", "a.com", "--value", "ghp_x" },

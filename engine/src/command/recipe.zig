@@ -220,9 +220,17 @@ fn machineBounds() preflight.HostBounds {
     const none: preflight.HostBounds = .none;
     return .{
         .cpus = std.math.lossyCast(u32, std.Thread.getCpuCount() catch none.cpus),
-        .memory_mib = (std.process.totalSystemMemory() catch std.math.maxInt(u64)) / (1024 * 1024),
+        .memory_mib = memoryBoundMib(std.process.totalSystemMemory() catch std.math.maxInt(u64)),
         .disk_mib = none.disk_mib,
     };
+}
+
+/// The MiB one computer of a machine that says it has `bytes` of memory may have: rounded up to
+/// a whole GiB, since Linux leaves out what its kernel and the firmware keep, and a machine of
+/// 8 GiB says 7.7.
+fn memoryBoundMib(bytes: u64) u64 {
+    const gib = 1024 * 1024 * 1024;
+    return (bytes / gib + @intFromBool(bytes % gib != 0)) * 1024;
 }
 
 fn sayPreflight(world: *const World, report: *const preflight.Report, json: bool) Writer.Error!void {
@@ -1779,6 +1787,25 @@ test "a recipe that asks for more than this machine has makes no computer here, 
         .ready => return error.TestUnexpectedResult,
         .failed => |f| try std.testing.expectEqual(RecipeFailure.recipe_base_missing, f.recipe),
     }
+}
+
+test "a machine that says a little less than the memory it was sold with may give it all, and no more" {
+    const gpa = std.testing.allocator;
+    const mib = 1024 * 1024;
+    // 7.7 GiB, as Linux says of a machine of 8.
+    const bounds: preflight.HostBounds = .{ .cpus = 8, .memory_mib = memoryBoundMib(7885 * mib), .disk_mib = preflight.HostBounds.none.disk_mib };
+    for ([_]struct { []const u8, bool }{ .{ "7G", true }, .{ "8G", true }, .{ "9G", false }, .{ "16G", false } }) |case| {
+        const source = try std.fmt.allocPrint(gpa, "{s}\n[computer]\nmemory = \"{s}\"\n", .{ LockFromElsewhere.recipe_text, case[0] });
+        defer gpa.free(source);
+        const report = try gpa.create(preflight.Report);
+        defer gpa.destroy(report);
+        try std.testing.expectEqual(case[1], readPreflightFor(bounds, report, source, &LockFromElsewhere.resolved, native_arch) != null);
+    }
+    const gib = 1024 * mib;
+    try std.testing.expectEqual(8 * 1024, memoryBoundMib(8 * gib));
+    try std.testing.expectEqual(9 * 1024, memoryBoundMib(8 * gib + 1));
+    // What a machine that says nothing is taken for bounds nothing.
+    try std.testing.expect(memoryBoundMib(std.math.maxInt(u64)) > 1 << 32);
 }
 
 test "a host that lacks what a recipe names refuses it before it keeps or builds anything" {
