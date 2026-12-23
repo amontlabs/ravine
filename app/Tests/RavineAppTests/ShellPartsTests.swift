@@ -105,6 +105,28 @@ import Testing
         #expect(NewComputerPanel.isTaken(sending: false, copyingIn: false, fromRecipe: true))
     }
 
+    /// A double click on the x of a host: the first click takes its row away, the next row moves up
+    /// under the pointer, and the second click takes nothing from it.
+    @Test func theSecondClickOfADoubleClickGoesToNoOtherButton() {
+        let first = UUID(), next = UUID()
+        var series = ClickSeries()
+        func click(_ owner: UUID, _ count: Int, at time: TimeInterval) -> Bool {
+            series.takes(count: count, at: time, interval: 1, by: owner)
+        }
+        #expect(click(first, 1, at: 10) && !click(next, 2, at: 10.2))
+        #expect(!click(next, 3, at: 10.4), "a third click of the same series")
+        // The person then clicks it on purpose.
+        #expect(click(next, 1, at: 11.5))
+        // One button takes every click of a series on itself.
+        #expect(click(first, 1, at: 20) && click(first, 2, at: 20.2) && click(first, 3, at: 20.4))
+        // Two buttons one after the other, each with a click of its own.
+        #expect(click(first, 1, at: 30) && click(next, 1, at: 30.3))
+        // A series whose first click no button took, as the one that brought the window forward.
+        #expect(click(first, 1, at: 40) && click(next, 2, at: 45))
+        // The same event looked at again, as when VoiceOver presses a button after a click.
+        #expect(click(first, 2, at: 50) && click(next, 2, at: 50))
+    }
+
     @Test func theHostHighlightedInTheBoundaryIsTheOneItLists() {
         let shell = ShellState()
         for host in ["api.example.com:443", "api.example.com", "2001:db8::1", "::1", "x:", ""] {

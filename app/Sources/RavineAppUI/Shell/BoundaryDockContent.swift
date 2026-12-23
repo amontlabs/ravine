@@ -405,12 +405,15 @@ struct BoundaryRemoveButton: View {
     let action: @MainActor () -> Void
 
     @State private var hovering = false
+    @State private var clicks = UUID()
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.palette) private var palette
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-        Button(action: action) {
+        Button {
+            if ClickSeries.takesEvent(by: clicks) { action() }
+        } label: {
             Image(systemName: "xmark")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(hovering && isEnabled ? palette.ink : palette.ink3)
