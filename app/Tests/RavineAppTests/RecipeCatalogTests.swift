@@ -368,6 +368,19 @@ import Testing
         #expect(RecipeService.failureText(RavineCommandOutput(status: 3, text: " \n")) == "The computer was not made (ravine exited with 3).")
     }
 
+    /// `ravine` takes a recipe whose lines end in CRLF: what it allows and needs is shown all the same. Nor is
+    /// a comment read as the recipe, whatever follows its `#`.
+    @Test func aRecipeOfAnyLineEndShowsWhatItAllowsAndNeeds() throws {
+        func hosts(_ recipe: String) -> [String]? {
+            RecipeCatalog.entry(name: "dev", recipe: recipe, lock: Data(Self.devLock.utf8))?.allowedHosts
+        }
+        let plain = try #require(RecipeCatalog.entry(name: "dev", recipe: Self.devRecipe, lock: Data(Self.devLock.utf8)))
+        #expect(!plain.allowedHosts.isEmpty && !plain.requiredSecrets.isEmpty)
+        let crlf = Self.devRecipe.replacingOccurrences(of: "\n", with: "\r\n")
+        #expect(RecipeCatalog.entry(name: "dev", recipe: crlf, lock: Data(Self.devLock.utf8)) == plain)
+        #expect(hosts("[rules]\nallow = [ #\u{301} \"none.example\"]\n  \"a.example\",\n]\n") == ["a.example"])
+    }
+
     // MARK: A run, as the dialog follows it
 
     /// Holds a run of the command until the test lets it end, and keeps what it was run with.
