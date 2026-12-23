@@ -653,3 +653,41 @@ test "saveCert stores 0600 per-server cert, writeConf emits CertificateFile, and
     var dir_buf: sys.PathBuf = undefined;
     try testing.expectError(error.NotFound, sys.stat(try hostDir(&dir_buf, data, "devbox")));
 }
+
+test "a host pattern in a file the settings include keeps no computer of a server from its entry, nor the include from its place" {
+    const include = @import("include.zig");
+    const effective = @import("effective.zig");
+    const gpa = testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    var bufs: [4]sys.PathBuf = undefined;
+    const data = try sys.pathZ(&bufs[0], "{s}/data", .{td.path()});
+    const dot_ssh = try sys.pathZ(&bufs[1], "{s}/.ssh", .{td.path()});
+    const more = try sys.pathZ(&bufs[2], "{s}/.ssh/config.d", .{td.path()});
+    for ([_][:0]const u8{ data, dot_ssh, more }) |dir| try sys.mkdirPrivate(dir);
+    try sys.writeFileAtomic(more, "work", "Host dev*\n  User deploy\n");
+    const cfg = try sys.pathZ(&bufs[3], "{s}/config", .{dot_ssh});
+    var text_buf: [1024]u8 = undefined;
+    try sys.writeFileAtomic(dot_ssh, "config", try std.fmt.bufPrint(&text_buf, "Include {s}/*\n", .{more}));
+
+    var key_buf: [hostkey.b64_len]u8 = undefined;
+    const key = try testKey(&key_buf, 3);
+    var list_buf: [512]u8 = undefined;
+    _ = try keep(gpa, data, "devbox", try std.fmt.bufPrint(&list_buf, form_line ++ "\n3 api ravine {s}\n", .{key}));
+    _ = try keep(gpa, data, "mini", try std.fmt.bufPrint(&list_buf, form_line ++ "\n4 dev ravine {s}\n", .{key}));
+    try testing.expectEqual(Written{ .entries = 2, .unread = 0 }, try writeConf(gpa, data, &.{ "devbox", "mini" }, "/usr/local/bin/ravine", cfg));
+    // SSH is turned on, off and on again. The entry comes first, so it is the one that counts.
+    try testing.expect(try include.installRavine(gpa, cfg, data));
+    try testing.expect(try include.uninstallRavine(gpa, cfg, data));
+    try testing.expect(try include.installRavine(gpa, cfg, data));
+    var out: [1 << 16]u8 = undefined;
+    const said = try effective.run(gpa, &out, "/usr/bin/ssh", &.{ "-F", cfg, "dev.mini" });
+    try testing.expect(std.mem.indexOf(u8, said, "proxy 4 --host mini") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\nuser ravine\n") != null);
+
+    // A name in the settings themselves is still the user's, and so is a computer of this machine's
+    // in a file they include.
+    try sys.writeFileAtomic(dot_ssh, "config", "Host dev*\n  User deploy\n");
+    try testing.expectError(error.AliasCollision, writeConf(gpa, data, &.{ "devbox", "mini" }, "/usr/local/bin/ravine", cfg));
+    try testing.expectError(error.AliasCollision, include.installRavine(gpa, cfg, data));
+}

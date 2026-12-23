@@ -16,6 +16,7 @@
 //! one pinned for that computer.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io = @import("io");
 const names = @import("names.zig");
 const include = @import("include.zig");
@@ -80,10 +81,11 @@ pub const header = include.managed_header;
 ///
 /// ssh reads every block of its settings for every host, and stops at a name it does not know: an
 /// option here that some ssh has not got would end `ssh` and `git push` to each of the user's other
-/// hosts. So only those OpenSSH 8.2 knows are here. `IgnoreUnknown` cannot let a newer one pass: it
-/// counts only in a block that applies, and there it takes the place of the user's own. The two
-/// newer ones that matter, `EnableEscapeCommandline` (9.2) and `KnownHostsCommand` (8.5), are off
-/// unless the user's settings or a command line turn them on, which `guard.zig` refuses.
+/// hosts. So only those the oldest ssh Ravine runs beside knows are here: OpenSSH 8.9 on Linux, and on
+/// a Mac one that has `EnableEscapeCommandline` (9.2) too. `IgnoreUnknown` cannot let a newer one pass:
+/// it counts only in a block that applies, and there it takes the place of the user's own. On Linux the
+/// escape command line is off unless the user's settings or a command line turn it on, which `guard.zig`
+/// refuses.
 pub const fixed_options = [_][]const u8{
     "IdentitiesOnly yes",
     "StrictHostKeyChecking yes",
@@ -101,7 +103,8 @@ pub const fixed_options = [_][]const u8{
     "UpdateHostKeys no",
     "GSSAPIDelegateCredentials no",
     "Tunnel no",
-};
+    "KnownHostsCommand none",
+} ++ (if (builtin.os.tag == .macos) [_][]const u8{"EnableEscapeCommandline no"} else [_][]const u8{});
 
 /// What every block is written with.
 pub const Options = struct {
@@ -171,9 +174,20 @@ pub fn writeManaged(gpa: std.mem.Allocator, dir: [:0]const u8, name: []const u8,
     const text = try render(buf, opts, entries);
     // A computer never takes the name of a host the user has a `Host` line for.
     if (user_config) |cfg| {
+        // Those of this machine from the front, those of servers from the back.
         var given: [entries_max][]const u8 = undefined;
-        for (entries, 0..) |e, i| given[i] = e.alias;
-        include.checkAliases(gpa, cfg, given[0..entries.len]) catch |err| switch (err) {
+        var here: usize = 0;
+        var servers_from: usize = given.len;
+        for (entries) |e| {
+            if (e.host == null) {
+                given[here] = e.alias;
+                here += 1;
+            } else {
+                servers_from -= 1;
+                given[servers_from] = e.alias;
+            }
+        }
+        include.checkEntries(gpa, cfg, given[0..here], given[servers_from..]) catch |err| switch (err) {
             error.AliasCollision => return error.AliasCollision,
             error.BadPath, error.NotRegular, error.NotYours, error.WritableByOthers, error.TooLarge, error.Busy => return error.UserConfigUnsafe,
             error.OutOfMemory => return error.OutOfMemory,
@@ -223,7 +237,8 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
     }
 }
 
-/// The options of a block that OpenSSH 8.2 knows, the oldest ssh the entries are read by.
+/// The options of a block that the oldest ssh the entries are read by knows: OpenSSH 8.9 on Linux, and
+/// on a Mac one of 9.2 or later.
 const known_to_old_ssh = [_][]const u8{
     "User",               "HostKeyAlias",              "IdentityFile",                 "CertificateFile",
     "UserKnownHostsFile", "IdentitiesOnly",            "StrictHostKeyChecking",        "PreferredAuthentications",
@@ -231,7 +246,8 @@ const known_to_old_ssh = [_][]const u8{
     "ForwardX11",         "ForwardX11Trusted",         "ControlMaster",                "ControlPath",
     "ControlPersist",     "IdentityAgent",             "AddKeysToAgent",               "UpdateHostKeys",
     "ProxyUseFdpass",     "GSSAPIDelegateCredentials", "Tunnel",                       "ServerAliveInterval",
-};
+    "KnownHostsCommand",
+} ++ (if (builtin.os.tag == .macos) [_][]const u8{"EnableEscapeCommandline"} else [_][]const u8{});
 
 test "a block holds no option an older ssh stops at, for whatever host it is asked" {
     var buf: [8192]u8 = undefined;

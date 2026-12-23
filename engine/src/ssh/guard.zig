@@ -1207,7 +1207,7 @@ test "a command of the user's that names host keys is refused, and the way to ru
     try testing.expect(std.mem.endsWith(u8, w.buffered(), "Run it with KnownHostsCommand none."));
     try expectLiveParallel(&.{
         .{ .want = .host_key_checking, .args = &.{ "-o", "KnownHostsCommand=/bin/echo %H" } },
-        .{ .want = .host_key_checking, .after = "Host *\n  KnownHostsCommand /bin/echo %H\n", .args = &.{} },
+        .{ .want = null, .after = "Host *\n  KnownHostsCommand /bin/echo %H\n", .args = &.{} },
         .{ .want = null, .after = "Host *\n  KnownHostsCommand /bin/echo %H\n", .args = &.{ "-o", "KnownHostsCommand=none" } },
     });
 }
@@ -1271,4 +1271,12 @@ test "an env pattern of the user is letters, digits, underscores and wildcards, 
     for ([_][]const u8{ "AWS_REGION", "GH_*", "X?", "a1_B2", "*X" }) |ok| try testing.expect(validEnvPattern(ok));
     for ([_][]const u8{ "", "*", "**", "?*", "A B", "-A", "A\nB", "a'b", "A=b", "A,B", "!A", "é" }) |bad| try testing.expect(!validEnvPattern(bad));
     try testing.expect(!validEnvPattern(&@as([pattern_max + 1]u8, @splat('A'))));
+}
+
+test "live: what the user sets for every host keeps no computer from being reached" {
+    try expectLiveParallel(&.{
+        .{ .want = null, .after = "Host *\n  KnownHostsCommand /bin/echo %H\n", .args = &.{} },
+        // Only on a Mac do the entries turn it off: an ssh on Linux may not know the option.
+        .{ .want = if (sys.is_darwin) null else .escape_commandline, .after = "Host *\n  EnableEscapeCommandline yes\n", .args = &.{} },
+    });
 }

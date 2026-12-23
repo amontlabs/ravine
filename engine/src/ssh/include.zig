@@ -470,6 +470,22 @@ pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []con
     return refuseCollision(gpa, std.fs.path.dirname(config) orelse ".", loaded.text, aliases);
 }
 
+/// `checkAliases` of `here`, the computers of this machine. Of `on_servers`, those of servers, only a
+/// line of the settings file itself takes the place: their entries are written all or none, so one
+/// name in a file it includes would cost every computer of every server its entry. Ravine's come
+/// before it, so `ssh <computer>.<server>` reaches the computer.
+pub fn checkEntries(gpa: std.mem.Allocator, config: [:0]const u8, here: []const []const u8, on_servers: []const []const u8) Error!void {
+    const loaded = (try readConfig(gpa, config)) orelse return;
+    defer gpa.free(loaded.text);
+    try refuseOwnCollision(loaded.text, on_servers);
+    return refuseCollision(gpa, std.fs.path.dirname(config) orelse ".", loaded.text, here);
+}
+
+/// Refuses when a line of `text` itself takes the place of one of `aliases`.
+fn refuseOwnCollision(text: []const u8, aliases: []const []const u8) error{AliasCollision}!void {
+    if (findCollision(text, aliases) != null) return error.AliasCollision;
+}
+
 /// `checkAliases`, of the settings `text`, read from a file of the directory `dir`.
 fn refuseCollision(gpa: std.mem.Allocator, dir: []const u8, text: []const u8, aliases: []const []const u8) Error!void {
     const taken = try gpa.alloc(bool, aliases.len);
@@ -760,8 +776,8 @@ fn collectManagedAliases(gpa: std.mem.Allocator, out: *std.ArrayList([]const u8)
 /// redundant legacy `config` / `remote.conf` include lines for the same `data_dir` in the same
 /// atomic rewrite. Refuses symlinks with `error.NotRegular`, and refuses with
 /// `error.AliasCollision` when a `Host` or `Match host` line in `user_ssh_config` collides with
-/// a managed computer alias in `{data_dir}/ssh/config` or `{data_dir}/ssh/remote.conf`. Returns
-/// whether the file changed.
+/// a managed computer alias in `{data_dir}/ssh/config` or `{data_dir}/ssh/remote.conf`, as
+/// `checkEntries` has it. Returns whether the file changed.
 pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_dir: []const u8) Error!bool {
     var dir_buf: sys.PathBuf = undefined;
     const split = try splitConfigPath(&dir_buf, user_ssh_config);
@@ -786,11 +802,14 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
     defer if (local_loaded) |l| gpa.free(l.text);
     const remote_loaded = try readConfig(gpa, managed.remote.path);
     defer if (remote_loaded) |l| gpa.free(l.text);
-    var managed_aliases: std.ArrayList([]const u8) = .empty;
-    defer managed_aliases.deinit(gpa);
-    if (local_loaded) |l| try collectManagedAliases(gpa, &managed_aliases, l.text);
-    if (remote_loaded) |l| try collectManagedAliases(gpa, &managed_aliases, l.text);
-    try refuseCollision(gpa, split.dir, text, managed_aliases.items);
+    var here: std.ArrayList([]const u8) = .empty;
+    defer here.deinit(gpa);
+    var on_servers: std.ArrayList([]const u8) = .empty;
+    defer on_servers.deinit(gpa);
+    if (local_loaded) |l| try collectManagedAliases(gpa, &here, l.text);
+    if (remote_loaded) |l| try collectManagedAliases(gpa, &on_servers, l.text);
+    try refuseOwnCollision(text, on_servers.items);
+    try refuseCollision(gpa, split.dir, text, here.items);
 
     const ravine_line = managed.ravine.line;
     if (leads(text, &.{ravine_line}) and countExactLine(text, ravine_line) == 1 and !holdsAny(text, &.{ managed.local.line, managed.remote.line })) {
