@@ -966,7 +966,7 @@ struct FlightRecorderView: View {
         }
         .background(palette.e1, ignoresSafeAreaEdges: [])
         .onExitCommand(perform: escape)
-        .onChange(of: span.receiptLines.count, initial: true) { _, count in
+        .onChange(of: span.receiptLines.count + span.unreadable.count, initial: true) { _, count in
             onRecordCountChange?(count)
         }
         .onChange(of: selectionSpan, initial: true) { _, nextSpan in

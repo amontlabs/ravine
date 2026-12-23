@@ -98,6 +98,19 @@ import Testing
         await h.stop()
     }
 
+    /// A tab counts the lines held, which are not all of a long record: it says that there are more.
+    @Test func aTabOfALongRecordSaysThatThereIsMore() async throws {
+        let (h, c) = try await afterARestore()
+        let span = WorkspaceScoping.span(store: h.store, computer: c, scope: .live)
+        let counts = WorkspaceLensCountCache().counts(store: h.store, computerId: c, scope: .live, span: span)
+        func tab(_ lens: ComputerLens, _ whole: SpanWholeness) -> String? { WorkspaceLensBar.count(lens, of: counts, whole: whole) }
+        #expect(tab(.record, SpanWholeness(span)) == "≥\(WorkbenchFormat.number(10_000))")
+        #expect(tab(.network, SpanWholeness(span)) == "≥1" && tab(.traffic, SpanWholeness(span)) == "0")
+        #expect(tab(.diff, SpanWholeness(span)) == "300")
+        #expect(tab(.record, SpanWholeness()) == WorkbenchFormat.number(10_000))
+        await h.stop()
+    }
+
     /// Live, the tab of the Diff lens counts the files between the two checkpoints it compares, not
     /// every file of the record.
     @Test func theDiffTabCountsWhatDiffLists() async throws {

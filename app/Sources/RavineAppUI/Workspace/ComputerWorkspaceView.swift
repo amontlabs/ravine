@@ -243,6 +243,7 @@ struct ComputerWorkspaceView: View {
                     WorkspaceLensBar(
                         lens: lens,
                         counts: displayCounts,
+                        whole: SpanWholeness(workspaceSpan),
                         failure: failure,
                         narrow: narrow,
                         filterText: $filterText,
@@ -744,9 +745,10 @@ struct WorkspaceReload<ID: Hashable>: Hashable {
 
 // MARK: - Single 36pt Workspace Lens Bar
 
-private struct WorkspaceLensBar: View {
+struct WorkspaceLensBar: View {
     let lens: ComputerLens
     let counts: LensCounts
+    let whole: SpanWholeness
     let failure: VerifyPin?
     let narrow: Bool
     @Binding var filterText: String
@@ -769,7 +771,7 @@ private struct WorkspaceLensBar: View {
                 ForEach(Array(ComputerLens.allCases.enumerated()), id: \.element) { index, option in
                     LensTabButton(
                         title: option.title,
-                        count: count(for: option),
+                        count: Self.count(option, of: counts, whole: whole),
                         shortcutIndex: index + 1,
                         isSelected: lens == option,
                         showsVerifyDot: option == .record && failure != nil
@@ -795,12 +797,15 @@ private struct WorkspaceLensBar: View {
         .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
     }
 
-    private func count(for option: ComputerLens) -> Int? {
-        switch option {
-        case .record: counts.record
-        case .diff: counts.diff
-        case .network: counts.network
-        case .traffic: counts.traffic
+    /// What a tab counts, a lower bound when the span may lack lines, as the lens itself writes it. The
+    /// files of a diff are the engine's to count.
+    static func count(_ option: ComputerLens, of counts: LensCounts, whole: SpanWholeness) -> String? {
+        func atLeast(_ n: Int) -> String { whole.prefix(n == 0) + WorkbenchFormat.number(n) }
+        return switch option {
+        case .record: atLeast(counts.record)
+        case .diff: counts.diff.map(WorkbenchFormat.number)
+        case .network: atLeast(counts.network)
+        case .traffic: atLeast(counts.traffic)
         }
     }
 
@@ -937,7 +942,7 @@ private struct WorkspaceLensBar: View {
 
 private struct LensTabButton: View {
     let title: String
-    let count: Int?
+    let count: String?
     let shortcutIndex: Int
     let isSelected: Bool
     let showsVerifyDot: Bool
@@ -953,7 +958,7 @@ private struct LensTabButton: View {
                     .font(.ravine(.body, weight: .medium))
                     .foregroundStyle(isSelected || hovering ? palette.ink : palette.ink2)
                 if let count {
-                    Text(verbatim: WorkbenchFormat.number(count))
+                    Text(verbatim: count)
                         .font(.ravineMono(.body))
                         .foregroundStyle(palette.ink3)
                 }
