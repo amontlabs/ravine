@@ -245,6 +245,7 @@ fn spawnLinux(spec: Spec, kin: Kin) SpawnError!c.pid_t {
     const parent = linux.getpid();
     const pid = io.remote.forkChild();
     if (pid == 0) childLinux(spec, top, report, parent, kin);
+    if (pid < 0) refusal.store(std.c._errno().*, .monotonic);
     std.posix.sigprocmask(std.posix.SIG.SETMASK, &before, null);
     _ = c.close(report);
     if (pid < 0) return error.SpawnFailed;
@@ -277,6 +278,7 @@ fn spawnLinux(spec: Spec, kin: Kin) SpawnError!c.pid_t {
         .detached => {},
     }
     if (said != @sizeOf(u32)) return error.SpawnFailed;
+    refusal.store(@intCast(code), .monotonic);
     return switch (@as(linux.E, @fromBackingInt(@intCast(code)))) {
         .NOENT => error.NotFound,
         else => error.SpawnFailed,
@@ -524,7 +526,7 @@ test "a descriptor number too large for a temporary is refused, not overflowed" 
 test "a program that is not there is said not found" {
     const argv = [_:null]?[*:0]const u8{"nothing"};
     try testing.expectError(error.NotFound, spawn(.{ .path = "/nowhere-at-all/nothing", .argv = &argv, .env = &clean_env }));
-    if (comptime is_darwin) try testing.expectEqual(@as(c_int, @backingInt(c.E.NOENT)), lastRefusal());
+    if (is_darwin or is_linux) try testing.expectEqual(@as(c_int, @backingInt(c.E.NOENT)), lastRefusal());
 }
 
 test "a child ignores no signal the helper ignores, and holds none blocked" {
