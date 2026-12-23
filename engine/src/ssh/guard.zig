@@ -193,6 +193,9 @@ const Setting = struct {
     values: ?[]const []const u8,
     /// False for one that only an ssh with the feature on prints.
     always_printed: bool = true,
+    /// For one that only some builds of ssh have: another setting that each of them prints with it.
+    /// Where ssh prints neither, it has neither, and there is nothing to turn off.
+    with: ?[]const u8 = null,
 };
 
 const no = [_][]const u8{ "no", "false" };
@@ -214,13 +217,23 @@ const settings = [_]Setting{
     .{ .key = "stricthostkeychecking", .reason = .host_key_checking, .values = &yes },
     // A command that gives host keys besides those Ravine wrote. Printed only when there is one.
     .{ .key = "knownhostscommand", .reason = .host_key_checking, .values = &.{"none"}, .always_printed = false },
-    .{ .key = "gssapidelegatecredentials", .reason = .delegated_credentials, .values = &no },
+    .{ .key = "gssapidelegatecredentials", .reason = .delegated_credentials, .values = &no, .with = "gssapiauthentication" },
     .{ .key = "identityagent", .reason = .identity_agent, .values = &.{"none"} },
 };
 
 fn among(value: []const u8, values: []const []const u8) bool {
     for (values) |v| {
         if (same(value, v)) return true;
+    }
+    return false;
+}
+
+/// Whether `output` holds a line of the setting `key`.
+fn prints(output: []const u8, key: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (same(line[0 .. std.mem.indexOfAny(u8, line, " \t") orelse line.len], key)) return true;
     }
     return false;
 }
@@ -280,7 +293,9 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
         }
     }
     for (settings, seen) |setting, was_seen| {
-        if (setting.always_printed and !was_seen) return refuse(.missing_setting, setting.key, "");
+        if (was_seen or !setting.always_printed) continue;
+        if (setting.with) |other| if (!prints(output, other)) continue;
+        return refuse(.missing_setting, setting.key, "");
     }
     // The escape command line is off, or no escape character opens it. An ssh that prints no
     // such setting has none to turn off: it has the command line, unless the character is none.
@@ -337,6 +352,7 @@ const plain =
     \\kbdinteractiveauthentication no
     \\preferredauthentications publickey
     \\stricthostkeychecking true
+    \\gssapiauthentication no
     \\gssapidelegatecredentials no
     \\identityagent none
     \\enableescapecommandline no
@@ -1072,6 +1088,16 @@ test "the sign-in settings, the host key check, the agent and the proxy must be 
             .allowed => return error.TestUnexpectedResult,
         }
     }
+}
+
+test "an ssh made without GSSAPI, which prints none of its settings, has no credentials to give away" {
+    // As those of Alpine, and of Nix unless it is asked for.
+    switch (judge(swap("gssapiauthentication no\ngssapidelegatecredentials no\n", ""), .{ .computer = 1 })) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
+    // One that has it says both.
+    try expectRefused(.missing_setting, swap("gssapidelegatecredentials no\n", ""));
 }
 
 test "the proxy command must run the proxy of the computer asked for" {
