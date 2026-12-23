@@ -525,7 +525,8 @@ enum HistoryRowOpen {
         if matchesHistory(entry, current: store.projection?.history), let checkpoint = checkpointId(of: entry) {
             _ = store.openReceipt(computer: computer, span: ReceiptSpan(endingAt: checkpoint))
         } else {
-            if case .record(let lineSeq) = entry.source {
+            // A line of the engine's own record has another number in the computer's.
+            if case .record(let lineSeq, computer) = entry.source {
                 shell?.requestRecordNavigation(computer: computer, action: .jump(lineSeq))
             }
             store.openComputer(computer)

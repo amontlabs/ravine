@@ -126,6 +126,9 @@ struct ApertureModel: Equatable, Sendable {
     var computerName: String
     var lifecycle: ApertureLifecycle
     var boundaryMode: ApertureBoundaryMode
+    /// Whether the app is connected to the computer's engine. While it is not, the state is the last one
+    /// read, and nobody sees whether the change it names goes on.
+    var isConnected: Bool = true
     /// Exact user-facing state word (e.g. `"stopping"`, `"restoring"`, `"dropping"`), nil falls back to `lifecycle`.
     var stateWord: String? = nil
     var modelCount: Int = 0
@@ -149,6 +152,9 @@ struct ApertureModel: Equatable, Sendable {
     var particles: [ApertureParticleItem] = []
     /// Lines left out of `particles`.
     var overflowCount: Int = 0
+
+    /// Whether its ring turns: the computer is between two states, and the app follows it.
+    var turns: Bool { lifecycle == .transitional && isConnected && !isReceipt }
 
     /// The count of one kind, as the popover's rows show it.
     func count(of kind: ApertureParticleKind) -> Int {

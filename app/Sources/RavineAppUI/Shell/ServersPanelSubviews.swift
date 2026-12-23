@@ -1705,7 +1705,9 @@ struct ThisMacView: View {
                             OnboardingStateRow(tone: .neutral, text: OnboardingCopy.checkingThisMac)
                         case .absent, .fileInWay:
                             let inWay = cli.status == .fileInWay
-                            OnboardingStateRow(tone: inWay ? .amber : .neutral, text: DesignCopy.Onboarding.cliAbsent) {
+                            // A link to another copy of the app is there, and leads to an older `ravine` or to none.
+                            let elsewhere = cli.targetPath != nil
+                            OnboardingStateRow(tone: inWay || elsewhere ? .amber : .neutral, text: DesignCopy.Onboarding.cliAbsent) {
                                 ActionButton(title: DesignCopy.Onboarding.installCli, role: .secondary, size: .compact) {
                                     fleet.installCliLink()
                                 }

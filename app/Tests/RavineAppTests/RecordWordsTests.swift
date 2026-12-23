@@ -102,9 +102,11 @@ import Testing
             ("held", ["host": "a.example", "port": 0, "method": "GET", "path": "/a", "body_sha256": "aa", "fingerprint": "bb", "rule_version": 1]),
             ("held", ["host": "a.example", "port": 5432, "method": "", "path": "", "fingerprint": "bb", "rule_version": 1]),
             ("hold_ended", ["id": 1, "how": "limit", "fingerprint": "bb"]), ("yes_spent", ["fingerprint": "bb", "line": 1]),
+            ("yes_spent", ["fingerprint": "bb", "line": 1, "how": "some-later-cause"]),
             ("host_reconnected", ["id": 1, "host": "a.example"]),
             ("yes_not_kept", ["fingerprint": "bb", "line": 1]),
             ("host_not_reached", ["why": "host-out-of-reach", "id": 1, "request": 1, "host": "a.example"]),
+            ("request_cut", ["why": "nothing-moved-in-time", "id": 1, "request": 1, "host": "a.example"]),
         ]
         let recorder: [(String, [String: Any])] = [
             ("mark", ["mark": "count_open", "count": ["id": 5, "source": ["outside": "disk_tap"]], "process": 1, "source_version": 1]),
@@ -120,6 +122,15 @@ import Testing
         for ((kind, fields), outside) in all {
             let text = Self.words(kind, fields, outside: outside)
             #expect(!text.contains("=") && !text.contains("{") && !text.contains("_") && !text.contains("  ") && !text.contains("RecordPhrase"), "\(kind): \(text)")
+        }
+    }
+
+    /// A yes is called used only when a request went on by it.
+    @MainActor
+    @Test func aYesThatLetNothingGoIsNotCalledUsed() {
+        #expect(Self.shown(Self.line("yes_spent", ["line": 1], outside: "boundary")) == "Your yes was used by the request it allows")
+        for how in ["you", "rule", "older"] {
+            #expect(Self.shown(Self.line("yes_spent", ["line": 1, "how": how], outside: "boundary")).hasPrefix("Your yes was not used: "), "\(how)")
         }
     }
 
@@ -507,6 +518,11 @@ import Testing
         }
         #expect(lookup("", "malformed") == "A lookup that does not read")
         #expect(lookup("a.example", "placeholder") == "Looked up a.example: on no list, a connection to it will ask you")
+        #expect(lookup("a.example", "failed") == "Lookup of a.example failed")
+        #expect(Self.words("lookup", ["name": "a.example", "type": 1, "answer": "failed", "why": "default-route-is-a-tunnel"], outside: "boundary")
+            == "Lookup of a.example failed: default route is a tunnel")
+        #expect(Self.words("lookup", ["name": "a.example", "type": 1, "answer": "failed", "why": "no-default-route"], outside: "boundary")
+            == "Lookup of a.example failed: no default route")
     }
 
     /// The inspector shows the fact a line holds, not only the side it was read on.

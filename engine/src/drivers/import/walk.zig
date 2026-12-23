@@ -447,6 +447,10 @@ fn sameName(a: []const u8, b: []const u8, fold: bool) bool {
     return if (fold) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
+/// The most bytes of a name that a computer's disk takes: Linux's `NAME_MAX`. A Mac counts
+/// characters, and takes names that are longer.
+const guest_name_max = 255;
+
 const apple_double_magic = [4]u8{ 0x00, 0x05, 0x16, 0x07 };
 
 /// The most folders looked at above the root: more than a path the system takes can name.
@@ -526,10 +530,15 @@ pub const Root = struct {
         if (isDirectory(meta.kind)) {
             root.place = placeOf(fd, meta, opts.limits.depth);
             if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
+            root.place.git_named = sameName(name, "git", fold) or sameName(real_name, "git", fold);
+            if (root.place.dot_git and !root.isDotGit() and !opts.include_ignored and try inWorktree(gpa, fd, meta, opts)) root.place.dot_git = false;
             // Inside a `.git` folder no pattern applies: none is read from above. The top of a
-            // repository reads its own when it is walked.
-            const plain = !root.place.dot_git and (try topOf(gpa, fd, opts) orelse false);
-            if (!root.place.dot_git and !plain) try root.findRepository(opts);
+            // repository reads its own when it is walked. With what Git ignores asked for no pattern
+            // is asked: one that cannot be read keeps nothing from being sent.
+            if (!root.place.dot_git and !opts.include_ignored) {
+                const plain = try topOf(gpa, fd, opts) orelse false;
+                if (!plain) try root.findRepository(opts);
+            }
         } else {
             root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
         }
@@ -1748,6 +1757,15 @@ fn isGitDir(fd: Fd) bool {
     return hasKind(fd, "commondir", .file, .followed) or hasObjects(fd);
 }
 
+/// Whether the Git directory open on `fd` keeps objects outside itself, where they are not sent
+/// with it: behind a link, where its `commondir` says, or in the folders that its `alternates`
+/// name, as a clone made with `--shared` has them.
+fn borrows(fd: Fd) bool {
+    if (hasKind(fd, "objects", .symlink, .not_followed) or hasKind(fd, "commondir", .file, .followed)) return true;
+    const m = statWith(fd, "objects/info/alternates", .followed) catch return false;
+    return m.size > 0;
+}
+
 /// `isGitDir` of the folder at `path`.
 fn isGitDirAt(path: []const u8) bool {
     var buf: sys.PathBuf = undefined;
@@ -1799,6 +1817,31 @@ fn placeOf(fd: Fd, meta: Meta, max_up: u32) Place {
         cur = pm;
     }
     return place;
+}
+
+/// Whether the folder open on `fd`, which `meta` describes and which is below a `.git` folder, is
+/// the top of a repository or below one that starts under that folder: Git lets a linked worktree
+/// stand there, and its patterns hold in it as anywhere.
+fn inWorktree(gpa: std.mem.Allocator, fd: Fd, meta: Meta, opts: *const Options) Error!bool {
+    var cur_fd = fd;
+    var cur = meta;
+    var owned: ?Fd = null;
+    defer if (owned) |o| sys.close(o);
+    var up: u32 = 0;
+    while (up < opts.limits.depth) : (up += 1) {
+        if (try topOf(gpa, cur_fd, opts) != null) return true;
+        const parent = openAbove(cur_fd) catch return false;
+        const old = owned;
+        owned = parent;
+        if (old) |o| sys.close(o);
+        const pm = statAt(parent, null) catch return false;
+        if (pm.sameFile(cur) or pm.dev != meta.dev) return false;
+        const dot_git: ?Meta = statAt(parent, ".git") catch null;
+        if (dot_git) |g| if (g.sameFile(cur)) return false;
+        cur_fd = parent;
+        cur = pm;
+    }
+    return false;
 }
 
 /// Whether the file at `path`, chosen as the root, is a Git config: `config` or
@@ -1922,7 +1965,8 @@ fn listInto(slab: *NameSlab, gpa: std.mem.Allocator, fd: Fd, max: u32, fold: boo
 
 /// Where a folder sits with regard to Git's own files.
 const Place = struct {
-    /// At or below a `.git` folder: Git's patterns do not apply there, and no repository starts.
+    /// At or below a `.git` folder: Git's patterns do not apply there. The top of a worktree that
+    /// stands below one ends it.
     dot_git: bool = false,
     /// At or below a Git directory (`isGitDir`, or a `.git` folder): its `config` and
     /// `config.worktree` files are Git configs, sent without their credentials.
@@ -2212,7 +2256,7 @@ const Walker = struct {
                 try w.count(0);
                 w.summary.dirs += 1;
                 try w.header(.{ .path = "item", .kind = .directory, .mode = root.meta.mode, .mtime = mtimeOf(root.meta) });
-                if (root.isDotGit()) w.summary.repositories +|= 1;
+                if (root.isDotGit() and !borrows(root.fd)) w.summary.repositories +|= 1;
                 try w.walkDir(root.fd, 0, root.place);
             },
             .file => try w.sendFile(root.fd, root.meta, null, "item", .{}),
@@ -2244,7 +2288,9 @@ const Walker = struct {
         if (!dir_place.gitdir and listed.has.head and (listed.has.commondir or (listed.has.objects and listed.has.refs))) {
             if (isGitDir(fd)) dir_place.gitdir = true;
         }
-        if (!dir_place.dot_git) {
+        // A worktree that stands below a `.git` folder is one like any other.
+        if (dir_place.dot_git and listed.has.dot_git and !w.opts.include_ignored and try topOf(w.gpa, fd, w.opts) != null) dir_place.dot_git = false;
+        if (!dir_place.dot_git and !w.opts.include_ignored) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
             if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts)) |repository| {
                 defer repository.close();
@@ -2331,13 +2377,17 @@ const Walker = struct {
                 defer sys.close(sub);
                 const now = statAt(sub, null) catch return error.SourceUnreadable;
                 if (!now.sameFile(meta)) return error.SourceChanged;
+                try w.fits(dir, name);
                 try w.count(0);
                 w.summary.dirs += 1;
-                if (!place.dot_git and sameName(name, ".git", fold)) w.summary.repositories +|= 1;
+                if (!place.dot_git and sameName(name, ".git", fold) and !borrows(sub)) w.summary.repositories +|= 1;
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
                 try w.walkDir(sub, depth + 1, place.child(name, fold));
             },
-            .file => try w.sendFile(dir, meta, z, name, place),
+            .file => {
+                try w.fits(dir, name);
+                try w.sendFile(dir, meta, z, name, place);
+            },
             .symlink => {
                 var lb: [4096]u8 = undefined;
                 const cap = @min(lb.len, @as(usize, w.opts.limits.path) + 1);
@@ -2357,12 +2407,21 @@ const Walker = struct {
                     w.summary.skipped_links_outside += 1;
                     return;
                 }
+                try w.fits(dir, name);
                 try w.count(0);
                 w.summary.links += 1;
                 try w.header(.{ .path = w.path.items, .kind = .symlink, .mode = 0o777, .mtime = mtimeOf(meta), .link = text });
             },
             .other => w.summary.skipped_special += 1,
         }
+    }
+
+    /// Ends the walk over an entry of `dir` whose name the computer's disk does not take: its
+    /// archive would fail there only once all of it was sent.
+    fn fits(w: *Walker, dir: Fd, name: []const u8) Error!void {
+        if (name.len <= guest_name_max) return;
+        var dir_buf: [sys.path_max]u8 = undefined;
+        return stop(w.opts, "{s}/{s} has a name of {d} bytes, and a computer's disk takes at most {d}: give it a shorter one, then import again.", .{ realPathOf(dir, &dir_buf) orelse "", name, name.len, guest_name_max });
     }
 
     /// Whether a link in the folder being walked, with text `text`, reaches outside the root once

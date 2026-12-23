@@ -793,6 +793,10 @@ private struct JumpRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 10)
+            // The small mark says nothing of what waits: the count does, as in the list of computers.
+            if let computer = item.computer {
+                SwitcherFlagBadges(computer: computer, held: store.heldRequests[computer.id, default: 0])
+            }
             if let detail = item.detail {
                 Text(detail)
                     .font(RavineFonts.monoFont(size: 12))

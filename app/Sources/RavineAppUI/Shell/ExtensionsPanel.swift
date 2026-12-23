@@ -559,24 +559,7 @@ struct ExtensionGrantsView: View {
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(grants.rules.list, id: \.id) { rule in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 8) {
-                                        RuleActionTag(action: rule.action)
-                                        Text(verbatim: Self.ruleWhat(rule))
-                                            .lineLimit(1)
-                                        Text(verbatim: Self.ruleWhere(rule))
-                                            .foregroundStyle(palette.ink3)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                    if let ask = rule.ask {
-                                        Text(ask)
-                                            .font(.ravine(.small))
-                                            .foregroundStyle(palette.ink2)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                                .accessibilityElement(children: .combine)
+                                ExtensionRuleLine(rule: rule)
                             }
                         }
                     }
@@ -616,9 +599,10 @@ struct ExtensionGrantsView: View {
         Text(DesignCopy.Extensions.none).foregroundStyle(palette.ink3)
     }
 
-    /// `anthropic-api-key → ANTHROPIC_API_KEY · header:x-api-key, authorization:Bearer · sk-ant-…`
+    /// `anthropic-api-key → ANTHROPIC_API_KEY · sk-ant-…`, without the places the template names
+    /// (`SecretsDockContent.templateHint`). The manifest's own text, shown under it, has them.
     nonisolated static func templateLine(_ t: ExtensionSecretTemplate) -> String {
-        var line = "\(t.template) → \(t.envVar) · \(t.places.joined(separator: ", "))"
+        var line = "\(t.template) → \(t.envVar)"
         if !t.knownPrefix.isEmpty { line += " · \(t.knownPrefix)…" }
         return line
     }
@@ -642,6 +626,32 @@ struct ExtensionGrantsView: View {
         case .equals(let name): name
         case .versionedPrefix(let prefix): "\(prefix)…"
         }
+    }
+}
+
+/// One rule an extension brings, whole however long it is: what it does, to what and where, and what
+/// it asks. A rule of a service may name eight values of 64 characters.
+struct ExtensionRuleLine: View {
+    let rule: ExtensionRuleGrant
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                RuleActionTag(action: rule.action)
+                (Text(verbatim: ExtensionGrantsView.ruleWhat(rule))
+                    + Text(verbatim: "  \(ExtensionGrantsView.ruleWhere(rule))").foregroundStyle(palette.ink3))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let ask = rule.ask {
+                Text(ask)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

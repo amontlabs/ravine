@@ -50,6 +50,12 @@ struct NewComputerPanel: View {
 
     private var hostChoices: [HostID] { fleet?.newComputerHosts ?? [] }
 
+    /// Whether every name of `hosts` can be read in a row of equal parts: with more, or longer ones,
+    /// several are cut to the same few letters, and the computer goes to the one picked.
+    static func fitsSegments(_ hosts: [HostID]) -> Bool {
+        hosts.count <= 3 && hosts.allSatisfy { $0.displayName.count <= 14 }
+    }
+
     @State private var name = ""
     @State private var choice = NetworkMode.limited
     @State private var mine: Submission?
@@ -79,6 +85,14 @@ struct NewComputerPanel: View {
 
     private var busy: Bool {
         sendingOwn || chainComputer != nil || store.actions[.newComputer(name: trimmedName)] != nil || recipeBusy
+    }
+
+    /// Whether the name and the mode are taken: from the setup this dialog sent until it closes. A name
+    /// that another setup uses is not this one's, and stays editable.
+    static func isTaken(sending: Bool, copyingIn: Bool, fromRecipe: Bool) -> Bool { sending || copyingIn || fromRecipe }
+
+    private var isTaken: Bool {
+        Self.isTaken(sending: sendingOwn, copyingIn: chainComputer != nil, fromRecipe: recipeBusy)
     }
 
     /// The recipe picked, among those registered.
@@ -131,7 +145,11 @@ struct NewComputerPanel: View {
                     title: "New computer", closeAccessibilityIdentifier: RavineAccessibilityID.panelNewComputerClose,
                     onClose: close)
                 Hairline()
-                form
+                // A recipe may allow 64 hosts: the form scrolls, and Set up stays in view under it.
+                ScrollsWhenTall {
+                    ScrollView { form }
+                        .scrollBounceBehavior(.basedOnSize)
+                }
                 Hairline()
                 footer
             }
@@ -144,6 +162,7 @@ struct NewComputerPanel: View {
         .onExitCommand { escape() }
         .onAppear {
             nameFocused = true
+            recipeRun.isShown = true
             // Read before the first frame, so the choice is there when the dialog is.
             recipes = recipeService.catalog.recipes()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true)
@@ -155,6 +174,8 @@ struct NewComputerPanel: View {
         }
         .onDisappear {
             mine = nil
+            // It goes on, kept by the fleet, which says how it failed from here on.
+            recipeRun.isShown = false
             ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: false)
         }
@@ -198,9 +219,18 @@ struct NewComputerPanel: View {
             if hostChoices.count > 1 {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionHeader("Server")
-                    SegmentedGhostControl(options: hostChoices, active: host, title: \.displayName) { pickedHost = $0 }
-                        .disabled(busy)
-                        .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerHostPicker)
+                    Group {
+                        if Self.fitsSegments(hostChoices) {
+                            SegmentedGhostControl(options: hostChoices, active: host, title: \.displayName) { pickedHost = $0 }
+                        } else {
+                            MachinedMenuPicker(
+                                selection: Binding(get: { host }, set: { if let picked = $0 { pickedHost = picked } }),
+                                items: hostChoices.map { .init(value: $0, title: $0.displayName) },
+                                accessibilityTitle: "Server")
+                        }
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerHostPicker)
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -214,7 +244,7 @@ struct NewComputerPanel: View {
                     accessibilityIdentifier: RavineAccessibilityID.panelNewComputerNameField,
                     onSubmit: create
                 )
-                .disabled(sendingOwn)
+                .disabled(isTaken)
             }
             if !recipes.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -225,7 +255,7 @@ struct NewComputerPanel: View {
                     )
                     .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerSource)
                     if let recipe = pickedRecipe {
-                        recipeSummary(recipe)
+                        RecipeSummaryList(rows: recipe.summary)
                     }
                 }
                 .disabled(busy)
@@ -233,7 +263,7 @@ struct NewComputerPanel: View {
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Network")
                 SegmentedGhostControl(options: [.closed, .limited, .open], active: choice, title: \.title) { choice = $0 }
-                    .disabled(sendingOwn)
+                    .disabled(isTaken)
                 HStack(spacing: 6) {
                     Image(systemName: choice.symbol)
                         .font(.system(size: 10, weight: .medium))
@@ -299,38 +329,6 @@ struct NewComputerPanel: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// What the recipe picked adds and needs, a line each, before anything is made from it.
-    private func recipeSummary(_ recipe: RecipeEntry) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(recipe.summary) { row in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(row.title)
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink3)
-                        .lineLimit(1)
-                        .frame(width: 104, alignment: .leading)
-                    Text(verbatim: row.text)
-                        .font(.ravineMono(.caption))
-                        .foregroundStyle(row.values.isEmpty ? palette.ink3 : palette.ink)
-                        .lineLimit(3)
-                        .truncationMode(.tail)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.e2, in: RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-                .strokeBorder(palette.line, lineWidth: 1)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerRecipeSummary)
     }
 
     private func baseImageProgressCard(_ status: BaseImageStatus) -> some View {
@@ -423,7 +421,12 @@ struct NewComputerPanel: View {
         asked = (name, history)
         if let recipe = pickedRecipe {
             mine = nil
-            recipeRun.start(computer: name, mode: choice, recipe: recipe.name, host: host, service: recipeService)
+            if let fleet {
+                fleet.makeFromRecipe(
+                    recipeRun, computer: name, mode: choice, recipe: recipe.name, host: host, service: recipeService)
+            } else {
+                recipeRun.start(computer: name, mode: choice, recipe: recipe.name, host: host, service: recipeService)
+            }
             return
         }
         if copyIn.source != nil {
@@ -476,6 +479,42 @@ struct NewComputerPanel: View {
         guard let made = chainComputer else { return }
         close()
         if store.projection?.computer(made) != nil { openOnPickedHost(made) }
+    }
+}
+
+/// What the recipe picked adds and needs, all of it, before anything is made from it.
+struct RecipeSummaryList: View {
+    let rows: [RecipeSummaryRow]
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(rows) { row in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(row.title)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                        .frame(width: 104, alignment: .leading)
+                    Text(verbatim: row.text)
+                        .font(.ravineMono(.caption))
+                        .foregroundStyle(row.values.isEmpty ? palette.ink3 : palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.e2, in: RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                .strokeBorder(palette.line, lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerRecipeSummary)
     }
 }
 

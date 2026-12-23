@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { SUGGESTION_LABEL } from '../../../tools/workshop/model/index.js';
 import { entryGitHubUrl, entryNotesGitHubUrl, PLAN_URL, PROPOSALS_URL, PROPOSE_URL } from './links';
 import { buildPlan } from './plan';
 import type { BuildData } from './plan';
@@ -24,9 +27,17 @@ const DATA: BuildData = {
 };
 
 describe('links.ts', () => {
-  it('opens a new GitHub issue that carries the workshop:suggestion label', () => {
-    expect(PROPOSE_URL).toBe('https://github.com/amontlabs/ravine/issues/new?labels=workshop%3Asuggestion');
-    expect(new URL(PROPOSE_URL).searchParams.get('labels')).toBe('workshop:suggestion');
+  it('opens a new issue from a template that gives the label the list asks for, to a visitor who may not label', () => {
+    expect(PROPOSE_URL).toBe('https://github.com/amontlabs/ravine/issues/new?template=feature-proposal.md');
+    const asked = new URL(PROPOSE_URL).searchParams;
+    // GitHub refuses `labels` in an address to anyone who may not label. A template's labels are given to everybody.
+    expect(asked.has('labels')).toBe(false);
+    const template = readFileSync(resolve(process.cwd(), '../.github/ISSUE_TEMPLATE', asked.get('template')!), 'utf8');
+    const head = template.match(/^---\n([\s\S]*?)\n---\n/)?.[1] ?? '';
+    expect(head).toMatch(/^name: \S/m);
+    expect(head).toMatch(/^about: \S/m);
+    expect(JSON.parse(head.match(/^labels: (.*)$/m)?.[1] ?? 'null')).toEqual([SUGGESTION_LABEL]);
+    expect(new URL(PROPOSALS_URL).searchParams.get('q')).toContain(`label:${SUGGESTION_LABEL}`);
   });
 
   it('lists the open issues labelled workshop:suggestion', () => {

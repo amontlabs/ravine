@@ -59,7 +59,7 @@ public enum UserAction: Sendable {
     case revokeService(computer: UInt64, port: UInt16)
     /// Adds a rule of a service: `rule.service` is its port, and it names no host.
     case addServiceRule(computer: UInt64, rule: Rule)
-    /// Removes a rule of a service by its id.
+    /// Removes a rule by its id: one of a service, or one that decides a host.
     case removeServiceRule(computer: UInt64, id: String)
 
     /// Which action it is, without any value it carries.
@@ -366,7 +366,7 @@ extension UserAction.Kind {
         case .grantService: "Grant service"
         case .revokeService: "Revoke service"
         case .addServiceRule: "Add service rule"
-        case .removeServiceRule: "Remove service rule"
+        case .removeServiceRule: "Remove rule"
         }
     }
 
@@ -409,7 +409,7 @@ extension UserAction.Kind {
         case .grantService: "Granting service"
         case .revokeService: "Revoking service"
         case .addServiceRule: "Adding service rule"
-        case .removeServiceRule: "Removing service rule"
+        case .removeServiceRule: "Removing rule"
         }
     }
 }

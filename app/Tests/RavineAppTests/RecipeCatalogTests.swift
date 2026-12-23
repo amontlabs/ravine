@@ -1,5 +1,6 @@
 import Foundation
 import RavineClient
+import Synchronization
 import Testing
 
 @testable import RavineAppCore
@@ -367,6 +368,19 @@ import Testing
         #expect(RecipeService.failureText(RavineCommandOutput(status: 3, text: " \n")) == "The computer was not made (ravine exited with 3).")
     }
 
+    /// `ravine` takes a recipe whose lines end in CRLF: what it allows and needs is shown all the same. Nor is
+    /// a comment read as the recipe, whatever follows its `#`.
+    @Test func aRecipeOfAnyLineEndShowsWhatItAllowsAndNeeds() throws {
+        func hosts(_ recipe: String) -> [String]? {
+            RecipeCatalog.entry(name: "dev", recipe: recipe, lock: Data(Self.devLock.utf8))?.allowedHosts
+        }
+        let plain = try #require(RecipeCatalog.entry(name: "dev", recipe: Self.devRecipe, lock: Data(Self.devLock.utf8)))
+        #expect(!plain.allowedHosts.isEmpty && !plain.requiredSecrets.isEmpty)
+        let crlf = Self.devRecipe.replacingOccurrences(of: "\n", with: "\r\n")
+        #expect(RecipeCatalog.entry(name: "dev", recipe: crlf, lock: Data(Self.devLock.utf8)) == plain)
+        #expect(hosts("[rules]\nallow = [ #\u{301} \"none.example\"]\n  \"a.example\",\n]\n") == ["a.example"])
+    }
+
     // MARK: A run, as the dialog follows it
 
     /// Holds a run of the command until the test lets it end, and keeps what it was run with.
@@ -428,6 +442,65 @@ import Testing
         #expect(run.phase == .failed("The host refused to make the computer from the recipe."))
         run.reset()
         #expect(run.phase == .idle)
+    }
+
+    /// A dialog that closes takes nothing away: the fleet keeps the run, and says in a notice why it failed.
+    /// While a dialog shows it, the dialog says so alone.
+    @Test @MainActor func aRunWhoseDialogClosedIsKeptAndSaysWhyItFailed() async throws {
+        for (shown, host) in [(false, HostID.local), (true, .local), (false, .remote("devbox"))] {
+            let h = try FleetHarness()
+            let held = Held()
+            let service = RecipeService(dataDirectory: "/data/Ravine", run: { await held.run($0) })
+            var run: RecipeSetupRun? = RecipeSetupRun()
+            run?.isShown = true
+            h.fleet.makeFromRecipe(run!, computer: "web", mode: .limited, recipe: "dev", host: host, service: service)
+            #expect(h.fleet.recipeRuns.map(\.making) == [.init(computer: "web", recipe: "dev")])
+            await Self.started(held)
+            run?.isShown = shown
+            run = nil
+            await held.end(RavineCommandOutput(status: 1, text: "ravine: The recipe's disk was not built.\n"))
+            try await h.eventually("the run ended") { h.fleet.recipeRuns.isEmpty }
+            let told = h.fleet.store(for: host)?.toasts.items.map(\.message)
+            #expect(told == (shown ? [] : ["Making web from dev failed. The recipe's disk was not built."]))
+            await h.cleanUp()
+        }
+    }
+
+    /// Quitting ends the run and waits for it: nothing is left to hear it.
+    @Test @MainActor func aQuitEndsTheRunsUnderWay() async throws {
+        let h = try FleetHarness()
+        let ended = Mutex(false)
+        let service = RecipeService(dataDirectory: "/data/Ravine", run: { _ in
+            try? await Task.sleep(for: .seconds(60))
+            ended.withLock { $0 = Task.isCancelled }
+            return RavineCommandOutput(status: 15, text: "")
+        })
+        h.fleet.makeFromRecipe(RecipeSetupRun(), computer: "web", mode: .limited, recipe: "dev", host: .local, service: service)
+        await QuitWork.leaveEngine(store: h.fleet.local, fleet: h.fleet)
+        #expect(ended.withLock { $0 })
+        await h.cleanUp()
+    }
+
+    /// A run that is cancelled asks the program to end, and gives what it printed until then.
+    @Test func aCancelledRunEndsTheProgram() async throws {
+        let command = RavineCommand(executable: "/bin/sh", environment: [:])
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-run-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let going = folder.appendingPathComponent("going").path
+        // Its own `sleep` ends with it: the pipe would stay open for as long as that has it.
+        let script = "trap 'echo cleaned up; kill $!; exit 7' TERM; echo building; sleep 60 & : > '\(going)'; wait"
+        let run = Task { await command.run(["-c", script]) }
+        for _ in 0..<5_000 where !FileManager.default.fileExists(atPath: going) { try await Task.sleep(for: .milliseconds(1)) }
+        run.cancel()
+        #expect(await run.value == RavineCommandOutput(status: 7, text: "building\ncleaned up\n"))
+        // One cancelled before it began starts nothing.
+        let never = Task { () -> RavineCommandOutput in
+            while !Task.isCancelled { await Task.yield() }
+            return await command.run(["-c", "echo ran"])
+        }
+        never.cancel()
+        #expect(await never.value.status == -1)
     }
 
     @Test @MainActor func withNoRavineToRunNothingIsStartedAndTheDialogSaysSo() {

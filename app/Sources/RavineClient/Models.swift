@@ -586,8 +586,12 @@ public struct Rule: Hashable, Sendable, Decodable {
     /// Whether it lets every call to its service through: an allow rule that names the port and
     /// nothing else. The one rule that needs a warning.
     public var isAllCalls: Bool {
-        isServiceRule && action == .allow && method.isEmpty && path.isEmpty && field == nil
+        isServiceRule && action == .allow && method.isEmpty && Self.namesNoPath(path) && field == nil
     }
+
+    /// Whether a rule's path leaves none out. It is how a path starts, so `/` names every path, and
+    /// so do several slashes, which the boundary reads as one.
+    public static func namesNoPath(_ path: String) -> Bool { path.utf8.allSatisfy { $0 == UInt8(ascii: "/") } }
 }
 
 public struct RuleRow: Hashable, Sendable, Decodable {
@@ -653,8 +657,23 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     /// A line of a service has no host, and is answered only Allow once or Deny.
     public let service: UInt16
 
+    /// Whether the line is answered for this request alone, by Allow once or Deny: no rule comes of it.
+    public var isAnsweredOnce: Bool { isServiceCall || !hostTakesARule }
+
     /// Whether the line holds a call to a service on your Mac.
     public var isServiceCall: Bool { service != 0 }
+
+    /// Whether a rule can name its host. One such as `my_app.example.com` can be in none, so its
+    /// line is answered only Allow once or Deny, as the engine holds it (`input.validHost`).
+    public var hostTakesARule: Bool {
+        let labels = host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+        guard labels.count >= 2, let first = labels.last?.first, (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(first) else { return false }
+        let hyphen = UInt8(ascii: "-")
+        return labels.allSatisfy { label in
+            !label.isEmpty && label.first != hyphen && label.last != hyphen
+                && label.allSatisfy { $0 == hyphen || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+        }
+    }
 
     /// Whether the line holds a whole connection, whose requests Ravine does not read. The method says
     /// so, and not the port, which a request Ravine read can have too.
@@ -779,6 +798,11 @@ extension SshInfo {
         sshCommand = try c.decode(String.self, forKey: .sshCommand)
     }
 
+    /// Whether a host of the person's own SSH settings, or a server's address, has the computer's name, so
+    /// that `ssh <name>` reaches that one: the engine then keeps the computer's entry in a file no settings
+    /// include (`aside_conf_name` in `engine/src/ssh/include.zig`), which its command names.
+    public var isSetAside: Bool { !configInstalled && sshCommand.contains("/ssh/aside.conf\"") }
+
     /// A computer's name the engine writes an ssh entry for (`validAlias` in
     /// `engine/src/ssh/names.zig`): 1 to 32 bytes of lower-case letters, digits and `-`, a letter
     /// first, and never `localhost`. No shell and no `ssh` reads such a name as anything but itself,
@@ -796,20 +820,26 @@ public struct HostLists: Hashable, Sendable, Decodable {
     public let read: [String]
     public let seen: [String]
     public let denied: [String]
+    /// How many hosts seen and denied the record holds past those listed, the ones named last.
+    public var seenLeftOut: UInt32 = 0
+    public var deniedLeftOut: UInt32 = 0
     /// The ports of your Mac the computer is granted, each with its label and grant id.
     public var services: [ServiceGrant] = []
 }
 
 extension HostLists {
-    private enum Keys: String, CodingKey { case allowed, read, seen, denied, services }
+    private enum Keys: String, CodingKey { case allowed, read, seen, denied, seenLeftOut, deniedLeftOut, services }
 
-    /// A list from an engine that sends no `services` has none.
+    /// A list from an engine that sends no `services` has none, and one of before protocol 10 counts nothing
+    /// left out.
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         allowed = try c.decode([String].self, forKey: .allowed)
         read = try c.decode([String].self, forKey: .read)
         seen = try c.decode([String].self, forKey: .seen)
         denied = try c.decode([String].self, forKey: .denied)
+        seenLeftOut = try c.decodeIfPresent(UInt32.self, forKey: .seenLeftOut) ?? 0
+        deniedLeftOut = try c.decodeIfPresent(UInt32.self, forKey: .deniedLeftOut) ?? 0
         services = try c.decodeIfPresent([ServiceGrant].self, forKey: .services) ?? []
     }
 }
@@ -819,6 +849,8 @@ public struct SecretSummary: Hashable, Sendable, Decodable {
     public let name: String
     public let allowedHosts: [String]
     public let attachedComputers: [UInt64]
+    /// The engine no longer has its value. Nil from an engine that does not say.
+    public var valueMissing: Bool? = nil
 }
 
 public enum CheckpointTrigger: String, Codable, Sendable, CaseIterable {

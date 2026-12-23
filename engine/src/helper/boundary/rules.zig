@@ -420,21 +420,21 @@ fn normalizingMatchOf(r: *const Rule, p: []const u8, f: *const Known) Match {
 fn withKnown(f: Facts, ctx: anytype, comptime run: anytype) Returned(run) {
     var known: Known = .{ .host = f.host, .method = if (f.overridden.method) null else f.method, .paths = null };
     const path = (if (f.overridden.path) null else f.path) orelse return run(ctx, &known);
-    const differing: u5 = @bitCast(Reading.triggeredBy(path));
+    const differing: Reading.Flags = @bitCast(Reading.triggeredBy(path));
     return switch (@popCount(differing)) {
-        inline 0...4 => |flags| @call(.never_inline, withReadings, .{ @as(usize, 1) << flags, &known, path, differing, ctx, run }),
+        inline 0...5 => |flags| @call(.never_inline, withReadings, .{ @as(usize, 1) << flags, &known, path, differing, ctx, run }),
         else => @call(.never_inline, withReadings, .{ readings_max, &known, path, differing, ctx, run }),
     };
 }
 
 /// `withKnown` for a path with `count` readings: one for each combination of the flags
 /// `differing`. A flag whose byte is not in the path reads it as the flag cleared does.
-fn withReadings(comptime count: usize, known: *Known, path: []const u8, differing: u5, ctx: anytype, comptime run: anytype) Returned(run) {
+fn withReadings(comptime count: usize, known: *Known, path: []const u8, differing: Reading.Flags, ctx: anytype, comptime run: anytype) Returned(run) {
     var bufs: [count][request_path_max]u8 = undefined;
     var readings: [count]?[]const u8 = undefined;
     var n: usize = 0;
     for (0..readings_max) |i| {
-        const flags: u5 = @intCast(i);
+        const flags: Reading.Flags = @intCast(i);
         if (flags & ~differing != 0) continue;
         readings[n] = normalizePath(path, &bufs[n], @bitCast(flags));
         n += 1;
@@ -451,8 +451,8 @@ fn Returned(comptime run: anytype) type {
 /// names the path it says and the paths under it, exactly: `/api/tags` is `/api/tags` and
 /// `/api/tags/...`, never `/api/tagsX`, `/API/tags` or `/api/tags%3Ax`. A hold or a deny may
 /// match whatever a service could take for its prefix (fails closed): its letters in any case,
-/// every escape read as its byte (`/v1/models%3Aload` for `/v1/models:load`), and a path that
-/// only begins with it (`/adminX` for `/admin`).
+/// every escape read as its byte (`/v1/models%3Aload` for `/v1/models:load`), a path that only
+/// begins with it (`/adminX` for `/admin`), and its path without a slash at its end.
 fn prefixMatch(want: []const u8, path: ?[]const u8, allows: bool) Match {
     const got = path orelse return .maybe;
     if (allows) return if (underPrefix(got, want)) .yes else .no;
@@ -466,12 +466,13 @@ fn underPrefix(path: []const u8, prefix: []const u8) bool {
 }
 
 /// Whether `path` starts with `prefix` once each escape of either is read as its byte and their
-/// letters are read without their case.
+/// letters are read without their case. A prefix that ends on a slash covers its path without that
+/// slash too (`/admin` for `/admin/`): Express and Rails serve the two alike.
 fn looselyStartsWith(path: []const u8, prefix: []const u8) bool {
     var i: usize = 0;
     var j: usize = 0;
     while (j < prefix.len) {
-        if (i >= path.len) return false;
+        if (i >= path.len) return j + 1 == prefix.len and prefix[j] == '/';
         const a = decodedAt(path, &i);
         const b = decodedAt(prefix, &j);
         if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
@@ -529,7 +530,7 @@ pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
 /// The longest request path the rules read: a longer one is matched as one not known.
 pub const request_path_max = 4096;
 
-/// How one host reads a path's separators and empty segments: five questions hosts answer each
+/// How one host reads a path's separators and empty segments: six questions hosts answer each
 /// their own way, so a path is read under every combination of the answers. With every flag
 /// cleared (`segments`), an escaped slash or back slash, a back slash and a `;` are bytes of their
 /// segment, and doubled slashes collapse before `..`. Real hosts mix them: a WHATWG URL parser
@@ -538,8 +539,10 @@ pub const request_path_max = 4096;
 /// takes out `;` parameters and keeps `%2F`. The readings differ most before a `..`:
 /// `/a%2Fb/../v1` is `/v1` with `%2F` kept and `/a/v1` with it read as a slash, and
 /// `/v1/admin//../x` is `/v1/x` with empty segments collapsed first and `/v1/admin/x` with them
-/// kept for `..`.
-pub const Reading = packed struct(u5) {
+/// kept for `..`. A path that starts with two slashes begins with a host's name to every parser of
+/// URLs (`new URL(target, base)` in Node, `urlsplit` in Python, `URI.parse` in Ruby), which reads
+/// `//x/admin` as `/admin`; a server that takes the target as it is reads `/x/admin`.
+pub const Reading = packed struct(u6) {
     /// `\` is a slash.
     backslash_as_slash: bool = false,
     /// `%2F` and `%2f` are slashes.
@@ -551,7 +554,10 @@ pub const Reading = packed struct(u5) {
     /// Empty segments stay in the path while `..` is resolved, as RFC 3986 and WHATWG URL parsers
     /// do, and doubled slashes collapse only afterwards.
     keep_empty_for_dots: bool = false,
+    /// Two slashes or more at the start are followed by a host's name, which is no part of the path.
+    leading_name: bool = false,
 
+    pub const Flags = u6;
     pub const segments: Reading = .{};
 
     fn rewritesSeparators(r: Reading) bool {
@@ -581,12 +587,16 @@ pub const Reading = packed struct(u5) {
         if (dots >= 2 and (has_double_slash or r.rewritesSeparators())) {
             r.keep_empty_for_dots = true;
         }
+        if (path.len >= 2 and path[0] == '/') {
+            const code: []const u8 = if (path.len >= 4 and path[1] == '%') path[2..4] else "";
+            r.leading_name = path[1] == '/' or path[1] == '\\' or std.ascii.eqlIgnoreCase(code, "2f") or std.ascii.eqlIgnoreCase(code, "5c");
+        }
         return r;
     }
 };
 
 /// The number of combinations of `Reading`'s flags.
-const readings_max = 32;
+const readings_max = 1 << @bitSizeOf(Reading);
 
 /// The path the rules match, as a host reading it by `reading` reads it: doubled slashes
 /// collapsed, `.` and `..` segments resolved, and the escapes of unreserved bytes (letters,
@@ -596,13 +606,20 @@ const readings_max = 32;
 pub fn normalizePath(raw_path: []const u8, out: []u8, reading: Reading) ?[]const u8 {
     if (raw_path.len > request_path_max) return null;
     if (reading.rewritesSeparators()) return @call(.never_inline, normalizeSeparated, .{ raw_path, out, reading });
-    return normalizeSegments(raw_path, out, reading.keep_empty_for_dots);
+    return normalizeSegments(if (reading.leading_name) withoutName(raw_path) else raw_path, out, reading.keep_empty_for_dots);
+}
+
+/// `path` without the slashes and the host's name it starts with, when it starts with two slashes.
+fn withoutName(path: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, path, "//")) return path;
+    const name = std.mem.findNonePos(u8, path, 0, "/") orelse return "/";
+    return path[std.mem.findScalarPos(u8, path, name, '/') orelse return "/" ..];
 }
 
 fn normalizeSeparated(raw_path: []const u8, out: []u8, reading: Reading) ?[]const u8 {
     var sep_buf: [request_path_max]u8 = undefined;
     const path = separated(raw_path, &sep_buf, reading) orelse return null;
-    return normalizeSegments(path, out, reading.keep_empty_for_dots);
+    return normalizeSegments(if (reading.leading_name) withoutName(path) else path, out, reading.keep_empty_for_dots);
 }
 
 fn normalizeSegments(path: []const u8, out: []u8, keep_empty_for_dots: bool) ?[]const u8 {
@@ -1082,6 +1099,22 @@ test "a method written in another case is refused or held as the method, and all
     }
     const allow = [_]Rule{.{ .id = "m", .action = .allow, .host = "x.com", .method = "DELETE" }};
     try testing.expect(decide(.limited, &.{}, false, &allow, sent).denies());
+}
+
+test "a refusal or a hold on a path that ends with a slash covers it without the slash, which many hosts serve the same, and an allow does not" {
+    const list = [_][]const u8{"x.com"};
+    for ([_]Action{ .deny, .hold }) |a| {
+        const rules = [_]Rule{.{ .id = "p", .action = a, .host = "x.com", .path_prefix = "/admin/" }};
+        for ([_][]const u8{ "/admin", "/admin/", "/ADMIN", "/%61dmin", "/admin/users" }) |path| {
+            try testing.expectEqual(a, decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = path }).action.?);
+        }
+        for ([_][]const u8{ "/adminX", "/admi", "/" }) |path| {
+            try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = path }).allows());
+        }
+    }
+    const allow = [_]Rule{.{ .id = "p", .action = .allow, .host = "x.com", .path_prefix = "/public/" }};
+    try testing.expect(decide(.limited, &.{}, false, &allow, .{ .host = "x.com", .method = "GET", .path = "/public" }).denies());
+    try testing.expect(decide(.limited, &.{}, false, &allow, .{ .host = "x.com", .method = "GET", .path = "/public/a" }).allows());
 }
 
 test "a request that asks the server to take another method or path is matched as one whose method or path is not known" {
@@ -1741,17 +1774,19 @@ test "an empty segment before .. is read both collapsed and kept, as RFC 3986 an
     }) |p| {
         try testing.expect(!decide(.limited, &.{}, false, &allow_rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
     }
-    // Equivalence of triggeredBy fast-path with evaluating all 32 Reading combinations on mixed inputs.
+    // Equivalence of triggeredBy fast-path with evaluating every Reading combination on mixed inputs.
     for ([_][]const u8{
         "/v1/admin//../x",
         "/admin/x//../../v1/public/y",
         "/v1/a%2Fb//../s\\../admin",
         "/v1/public/a;p//../x",
         "/v1/public/x",
+        "//v1/public/a%2Fb;p//../s\\../x",
+        "/\\x/v1/admin",
     }) |p| {
         var all_bufs: [readings_max][request_path_max]u8 = undefined;
         var all: [readings_max]?[]const u8 = undefined;
-        for (&all, &all_bufs, 0..) |*reading, *buf, flags| reading.* = normalizePath(p, buf, @bitCast(@as(u5, @intCast(flags))));
+        for (&all, &all_bufs, 0..) |*reading, *buf, flags| reading.* = normalizePath(p, buf, @bitCast(@as(Reading.Flags, @intCast(flags))));
         const same = struct {
             fn check(readings: []const ?[]const u8, f: *const Known) !void {
                 const by_all: Known = .{ .host = f.host, .method = f.method, .paths = readings };
@@ -1760,6 +1795,31 @@ test "an empty segment before .. is read both collapsed and kept, as RFC 3986 an
             }
         }.check;
         for ([_][]const u8{ "x.com", "z.com" }) |host| try withKnown(.{ .host = host, .method = "GET", .path = p }, @as([]const ?[]const u8, &all), same);
+    }
+}
+
+test "a path that starts with two slashes is read both whole and without its first segment, which a host may take for a name" {
+    // Node's `new URL('//x/admin/users', base)`, Python's `urlsplit` and Ruby's `URI.parse` all read
+    // the path `/admin/users`; Node also where the second slash is a back slash, or more follow.
+    const deny_rules = [_]Rule{
+        .{ .id = "d", .action = .deny, .host = "x.com", .path_prefix = "/admin" },
+        .{ .id = "h", .action = .hold, .host = "y.com", .path_prefix = "/admin" },
+    };
+    const listed_hosts = [_][]const u8{ "x.com", "y.com" };
+    for ([_][]const u8{ "//x/admin/users", "///x/admin/users", "/\\x/admin/users", "/\\/x/admin", "//x\\admin", "//x//admin", "//x/a/../admin", "//u:p@x:80/admin", "//admin", "//x/%61dmin", "/%2Fx/admin" }) |p| {
+        try testing.expectEqual(Action.deny, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "x.com", .method = "GET", .path = p }).action.?);
+        try testing.expectEqual(Action.hold, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "y.com", .method = "GET", .path = p }).action.?);
+    }
+    const allow_rules = [_]Rule{.{ .id = "a", .action = .allow, .host = "z.com", .path_prefix = "/public" }};
+    for ([_][]const u8{ "//public/admin/users", "///public/admin", "/\\public/admin", "//x/public/a", "//public" }) |p| {
+        try testing.expect(!decide(.limited, &.{}, false, &allow_rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
+    }
+    // A path every reading puts under the rule, and two slashes further on, are as before.
+    for ([_][]const u8{ "//public/public/a", "/public//admin", "/public/a//b" }) |p| {
+        try testing.expect(decide(.limited, &.{}, false, &allow_rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
+    }
+    for ([_][]const u8{ "/x/admin/users", "/x//admin", "//x/y/admin" }) |p| {
+        try testing.expect(decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "x.com", .method = "GET", .path = p }).allows());
     }
 }
 

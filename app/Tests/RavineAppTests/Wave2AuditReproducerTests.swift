@@ -185,6 +185,15 @@ import Testing
         #expect(summary?.byteLength == "redirect_uri=http://127.0.0.1:8085/cb&scope=read write".utf8.count)
     }
 
+    /// A program writes its link so that the two lines that show its query are blank, or read from
+    /// right to left: what is unseen is written out, and the length stays the query's own.
+    @Test func aLinksQueryHidesNothingInCharactersNobodySees() {
+        let blank = LinkHost.querySummary(of: "https://paste.example/?%E2%80%A9%E2%80%A9%E2%80%A9d=private")
+        #expect(blank?.decoded == "\\u{2029}\\u{2029}\\u{2029}d=private" && blank?.byteLength == 18)
+        let turned = LinkHost.querySummary(of: "https://paste.example/?%E2%80%AEetavirp=d")
+        #expect(turned?.decoded == "\\u{202e}etavirp=d" && turned?.byteLength == 12)
+    }
+
     @Test func b15_matcherOpinionsDecodeAndSurfaceReportMismatchWithoutPromotingReportsToFacts() async throws {
         let jsonl = """
         {"classifier":"matcher","version":1,"process":7,"fact_index":0,"fact_line":4,"fact_count":1,"fact_source":"disk_tap","opinion":{"matched":2}}

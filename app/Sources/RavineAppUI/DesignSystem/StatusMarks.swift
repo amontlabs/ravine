@@ -62,15 +62,23 @@ extension FleetComputerSummary {
 /// A mark that tells the state by shape as well as by color: a filled dot runs, two bars are
 /// paused, a hollow ring is stopped, a broken ring is not observed, and a ring with a pulsing
 /// center is a change in progress.
-/// Under Reduce Motion the center stays lit and does not pulse.
+/// Under Reduce Motion, and while the app does not follow the computer, the center stays lit and does
+/// not pulse.
 struct ComputerStatusMark: View {
     let state: ComputerState
     /// Why it is paused, when nobody asked for it.
     let cause: PauseCause?
     /// Writes the state's name beside the mark.
     var showsTitle: Bool = false
+    /// Whether the app follows the computer. While its server is out of reach the state is the last one
+    /// read, and the mark of a change stands still.
+    var isFollowed: Bool = true
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.palette) private var palette
+
+    /// Whether the mark of a change in progress moves.
+    static func pulses(followed: Bool, reduceMotion: Bool) -> Bool { followed && !reduceMotion }
 
     private let side: CGFloat = 8
     private let stroke: CGFloat = 1.5
@@ -107,7 +115,7 @@ struct ComputerStatusMark: View {
         case .notObserved:
             Circle().strokeBorder(palette.ink2, style: StrokeStyle(lineWidth: stroke, dash: [2, 2]))
         case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
-            TransitionMark()
+            TransitionMark(moves: Self.pulses(followed: isFollowed, reduceMotion: reduceMotion))
         }
     }
 }
@@ -116,7 +124,8 @@ struct ComputerStatusMark: View {
 /// to 55% and back. The pulse is one repeating animation that the render server plays, so the
 /// view's body is not evaluated on every frame.
 private struct TransitionMark: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let moves: Bool
+
     @Environment(\.palette) private var palette
     @State private var pulsing = false
 
@@ -130,9 +139,9 @@ private struct TransitionMark: View {
                 .animation(pulsing ? .easeInOut(duration: 0.7).repeatForever(autoreverses: true) : nil, value: pulsing)
                 .padding(2.25)
         }
-        .onAppear { pulsing = !reduceMotion }
+        .onAppear { pulsing = moves }
         .onDisappear { pulsing = false }
-        .onChange(of: reduceMotion) { _, reduce in pulsing = !reduce }
+        .onChange(of: moves) { _, moving in pulsing = moving }
     }
 }
 

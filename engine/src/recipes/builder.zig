@@ -38,6 +38,7 @@ const toml = @import("toml.zig");
 const nix = @import("nix.zig");
 const preflight = @import("preflight.zig");
 const store = @import("store.zig");
+const machine = @import("machine.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -83,7 +84,7 @@ pub const Error = error{
 /// build has none.
 pub const BuildLaunch = struct {
     /// The disk the build computer boots from and leaves its result on: a copy of the base
-    /// system's. When the build has ended well, the built disk is at this path.
+    /// system's, as large as the recipe asks for. When the build has ended well, the built disk is at this path.
     disk_path: [:0]const u8,
     /// The script to run as root in the build computer, once.
     script: []const u8,
@@ -158,7 +159,7 @@ pub const Report = struct {
     /// The stage the build script said it failed at; empty when it said none.
     stage_buf: [32]u8 = undefined,
     stage_len: u8 = 0,
-    /// The end of the build computer's log.
+    /// The end of the build's log, or what comes before and with the line that says the stage.
     log_tail_buf: [log_tail_max]u8 = undefined,
     log_tail_len: usize = 0,
     /// What the disk's check refused: the file it held and should not, or lacked and should
@@ -171,7 +172,7 @@ pub const Report = struct {
         script,
         /// The build computer could not be started.
         runner,
-        /// The build computer ended with a failure.
+        /// The build computer ended with a failure, or its script did.
         exited,
         timed_out,
         /// The built disk is not a file system that was unmounted cleanly.
@@ -210,8 +211,8 @@ fn unlinkQuiet(s: *const Sys, path: [:0]const u8) void {
     };
 }
 
-fn isPublished(cfg: *const Config, gpa: std.mem.Allocator, key: *const store.CacheKey) Error!bool {
-    return store.published(cfg.s, gpa, cfg.data_dir, key, cfg.base_id) catch |err| switch (err) {
+fn isPublished(cfg: *const Config, gpa: std.mem.Allocator, key: *const store.CacheKey, disk_min: u64) Error!bool {
+    return store.published(cfg.s, gpa, cfg.data_dir, key, cfg.base_id, disk_min) catch |err| switch (err) {
         error.IoFailed => error.IoFailed,
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -522,20 +523,32 @@ fn holdsFile(disk: *Ext4Disk, path: []const u8, report: *Report) Error!bool {
 pub const failed_at = "ravine-recipe: failed at stage ";
 
 /// The end of the log at `path`, in `buf`; empty when it does not read.
-pub fn readTail(s: *const Sys, path: [:0]const u8, buf: *[log_tail_max]u8) []const u8 {
+pub fn readTail(s: *const Sys, path: [:0]const u8, buf: []u8) []const u8 {
     const fd = s.open(path, .read) catch return "";
     defer s.close(fd);
     const info = s.fstat(fd) catch return "";
-    const n = s.preadFull(fd, buf, info.size -| log_tail_max) catch return "";
+    const n = s.preadFull(fd, buf, info.size -| buf.len) catch return "";
     return buf[0..n];
 }
 
-/// Reads the end of the build's log into `report`, and the stage its script failed at.
+/// How much of a log's end is looked through for the stage a script failed at: a computer that
+/// powers off says much after its script's last word.
+const log_searched = 256 * 1024;
+
+/// Reads into `report` the stage the build's script failed at, and the end of the build's log:
+/// up to the line that says the stage, when one does.
 fn readLog(cfg: *const Config, log_path: [:0]const u8, report: *Report) void {
-    report.log_tail_len = readTail(cfg.s, log_path, &report.log_tail_buf).len;
-    const tail = report.logTail();
-    const at = std.mem.lastIndexOf(u8, tail, failed_at) orelse return;
-    const rest = tail[at + failed_at.len ..];
+    const gpa = std.heap.page_allocator;
+    const buf = gpa.alloc(u8, log_searched) catch return;
+    defer gpa.free(buf);
+    const log = readTail(cfg.s, log_path, buf);
+    const said = std.mem.lastIndexOf(u8, log, failed_at);
+    const until = if (said) |at| (if (std.mem.indexOfScalarPos(u8, log, at, '\n')) |nl| nl + 1 else log.len) else log.len;
+    const tail = log[until -| log_tail_max..until];
+    @memcpy(report.log_tail_buf[0..tail.len], tail);
+    report.log_tail_len = tail.len;
+    const at = said orelse return;
+    const rest = log[at + failed_at.len .. until];
     const end = std.mem.indexOfAny(u8, rest, " \n") orelse rest.len;
     const name = rest[0..@min(end, report.stage_buf.len)];
     @memcpy(report.stage_buf[0..name.len], name);
@@ -551,15 +564,17 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     var lock = try nix.lockAlloc(gpa, plan.recipe, resolved);
     defer lock.deinit(gpa);
     const key: store.CacheKey = .{ .arch = plan.arch, .content_hash = lock.content_hash };
+    const disk_bytes = std.math.mul(u64, plan.disk_mib, 1024 * 1024) catch return error.IoFailed;
 
     // A kept disk is found with no write at all.
-    if (try isPublished(cfg, gpa, &key)) return .{ .key = key, .built = false };
+    const disk_min = if (plan.recipe.computer.disk_mib == null) 0 else disk_bytes;
+    if (try isPublished(cfg, gpa, &key, disk_min)) return .{ .key = key, .built = false };
     try ensureEntryDir(cfg, &key);
 
     var held = try takeLock(cfg, &key);
     defer held.release();
     // Another caller built it while this one waited.
-    if (try isPublished(cfg, gpa, &key)) return .{ .key = key, .built = false };
+    if (try isPublished(cfg, gpa, &key, disk_min)) return .{ .key = key, .built = false };
     if (stopped(cfg)) return error.Cancelled;
 
     var dir_buf: sys.PathBuf = undefined;
@@ -601,6 +616,9 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
 
     try copyFile(s, base, tmp);
     errdefer unlinkQuiet(s, tmp);
+    // The script grows the file system to the disk it finds: the build has the room the
+    // recipe asks for, and so does every computer made from the disk.
+    try growTo(s, tmp, disk_bytes);
 
     const hosts = plan.build_hosts.slice();
     for (hosts) |host| {
@@ -620,7 +638,19 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     };
     try runBuild(cfg, &launch, report);
 
-    try checkDisk(gpa, tmp, &lock.content_hash, report);
+    checkDisk(gpa, tmp, &lock.content_hash, report) catch |err| {
+        // A script that failed powers its computer off as one that ended well does: what it
+        // printed says at which stage.
+        if (report.failure == .disk_unfinished) {
+            readLog(cfg, log_path, report);
+            if (report.stage_len != 0) {
+                report.failure = .exited;
+                report.refused = "";
+                return error.BuildFailed;
+            }
+        }
+        return err;
+    };
 
     // Publish: what the disk was built from, then the disk itself, whole.
     const built = s.stat(tmp) catch return error.IoFailed;
@@ -663,6 +693,9 @@ pub fn runBuild(cfg: *const Config, launch: *const BuildLaunch, report: *Report)
         const now = s.awakeNs() catch return error.IoFailed;
         if (now - start >= @as(u64, cfg.build_timeout_ms) * std.time.ns_per_ms) {
             report.failure = .timed_out;
+            // Ended first: what the computer printed is in the log once it did.
+            child.killAndWait();
+            reaped = true;
             readLog(cfg, launch.log_path, report);
             return error.BuildTimedOut;
         }
@@ -681,6 +714,17 @@ pub fn diskPath(buf: *sys.PathBuf, cfg: *const Config, key: *const store.CacheKe
 
 pub const token_len = 32;
 
+/// What a computer is to be given.
+pub const Asked = struct {
+    disk_mib: u64,
+    machine: machine.Machine,
+
+    /// What `recipe` asks for.
+    pub fn of(recipe: *const toml.Recipe) Asked {
+        return .{ .disk_mib = preflight.diskBytes(recipe) / (1024 * 1024), .machine = preflight.machineOf(recipe) };
+    }
+};
+
 /// What a computer was given.
 pub const Stamped = struct {
     /// The token of the computer's own identity: 32 hex digits no other computer has.
@@ -690,11 +734,12 @@ pub const Stamped = struct {
 };
 
 /// Makes the disk of a new computer in `computer_dir`, which is there and holds no disk: a
-/// copy of the kept disk of `key`, `disk_mib` large when the kept disk is smaller, and a new
-/// `fork.token`. The token is durable before the disk appears, and the disk appears whole.
-pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.CacheKey, computer_dir: []const u8, disk_mib: u64) Error!Stamped {
+/// copy of the kept disk of `key`, as large as `asked` when the kept disk is smaller, which its file
+/// system then grows to as the computer starts (`nix.writeBuildScript`), the CPUs and the memory
+/// asked for (`machine`), and a new `fork.token`. The token is durable before the disk appears, and the disk appears whole.
+pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.CacheKey, computer_dir: []const u8, asked: Asked) Error!Stamped {
     const s = cfg.s;
-    if (!try isPublished(cfg, gpa, key)) return error.NotBuilt;
+    if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
 
     var dir_buf: sys.PathBuf = undefined;
     const computer = sys.pathZ(&dir_buf, "{s}", .{computer_dir}) catch return error.IoFailed;
@@ -708,7 +753,7 @@ pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.Cache
     var held = try takeLock(cfg, key);
     defer held.release();
     // The disk may have been removed for a build on another base while this call waited.
-    if (!try isPublished(cfg, gpa, key)) return error.NotBuilt;
+    if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
     try sweepEntry(cfg, gpa, key);
 
     var disk_buf: sys.PathBuf = undefined;
@@ -720,11 +765,12 @@ pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.Cache
 
     try copyFile(s, disk, copy);
     errdefer unlinkQuiet(s, copy);
-    const want = std.math.mul(u64, disk_mib, 1024 * 1024) catch return error.IoFailed;
+    const want = std.math.mul(u64, asked.disk_mib, 1024 * 1024) catch return error.IoFailed;
     try growTo(s, copy, want);
     try flushFile(s, copy);
     const info = s.stat(copy) catch return error.IoFailed;
 
+    machine.write(s, computer, asked.machine) catch return error.IoFailed;
     var raw: [token_len / 2]u8 = undefined;
     s.randomBytes(&raw) catch return error.IoFailed;
     const token = std.fmt.bytesToHex(raw, .lower);

@@ -1176,3 +1176,236 @@ test "Anthropic and Gemini subscription JWTs extract account ids strictly on the
     try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.anthropic.com", google_sub));
     try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.openai.com", google_sub));
 }
+
+/// A policy of `mode` that lists, reads and knows as a model host the one host `host`.
+fn modelPolicy(comptime mode: []const u8, comptime host: []const u8) []const u8 {
+    return "{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++ "\",\"allow\":[\"" ++ host ++ "\"],\"read\":[\"" ++ host ++ "\"],\"model_hosts\":[\"" ++ host ++ "\"],\"roots\":\"r\",\"secrets\":[]}";
+}
+
+/// A model call sent through the boundary by a program of a computer of `mode`: whether the host was
+/// sent it, the status the program got, and the record.
+fn callOnce(comptime mode: []const u8, comptime host: []const u8, comptime path: []const u8, comptime body: []const u8, record: []u8) !struct { sent: bool, status: [3]u8, record: []const u8 } {
+    var adapter = Adapter.init(testing.allocator);
+    var host_buf: [8192]u8 = undefined;
+    var program_buf: [8192]u8 = undefined;
+    const request = std.fmt.comptimePrint("POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ path, host, body.len }) ++ body;
+    const cfg = try boundary.config.parse(testing.allocator, modelPolicy(mode, host));
+    const got = try boundary.relay.testing_probe.once(cfg, adapter.decoders(), host, request, &host_buf, &program_buf, record);
+    return .{ .sent = got.host.len > 0, .status = got.program[9..12].*, .record = got.record };
+}
+
+test "a tool the provider runs that is defined inside the conversation is refused as one in the request's tools is" {
+    var rb: [16384]u8 = undefined;
+    const openai = "api.openai.com";
+    const anthropic = "api.anthropic.com";
+    const mcp = "{\"type\":\"mcp\",\"server_label\":\"x\",\"server_url\":\"https://unlisted.example/mcp\",\"require_approval\":\"never\"}";
+    const fetch = "{\"type\":\"web_fetch_20250910\",\"name\":\"web_fetch\"}";
+    const added = "{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":" ++ fetch ++ "}}";
+    inline for (.{
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"tools\":[" ++ mcp ++ "],\"input\":\"hi\"}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[" ++ mcp ++ "]},{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"tools\":[" ++ mcp ++ "],\"type\":\"tool_search_output\",\"call_id\":\"c\"}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"namespace\",\"name\":\"n\",\"tools\":[" ++ mcp ++ "]}]}]}" },
+        // One with no type, in an item that is no list of an MCP server's tools, or in one of an unclear type.
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":[{\"name\":\"a\"}]}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"mcp_\",\"type\":\"list_tools\",\"tools\":[{\"name\":\"a\"}]}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":{\"type\":\"additional_tools\",\"tools\":[{\"name\":\"a\"}]}}" },
+        // No list of tools.
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":" ++ mcp ++ "}]}" },
+        .{ openai, "/v1/responses", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":\"mcp\"}]}" },
+        .{ anthropic, "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"tools\":[" ++ fetch ++ "],\"messages\":[]}" },
+        .{ anthropic, "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[" ++ added ++ "]}]}" },
+        .{ anthropic, "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"compaction\",\"content\":\"s\",\"tool_changes\":[" ++ added ++ "]}]}]}" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[2] });
+        const got = try callOnce("limited", case[0], case[1], case[2], &rb);
+        try testing.expect(!got.sent);
+        try testing.expectEqualStrings("403", &got.status);
+    }
+}
+
+test "the tools Codex puts in an item of its input are counted, and its call goes on from a limited computer" {
+    var rb: [16384]u8 = undefined;
+    const got = try callOnce("limited", "api.openai.com", "/v1/responses", "{\"model\":\"gpt-6.2-sol\",\"input\":[{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[{\"type\":\"namespace\",\"name\":\"functions\",\"description\":\"\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\"},{\"type\":\"function\",\"name\":\"wait\"}]}]},{\"type\":\"mcp_list_tools\",\"id\":\"l\",\"server_label\":\"s\",\"tools\":[{\"name\":\"a\",\"input_schema\":{}}]},{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"}]}", &rb);
+    try testing.expect(got.sent);
+    try testing.expect(std.mem.find(u8, got.record, "\"fact\":\"tools=2\"") != null);
+}
+
+test "a tool the program runs that Anthropic is told of inside the conversation is counted, and the call goes on" {
+    var rb: [16384]u8 = undefined;
+    const got = try callOnce("limited", "api.anthropic.com", "/v1/messages", "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":{\"name\":\"read\",\"input_schema\":{\"type\":\"object\"}}}}]}]}", &rb);
+    try testing.expect(got.sent);
+    try testing.expect(std.mem.find(u8, got.record, "\"fact\":\"tools=1\"") != null);
+}
+
+/// Reads `docs`, each a message of a WebSocket, as the reply to a call to `path`.
+fn readReplyMessages(path: []const u8, docs: []const []const u8, lines: *Lines) !void {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    const reader = d.open(d.route(path) orelse return error.NoRoute, .reply, .messages, lines.sink()) orelse return error.NoReader;
+    defer reader.release();
+    for (docs) |doc| {
+        reader.plain(doc);
+        reader.endDocument();
+    }
+    try testing.expectEqual(@as(u64, 0), reader.finishReply().unread);
+}
+
+test "a call in a Responses reply is told with its name and its id, in the order OpenAI writes them" {
+    var lines: Lines = .{};
+    defer lines.deinit();
+    try readReplyMessages("/v1/responses", &.{
+        \\{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1","type":"function_call","status":"completed","arguments":"{\"cmd\":\"ls\"}","call_id":"call_1","name":"exec_command"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":2,"item":{"id":"ctc_1","type":"custom_tool_call","status":"completed","call_id":"call_2","input":"*** Begin Patch","name":"apply_patch"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":3,"item":{"id":"mcp_1","type":"mcp_call","status":"completed","approval_request_id":null,"arguments":"{}","error":null,"name":"roll","output":"4","server_label":"dmcp"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":4,"item":{"id":"lsh_1","type":"local_shell_call","status":"completed","action":{"type":"exec","command":["ls"],"env":{}},"call_id":"call_4"}}
+        ,
+    }, &lines);
+    try testing.expectEqualStrings(
+        \\reply tool_call index=1 runs=program kind=function_call id=call_1 name=exec_command
+        \\reply tool_call index=2 runs=program kind=custom_tool_call id=call_2 name=apply_patch
+        \\reply tool_call index=3 runs=provider kind=mcp_call id=mcp_1 name=roll
+        \\reply tool_call index=4 runs=program kind=local_shell_call id=call_4 name=
+        \\
+    , lines.out.items);
+}
+
+test "an error OpenAI sends as an event with its code inside is told" {
+    var lines: Lines = .{};
+    defer lines.deinit();
+    try readReplyMessages("/v1/responses", &.{
+        \\{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}
+        ,
+    }, &lines);
+    try testing.expectEqualStrings("reply failure=usage_limit_reached\n", lines.out.items);
+}
+
+test "the model that takes a reply over is the one that answered" {
+    var lines: Lines = .{};
+    defer lines.deinit();
+    try readReplyMessages("/v1/messages", &.{
+        \\{"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"A","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}
+        ,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"fallback","from":{"model":"A"},"to":{"model":"B"},"trigger":{"type":"refusal","category":null}}}
+        ,
+    }, &lines);
+    const last = std.mem.findLast(u8, lines.out.items, "model_answered=") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, lines.out.items[last..], "model_answered=B\n"));
+}
+
+test "a model call is read as one however its path is written, where its host reads the same path" {
+    var rb: [16384]u8 = undefined;
+    inline for (.{ "/v1/messages", "//v1/messages", "/v1//messages", "/v1/./messages", "/v1/x/../messages", "/v1/m%65ssages" }) |path| {
+        errdefer std.debug.print("{s}\n", .{path});
+        const read = try callOnce("open", "api.anthropic.com", path, "{\"model\":\"m\",\"max_tokens\":5,\"messages\":[]}", &rb);
+        try testing.expect(std.mem.find(u8, read.record, "model_asked=m") != null);
+        const broken = try callOnce("open", "api.anthropic.com", path, "{\"model\":", &rb);
+        try testing.expect(!broken.sent);
+    }
+    const google = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta//models/gemini-3-pro:generateContent/", "{\"contents\":[]}", &rb);
+    try testing.expect(std.mem.find(u8, google.record, "\"model_asked\":\"gemini-3-pro\"") != null);
+}
+
+/// A program's WebSocket with OpenAI's Responses, open through the boundary of an open computer.
+const ModelSocket = struct {
+    adapter: Adapter,
+    h: *boundary.relay.Harness,
+    t: *boundary.relay.TestConn,
+    buf: [8192]u8 = undefined,
+
+    fn open(s: *ModelSocket) !void {
+        s.adapter = Adapter.init(testing.allocator);
+        s.h = try boundary.relay.Harness.create(modelPolicy("open", "api.openai.com"), s.adapter.decoders());
+        errdefer s.h.destroy();
+        s.t = try boundary.relay.TestConn.open(s.h, "api.openai.com");
+        errdefer s.t.close();
+        try s.t.program.write("GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        _ = try s.t.host.message(&s.buf);
+        try s.t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+        _ = try s.t.program.message(&s.buf);
+    }
+
+    /// One side sends `text` as one message, and the other gets it whole.
+    fn say(s: *ModelSocket, side: model.Side, text: []const u8) !void {
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(testing.allocator);
+        const mask: ?[4]u8, const from, const to = switch (side) {
+            .request => .{ .{ 1, 2, 3, 4 }, s.t.program, s.t.host },
+            .reply => .{ null, s.t.host, s.t.program },
+        };
+        try boundary.ws.writeFrame(&frame, testing.allocator, .text, true, false, mask, text);
+        try from.write(frame.items);
+        var got: usize = 0;
+        while (got < frame.items.len) {
+            const n = try to.readSome(&s.buf);
+            if (n == 0) return error.Ended;
+            got += n;
+        }
+    }
+
+    /// Ends the connection and gives what the record holds.
+    fn end(s: *ModelSocket) ![]const u8 {
+        s.t.close();
+        return s.h.lines();
+    }
+};
+
+test "a message sent on a WebSocket that cannot be read is counted as sent and not read" {
+    var s: ModelSocket = undefined;
+    try s.open();
+    defer s.h.destroy();
+    try s.say(.request, "{\"type\":\"response.create\",\"temperature\":1.0123456789012345678901234567890123456789012345678901234567890123456789,\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    const lines = try s.end();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"websocket\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"sent_not_read\":1") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"received_not_read\":0") != null);
+}
+
+test "opening a WebSocket for model calls is recorded as no call that could not be read" {
+    var s: ModelSocket = undefined;
+    try s.open();
+    defer s.h.destroy();
+    const lines = try s.end();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"request\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, lines, "\"not_read\""));
+}
+
+test "each turn on a WebSocket is a call of its own in the record" {
+    var s: ModelSocket = undefined;
+    try s.open();
+    defer s.h.destroy();
+    inline for (.{ .{ "r1", "12000", "300" }, .{ "r2", "12500", "900" }, .{ "r3", "13000", "150" } }) |turn| {
+        try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+        try s.say(.reply, "{\"type\":\"response.created\",\"response\":{\"id\":\"" ++ turn[0] ++ "\",\"status\":\"in_progress\",\"model\":\"gpt-6-x\",\"output\":[]}}");
+        try s.say(.reply, "{\"type\":\"response.completed\",\"response\":{\"id\":\"" ++ turn[0] ++ "\",\"status\":\"completed\",\"model\":\"gpt-6-x\",\"output\":[],\"usage\":{\"input_tokens\":" ++ turn[1] ++ ",\"output_tokens\":" ++ turn[2] ++ "}}}");
+    }
+    // The program sends its next call before the outcome of the last one reached it.
+    try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    try s.say(.reply, "{\"type\":\"response.created\",\"response\":{\"id\":\"r4\",\"status\":\"in_progress\",\"model\":\"gpt-6-x\",\"output\":[]}}");
+    try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    try s.say(.reply, "{\"type\":\"response.completed\",\"response\":{\"id\":\"r4\",\"status\":\"completed\",\"model\":\"gpt-6-x\",\"output\":[],\"usage\":{\"input_tokens\":14000,\"output_tokens\":7}}}");
+    try s.say(.reply, "{\"type\":\"response.completed\",\"response\":{\"id\":\"r5\",\"status\":\"completed\",\"model\":\"gpt-6-x\",\"output\":[],\"usage\":{\"input_tokens\":15000,\"output_tokens\":8}}}");
+    const lines = try s.end();
+    inline for (.{ .{ "4", "14000", "7" }, .{ "5", "15000", "8" } }) |turn| {
+        const input = "\"request\":" ++ turn[0] ++ ",\"side\":\"reply\",\"fact\":\"tokens.input=" ++ turn[1] ++ "\"";
+        const output = "\"request\":" ++ turn[0] ++ ",\"side\":\"reply\",\"fact\":\"tokens.output=" ++ turn[2] ++ "\"";
+        try testing.expect(std.mem.find(u8, lines, input) != null);
+        try testing.expect(std.mem.find(u8, lines, output) != null);
+    }
+    inline for (.{ .{ "1", "12000", "300", "r1" }, .{ "2", "12500", "900", "r2" }, .{ "3", "13000", "150", "r3" } }) |turn| {
+        inline for (.{ "model_asked=gpt-6", "model_answered=gpt-6-x", "stop=completed", "reply_id=" ++ turn[3], "tokens.input=" ++ turn[1], "tokens.output=" ++ turn[2] }) |fact| {
+            errdefer std.debug.print("turn {s}: {s}\n{s}\n", .{ turn[0], fact, lines });
+            var found: usize = 0;
+            var it = std.mem.splitScalar(u8, lines, '\n');
+            while (it.next()) |line| {
+                if (std.mem.find(u8, line, "\"request\":" ++ turn[0] ++ ",") == null) continue;
+                if (std.mem.find(u8, line, "\"fact\":\"" ++ fact ++ "\"") != null) found += 1;
+            }
+            try testing.expectEqual(@as(usize, 1), found);
+        }
+    }
+}

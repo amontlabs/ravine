@@ -1419,11 +1419,20 @@ test "no text of a manifest holds a character that is not seen" {
 test "a rule no computer could hold is refused when it is imported, and one imported before still loads" {
     const start = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Acme\",\"presets\":{\"hosts\":[\"api.acme.dev\"]},\"rules\":[{\"id\":\"a\",\"action\":\"hold\",\"ask\":";
     const longest: [64]u8 = @splat('k');
+    const service = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Acme\",\"presets\":{\"services\":[{\"id\":\"s\",\"name\":\"S\",\"port\":4000}]},\"rules\":[{\"id\":\"a\",\"action\":\"deny\",\"when\":{\"service\":4000,\"path\":";
     const cases = [_]struct { []const u8, ?manifest.Error }{
         .{ start ++ "\"Run 'rm'?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\":\"" ++ longest ++ "\"}}}]}", null },
         .{ start ++ "\"Run \\\"rm\\\"?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}}]}", error.BadText },
         .{ start ++ "\"C:\\\\?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}}]}", error.BadText },
         .{ start ++ "\"Run?\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"versioned_prefix\":\"" ++ longest ++ "k\"}}}]}", error.BadRule },
+        // A path that no request's path can begin with: a `?` or a `#` ends one.
+        .{ service ++ "\"/v1/delete\"}}]}", null },
+        .{ service ++ "\"/v1/delete?force=true\"}}]}", error.BadRule },
+        .{ service ++ "\"/v1/a#b\"}}]}", error.BadRule },
+        // Nor one with a `%` that begins no escape, which a deny would take for every path.
+        .{ service ++ "\"/v1/50%25off\"}}]}", null },
+        .{ service ++ "\"/v1/50%off\"}}]}", error.BadRule },
+        .{ service ++ "\"/v1/50%\"}}]}", error.BadRule },
     };
     for (cases) |case| {
         if (case[1]) |err| {

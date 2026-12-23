@@ -2,12 +2,14 @@
 //! `limited-ask-unlisted-hosts`).
 //!
 //! With "ask on unlisted hosts" on, Ravine's resolver answers a name not on the list with an
-//! address of its own from `198.18.0.0/15`, and asks no upstream server about the name
-//! (`NoUnlistedUpstreamDns`). The range is for benchmarking, never routed on the internet, and the
-//! boundary's egress check refuses it: a connection to a placeholder never leaves the Mac. When the
-//! computer connects to a placeholder, the boundary reads the host it stands for here, checks the
-//! name in the handshake is that host, and holds the connection for your answer. Only a yes makes
-//! Ravine look the real host up.
+//! address of its own from `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24`, and asks no
+//! upstream server about the name (`NoUnlistedUpstreamDns`). The three are set aside for
+//! documentation (RFC 5737): no host has an address there, and the boundary's egress check refuses
+//! them, so a connection to a placeholder never leaves the Mac. They must also be networks gvproxy
+//! hands over: one it refuses itself (`198.18.0.0/15`, a private network) never reaches the
+//! boundary, and nothing would ask. When the computer connects to a placeholder, the boundary reads
+//! the host it stands for here, checks the name in the handshake is that host, and holds the
+//! connection for your answer. Only a yes makes Ravine look the real host up.
 //!
 //! A host's placeholder is chosen from a hash of its name, so that a helper started again, or a
 //! fork's helper, gives the same host the same address the computer may still hold, without
@@ -19,27 +21,45 @@ const std = @import("std");
 const net = @import("net.zig");
 const c = std.c;
 
-/// `198.18.0.0/15`: 131,072 addresses. The first and last are not given.
-pub const base: u32 = (198 << 24) | (18 << 16);
-pub const size: u32 = 1 << 17;
+/// The /24 networks placeholders are given from: the first and last address of each are not given.
+const networks = [_]u32{
+    (192 << 24) | (0 << 16) | (2 << 8),
+    (198 << 24) | (51 << 16) | (100 << 8),
+    (203 << 24) | (0 << 16) | (113 << 8),
+};
+const per_network = 254;
 
-/// The most names one helper gives placeholders to; the one given longest ago makes room.
-pub const capacity = 4096;
+/// How many addresses there are to give.
+const size: u32 = networks.len * per_network;
 
-/// Whether `a` is in the placeholder range.
+/// The most names one helper gives placeholders to, one for each address; the one given longest
+/// ago makes room.
+pub const capacity = size;
+
+/// The `i`th address there is to give.
+fn nth(i: u32) u32 {
+    return networks[i / per_network] + 1 + i % per_network;
+}
+
+/// Whether `a` is in a placeholder range.
 pub fn isPlaceholder(a: net.Address) bool {
     if (a.ip6 != null) return false;
     const ip = std.mem.bigToNative(u32, a.ip);
-    return ip >= base and ip < base + size;
+    for (networks) |n| if (ip & 0xffffff00 == n) return true;
+    return false;
+}
+
+/// Which of the addresses there are to give a hash places `host` at first.
+fn homeIndex(host: []const u8) u32 {
+    var lower: [253]u8 = undefined;
+    const n = @min(host.len, lower.len);
+    const name = std.ascii.lowerString(lower[0..n], host[0..n]);
+    return @intCast(std.hash.Wyhash.hash(0x198_18_0000, name) % size);
 }
 
 /// The address a hash places `host` at first.
 pub fn home(host: []const u8) u32 {
-    var lower: [253]u8 = undefined;
-    const n = @min(host.len, lower.len);
-    const name = std.ascii.lowerString(lower[0..n], host[0..n]);
-    const h = std.hash.Wyhash.hash(0x198_18_0000, name);
-    return base + 1 + @as(u32, @intCast(h % (size - 2)));
+    return nth(homeIndex(host));
 }
 
 const Entry = struct {
@@ -53,7 +73,7 @@ const Entry = struct {
     }
 };
 
-const index_cap = capacity * 2;
+const index_cap = std.math.ceilPowerOfTwoAssert(usize, capacity * 2);
 const index_mask = index_cap - 1;
 
 const Table = struct {
@@ -146,7 +166,7 @@ const Table = struct {
 
 pub const Placeholders = struct {
     mutex: c.pthread_mutex_t = .{},
-    /// Allocated lazily on the first `give`, avoiding ~1.1 MiB inline footprint when unused.
+    /// Allocated lazily on the first `give`, avoiding its 200 KiB when unused.
     table: ?*Table = null,
 
     pub fn deinit(p: *Placeholders) void {
@@ -175,9 +195,7 @@ pub const Placeholders = struct {
             t.entries[idx].seq = t.seq;
             return t.entries[idx].ip;
         }
-        var ip = home(lower);
-        // Taken by another host: the next free one.
-        while (t.findIp(ip) != null) ip = if (ip + 1 >= base + size - 1) base + 1 else ip + 1;
+        // Room is made first: with every address given, the one that made room is the free one.
         const at = if (t.len < capacity) blk: {
             t.len += 1;
             break :blk t.len - 1;
@@ -186,6 +204,10 @@ pub const Placeholders = struct {
             t.removeIndices(evict);
             break :blk evict;
         };
+        // Taken by another host: the next free one.
+        var i = homeIndex(lower);
+        while (t.findIp(nth(i)) != null) i = (i + 1) % size;
+        const ip = nth(i);
         const e = &t.entries[at];
         e.ip = ip;
         @memcpy(e.host[0..lower.len], lower);
@@ -222,7 +244,7 @@ pub fn address(ip: u32, port: u16) net.Address {
 
 const testing = std.testing;
 
-test "a placeholder is in 198.18.0.0/15, the same for a host after a restart, and stands for that host alone" {
+test "a placeholder is in a documentation network, the same for a host after a restart, and stands for that host alone" {
     var p: Placeholders = .{};
     defer p.deinit();
     const ip = p.give("new.example").?;
@@ -280,5 +302,64 @@ test "names that come and go for long keep an address each, and one that made ro
     for (0..kept) |i| {
         const name = try std.fmt.bufPrint(&name_buf, "n{d}.example", .{i});
         if (taken.contains(ips[i])) try testing.expect(!p.standsFor(address(ips[i], 443), name));
+    }
+}
+
+/// The networks gvproxy refuses a sealed computer, read from the patches it is built from: the
+/// prefixes of `pkg/outbound/deny.go`, without those of the word `all`, which only a closed
+/// computer is given.
+fn gvproxyRefuses(out: *std.ArrayList([]const u8)) !void {
+    for (@import("gvproxy_patches").all) |patch| {
+        var in_list = false;
+        var lines = std.mem.splitScalar(u8, patch, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "+++ ")) in_list = std.mem.endsWith(u8, line, "/pkg/outbound/deny.go");
+            if (!in_list or line.len == 0 or (line[0] != '+' and line[0] != '-')) continue;
+            var rest = line;
+            const open = "MustParsePrefix(\"";
+            while (std.mem.find(u8, rest, open)) |at| {
+                rest = rest[at + open.len ..];
+                const prefix = rest[0 .. std.mem.findScalar(u8, rest, '"') orelse return error.BadPatch];
+                if (std.mem.endsWith(u8, prefix, "/0")) continue;
+                if (line[0] == '+') {
+                    try out.append(testing.allocator, prefix);
+                } else for (out.items, 0..) |had, i| {
+                    if (!std.mem.eql(u8, had, prefix)) continue;
+                    _ = out.orderedRemove(i);
+                    break;
+                } else return error.BadPatch;
+            }
+        }
+    }
+}
+
+test "gvproxy hands over a connection to any placeholder: none is in a network it refuses, and the boundary dials none" {
+    var refused: std.ArrayList([]const u8) = .empty;
+    defer refused.deinit(testing.allocator);
+    try gvproxyRefuses(&refused);
+    // The list was read: it holds the networks of the word `private` and those refused always.
+    for ([_][]const u8{ "10.0.0.0/8", "198.18.0.0/15", "168.63.129.16/32" }) |want| {
+        for (refused.items) |had| {
+            if (std.mem.eql(u8, had, want)) break;
+        } else return error.NotRead;
+    }
+    var p: Placeholders = .{};
+    defer p.deinit();
+    var name_buf: [32]u8 = undefined;
+    for (0..2 * capacity) |i| {
+        const a = address(p.give(try std.fmt.bufPrint(&name_buf, "h{d}.example", .{i})).?, 443);
+        try testing.expect(!net.isPublic(a));
+        const ip = std.mem.bigToNative(u32, a.ip);
+        for (refused.items) |prefix| {
+            const slash = std.mem.findScalar(u8, prefix, '/').?;
+            if (std.mem.findScalar(u8, prefix, ':') != null) continue;
+            const bits = try std.fmt.parseInt(u6, prefix[slash + 1 ..], 10);
+            var text: [32]u8 = undefined;
+            const of = net.Address.parse(try std.fmt.bufPrint(&text, "{s}:0", .{prefix[0..slash]})).?;
+            if ((ip ^ std.mem.bigToNative(u32, of.ip)) >> @intCast(32 - bits) == 0) {
+                std.debug.print("placeholder {d}.{d}.{d}.{d} is in {s}\n", .{ ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, prefix });
+                return error.Refused;
+            }
+        }
     }
 }

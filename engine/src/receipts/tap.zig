@@ -8,8 +8,9 @@
 //! newest the disk then held; the stretch of a checkpoint holds the lines from the checkpoint taken
 //! just before it, on the same computer, up to it. The mark of a moment, a `control` line, goes in
 //! before the first line after that moment: once a mark names a checkpoint or a newer one, its
-//! helper's lines of that source from before it have all come. `Tap` reads one source, and `Taps`
-//! all four, each by the same rules.
+//! helper's lines of that source from before it have all come, but for a mark that says some may still
+//! come (`unread`), with a gap before it. `Tap` reads one source, and `Taps` all four, each by the same
+//! rules.
 //!
 //! Each start of a computer has a helper of its own, one process, whose first line is a mark: where
 //! the disk was as it started. The engine's lines say when a helper may run and when it is known
@@ -34,6 +35,17 @@ const std = @import("std");
 const receipts = @import("export.zig");
 
 const Line = receipts.Line;
+
+/// The field of an engine's line that says it was written again, in place of one the record lost.
+pub const written_again = "written_again";
+
+/// The first line missing where `l` says that the record lost its lines from there to its end, as a
+/// start found it (`recorder.Scope`): whatever sources wrote them.
+fn lostFrom(l: *const Line) ?u64 {
+    if (!std.mem.eql(u8, l.kind, "gap") or !receipts.fromOutside(l, "recorder")) return null;
+    if (l.object.get("count") != null or l.object.get("named") == null) return null;
+    return receipts.intField(l.object, "first_line");
+}
 
 /// A source of the helper's.
 pub const Which = enum {
@@ -144,6 +156,26 @@ pub const Stretch = struct { id: u64, seq: u64, before: u64, restored: bool };
 /// What a record says of where the lines of each source of its helpers belong.
 pub const Taps = struct {
     of: std.EnumArray(Which, Tap),
+    /// Where the record lost its lines up to what was its end then, in order.
+    losses: std.ArrayList(Loss) = .empty,
+
+    /// The lines lost may have been of each checkpoint whose own line was among them, written again
+    /// after it, and of the next one taken: what ran went on while the engine was gone.
+    pub const Loss = struct {
+        /// The line that says so.
+        seq: u64,
+        /// The last checkpoint taken before it, and the first after it that is no line written again.
+        after: u64,
+        upto: u64 = Tap.no_end,
+
+        fn reaches(g: *const Loss, s: *const Stretch) bool {
+            return g.after < s.id and g.upto > s.before;
+        }
+
+        fn toldBy(g: *const Loss, s: *const Stretch, told: ?*const Stretch) bool {
+            return g.reaches(s) and !(if (told) |before| g.reaches(before) else false);
+        }
+    };
 
     /// `expected`: `Tap.expected`, the same for each source of a helper.
     pub fn init(expected: bool) Taps {
@@ -152,6 +184,8 @@ pub const Taps = struct {
 
     pub fn deinit(ts: *Taps, gpa: std.mem.Allocator) void {
         for (&ts.of.values) |*t| t.deinit(gpa);
+        ts.losses.deinit(gpa);
+        ts.losses = .empty;
     }
 
     /// Another that says the same, and goes on by itself.
@@ -159,6 +193,7 @@ pub const Taps = struct {
         var out: Taps = .init(false);
         errdefer out.deinit(gpa);
         for (&ts.of.values, &out.of.values) |*t, *o| try t.cloneInto(o, gpa);
+        out.losses = try ts.losses.clone(gpa);
         return out;
     }
 
@@ -177,8 +212,12 @@ pub const Taps = struct {
     /// Takes in the next line of the record: whole, or not at all when there is no memory.
     pub fn take(ts: *Taps, gpa: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
         for (&ts.of.values) |*t| try t.room(gpa);
+        try ts.losses.ensureUnusedCapacity(gpa, 1);
         if (receipts.fromEngine(l)) {
+            ts.takenAfterLoss(l);
             for (&ts.of.values) |*t| t.engineLine(l);
+        } else if (lostFrom(l) != null) {
+            ts.losses.appendAssumeCapacity(.{ .seq = l.seq, .after = ts.of.getPtrConst(.disk_tap).lastTaken() });
         } else if (receipts.fromOutside(l, "recorder")) {
             ts.countLine(l);
         } else if (Which.of(l)) |w| try ts.of.getPtr(w).ownLine(gpa, l);
@@ -187,6 +226,24 @@ pub const Taps = struct {
     /// Takes in a line that names a checkpoint, and is no mark: as `take`.
     pub fn fact(ts: *Taps, gpa: std.mem.Allocator, seq: u64, tag: Tag) error{OutOfMemory}!void {
         return ts.of.getPtr(tag.which).fact(gpa, seq, tag.since);
+    }
+
+    /// Ends the last loss at the checkpoint `l` takes, unless its line is one written again.
+    fn takenAfterLoss(ts: *Taps, l: *const Line) void {
+        if (ts.losses.items.len == 0 or !std.mem.eql(u8, l.kind, "computer_checkpoint")) return;
+        const last = &ts.losses.items[ts.losses.items.len - 1];
+        if (last.upto != Tap.no_end or !isTrue(l, "taken") or isTrue(l, written_again)) return;
+        last.upto = receipts.intField(l.object, "checkpoint") orelse return;
+    }
+
+    /// The line that says what the record lost last before line `seq`.
+    pub fn lossBefore(ts: *const Taps, seq: u64) ?u64 {
+        var i = ts.losses.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (ts.losses.items[i].seq < seq) return ts.losses.items[i].seq;
+        }
+        return null;
     }
 
     /// What the recorder says of a count.
@@ -228,6 +285,7 @@ pub const Taps = struct {
     /// Whether some line of the record names a checkpoint, or may: else each stretch is cut by the
     /// places of its lines.
     pub fn names(ts: *const Taps) bool {
+        if (ts.losses.items.len > 0) return true;
         for (&ts.of.values) |*t| if (t.helpers.items.len > 0) return true;
         return false;
     }
@@ -244,6 +302,7 @@ pub const Taps = struct {
     /// no earlier one need be asked.
     pub fn holds(ts: *const Taps, l: *const Line, s: *const Stretch, told: ?*const Stretch) ?bool {
         if (Which.of(l)) |w| return ts.of.getPtrConst(w).holds(l, s);
+        if (lostFrom(l) != null) for (ts.losses.items) |*g| if (g.seq == l.seq) return g.toldBy(s, told);
         const t, const count = ts.gapCount(l) orelse return null;
         if (count.helper == null) return null;
         // One let go is told by no line (`said`).
@@ -262,9 +321,10 @@ pub const Taps = struct {
         return null;
     }
 
-    /// Whether `l` says that changes of the disk are missing: a gap of the disk tap's count, or one
-    /// it says itself.
+    /// Whether `l` says that changes of the disk are missing: a gap of the disk tap's count, one it
+    /// says itself, or lines of the record lost, for any source's may be among them.
     pub fn saysFilesMissing(ts: *const Taps, l: *const Line) bool {
+        if (lostFrom(l) != null) return true;
         if (std.mem.eql(u8, l.kind, "disk_gap")) return receipts.fromOutside(l, "disk_tap");
         const t, _ = ts.gapCount(l) orelse return false;
         return t == ts.of.getPtrConst(.disk_tap);
@@ -275,6 +335,9 @@ pub const Taps = struct {
         var out: ?[2]u64 = null;
         for (&ts.of.values) |*t| if (t.window(s, told)) |w| {
             out = if (out) |o| .{ @min(o[0], w[0]), @max(o[1], w[1]) } else w;
+        };
+        for (ts.losses.items) |*g| if (g.toldBy(s, told)) {
+            out = if (out) |o| .{ @min(o[0], g.seq - 1), @max(o[1], g.seq) } else .{ g.seq - 1, g.seq };
         };
         return out;
     }
@@ -348,11 +411,14 @@ pub const Tap = struct {
     const Save = struct { save: u64, seq: u64 };
 
     /// A helper heard: its process, the checkpoint its first mark named, the line its first count
-    /// opened at, that its time began at, and the newest mark read of it.
-    const Helper = struct { process: u64, born: ?u64 = null, at: u64, from: u64, newest: u64 };
-    /// A count of the source; its helper, null when its lines name no checkpoint; and the newest
-    /// mark read of the helper before the count opened: an older line in it is one sent again.
-    const Count = struct { id: u64, helper: ?u32, held: ?u64 = null };
+    /// opened at, that its time began at, the newest mark read of it, or the checkpoint before it, and
+    /// its marks read.
+    const Helper = struct { process: u64, born: ?u64 = null, at: u64, from: u64, newest: u64, marks: Marks = .{} };
+    /// The newest mark read of a helper, and the newest that says no line from before it is to come.
+    const Marks = struct { any: ?u64 = null, whole: ?u64 = null };
+    /// A count of the source; its helper, null when its lines name no checkpoint; the marks read of the
+    /// helper before the count opened; and the last line of the count that is one of those again.
+    const Count = struct { id: u64, helper: ?u32, held: Marks = .{}, again: u64 = 0 };
     /// The first and the last line that name a checkpoint.
     const Span = struct { since: u64, first: u64, last: u64 };
 
@@ -429,7 +495,9 @@ pub const Tap = struct {
         const since = receipts.intField(l.object, "since") orelse return;
         if (!isMark(l)) return t.fact(gpa, l.seq, since);
         const late = if (l.object.get("late")) |v| v == .bool and v.bool else false;
+        const unread = if (l.object.get("unread")) |v| v == .bool and v.bool else false;
         t.mark(count, since, late);
+        t.markRead(l.seq, count, since, unread);
     }
 
     /// Takes in a line of the source that names the checkpoint `since`, and is no mark.
@@ -472,8 +540,7 @@ pub const Tap = struct {
             }
         } else if (std.mem.eql(u8, l.kind, "computer_checkpoint")) {
             const id = receipts.intField(l.object, "checkpoint") orelse return;
-            const was_taken = if (l.object.get("taken")) |v| v == .bool and v.bool else false;
-            if (was_taken) t.checkpoint(l.seq, id) else t.back();
+            if (isTrue(l, "taken")) t.checkpoint(l.seq, id) else t.back();
         }
     }
 
@@ -576,10 +643,14 @@ pub const Tap = struct {
     // --- What the recorder says of the source's counts.
 
     fn countOf(t: *const Tap, id: u64) ?*const Count {
+        return &t.counts.items[t.countAt(id) orelse return null];
+    }
+
+    fn countAt(t: *const Tap, id: u64) ?usize {
         var i = t.counts.items.len;
         while (i > 0) {
             i -= 1;
-            if (t.counts.items[i].id == id) return &t.counts.items[i];
+            if (t.counts.items[i].id == id) return i;
         }
         return null;
     }
@@ -611,7 +682,7 @@ pub const Tap = struct {
             break :new @intCast(t.helpers.items.len - 1);
         };
         const helper = &t.helpers.items[h];
-        t.counts.appendAssumeCapacity(.{ .id = id, .helper = h, .held = if (helper.born != null) helper.newest else null });
+        t.counts.appendAssumeCapacity(.{ .id = id, .helper = h, .held = helper.marks });
         if (!mine) {
             t.gone(t.time.helper);
             t.time = .{ .on = true, .from = seq, .floor = t.lastTaken(), .helper = h, .count = id, .stands = .open };
@@ -720,6 +791,18 @@ pub const Tap = struct {
         t.newest_mark = @max(t.newest_mark orelse 0, since);
     }
 
+    /// The mark of `since` is the line numbered `seq`, for what is sent again (`sentAgain`).
+    fn markRead(t: *Tap, seq: u64, count: u64, since: u64, unread: bool) void {
+        const i = t.countAt(count) orelse return;
+        const c = &t.counts.items[i];
+        if (c.held.any) |any| if (since <= any) {
+            c.again = seq;
+        };
+        const marks = &t.helpers.items[c.helper orelse return].marks;
+        marks.any = @max(marks.any orelse 0, since);
+        if (!unread) marks.whole = @max(marks.whole orelse 0, since);
+    }
+
     /// A helper's first mark says where its disk was as it started. Checkpoints taken in its time
     /// and before that are an earlier helper's, never heard. One older than a save the computer
     /// went back from is of the helper from before.
@@ -777,14 +860,21 @@ pub const Tap = struct {
         if (since < s.before or since >= s.id) return false;
         const counted = receipts.countedOf(l) orelse return true;
         const c = t.countOf(counted.count) orelse return true;
-        // One sent again in a new count names an older checkpoint than a mark the record held of an
-        // earlier one, and so held the line before it. Within a count no line is sent twice, and
-        // each is taken at its word whatever its place.
-        if (c.held) |held| if (since < held) return false;
+        if (sentAgain(c, l.seq, since)) return false;
         // What a helper from before the save did after it was put away.
         const h = c.helper orelse return true;
         if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return false;
         return true;
+    }
+
+    /// Whether the line numbered `seq` of the count `c`, which names the checkpoint `since`, is one the
+    /// record held in an earlier count. A helper sends its lines in order, so the record held every line
+    /// that is before a mark it held: those before that mark comes again, and those from before the
+    /// moment of a mark that left none to come. After a mark that says some may still come, a line from
+    /// before it may be one of those: it is shown, at worst twice, for no other line says what it does.
+    /// Within a count no line is sent twice, and each is taken at its word whatever its place.
+    fn sentAgain(c: *const Count, seq: u64, since: u64) bool {
+        return seq < c.again or if (c.held.whole) |whole| since < whole else false;
     }
 
     /// The gap kept that the line numbered `seq` says, one of a count whose lines name checkpoints.
@@ -833,6 +923,11 @@ pub const Tap = struct {
         return out;
     }
 };
+
+fn isTrue(l: *const Line, field: []const u8) bool {
+    const v = l.object.get(field) orelse return false;
+    return v == .bool and v.bool;
+}
 
 /// The process a count's opening names: any number of 64 bits, which JSON's reader gives as text
 /// past what a signed one holds.

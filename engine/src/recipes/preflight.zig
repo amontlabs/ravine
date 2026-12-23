@@ -17,6 +17,7 @@ const std = @import("std");
 const catalog = @import("catalog.zig");
 const toml = @import("toml.zig");
 const nix = @import("nix.zig");
+const Machine = @import("machine.zig").Machine;
 
 const Writer = std.Io.Writer;
 const Recipe = toml.Recipe;
@@ -30,6 +31,22 @@ pub const default_cpus: u8 = 4;
 pub const default_memory_mib: u64 = 4096;
 /// The base system's own disk.
 pub const default_disk_mib: u64 = 8 * 1024;
+
+/// The CPUs and the memory of `recipe`'s computers.
+pub fn machineOf(recipe: *const Recipe) Machine {
+    return .{ .cpus = recipe.computer.cpus orelse default_cpus, .memory_mib = @intCast(recipe.computer.memory_mib orelse default_memory_mib) };
+}
+
+/// The least a disk kept for `recipe` holds, in bytes: the size the recipe names. One that names
+/// none takes the base system's own, whatever that is.
+pub fn diskAsked(recipe: *const Recipe) u64 {
+    return (recipe.computer.disk_mib orelse 0) * 1024 * 1024;
+}
+
+/// How large the disk of `recipe`'s computers is, in bytes.
+pub fn diskBytes(recipe: *const Recipe) u64 {
+    return (recipe.computer.disk_mib orelse default_disk_mib) * 1024 * 1024;
+}
 
 /// What the host can give one computer.
 pub const HostBounds = struct {

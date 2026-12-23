@@ -12,6 +12,7 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const loop = @import("loop");
+const recorder = @import("recorder");
 const drivers = @import("drivers");
 const client_mod = @import("client");
 const support = @import("support");
@@ -19,6 +20,7 @@ const support = @import("support");
 const api = engine.api;
 const core = engine.core;
 const sys = io.sys;
+const socket = io.socket;
 const testing = std.testing;
 const gpa = testing.allocator;
 const accepted = support.accepted;
@@ -55,6 +57,11 @@ test "the engine refuses, by name, a data directory it must not use" {
     const ds: [100]u8 = @splat('d');
     const long = try sys.pathZ(&long_buf, "{s}/{s}", .{ tmp.path(), &ds });
     try startFails(error.SocketPathTooLong, .{ .data = long, .driver = mock.driver() });
+    // One with room for the engine's socket and not for a helper's: no computer would start there.
+    const short = try sys.pathZ(&long_buf, "{s}/{s}", .{ tmp.path(), ds[0 .. 80 - tmp.path().len - 1] });
+    try testing.expectEqual(@as(usize, 80), short.len);
+    try startFails(error.SocketPathTooLong, .{ .data = short, .driver = mock.driver() });
+    try testing.expectError(error.NotFound, sys.stat(short));
 
     // A layout of a later Ravine.
     const later = try tmp.sub(&buf, "later");
@@ -1139,6 +1146,274 @@ test "a connection that cannot be taken pauses taking them, and the loop waits r
     _ = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }));
     stopped = true;
     try r.stop(gpa);
+}
+
+/// A computer whose programs ask for one new link after another: the next one waits as soon as the
+/// engine took one, so that what drivers hand in never ends while `asks`.
+const Asking = struct {
+    mock: drivers.MockDriver = .{},
+    computer: api.ComputerId = @fromBackingInt(1),
+    asks: std.atomic.Value(bool) = .init(false),
+    /// While set, the loop is held at the end of the link it took last.
+    holds: std.atomic.Value(bool) = .init(false),
+    taken: std.atomic.Value(u64) = .init(0),
+    said: std.atomic.Value(u64) = .init(0),
+
+    fn driver(a: *Asking) drivers.Driver {
+        var d = a.mock.driver();
+        d.taken_fn = next;
+        return d;
+    }
+
+    fn next(ctx: *anyopaque, _: core.input.Said) void {
+        const mock: *drivers.MockDriver = @ptrCast(@alignCast(ctx));
+        const a: *Asking = @alignCast(@fieldParentPtr("mock", mock));
+        _ = a.taken.fetchAdd(1, .release);
+        if (a.asks.load(.acquire)) a.ask() catch |err| std.debug.panic("a link was not queued: {t}", .{err});
+        while (a.holds.load(.acquire)) sys.sleepMs(1);
+    }
+
+    fn ask(a: *Asking) !void {
+        const n = a.said.fetchAdd(1, .monotonic) + 1;
+        var buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "https://example.com/?n={d}", .{n});
+        a.mock.mutex.lock();
+        defer a.mock.mutex.unlock();
+        const sink = a.mock.sink orelse return error.NoSink;
+        try sink.observeSaid(.{ .link_requested = .{ .computer = a.computer, .helper_gen = 1, .url = try api.Url.init(url) } }, .{ .computer = a.computer, .helper_gen = 1, .n = n });
+    }
+
+    /// Whether the engine took `n` links in all, before `patience_ms` went by.
+    fn tookWithin(a: *const Asking, n: u64) bool {
+        const from = sys.tryAwakeNs() catch 0;
+        while (a.taken.load(.acquire) < n) {
+            if ((sys.tryAwakeNs() catch 0) -| from > patience_ms * std.time.ns_per_ms) return false;
+            sys.sleepMs(1);
+        }
+        return true;
+    }
+
+    const patience_ms = 20_000;
+};
+
+test "a computer whose programs ask for links without end keeps no caller waiting, nor the engine from its stop" {
+    var a: Asking = .{};
+    var tmp = try support.TmpDir.make("eng-asking");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = a.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+    var stopped = false;
+    defer if (!stopped) r.kill(gpa) catch {};
+    // The links end first, or the engine of a failed test would never stop.
+    defer a.asks.store(false, .release);
+    defer a.holds.store(false, .release);
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = Asking.patience_ms });
+    defer cl.close();
+    a.computer = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }))).computer.computer;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = a.computer } } }));
+    try support.waitIdle(tmp.path());
+
+    // Links that came while the loop was at one of them: those a turn leaves are taken at the next,
+    // without waiting for something else to wake it.
+    a.holds.store(true, .release);
+    try a.ask();
+    try testing.expect(a.tookWithin(1));
+    for (0..3 * 16) |_| try a.ask();
+    a.holds.store(false, .release);
+    try testing.expect(a.tookWithin(1 + 3 * 16));
+
+    a.asks.store(true, .release);
+    try a.ask();
+    try testing.expect(a.tookWithin(1000));
+    // A caller is answered while the links go on, and so is a stop of the engine.
+    _ = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } }));
+    const before = a.taken.load(.acquire);
+    try testing.expect(a.tookWithin(before + 100));
+    r.engine.requestStop();
+    try testing.expect(r.returnedWithin(Asking.patience_ms));
+    a.asks.store(false, .release);
+    stopped = true;
+    try r.stop(gpa);
+}
+
+/// The machine, whose awake time a test sets on: as after a turn of the loop that took long.
+const Later = struct {
+    var by_ns: std.atomic.Value(u64) = .init(0);
+    const vtable: sys.Sys.VTable = blk: {
+        var v = support.no_flush_sys.vtable.*;
+        v.awakeNs = awakeNs;
+        break :blk v;
+    };
+    const ops: sys.Sys = .{ .ctx = support.no_flush_sys.ctx, .vtable = &vtable };
+
+    fn awakeNs(ctx: *anyopaque) sys.ClockError!u64 {
+        return try support.no_flush_sys.vtable.awakeNs(ctx) + by_ns.load(.acquire);
+    }
+};
+
+/// A turn of the loop that takes long: while the loop is at a driver's word, a peer sends more of
+/// what it began, and then time passes.
+const LongTurn = struct {
+    mock: drivers.MockDriver = .{},
+    fd: sys.Fd = -1,
+    rest: []const u8 = "",
+    takes_ns: u64 = 0,
+    said: u64 = 0,
+    over: std.atomic.Value(bool) = .init(true),
+
+    fn driver(l: *LongTurn) drivers.Driver {
+        var d = l.mock.driver();
+        d.taken_fn = taken;
+        return d;
+    }
+
+    fn taken(ctx: *anyopaque, _: core.input.Said) void {
+        const mock: *drivers.MockDriver = @ptrCast(@alignCast(ctx));
+        const l: *LongTurn = @alignCast(@fieldParentPtr("mock", mock));
+        const n = socket.sendSome(l.fd, l.rest) catch 0;
+        if (n != l.rest.len) std.debug.panic("a peer sent {d} of its {d} bytes", .{ n, l.rest.len });
+        _ = Later.by_ns.fetchAdd(l.takes_ns, .release);
+        l.over.store(true, .release);
+    }
+
+    /// Sends the first `begun` bytes of `bytes` to `fd`, and once the engine took them off `its`, its
+    /// own end, has a turn of `takes_ns` during which more comes. The last `after` bytes come once
+    /// the engine has read those: as when the socket had no room for them.
+    fn during(l: *LongTurn, fd: sys.Fd, its: sys.Fd, bytes: []const u8, begun: usize, after: usize, takes_ns: u64) !void {
+        try testing.expectEqual(begun, try socket.sendSome(fd, bytes[0..begun]));
+        try support.waitFor(5_000, its, allRead);
+        l.fd = fd;
+        l.rest = bytes[begun .. bytes.len - after];
+        l.takes_ns = takes_ns;
+        l.said += 1;
+        l.over.store(false, .release);
+        // Of a computer the engine does not hold: it changes nothing.
+        const nobody: api.ComputerId = @fromBackingInt(99);
+        {
+            l.mock.mutex.lock();
+            defer l.mock.mutex.unlock();
+            try l.mock.sink.?.observeSaid(.{ .link_requested = .{ .computer = nobody, .helper_gen = 1, .url = try api.Url.init("https://example.com/") } }, .{ .computer = nobody, .helper_gen = 1, .n = l.said });
+        }
+        try support.waitFor(5_000, l, struct {
+            fn done(x: *LongTurn) bool {
+                return x.over.load(.acquire);
+            }
+        }.done);
+        if (after == 0) return;
+        try support.waitFor(5_000, its, allRead);
+        // The engine goes on turning with the rest of the frame still to come.
+        sys.sleepMs(20);
+        try testing.expectEqual(after, try socket.sendSome(fd, bytes[bytes.len - after ..]));
+    }
+
+    fn allRead(fd: sys.Fd) bool {
+        return socket.bytesWaiting(fd) == 0;
+    }
+};
+
+/// One frame of the boundary of computer 1, as its helper sends it to the record's socket.
+fn boundaryFrame(buf: []u8, f: recorder.counts.Frame) ![]const u8 {
+    const envelope = loop.record_server.envelope_size;
+    const body = try recorder.counts.encode(buf[envelope..], f);
+    std.mem.writeInt(u32, buf[0..4], @intCast(8 + 2 + body.len), .little);
+    std.mem.writeInt(u64, buf[4..12], 1, .little);
+    buf[12] = 0;
+    buf[13] = @backingInt(recorder.Source.Outside.boundary);
+    return buf[0 .. envelope + body.len];
+}
+
+/// What the engine answers on the record's socket: what it is, and its first two numbers.
+fn recordAnswer(fd: sys.Fd) ![3]u64 {
+    var got: [loop.record_server.reply_size]u8 = undefined;
+    var len: usize = 0;
+    var waited: u32 = 0;
+    while (len < got.len) {
+        if (try socket.recvSome(fd, got[len..])) |n| {
+            if (n == 0) return error.LinkClosed;
+            len += n;
+            continue;
+        }
+        if (waited == 5_000) return error.Timeout;
+        waited += 1;
+        sys.sleepMs(1);
+    }
+    return .{ got[14], std.mem.readInt(u64, got[15..23], .little), std.mem.readInt(u64, got[23..31], .little) };
+}
+
+test "a turn of the loop that takes long ends no source and no caller for what came while it lasted" {
+    var l: LongTurn = .{};
+    var tmp = try support.TmpDir.make("eng-long");
+    defer tmp.remove();
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = l.driver(), .ops = &Later.ops });
+    var stopped = false;
+    defer if (!stopped) r.kill(gpa) catch {};
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+    defer cl.close();
+    const main = (try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }))).computer.computer;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = main } } }));
+    try support.waitIdle(tmp.path());
+
+    var pbuf: sys.PathBuf = undefined;
+    const link = try socket.connect(try tmp.sub(&pbuf, "run/record.sock"));
+    defer socket.close(link);
+    try socket.setNonBlocking(link);
+    var buf: [512]u8 = undefined;
+    const hello = try boundaryFrame(&buf, .{ .hello = .{ .process = 7, .version = 1, .resume_count = null } });
+    try testing.expectEqual(hello.len, try socket.sendSome(link, hello));
+    const welcome = try recordAnswer(link);
+    try testing.expectEqual(@as(u64, 1), welcome[0]);
+    const count = welcome[1];
+    const its = for (&r.engine.records.conns) |*c| {
+        if (c.fd >= 0) break c.fd;
+    } else return error.TestUnexpectedResult;
+
+    // A line whose first bytes were read before the turn: longer than a frame may take.
+    const line = try boundaryFrame(&buf, .{ .line = .{ .count = count, .n = 1, .kind = "host_reached", .fields = "{\"host\":\"pypi.org\"}" } });
+    try l.during(link, its, line, 20, 10, 6 * std.time.ns_per_s);
+    try testing.expectEqual([3]u64{ 2, count, 1 }, try recordAnswer(link));
+    // A sign of life that came during a turn longer than a source may be quiet. The line after it
+    // is answered once the turn is over.
+    const beat = try boundaryFrame(&buf, .{ .heartbeat = .{ .count = count, .last = 1 } });
+    try l.during(link, its, beat, 0, 0, 61 * std.time.ns_per_s);
+    const second = try boundaryFrame(&buf, .{ .line = .{ .count = count, .n = 2, .kind = "host_reached", .fields = "{\"host\":\"npmjs.org\"}" } });
+    try testing.expectEqual(second.len, try socket.sendSome(link, second));
+    try testing.expectEqual([3]u64{ 2, count, 2 }, try recordAnswer(link));
+
+    // A caller whose hello was half read.
+    const accepts = r.engine.stats.load(.accepted) + 1;
+    const caller = try socket.connect(try loop.datadir.socketPathOf(&pbuf, tmp.path()));
+    defer socket.close(caller);
+    var waited: u32 = 0;
+    while (r.engine.stats.load(.accepted) < accepts) : (waited += 1) {
+        if (waited == 5_000) return error.Timeout;
+        sys.sleepMs(1);
+    }
+    const theirs = for (&r.engine.conns) |*c| {
+        if (c.fd >= 0 and !c.ready) break c.fd;
+    } else return error.TestUnexpectedResult;
+    var versions: api.Hello = .{ .versions = .{}, .role = .command };
+    try versions.versions.append(api.version);
+    const frame = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(frame);
+    const greeting = socket.encodeMessageVersioned(frame, api.version, .hello, 0, 0, &socket.no_nonce, &versions);
+    try l.during(caller, theirs, greeting, 10, 10, 6 * std.time.ns_per_s);
+    var read: u64 = 0;
+    const answer = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(answer);
+    socket.setTimeouts(caller, 5_000);
+    const got = socket.readFrame(caller, answer, &read);
+    try testing.expect(got == .message);
+    try testing.expectEqual(api.Kind.welcome, got.message.header.kind);
+
+    stopped = true;
+    try r.stop(gpa);
+    // A peer that goes with the engine ends no count: nothing in the record says a line is missing.
+    var found: sys.PathBuf = undefined;
+    const record = try tmp.sub(&pbuf, "record");
+    for ([_][]const u8{ "\"kind\":\"gap\"", "\"kind\":\"silence\"" }) |kind| {
+        try testing.expectEqual(@as(?[]const u8, null), try support.findInFiles(gpa, record, kind, &found));
+    }
 }
 
 test "engine.stop enforces idle, managed-by-app, force, and pinned-history invariants" {

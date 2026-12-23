@@ -59,7 +59,7 @@ enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
         case .event, .control, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved: return .control
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network, .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected: return .control
         }
     }
 }
@@ -238,10 +238,15 @@ enum WorkbenchFormat {
     /// another (`4 Dec 14:02:11`), and with its year too in another year.
     static func moment(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs(), seconds: Bool = true) -> String {
         let clock = seconds ? clock(ns: ns) : hourMinute(ns: ns)
+        return dayUnlessToday(ns: ns, nowNs: nowNs).map { "\($0) \(clock)" } ?? clock
+    }
+
+    /// The date of a moment, with its year when that is another; nil on the day of `nowNs`.
+    static func dayUnlessToday(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs()) -> String? {
         let (then, _) = localParts(ns: ns)
         let (now, _) = localParts(ns: nowNs)
-        if then.tm_year == now.tm_year, then.tm_yday == now.tm_yday { return clock }
-        return "\(date(then, withYear: then.tm_year != now.tm_year)) \(clock)"
+        if then.tm_year == now.tm_year, then.tm_yday == now.tm_yday { return nil }
+        return date(then, withYear: then.tm_year != now.tm_year)
     }
 
     /// Right-aligned per-line metric matching `lineMetric(l)` in `design/workbench/index.html`.

@@ -536,7 +536,8 @@ test "every shipped rule applies to the kind its reading map gives the provider'
 }
 
 /// A WebSocket of a computer as the boundary reads it (`relayUpgraded`): one reader of each
-/// direction for the whole socket, each message a document, every fact under request 1.
+/// direction for the whole socket, each message a document. Every fact is under request 1, as in a
+/// record written before each call of a socket had a number of its own (`RecordSink.turns`).
 const Socket = struct {
     lines: *Lines,
     up: *rmap.Body(Lines),

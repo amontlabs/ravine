@@ -39,7 +39,7 @@
 //! pieces read so far, across drains.
 //!
 //! A slot the kernel has reserved (its head is past it) and not committed for `stall_drains_max`
-//! drains is passed over: a record whose pieces never came, with its whole reservation, or a slot
+//! drains that count (`Reader.counts_stalls`) is passed over: a record whose pieces never came, with its whole reservation, or a slot
 //! whose header never came. The reader's cursor moves past it and the next record says how many
 //! slots were passed over, with the kernel's drops a header that was passed over carried. But the
 //! tail the kernel sees stays pinned before the range: a vCPU that was paused (on SMP a vCPU
@@ -370,6 +370,10 @@ pub const Reader = struct {
     carried_more: [rings]bool = .{ false, false },
     /// Drains that found the reader's next slot reserved and not committed, by ring.
     stalls: [rings]u32 = .{ 0, 0 },
+    /// Whether a drain that finds a slot reserved and not written counts towards passing it over. The
+    /// caller leaves it true only for drains between which the guest had time to write: not for one
+    /// that follows another at once, nor while no vCPU runs.
+    counts_stalls: bool = true,
     /// With a budget of one slot and a range pinned: whether the next drain looks at the pins.
     retire_turn: [rings]bool = .{ false, false },
     /// The first slot `finishCount` passed over with no pin left to keep it: the tail stays
@@ -467,8 +471,8 @@ pub const Reader = struct {
                     r.stalls[ri] = 0;
                     return .empty;
                 }
-                r.stalls[ri] += 1;
-                if (r.stalls[ri] < stall_drains_max) {
+                if (r.counts_stalls) r.stalls[ri] += 1;
+                if (!r.counts_stalls or r.stalls[ri] < stall_drains_max) {
                     return if (r.has_staged[ri]) .pieces_pending else .empty;
                 }
                 if (!r.passOver(ri)) return .pieces_pending;

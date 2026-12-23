@@ -35,7 +35,9 @@ import Testing
         #expect(ServiceName.suggested(from: "LM Studio") == "lm-studio")
         #expect(ServiceName.suggested(from: "  9lives ") == "lives")
         #expect(ServiceName.suggested(from: "123") == "")
-        for text in ["Ollama!", "a--b", String(repeating: "x", count: 80), "über", "", "---"] {
+        for text in ["Ollama!", "a--b", String(repeating: "x", count: 80), "über", "", "---",
+            // The mark before the next word is where the length ends.
+            String(repeating: "x", count: 31) + " y", String(repeating: "x", count: 30) + " y"] {
             let s = ServiceName.suggested(from: text)
             #expect(s.isEmpty || ServiceName.isValid(s), "\(text) -> \(s)")
         }
@@ -77,9 +79,16 @@ import Testing
         #expect(ServiceRuleText.allCallsRule(port: 8787).isAllCalls)
         let fieldOnly = draft(key: "model", values: ["x"]).rule(port: 8787)
         #expect(fieldOnly != nil && fieldOnly?.isAllCalls == false)
+        // A path is how the calls start: `/` alone lets every call through, and names none either.
+        #expect(draft(path: "/").rule(port: 8787) == nil && draft(path: "/").problem == draft().problem)
+        #expect(Rule(id: "cli", action: .allow, host: "", path: "/", service: 8787).isAllCalls)
+        #expect(!Rule(id: "cli", action: .allow, host: "", method: "GET", path: "/", service: 8787).isAllCalls)
+        #expect(ServiceRuleText.callsPhrase(method: "", path: "/", field: nil) == "all calls")
+        #expect(ServiceRuleText.callsPhrase(method: "GET", path: "/", field: nil) == "GET")
+        #expect(draft(action: .deny, path: "/").rule(port: 8787)?.isAllCalls == false, "denying every call is a rule")
         // Whatever a draft names, the rule it makes is not All calls.
         for method in ["", "GET"] {
-            for path in ["", "/a"] {
+            for path in ["", "/", "//", "/a"] {
                 for key in ["", "k"] {
                     if let rule = draft(method: method, path: path, key: key, values: key.isEmpty ? [] : ["v"]).rule(port: 2000) {
                         #expect(!rule.isAllCalls, "\(method) \(path) \(key)")
@@ -264,10 +273,10 @@ import Testing
 // MARK: - A held call is answered once
 
 @Suite struct ServiceAskAnswerTests {
-    private func line(service: UInt16, rule: String = "") -> AskLineRow {
+    private func line(service: UInt16, rule: String = "", host: String = "registry.npmjs.org", path: String = "/api/chat") -> AskLineRow {
         Wire.decode(AskLineRow.self, [
-            "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": 3, "host": service == 0 ? "registry.npmjs.org" : "",
-            "port": 0, "method": "POST", "path": "/api/chat", "body_sha256": NSNull(), "rule_version": 1, "status": "held",
+            "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": 3, "host": service == 0 ? host : "",
+            "port": 0, "method": "POST", "path": path, "body_sha256": NSNull(), "rule_version": 1, "status": "held",
             "answer": NSNull(), "copies": 1, "revision": 1, "rule": rule, "tool": "", "service": service,
         ] as [String: Any])
     }
@@ -280,6 +289,22 @@ import Testing
         #expect(AskAnswers.offered(for: line(service: 0)).map(\.action) == [.deny, .alwaysDeny, .allowAndAdd, .allowOnce])
         #expect(AskAction.serviceAnswers == [.allowOnce, .deny])
         #expect(AskAnswers.offered(for: line(service: 11434)).allSatisfy { !$0.why.isEmpty })
+    }
+
+    /// A host no rule can name offers no rule either.
+    @Test func aHostNoRuleCanNameOffersAllowOnceAndDenyAndNothingElse() {
+        for host in ["my_app.example.com", "_dmarc.example.com", "a-.example.com", "example.1com", "single"] {
+            #expect(AskAnswers.offered(for: line(service: 0, host: host)).map(\.action) == [.deny, .allowOnce], "\(host)")
+        }
+        for host in ["cdn.playwright.dev", "a-b.example.com", "xn--caf-dma.fr", "1.example.com"] {
+            #expect(AskAnswers.offered(for: line(service: 0, host: host)).count == 4, "\(host)")
+        }
+    }
+
+    /// What a request asks for besides its path is read apart from its host.
+    @Test func theWholeOfARequestKeepsItsHostApart() {
+        #expect(AskAnswers.whole(line(service: 0), from: "api.acme.dev") == "POST api.acme.dev/api/chat")
+        #expect(AskAnswers.whole(line(service: 0, path: "(asks for DELETE) /v1/x"), from: "api.acme.dev") == "POST api.acme.dev (asks for DELETE) /v1/x")
     }
 
     /// The shared fixture's held line of a service offers what the app offers.
@@ -432,6 +457,8 @@ import Testing
         let set = try stored(#""kind":"header_set","id":3,"call":1,"port":11434,"name":"host","was":"localhost:11434""#)
         #expect(set.kind == .headerSet && EpistemicClassifier.classify(recordLine: set) == .fact)
         #expect(WorkbenchRecordFormatter.controlText(set) == "Host set on call 1 to port 11434 (was localhost:11434)")
+        let again = try stored(#""kind":"service_reconnected","id":3,"call":2,"port":11434"#)
+        #expect(WorkbenchRecordFormatter.controlText(again) == "Connected to port 11434 again")
         let removed = try stored(#""kind":"header_removed","id":3,"call":1,"port":11434,"name":"origin","count":2"#)
         #expect(removed.kind == .headerRemoved && EpistemicClassifier.classify(recordLine: removed) == .fact)
         #expect(WorkbenchRecordFormatter.controlText(removed) == "Origin removed from call 1 to port 11434 (2)")
@@ -519,6 +546,20 @@ import Testing
         #expect(g.servicePresets.isEmpty)
     }
 
+    /// The id of a service in a manifest may start with a digit, which the name of a grant may not:
+    /// the step of the extension grants the port under a name the engine takes.
+    @Test func theStepGrantsAPortUnderANameTheEngineTakes() {
+        func name(_ id: String, _ label: String = "Renderer") -> String {
+            ServicePresetLines.grantName(ExtensionServicePreset(id: id, name: label, port: 8188))
+        }
+        #expect(name("ollama") == "ollama")
+        #expect(name("3d-renderer") == "d-renderer")
+        #expect(name("123") == "renderer" && name("123", "456") == "service-8188")
+        for id in ["ollama", "3d-renderer", "0", String(repeating: "9", count: 64), String(repeating: "a", count: 64)] {
+            #expect(ServiceName.isValid(name(id)) && ServiceName.isValid(name(id, "")), "\(id)")
+        }
+    }
+
     @Test func theWordsOfTheStepNameTheComputerAndThePort() {
         #expect(CopyTemplate.fill(DesignCopy.Extensions.serviceGrantStep, ["computer": "dev-box", "port": "11434"]) == "Let dev-box reach port 11434 on this Mac")
         #expect(CopyTemplate.fill(DesignCopy.Hosts.serviceConfirm, ["computer": "dev-box", "port": "11434"]) == "Let dev-box reach port 11434 on this Mac")
@@ -571,6 +612,31 @@ import Testing
     }
 
     /// A revoke then a grant of the same port is a grant of its own: another id.
+    /// A port granted with All calls, revoked, and granted again, by hand or as a step of an extension:
+    /// the rule is still there, and the question before Grant says what it lets through.
+    @Test func theQuestionBeforeAGrantSaysTheRulesAlreadyThere() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        h.engine.autoFinish = true
+        func kept(_ port: UInt16) -> (text: String, allCalls: Bool)? {
+            ServiceRulesKept.kept(h.store.projection?.rules ?? [], computer: c, port: port)
+        }
+        func run(_ action: UserAction) async throws {
+            await h.store.submitAnswered(action)
+            try await h.converge("\(action.kind)")
+        }
+        try await run(.grantService(computer: c, port: 1234, name: "lm-studio"))
+        try await run(.addServiceRule(computer: c, rule: ServiceRuleText.allCallsRule(port: 1234)))
+        try await run(.revokeService(computer: c, port: 1234))
+        #expect(kept(1234)?.text == "Rules for this port are here already: 1 rule." && kept(1234)?.allCalls == true)
+        #expect(kept(11434) == nil)
+        let tags = Rule(id: "local-models", action: .allow, host: "", method: "GET", path: "/v1/models", service: 11434)
+        try await run(.addServiceRule(computer: c, rule: tags))
+        #expect(kept(11434)?.allCalls == false)
+        await h.stop()
+    }
+
     @Test func aGrantAfterARevokeHasAnotherId() async throws {
         let s = try await setup()
         let h = s.h

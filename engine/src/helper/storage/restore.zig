@@ -5,7 +5,8 @@
 //! checkpoint: a moment and a flush of `disk.raw`. Then `run`:
 //!
 //! 1. clones the target's segment disk to `restore.tmp` and lays the target's deltas over it;
-//! 2. flushes `restore.tmp` and the folder;
+//! 2. flushes `restore.tmp` and the folder, and has `journal.place` speak for the target's log
+//!    (`journal_place.zig`);
 //! 3. writes `restore.marker`, which names the save, and flushes it and the folder: the commit;
 //! 4. renames `disk.raw` to `base-SAVE.raw` and flushes the folder, renames `restore.tmp` to
 //!    `disk.raw` and flushes the folder, then removes the marker.
@@ -24,6 +25,7 @@ const index = @import("index.zig");
 const chain_mod = @import("chain.zig");
 const crc = @import("crc.zig");
 const delta = @import("delta.zig");
+const journal_place = @import("journal_place.zig");
 
 const StorageIo = io_mod.StorageIo;
 
@@ -107,6 +109,7 @@ fn prepare(store: *delta.Store, target: u64, save: u64) Error!void {
     try chain_mod.applyToFile(store.gpa, s, src.deltas, store.disk_blocks, out, store.planted.skip_crc);
     try s.fullsync(out);
     try s.syncDir();
+    try journal_place.restoring(s, target);
     const m = try s.create(chain_mod.restore_marker, true);
     defer s.close(m);
     try s.pwrite(m, &encodeMarker(save), 0);
@@ -219,6 +222,7 @@ test "a crash at every call of a restore leaves the save or the target, never ha
         var sim = io_mod.SimStorageIo.init(testing.allocator, call);
         defer sim.deinit();
         try delta.testDisk(&sim, 4);
+        try sim.writeDurable(chain_mod.journal_place, "32+16 since 1\n");
         var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
         try store.moment(1);
         _ = try store.flushDisk();
@@ -245,6 +249,8 @@ test "a crash at every call of a restore leaves the save or the target, never ha
         const saved = try chain_mod.readImage(testing.allocator, sim.storage(), 2, 4, false);
         defer testing.allocator.free(saved);
         try testing.expectEqualSlices(u8, two, saved);
+        // No restored disk is live beside a file that speaks for the log of another time.
+        if (std.mem.eql(u8, live, one)) try testing.expectEqualStrings("nobody\n", sim.contents(chain_mod.journal_place).?);
     } else return error.TestUnexpectedResult;
 }
 
