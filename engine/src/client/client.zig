@@ -234,6 +234,9 @@ const Conn = struct {
         if (c.fd >= 0) _ = std.c.shutdown(c.fd, std.c.SHUT.RDWR);
     }
 
+    /// The one version the engine of v0.1.0-preview.1 reads in a header.
+    const preview1_version: u16 = 9;
+
     /// The words `ravine engine relay` is run with on the other machine.
     fn relayCommand(buf: *[5][]const u8, ravine: []const u8, data: []const u8) []const []const u8 {
         buf[0..3].* = .{ if (ravine.len == 0) "ravine" else ravine, "engine", "relay" };
@@ -296,7 +299,12 @@ const Conn = struct {
             };
             if (v > highest_offered) highest_offered = v;
         }
-        const hello_header_ver: u16 = if (highest_offered > 0) highest_offered else api.version;
+        // The version of the hello's header says nothing of what is offered: an engine chooses
+        // from the list. Those built since take any there; that of v0.1.0-preview.1 reads no
+        // header but version 9's, and refuses any other before it reads the list.
+        const hello_header_ver: u16 = if (std.mem.indexOfScalar(u16, offered, preview1_version) != null)
+            preview1_version
+        else if (highest_offered > 0) highest_offered else api.version;
         socket.sendMessageVersioned(c.fd, c.buf, hello_header_ver, .hello, 0, 0, &socket.no_nonce, &hello) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
@@ -3289,7 +3297,7 @@ const VersionListener = struct {
     dir: sys.PathBuf = undefined,
     dir_len: usize = 0,
     listen_fd: sys.Fd = -1,
-    reply_mode: enum { welcome_v8, future_header_v11, error_version_unsupported },
+    reply_mode: enum { welcome_v8, released_v9, future_header_v11, error_version_unsupported },
     seen_header_version: u16 = 0,
     seen_versions: api.List(u16, 8) = .{},
 
@@ -3321,6 +3329,17 @@ const VersionListener = struct {
                 socket.decodeBody(.hello, &msg, &hello) catch return;
                 self.seen_versions = hello.versions;
                 switch (self.reply_mode) {
+                    // The engine of v0.1.0-preview.1: it reads no header of a version but 9, that of a
+                    // hello included, and answers such a hello before it reads what it offers.
+                    .released_v9 => {
+                        if (msg.header.version != 9 or std.mem.indexOfScalar(u16, hello.versions.constSlice(), 9) == null) {
+                            const em: api.ErrorMsg = .{ .code = .version_unsupported };
+                            socket.sendMessageVersioned(fd, buf, 9, .error_msg, 0, 0, &socket.no_nonce, &em) catch return;
+                            return;
+                        }
+                        const w: api.Welcome = .{ .version = 9, .history = @fromBackingInt(77), .last_event = @fromBackingInt(0), .nonce = @splat(0x33) };
+                        socket.sendMessageVersioned(fd, buf, 9, .welcome, 0, 0, &socket.no_nonce, &w) catch return;
+                    },
                     .welcome_v8 => {
                         const w: api.Welcome = .{
                             .version = 8,
@@ -3371,7 +3390,7 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
         });
         defer rc.close();
         thread.join();
-        try testing.expectEqual(api.version, listener.seen_header_version);
+        try testing.expectEqual(@as(u16, 9), listener.seen_header_version);
         try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
         try testing.expectEqual(@as(u16, 8), rc.negotiatedVersion());
     }
@@ -3401,6 +3420,18 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
     }
 }
 
+test "an engine of the released preview.1, which reads version 9 headers only, welcomes this client" {
+    var listener: VersionListener = .{ .reply_mode = .released_v9 };
+    const thread = try listener.start();
+    defer listener.stop();
+    const opened = ReadClient.open(testing.allocator, listener.dir[0..listener.dir_len], .{ .retries = 0, .io_timeout_ms = 2000 });
+    thread.join();
+    const rc = try opened;
+    defer rc.close();
+    try testing.expectEqual(@as(u16, 9), rc.negotiatedVersion());
+    // What it offers still ends with the newest, so an engine that speaks it chooses it.
+    try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
+}
 
 test "an event of a row the client holds already is not followed, and nothing of it is shown" {
     const gpa = testing.allocator;
