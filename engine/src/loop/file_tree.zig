@@ -611,9 +611,6 @@ pub const Tree = struct {
                 e.size = n.size;
             }
         }
-        for (out.values()) |*e| {
-            if (e.is and e.size == null) e.size = e.was_size;
-        }
         return out;
     }
 
@@ -1106,6 +1103,22 @@ fn play(seed: u64) !void {
     try goOn(&h, &other, &named, rand.uintAtMost(usize, 12));
     const said = try Tree.across(arena, &t, &other);
     try holdTo(&said, &try truthOf(arena, &g.done), &try truthOf(arena, &h.done), &named);
+}
+
+test "the size of a file replaced at one path belongs to the old file only" {
+    var t: Tree = .init(testing.allocator);
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    try t.take(.{ .op = .create, .path = "/file", .size = 42 });
+    try t.begin();
+    try t.take(.{ .op = .unlink, .path = "/file" });
+    try t.take(.{ .op = .create, .path = "/file" });
+
+    const rows = try t.changes(arena_state.allocator());
+    try testing.expectEqual(@as(usize, 1), rows.count());
+    try testing.expectEqual(Ends{ .was = true, .is = true, .was_size = 42 }, rows.get("/file").?);
 }
 
 test "what is said of each path is what the disk has at both ends, whatever was made, moved, linked and removed between" {
