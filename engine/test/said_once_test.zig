@@ -955,3 +955,18 @@ test "a sign-in given up and started again goes through, each time" {
         try x.s.letGo();
     }
 }
+
+test "as many sign-ins of a computer wait for their browser at once as the engine accepts" {
+    var x: SignedIn = undefined;
+    try x.start("so-ports-many", false);
+    defer x.end();
+    const d = try driverOf(x.tmp.path());
+    defer d.deinit();
+    const r = try x.engineOf(d);
+    defer stopEngine(r);
+    for (0..core.limits.ports_per_computer) |i| {
+        errdefer std.debug.print("sign-in {d}\n", .{i + 1});
+        x.s.port = try freePort();
+        try x.s.begin();
+    }
+}

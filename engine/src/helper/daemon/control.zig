@@ -56,6 +56,9 @@ comptime {
 const Scratch = [scratch_size]u8;
 /// The longest path of a helper's socket: what a Unix socket takes on macOS.
 pub const socket_path_max = socket.helper_path_max;
+/// The callback ports of sign-ins a helper holds at once: as many as the engine opens of one computer
+/// (`drivers/helper.zig` holds the two together).
+pub const sign_in_ports_max = 8;
 /// The longest link a `open_port` names, and the longest directory a `fork` names.
 pub const text_max = 4096;
 

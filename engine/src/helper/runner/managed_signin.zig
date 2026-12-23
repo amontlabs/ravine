@@ -37,7 +37,7 @@ pub const browser_port: u32 = 2201;
 /// The vsock port in the guest that passes a callback to the program waiting on its loopback.
 pub const callback_port: u32 = 2202;
 /// The callback ports open at once.
-pub const ports_max = 4;
+pub const ports_max = control.sign_in_ports_max;
 /// What a forward's exchange takes in all: a guest that sends its reply a byte at a time never
 /// holds the port's one thread longer.
 const exchange_total_ms = 15_000;

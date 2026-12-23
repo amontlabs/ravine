@@ -201,6 +201,8 @@ comptime {
     if (lease_mod.hosts_max < core.limits.read_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may read");
     if (lease_mod.secrets_max < core.limits.secrets_per_computer) @compileError("the lease holds fewer secrets than may be attached to a computer");
     if (lease_mod.services_max < api.services_max or lease_mod.service_name_max < api.ServiceName.capacity) @compileError("the lease holds fewer services than a computer may be granted");
+    // A yes to a sign-in is never given to a helper that has no port left for it.
+    if (control.sign_in_ports_max < core.limits.ports_per_computer) @compileError("a helper holds fewer sign-in ports than the engine opens of a computer");
     if (lease_mod.rule_field_values_max < api.field_values_max or lease_mod.rule_field_max < api.FieldKey.capacity or lease_mod.rule_field_max < api.FieldValue.capacity) @compileError("the lease holds less of a field match than a rule may name");
 }
 /// Helpers the monitor watches at once: during a restore's swap, two of one computer.
