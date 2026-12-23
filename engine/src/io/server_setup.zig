@@ -2311,7 +2311,7 @@ const Push = struct {
         self.send(install_script);
         self.ready = try self.reaches("RAVINE_READY");
         if (self.ready) {
-            if (self.settledBySight()) {
+            if (try self.settledBySight()) {
                 // The script ends as nothing comes, and what it says of that is of no use.
                 _ = c.shutdown(self.fd, c.SHUT.WR);
                 return self.within(@min(limits.finish_ms, end_ms));
@@ -2337,11 +2337,14 @@ const Push = struct {
 
     /// Judges what the script saw. True when that ends the install: the server has a release that is
     /// not replaced, or runs this one already, with the data directory asked for.
-    fn settledBySight(self: *Push) bool {
+    fn settledBySight(self: *Push) error{OutOfMemory}!bool {
         const seen = self.lastSeen() orelse return false;
         switch (judge(seen.releases, self.mine())) {
-            .newer => self.reason = .newer_installed,
-            .hidden => self.reason = .engine_unknown,
+            .newer => {
+                const found = seen.releases.shown(.newer).?.version;
+                self.refuse(.newer_installed, try std.fmt.allocPrint(self.gpa, "the server runs a newer Ravine ({s}) than this machine ({s}): update Ravine on this Mac. Servers are never downgraded.", .{ found, self.opts.version }));
+            },
+            .hidden => self.refuse(.engine_unknown, try unknownDetail(self.gpa, seen.releases.active, self.opts.version)),
             .same => {
                 if (self.opts.replace_same or !seen.settled or !seen.answers or !seen.asked_data) return false;
                 self.there = true;
@@ -2349,6 +2352,15 @@ const Push = struct {
             .none, .older => return false,
         }
         return true;
+    }
+
+    /// Why nothing is installed, and the sentence that says it, which this takes over: one is never set
+    /// without the other, or the words of one reason would be said for another. Without a sentence it is
+    /// `Reason.sentence`.
+    fn refuse(self: *Push, reason: Reason, detail: ?[]u8) void {
+        if (self.detail) |old| self.gpa.free(old);
+        self.reason = reason;
+        self.detail = detail;
     }
 
     fn mine(self: *const Push) Release {
@@ -2447,10 +2459,8 @@ const Push = struct {
         if (std.mem.startsWith(u8, line, why_prefix)) {
             if (std.meta.stringToEnum(Reason, line[why_prefix.len..])) |reason| switch (reason) {
                 // It is what a second look found, after the one this machine judged.
-                .changed_meanwhile => if (self.looks > 1) {
-                    self.reason = reason;
-                },
-                .engine_unknown, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.reason = reason,
+                .changed_meanwhile => if (self.looks > 1) self.refuse(reason, null),
+                .engine_unknown, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting => self.refuse(reason, null),
                 // This machine finds these, and not the script.
                 .newer_installed, .unfinished, .putting_back => {},
             };
@@ -2521,7 +2531,7 @@ const Push = struct {
         };
         // Another Mac was faster. What it put there is judged as what was there before.
         if (self.reason == .changed_meanwhile) {
-            _ = self.settledBySight();
+            _ = try self.settledBySight();
             if (self.there) self.reason = null;
         }
         var res: InstallResult = .{ .outcome = if (self.there)
@@ -2563,21 +2573,9 @@ const Push = struct {
             },
             .unreachable_host, .failed => {
                 res.reason = self.reason;
-                if (self.reason) |reason| switch (reason) {
-                    .newer_installed => {
-                        const seen = self.lastSeen().?.releases;
-                        const found = seen.shown(.newer).?.version;
-                        res.found_version = try self.gpa.dupe(u8, found);
-                        res.detail = try std.fmt.allocPrint(self.gpa, "the server runs a newer Ravine ({s}) than this machine ({s}): update Ravine on this Mac. Servers are never downgraded.", .{ found, self.opts.version });
-                        return res;
-                    },
-                    // Without a sentence of the script's it is what this machine found.
-                    .engine_unknown => if (self.detail == null and self.lastSeen() != null) {
-                        res.detail = try unknownDetail(self.gpa, self.lastSeen().?.releases.active, self.opts.version);
-                        return res;
-                    },
-                    .changed_meanwhile, .busy, .no_flock, .no_systemd, .wrong_files, .file_in_way, .disk_full, .tar_failed, .bad_manifest, .missing_args, .went_back, .none_runs, .systemd_failed, .still_starting, .unfinished, .putting_back => {},
-                };
+                if (self.reason == .newer_installed) {
+                    res.found_version = try self.gpa.dupe(u8, self.lastSeen().?.releases.shown(.newer).?.version);
+                }
                 res.detail = handOver(&self.detail);
                 if (res.detail == null) {
                     if (self.reason) |reason| {
@@ -6479,6 +6477,12 @@ test "a reason is told in a sentence though the connection was cut before the se
         // It was, and something else was cut.
         .{ .body = "printf 'RAVINE_STEP\\nRAVINE_BACK\\nRAVINE_STEP\\n" ++ seen ++ "'", .reason = null, .outcome = .unreachable_host },
         .{ .body = sent ++ "printf 'RAVINE_BACK\\nRAVINE_STEP\\n" ++ seen ++ "RAVINE_PHASE service\\n'", .reason = .unfinished, .outcome = .unfinished, .says = unfinished_detail },
+        // The second look finds what this machine refuses for another reason than the script, whose
+        // sentence is of its own.
+        .{ .body = sent ++ "printf 'RAVINE_SEEN yes|yes|no|yes||\\nRAVINE_WHY changed_meanwhile\\nRAVINE_ERR Another Mac.\\n'", .reason = .engine_unknown, .says = "ravine-engine.service runs on this server, and which release it starts could not be read" },
+        .{ .body = sent ++ "printf 'RAVINE_SEEN yes|yes|yes|yes|ravine 0.3.0, protocol 9|\\nRAVINE_WHY changed_meanwhile\\nRAVINE_ERR Another Mac.\\n'", .reason = .newer_installed, .says = "the server runs a newer Ravine (0.3.0) than this machine (0.2.0)" },
+        // A sentence before a reason is of none, or of another.
+        .{ .body = sent ++ "printf 'RAVINE_ERR Another.\\nRAVINE_WHY busy\\n'", .reason = .busy, .says = "Another install or uninstall is still finishing on this server." },
         // A reason this machine does not know keeps the sentence that came with it.
         .{ .body = sent ++ "printf 'RAVINE_SERVICE_FAILED\\nRAVINE_WHY of_later\\nRAVINE_ERR It is Monday.\\n'", .reason = null, .outcome = .service_start_failed, .says = "It is Monday." },
     };
