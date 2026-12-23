@@ -98,7 +98,13 @@ struct DiffPaneView: View {
             guard let key, store.connectionState.isLive else { return }
             await store.readDiffUntilWhole(key)
         }
-        .onChange(of: key) { selection = nil }
+        .onChange(of: key) { compared, _ in
+            // The first two checkpoints read are those the file was asked for in.
+            if compared != nil {
+                selection = nil
+                reveal = nil
+            }
+        }
         .onChange(of: key == nil && scope.isLive ? 0 : state?.value?.rows.count, initial: true) { _, count in
             onCountChange?(count)
         }

@@ -88,6 +88,29 @@ import Testing
         await h.stop()
     }
 
+    /// A file asked for before the checkpoints are read is shown once they are.
+    @Test func aFileAskedForEarlyIsShown() async throws {
+        let (h, c) = try await open([])
+        h.engine.locked {
+            h.engine.diff = CheckpointDiff(
+                rows: (100..<200).map { Wire.decode(DiffRow.self, ["path": "/f\($0)", "kind": "added", "size_after": 1]) }, gaps: [])
+            h.engine.checkpoints[c] = []
+        }
+        _ = await h.store.loadCheckpoints(computer: c)
+        let hosted = HostedView(
+            DiffPaneView(store: h.store, computerId: c, scope: .live, showsInspector: false, selectedPathRequest: "/f190"),
+            width: 600, height: 400)
+        await hosted.settle(for: 4)
+        h.engine.locked {
+            h.engine.checkpoints[c] = [(1, nil), (2, 1)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) }
+        }
+        _ = await h.store.loadCheckpoints(computer: c)
+        await hosted.settle { (Self.place(hosted, rows: 100) ?? 0) > 1_000 }
+        #expect(try #require(Self.place(hosted, rows: 100)) > 1_000)
+        hosted.close()
+        await h.stop()
+    }
+
     @Observable @MainActor final class Keys { var event: LensStepEvent? }
 
     private struct Lens: View {
