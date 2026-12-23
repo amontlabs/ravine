@@ -520,10 +520,13 @@ pub const Runner = struct {
         r.disk = .{ .fd = try sys.open(disk_path, .read), .size = info.size };
         const m = try r.gpa.create(matcher_mod.Matcher);
         r.matcher = m;
-        try m.init(root_devs[0], 0);
+        var secret: [16]u8 = undefined;
+        try sys.randomBytes(&secret);
+        try m.init(root_devs[0], 0, @bitCast(secret));
         r.bridge = try ring_matcher.Bridge.init(m, 1, .{ .devs = &root_devs, .bytes = r.disk_bytes });
         if (r.link) |l| {
             r.bridge.tap = l.kernelTap();
+            r.bridge.lines_at = l.kernelLines();
             l.mutex.lock();
             l.conn_hook = .{ .ctx = r, .on_conn = onBoundaryConnection };
             l.mutex.unlock();
@@ -623,6 +626,9 @@ pub const Runner = struct {
     /// `bridge_mutex`.
     fn takeConnections(r: *Runner) void {
         const l = r.link orelse return;
+        if (l.connectionsWaiting() == 0) return;
+        // Their own reports came first, and may still be in the rings.
+        r.drainRingsLocked();
         var heard = false;
         while (l.nextConnection()) |ev| {
             const m = r.matcher orelse continue;
@@ -1096,7 +1102,7 @@ pub const Runner = struct {
         // The rings are read from the helper's own mapping, which stays until the end; with none,
         // only when the machine never ran, as `run` drops them when libkrun's loop ends.
         r.drainRingsLocked();
-        r.bridge.flushFacts();
+        r.bridge.finish();
         r.noteOpinions();
         const m = r.matcher orelse return;
         m.finish() catch {
@@ -1121,7 +1127,7 @@ pub const Runner = struct {
     /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
     /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
     fn drainRingsLocked(r: *Runner) void {
-        const region = r.region orelse return;
+        const region = r.region orelse return r.bridge.ringsGone();
         if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
         const reader = if (r.reader) |*x| x else return;
         for (0..drain_batches) |_| {
@@ -1759,13 +1765,8 @@ pub const Runner = struct {
         r.bridge_mutex.lock();
         defer r.letBridgeGo();
         r.bridge.flushFacts();
-        const m = r.matcher orelse return failed;
-        const next = r.bridge.kernelNext();
-        m.checkpoint(.{ .count = m.count(), .kernel = next, .kernel_at_line = next, .commit = r.bridge.last_commit orelse 0, .boundary = 0 }) catch |err| switch (err) {
-            // The checkpoint is on the disk whatever the matcher holds: without its moment, a gap
-            // reaches the facts after it from further back, never less far.
-            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => r.undecided += 1,
-        };
+        // With no boundary to ask, no connection is known to begin after this.
+        r.bridge.checkpoint(if (r.net.shared) |s| s.lastNumber() else std.math.maxInt(u64));
         return .ok;
     }
 

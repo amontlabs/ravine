@@ -142,18 +142,23 @@ const Rig = struct {
     k: Kernel,
     reader: ring_drain.Reader,
     b: rm.Bridge,
+    heard: rm.Heard,
 
     fn init(r: *Rig) !void {
         r.m = try gpa.create(matcher.Matcher);
         errdefer gpa.destroy(r.m);
-        try r.m.init(7, 0);
+        try r.m.init(7, 0, 7);
         r.k = try Kernel.init();
         errdefer r.k.deinit();
         r.reader = try ring_drain.Reader.init(r.k.region());
         r.b = try rm.Bridge.init(r.m, 100, .{ .devs = &root_devs, .bytes = 1 << 40 });
+        r.heard = .{};
+        r.b.heard = &r.heard;
     }
 
     fn deinit(r: *Rig) void {
+        r.heard.reports.deinit(gpa);
+        r.heard.losses.deinit(gpa);
         r.k.deinit();
         gpa.destroy(r.m);
     }
@@ -163,11 +168,11 @@ const Rig = struct {
     }
 
     fn reports(r: *Rig) []const types.Report {
-        return r.m.reportsSlice();
+        return r.heard.reports.items;
     }
 
-    fn gaps(r: *Rig) []const matcher.counts.Gap {
-        return r.m.counts.gaps[0..r.m.counts.gap_len];
+    fn gaps(r: *Rig) []const rm.Heard.Loss {
+        return r.heard.losses.items;
     }
 };
 
@@ -200,8 +205,8 @@ test "every kind of report is read as the kernel writes it" {
     const rename_len = renameText(&rename_text, "plan.txt", "notes.txt", 0x1122_3344_5566_7788);
     r.k.emit(file, .{ .kind = kind(.rename), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 1, .aux = 12, .text = rename_text[0..rename_len] });
     r.k.emit(file, .{ .kind = kind(.tmpfile), .pser = 41, .ino = 40, .gen = 2, .tid = fk.tid, .dev = fk.dev });
-    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 1 | 8, .aux = 0o100600 | (123 << 16) });
-    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 8, .aux = 0o100600 | (((1 << 48) - 1) << 16) });
+    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 1 | 4 | 8, .aux = 0o100600 | (123 << 16) });
+    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 8 | 32, .aux = 0o100600 | (((1 << 48) - 1) << 16) });
     r.k.emit(file, .{ .kind = kind(.write), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev });
     r.k.emit(file, .{ .kind = kind(.mmap_write), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev });
     r.k.emit(file, .{ .kind = kind(.mmap_shared), .pser = 41, .ino = fk.ino, .gen = fk.gen, .tid = fk.tid, .dev = fk.dev, .aux32 = 3 });
@@ -259,9 +264,11 @@ test "every kind of report is read as the kernel writes it" {
     try testing.expectEqual(@as(?u16, 0o100600 & 0xffff), reps[at].body.setattr.mode);
     try testing.expectEqual(@as(?u64, 123), reps[at].body.setattr.size);
     try testing.expect(reps[at].body.setattr.file.eql(key));
+    try testing.expectEqual(types.Also{ .size = true, .owner = true }, reps[at].body.setattr.also);
     at += 1;
     // A size at the kernel's limit says only "this or more".
     try testing.expectEqual(@as(?u64, null), reps[at].body.setattr.size);
+    try testing.expectEqual(types.Also{ .size = true, .time = true }, reps[at].body.setattr.also);
     at += 1;
     try testing.expect(!reps[at].body.write.mapped);
     try testing.expect(reps[at].body.write.file.eql(key));
@@ -549,31 +556,39 @@ test "a sync's head is the number below which its ring's records came" {
     try testing.expectEqual(@as(types.Number, 0), reps2[reps2.len - 1].body.sync.head);
 }
 
-test "a table of the matcher full loses the report at its number, and a loss it cannot hold stops the drain" {
+test "a table of the matcher full loses the report at its number, and no loss stops the drain" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
+    // Every place holds a report still open.
     r.m.report_len = types.limits.reports;
+    r.m.report_live = types.limits.reports;
     var w = record(.write);
+    w.dev = 7;
     r.b.onRecord(&w);
     try testing.expectEqual(@as(u64, 1), r.b.stats.too_many);
     try testing.expectEqual(@as(usize, 1), r.gaps().len);
     try testing.expectEqual(@as(types.Number, 1), (try r.m.counts.infoConst(0)).drained);
-    // The table of gaps full as well: nothing after the loss is said drained.
-    r.m.counts.gap_len = types.limits.gaps;
-    r.b.onRecord(&w);
-    r.b.onRecord(&w);
-    try testing.expectEqual(@as(u64, 3), r.b.stats.too_many);
-    try testing.expectEqual(@as(u64, 2), r.b.stats.losses_unheld);
-    try testing.expectEqual(@as(types.Number, 1), (try r.m.counts.infoConst(0)).drained);
-    try testing.expectEqual(@as(types.Number, 3), r.b.kernelNext());
+    // As many losses again as the matcher keeps gaps, none beside another: each is held, and
+    // every number is said drained.
+    var other = record(.cgroup);
+    other.ring = .proc;
+    for (0..2 * types.limits.gaps) |_| {
+        r.b.onRecord(&other);
+        r.b.onRecord(&w);
+    }
+    try testing.expectEqual(@as(u64, 1 + 2 * types.limits.gaps), r.b.stats.too_many);
+    try testing.expectEqual(@as(u64, 0), r.b.stats.matcher_other);
+    try testing.expectEqual(r.b.kernelNext(), (try r.m.counts.infoConst(0)).drained);
+    var n: types.Number = 0;
+    while (n < r.b.kernelNext()) : (n += 2) try testing.expect(r.m.counts.gapIn(0, n, n + 1));
     // A text longer than the matcher keeps never reaches it: a name is lost, arguments are cut.
     var big = record(.create);
     const long: [types.limits.name + 1]u8 = @splat('n');
     big.text = &long;
     r.m.report_len = 0;
+    r.m.report_live = 0;
     r.m.counts.gap_len = 0;
-    r.b.held = null;
     r.b.onRecord(&big);
     try testing.expectEqual(@as(u64, 1), r.b.stats.names_lost);
     // A kind no report has, and a piece handed as a record, are lost.
@@ -583,7 +598,7 @@ test "a table of the matcher full loses the report at its number, and a loss it 
     odd.kind = .piece;
     r.b.onRecord(&odd);
     try testing.expectEqual(@as(u64, 2), r.b.stats.malformed);
-    try testing.expectEqual(@as(usize, 3), r.gaps().len);
+    try testing.expectEqual(@as(usize, 1 + 2 * types.limits.gaps + 3), r.gaps().len);
 }
 
 /// A fact of the disk source.
@@ -610,31 +625,32 @@ test "the observer's facts go in by commit, with the mark after the drain, data 
     r.b.onDiskEvent(.{ .commit = 5 });
     r.b.onDiskEvent(ev(6, fileFact(.change, 12, 4)));
     r.b.onDiskEvent(.{ .commit = 6 });
-    // A fact of a commit not applied yet stays held.
+    // A fact of a commit not applied yet waits.
     r.b.onDiskEvent(ev(7, fileFact(.change, 13, 4)));
-    // Nothing reaches the matcher before the helper drained.
+    // None is one to decide before the helper drained.
     try testing.expectEqual(@as(usize, 0), r.m.factsSlice().len);
     r.drain();
     r.b.flushFacts();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 4), facts.len);
-    // Each fact keeps the line it was given as it came: the one written in place came first.
-    for (facts, [_]u64{ 101, 102, 100, 103 }) |f, line| {
+    // In the order of their lines, the one written in place first.
+    for (facts, [_]u64{ 100, 101, 102, 103 }) |f, line| {
         try testing.expectEqual(line, f.line);
         try testing.expectEqual(@as(types.Number, 1), f.mark);
     }
-    try testing.expectEqual(@as(types.Tid, 5), facts[2].body.file.commit);
-    try testing.expectEqual(types.FileOp.write, facts[2].body.file.fact.op);
-    try testing.expectEqual(@as(types.Tid, 6), facts[3].body.file.commit);
+    try testing.expectEqual(@as(types.Tid, 5), facts[0].commit);
+    try testing.expectEqual(types.FileOp.write, facts[0].body.file.op);
+    try testing.expectEqual(@as(types.Tid, 6), facts[3].commit);
     try testing.expectEqual(@as(types.Tid, 6), (try r.m.counts.infoConst(0)).delivered);
     try testing.expectEqual(@as(u64, 1), r.b.stats.disk_unchecked);
     // Commit 7 is applied: its fact goes in with the next flush.
     r.b.onDiskEvent(.{ .commit = 7 });
+    r.drain();
     r.b.flushFacts();
     try testing.expectEqual(@as(usize, 5), r.m.factsSlice().len);
-    try testing.expectEqual(@as(types.Tid, 7), r.m.factsSlice()[4].body.file.commit);
+    try testing.expectEqual(@as(types.Tid, 7), r.m.factsSlice()[4].commit);
     try testing.expectEqual(@as(types.Tid, 7), (try r.m.counts.infoConst(0)).delivered);
-    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits);
+    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits_seen);
 }
 
 test "data in place joins the next commit even when that commit gives no fact" {
@@ -649,14 +665,14 @@ test "data in place joins the next commit even when that commit gives no fact" {
     r.b.flushFacts();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 2), facts.len);
-    try testing.expectEqual(@as(types.Tid, 8), facts[0].body.file.commit);
-    try testing.expectEqual(types.FileOp.write, facts[0].body.file.fact.op);
-    try testing.expectEqual(@as(types.Tid, 9), facts[1].body.file.commit);
+    try testing.expectEqual(@as(types.Tid, 8), facts[0].commit);
+    try testing.expectEqual(types.FileOp.write, facts[0].body.file.op);
+    try testing.expectEqual(@as(types.Tid, 9), facts[1].commit);
     // A quiet commit with nothing in place is still delivered.
     r.b.onDiskEvent(.{ .commit = 10 });
     r.b.flushFacts();
     try testing.expectEqual(@as(types.Tid, 10), (try r.m.counts.infoConst(0)).delivered);
-    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits);
+    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits_seen);
 }
 
 test "a gap of the disk source is a disk gap of its commit, and the boundary's facts stay matched" {
@@ -694,61 +710,31 @@ test "a log the kernel found and wrote back whole leaves no commit of the run in
     try testing.expect((try r.m.counts.infoConst(0)).delivered < 7);
 }
 
-test "a commit the bridge cannot hold or the matcher refuses is a disk gap, and delivered never passes one it cannot tell" {
+test "facts past what the matcher holds are a gap at their lines, and delivered goes on" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
-    var i: u32 = 0;
-    while (i < rm.facts_held + 3) : (i += 1) r.b.onDiskEvent(ev(9, fileFact(.unowned, 0, i)));
+    const many = types.limits.facts + 100;
+    for (0..many) |i| r.b.onDiskEvent(ev(if (i % 2 == 0) 9 else 0, fileFact(.unowned, 0, i)));
     r.b.onDiskEvent(.{ .commit = 9 });
-    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_dropped);
-    try testing.expect(r.m.counts.diskGapUpTo(0, 9));
     r.b.flushFacts();
-    try testing.expectEqual(@as(usize, rm.facts_held), r.m.factsSlice().len);
-    // The matcher told of the hole, delivered goes on: its facts are a gap, not a match.
     try testing.expectEqual(@as(types.Tid, 9), (try r.m.counts.infoConst(0)).delivered);
-
-    // A disk gap already covers every later commit of the count.
-    try testing.expect(r.m.counts.diskGapUpTo(0, 50));
-
-    // Batches the matcher refuses (its table of commits full), with the table of disk gaps
-    // full as well: delivered stays below the first.
-    var full: Rig = undefined;
-    try full.init();
-    defer full.deinit();
-    full.b.onDiskEvent(.{ .commit = 10 });
-    full.b.flushFacts();
-    full.m.commit_len = types.limits.commits;
-    // Full of another count's gaps.
-    for (&full.m.counts.disk_gaps) |*g| g.* = .{ .count = 99, .commit = 0 };
-    full.m.counts.disk_gap_len = types.limits.gaps;
-    full.b.onDiskEvent(ev(11, fileFact(.unowned, 0, 1)));
-    full.b.onDiskEvent(.{ .commit = 11 });
-    full.b.onDiskEvent(.{ .commit = 12 });
-    full.b.flushFacts();
-    try testing.expectEqual(@as(u64, 2), full.b.stats.disk_gaps_unheld);
-    try testing.expectEqual(@as(?types.Tid, 11), full.b.deliver_hold);
-    try testing.expectEqual(@as(types.Tid, 10), (try full.m.counts.infoConst(0)).delivered);
-}
-
-test "data in place past what the bridge holds is a hole in the next commit" {
-    var r: Rig = undefined;
-    try r.init();
-    defer r.deinit();
-    var i: u32 = 0;
-    while (i < rm.in_place_held + 1) : (i += 1) r.b.onDiskEvent(ev(0, fileFact(.unowned, 0, i)));
-    try testing.expect(!r.m.counts.diskGapUpTo(0, 1000));
-    r.b.onDiskEvent(.{ .commit = 20 });
-    try testing.expect(r.m.counts.diskGapUpTo(0, 20));
-    try testing.expect(!r.m.counts.diskGapUpTo(0, 19));
-    r.b.flushFacts();
-    try testing.expectEqual(@as(usize, rm.in_place_held), r.m.factsSlice().len);
+    // The disk source lost nothing: the commits after it are not in doubt for good.
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 9));
+    _ = try r.m.decide();
+    var at = r.m.untaken();
+    var line: u64 = 100;
+    while (r.m.next(&at)) |said| : (line += 1) {
+        try testing.expectEqual(line, said.fact.line);
+        try testing.expect(said.fact.opinion.eql(.{ .unattributed = .gap }));
+    }
+    try testing.expectEqual(@as(u64, 100 + many), line);
 }
 
 test "a bridge needs the root disk's size" {
     const m = try gpa.create(matcher.Matcher);
     defer gpa.destroy(m);
-    try m.init(7, 0);
+    try m.init(7, 0, 7);
     try testing.expectError(error.EmptyDisk, rm.Bridge.init(m, 0, .{ .devs = &root_devs, .bytes = 0 }));
 }
 
@@ -894,32 +880,30 @@ test "a restore refused leaves the old guest's reserved slots pinned before the 
     try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 5));
     try testing.expectEqual(@as(u64, 0), r.reader.cursor[file]);
     try testing.expectEqual(@as(usize, 0), r.reports().len);
-    // Refused once the count closed: a loss the matcher cannot hold. The record past the hole
-    // was read, and the tail stays before the slot the paused vCPU still owns.
-    for (&r.m.counts.gaps) |*g| g.* = .{ .count = 99, .ring = .act, .from = 0, .len = 0 };
-    r.m.counts.gap_len = types.limits.gaps;
+    // The count closed, as a restore closes it, and the generation not changed: the record past
+    // the hole was read, and the tail stays before the slot the paused vCPU still owns.
     const gen = r.reader.generation;
-    try testing.expectError(error.RingNotDrained, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 0));
+    _ = r.reader.finishCount(r.k.region(), r.b.sink());
     try testing.expectEqual(@as(usize, 1), r.reports().len);
     try testing.expectEqual(@as(u64, 2), r.reader.cursor[file]);
     try testing.expectEqual(@as(u64, 0), publishedTail(&r, file));
     try testing.expectEqual(gen, r.reader.generation);
 }
 
-test "a restore at a commit the bridge could not hold is not refused for it" {
+test "a restore after any number of quiet commits is not refused for them" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
     const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
     try r.m.checkpoint(moment);
-    // 64 quiet commits fill what the bridge holds before a flush; the 65th is lost.
+    // More than the matcher keeps between two flushes.
+    const many = types.limits.commits + 1;
     var t: types.Tid = 1;
-    while (t <= rm.commits_held + 1) : (t += 1) r.b.onDiskEvent(.{ .commit = t });
-    try testing.expect(r.m.counts.diskGapUpTo(0, rm.commits_held + 1));
-    try testing.expect(!r.m.counts.diskGapUpTo(0, rm.commits_held));
+    while (t <= many) : (t += 1) r.b.onDiskEvent(.{ .commit = t });
+    try testing.expect(!r.m.counts.diskGapUpTo(0, many));
     r.b.flushFacts();
-    try testing.expectEqual(@as(types.Tid, rm.commits_held + 1), (try r.m.counts.infoConst(0)).delivered);
-    const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, rm.commits_held + 1);
+    try testing.expectEqual(@as(types.Tid, many), (try r.m.counts.infoConst(0)).delivered);
+    const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, many);
     try testing.expectEqual(@as(types.Count, 1), c);
 }
 
@@ -944,7 +928,7 @@ test "a restore numbers the reports left in the ring below the mark of the facts
     // Every report of the old count is numbered below the fact's mark.
     for (r.reports()) |rep_| try testing.expect(rep_.n < facts[0].mark);
     _ = try r.m.decide();
-    const opinion = r.m.opinions.ofFact(0) orelse return error.TestUnexpectedResult;
+    const opinion = r.m.ofFact(0) orelse return error.TestUnexpectedResult;
     try testing.expect(opinion.eql(.{ .matched = 1 }));
 }
 
@@ -962,11 +946,10 @@ test "a gap of no commit applied never makes a commit delivered" {
     r.b.flushFacts();
     try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
     try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4));
-    // A fact dropped for a commit not applied yet waits for that commit's event too.
-    r.m.counts.disk_gap_len = 0;
-    var i: u32 = 0;
-    while (i < rm.facts_held + 1) : (i += 1) r.b.onDiskEvent(ev(6, fileFact(.unowned, 0, i)));
+    // A fact of a commit not applied yet waits for that commit's event.
+    r.b.onDiskEvent(ev(6, fileFact(.unowned, 0, 1)));
     r.b.flushFacts();
+    try testing.expectEqual(@as(usize, 0), r.m.factsSlice().len);
     try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
     r.b.onDiskEvent(.{ .commit = 6 });
     r.b.flushFacts();
@@ -982,7 +965,7 @@ test "a transaction the observer gave up is delivered as a gap, and a restore at
     r.b.onDiskEvent(.{ .commit = 3 });
     r.b.flushFacts();
     // A block of a table, in a transaction still to come: delivered stays at 3.
-    r.b.onDiskEvent(.{ .gap = .{ .reason = .table_full, .commit = 4 } });
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .table_full, .commit = 4, .block = 9 } });
     r.b.flushFacts();
     try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
     // Transaction 4 refused and given up: no commit of it will come.
@@ -1009,11 +992,11 @@ test "a file report under the root disk's other device number is held against th
     const reps = r.reports();
     const facts = r.m.factsSlice();
     try testing.expectEqual(@as(usize, 1), facts.len);
-    try testing.expect(reps[0].body.write.file.eql(facts[0].body.file.fact.file.?));
+    try testing.expect(reps[0].body.write.file.eql(facts[0].body.file.file.?));
     try testing.expectEqual(@as(u32, 99), reps[1].body.write.file.dev);
 }
 
-test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without poisoning the commit with a disk gap" {
+test "B1: adjacent and overlapping in-place writes beyond 1 MiB poison no commit with a disk gap" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
@@ -1023,8 +1006,8 @@ test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without
     r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
     r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
 
-    // Feed 512 4 KiB blocks (2 MiB, twice in_place_held) out-of-order and overlapping, then commit 5
-    // and a follow-on commit 6 to verify next_line stays aligned with emitted events.
+    // Feed 512 4 KiB blocks (2 MiB) out-of-order and overlapping, then commit 5 and a follow-on
+    // commit 6 to verify next_line stays aligned with emitted events.
     var blk: u64 = 1000;
     while (blk < 1512) : (blk += 2) r.b.onDiskEvent(ev(0, fileFact(.write, 11, blk)));
     blk = 1001;
@@ -1041,17 +1024,15 @@ test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without
     r.b.flushFacts();
 
     try testing.expect(!r.m.counts.diskGapUpTo(0, 5));
-    try testing.expectEqual(@as(u64, 0), r.b.stats.disk_dropped);
     const facts = r.m.factsSlice();
-    try testing.expectEqual(@as(usize, 2), facts.len);
-    try testing.expectEqual(@as(u8, 1), facts[0].body.file.fact.range_count);
-    try testing.expectEqual(@as(u64, 1000), facts[0].body.file.fact.ranges[0].start);
-    try testing.expectEqual(@as(u64, 512), facts[0].body.file.fact.ranges[0].len);
-    try testing.expectEqual(@as(u64, 100 + 513), facts[1].line);
+    try testing.expectEqual(@as(usize, 514), facts.len);
+    for (facts, 100..) |*f, line| try testing.expectEqual(line, f.line);
 
     _ = try r.m.decide();
-    const opinion = r.m.opinions.ofFact(0) orelse return error.TestUnexpectedResult;
-    try testing.expect(opinion.eql(.{ .matched = 1 }));
+    for (0..513) |i| {
+        const opinion = r.m.ofFact(@intCast(i)) orelse return error.TestUnexpectedResult;
+        try testing.expect(opinion.eql(.{ .matched = 1 }));
+    }
 }
 
 test "a drain and a flush with nothing new never make the matcher look at its open reports again" {
@@ -1075,6 +1056,7 @@ test "a drain and a flush with nothing new never make the matcher look at its op
     try testing.expect(r.m.unsettled);
     _ = try r.m.decide();
     r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
     r.b.flushFacts();
     try testing.expect(r.m.unsettled);
     try testing.expectEqual(@as(types.Tid, 5), (try r.m.counts.infoConst(0)).delivered);
@@ -1086,25 +1068,356 @@ test "a fact's line is the one it took on the disk tap, whatever took lines befo
     defer r.deinit();
     // Line 100: a gap, which is a line of the tap like a fact.
     r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 3, .ino = 9 } });
-    // Line 101 is written in place and joins commit 5 after line 102.
+    // Line 101 is written in place and joins commit 5 with line 102.
     r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
     r.b.onDiskEvent(ev(5, fileFact(.change, 11, 4)));
     r.b.onDiskEvent(.{ .commit = 5 });
     r.drain();
     r.b.flushFacts();
-    // Lines 103 to 1127 are facts of one commit, one more than the bridge holds.
-    for (0..rm.facts_held + 1) |i| r.b.onDiskEvent(ev(6, fileFact(.change, 20 + i, 1000 + i)));
+    // Lines 103 to 1127 are facts of one commit, and 1128 a gap.
+    for (0..1025) |i| r.b.onDiskEvent(ev(6, fileFact(.change, 20 + i, 1000 + i)));
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 6, .ino = 9 } });
     r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
     r.b.flushFacts();
     r.b.onDiskEvent(ev(7, fileFact(.change, 12, 4)));
     r.b.onDiskEvent(.{ .commit = 7 });
+    r.drain();
     r.b.flushFacts();
     const facts = r.m.factsSlice();
-    try testing.expectEqual(@as(usize, 2 + rm.facts_held + 1), facts.len);
-    try testing.expectEqual(types.FileOp.change, facts[0].body.file.fact.op);
-    try testing.expectEqual(@as(u64, 102), facts[0].line);
-    try testing.expectEqual(types.FileOp.write, facts[1].body.file.fact.op);
-    try testing.expectEqual(@as(u64, 101), facts[1].line);
-    try testing.expectEqual(@as(u64, 103), facts[2].line);
-    try testing.expectEqual(@as(u64, 103 + rm.facts_held + 1), facts[facts.len - 1].line);
+    try testing.expectEqual(@as(usize, 2 + 1025 + 1), facts.len);
+    try testing.expectEqual(types.FileOp.write, facts[0].body.file.op);
+    try testing.expectEqual(@as(types.Tid, 5), facts[0].commit);
+    for (facts[0 .. facts.len - 1], 101..) |*f, line| try testing.expectEqual(line, f.line);
+    try testing.expectEqual(types.FileOp.change, facts[1].body.file.op);
+    try testing.expectEqual(@as(u64, 1129), facts[facts.len - 1].line);
+}
+
+/// Run A, whose process is serial 100, in a rig with its launch given.
+fn launchA(r: *Rig) !void {
+    const value = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+    try r.m.procs.launch(1, "A", value);
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
+    r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+    r.drain();
+}
+
+test "a transaction that names thousands of files gives each fact its opinion, and hides none after it" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // What one commit of an `npm ci` holds: run A writes each file, and each is a line of the tap.
+    const files = 5000;
+    for (0..files) |i| {
+        r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 1000 + i, .gen = 1, .dev = 7, .tid = 5 });
+        if (i % 64 == 63) r.drain();
+    }
+    for (0..files) |i| r.b.onDiskEvent(ev(5, fileFact(.write, 1000 + i, 9000 + i)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 6 });
+    r.b.onDiskEvent(ev(6, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try expectEachMatched(r.m, 100, files + 1);
+}
+
+/// Each of `n` lines of the disk tap from `line` on has one opinion, that it is run A's.
+fn expectEachMatched(m: *matcher.Matcher, line: u64, n: u64) !void {
+    var at = m.untaken();
+    var next = line;
+    while (m.next(&at)) |said| switch (said) {
+        .fact => |f| {
+            try testing.expectEqual(next, f.line);
+            next += 1;
+            try testing.expectEqual(types.FactOpinion{ .matched = 1 }, f.opinion);
+        },
+        .report => {},
+    };
+    try testing.expectEqual(line + n, next);
+}
+
+test "each block written in place has its own line's opinion, however many the next commit holds" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // A database's pages: every other block, out of order, then those between, then some again.
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    for (0..1000) |i| r.b.onDiskEvent(ev(0, fileFact(.write, 11, 4000 - 2 * i)));
+    for (0..1000) |i| r.b.onDiskEvent(ev(0, fileFact(.write, 11, 2001 + 2 * i)));
+    for (0..10) |i| r.b.onDiskEvent(ev(0, fileFact(.write, 11, 3000 + i)));
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 9)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try expectEachMatched(r.m, 100, 2011);
+}
+
+test "a commit is judged only once every report made before it was read, however many drains that takes" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // The rings hold more than one drain reads: run A's write comes after 50 others.
+    for (0..50) |i| r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 400 + i, .gen = 1, .dev = 7, .tid = 4 });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    var drains: u32 = 0;
+    while (r.m.ofFact(0) == null) : (drains += 1) {
+        try testing.expect(drains < 20);
+        // The guest goes on, a report and a commit for each drain: neither holds the first back.
+        r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 500 + drains, .gen = 1, .dev = 7, .tid = 6 + drains });
+        _ = r.b.drainRings(&r.reader, r.k.region(), 8);
+        r.b.onDiskEvent(.{ .commit = 6 + drains });
+        r.b.flushFacts();
+        _ = try r.m.decide();
+    }
+    try testing.expect(drains > 2);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}
+
+/// A guest that goes on while the rings are read: as the first record of a file is handed on, a
+/// process starts and writes.
+const Busy = struct {
+    k: *Kernel,
+    done: bool = false,
+
+    fn sink(b: *Busy) ring_drain.Sink {
+        return .{ .ctx = b, .record = record_ };
+    }
+
+    fn record_(ctx: *anyopaque, rec: *const ring_drain.Record) void {
+        const b: *Busy = @ptrCast(@alignCast(ctx));
+        switch (rec.ring) {
+            .file => if (b.done) return,
+            .proc => return,
+        }
+        b.done = true;
+        b.k.emit(proc, .{ .kind = kind(.fork), .pser = 300, .tid = 100 });
+        b.k.emit(file, .{ .kind = kind(.write), .pser = 300, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    }
+};
+
+test "a process that starts and writes while the rings are read is known by its fork" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    var busy: Busy = .{ .k = &r.k };
+    r.b.tap = busy.sink();
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 10, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    try testing.expect(busy.done);
+    r.drain();
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    // Its fork is numbered before its write: it is run A's process.
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}
+
+test "reports the full ring dropped are a gap before any later record says so, and are counted once" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // The ring was full: the kernel counts three drops in its head, for the next record to carry.
+    const h = Kernel.headAt(file);
+    wr(u64, r.k.buf, h, rd(u64, r.k.buf, h) | (@as(u64, 3) << 32));
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(0).?);
+    // Two more are dropped, and then a record comes with all five.
+    const before = r.b.kernelNext();
+    wr(u64, r.k.buf, h, rd(u64, r.k.buf, h) & ~(@as(u64, 0xff_ffff) << 32));
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 12, .gen = 1, .dev = 7, .tid = 6, .drops = 5 });
+    r.drain();
+    try testing.expectEqual(before + 2 + 1, r.b.kernelNext());
+}
+
+/// Run B's database, syncing: a write of its own and a commit, at `ts` on the guest's clock.
+fn databaseSyncs(r: *Rig, tid: types.Tid, ts: u64) !void {
+    r.k.emit(file, .{ .kind = kind(.write), .ts = ts, .pser = 1, .ino = 700, .gen = 1, .dev = 7, .tid = tid });
+    r.b.onDiskEvent(ev(tid, fileFact(.write, 700, 7000 + tid)));
+    r.b.onDiskEvent(.{ .commit = tid });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+}
+
+test "a write's data that lands 20 s later is the writer's, however many commits another program makes meanwhile" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const second = std.time.ns_per_s;
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 100 * second, .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    var tid: types.Tid = 5;
+    while (tid < 405) : (tid += 1) try databaseSyncs(&r, tid, 100 * second + @as(u64, tid - 5) * second / 20);
+    r.b.onDiskEvent(ev(405, fileFact(.write, 11, 30)));
+    try databaseSyncs(&r, 405, 120 * second);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
+
+test "a computer paused for an hour does not end the account of what was written before" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const second = std.time.ns_per_s;
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 100 * second, .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    try databaseSyncs(&r, 5, 101 * second);
+    // Its clock goes on an hour later; the data lands with the first commits after.
+    try databaseSyncs(&r, 6, 3700 * second);
+    r.b.onDiskEvent(ev(7, fileFact(.write, 11, 30)));
+    try databaseSyncs(&r, 7, 3705 * second);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(r.m.nextFact() - 2).?);
+    // A minute of the computer's own time later, a landing is no longer its writer's.
+    r.k.emit(file, .{ .kind = kind(.write), .ts = 3706 * second, .pser = 100, .ino = 12, .gen = 1, .dev = 7, .tid = 8 });
+    var tid: types.Tid = 8;
+    while (tid < 24) : (tid += 1) try databaseSyncs(&r, tid, (3706 + 5 * @as(u64, tid - 8)) * second);
+    r.b.onDiskEvent(ev(24, fileFact(.write, 12, 31)));
+    try databaseSyncs(&r, 24, 3790 * second);
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .no_report }, r.m.ofFact(r.m.nextFact() - 2).?);
+}
+
+test "a file the disk source forgot for room leaves the other files' opinions, and calls no one a liar" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // File 90's blocks are forgotten for a newer file's. Run A writes it and another, and syncs
+    // both: 90's data lands in place, said of no file.
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 90, .gen = 1, .dev = 7, .tid = 5 });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 91, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 5, .ino = 90 } });
+    r.b.onDiskEvent(ev(5, fileFact(.write, 91, 30)));
+    var lone = fileFact(.unowned, 0, 40);
+    lone.file = null;
+    r.b.onDiskEvent(ev(0, lone));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    for ([_]u64{ 90, 91 }) |ino| r.k.emit(file, .{ .kind = kind(.sync), .pser = 100, .ino = ino, .gen = 1, .dev = 7, .aux32 = 5, .aux = 2 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+    // Whose block that is, is not known.
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(1).?);
+    // Neither 90's write nor its sync is a lie: the disk source could not tell.
+    const n = r.m.nextReport();
+    try testing.expectEqual(types.ReportOpinion{ .none = .disk_gap }, r.m.ofReport(n - 2).?);
+    try testing.expectEqual(types.ReportOpinion.matched, r.m.ofReport(n - 1).?);
+    try testing.expectEqual(types.ReportOpinion{ .none = .disk_gap }, r.m.ofReport(n - 4).?);
+    // A name made in a directory it forgot may not be said: no lie either.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .table_full, .commit = 6, .ino = 60 } });
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 92, .gen = 1, .dev = 7, .tid = 6, .aux = 60, .text = "here" });
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 93, .gen = 1, .dev = 7, .tid = 6, .aux = 61, .text = "never" });
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.ReportOpinion{ .none = .disk_gap }, r.m.ofReport(r.m.nextReport() - 2).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, r.m.ofReport(r.m.nextReport() - 1).?);
+    // A block written in place that no file held is still a hidden act when nothing was forgotten.
+    var other: Rig = undefined;
+    try other.init();
+    defer other.deinit();
+    other.b.onDiskEvent(ev(0, lone));
+    other.b.onDiskEvent(.{ .commit = 5 });
+    other.b.flushFacts();
+    _ = try other.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .no_report }, other.m.ofFact(0).?);
+}
+
+/// The attributes a `setattr` names (`ATTR_MODE`, `ATTR_SIZE`), as Linux numbers them.
+const attr_mode = 1;
+const attr_size = 8;
+
+fn modeAndSize(mode: u16, size: u64) u64 {
+    return 0o100000 | @as(u64, mode) | (size << 16);
+}
+
+test "a mode set right after a write is no lie about the size, which the disk does not hold yet" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // `echo hi > f; chmod 600 f`: the kernel's report of the mode gives the size too, 3, while the
+    // inode on the disk says 0 until the data is written back.
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5, .aux = 2, .text = "f" });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    r.k.emit(file, .{ .kind = kind(.setattr), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5, .aux32 = attr_mode, .aux = modeAndSize(0o600, 3) });
+    var made = fileFact(.create, 11, 4);
+    made.mode = 0o100600;
+    made.entry = .{ .parent = 2, .name = try .of("f") };
+    r.b.onDiskEvent(ev(5, made));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    const n = r.m.nextReport();
+    try testing.expectEqual(types.ReportOpinion.matched, r.m.ofReport(n - 1).?);
+    try testing.expectEqual(types.ReportOpinion.matched, r.m.ofReport(n - 3).?);
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}
+
+test "a file mapped to be written and synced with no change is no lie: a mapping is not a write" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // Three files mapped shared; a page of the second is written through its mapping.
+    for ([_]u64{ 72, 70, 71 }) |ino| r.k.emit(file, .{ .kind = kind(.mmap_shared), .pser = 100, .ino = ino, .gen = 1, .dev = 7, .tid = 5, .aux32 = 3 });
+    r.k.emit(file, .{ .kind = kind(.mmap_write), .pser = 100, .ino = 71, .gen = 1, .dev = 7, .tid = 5 });
+    for ([_]u64{ 70, 71 }) |ino| r.k.emit(file, .{ .kind = kind(.sync), .pser = 100, .ino = ino, .gen = 1, .dev = 7, .aux32 = 5, .aux = 4 });
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    const n = r.m.nextReport();
+    try testing.expectEqual(types.ReportOpinion{ .none = .nothing_to_compare }, r.m.ofReport(n - 2).?);
+    // The page written never reached the disk: that is one.
+    try testing.expectEqual(types.ReportOpinion.mismatch, r.m.ofReport(n - 1).?);
+    try testing.expectEqual(types.ReportOpinion.mismatch, r.m.ofReport(n - 3).?);
+    // What lands in the third, which nothing synced, was written through its mapping.
+    r.b.onDiskEvent(ev(6, fileFact(.write, 72, 30)));
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
+}
+
+test "a file made in a directory the disk source forgot is a gap, not a hidden act" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .evicted, .commit = 5, .ino = 60 } });
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 100, .ino = 92, .gen = 1, .dev = 7, .tid = 5, .aux = 60, .text = "here" });
+    // Its inode is said, with no name, and the directory's own change.
+    var made = fileFact(.create, 92, 4);
+    made.metadata = true;
+    r.b.onDiskEvent(ev(5, made));
+    var dir = fileFact(.change, 60, 4);
+    dir.what.mtime = true;
+    dir.metadata = true;
+    r.b.onDiskEvent(ev(5, dir));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    _ = try r.m.decide();
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(0).?);
+    try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(1).?);
 }

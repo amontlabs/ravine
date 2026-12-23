@@ -21,29 +21,75 @@ pub const Tid = u32;
 /// A run, as the helper numbered it when it put the run's launch value in.
 pub const RunId = u32;
 
+/// How much of each the matcher keeps. Nothing of a computer's life fits in a table for good: what
+/// is settled is let go (`match.zig`), and a table still full after that leaves out what it cannot
+/// hold and says so as a gap.
 pub const limits = struct {
-    pub const reports = 16384;
-    pub const facts = 8192;
+    /// Reports whose own opinion, or the opinion of a fact they can still account for, is open: a
+    /// write's stays open until the kernel writes its data back, up to 35 s later, and an `npm ci`
+    /// of 600 packages makes 73,000 of them in 6 s.
+    pub const reports = 131072;
+    /// Facts not decided yet, those of one transaction together: 1,024 journal blocks name tens
+    /// of thousands of files.
+    pub const facts = 65536;
     pub const commits = 4096;
-    pub const processes = 4096;
+    pub const processes = 16384;
     pub const launches = 64;
-    pub const touches = 64;
     pub const counts = 64;
     pub const gaps = 256;
     pub const moments = 128;
     pub const marks = 256;
-    pub const name_steps = 4096;
-    pub const known_names = 1024;
-    pub const names_per_file = 4;
+    /// Files whose names and state are known.
+    pub const files = 16384;
+    /// Raw writes no commit has touched the blocks of yet.
+    pub const raws = 512;
+    /// Rows of facts there was no room for, kept until they can be said: the places of the lines of
+    /// all that a transaction of 1,024 journal blocks, each full of names, can hold.
+    pub const skips = 400;
+    /// Process reports kept to give a restored count its past.
+    pub const history = 4096;
+    /// Inodes forgotten whose turns are kept one by one, and those numbered past the bits.
+    pub const turns = 4096;
+    pub const high = 512;
+    /// Files whose reports and facts are kept in order at once in a round: twice those one transaction of
+    /// 1,024 journal blocks can change, 16 inodes a block, since a round can decide more than one. And
+    /// the answers kept with them.
+    pub const lists = 32768;
+    pub const answers = 32768;
+    /// Runs of writes: those of every file at once, whatever files the reports are of. A file has no more
+    /// of them than one for each nine of its writes.
+    pub const runs = reports / 9 + 1;
     pub const ranges_per_fact = 4;
     pub const text = 192;
     pub const name = 255;
-    /// The longest walk up a process's creators.
-    pub const walk = processes;
+};
+
+/// The size of each table a history can fill: `matcher-sim` runs the matcher with small ones too, so
+/// that each is full in some history.
+pub const Size = struct {
+    reports: u32 = limits.reports,
+    facts: u32 = limits.facts,
+    commits: u32 = limits.commits,
+    processes: u32 = limits.processes,
+    launches: u32 = limits.launches,
+    counts: u32 = limits.counts,
+    gaps: u32 = limits.gaps,
+    moments: u32 = limits.moments,
+    marks: u32 = limits.marks,
+    files: u32 = limits.files,
+    raws: u32 = limits.raws,
+    skips: u32 = limits.skips,
+    history: u32 = limits.history,
+    turns: u32 = limits.turns,
+    high: u32 = limits.high,
+    lists: u32 = limits.lists,
+    answers: u32 = limits.answers,
+    runs: u32 = limits.runs,
 };
 
 pub const Error = error{
-    /// A table of the matcher is full: the caller stops feeding it and records a gap.
+    /// The table of reports is full, or no count is left to open: the caller counts the report
+    /// lost.
     TooMany,
     /// A report or a fact names a count the matcher never opened.
     UnknownCount,
@@ -109,12 +155,21 @@ pub const Proto = enum { tcp, udp };
 /// The addresses and ports of a flow. Addresses are IPv6, IPv4 mapped.
 pub const Flow = struct {
     src: u128 = 0,
-    sport: u16 = 0,
+    /// Null when what says the flow does not say it: 0 is a port a raw socket can choose.
+    sport: ?u16 = null,
     dst: u128,
     dport: u16,
 };
 
 pub const NameOp = enum { create, tmpfile, link, unlink, rename, rename_over };
+
+/// What an attribute report says was set with no value the matcher could hold against the disk.
+pub const Also = packed struct(u8) {
+    size: bool = false,
+    time: bool = false,
+    owner: bool = false,
+    _pad: u5 = 0,
+};
 
 /// What a report says. A report is what a program inside said about itself: unverified, never a
 /// fact (`never-shown-as-a-fact`).
@@ -126,11 +181,12 @@ pub const Body = union(enum) {
     exit: void,
     /// A name of a file made, removed or moved, in the transaction it joined.
     name: struct { op: NameOp, file: FileKey, tid: Tid, entry: Entry, old: ?Entry = null },
-    /// An attribute changed: the mode or the size it left.
-    setattr: struct { file: FileKey, tid: Tid, mode: ?u16 = null, size: ?u64 = null },
+    /// An attribute changed: the mode or the size it left, and what else it says was set.
+    setattr: struct { file: FileKey, tid: Tid, mode: ?u16 = null, size: ?u64 = null, also: Also = .{} },
     /// Content written, through `write(2)` or a shared mapping, in the transaction its last
-    /// change of time or size joined.
-    write: struct { file: FileKey, tid: Tid, mapped: bool = false },
+    /// change of time or size joined. `may`: the file was only mapped, so that it can be written
+    /// with no report of it: what lands can be its, and that nothing does makes it no lie.
+    write: struct { file: FileKey, tid: Tid, mapped: bool = false, may: bool = false },
     /// A sync of a file that returned: the transaction that commits after it, and the number
     /// below which the writes it settles were reported.
     sync: struct { file: FileKey, next_tid: Tid, head: Number },
@@ -173,6 +229,8 @@ pub const Report = struct {
     n: Number,
     /// The process that made the report; 0 when it had no serial.
     pser: Serial,
+    /// The place of its line among all the lines of its source; 0 when it took none.
+    line: u64 = 0,
     body: Body,
 };
 
@@ -183,6 +241,25 @@ pub const What = packed struct(u8) {
     mode: bool = false,
     mtime: bool = false,
     _pad: u4 = 0,
+};
+
+/// What the disk source knows of a changed inode beside what its line says. For the matcher alone.
+pub const Beside = packed struct(u8) {
+    /// Nothing differs but the time of last access, set or moved by a read.
+    accessed: bool = false,
+    /// The inode is free, or its freeing began: no name is left and its content goes with no
+    /// time of change, which only the kernel does.
+    freed: bool = false,
+    /// The time of the last change of content differs, also within the same second.
+    time: bool = false,
+    /// The owner or the group differs.
+    owner: bool = false,
+    /// An extended attribute, a flag a program sets or the project differs.
+    attributes: bool = false,
+    /// The inode is free and was not this file's before the transaction either: a file made and freed
+    /// within it.
+    unused: bool = false,
+    _pad: u2 = 0,
 };
 
 /// A range of 4 KiB blocks of the partition.
@@ -198,8 +275,13 @@ pub const FileFact = struct {
     /// Absent for `unowned` blocks.
     file: ?FileKey = null,
     what: What = .{},
+    /// Said to the matcher, and not in the record's line.
+    beside: Beside = .{},
     mode: u16 = 0,
     size: u64 = 0,
+    /// How many names the file has by its inode, once the transaction is applied; one for a directory,
+    /// whose inode counts those in it. Null when the disk source does not say it. For the matcher alone.
+    links: ?u16 = null,
     /// The name made (`create`, `link`, `rename`'s new one) or removed (`unlink`).
     entry: ?Entry = null,
     /// `rename`'s old name.
@@ -223,10 +305,10 @@ pub const FileFact = struct {
         };
     }
 
-    /// Whether it cuts the file to nothing: a change of size to 0 that lands no data.
+    /// Whether it cuts the file to nothing: a change of size to 0, or of its blocks to none.
     pub fn isTruncate(self: *const FileFact) bool {
         return switch (self.op) {
-            .change => self.what.size and !self.what.blocks and self.size == 0,
+            .change => self.size == 0 and if (self.what.blocks) self.range_count == 0 else self.what.size,
             .create, .write, .unowned, .link, .unlink, .rename => false,
         };
     }
@@ -240,7 +322,7 @@ pub const FileFact = struct {
     pub fn landsData(self: *const FileFact) bool {
         return switch (self.op) {
             .write => true,
-            .change => self.what.blocks,
+            .change => self.what.blocks and !self.isTruncate(),
             .create, .unowned, .link, .unlink, .rename => false,
         };
     }
@@ -250,9 +332,18 @@ pub const FileFact = struct {
 pub const Connection = struct {
     proto: Proto,
     flow: Flow,
-    isn: u32 = 0,
+    /// Null when the boundary's line does not say it: 0 is one a raw socket can choose.
+    isn: ?u32 = null,
     /// The boundary's own number for the line.
     boundary_n: u64,
+
+    /// Whether a report of its socket could be told from another's.
+    pub fn hasKey(self: *const Connection) bool {
+        return switch (self.proto) {
+            .tcp => self.isn != null,
+            .udp => self.flow.sport != null,
+        };
+    }
 };
 
 pub const FactBody = union(enum) {
@@ -302,6 +393,10 @@ pub const Reason = enum {
     serial_reused,
     /// The process had no serial.
     no_serial,
+    /// The fact names nothing a report could be held against: a connection whose line has no
+    /// initial sequence number, or no source port; a block of the filesystem's own; a change of a
+    /// file's time of access alone, which a read moves.
+    no_key,
 };
 
 /// An opinion of a fact. Until the ring is drained past the fact's mark it has none: it is not

@@ -301,6 +301,8 @@ pub const Inode = struct {
     iblock: [60]u8,
     generation: u32,
     dtime: u32,
+    /// How many blocks it holds, those of its extent tree with them, in the unit its flags say.
+    blocks: u64,
 
     pub fn parse(b: []const u8) Error!Inode {
         if (b.len < 128) return error.Inode;
@@ -313,6 +315,7 @@ pub const Inode = struct {
             .flags = le32(b, 32),
             .iblock = b[40..100].*,
             .generation = le32(b, 100),
+            .blocks = @as(u64, le32(b, 28)) | @as(u64, le16(b, 116)) << 32,
         };
     }
 
@@ -325,9 +328,96 @@ pub const Inode = struct {
         };
     }
 
+    /// Whether inode `new` differs from `old`, both as they lie on the disk, in what `Part` names.
+    pub fn differs(old: []const u8, new: []const u8, part: Part) bool {
+        for (part.fields()) |f| {
+            const end = @min(f.at + f.len, fixedLen(old), fixedLen(new));
+            if (f.at < end and !std.mem.eql(u8, old[f.at..end], new[f.at..end])) return true;
+        }
+        return switch (part) {
+            .access, .change, .time, .owner, .sums => false,
+            .attributes => (le32(old, 32) ^ le32(new, 32)) & ~kernel_flags != 0 or differsInside(old, new),
+        };
+    }
+
+    /// The block that holds the inode's extended attributes, when it has one.
+    pub fn attributesBlock(b: []const u8) ?u64 {
+        const at = @as(u64, le32(b, 104)) | @as(u64, le16(b, 118)) << 32;
+        return if (at == 0) null else at;
+    }
+
+    /// Whether the extended attributes kept in the inode differ. A file kept inside its inode has
+    /// its data there too.
+    fn differsInside(old: []const u8, new: []const u8) bool {
+        if ((le32(old, 32) | le32(new, 32)) & inline_flag != 0) return false;
+        return !std.mem.eql(u8, old[fixedLen(old)..], new[fixedLen(new)..]);
+    }
+
+    /// How much of an inode is fields of its own: the attributes kept in it follow.
+    fn fixedLen(b: []const u8) usize {
+        return if (b.len < 130) b.len else @min(128 + @as(usize, le16(b, 128)), b.len);
+    }
+
+    /// Whether nothing differs but the time of last access. A program that sets it moves the
+    /// inode's change time and version too, and so does one that rewrites an extended attribute
+    /// in a block of its own: with such a block, only a read is sure.
+    pub fn onlyAccessed(old: []const u8, new: []const u8) bool {
+        if (!differs(old, new, .access)) return false;
+        if (attributesBlock(new) != null and differs(old, new, .change)) return false;
+        var same: [max_inode]u8 = undefined;
+        if (new.len > same.len or old.len != new.len) return false;
+        @memcpy(same[0..new.len], new);
+        for ([_]Part{ .access, .change, .sums }) |part| for (part.fields()) |f| {
+            const end = @min(f.at + f.len, fixedLen(old), fixedLen(new));
+            if (f.at < end) @memcpy(same[f.at..end], old[f.at..end]);
+        };
+        return std.mem.eql(u8, same[0..new.len], old);
+    }
+
     /// In use: a mode, and a name or an open file keeping it.
     pub fn inUse(self: *const Inode) bool {
         return self.mode != 0 and (self.links > 0 or self.dtime == 0);
+    }
+};
+
+/// Whether two copies of a block of extended attributes hold the same ones: how many inodes share
+/// it and its checksum aside.
+pub fn sameAttributes(a: *const Block, b: *const Block) bool {
+    return std.mem.eql(u8, a[0..4], b[0..4]) and std.mem.eql(u8, a[8..16], b[8..16]) and std.mem.eql(u8, a[20..], b[20..]);
+}
+
+/// The flags ext4 sets by itself: a directory's index, extents, a file counted in blocks, one with
+/// blocks past its end, one kept inside its inode.
+const kernel_flags: u32 = 0x1000 | 0x40000 | extents_flag | 0x400000 | inline_flag;
+/// The largest inode ext4 makes on blocks of 4 KiB.
+const max_inode = 4096;
+
+/// What of an inode a kind of change touches, by where it lies on the disk.
+pub const Part = enum {
+    /// The time of last access.
+    access,
+    /// The inode's change time and version.
+    change,
+    /// The time of the last change of content.
+    time,
+    owner,
+    /// The block of extended attributes and the project; the flags and the attributes kept in the
+    /// inode are compared apart.
+    attributes,
+    /// The checksums.
+    sums,
+
+    const Field = struct { at: usize, len: usize };
+
+    fn fields(self: Part) []const Field {
+        return switch (self) {
+            .access => &.{ .{ .at = 8, .len = 4 }, .{ .at = 140, .len = 4 } },
+            .change => &.{ .{ .at = 12, .len = 4 }, .{ .at = 36, .len = 4 }, .{ .at = 132, .len = 4 }, .{ .at = 152, .len = 4 } },
+            .time => &.{ .{ .at = 16, .len = 4 }, .{ .at = 136, .len = 4 } },
+            .owner => &.{ .{ .at = 2, .len = 2 }, .{ .at = 24, .len = 2 }, .{ .at = 120, .len = 4 } },
+            .attributes => &.{ .{ .at = 104, .len = 4 }, .{ .at = 118, .len = 2 }, .{ .at = 156, .len = 4 } },
+            .sums => &.{ .{ .at = 124, .len = 2 }, .{ .at = 130, .len = 2 } },
+        };
     }
 };
 

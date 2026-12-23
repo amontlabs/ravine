@@ -649,6 +649,8 @@ pub const Observer = struct {
     txn_revokes: []u32 = &.{},
     /// The tag of each block of the transaction being applied.
     txn_at: Table(u64, u32),
+    /// By place among its blocks, whether one that holds attributes was rewritten, once asked.
+    rewritten: []?bool,
     /// The marks of each tag of an inode table's block.
     txn_inodes: []Marks = &.{},
     /// For each tag of a directory's block, the entries the directory had before the transaction,
@@ -708,6 +710,7 @@ pub const Observer = struct {
             .meta = &.{},
             .itables = &.{},
             .txn_at = .{},
+            .rewritten = &.{},
             .exts = &.{},
             .tree = &.{},
             .said_max = limits.said,
@@ -752,6 +755,7 @@ pub const Observer = struct {
         self.owners = try Known.init(gpa, limits.owners);
         self.names = try Names.init(gpa, limits.names, self.geo.inodes_count);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
+        self.rewritten = try gpa.alloc(?bool, limits.journal_blocks);
         self.txn_inodes = try gpa.alloc(Marks, limits.journal_blocks);
         self.txn_had = try gpa.alloc(EntrySet, limits.journal_blocks);
         self.old_exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
@@ -800,6 +804,7 @@ pub const Observer = struct {
         gpa.free(self.txn_tags);
         gpa.free(self.txn_revokes);
         self.txn_at.deinit(gpa);
+        gpa.free(self.rewritten);
         gpa.free(self.txn_inodes);
         gpa.free(self.txn_had);
         gpa.free(self.old_exts);
@@ -1760,6 +1765,7 @@ pub const Observer = struct {
         const freed_own = self.dropRevoked(sup);
         const tags = t.tagSlice();
         self.applying = true;
+        @memset(self.rewritten[0..tags.len], null);
         self.left_out = 0;
         self.tell(seq, tags, self.txn_inodes[0..tags.len]);
         self.takeBack(sup, freed_own);
@@ -1897,13 +1903,13 @@ pub const Observer = struct {
                 const ino = first + @as(u32, @intCast(i));
                 const n = self.inode(ino) catch continue;
                 const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
-                if (m.named & bit == 0) self.fact(seq, .{ .op = .create, .file = key, .mode = n.mode, .size = n.size, .metadata = true });
+                if (m.named & bit == 0) self.fact(seq, .{ .op = .create, .file = key, .mode = n.mode, .size = n.size, .links = namesOf(&n), .metadata = true });
                 const got = ext4.extents(&self.geo, &n, self.trees(), self.exts, self.tree) catch {
                     // Any other tree refused was a gap when the inode was learned.
                     if (self.treesSpent()) self.gap(.{ .reason = .evicted, .commit = seq, .ino = ino });
                     continue;
                 };
-                if (got.extents > 0) self.blocksChanged(seq, key, &n, self.exts[0..got.extents]);
+                if (got.extents > 0) self.blocksChanged(seq, key, &n, self.exts[0..got.extents], .{});
             }
         }
     }
@@ -1929,8 +1935,7 @@ pub const Observer = struct {
     }
 
     /// The inodes a block of an inode table changes, one at a time: those of a file, before or
-    /// after. One that was only read changes nothing of its file, and one made and removed within
-    /// the transaction was never on the disk.
+    /// after. One that was only read changes nothing of its file.
     const Changed = struct {
         size: u32,
         old: *const Block,
@@ -1949,7 +1954,9 @@ pub const Observer = struct {
                 if (std.mem.eql(u8, ob, nb)) continue;
                 const o = ext4.Inode.parse(ob) catch continue;
                 const n = ext4.Inode.parse(nb) catch continue;
-                if ((!o.inUse() and !n.inUse()) or onlyRead(ob, nb)) {
+                // One free before and after was a file's within the transaction: its slot is said, so that a
+                // file made and removed in hiding shows.
+                if (onlyRead(ob, nb)) {
                     c.passed = true;
                     continue;
                 }
@@ -2047,7 +2054,16 @@ pub const Observer = struct {
         var it = self.changesOf(b, &old, &new) orelse return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
         while (it.next()) |c| {
             const bit = @as(u32, 1) << c.index;
-            if (which & bit != 0) self.inodeChanged(seq, b, first + c.index, &c.o, &c.n, made & bit != 0);
+            if (which & bit == 0) continue;
+            const size = self.geo.inode_size;
+            const at = @as(usize, c.index) * size;
+            const nb = new[at..][0..size];
+            var beside = besides(old[at..][0..size], nb, &c.o, &c.n);
+            if (self.attributesRewritten(nb)) {
+                beside.attributes = true;
+                beside.accessed = false;
+            }
+            self.inodeChanged(seq, b, first + c.index, &c.o, &c.n, made & bit != 0, beside);
         }
     }
 
@@ -2086,7 +2102,52 @@ pub const Observer = struct {
         };
     }
 
-    fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode, made: bool) void {
+    /// Whether the transaction being applied rewrites the block that holds the inode's extended
+    /// attributes. Files with the same attributes share one, which then counts one more: that is no
+    /// change of theirs.
+    fn attributesRewritten(self: *Observer, inode_bytes: []const u8) bool {
+        const at = ext4.Inode.attributesBlock(inode_bytes) orelse return false;
+        const answer = &self.rewritten[self.txn_at.get(at) orelse return false];
+        if (answer.*) |x| return x;
+        var old: Block = undefined;
+        var new: Block = undefined;
+        answer.* = false;
+        if (!self.readNewest(at, &old)) return false;
+        readLayered(self, at, &new) catch return false;
+        const rewritten = !ext4.sameAttributes(&old, &new);
+        answer.* = rewritten;
+        return rewritten;
+    }
+
+    /// What of a changed inode its line does not say.
+    fn besides(ob: []const u8, nb: []const u8, o: *const ext4.Inode, n: *const ext4.Inode) types.Beside {
+        const time = ext4.Inode.differs(ob, nb, .time);
+        const owner = ext4.Inode.differs(ob, nb, .owner);
+        const attributes = ext4.Inode.differs(ob, nb, .attributes);
+        // The kernel cuts a file with no name left once no program holds it open, over as many
+        // transactions as it takes, and gives it no new time until it is done. One that frees extents
+        // of a block of the tree only takes them off the inode's count of blocks.
+        const going = n.links == 0 and n.size == 0 and !time and !owner and !attributes and o.mode == n.mode and
+            (o.size != 0 or !std.mem.eql(u8, &o.iblock, &n.iblock) or n.blocks < o.blocks);
+        return .{
+            .accessed = ext4.Inode.onlyAccessed(ob, nb),
+            .freed = !n.inUse() or going,
+            .unused = !n.inUse() and (!o.inUse() or o.generation != n.generation),
+            .time = time,
+            .owner = owner,
+            .attributes = attributes,
+        };
+    }
+
+    /// How many names a file has by its inode. A directory has one, and its inode counts those in it.
+    fn namesOf(n: *const ext4.Inode) u16 {
+        return switch (n.kind()) {
+            .dir => @min(n.links, 1),
+            .file, .link, .other => n.links,
+        };
+    }
+
+    fn inodeChanged(self: *Observer, seq: u32, b: u64, ino: u32, o: *const ext4.Inode, n: *const ext4.Inode, made: bool, beside: types.Beside) void {
         const key: types.FileKey = .{ .dev = self.dev, .ino = ino, .gen = n.generation };
         const exts = self.learn(seq, ino, n);
         // One taken into use is said by its name, once the names are, and then by its blocks.
@@ -2097,19 +2158,19 @@ pub const Observer = struct {
             .mode = o.mode != n.mode,
             .mtime = o.mtime != n.mtime,
         };
-        self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .mode = n.mode, .size = n.size, .metadata = true }));
+        self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .beside = beside, .mode = n.mode, .size = n.size, .links = namesOf(n), .metadata = true }));
         if (blocks_moved) {
-            if (exts) |e| self.blocksChanged(seq, key, n, e);
+            if (exts) |e| self.blocksChanged(seq, key, n, e, .{ .freed = beside.freed });
         }
     }
 
     /// A change of a file's blocks: the data blocks its extents now hold, as file data, in as
     /// many facts as they need; one with none for a file that holds no block.
-    fn blocksChanged(self: *Observer, seq: u32, key: types.FileKey, n: *const ext4.Inode, exts: []const ext4.Extent) void {
+    fn blocksChanged(self: *Observer, seq: u32, key: types.FileKey, n: *const ext4.Inode, exts: []const ext4.Extent, beside: types.Beside) void {
         const per = types.limits.ranges_per_fact;
         const needed = @max(1, (exts.len + per - 1) / per);
         for (0..needed) |k| {
-            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .mode = n.mode, .size = n.size };
+            var f: FileFact = .{ .op = .change, .file = key, .what = .{ .blocks = true }, .beside = beside, .mode = n.mode, .size = n.size };
             const of = exts[k * per ..][0..@min(per, exts.len - k * per)];
             for (of, 0..) |e, i| f.ranges[i] = .{ .start = e.pblk, .len = e.len };
             f.range_count = @intCast(of.len);
@@ -2371,7 +2432,7 @@ pub const Observer = struct {
         const entry = self.entryOf(seq, b, dir, e.name) orelse return;
         const n = self.inode(e.ino) catch return self.gap(.{ .reason = .structure, .block = b, .commit = seq });
         const key: types.FileKey = .{ .dev = self.dev, .ino = e.ino, .gen = n.generation };
-        var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .entry = entry, .metadata = true });
+        var f = ofBlock(b, .{ .op = .link, .file = key, .mode = n.mode, .size = n.size, .links = namesOf(&n), .entry = entry, .metadata = true });
         if (from) |o| {
             f.op = .rename;
             f.old = self.entryOf(seq, b, dir, o.name) orelse return;
@@ -3662,6 +3723,70 @@ test "a file removed and another made in one commit with its inode are told as t
     }
 }
 
+test "each of two files of one inode, one removed and one made in one commit, is held against its own reports" {
+    // `rm a; touch b` and an editor's save over `a`; then the same with the making hidden.
+    for ([_][]const u8{ "b", "a" }) |name| for ([_]bool{ false, true }) |hidden| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        image.removeEntry(r.logical, image.root_block, "a");
+        image.writeInode(r.logical, 11, 0x8180, 3, 1, 41, 1, 2);
+        try image.addEntry(r.logical, image.root_block, 11, name, 1);
+        var j: image.Journal = .{};
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+
+        const m = try testing.allocator.create(matcher.Matcher);
+        defer testing.allocator.destroy(m);
+        try m.init(obs.dev, 0, 7);
+        try m.procs.launch(1, "A", "value");
+        const old: types.FileKey = .{ .dev = obs.dev, .ino = 11, .gen = 1 };
+        const new: types.FileKey = .{ .dev = obs.dev, .ino = 11, .gen = 2 };
+        const tid = for (r.rec.events.items) |e| switch (e) {
+            .commit => |t| break t,
+            .fact, .gap => {},
+        } else return error.NoCommit;
+        const said = [_]types.Body{
+            .{ .fork = .{ .child = 100 } },
+            .{ .exec = .{ .argv = try .of("/x/ravine-run\x00--token\x00value\x00A\x00") } },
+            .{ .name = .{ .op = .unlink, .file = old, .tid = tid, .entry = .{ .parent = 2, .name = try .of("a") } } },
+            .{ .name = .{ .op = .create, .file = new, .tid = tid, .entry = .{ .parent = 2, .name = try .of(name) } } },
+            .{ .write = .{ .file = new, .tid = tid } },
+        };
+        const reports: []const types.Body = if (hidden) said[0..3] else &said;
+        for (reports, 0..) |body, n| try m.report(.{ .count = 0, .n = n, .pser = if (n == 0) 1 else 100, .body = body });
+        try m.drained(0, reports.len);
+        var facts: std.ArrayList(types.FileFact) = .empty;
+        defer facts.deinit(testing.allocator);
+        for (r.rec.events.items) |e| switch (e) {
+            .fact => |f| {
+                try facts.append(testing.allocator, f.fact);
+                try m.fact(0, f.commit, facts.items.len, &f.fact);
+            },
+            .commit => |t| try m.applied(0, t),
+            .gap => return error.Gap,
+        };
+        try m.flush(0, reports.len, null, tid);
+        try m.delivered(0, tid);
+        _ = try m.decide();
+        var makings: u32 = 0;
+        for (facts.items, 0..) |*f, i| {
+            const file = f.file orelse continue;
+            if (file.ino != 11) continue;
+            const of_new = file.gen == 2;
+            if (of_new) makings += 1;
+            const want: types.FactOpinion = if (of_new and hidden) .{ .unattributed = .no_report } else .{ .matched = 1 };
+            try testing.expectEqual(want, m.ofFact(i).?);
+        }
+        try testing.expect(makings >= 2);
+        for (2..reports.len) |k| try testing.expectEqual(types.ReportOpinion.matched, m.ofReport(k).?);
+    };
+}
+
 test "a file that is made is told as made before what it holds" {
     const r = try Rig.init(64, true);
     defer r.deinit();
@@ -3712,7 +3837,7 @@ test "a file only read is told as a block of the filesystem, and as no change" {
     try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
 }
 
-test "a file made and removed in one commit is not told" {
+test "a file made and removed in one commit is told as an inode that was free before it and after" {
     const r = try Rig.init(64, true);
     defer r.deinit();
     var obs = try r.observer(.{});
@@ -3723,8 +3848,9 @@ test "a file made and removed in one commit is not told" {
     var j: image.Journal = .{};
     try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
-    try testing.expectEqual(@as(usize, 0), r.facts(.change) + r.facts(.create));
-    try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
+    try testing.expectEqual(@as(usize, 0), r.facts(.create) + r.facts(.unowned));
+    const f = r.rec.find(.change) orelse return error.NoFact;
+    try testing.expect(f.beside.freed and f.beside.unused);
 }
 
 test "after a transaction missed, no block is told as a file's until its inode is seen again" {
@@ -5702,6 +5828,209 @@ test "an in-place write that differs from the committed copy is a gap, and the c
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 1), r.facts(.create));
     try testing.expectEqual(@as(usize, 0), r.facts(.unlink));
+}
+
+test "a change says what of its inode the line does not: a read, a freeing, an owner, an attribute" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try r.makeFile(11, "a", 30);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    const inode = r.logical[image.itable_block * block_size + 10 * image.inode_size ..][0..image.inode_size];
+    // Each case sets bytes of the inode, one commit after the other.
+    const cases = [_]struct { set: []const [2]usize, want: types.Beside }{
+        .{ .set = &.{ .{ 141, 1 }, .{ 12, 1 }, .{ 36, 1 } }, .want = .{ .accessed = true } },
+        // Only the change time moved: something changed that is said nowhere in the inode.
+        .{ .set = &.{.{ 12, 2 }}, .want = .{} },
+        .{ .set = &.{.{ 137, 1 }}, .want = .{ .time = true } },
+        .{ .set = &.{ .{ 2, 5 }, .{ 9, 1 } }, .want = .{ .owner = true } },
+        .{ .set = &.{.{ 122, 5 }}, .want = .{ .owner = true } },
+        // The immutable flag, one ext4 sets itself, an attribute in the inode, one in a block.
+        .{ .set = &.{.{ 32, 0x10 }}, .want = .{ .attributes = true } },
+        .{ .set = &.{.{ 33, 0x10 }}, .want = .{} },
+        .{ .set = &.{.{ 200, 7 }}, .want = .{ .attributes = true } },
+        .{ .set = &.{.{ 104, 40 }}, .want = .{ .attributes = true } },
+        // With a block of attributes, a time of access beside a change time hides none of them.
+        .{ .set = &.{ .{ 8, 2 }, .{ 12, 3 } }, .want = .{} },
+        // Cut with a name left, then with none and a new time: a program's. With none and no new
+        // time the kernel frees it, and so it is once it has a time of deletion.
+        .{ .set = &.{.{ 4, 0 }}, .want = .{} },
+        .{ .set = &.{ .{ 4, 9 }, .{ 26, 0 } }, .want = .{} },
+        .{ .set = &.{ .{ 4, 0 }, .{ 136, 9 } }, .want = .{ .time = true } },
+        .{ .set = &.{.{ 4, 9 }}, .want = .{} },
+        .{ .set = &.{.{ 4, 0 }}, .want = .{ .freed = true } },
+        .{ .set = &.{.{ 20, 1 }}, .want = .{ .freed = true } },
+    };
+    for (cases, 0..) |c, i| {
+        r.rec.events.clearRetainingCapacity();
+        for (c.set) |x| inode[x[0]] = @intCast(x[1]);
+        try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        // Written in place, it leaves the log room for the next.
+        try j.checkpoint(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        errdefer std.debug.print("case {d}\n", .{i});
+        const f = r.rec.find(.change) orelse return error.NoFact;
+        try testing.expectEqual(c.want, f.beside);
+    }
+}
+
+test "an attribute rewritten in a block of its own is said with the inode it is of" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    const own = 45;
+    try r.makeFile(11, "a", 30);
+    const inode = r.logical[image.itable_block * block_size + 10 * image.inode_size ..][0..image.inode_size];
+    inode[104] = own;
+    const block = r.logical[own * block_size ..][0..block_size];
+    std.mem.writeInt(u32, block[0..4], 0xEA020000, .little);
+    std.mem.writeInt(u32, block[4..8], 1, .little);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    // Bytes set in the inode and in the block, one commit after the other.
+    const cases = [_]struct { inode: []const [2]usize, block: []const [2]usize, want: types.Beside }{
+        // Its value, alone; then beside a write, and beside a read.
+        .{ .inode = &.{.{ 12, 1 }}, .block = &.{.{ 4000, 1 }}, .want = .{ .attributes = true } },
+        .{ .inode = &.{ .{ 12, 2 }, .{ 16, 2 } }, .block = &.{.{ 4000, 2 }}, .want = .{ .attributes = true, .time = true } },
+        // Another file came to share the block: how many do, and the checksum. Then nothing of it.
+        .{ .inode = &.{ .{ 12, 4 }, .{ 16, 4 } }, .block = &.{ .{ 4, 2 }, .{ 16, 9 } }, .want = .{ .time = true } },
+        .{ .inode = &.{ .{ 12, 5 }, .{ 16, 5 } }, .block = &.{}, .want = .{ .time = true } },
+    };
+    for (cases, 0..) |c, i| {
+        r.rec.events.clearRetainingCapacity();
+        for (c.inode) |x| inode[x[0]] = @intCast(x[1]);
+        for (c.block) |x| block[x[0]] = @intCast(x[1]);
+        const both = [_]u64{ image.inodeBlock(11), own };
+        const blocks: []const u64 = if (c.block.len > 0) &both else both[0..1];
+        try j.commit(r.logical, r.disk, blocks, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, blocks, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        errdefer std.debug.print("case {d}\n", .{i});
+        const f = r.rec.find(.change) orelse return error.NoFact;
+        try testing.expectEqual(c.want, f.beside);
+    }
+}
+
+test "each transaction that frees a file whose extents stand in blocks of their own says that it is freed" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    const leaf = 45;
+    var runs: [6]image.Run = undefined;
+    for (&runs, 0..) |*x, i| x.* = .{ .start = 30 + 2 * i, .len = 1 };
+    try r.makeFile(11, "a", 30);
+    image.writeInodeTree(r.logical, 11, 0x81A4, 6 * block_size, 1, leaf, &runs, 1);
+    const inode = r.logical[image.itable_block * block_size + 10 * image.inode_size ..][0..image.inode_size];
+    const held = struct {
+        /// The count of 512-byte sectors, those of the leaf with those of the runs.
+        fn set(b: []u8, blocks: u32) void {
+            std.mem.writeInt(u32, b[28..32], blocks * 8, .little);
+        }
+    };
+    held.set(inode, 7);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    // Removed, and cut from its end: the first extents go; then more, all of the same leaf, whose
+    // inode only counts fewer blocks; then the last, with a time of deletion.
+    for ([_]struct { left: u32, done: bool }{ .{ .left = 4, .done = false }, .{ .left = 1, .done = false }, .{ .left = 0, .done = true } }, 0..) |step, i| {
+        if (i == 0) image.removeEntry(r.logical, image.root_block, "a");
+        image.writeInodeTree(r.logical, 11, 0x81A4, 0, 0, leaf, if (step.done) runs[0..1] else runs[0..step.left], 1);
+        held.set(inode, if (step.done) 0 else step.left + 1);
+        if (step.done) {
+            @memset(inode[40..100], 0);
+            inode[20] = 9;
+        }
+        r.rec.events.clearRetainingCapacity();
+        try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), leaf, image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), leaf, image.root_block }, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        errdefer std.debug.print("transaction {d}\n", .{i + 1});
+        var said: u32 = 0;
+        for (r.rec.events.items) |e| switch (e) {
+            .fact => |f| if (f.fact.op == .change and f.fact.file != null and f.fact.file.?.ino == 11) {
+                try testing.expect(f.fact.beside.freed);
+                said += 1;
+            },
+            .gap, .commit => {},
+        };
+        try testing.expect(said > 0);
+    }
+}
+
+test "an inode taken into use and freed within one transaction is said not to have been in use before it" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try r.makeFile(11, "a", 30);
+    @memcpy(r.disk, r.logical);
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    const at = image.itable_block * block_size;
+    const file = r.logical[at + 10 * image.inode_size ..][0..image.inode_size];
+    const slot = r.logical[at + 11 * image.inode_size ..][0..image.inode_size];
+    // The mode, times and generation of a file made in it, and a time of deletion.
+    for ([_][2]usize{ .{ 0, 0xA4 }, .{ 1, 0x81 }, .{ 16, 7 }, .{ 20, 5 }, .{ 100, 3 } }) |x| slot[x[0]] = @intCast(x[1]);
+    // The file beside it loses its name and is freed.
+    for ([_][2]usize{ .{ 26, 0 }, .{ 4, 0 }, .{ 20, 5 } }) |x| file[x[0]] = @intCast(x[1]);
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(12)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var seen: u32 = 0;
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| {
+            if (f.fact.op != .change or !f.fact.metadata) continue;
+            seen += 1;
+            try testing.expect(f.fact.beside.freed);
+            try testing.expectEqual(f.fact.file.?.ino == 12, f.fact.beside.unused);
+        },
+        .gap, .commit => {},
+    };
+    try testing.expectEqual(@as(u32, 2), seen);
+    try j.checkpoint(r.logical, r.disk, &.{image.inodeBlock(12)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // The slot is given again and freed again: another file, which was not there before either.
+    r.rec.events.clearRetainingCapacity();
+    slot[100] = 4;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(12)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    const f = r.rec.find(.change) orelse return error.NoFact;
+    try testing.expect(f.beside.freed and f.beside.unused and f.file.?.gen == 4);
+}
+
+test "an inode's change and its making say how many names it has, and a directory's one" {
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    try r.makeFile(11, "a", 30);
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    try testing.expectEqual(@as(?u16, 1), (r.rec.find(.create) orelse return error.NoFact).links);
+    try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    // A second name of it, and three directories made in the root.
+    r.rec.events.clearRetainingCapacity();
+    const at = image.itable_block * block_size;
+    r.logical[at + 10 * image.inode_size + 26] = 2;
+    r.logical[at + 1 * image.inode_size + 26] = 5;
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(11)}, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    var seen: u32 = 0;
+    for (r.rec.events.items) |e| switch (e) {
+        .fact => |f| if (f.fact.op == .change) {
+            seen += 1;
+            try testing.expectEqual(@as(?u16, if (f.fact.file.?.ino == 2) 1 else 2), f.fact.links);
+        },
+        .gap, .commit => {},
+    };
+    try testing.expectEqual(@as(u32, 2), seen);
 }
 
 test "a journal superblock written while a transaction is in flight keeps its blocks" {

@@ -2468,6 +2468,8 @@ const Rings = struct {
     buf: []align(8) u8,
     n: u32,
     seq: [2]u32 = .{ 0, 0 },
+    /// The records the next one says the kernel dropped before it.
+    drops: u32 = 0,
     /// The pages mapped for it, as libkrun maps the guest's memory: whole pages of their own.
     mapped: []align(std.heap.page_size_min) u8,
     unmapped: bool = false,
@@ -2505,15 +2507,25 @@ const Rings = struct {
 
     /// A write of file `ino` on device `dev` in transaction `tid`, on the file ring, committed.
     fn write(self: *Rings, ino: u64, dev: u32, tid: u32) void {
+        self.put(.write, ino, 1, tid, dev);
+    }
+
+    /// The SYN of a connection to `ip`:`port`, with its initial sequence number.
+    fn syn(self: *Rings, ip: [4]u8, port: u16, isn: u32) void {
+        self.put(.tcp_syn, @as(u64, std.mem.readInt(u32, &ip, .little)) << 32, 40000 | @as(u32, port) << 16, isn, 0);
+    }
+
+    fn put(self: *Rings, kind: daemon.ring_drain.Kind, ino: u64, gen: u32, tid: u32, dev: u32) void {
         const ring_drain = daemon.ring_drain;
         const ring = 1;
         const seq = self.seq[ring];
         var rec: [ring_drain.rec_size]u8 = @splat(0);
         std.mem.writeInt(u64, rec[0..8], @as(u64, seq) + 1, .little);
-        std.mem.writeInt(u16, rec[8..10], @backingInt(ring_drain.Kind.write), .little);
+        std.mem.writeInt(u16, rec[8..10], @backingInt(kind), .little);
+        std.mem.writeInt(u32, rec[12..16], self.drops, .little);
         std.mem.writeInt(u32, rec[28..32], 1, .little);
         std.mem.writeInt(u64, rec[32..40], ino, .little);
-        std.mem.writeInt(u32, rec[40..44], 1, .little);
+        std.mem.writeInt(u32, rec[40..44], gen, .little);
         std.mem.writeInt(u32, rec[44..48], tid, .little);
         std.mem.writeInt(u32, rec[48..52], dev, .little);
         const data = std.mem.readInt(u64, self.buf[56 + 8 * ring ..][0..8], .little);
@@ -2589,6 +2601,19 @@ fn changed(ino: u64, commit: u32) storage.observer.Event {
     return .{ .fact = .{ .commit = commit, .fact = f, .checksum_unchecked = false } };
 }
 
+/// The lines the opinions of facts name, one after the other.
+const FactLines = struct {
+    rest: []const u8,
+
+    fn next(it: *FactLines) ?u64 {
+        const key = "\"fact_line\":";
+        const at = std.mem.indexOf(u8, it.rest, key) orelse return null;
+        it.rest = it.rest[at + key.len ..];
+        const end = std.mem.indexOfScalar(u8, it.rest, ',') orelse return null;
+        return std.fmt.parseInt(u64, it.rest[0..end], 10) catch null;
+    }
+};
+
 fn opinionsText(w: *const World, out: []u8) ![]const u8 {
     var pb: sys.PathBuf = undefined;
     const fd = try sys.open(try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()}), .read);
@@ -2614,9 +2639,170 @@ fn caseDiskCommitDrainsRings(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, changed(22, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1), m.report_len);
+    try testing.expectEqual(@as(u64, 1), m.nextReport());
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
+    try run.stop();
+}
+
+/// An opinion says which line of the record it is about: a report's by its line among Ravine's
+/// kernel's, a fact's by its line and whose line that is, since the disk tap and the boundary each
+/// number their own.
+fn caseOpinionsNameTheirLines(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    // Two reports: lines 1 and 2 of the kernel's. The second's file is on the disk.
+    rings.write(40, 0x99, 1);
+    rings.write(41, managed.root_devs[0], 1);
+    run.r.region = rings.buf;
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    // The disk tap's line 2, after the mark of where the disk is, and the boundary's line 1.
+    hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 1, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = 41, .gen = 1 } }, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 3), link.snapshot(.kernel_ring).next_n);
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    var matched: usize = 0;
+    var it = std.mem.splitScalar(u8, said, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"report_n\"") == null) continue;
+        const of_second = std.mem.indexOf(u8, line, "\"report_n\":2,") != null;
+        try testing.expect(of_second or std.mem.indexOf(u8, line, "\"report_n\":1,") != null);
+        const is_matched = std.mem.indexOf(u8, line, "\"opinion\":\"matched\"") != null;
+        try testing.expectEqual(of_second, is_matched);
+        if (is_matched) matched += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), matched);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"boundary\"") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":2,\"fact_source\":\"disk_tap\"") != null);
+    try run.stop();
+}
+
+/// A connection's line is held against the reports made before it, those still in the ring too;
+/// one that names no key is held against none.
+fn caseConnectionReadsItsReport(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    rings.syn(.{ 93, 184, 216, 34 }, 443, 77);
+    run.r.region = rings.buf;
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    const start = "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":";
+    const rest = ",\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20";
+    hook.line_fn(hook.ctx, start ++ "1" ++ rest ++ ",\"isn\":77}\n");
+    hook.line_fn(hook.ctx, start ++ "2" ++ rest ++ "}\n");
+    // As the record does once it let its lock go.
+    const after = hook.after_fn orelse return error.TestUnexpectedResult;
+    after(hook.ctx);
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    // The process that made it is of no run, which only its report says.
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":0,\"fact_line\":1,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_run\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_index\":1,\"fact_line\":2,\"fact_source\":\"boundary\",\"opinion\":{\"unattributed\":\"no_key\"}") != null);
+    try run.stop();
+}
+
+/// A report lost before a checkpoint puts in doubt the connection that began before it, and not one
+/// that began after it.
+fn caseConnectionAfterCheckpoint(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    const before = shared.next_id.fetchAdd(1, .monotonic);
+    rings.drops = 1;
+    rings.write(61, 0x99, 1);
+    run.r.bridge_mutex.lock();
+    run.r.region = rings.buf;
+    run.r.bridge_mutex.unlock();
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    for ([_]u64{ before, shared.next_id.fetchAdd(1, .monotonic) }) |id| {
+        var buf: [256]u8 = undefined;
+        hook.line_fn(hook.ctx, try std.fmt.bufPrint(&buf, "{{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":{d},\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20,\"isn\":{d}}}\n", .{ id, 70 + id }));
+    }
+    // As the record does once it let its lock go.
+    const after = hook.after_fn orelse return error.TestUnexpectedResult;
+    after(hook.ctx);
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    for ([_][]const u8{ "gap", "no_report" }, 0..) |why, i| {
+        var buf: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"boundary\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 1, why });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
+    }
+    try run.stop();
+}
+
+/// Data written in place after the last commit, which none follows, still has its opinion once the
+/// computer stopped.
+fn caseLastWriteInPlace(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 0, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = 50, .gen = 1 } }, .checksum_unchecked = false } });
+    try run.stop();
+    var text: [4096]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":2,") != null);
+}
+
+/// A transaction under way as a checkpoint is taken holds acts made before it: a report lost
+/// before the checkpoint could be of one of them.
+fn caseLossBeforeCheckpoint(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    // A flood: three reports are lost, one of them of file 60's change.
+    rings.drops = 3;
+    rings.write(61, 0x99, 1);
+    run.r.bridge_mutex.lock();
+    run.r.region = rings.buf;
+    run.r.bridge_mutex.unlock();
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    var f: matcher.types.FileFact = .{ .op = .change, .file = .{ .dev = managed.root_devs[0], .ino = 60, .gen = 1 } };
+    f.what.mtime = true;
+    // The transaction it is in was committing, or the one after it was running.
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 2, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 2 });
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 3, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 3 });
+    // One begun after the checkpoint is held against the reports after it.
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 4, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 4 });
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    // The marks of where the disk is, at the start and at the checkpoint, took the first two lines.
+    for ([_][]const u8{ "gap", "gap", "no_report" }, 0..) |why, i| {
+        var buf: [160]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"disk_tap\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 3, why });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
+    }
     try run.stop();
 }
 
@@ -2634,7 +2820,7 @@ fn caseBurstOfRingRecords(slot: usize) !void {
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1500), m.report_len);
+    try testing.expectEqual(@as(u64, 1500), m.nextReport());
     try run.stop();
 }
 
@@ -2689,12 +2875,12 @@ test "the guest's last reports are read though libkrun unmaps the rings as its l
     var step_us: u64 = 250;
     const got = while (true) {
         run.r.bridge_mutex.lock();
-        const n = run.r.matcher.?.report_len;
+        const n = run.r.matcher.?.nextReport();
         run.r.bridge_mutex.unlock();
         if (n == 5 or waited_us >= 2_000_000) break n;
         waited_us += backoffUs(&step_us, 5_000);
     };
-    try testing.expectEqual(@as(u32, 5), got);
+    try testing.expectEqual(@as(u64, 5), got);
     try run.finish();
 }
 
@@ -3055,10 +3241,15 @@ fn caseFactLineAmongMarks(slot: usize) !void {
     link.storageFault();
     obs.sink.emit(obs.sink.ctx, changed(26, 3));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 3 });
-    try testing.expectEqual(@as(u32, 3), m.fact_len);
-    for (m.facts[0..3], [_][]const u8{ "\"ino\":24", "\"ino\":25", "\"ino\":26" }, [_]u64{ 2, 4, 6 }) |*f, needle, line| {
+    try testing.expectEqual(@as(u64, 3), m.nextFact());
+    // The matcher let go of each once its opinion was written, which names its line.
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    for ([_][]const u8{ "\"ino\":24", "\"ino\":25", "\"ino\":26" }, [_]u64{ 2, 4, 6 }, 0..) |needle, line, i| {
         try testing.expectEqual(line, try tapLine(link, needle));
-        try testing.expectEqual(line, f.line);
+        var buf: [80]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"disk_tap\"", .{ i, line });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
     }
     try run.stop();
 }
@@ -3146,6 +3337,7 @@ fn caseCheckpointPastMatcherMoments(slot: usize) !void {
     // Every moment the matcher keeps is taken, as after that many checkpoints of one run.
     run.r.bridge_mutex.lock();
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    @memset(&m.counts.moments, .{ .count = m.count(), .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 });
     m.counts.moment_len = matcher.types.limits.moments;
     run.r.bridge_mutex.unlock();
     try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
@@ -3226,8 +3418,9 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, changed(24, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u32, 1), m.fact_len);
-    try testing.expectEqual(@as(u64, 3), m.facts[0].line);
+    try testing.expectEqual(@as(u64, 1), m.nextFact());
+    var text: [4096]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":3,") != null);
     try run.stop();
 }
 
@@ -3287,6 +3480,11 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseConnectSshAndRefusesOthers,
         caseSecretAttachDetachWipe,
         caseBurstOfRingRecords,
+        caseOpinionsNameTheirLines,
+        caseConnectionReadsItsReport,
+        caseLastWriteInPlace,
+        caseLossBeforeCheckpoint,
+        caseConnectionAfterCheckpoint,
         caseAuthorityServedOnCaSock,
         caseDetachBoundaryFailed,
         casePolicyTimedOutRetry,
@@ -3382,13 +3580,13 @@ test "B15: register_launch and boundary connection facts feed Matcher and persis
     // As the record does once it let its lock go.
     const after = hook.after_fn orelse return error.TestUnexpectedResult;
     after(hook.ctx);
-    try testing.expectEqual(@as(u32, 1), m.fact_len);
+    try testing.expectEqual(@as(u64, 1), m.nextFact());
     switch (m.facts[0].body) {
         .connection => |conn| {
             try testing.expectEqual(@as(u16, 443), conn.flow.dport);
             try testing.expectEqual(@as(u64, 1), conn.boundary_n);
         },
-        .file => return error.TestUnexpectedResult,
+        .file, .left_out => return error.TestUnexpectedResult,
     }
     try run.stop();
 }
@@ -3632,9 +3830,9 @@ test "the transactions of one write of the guest's read its reports once, at the
     try testing.expectEqual(@as(u32, 0), t.read_at_once);
     const after = run.r.hook.after orelse return error.TestUnexpectedResult;
     after.call(after.ctx);
-    try testing.expectEqual(t.reports, m.report_len);
-    try testing.expectEqual(@as(u32, 5), m.fact_len);
-    try testing.expectEqual(@as(u32, 5), m.opinions.decided_facts);
+    try testing.expectEqual(t.reports, m.nextReport());
+    try testing.expectEqual(@as(u64, 5), m.nextFact());
+    try testing.expectEqual(m.fact_len, m.decided);
     try run.stop();
 }
 
@@ -3778,13 +3976,18 @@ test "a policy and a connection's own thread wait for nothing the guest's disk h
             if (done.load(.acquire)) break;
             sys.sleepMs(5);
         }
-        try testing.expectEqual(@as(u32, 0), m.fact_len);
+        try testing.expectEqual(@as(u64, 0), m.nextFact());
         break :said .{ .reply = reply, .done = done.load(.acquire) };
     };
     try expectOk(try said.reply);
     try testing.expect(said.done);
-    try testing.expectEqual(@as(u32, 3), m.fact_len);
-    for (m.facts[0..3], first..) |f, line| try testing.expectEqual(line, f.line);
+    try testing.expectEqual(@as(u64, 3), m.nextFact());
+    // Each opinion names its connection's line, in their order.
+    const text = try testing.allocator.alloc(u8, 16 << 10);
+    defer testing.allocator.free(text);
+    var lines: FactLines = .{ .rest = try opinionsText(&w, text) };
+    for (0..3) |i| try testing.expectEqual(first + i, lines.next());
+    try testing.expectEqual(null, lines.next());
     try run.stop();
 }
 
@@ -3817,8 +4020,19 @@ test "a connection recorded while another thread lets the matcher go is heard, w
         other.join();
         try testing.expectEqual(@as(usize, 0), link.connectionsWaiting());
     }
-    try testing.expectEqual(@as(u32, 2 * rounds), m.fact_len);
-    for (m.facts[1..m.fact_len], m.facts[0 .. m.fact_len - 1]) |f, before| try testing.expect(f.line > before.line);
+    try testing.expectEqual(@as(u64, 2 * rounds), m.nextFact());
+    const text = try testing.allocator.alloc(u8, 256 << 10);
+    defer testing.allocator.free(text);
+    var lines: FactLines = .{ .rest = try opinionsText(&w, text) };
+    var before: u64 = 0;
+    var said: usize = 0;
+    while (lines.next()) |line| : (said += 1) {
+        try testing.expect(line > before);
+        before = line;
+    }
+    // With no engine to take them, the record drops the lines it has no room for: those have none.
+    const kept = link.snapshot(.boundary);
+    try testing.expectEqual(kept.numbered - kept.dropped, said);
     try run.stop();
 }
 
