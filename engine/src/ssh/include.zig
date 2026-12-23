@@ -25,6 +25,9 @@ pub const line_max = names.path_max + 16;
 pub const ravine_conf_name = "ravine.conf";
 pub const local_conf_name = "config";
 pub const remote_conf_name = "remote.conf";
+/// The entries of this machine's computers whose name a `Host` line of the user's settings takes.
+/// `ravine.conf` does not include it: it is read only by an ssh told so (`ssh -F`).
+pub const aside_conf_name = "aside.conf";
 pub const ravine_conf_header = "# Managed by Ravine. Do not edit.\n";
 /// Header written into empty managed entry files (`ssh/config` and `ssh/remote.conf`).
 pub const managed_header =
@@ -106,8 +109,8 @@ pub fn stateAmong(text: []const u8, line: []const u8, leading: []const []const u
     return if (at_top) .first else .misplaced;
 }
 
-/// The most include lines installed at once.
-pub const includes_max = 4;
+/// The most include lines put in or taken out at once.
+pub const includes_max = 6;
 
 /// Whether `lines`, in their order, are the first settings of `text`: nothing but blank lines
 /// and comments stands before them or between them.
@@ -442,10 +445,9 @@ fn lineTakesPlaceOfAny(raw: []const u8, aliases: []const []const u8) ?usize {
     return best;
 }
 
-/// The place in `aliases` of the first name that a `Host` or `Match host` line of the user's
-/// settings `text` takes the place of. A computer with that name would answer `ssh <name>` in
-/// place of the host the user has set up under it: it is refused, not shadowed. A file the
-/// settings include is not read.
+/// The place in `aliases` of the first name that a `Host` or `Match host` line of the settings
+/// `text` takes the place of. A computer with that name would answer `ssh <name>` in place of the
+/// host the user has set up under it. A file the settings include is `Reserved`'s to read.
 pub fn findCollision(text: []const u8, aliases: []const []const u8) ?usize {
     if (aliases.len == 0) return null;
     var best: ?usize = null;
@@ -460,13 +462,138 @@ pub fn findCollision(text: []const u8, aliases: []const []const u8) ?usize {
     return best;
 }
 
-/// Refuses when a line of the settings file `config` takes the place of one of `aliases`. A file
-/// that is not there takes no place.
+/// Refuses when a line of the settings file `config`, or of a file it includes, takes the place of
+/// one of `aliases`. A file that is not there takes no place.
 pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []const []const u8) Error!void {
     const loaded = (try readConfig(gpa, config)) orelse return;
     defer gpa.free(loaded.text);
-    if (findCollision(loaded.text, aliases) != null) return error.AliasCollision;
+    return refuseCollision(gpa, std.fs.path.dirname(config) orelse ".", loaded.text, aliases);
 }
+
+/// `checkAliases`, of the settings `text`, read from a file of the directory `dir`.
+fn refuseCollision(gpa: std.mem.Allocator, dir: []const u8, text: []const u8, aliases: []const []const u8) Error!void {
+    const taken = try gpa.alloc(bool, aliases.len);
+    defer gpa.free(taken);
+    @memset(taken, false);
+    try Reserved.read(gpa, dir, text, aliases, taken);
+    if (std.mem.indexOfScalar(bool, taken, true) != null) return error.AliasCollision;
+}
+
+/// Which of `aliases` a line of the settings file `config`, or of a file it includes, takes the place
+/// of, each at its own place in `collisions`, all from one read of the files.
+pub fn aliasCollisions(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []const []const u8, collisions: []bool) Error!void {
+    std.debug.assert(aliases.len == collisions.len);
+    @memset(collisions, false);
+    if (aliases.len == 0) return;
+    const loaded = (try readConfig(gpa, config)) orelse return;
+    defer gpa.free(loaded.text);
+    return Reserved.read(gpa, std.fs.path.dirname(config) orelse ".", loaded.text, aliases, collisions);
+}
+
+/// The names the user's settings take, looked for in a settings file and in each file it includes,
+/// found as ssh finds them: relative to the directory of the settings, `~/.ssh`, with `~` and the
+/// wildcards of a shell. A name in a file that is included only for some hosts is taken all the same.
+/// The files are only searched for names, so one that others can write is read too: all it could do
+/// is keep a computer from its name.
+const Reserved = struct {
+    /// Holds what is read until the end: the lines of a file are read while those it includes are.
+    arena: std.mem.Allocator,
+    dir: []const u8,
+    home: []const u8,
+    aliases: []const []const u8,
+    taken: []bool,
+    /// The files read, each once: two that include each other have an end.
+    seen: std.ArrayList([]const u8) = .empty,
+
+    fn read(gpa: std.mem.Allocator, dir: []const u8, text: []const u8, aliases: []const []const u8, taken: []bool) error{OutOfMemory}!void {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const parent = std.fs.path.dirname(dir) orelse "/";
+        var self: Reserved = .{
+            .arena = arena_state.allocator(),
+            .dir = dir,
+            .home = if (std.mem.eql(u8, std.fs.path.basename(dir), ".ssh")) parent else sys.getenv("HOME") orelse parent,
+            .aliases = aliases,
+            .taken = taken,
+        };
+        try self.scan(text);
+    }
+
+    fn scan(self: *Reserved, text: []const u8) error{OutOfMemory}!void {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |raw| {
+            for (self.aliases, self.taken) |alias, *one| {
+                if (!one.* and lineTakesPlaceOfAny(raw, &.{alias}) != null) one.* = true;
+            }
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            var it: LineWords = .{ .rest = line };
+            if (!std.ascii.eqlIgnoreCase(it.next() orelse continue, "include")) continue;
+            while (it.next()) |pattern| try self.follow(pattern);
+        }
+    }
+
+    /// Reads each file the word `pattern` of an `Include` names.
+    fn follow(self: *Reserved, pattern: []const u8) error{OutOfMemory}!void {
+        if (pattern.len == 0) return;
+        for ([_][]const u8{ "~/", "%d/", "${HOME}/" }) |home| {
+            if (std.mem.startsWith(u8, pattern, home)) return self.walk(self.home, pattern[home.len..]);
+        }
+        return if (pattern[0] == '/') self.walk("", pattern[1..]) else self.walk(self.dir, pattern);
+    }
+
+    /// Reads each file under `base` that `rest`, the parts of a path left to match, names.
+    fn walk(self: *Reserved, base: []const u8, rest: []const u8) error{OutOfMemory}!void {
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return self.each(base, rest, null);
+        const below = std.mem.trimStart(u8, rest[slash..], "/");
+        return self.each(base, rest[0..slash], below);
+    }
+
+    /// Goes on with `below` in each entry of the directory `base` that `part` matches, or reads the
+    /// entry when `part` is the last of the path.
+    fn each(self: *Reserved, base: []const u8, part: []const u8, below: ?[]const u8) error{OutOfMemory}!void {
+        if (std.mem.indexOfAny(u8, part, "*?[\\") == null) return self.enter(base, part, below);
+        const pattern = try self.arena.dupeSentinel(u8, part, 0);
+        const dir = try self.arena.dupeSentinel(u8, if (base.len == 0) "/" else base, 0);
+        const found = sys.listDir(self.arena, dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return,
+        };
+        for (found) |name| {
+            if (fnmatch(pattern.ptr, (try self.arena.dupeSentinel(u8, name, 0)).ptr, fnm_period) == 0) try self.enter(base, name, below);
+        }
+    }
+
+    fn enter(self: *Reserved, base: []const u8, name: []const u8, below: ?[]const u8) error{OutOfMemory}!void {
+        const path = if (name.len == 0) base else try std.fmt.allocPrint(self.arena, "{s}/{s}", .{ base, name });
+        return if (below) |rest| self.walk(path, rest) else self.open(path);
+    }
+
+    /// Reads the file at `path`, unless it was read, or is one of Ravine's own.
+    fn open(self: *Reserved, path: []const u8) error{OutOfMemory}!void {
+        var given_buf: sys.PathBuf = undefined;
+        const given = sys.pathZ(&given_buf, "{s}", .{path}) catch return;
+        var real_buf: [sys.path_max]u8 = undefined;
+        const real = sys.realpath(given, &real_buf) catch return;
+        if (isAny(real, self.seen.items)) return;
+        const kept = try self.arena.dupeSentinel(u8, real, 0);
+        try self.seen.append(self.arena, kept);
+        const info = sys.stat(kept) catch return;
+        if (info.kind != .file) return;
+        const text = sys.readFileAlloc(self.arena, kept, config_max) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Nothing is known of what it names.
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.TooLarge, error.ReadFailed => return,
+        };
+        // The names in the files of a Ravine are its computers'.
+        for ([_][]const u8{ "# Managed by Ravine.", "# Written by Ravine." }) |start| if (std.mem.startsWith(u8, text, start)) return;
+        try self.scan(text);
+    }
+};
+
+/// `fnmatch(3)`, and `FNM_PERIOD`: a name that begins with a dot is matched only by one written out.
+extern "c" fn fnmatch(pattern: [*:0]const u8, name: [*:0]const u8, flags: c_int) c_int;
+const fnm_period: c_int = 4;
 
 // ---------------------------------------------------------------------------------------------
 // Writing the line
@@ -562,7 +689,7 @@ pub fn installAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []
     const loaded = try rewrite.read(gpa);
     defer if (loaded) |l| gpa.free(l.text);
     const text: []const u8 = if (loaded) |l| l.text else "";
-    if (findCollision(text, aliases) != null) return error.AliasCollision;
+    try refuseCollision(gpa, ssh_dir, text, aliases);
     if (leads(text, lines)) return false;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -663,7 +790,7 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
     defer managed_aliases.deinit(gpa);
     if (local_loaded) |l| try collectManagedAliases(gpa, &managed_aliases, l.text);
     if (remote_loaded) |l| try collectManagedAliases(gpa, &managed_aliases, l.text);
-    if (findCollision(text, managed_aliases.items) != null) return error.AliasCollision;
+    try refuseCollision(gpa, split.dir, text, managed_aliases.items);
 
     const ravine_line = managed.ravine.line;
     if (leads(text, &.{ravine_line}) and countExactLine(text, ravine_line) == 1 and !holdsAny(text, &.{ managed.local.line, managed.remote.line })) {
@@ -683,14 +810,34 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
 }
 
 /// Removes `Include "<data_dir>/ssh/ravine.conf"` and any legacy `config` / `remote.conf` include
-/// lines for `data_dir` from `user_ssh_config`. Refuses symlinks with `error.NotRegular`.
+/// lines for `data_dir` from `user_ssh_config`: those that name `data_dir` as it is given, and, when it
+/// is a link, those that name the directory it leads to. Refuses symlinks with `error.NotRegular`.
 pub fn uninstallRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_dir: []const u8) Error!bool {
     var dir_buf: sys.PathBuf = undefined;
     const split = try splitConfigPath(&dir_buf, user_ssh_config);
 
-    var managed: Managed = .{};
-    try managed.of(data_dir);
-    return uninstallAll(gpa, split.dir, split.name, &.{ managed.ravine.path, managed.local.path, managed.remote.path });
+    var given_buf: sys.PathBuf = undefined;
+    const given = try sys.pathZ(&given_buf, "{s}", .{std.mem.trimEnd(u8, data_dir, "/")});
+    var real_buf: [sys.path_max]u8 = undefined;
+    // One that does not resolve has the one name.
+    const real = sys.realpath(given, &real_buf) catch given;
+    var managed: [2]Managed = @splat(.{});
+    var paths: [includes_max][]const u8 = undefined;
+    var n: usize = 0;
+    for (&managed, [_][]const u8{ given, real }, 0..) |*m, name, i| {
+        if (i == 1 and std.mem.eql(u8, given, real)) break;
+        m.of(name) catch |err| switch (err) {
+            // No line was ever written of a name ssh does not take between quotes.
+            error.BadPath => continue,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        for ([_][]const u8{ m.ravine.path, m.local.path, m.remote.path }) |path| {
+            paths[n] = path;
+            n += 1;
+        }
+    }
+    if (n == 0) return error.BadPath;
+    return uninstallAll(gpa, split.dir, split.name, paths[0..n]);
 }
 
 const testing = std.testing;
@@ -1032,6 +1179,118 @@ test "a Host line of the user's settings that names a computer is a collision" {
     try testing.expectEqual(@as(?usize, null), findCollision("Match all\n", &alias));
 }
 
+test "a host named in a file the settings include is taken exactly when ssh applies it" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    var sub_buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ ".ssh", ".ssh/config.d", ".ssh/config.d/deep", ".ssh/.kept", "elsewhere", "elsewhere/ssh" }) |sub| {
+        try sys.mkdirPrivate(try sys.pathZ(&sub_buf, "{s}/{s}", .{ td.path(), sub }));
+    }
+    // An absolute path: ssh takes `~` for the home directory of whoever runs the test.
+    var deeper_buf: [sys.path_max + 64]u8 = undefined;
+    const deeper = try std.fmt.bufPrint(&deeper_buf, "Include {s}/.ssh/config.d/work\n", .{td.path()});
+    const files = [_][2][]const u8{
+        .{ ".ssh/config.d/work", "Host prod\n  User applied\n" },
+        .{ ".ssh/config.d/home.conf", "Host nas\n  User applied\n" },
+        .{ ".ssh/config.d/deep/more", deeper },
+        .{ ".ssh/config.d/.hidden", "Host secret\n  User applied\n" },
+        .{ ".ssh/.kept/one", "Host kept\n  User applied\n" },
+        .{ ".ssh/round", "Include round\n" },
+        .{ "elsewhere/ssh/spaced name", "Host spaced\n  User applied\n" },
+        // Ravine's own files name every computer, and take the place of none.
+        .{ "elsewhere/ssh/ravine.conf", ravine_conf_header ++ "Include config\n" },
+        .{ "elsewhere/ssh/config", managed_header ++ "\nHost main\n  User ravine\n" },
+    };
+    for (files) |file| try testdir.writeFile(td.path(), file[0], file[1]);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{dir});
+    const aliases = [_][]const u8{ "prod", "nas", "secret", "kept", "spaced", "try-bun" };
+    var spaced_buf: [sys.path_max + 64]u8 = undefined;
+    var many_buf: [sys.path_max + 64]u8 = undefined;
+    for ([_][]const u8{
+        "Include config.d/work",
+        "Include config.d/*",
+        "Include config.d/*.conf",
+        "Include config.d/??rk nothing-here",
+        "Include config.d/[a-m]*",
+        "Include=config.d/deep/more",
+        "Include ~/.ssh/config.d/work",
+        "include */one .*/one",
+        "Include .ssh/config.d/work",
+        "Host other\n  Include config.d/deep/*",
+        try std.fmt.bufPrint(&spaced_buf, "Include \"{s}/elsewhere/ssh/spaced name\"", .{td.path()}),
+        try std.fmt.bufPrint(&many_buf, "Include {s}/elsewhere/*/spaced* config.d/w* # config.d/home.conf", .{td.path()}),
+        "# Include config.d/work",
+    }) |line| {
+        errdefer std.debug.print("settings: {s}\n", .{line});
+        try writeFile(cfg, line, 0o600);
+        var taken: [aliases.len]bool = undefined;
+        try aliasCollisions(testing.allocator, cfg, &aliases, &taken);
+        for (aliases, taken) |alias, is_taken| {
+            errdefer std.debug.print("host: {s}\n", .{alias});
+            // What this ssh does with the settings, its home directory being the test's.
+            var body_buf: [2 * sys.path_max]u8 = undefined;
+            const applied = applied: {
+                var out: [16384]u8 = undefined;
+                const text = try inHome(&body_buf, td.path(), line);
+                try testdir.writeFile(td.path(), "asked", text);
+                var asked_buf: sys.PathBuf = undefined;
+                const asked = try sys.pathZ(&asked_buf, "{s}/asked", .{td.path()});
+                const said = try effective.run(testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", asked, alias });
+                break :applied std.mem.indexOf(u8, said, "\nuser applied\n") != null;
+            };
+            // An `Include` inside a block applies under a condition: the names in it are taken all the same.
+            if (std.mem.startsWith(u8, line, "Host other")) {
+                try testing.expectEqual(std.mem.eql(u8, alias, "prod"), is_taken);
+            } else try testing.expectEqual(applied, is_taken);
+        }
+    }
+
+    // Settings that include themselves are read to a depth, as ssh does, and Ravine's own are passed
+    // over under any name.
+    try writeFile(cfg, try std.fmt.bufPrint(&many_buf, "Include {s}/elsewhere/ssh/ravine.conf\nInclude round config.d/work", .{td.path()}), 0o600);
+    var taken: [2]bool = undefined;
+    try aliasCollisions(testing.allocator, cfg, &.{ "main", "prod" }, &taken);
+    try testing.expectEqual([_]bool{ false, true }, taken);
+    try testing.expectError(error.AliasCollision, checkAliases(testing.allocator, cfg, &.{ "main", "prod" }));
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/elsewhere", .{td.path()});
+    try writeFile(cfg, "Include config.d/work\n", 0o600);
+    try testing.expect(try installRavine(testing.allocator, cfg, data));
+    try testdir.writeFile(td.path(), "elsewhere/ssh/config", managed_header ++ "\nHost prod\n  User ravine\n");
+    try testing.expectError(error.AliasCollision, installRavine(testing.allocator, cfg, data));
+}
+
+/// `line` as an ssh whose home directory is not `home` reads it from a file given with `-F`: each path
+/// that is relative, or begins with `~`, written whole.
+fn inHome(out: []u8, home: []const u8, line: []const u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(out);
+    var it = std.mem.tokenizeAny(u8, line, " ");
+    var after_include = false;
+    var quoted = false;
+    while (it.next()) |word| {
+        // A path between quotes is whole already, and may hold spaces.
+        if (quoted or word[0] == '"') {
+            quoted = !std.mem.endsWith(u8, word, "\"");
+            try w.print("{s} ", .{word});
+            continue;
+        }
+        const is_include = std.ascii.eqlIgnoreCase(word, "include");
+        if (after_include and std.mem.startsWith(u8, word, "~/")) {
+            try w.print("{s}/{s} ", .{ home, word[2..] });
+        } else if (std.mem.startsWith(u8, word, "Include=")) {
+            try w.print("Include {s}/.ssh/{s} ", .{ home, word["Include=".len..] });
+        } else if (after_include and word[0] != '/' and word[0] != '#') {
+            try w.print("{s}/.ssh/{s} ", .{ home, word });
+        } else try w.print("{s} ", .{word});
+        if (word[0] == '#') after_include = false;
+        if (is_include or std.mem.endsWith(u8, word, "Include")) after_include = true;
+    }
+    return w.buffered();
+}
+
 test "the include is not installed over a Host line that is a computer's name" {
     var td = try testdir.make();
     defer td.remove();
@@ -1365,6 +1624,38 @@ test "installRavine installs one ravine.conf line, migrates legacy two-line conf
         const got = try readAll(cfg);
         defer testing.allocator.free(got);
         try testing.expectEqualStrings("Host prod\n  User deploy\n", got);
+    }
+}
+
+test "the line is taken out under either name of a data directory that is a link, whichever was given" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(dir);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{dir});
+    var there_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&there_buf, "{s}/other-drive", .{td.path()}));
+    var real_buf: [sys.path_max]u8 = undefined;
+    const there = try sys.realpath(try sys.pathZ(&there_buf, "{s}/other-drive", .{td.path()}), &real_buf);
+    var link_buf: sys.PathBuf = undefined;
+    const link = try sys.pathZ(&link_buf, "{s}/Ravine", .{td.path()});
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink((try sys.pathZ(&there_buf, "{s}", .{there})).ptr, link.ptr));
+    // The app writes the line with the resolved path, `ravine ssh-install` with the one it is given.
+    for ([_][]const u8{ there, link }) |installed| {
+        for ([_][]const u8{ there, link }) |removed| {
+            errdefer std.debug.print("added for {s}, taken out for {s}\n", .{ installed, removed });
+            try writeFile(cfg, "Host prod\n", 0o600);
+            try testing.expect(try installRavine(testing.allocator, cfg, installed));
+            // The resolved path is not known to be another name of the link: the app gives both.
+            if (std.mem.eql(u8, removed, there) and std.mem.eql(u8, installed, link)) continue;
+            try testing.expect(try uninstallRavine(testing.allocator, cfg, removed));
+            const got = try readAll(cfg);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings("Host prod\n", got);
+            try testing.expect(!try uninstallRavine(testing.allocator, cfg, removed));
+        }
     }
 }
 

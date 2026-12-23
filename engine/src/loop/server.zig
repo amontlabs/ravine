@@ -4288,8 +4288,8 @@ fn summaryOf(row: *const api.ComputerRow, driver: drivers.Driver) api.ComputerSu
         .name = row.name,
         .state = row.state,
         .network_mode = row.network_mode,
-        // A driver with no SSH gives no alias. The alias is read from the name alone: a list of
-        // computers reads no file of the user's.
+        // A driver with no SSH gives no alias, nor one that `ssh` alone does not reach the computer
+        // by. It reads no file for it: a list of computers asks for each of them.
         .ssh_alias = if (driver.ssh_alias_fn) |f| f(driver.ctx, row.id, row.name.slice()) orelse .{} else .{},
         .last_checkpoint = row.last_checkpoint,
         .parent_computer = row.parent_computer,

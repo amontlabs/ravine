@@ -200,7 +200,8 @@ const Keeping = struct {
 };
 
 /// Returns true only when `ravine server sign-key` failed because the remote server runs an
-/// older `ravine` without `server sign-key` (or exited 127). Real CA errors (damaged/untrusted/
+/// older `ravine` without `server sign-key` (or exited 127), or has a base image that trusts no key
+/// it could sign with. Real CA errors (damaged/untrusted/
 /// busy CA or generic exit 2) return false so sync never silently downgrades to `authorize-key`.
 fn isUnsupportedSignKey(code: u8, stderr: []const u8) bool {
     if (code == 127) return true;
@@ -212,6 +213,7 @@ fn isUnsupportedSignKey(code: u8, stderr: []const u8) bool {
         "unknown subcommand",
         "unrecognized command",
         "unrecognized subcommand",
+        cert.image_trusts_none,
     }) |said| {
         if (has(stderr, said) != null) return true;
     }
@@ -722,6 +724,11 @@ test "syncHost falls back to host authorize-key on older servers without server 
             gpa.free((try got).done.authorize_text);
         }
     }
+}
+
+test "a server whose computers trust no signing key is asked to let the key in" {
+    const said = "ravine server: " ++ cert.image_trusts_none ++ "\n";
+    try testing.expect(isUnsupportedSignKey(2, said));
 }
 
 test "syncHost surfaces real CA errors (exit 2) without silently downgrading to host authorize-key" {
