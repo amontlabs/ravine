@@ -2893,11 +2893,24 @@ fn importLine(op: *const Operation, outcome: moves.Outcome, finished: api.Operat
 /// How a copy-in whose setup or start ended as `outcome`, told `finished`, with no next step is
 /// told. No import was ever issued, so nothing was copied: a step that ended done left its
 /// computer not running, and one that gave up is told as not running as well, never as a copy
-/// that may be in place; one that failed is told by its own failure.
+/// that may be in place. One that failed is told by its own failure, but for the plain one: of an
+/// import that says the copy failed, and here none was tried.
 fn copyInEnd(outcome: moves.Outcome, finished: api.OperationOutcome) api.OperationOutcome {
-    return switch (outcome) {
-        .done, .gave_up => .{ .failed = .invalid_state },
-        .failed => finished,
+    const not_running: api.OperationOutcome = .{ .failed = .invalid_state };
+    switch (outcome) {
+        .done, .gave_up => return not_running,
+        .failed => {},
+    }
+    return switch (finished) {
+        .done => finished,
+        .failed => |code| switch (code) {
+            .driver_failed => not_running,
+            .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed => finished,
+            .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => finished,
+            .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused => finished,
+            .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => finished,
+            .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => finished,
+        },
     };
 }
 

@@ -235,12 +235,15 @@ fn importOnlyAsked(t: *const Transition, its_case: *bool) ?[]const u8 {
 }
 
 /// How a copy-in whose setup or start ended with no next step is told: nothing was copied, so a
-/// step done, or one whose outcome is not known, is told `invalid_state`; any other failure as
-/// the step failed.
+/// step done, one whose outcome is not known, or one that failed with nothing more to say, is told
+/// `invalid_state`; any other failure as the step failed.
 fn copyInTold(finished: api.OperationOutcome) api.OperationOutcome {
     return switch (finished) {
         .done => .{ .failed = .invalid_state },
-        .failed => |code| if (code == .outcome_unknown) .{ .failed = .invalid_state } else finished,
+        .failed => |code| switch (code) {
+            .outcome_unknown, .driver_failed => .{ .failed = .invalid_state },
+            else => finished,
+        },
     };
 }
 

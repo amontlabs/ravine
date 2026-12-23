@@ -4095,7 +4095,9 @@ test "a copy-in whose setup or start fails, gives up, or leaves its computer sto
     const Case = struct { setup: core.effects.DriverOutcome, start: ?core.effects.DriverOutcome, exit: bool, told: api.ErrorCode };
     const cases = [_]Case{
         .{ .setup = .{ .failed = .disk_too_small }, .start = null, .exit = false, .told = .disk_too_small },
-        .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .driver_failed },
+        // The start failed, not a copy: none was tried.
+        .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .invalid_state },
+        .{ .setup = .{ .failed = .failed }, .start = null, .exit = false, .told = .invalid_state },
         // A setup or start whose outcome is not known issued no import: nothing was copied, so
         // the copy-in is never told as one that may be in place.
         .{ .setup = .gave_up, .start = null, .exit = false, .told = .invalid_state },
