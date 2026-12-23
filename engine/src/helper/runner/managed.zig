@@ -139,6 +139,8 @@ pub const Options = struct {
     say: ?*const fn (line: []const u8) void = null,
     /// hvc0 on a pty read into `console.log`; false: libkrun's log.
     pty: bool = true,
+    /// How large `console.log` and `krun.log` grow, each.
+    log_max: u64 = daemon.bounded_log.size_max,
     /// How often the lease is read while the lock is held by another helper.
     lock_poll_ms: u32 = 100,
     /// How often the supervisor looks at gvproxy and the store.
@@ -280,9 +282,9 @@ pub const Runner = struct {
     // The machine.
     vm: ?krun.Vm = null,
     handle: ?krun.Handle = null,
-    krun_log: Fd = -1,
+    krun_log: daemon.bounded_log.Log = .{},
     pty: ?process.Pty = null,
-    console_log: Fd = -1,
+    console_log: daemon.bounded_log.Log = .{},
     /// The report rings and their reader. Once the threads run, read and set under
     /// `bridge_mutex` only.
     reader: ?ring_drain.Reader = null,
@@ -747,8 +749,9 @@ pub const Runner = struct {
 
     fn buildMachine(r: *Runner) !void {
         var lb: sys.PathBuf = undefined;
-        r.krun_log = try sys.open(try r.pathIn(&lb, "krun.log"), .append_create);
-        try r.lib.initLog(r.krun_log, krun.log_level_warn, null);
+        r.krun_log = try .open(try r.pathIn(&lb, "krun.log"), r.opts.log_max);
+        // The file itself, no pipe: what libkrun says as it ends the process is in it.
+        try r.lib.initLog(r.krun_log.fd, krun.log_level_warn, null);
         var cmd_buf: [512]u8 = undefined;
         const cmd = try r.cmdline(&cmd_buf);
         var disk_buf: sys.PathBuf = undefined;
@@ -784,7 +787,7 @@ pub const Runner = struct {
                 r.pty = p;
                 console = .{ .pty = p.slave };
                 var cl: sys.PathBuf = undefined;
-                r.console_log = try sys.open(try r.pathIn(&cl, "console.log"), .append_create);
+                r.console_log = try .open(try r.pathIn(&cl, "console.log"), r.opts.log_max);
             } else |err| switch (err) {
                 // No terminal to be had: hvc0 goes to libkrun's log, escaped and bounded there.
                 error.Unavailable => {},
@@ -1008,9 +1011,7 @@ pub const Runner = struct {
         r.vault.wipeAll();
         for (&r.secrets) |*s| s.wipe();
         if (r.pty) |*p| p.close();
-        for ([_]Fd{ r.console_log, r.krun_log }) |fd| {
-            if (fd >= 0) sys.close(fd);
-        }
+        for ([_]*daemon.bounded_log.Log{ &r.console_log, &r.krun_log }) |l| l.close();
         if (r.signals) |*w| w.deinit();
         if (r.wake) |*w| w.deinit();
         if (r.held) |*l| l.release();
@@ -1063,6 +1064,8 @@ pub const Runner = struct {
             if (r.stopping.load(.acquire)) return;
             if (r.hook_ready) r.hook.nudge();
             r.tick();
+            // libkrun writes it, and never looks at how large it is.
+            r.krun_log.hold();
             // With no lock of the runner's: a monitor that does not read is waited for, briefly.
             r.sayOwed();
         }
@@ -1277,9 +1280,7 @@ pub const Runner = struct {
             // The buffer holds every line one read can end: what did not fit is dropped.
             error.WriteFailed => {},
         };
-        sys.writeAll(r.console_log, wr.buffered()) catch |err| switch (err) {
-            error.WriteFailed => {},
-        };
+        r.console_log.write(wr.buffered());
     }
 
     fn signalLoop(r: *Runner) void {

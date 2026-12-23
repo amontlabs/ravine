@@ -84,6 +84,8 @@ const FakeState = struct {
     disks: u32 = 0,
     read_only: [2]bool = @splat(false),
     console_out: c_int = -2,
+    /// The file libkrun was given for its log.
+    log_fd: c_int = -1,
     net_fd: c_int = -1,
     net_mac: [6]u8 = @splat(0),
     port_numbers: [8]u32 = @splat(0),
@@ -226,7 +228,8 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         inline fn st() *FakeState {
             return &fake_states[slot];
         }
-        fn init_log(_: c_int, _: u32, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+        fn init_log(target: c_int, _: u32, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            st().log_fd = target;
             return krun.result_success;
         }
         fn result_name(_: krun.KrunResult) callconv(.c) ?[*:0]const u8 {
@@ -4514,6 +4517,49 @@ test "the roots macOS ships here load whole in the boundary's own TLS context" {
     defer gpa.free(broken);
     try sys.writeFileAtomic(dir.path(), "shipped.pem", broken);
     try testing.expect(tls.stls_ctx_new(0, path.ptr, 0, &err, err.len) == null);
+}
+
+test "the console's log and libkrun's keep their newest lines within a size, for as long as the computer runs" {
+    const log_max = 32 * 1024;
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var opts = options(&w, 1);
+    opts.pty = true;
+    opts.log_max = log_max;
+    // What the starts before left, of an older helper too, counts.
+    var buf: sys.PathBuf = undefined;
+    const names = [_][]const u8{ "console.log", "krun.log" };
+    for (names) |name| {
+        const fd = try sys.open(try sys.pathZ(&buf, "{s}/{s}", .{ w.dir(), name }), .append_create);
+        defer sys.close(fd);
+        for (0..4 * log_max / 8) |_| try sys.writeAll(fd, "earlier\n");
+    }
+    var run: Running = undefined;
+    try run.startWith(&w, opts);
+    defer run.end();
+    // libkrun writes to the file it was given, and says one thing more as it ends the process.
+    const krun_log = fakeOf(0).log_fd;
+    var line_buf: [64]u8 = undefined;
+    for (0..800) |i| {
+        const line = try std.fmt.bufPrint(&line_buf, "{d:0>4} {s}\n", .{ i, "a line of some length, as they are" });
+        try sys.writeAll(fakeOf(0).console_out, line);
+        try sys.writeAll(krun_log, line);
+        if (i % 100 == 0) sys.sleepMs(20);
+    }
+    for (0..10_000) |_| {
+        if ((try sys.fstat(krun_log)).size <= log_max) break;
+        sys.sleepMs(1);
+    }
+    try sys.writeAll(krun_log, "the last word\n");
+    try run.stop();
+    // A terminal ends each line of the guest's with a carriage return, which the log escapes.
+    for (names, [_][]const u8{ "0799 a line of some length, as they are\\r\n", "the last word\n" }) |name, last| {
+        const text = try sys.readFileAlloc(gpa, try sys.pathZ(&buf, "{s}/{s}", .{ w.dir(), name }), 1 << 20);
+        defer gpa.free(text);
+        errdefer std.debug.print("{s}: {d} bytes, to {s}\n", .{ name, text.len, text[text.len -| 120..] });
+        try testing.expect(text.len <= log_max + "the last word\n".len);
+        try testing.expect(std.mem.endsWith(u8, text, last));
+    }
 }
 
 test "what a computer makes gvproxy log is bounded, and what was left out is counted" {
