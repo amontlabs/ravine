@@ -745,7 +745,7 @@ pub const specs = [_]Spec{
         .forms = receipt_forms,
         .needs = &.{.{ .choice = "format", .word = "bundle", .needs = "dest_path", .why = "A bundle is several files" }},
         .shape = .export_text,
-        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed },
+        .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed, .source_full },
     },
     // extensions
     .{

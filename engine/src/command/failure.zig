@@ -426,6 +426,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
             .extension_enabled = "The extension is already enabled on this computer.",
         }),
         .receipts_export = words(.{
+            .source_full = "The export is too large to print. Write it to a file with --dest-path <path>, on the machine that holds the computer.",
             .not_allowed = "The engine does not write this: the path is inside its own data, goes through a link or holds more than an earlier bundle, or the text might show a secret's value.",
         }),
         .network_list_hosts = words(.{ .not_allowed = might_show_a_secret }),

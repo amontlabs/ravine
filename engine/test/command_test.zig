@@ -7079,3 +7079,40 @@ test "list-hosts says when a list is full, and the command it gives names the ho
     try record.expectCode(0);
     try expectHolds(record.out, "drop.example");
 }
+
+fn writeFiles20000(scope: *recorder.Scope, t: i64) anyerror!void {
+    for (0..20_000) |i| {
+        var buf: [400]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&buf, "{{\"op\":\"create\",\"path\":\"/home/dev/app/node_modules/{s}/f{d}.js\",\"size\":3}}", .{ repeat("package/", 16), i });
+        try scope.append(t, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .raw = raw });
+    }
+}
+
+test "an export too large to print is refused with the flag that writes it" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-export-large");
+    defer e.stop();
+    const data = e.tmp.path();
+    try e.withRecord(writeFiles20000);
+    {
+        const ran = try runIn(data, &.{ "checkpoints", "create", "1" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    const ran = try runIn(data, &.{ "receipts", "export", "1" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    try expectHolds(ran.err, "source_full");
+    try expectHolds(ran.err, "--dest-path");
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}-export.md", .{data});
+    defer _ = std.c.unlink(dest.ptr);
+    const written = try runIn(data, &.{ "receipts", "export", "1", "--dest-path", dest }, .{});
+    defer written.deinit();
+    try written.expectCode(0);
+    // `--llms` lists the refusal among the action's.
+    for (table.specOf(.receipts_export).refusals) |code| {
+        if (std.meta.eql(code, .source_full)) break;
+    } else return error.RefusalNotListed;
+}
