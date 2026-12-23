@@ -362,9 +362,11 @@ const Fetch = struct {
     }
 };
 
-/// The network of one attempt: Zig's own, but that every connection it made is known here, so that
-/// it can be shut from another thread. Zig's client waits for a server without end, in the TLS
-/// handshake and in every read, and connects to each address of a name before it uses one.
+/// The network of one attempt: Zig's own, but that the connection it made is known here, so that it
+/// can be shut from another thread: Zig's client waits for a server without end, in the TLS
+/// handshake and in every read. There is one connection at a time: that client asks for one to each
+/// address of a name before it uses any, and once one is made the others are refused here. Each that
+/// drops what it is sent would be waited for, while the server gives up the one that stands idle.
 const Line = struct {
     threaded: std.Io.Threaded = .init_single_threaded,
     vtable: std.Io.VTable = undefined,
@@ -372,10 +374,8 @@ const Line = struct {
     stopping: ?*const std.atomic.Value(bool),
     stall_ms: u32,
     mutex: sys.Mutex = .{},
-    /// The connections open now, `open` of them: one is in from when it is made until it is being
-    /// closed. Under the mutex.
-    fds: [open_max]sys.Fd = undefined,
-    open: usize = 0,
+    /// The connection open now, from when it is made until it is being closed. Under the mutex.
+    fd: ?sys.Fd = null,
     /// When the server was last heard, or its connection made.
     heard_ns: std.atomic.Value(u64) = .init(0),
     /// The connection was shut here, not by the server.
@@ -388,8 +388,6 @@ const Line = struct {
     const look_ms = 100;
     /// The longest a connection takes to be made.
     const connect_ms = 30_000;
-    /// The most addresses that Zig's client takes of one name.
-    const open_max = 32;
 
     fn start(l: *Line) error{SystemResources}!void {
         l.inner = l.threaded.io().vtable;
@@ -427,6 +425,7 @@ const Line = struct {
     /// cancelled.
     fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
         const l = of(userdata);
+        if (l.isOpen()) return error.NetworkUnreachable;
         // A TCP connection is all this client makes.
         switch (options.mode) {
             .stream => {},
@@ -475,11 +474,14 @@ const Line = struct {
         l.heard();
         l.mutex.lock();
         defer l.mutex.unlock();
-        // One that the watcher does not know could hold the call for good.
-        if (l.open == l.fds.len) return error.SystemResources;
-        l.fds[l.open] = fd;
-        l.open += 1;
+        l.fd = fd;
         return .{ .handle = fd, .address = address.* };
+    }
+
+    fn isOpen(l: *Line) bool {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        return l.fd != null;
     }
 
     /// Does what Zig's client asks, and notes each read that brought bytes: a server is heard
@@ -502,9 +504,8 @@ const Line = struct {
             // Its number may be another file's once it is closed: the watcher lets go of it first.
             l.mutex.lock();
             defer l.mutex.unlock();
-            for (sockets) |s| if (std.mem.indexOfScalar(sys.Fd, l.fds[0..l.open], s.handle)) |at| {
-                l.open -= 1;
-                l.fds[at] = l.fds[l.open];
+            for (sockets) |s| if (l.fd) |fd| if (s.handle == fd) {
+                l.fd = null;
             };
         }
         l.inner.netClose(userdata, sockets);
@@ -517,7 +518,7 @@ const Line = struct {
             if (silent or isStopped(l.stopping)) {
                 l.mutex.lock();
                 defer l.mutex.unlock();
-                for (l.fds[0..l.open]) |fd| {
+                if (l.fd) |fd| {
                     l.shut.store(true, .release);
                     _ = c.shutdown(fd, c.SHUT.RDWR);
                 }
@@ -739,6 +740,15 @@ const TestServer = struct {
         writeQuiet(fd, self.payload);
     }
 
+    /// The payload from byte `from` on, as the answer to a range.
+    fn sendRest(self: *const TestServer, fd: sys.Fd, from: u64) void {
+        const rest = self.payload[@intCast(@min(from, self.payload.len))..];
+        var buf: [192]u8 = undefined;
+        const head = std.fmt.bufPrint(&buf, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ self.payload.len - rest.len, self.payload.len - 1, self.payload.len, rest.len }) catch return;
+        writeQuiet(fd, head);
+        writeQuiet(fd, rest);
+    }
+
     fn start(payload: []const u8, mode: TestServerMode, redirect_target: []const u8) !*TestServer {
         const self = try testing.allocator.create(TestServer);
         errdefer testing.allocator.destroy(self);
@@ -858,15 +868,7 @@ const TestServer = struct {
                         const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch continue;
                         writeQuiet(cfd, h);
                         writeQuiet(cfd, self.payload[0..half]);
-                    } else if (range_start) |rstart| {
-                        const s: usize = @intCast(@min(rstart, self.payload.len));
-                        const rem = self.payload[s..];
-                        const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ s, self.payload.len - 1, self.payload.len, rem.len }) catch continue;
-                        writeQuiet(cfd, h);
-                        writeQuiet(cfd, rem);
-                    } else {
-                        self.sendWhole(cfd);
-                    }
+                    } else if (range_start) |from| self.sendRest(cfd, from) else self.sendWhole(cfd);
                 },
                 .drop_without_content_length => {
                     const half = self.payload.len / 2;
@@ -1437,6 +1439,7 @@ test "a server that sends without end is left once it sent more than the file ma
 const QuietPair = struct {
     listening: [2]sys.Fd,
     done: std.atomic.Value(bool) = .init(false),
+    taken: std.atomic.Value(u32) = .init(0),
 
     fn run(q: *QuietPair) void {
         var held: [16]sys.Fd = undefined;
@@ -1452,6 +1455,7 @@ const QuietPair = struct {
                 if (fd < 0) continue;
                 held[n] = fd;
                 n += 1;
+                _ = q.taken.fetchAdd(1, .acq_rel);
             };
         }
     }
@@ -1510,6 +1514,9 @@ test "a silent server whose name has two addresses holds neither a download that
         defer quiet.done.store(true, .release);
         const took = try quietRequest(host, port, if (cancel_ms == null) 200 else 60_000, cancel_ms);
         try testing.expect(took < quiet_ms / 2);
+        // The other address is left alone once one answered: one that drops what it is sent would
+        // be waited for while the connection made stands idle, and its server gives that one up.
+        try testing.expectEqual(@as(u32, 1), quiet.taken.load(.acquire));
     };
 }
 
