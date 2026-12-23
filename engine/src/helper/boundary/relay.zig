@@ -5524,6 +5524,21 @@ test "a reply that says how a key starts, or holds another token of its kind, pa
     }
 }
 
+test "a value with a percent sign and two digits in it is found once a host percent-encodes it" {
+    const value = "Zq7!b%4Fk0aN2uVx";
+    for ([_][]const u8{
+        "https://api.example.com/v2/?key=Zq7%21b%254Fk0aN2uVx",
+        "https://api.example.com/v2/?key=Zq7!b%254Fk0aN2uVx&more=%2F",
+        // Percent-encoded again by a second writer, as any other value is.
+        "https://api.example.com/v2/?key=q7Yb%252F3kZ%252BRf0aN2u",
+    }, [_][]const u8{ value, value, "q7Yb/3kZ+Rf0aN2u" }) |sent, was| {
+        errdefer std.debug.print("{s}\n", .{sent});
+        const text = try testing.allocator.dupe(u8, sent);
+        defer testing.allocator.free(text);
+        try testing.expect(try searchedFor(testing.allocator, was, text) > 0);
+    }
+}
+
 test "a policy applied while no connection holds the one before frees it once, after wiping what it detached" {
     const h = try Harness.create(
         \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
