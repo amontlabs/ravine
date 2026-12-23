@@ -1474,6 +1474,65 @@ test "a database whose file and log leave other bytes of a page free ends the sc
     }
 }
 
+/// The first page of a database of `pages` pages with no table, which leaves `keep` bytes at the end of
+/// each and whose list of free pages starts at page 2.
+fn firstPage(a: std.mem.Allocator, page: u32, keep: u8, pages: u32) ![]u8 {
+    const one = (try Db.make(a, .{ .page = page, .keep = keep }, &.{}, "")).at(1);
+    put32(one, 28, pages);
+    put32(one, 32, 2);
+    return one;
+}
+
+test "a page of a state that leaves fewer bytes at the end of it than the other is as long as its own state says" {
+    for ([_]bool{ false, true }) |in_log| for ([_]u32{ 512, 4096 }) |page| for ([_][2]u8{ .{ 0, 32 }, .{ 32, 0 } }) |keep| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // In the file, page 2 is full of the numbers of free pages; in the other state it is another.
+        const two = try a.alloc(u8, page);
+        @memset(two, 0);
+        const numbers = (page - keep[0]) / 4 - 2;
+        put32(two, 4, numbers);
+        for (0..numbers) |i| put32(two, 8 + 4 * i, 3);
+        const other = try a.alloc(u8, page);
+        @memset(other, 0);
+        const db = try join(a, &.{ try firstPage(a, page, keep[0], 2), two });
+        const beside = try join(a, &.{ try firstPage(a, page, keep[1], 2), other });
+        if (in_log) {
+            var wal = try Log.start(a, page, false, 5);
+            try wal.commit(db, beside, true);
+            try testing.expectEqual(32 + 2 * (24 + page), wal.out.items.len);
+            try forkLog(db, wal.out.items);
+        } else try forkJournal(db, try journalOf(a, page, beside, db, 0));
+        try testing.expect(std.mem.eql(u8, two, db[page..]));
+    };
+}
+
+test "a token in the bytes that a page leaves at its end goes, whatever the other state leaves there" {
+    for ([_]bool{ false, true }) |in_log| for ([_]u8{ 0, 32 }) |keep| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(3);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        const row = try record(a, &.{ .nothing, .{ .text = try words(a, r, 300) } });
+        const db = try (try Db.make(a, .{ .keep = 32 }, &.{row}, "")).bytes();
+        const other = try (try Db.make(a, .{ .keep = keep }, &.{ row, row }, "")).bytes();
+        // On the page of the row, which the other state has another of.
+        const token = (try secrets.token("ghp_"))[0..30];
+        @memcpy(db[3 * 4096 - 31 ..][0..token.len], token);
+        if (in_log) {
+            var wal = try Log.start(a, 4096, false, 5);
+            try wal.commit(db, other, true);
+            try forkLog(db, wal.out.items);
+        } else try forkJournal(db, try journalOf(a, 4096, other, db, 0));
+        try testing.expect(std.mem.find(u8, db, token[4..]) == null);
+        // The file of a change that a journal takes back is no state by itself.
+        if (in_log) try expectLaw(a, &.{row}, (try Reader.read(a, db)).rows.items);
+    };
+}
+
 test "a scrub with no memory for a step of it says so and leaves nothing behind" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();

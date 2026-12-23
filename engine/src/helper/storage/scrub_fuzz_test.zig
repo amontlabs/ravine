@@ -7,8 +7,9 @@
 //! An input is the bytes, and eight bytes: which block of the disk they start at, and how they
 //! are laid.
 //!
-//! The second target lays them over a database, its log or its journal, in memory: the scrub ends, a
-//! second one changes nothing, and each byte it changed is a zero or part of a checksum.
+//! The second target lays them over a database, its log or its journal, in memory, whose two states may
+//! say other things of the database: the scrub ends, a second one changes nothing, and each byte it
+//! changed is a zero or part of a checksum.
 
 const std = @import("std");
 const io_mod = @import("io.zig");
@@ -175,6 +176,8 @@ test "a journal shorter than its inode is replayed and punched whole" {
 
 /// A database of small pages, the log of its commits and the journal of the last of them.
 const Files = struct {
+    const page = 512;
+
     database: []const u8,
     log: []const u8,
     journal: []const u8,
@@ -183,10 +186,10 @@ const Files = struct {
         var prng = std.Random.DefaultPrng.init(3);
         const r = prng.random();
         var secrets: make.Secrets = .{ .a = a, .r = r };
-        const states = try make.growing(a, r, &secrets, .{ .page = 512, .maps = true, .spare = 4, .deleted = 3 }, 24, 6);
-        var wal = try make.Log.start(a, 512, true, 5);
+        const states = try make.growing(a, r, &secrets, .{ .page = page, .maps = true, .spare = 4, .deleted = 3 }, 24, 6);
+        var wal = try make.Log.start(a, page, true, 5);
         for (states[2..], states[1 .. states.len - 1]) |is, was| try wal.commit(was, is, true);
-        return .{ .database = states[1], .log = wal.out.items, .journal = try make.journalOf(a, 512, states[0], states[1], 5) };
+        return .{ .database = states[1], .log = wal.out.items, .journal = try make.journalOf(a, page, states[0], states[1], 5) };
     }
 };
 
@@ -205,6 +208,57 @@ fn lay(file: []u8, data: []const u8, knob: u64) void {
         const n = @min(rest.len, 8, file.len - at);
         @memcpy(file[at..][0..n], rest[0..n]);
         rest = rest[n..];
+    }
+}
+
+/// Gives the database's file and the state beside it numbers of their own where they say the same
+/// things of one database: the size of a page, the bytes left at its end, how many pages there are,
+/// which of them are free, and whether there are page maps.
+fn disagree(r: std.Random, database: []u8, beside: []u8, is_log: bool) void {
+    const page = Files.page;
+    const pages: u32 = @intCast(database.len / page);
+    var at: usize = 0;
+    while (at + page <= database.len) : (at += page) forge(r, database[at..][0..page], @intCast(at / page + 1), pages);
+    // Each image lies behind the number of its page.
+    const head: usize = if (is_log) 24 else 4;
+    const behind: usize = if (is_log) 0 else 4;
+    at = if (is_log) 32 else 512;
+    while (at + head + page + behind <= beside.len) : (at += head + page + behind) {
+        if (!is_log and sqlite.Journal.isStart(beside[at..])) at += 512;
+        if (at + head + page + behind > beside.len) break;
+        forge(r, beside[at + head ..][0..page], make.get32(beside, at), pages);
+        // How many pages the commit says there are.
+        if (is_log and make.get32(beside, at + 4) != 0 and r.uintLessThan(u8, 4) == 0) make.put32(beside, at + 4, some(r, pages));
+        // The journal's next header starts at a multiple of its sector.
+        if (!is_log) {
+            const next = std.mem.alignForward(usize, at + head + page + behind, 512);
+            if (next + 28 <= beside.len and sqlite.Journal.isStart(beside[next..])) at = next - (head + page + behind);
+        }
+    }
+    if (r.uintLessThan(u8, 4) != 0) return;
+    // How many pages there were, or the size of one.
+    if (is_log) make.put32(beside, 8, @as(u32, 256) << r.uintLessThan(u5, 4)) else make.put32(beside, if (r.boolean()) 16 else 24, some(r, pages));
+}
+
+/// The number of a page, or one near those of `pages`.
+fn some(r: std.Random, pages: u32) u32 {
+    return if (r.uintLessThan(u8, 8) == 0) r.int(u32) else r.uintLessThan(u32, pages + 4);
+}
+
+/// Changes some of the numbers of the first page, and makes some of the others a page of free ones.
+fn forge(r: std.Random, image_of: []u8, p: u32, pages: u32) void {
+    if (p == 1) {
+        if (r.boolean()) image_of[20] = ([_]u8{ 1, 8, 24, 31, 32, 33 })[r.uintLessThan(usize, 6)];
+        if (r.boolean()) make.put32(image_of, 32, some(r, pages));
+        if (r.uintLessThan(u8, 4) == 0) make.put32(image_of, 28, some(r, pages));
+        if (r.uintLessThan(u8, 4) == 0) make.put32(image_of, 52, r.uintLessThan(u32, 3));
+        if (r.uintLessThan(u8, 16) == 0) image_of[16] = @as(u8, 1) << r.uintLessThan(u3, 7);
+    } else if (r.uintLessThan(u8, 6) == 0) {
+        const most: u32 = Files.page / 4 - 2;
+        const n = if (r.boolean()) most - r.uintLessThan(u32, 12) else r.uintLessThan(u32, most + 2);
+        make.put32(image_of, 0, some(r, pages));
+        make.put32(image_of, 4, n);
+        for (0..@min(n, most)) |i| make.put32(image_of, 8 + 4 * i, some(r, pages));
     }
 }
 
@@ -244,7 +298,8 @@ fn fuzzDatabase(_: void, smith: *Smith) anyerror!void {
 }
 
 /// The two lowest bits of the knob pick the file the bytes land in, and whether the log or the journal
-/// is there, and the fourth gives that one checksums that hold.
+/// is there, the fourth gives that one checksums that hold, and the fifth has the two disagree on
+/// what both say, with checksums that hold.
 fn scrubLaid(data: []const u8, knob: u64) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -252,8 +307,12 @@ fn scrubLaid(data: []const u8, knob: u64) !void {
     const from: Files = try .build(a);
     const beside = if (knob & 1 == 0) from.log else from.journal;
     const laid = [2][]u8{ try a.dupe(u8, from.database), try a.dupe(u8, beside) };
+    if (knob & 16 != 0) {
+        var prng = std.Random.DefaultPrng.init(knob);
+        disagree(prng.random(), laid[0], laid[1], knob & 1 == 0);
+    }
     lay(laid[@intCast(knob >> 1 & 1)], data, knob);
-    if (knob & 8 != 0) seal(laid[1], knob & 1 == 0);
+    if (knob & (8 | 16) != 0) seal(laid[1], knob & 1 == 0);
     var held = [2]make.Memory{ try .of(a, laid[0]), try .of(a, laid[1]) };
     try scrubPair(&held, knob & 1 == 0);
     // The checksums are in the log's frames and at the end of each of the journal's pages.
@@ -322,6 +381,8 @@ test "fuzz the scrub of a database, its log and its journal" {
     try entry(&corpus, &@as([64]u8, @splat(1)), 7 << 8 | 15);
     // A file that leaves 8 bytes of each page free, below a log that leaves none.
     try entry(&corpus, &.{8}, 20 << 8);
+    // Two states that disagree, one of them in the log and one in the journal.
+    for (0..8) |i| try entry(&corpus, "", i << 8 | 16 | i % 2);
     try testing.fuzz({}, fuzzDatabase, .{ .corpus = corpus.items });
 }
 

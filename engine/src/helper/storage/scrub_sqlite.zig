@@ -1132,13 +1132,14 @@ const Scrub = struct {
                 const im: Image = .{ .file = db, .at = @as(u64, p - 1) * s.page };
                 const replaced = p > live.count or live.placeOf(p) != null;
                 if (s.isUsed(im)) {
-                    try s.extension(live, im, pass);
+                    // Read by the state whose page it is.
+                    try s.extension(if (live.hides(p)) alone orelse live else live, im, pass);
                     continue;
                 }
                 // The state that this image is a free page of, or a page that another took the place of.
                 const of: ?*const View = if (p == 1) null else if (replaced) alone else if (live.isFree(p)) live else null;
                 if (of) |v| if (!v.isMap(p)) {
-                    try s.unused(live, im, try s.numbersLen(v, p), pass);
+                    try s.unused(v, im, try s.numbersLen(v, p), pass);
                     continue;
                 };
                 // A page of numbers, or one that nothing leads to.
@@ -1206,13 +1207,14 @@ const Scrub = struct {
         if (pass.looks()) try s.piece(im.file, im.at, s.page);
     }
 
-    /// Goes over the bytes at the end of `im`, a page that a view read, which SQLite leaves to an
+    /// Goes over the bytes at the end of `im`, a page that `v` read, which SQLite leaves to an
     /// extension.
     fn extension(s: *Scrub, v: *const View, im: Image, pass: Pass) Error!void {
         if (pass.looks()) try s.piece(im.file, im.at + v.usable, s.page - v.usable);
     }
 
-    /// Goes over the page image `im`, which no reader gets, past its first `numbers` bytes.
+    /// Goes over the page image `im` of state `v`, which no reader gets, past its first `numbers` bytes,
+    /// which are of those that `v` uses.
     fn unused(s: *Scrub, v: *const View, im: Image, numbers: u32, pass: Pass) Error!void {
         if (pass.looks() and !s.key) {
             var start: [number_size + rest_max]u8 = undefined;
