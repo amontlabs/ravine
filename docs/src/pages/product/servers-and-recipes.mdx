@@ -16,7 +16,7 @@ Ravine can manage computers on your own Linux KVM servers and other Macs running
 ### What works today
 
 - **Add and manage hosts from the app:** Open **File → Servers…** to inspect **This Mac** or click **+ Add server** to check, install, add or uninstall Ravine on a remote Linux server (or connect to another Mac already running Ravine) over SSH.
-- **Automatic in-place Linux server updates:** Connecting from a newer Mac app updates an older Linux server in place without stopping running computers when the app bundle includes the Linux server payload (see [Building From Source](/getting-started)).
+- **Automatic in-place Linux server updates:** Connecting from a newer Mac app updates an older Linux server in place without stopping running computers when the app bundle includes the Linux server payload (see [Building From Source](/getting-started)). The server needs `flock` (package `util-linux`) and a `systemctl --user` that answers; a server is never downgraded, and if a new engine fails to answer, Ravine rolls back to the previous release.
 - **Unified computer names:** Computers on a remote host appear in the Servers sidebar and are addressed with dot notation (for example `api.devbox` in both `ravine` and `ssh`), while names without a dot always refer to this Mac.
 - **Local ownership:** Each host keeps its own secrets, checkpoints and outside record. No public port is opened on the host; everything travels over your existing SSH connection.
 - **Disk store management:** Check a Linux server's computer disk store from the app or CLI (`ravine store status`, `ravine store grow`). Clicking **Grow store** in the app shows the exact command to run on the server as root.

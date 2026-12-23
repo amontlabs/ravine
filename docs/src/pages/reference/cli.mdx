@@ -76,7 +76,7 @@ Control outbound network access, traffic inspection, rules, held requests and ho
 | `ravine network revoke-host <computer> <host>` | Remove a host from the allowed list. |
 | `ravine network read-host <computer> <host>` | Inspect encrypted traffic to `<host>` (required for model-call logging and secret swap; does not allow the host in `limited` mode). |
 | `ravine network unread-host <computer> <host>` | Stop inspecting traffic to `<host>`. |
-| `ravine network list-hosts <computer>` | List allowed hosts, read hosts, reached hosts, denied hosts and granted Mac services. |
+| `ravine network list-hosts <computer>` | List allowed hosts, read hosts, reached hosts, denied hosts and granted Mac services. Lists the last 64 reached and denied hosts and says how many more the record holds. |
 | `ravine network add-rule <computer> <id> <allow\|hold\|deny> [host] [--service <port>] [--method <verb>] [--path <prefix>] [--field <key> --equals\|--prefix\|--suffix <val>] [--tool none\|any\|equals\|versioned_prefix] [--tool-kind <name>] [--reason <text>]` | Add a boundary rule (`deny > hold > allow`). `--service` takes a Mac port number (e.g. `11434`); `--path` is a URL path prefix; `--tool` takes a matcher mode (`equals`, `versioned_prefix`, `any` or `none`) paired with `--tool-kind`. |
 | `ravine network remove-rule <computer> <id>` | Remove a rule. |
 | `ravine network ask-unlisted <computer> <on\|off>` | Hold requests to unlisted hosts in `limited` mode instead of denying them immediately. |
@@ -94,7 +94,7 @@ Store secrets on your host and expose only placeholders inside computers.
 | Command | What it does |
 | --- | --- |
 | `ravine secrets add <name> --host <host> [--host <host>...] [--value-stdin \| --value-fd <fd>]` | Add a secret from a hidden prompt, stdin or file descriptor (never a CLI argument). |
-| `ravine secrets list` | List secret names, permitted hosts and attached computers (never values). |
+| `ravine secrets list` | List secret names, permitted hosts, attached computers and any secret whose stored value is missing (never values). |
 | `ravine secrets attach <secret_id> <computer> <env_var> [--read] [--allow]` | Attach a secret (by numeric ID from `ravine secrets list`) to a computer as `<env_var>`. Pass `--read` and `--allow` to enable traffic reading and host access for its hosts. |
 | `ravine secrets detach <secret_id> <computer>` | Remove a secret attachment from a computer. |
 | `ravine secrets delete <secret_id>` | Permanently delete a secret. |
@@ -170,7 +170,7 @@ These run outside the standard `<group> <action>` table:
 - **`ravine ssh-install`:** Adds `Include "<data>/ssh/ravine.conf"` to your `~/.ssh/config` so `ssh <computer>` works directly.
 - **`ravine proxy <computer>`:** Used automatically as SSH `ProxyCommand` by Ravine's generated SSH entries (guards environment variables and forwards over vsock).
 - **`ravine recipe <add|update|list|show|plan|remove|build|stamp>`:** Manage and build plain-text computer recipes (`ravine recipe --help`).
-- **`ravine server <check|setup|update|uninstall|add|list|remove|status|sync-ssh>`** (alias `ravine host`): Manage remote `x86_64` Linux KVM Ravine servers over SSH.
+- **`ravine server <check|setup|update|uninstall|add|list|remove|status|sync-ssh>`** (alias `ravine host`): Manage remote `x86_64` Linux KVM Ravine servers over SSH. A server is never downgraded, and an update finishes only once the new engine answers (otherwise the previous release runs again).
 - **`ravine store <status|grow>`:** Inspect or grow the disk store on a remote Linux server.
 
 ## Exit codes
@@ -182,3 +182,4 @@ These run outside the standard `<group> <action>` table:
 | `2` | Bad arguments, missing data directory, protocol mismatch or transport error. |
 | `3` | No engine is listening on the data directory's socket. |
 | `4` | `engine follow` stopped mid-write on a slow reader. |
+| `130` | Interrupted by `Ctrl-C` (`SIGINT`). |

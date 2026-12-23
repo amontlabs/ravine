@@ -25,9 +25,9 @@ The normal way code enters and leaves a Ravine computer is Git and GitHub direct
 You can copy a file or folder from your Mac into a computer either when creating it (**New computer → Copy In**) or later while it is running (**More → Import…** or `ravine computers import <computer> <path>`).
 
 - **One-time copy:** Nothing stays mounted or synced with your Mac, and importing never overwrites existing files inside the computer.
-- **Safe defaults:** Skips `.env` files and `.gitignore`d files by default (both can be opted in with `--include-env` and `--include-ignored` or the checkboxes shown after picking a folder). Symlinks pointing outside the source folder and special files are always left behind.
+- **Safe defaults:** Skips `.env` files and untracked `.gitignore`d files by default (files Git already tracks via `git add -f` are copied unless they are `.env` files; both `.env` and ignored files can be opted in with `--include-env` and `--include-ignored` or the checkboxes shown after picking a folder). Symlinks pointing outside the source folder and special files are always left behind.
 - **Size limits:** Up to 200,000 items and 16 GiB per import.
-- **Git hygiene:** Copies the repository's Git history, strips embedded credentials from copied Git config files, and offers **SSH remotes to HTTPS** (`--https-remotes`, off by default) since your Mac's SSH agent is not forwarded inside the computer.
+- **Git hygiene:** Copies the repository's Git history, strips embedded URL credentials and `token`/`password`/`pass`/`secret` entries (including comments and Git logs) from copied Git files, preserves Git's filename normalization, and offers **SSH remotes to HTTPS** (`--https-remotes`, off by default) since your Mac's SSH agent is not forwarded inside the computer.
 - **Clear summary line:** After the copy finishes, Ravine prints how many files and bytes it sent and what it left behind on your Mac.
 
 ### Forwarding guest ports to your Mac

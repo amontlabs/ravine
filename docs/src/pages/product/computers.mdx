@@ -43,9 +43,9 @@ Once you click **Enable SSH** under **File → Servers… → This Mac** (or run
 ssh work
 ```
 
-- Copy the SSH command directly from the Workspace top bar or run `ravine computers ssh-info work`.
+- Copy the SSH command directly from the Workspace top bar or run `ravine computers ssh-info work`. If your SSH settings or one of your servers already use the computer's name, `ssh <name>` still reaches that host, and `ravine computers ssh-info <name>` prints the command that reaches the computer.
 - Works with your normal terminal, VS Code / Cursor Remote-SSH and terminal coding agents.
-- Ravine limits which Mac environment variables cross the SSH connection (passing only locale and Git protocol settings by default).
+- Ravine limits which Mac environment variables cross the SSH connection (passing only locale, terminal color flags `COLORTERM`/`NO_COLOR`, and Git protocol settings by default).
 
 ### Navigating computers in the Mac app
 
