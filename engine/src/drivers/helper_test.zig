@@ -4983,6 +4983,39 @@ test "a checkpoint is waited for longer than another command, and holds up no na
     try testing.expectEqual(ok, try outcomeOf(b.sink, &checkpoint, &b.seen));
 }
 
+test "an engine that stops waits for no helper that is at a checkpoint or a fork" {
+    const long_ms = 8_000;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = long_ms, .checkpoint_timeout_ms = long_ms, .fork_timeout_ms = long_ms, .workers = engine_workers });
+    defer b.deinit();
+    var one: Fake = undefined;
+    try runFake(&b, &one, 1, "main");
+    defer one.stop();
+    var two: Fake = undefined;
+    try runFake(&b, &two, 2, "second");
+    defer two.stop();
+    b.sink.setLive(&.{ cid(1), cid(2), cid(20) });
+    one.keep(.checkpoint);
+    issue(&b, .{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } });
+    try one.waitSent(.checkpoint, 1);
+    two.keep(.fork);
+    issue(&b, try forkOf(&b, 2, 20));
+    try two.waitSent(.fork, 1);
+    const begun = try sys.tryAwakeNs();
+    b.driver.driver().setView(null);
+    b.driver.driver().attach(null);
+    const took = try msSince(begun);
+    if (took >= long_ms / 2) {
+        std.debug.print("the stop took {d} ms\n", .{took});
+        return error.TestUnexpectedResult;
+    }
+    // Neither has an answer: the next engine asks again.
+    while (b.sink.take()) |p| switch (p) {
+        .driver => return error.TestUnexpectedResult,
+        .observation, .said => {},
+    };
+}
+
 test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
     const Case = enum {
         /// A change of the first holder is under way, or of the last.
