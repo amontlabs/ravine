@@ -601,34 +601,37 @@ struct CheckpointSpineView: View {
             }
             .padding(.horizontal, 2)
         } else {
-            if activeFork != nil || forkedRow != nil {
-                forkStatusView(activeFork: activeFork, forkedRow: forkedRow, narrow: narrow)
-            } else {
-                SpineMachinedButton(
-                    isPressed: forkRequest != nil,
-                    disabled: offline,
-                    help: "Fork a new computer from #\(span.to)"
-                ) {
-                    forkRequest = forkRequest == nil ? SpineForkRequest(checkpoint: span.to, history: pinnedHistory) : nil
-                } content: {
-                    HStack(spacing: 5) {
-                        if !narrow {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 11, weight: .regular))
+            // The form hangs on a view that stays while the fork is under way: it is the form that says how it ended.
+            HStack(spacing: 0) {
+                if activeFork != nil || forkedRow != nil {
+                    forkStatusView(activeFork: activeFork, forkedRow: forkedRow, narrow: narrow)
+                } else {
+                    SpineMachinedButton(
+                        isPressed: forkRequest != nil,
+                        disabled: offline,
+                        help: "Fork a new computer from #\(span.to)"
+                    ) {
+                        forkRequest = forkRequest == nil ? SpineForkRequest(checkpoint: span.to, history: pinnedHistory) : nil
+                    } content: {
+                        HStack(spacing: 5) {
+                            if !narrow {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 11, weight: .regular))
+                            }
+                            Text(verbatim: "Fork #\(span.to)")
                         }
-                        Text(verbatim: "Fork #\(span.to)")
                     }
                 }
-                .popover(item: $forkRequest, arrowEdge: .bottom) { req in
-                    SpineInlineForkPopover(
-                        store: store, computer: computer, checkpoint: req.checkpoint, history: req.history,
-                        onForked: { name in
-                            recentlyForkedName = name
-                            forkRequest = nil
-                        },
-                        onClose: { forkRequest = nil })
-                        .presentationBackground(palette.e3)
-                }
+            }
+            .popover(item: $forkRequest, arrowEdge: .bottom) { req in
+                SpineInlineForkPopover(
+                    store: store, computer: computer, checkpoint: req.checkpoint, history: req.history,
+                    onForked: { name in
+                        recentlyForkedName = name
+                        forkRequest = nil
+                    },
+                    onClose: { forkRequest = nil })
+                    .presentationBackground(palette.e3)
             }
 
             SpineMachinedButton(
