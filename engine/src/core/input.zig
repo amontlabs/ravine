@@ -138,7 +138,8 @@ pub const YesSpent = struct { computer: ids.ComputerId, helper_gen: u32, fingerp
 /// How a held request ended without going on.
 pub const HoldEnd = enum(u8) { limit = 1, closed = 2, stopped = 3, rule = 4, you = 5, other_copy = 6 };
 
-/// A held request ended without going on: its line stays open.
+/// A held request ended without going on: its line stays open. Or a rule decided it, whichever way, and
+/// its line closes.
 pub const HoldEnded = struct { computer: ids.ComputerId, helper_gen: u32, fingerprint: [32]u8, how: HoldEnd };
 
 /// The engine's connection to the helper of generation `helper_gen` of `computer` was opened,

@@ -1549,9 +1549,14 @@ fn holdEnded(ctx: *Ctx, at: usize, e: *const input.HoldEnded) Error!void {
     if (!helperIs(state, e.computer, e.helper_gen)) return;
     switch (e.how) {
         .limit, .closed, .stopped => {},
-        // A rule or your deny ends it: the yes it used up closes the line. Another copy went
-        // on with the yes.
-        .rule, .you, .other_copy => return,
+        // A rule decides the request, now and the next time it is sent: there is nothing left to ask
+        // about. Of a line you answered, the yes it used up closes it.
+        .rule => switch (state.ask_lines.items[at].status) {
+            .held => return closeLine(ctx, at),
+            .not_answered, .answered => return,
+        },
+        // The yes your deny used up closes the line. Another copy went on with the yes.
+        .you, .other_copy => return,
     }
     const line = &state.ask_lines.items[at];
     switch (line.status) {

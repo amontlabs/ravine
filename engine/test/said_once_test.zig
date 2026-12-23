@@ -61,6 +61,8 @@ const Helper = struct {
     loses_done: bool = false,
     /// The requests held for you.
     holds: hold.Table = undefined,
+    /// What the rules in force say of each of them; set before `applyVersion` alone.
+    action: hold.Action = .hold,
 
     fn start(h: *Helper, data: []const u8) !void {
         h.links = .{ .numbers = &h.numbers };
@@ -159,9 +161,13 @@ const Helper = struct {
         h.asks.stillHeld(&h.server, fp, version, copies, now(), beat_ns);
     }
 
-    /// A rule holds each of them.
-    fn decide(_: *anyopaque, _: *const hold.Fingerprint) ?hold.Action {
-        return .hold;
+    fn looked(h: *Helper) void {
+        h.asks.looked(&h.server, now());
+    }
+
+    fn decide(ctx: *anyopaque, _: *const hold.Fingerprint) ?hold.Action {
+        const h: *Helper = @ptrCast(@alignCast(ctx));
+        return h.action;
     }
 
     /// A program of the computer sends the request `w`, which a rule holds.
@@ -189,7 +195,7 @@ const Helper = struct {
     fn beat(h: *Helper) void {
         h.links.beatAt(&h.server, now(), beat_ns);
         h.asks.beatAt(&h.server, now(), beat_ns);
-        h.holds.eachParked(h, stillHeld);
+        h.holds.eachParked(h, stillHeld, looked);
     }
 
     /// Whether nothing is owed any more.
@@ -861,4 +867,39 @@ test "a request held while every line of its computer waits is asked about once 
     };
     try until(h, Now{ .cl = reader, .host = missing.fp.host() }, Now.asked);
     try testing.expect(try Asked.there(.{ .cl = reader, .want = share }));
+}
+
+test "you are asked no more about a request once a rule of yours lets it go, or refuses it" {
+    for ([_]hold.Action{ .allow, .deny }) |action| {
+        errdefer std.debug.print("a rule that says {t}\n", .{action});
+        var x: SignedIn = undefined;
+        try x.start("so-hruled", false);
+        defer x.end();
+        const h = &x.h;
+        // As many as the computer may have lines: with those kept, no other request would be asked about.
+        var held: [core.limits.ask_lines_per_computer]hold.Waiter = undefined;
+        for (&held, 0..) |*w, i| {
+            var host: [32]u8 = undefined;
+            w.* = .{ .fp = .ofConnection(try std.fmt.bufPrint(&host, "h{d}.example.com", .{i}), 443) };
+            try h.holdRequest(w);
+        }
+        const d = try driverOf(x.tmp.path());
+        defer d.deinit();
+        const r = try x.engineOf(d);
+        defer stopEngine(r);
+        const cl = try client_mod.ReadClient.open(gpa, x.tmp.path(), .{});
+        defer cl.close();
+        try until(h, Asked{ .cl = cl, .want = held.len }, Asked.there);
+        h.action = action;
+        h.holds.applyVersion(2);
+        for (&held) |*w| try testing.expect(!h.holds.parked(w));
+        const None = struct {
+            fn left(c_: *client_mod.ReadClient) anyerror!bool {
+                const p = try Asked.rows(c_);
+                defer gpa.destroy(p);
+                return p.network_list_asks.rows.len == 0;
+            }
+        };
+        try until(h, cl, None.left);
+    }
 }

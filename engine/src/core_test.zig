@@ -5012,6 +5012,30 @@ fn linkIndex(h: *const Harness, link: ids.LinkId) ?usize {
     return null;
 }
 
+test "a request a rule decided is asked about no more, unless you answered it or its hold ended before" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    h.state.ask_gather_ns = 0;
+    const gen = genOf(&h, m.base);
+    const ruled = struct {
+        fn of(computer: ids.ComputerId, g: u32, fp: u8, how: input.HoldEnd) input.Raw {
+            return .{ .observation = .{ .hold_ended = .{ .computer = computer, .helper_gen = g, .fingerprint = @splat(fp), .how = how } } };
+        }
+    }.of;
+    for (1..3) |fp| try h.run(try heldOf(m.base, gen, @intCast(fp), "api.example.com", 0, 1));
+    try h.run(ruled(m.base, gen, 1, .rule));
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    // Its yes, used up, closes a line you answered; one that waits for the next copy is yours to set aside.
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 2, .allow_once));
+    try h.run(ruled(m.base, gen, 2, .rule));
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 2).?.status);
+    try h.run(try heldOf(m.base, gen, 3, "api.example.com", 0, 1));
+    try h.run(ruled(m.base, gen, 3, .limit));
+    try h.run(ruled(m.base, gen, 3, .rule));
+    try testing.expectEqual(api.AskLineStatus.not_answered, lineAt(&h, m.base, 3).?.status);
+}
+
 test "a held request there is no line for is told again until there is one, and never counts twice" {
     var h = try Harness.init();
     defer h.deinit();

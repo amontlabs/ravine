@@ -1095,13 +1095,18 @@ pub const Runner = struct {
         const now = sys.tryAwakeNs() catch return;
         r.owed_links.beatAt(&r.server, now, r.opts.owed_beat_ns);
         r.owed_asks.beatAt(&r.server, now, r.opts.owed_beat_ns);
-        r.net.eachHeld(r, stillHeld);
+        r.net.eachHeld(r, stillHeld, heldLooked);
     }
 
     /// A request held at this beat.
     fn stillHeld(r: *Runner, fp: *const boundary.hold.Fingerprint, version: u64, copies: u16) void {
         const now = sys.tryAwakeNs() catch return;
         r.owed_asks.stillHeld(&r.server, fp, version, copies, now, r.opts.owed_beat_ns);
+    }
+
+    /// Every request held now was looked at.
+    fn heldLooked(r: *Runner) void {
+        r.owed_asks.looked(&r.server, sys.tryAwakeNs() catch return);
     }
 
     /// gvproxy that ended, started again (GvLease): with the newest of the policy the helper

@@ -10,7 +10,8 @@
 //!
 //! A held request is not kept in a list: it may go on, by your answer or by a rule, with no word of it.
 //! What is said again is asked of the table of the requests held now, and `Held` keeps, for each, the
-//! number it was told as and whether the engine has it.
+//! number it was told as and whether the engine has it. One told that the table holds no more went on,
+//! and the engine is told so.
 //!
 //! `say` keeps an item and pushes it under one mutex: an engine that comes back between the two waits
 //! for the mutex, and is told. Locks are taken in this order: the hold table's, the list's, the
@@ -252,11 +253,14 @@ const Held = struct {
 
     const Told = struct {
         key: boundary.hold.Key,
+        /// 0: it is to be told anew.
         n: u64,
         /// When it was last said, to whoever was there.
         said_ns: u64,
         /// The engine has it: it is not said again.
         taken: bool,
+        /// It was held at the last look, or is held since.
+        seen: bool = true,
     };
 
     fn of(h: *Held, key: boundary.hold.Key) ?*Told {
@@ -287,6 +291,8 @@ const Held = struct {
         const n = number: {
             const since = since_ns orelse break :number h.numbers.take();
             const t = h.of(fp.key) orelse break :number h.numbers.take();
+            t.seen = true;
+            if (t.n == 0) break :number h.numbers.take();
             if (t.taken or now_ns -| t.said_ns < since) return;
             break :number t.n;
         };
@@ -317,6 +323,7 @@ const Held = struct {
         };
     }
 
+    /// The request of `key` ended, and that is said.
     fn forget(h: *Held, key: boundary.hold.Key) void {
         h.mutex.lock();
         defer h.mutex.unlock();
@@ -324,11 +331,35 @@ const Held = struct {
         h.len -= 1;
         t.* = h.told[h.len];
     }
+
+    /// The line of `key` closed, or will: held still, its request is told anew.
+    fn anew(h: *Held, key: boundary.hold.Key) void {
+        h.mutex.lock();
+        defer h.mutex.unlock();
+        const t = h.of(key) orelse return;
+        t.n = 0;
+        t.taken = false;
+    }
+
+    /// One of the requests told that was not held at the look that just ended, taken out; null once
+    /// there is none left, and the next look begins.
+    fn left(h: *Held) ?boundary.hold.Key {
+        h.mutex.lock();
+        defer h.mutex.unlock();
+        for (h.told[0..h.len]) |*t| if (!t.seen) {
+            const key = t.key;
+            h.len -= 1;
+            t.* = h.told[h.len];
+            return key;
+        };
+        for (h.told[0..h.len]) |*t| t.seen = false;
+        return null;
+    }
 };
 
 /// What the engine is told of the requests held for you. The hold table calls `isHeld`, `spent` and
-/// `ended` as each happens, and `stillHeld` for each request held at a beat, all with its lock held:
-/// what is said of one request is said in the order it happened.
+/// `ended` as each happens, and at each look `stillHeld` for each request held then and `looked` after
+/// them, all with its lock held: what is said of one request is said in the order it happened.
 pub const Asks = struct {
     held: Held,
     spents: Spents,
@@ -349,10 +380,17 @@ pub const Asks = struct {
         a.held.say(server, fp, version, copies, now_ns, beat);
     }
 
+    /// The look at the requests held now is over. One told that is held no more, and of whose end nothing
+    /// was said, went on: a rule let it go, or your yes, whose line is answered. That a rule ended it is
+    /// said, for a line still open: there is nothing left to ask about.
+    pub fn looked(a: *Asks, server: anytype, now_ns: u64) void {
+        while (a.held.left()) |key| a.ends.say(server, &.init(key, .rule), now_ns);
+    }
+
     /// The yes of `line` was spent: the line closes, so a copy held still, which may have joined it,
     /// is told again.
     pub fn spent(a: *Asks, server: anytype, key: boundary.hold.Key, line: u32, now_ns: u64) void {
-        a.held.forget(key);
+        a.held.anew(key);
         a.spents.say(server, &.init(key, line), now_ns);
     }
 
@@ -380,7 +418,7 @@ pub const Asks = struct {
         a.spents.beatAt(server, now_ns, beat);
         a.spents.mutex.lock();
         defer a.spents.mutex.unlock();
-        for (a.spents.items[0..a.spents.len]) |*k| if (k.said_ns == now_ns) a.held.forget(k.item.key);
+        for (a.spents.items[0..a.spents.len]) |*k| if (k.said_ns == now_ns) a.held.anew(k.item.key);
     }
 };
 
@@ -632,7 +670,11 @@ const Holding = struct {
     fn beat(h: *Holding) void {
         h.now += 100;
         h.asks.beatAt(&h.s, h.now, 100);
-        h.table.eachParked(h, still);
+        h.table.eachParked(h, still, looked);
+    }
+
+    fn looked(h: *Holding) void {
+        h.asks.looked(&h.s, h.now);
     }
 
     fn park(h: *Holding, w: *boundary.hold.Waiter) !void {
@@ -643,7 +685,7 @@ const Holding = struct {
     }
 };
 
-test "a request held is said at each beat, by one number, until the engine has it, and never once it went on" {
+test "a request held is said at each beat, by one number, until the engine has it, and that it is over once a rule let it go" {
     var h: Holding = .{ .s = .{ .numbered = 1 } };
     try h.init();
     defer h.deinit();
@@ -674,6 +716,16 @@ test "a request held is said at each beat, by one number, until the engine has i
         .go => {},
         .refuse => return error.TestUnexpectedResult,
     };
+    // The table said nothing of it: a look finds each of the two gone, and says so until it is taken.
+    const keys: [2]End = .{ .init(w[0].fp.key, .rule), .init(w[1].fp.key, .rule) };
+    for (0..3) |_| {
+        h.beat();
+        const told = h.s.told();
+        try testing.expectEqual(@as(usize, 2), told.len);
+        for (&keys) |*k| try testing.expect(std.mem.indexOfScalar(u8, told, k.fingerprint[63]) != null);
+    }
+    h.asks.taken(h.s.numbers[0]);
+    h.asks.taken(h.s.numbers[1]);
     h.beat();
     try testing.expectEqualStrings("", h.s.told());
 }
@@ -709,6 +761,26 @@ test "a copy held on a line whose yes was spent is said again, and so is the spe
     h.asks.taken(h.s.numbers[1]);
     h.beat();
     try testing.expectEqualStrings("", h.s.told());
+}
+
+test "a copy a rule lets go as the yes before it is said spent again is said to be over" {
+    var h: Holding = .{ .s = .{ .numbered = 1 } };
+    try h.init();
+    defer h.deinit();
+    var w: [2]boundary.hold.Waiter = .{ .{ .fp = .ofConnection("a.example.com", 443) }, .{ .fp = .ofConnection("a.example.com", 443) } };
+    try h.park(&w[0]);
+    try testing.expectEqual(boundary.hold.Table.Applied.applied, try h.table.answer(.{ .key = w[0].fp.key, .gen = 1, .answer = .once, .version = 1 }));
+    try testing.expect(try h.table.spend(w[0].outcome.?.go.?));
+    // The copy has a line of its own when a rule lets it go: the engine has it, and not yet the yes.
+    try h.park(&w[1]);
+    try testing.expectEqualStrings("a1a", h.s.told());
+    h.asks.taken(h.s.numbers[2]);
+    h.action = .allow;
+    h.table.applyVersion(2);
+    const over: End = .init(w[1].fp.key, .rule);
+    h.beat();
+    h.beat();
+    try testing.expect(std.mem.indexOfScalar(u8, h.s.told(), over.fingerprint[63]) != null);
 }
 
 test "an engine that knows of no numbers is told once of a request held, and one that comes after it again" {

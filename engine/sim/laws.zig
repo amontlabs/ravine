@@ -4829,7 +4829,12 @@ fn initAskModel(m: *AskModel, t: *const Transition, c: *const Change) void {
                 },
                 .not_answered, .answered => {},
             },
-            .rule, .you, .other_copy => {},
+            // What a rule decides is asked about no more.
+            .rule => switch (m.lines.items[at].status) {
+                .held => m.close(at),
+                .not_answered, .answered => {},
+            },
+            .you, .other_copy => {},
         },
     }
 }
