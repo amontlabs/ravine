@@ -1875,7 +1875,7 @@ test "a limited computer that asks on unlisted hosts gets a placeholder for them
     var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = &cache, .placeholders = &table };
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;
-    // A host on no list: a placeholder in 198.18.0.0/15, the same one asked again, and its
+    // A host on no list: a placeholder address, the same one asked again, and its
     // other record types answered empty, all without a word upstream (`NoUnlistedUpstreamDns`).
     const first = try Read.of(r.answer(testQuery(20, "new.example", type_a, true, &qbuf), false, &out).?);
     try testing.expectEqual(rcode_noerror, first.rcode);

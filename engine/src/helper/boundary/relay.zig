@@ -6207,6 +6207,50 @@ test "an Allow & add on a held unlisted host keeps its connection: the rule that
     try testing.expect(h.shared.holds.spentYes(key, 1));
 }
 
+/// The address Ravine's own resolver answers a computer's lookup of `name`, on `port`.
+fn lookedUp(h: *Harness, comptime name: []const u8, port: u16) !net.Address {
+    comptime var wire: []const u8 = "";
+    comptime {
+        var labels = std.mem.splitScalar(u8, name, '.');
+        while (labels.next()) |label| wire = wire ++ [_]u8{label.len} ++ label;
+    }
+    const query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" ++ wire ++ "\x00\x00\x01\x00\x01";
+    var resolver = h.shared.resolver();
+    var out: [dns.message_max]u8 = undefined;
+    const got = resolver.answer(query, false, &out) orelse return error.NoAnswer;
+    if (got[3] & 15 != 0 or got[7] != 1) return error.NoAddress;
+    return .{ .ip = @bitCast(got[got.len - 4 ..][0..4].*), .port = port };
+}
+
+test "a connection to the address the resolver gave an unlisted host is held, and your yes lets it reach the host" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    var cfg_buf: [512]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\",\"resolve\":[{{\"host\":\"cdn.playwright.dev\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    const h = try Harness.create(cfg, null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "placeheld");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const at = try lookedUp(h, "cdn.playwright.dev", 443);
+    // The same address with another host's name is refused, and asks nothing.
+    var buf: [4096]u8 = undefined;
+    _ = try handOff(path, at, "other.example", &buf);
+    try waitRecorded(h, "address-not-resolved-for-host");
+    try testing.expectEqual(@as(usize, 0), h.shared.holds.counts().parked);
+    const fd = try handOffAndHold(path, at, "cdn.playwright.dev");
+    defer net.close(fd);
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofConnection("cdn.playwright.dev", 443).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.endsWith(u8, try requestAfterHello(.{ .fd = fd }, &buf), "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+}
+
 /// A resolver on loopback that keeps its first address answer until the test lets it go, so the
 /// test acts while a lookup is under way.
 const GatedResolver = struct {

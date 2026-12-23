@@ -297,6 +297,7 @@ pub fn build(b: *std.Build) void {
             // channel's test decides real calls with its rules.
             if (std.mem.eql(u8, m.name, "boundary")) {
                 t_mod.addAnonymousImport("shipped_local_model", .{ .root_source_file = b.path("../extensions/local-model/manifest.json") });
+                t_mod.addAnonymousImport("gvproxy_patches", .{ .root_source_file = gvproxyPatches(b) });
             }
             break :tested t_mod;
         } else mod;
@@ -500,6 +501,36 @@ pub fn build(b: *std.Build) void {
     if (limits_profile == .prod and roots_arg == null) {
         test_step.dependOn(check_bitrot_step);
     }
+}
+
+/// A Zig file whose `all` is the text of every patch of `vm/gvproxy/patches`, in their order, so
+/// that a test reads what gvproxy refuses from the series it is built from. A patch added to the
+/// folder is in it at the next build.
+fn gvproxyPatches(b: *std.Build) std.Build.LazyPath {
+    const folder = "../vm/gvproxy/patches";
+    b.dependOnDirectoryContents(b.path(folder));
+    const io = b.graph.io;
+    var dir = b.root.openDir(io, folder, .{ .iterate = true }) catch |err| std.process.fatal("{s}: {t}", .{ folder, err });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch |err| std.process.fatal("{s}: {t}", .{ folder, err })) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".patch")) names.append(b.allocator, b.dupe(entry.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn before(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.before);
+    const files = b.addWriteFiles();
+    var text: std.ArrayList(u8) = .empty;
+    text.appendSlice(b.allocator, "pub const all = [_][]const u8{\n") catch @panic("OOM");
+    for (names.items) |name| {
+        _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ folder, name })), name);
+        text.appendSlice(b.allocator, b.fmt("    @embedFile(\"{s}\"),\n", .{name})) catch @panic("OOM");
+    }
+    text.appendSlice(b.allocator, "};\n") catch @panic("OOM");
+    return files.add("gvproxy_patches.zig", text.items);
 }
 
 const SharedInputs = struct {
