@@ -9,6 +9,9 @@
 //! - `fork-ID.tmp` and `fork-ID.raw`: a fork's disk being made, and made (`fork.zig`).
 //! - `journal.place`, and `journal.tmp` as it is written: whether the log on the disk was followed
 //!   (`journal_place.zig`). A fork begins with an empty log and one of its own.
+//! - `power.cut`: that the computer's power was cut before it had shut down, for its next start to
+//!   put in its record.
+//! - `flush.failed`: what a flush failed to put on the drive, for the next start (`unflushed.zig`).
 //!
 //! Checkpoint k reads as its segment's disk (the base that ends the segment, or `disk.raw` for the
 //! last) with every delta of the segment from k on laid over it, the oldest winning for each block.
@@ -28,6 +31,8 @@ pub const restore_tmp = "restore.tmp";
 pub const restore_marker = "restore.marker";
 pub const journal_place = "journal.place";
 pub const journal_place_tmp = "journal.tmp";
+pub const power_cut = "power.cut";
+pub const flush_failed = "flush.failed";
 
 /// The most deltas a folder holds.
 pub const deltas_max = 256;
@@ -38,7 +43,7 @@ pub const forks_max = 128;
 
 comptime {
     // Every file a folder within these bounds holds fits in one listing of it.
-    if (2 * deltas_max + bases_max + 2 * forks_max + 5 > io_mod.names_max) @compileError("a folder's listing is too small for its bounds");
+    if (2 * deltas_max + bases_max + 2 * forks_max + 6 > io_mod.names_max) @compileError("a folder's listing is too small for its bounds");
 }
 /// The largest disk, in blocks: 64 GiB.
 pub const disk_blocks_max = 1 << 24;

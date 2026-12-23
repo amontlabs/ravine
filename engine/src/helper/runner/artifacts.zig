@@ -223,6 +223,20 @@ pub const registry = [_]Artifact{
         .purpose = "journal.place as it is written, renamed once it is on the drive",
     },
     .{
+        .pattern = "computers/<id>/flush.failed",
+        .kind = .internal_state,
+        .writer = "src/helper/storage/unflushed.zig",
+        .consumer = "src/helper/storage/unflushed.zig (Store.init)",
+        .purpose = "What of the disk and its checkpoints a flush failed to put on the drive, written again by the next start",
+    },
+    .{
+        .pattern = "computers/<id>/power.cut",
+        .kind = .internal_state,
+        .writer = "src/drivers/helper.zig (stopHelper)",
+        .consumer = "src/helper/runner/managed.zig (startRecord)",
+        .purpose = "That the computer's power was cut before it had shut down, until its next start puts it in the record",
+    },
+    .{
         .pattern = "computers/<id>/opinions.jsonl",
         .kind = .api_consumed,
         .writer = "src/helper/runner/managed_record.zig",

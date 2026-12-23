@@ -109,8 +109,8 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     append.idx_len = 0;
     const jdata = s.open(chain_mod.data_name(&nb, id)) catch |err| switch (err) {
         error.NotFound => {
-            try s.fullsync(odata);
-            try s.fullsync(oidx);
+            try store.flushDelta(older, odata);
+            try store.flushDelta(older, oidx);
             store.removeUnsynced(id);
             return;
         },
@@ -123,8 +123,8 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     try append.finish(s);
     // Always: a drop run again finds the blocks an earlier run appended, which the page cache may
     // hold alone.
-    try s.fullsync(odata);
-    try s.fullsync(oidx);
+    try store.flushDelta(older, odata);
+    try store.flushDelta(older, oidx);
     store.removeUnsynced(id);
 }
 

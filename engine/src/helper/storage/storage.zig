@@ -15,6 +15,7 @@ pub const index = @import("index.zig");
 pub const chain = @import("chain.zig");
 pub const delta = @import("delta.zig");
 pub const thin = @import("thin.zig");
+pub const unflushed = @import("unflushed.zig");
 pub const restore = @import("restore.zig");
 pub const ext4 = @import("ext4.zig");
 pub const jbd2 = @import("jbd2.zig");
@@ -59,6 +60,7 @@ test {
     _ = chain;
     _ = delta;
     _ = thin;
+    _ = unflushed;
     _ = restore;
     _ = ext4;
     _ = jbd2;

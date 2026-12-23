@@ -24,6 +24,7 @@ const index = @import("index.zig");
 const chain_mod = @import("chain.zig");
 const crc = @import("crc.zig");
 const thin = @import("thin.zig");
+const Unflushed = @import("unflushed.zig").Unflushed;
 
 const StorageIo = io_mod.StorageIo;
 const Handle = io_mod.Handle;
@@ -151,6 +152,8 @@ pub const Store = struct {
     newest: u64 = 0,
     paused: bool = false,
     disk_unsure: bool = false,
+    /// What a flush failed to put on the drive, noted for the next start.
+    unflushed: Unflushed,
     /// The merges whose flush has not succeeded in this run (`thin.zig`), one per checkpoint
     /// being dropped: a drop of another never clears a failed one's.
     unsynced: [chain_mod.deltas_max]u64 = undefined,
@@ -159,11 +162,12 @@ pub const Store = struct {
     copies: u64 = 0,
 
     /// Opens the store of the folder after a start or a crash: removes data with no index and an
-    /// index with no data; flushes every delta before the guest starts (`HRestart`); folds every
-    /// delta of a moment the engine does not keep into the older delta of its segment and removes
-    /// it; and reopens the newest delta of the last segment as the open one, its copies read back
-    /// from the entries that read whole. A restore's marker and a fork's leftovers are settled
-    /// first by `storage.startup`.
+    /// index with no data; writes again what a flush before this start failed to put on the drive
+    /// (`unflushed.zig`); flushes every delta and the disk before the guest starts (`HRestart`);
+    /// folds every delta of a moment the engine does not keep into the older delta of its segment
+    /// and removes it; and reopens the newest delta of the last segment as the open one, its
+    /// copies read back from the entries that read whole. A restore's marker and a fork's
+    /// leftovers are settled first by `storage.startup`.
     ///
     /// A delta the engine does not keep is a moment never taken, or a checkpoint being dropped.
     /// Its copies are what the older checkpoints read on through it, so they go to the older
@@ -177,9 +181,18 @@ pub const Store = struct {
         if (disk_len % block_size != 0 or disk_len == 0) return error.Damaged;
         const disk_blocks = disk_len / block_size;
         if (disk_blocks > chain_mod.disk_blocks_max) return error.Damaged;
-        var store: Store = .{ .gpa = gpa, .s = s, .planted = planted, .disk = disk, .disk_blocks = disk_blocks };
+        var store: Store = .{
+            .gpa = gpa,
+            .s = s,
+            .planted = planted,
+            .disk = disk,
+            .disk_blocks = disk_blocks,
+            .unflushed = try .open(gpa, s, disk_blocks),
+        };
+        errdefer store.unflushed.deinit(gpa, s);
         try store.removeOrphanData();
         var chain = try chain_mod.Chain.load(s);
+        if (store.unflushed.any()) try store.unflushed.writeAgain(s, disk, &chain);
         var removed = false;
         for (chain.deltaIds()) |id| {
             var nb: [io_mod.name_max]u8 = undefined;
@@ -196,9 +209,15 @@ pub const Store = struct {
             defer s.close(data);
             const idx = try s.open(chain_mod.idx_name(&nb, id));
             defer s.close(idx);
-            try s.fullsync(data);
-            try s.fullsync(idx);
+            try store.flushDelta(id, data);
+            try store.flushDelta(id, idx);
         }
+        // What a helper that died had not flushed of the disk is on the drive before the guest runs.
+        s.fullsync(disk) catch |err| {
+            store.unflushed.diskFailed(s, true);
+            return err;
+        };
+        try store.unflushed.clear(s);
         // Every delta of a moment the engine does not keep goes, newest first, its copies folded
         // into the older delta of its segment for the checkpoints that read on through it.
         chain = try chain_mod.Chain.load(s);
@@ -223,7 +242,16 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.closeOpen();
+        self.unflushed.deinit(self.gpa, self.s);
         self.s.close(self.disk);
+    }
+
+    /// Flushes a file of checkpoint `id`. A flush that fails is noted for the next start.
+    pub fn flushDelta(self: *Store, id: u64, file: Handle) io_mod.Error!void {
+        self.s.fullsync(file) catch |err| {
+            self.unflushed.deltaFailed(self.s, id);
+            return err;
+        };
     }
 
     fn removeOrphanData(self: *Store) Error!void {
@@ -357,6 +385,7 @@ pub const Store = struct {
             req.state = if (req.needs > self.flushed) .waiting else .released;
         }
         slot.* = req;
+        self.unflushed.changes(req.first, req.last);
         return req.state;
     }
 
@@ -501,8 +530,11 @@ pub const Store = struct {
         }
         self.batch += 1;
         self.paused = true;
-        // What cannot be erased now is erased before the next batch or moment.
-        self.eraseFailed() catch return;
+        // What cannot be erased now is erased before the next batch or moment, or by the next start
+        // written again, for that one counts on what it finds.
+        self.eraseFailed() catch {
+            if (self.open) |*o| self.unflushed.deltaFailed(self.s, o.id);
+        };
     }
 
     /// Writes zeros, which never read as an entry, over the entries of a batch that failed. A flush
@@ -512,7 +544,7 @@ pub const Store = struct {
     ///
     /// Goes up from the first, past a page that cannot be written, and stops at the end of the
     /// file, where a page would need new space. While any may be left it fails, and no batch is
-    /// begun and no moment made. A helper that starts again before they are gone counts on them.
+    /// begun and no moment made.
     fn eraseFailed(self: *Store) Error!void {
         const o = if (self.open) |*open| open else return;
         if (o.idx_end <= o.idx_off) return;
@@ -654,8 +686,13 @@ pub const Store = struct {
             self.paused = true;
             self.disk_unsure = true;
             self.moment_count = 0;
+            self.unflushed.diskFailed(self.s, false);
             return err;
         };
+        self.unflushed.diskFlushed();
+        for (self.reqs) |r| {
+            if (r) |req| self.unflushed.mark(req.first, req.last);
+        }
         const n = self.moment_count;
         @memcpy(self.taken[0..n], self.moments[0..n]);
         self.moment_count = 0;
@@ -1433,4 +1470,125 @@ test "a change of 1000 to 1300 blocks is let through only when the drive holds i
     };
     // Each way to stop was met, and entries past the first page of zeros were erased.
     try testing.expect(met.failed > 3 and met.cut > 3 and met.erased > 3);
+}
+
+/// The `nth` flush from now fails, and drops the pages it was to write: reads still find them, and no
+/// later flush puts them on the drive.
+fn strikeFlush(sim: *io_mod.SimStorageIo, nth: u64) void {
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + nth, .op = .fullsync, .effect = .fail_dropping };
+}
+
+fn expectImage(sim: *io_mod.SimStorageIo, id: u64, want: []const u8) !void {
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), id, want.len / block_size, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, want, image);
+}
+
+test "a drop whose merge's flush failed keeps the older checkpoint when the next start finishes it" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        try store.moment(2);
+        _ = try store.flushDisk();
+        _ = try store.submit(1, .write, 0, block_size);
+        try store.flushBatch();
+        try store.land(1, &@as([block_size]u8, @splat(0x77)));
+        try store.moment(3);
+        _ = try store.flushDisk();
+        strikeFlush(&sim, 2);
+        try testing.expectError(error.NoSpace, thin.drop(&store, 2));
+    }
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{ 1, 3 } });
+        store.deinit();
+    }
+    sim.crashAs(.lose_all);
+    sim.restart();
+    try expectImage(&sim, 1, one);
+}
+
+test "a start whose flush of a checkpoint failed loses nothing of it at the start after" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        // Copied, and the helper dies before the batch's flush.
+        _ = try store.submit(1, .write, 0, block_size);
+    }
+    strikeFlush(&sim, 2);
+    try testing.expectError(error.NoSpace, Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{1} }));
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{1} });
+        defer store.deinit();
+        if (try store.submit(1, .write, 0, block_size) == .waiting) try store.flushBatch();
+        try store.land(1, &@as([block_size]u8, @splat(0x77)));
+        _ = try store.flushDisk();
+    }
+    sim.crashAs(.lose_all);
+    sim.restart();
+    try expectImage(&sim, 1, one);
+}
+
+test "a checkpoint taken at the start after a failed flush of the disk outlives a power cut" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        _ = try store.submit(1, .write, 0, block_size);
+        try store.land(1, &@as([block_size]u8, @splat(0x77)));
+        strikeFlush(&sim, 1);
+        try testing.expectError(error.NoSpace, store.flushDisk());
+    }
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        try testing.expectEqualSlices(u64, &.{1}, try store.flushDisk());
+    }
+    sim.crashAs(.lose_all);
+    sim.restart();
+    try expectImage(&sim, 1, one);
+}
+
+test "a batch whose flush and then whose zeros failed is written again by a start before the next batch" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testDisk(&sim, 4);
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        _ = try store.submit(1, .write, 0, block_size);
+        strikeFlushAndErase(&sim);
+        try testing.expectError(error.NoSpace, store.flushBatch());
+    }
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{1} });
+        defer store.deinit();
+        if (try store.submit(1, .write, 0, block_size) == .waiting) try store.flushBatch();
+        try store.land(1, &@as([block_size]u8, @splat(0x77)));
+        _ = try store.flushDisk();
+    }
+    sim.crashAs(.lose_all);
+    sim.restart();
+    try expectImage(&sim, 1, one);
 }
