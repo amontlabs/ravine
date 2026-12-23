@@ -2486,11 +2486,31 @@ pub const RecordSink = struct {
     record: *rec.Record,
     conn: u64,
     request: u64,
+    /// The lines are of a WebSocket, which carries one call after another, each a request of its
+    /// own in the record: once the reply of one said its outcome, the next begins with what the
+    /// program sends or with the reply's new id. The connection has no other request after the one
+    /// that opened it, so the numbers that follow are free.
+    turns: bool = false,
+    /// The reply of the call under way said its outcome.
+    ended: bool = false,
 
     fn line(ctx: *anyopaque, side: model.Side, text: []const u8) void {
         const s: *RecordSink = @ptrCast(@alignCast(ctx));
+        if (s.turns) s.turn(side, text);
         var esc_buf: [2 * model.line_max]u8 = undefined;
         s.record.write("\"kind\":\"model\",\"id\":{d},\"request\":{d},\"side\":\"{t}\",\"fact\":\"{s}\"", .{ s.conn, s.request, side, rec.esc(&esc_buf, text) });
+    }
+
+    fn turn(s: *RecordSink, side: model.Side, text: []const u8) void {
+        const begins = switch (side) {
+            .request => true,
+            .reply => std.mem.startsWith(u8, text, "reply_id="),
+        };
+        if (s.ended and begins) {
+            s.request += 1;
+            s.ended = false;
+        }
+        if (side == .reply and (std.mem.startsWith(u8, text, "stop=") or std.mem.startsWith(u8, text, "failure="))) s.ended = true;
     }
 
     pub fn sink(s: *RecordSink) model.Sink {
@@ -4813,6 +4833,7 @@ const Exchange = struct {
                 // messages' readers take its place.
                 self.request_body.release();
                 self.reply_body.release();
+                self.sink.turns = true;
                 self.request_body.reader = d.open(r, .request, .messages, self.sink.sink());
                 self.reply_body.reader = d.open(r, .reply, .messages, self.sink.sink());
             }

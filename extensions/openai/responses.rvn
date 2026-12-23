@@ -311,7 +311,9 @@ reply {
   on string id if whole_response {
     whole {
       if not said_id == text {
+        # Another response begins, which says its model and its outcome anew.
         set said_id = text
+        reset said_model, said_stop
         fact reply_id text
       }
     }

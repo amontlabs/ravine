@@ -1372,3 +1372,39 @@ test "opening a WebSocket for model calls is recorded as no call that could not 
     try testing.expect(std.mem.find(u8, lines, "\"kind\":\"request\"") != null);
     try testing.expectEqual(@as(?usize, null), std.mem.find(u8, lines, "\"not_read\""));
 }
+
+test "each turn on a WebSocket is a call of its own in the record" {
+    var s: ModelSocket = undefined;
+    try s.open();
+    defer s.h.destroy();
+    inline for (.{ .{ "r1", "12000", "300" }, .{ "r2", "12500", "900" }, .{ "r3", "13000", "150" } }) |turn| {
+        try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+        try s.say(.reply, "{\"type\":\"response.created\",\"response\":{\"id\":\"" ++ turn[0] ++ "\",\"status\":\"in_progress\",\"model\":\"gpt-6-x\",\"output\":[]}}");
+        try s.say(.reply, "{\"type\":\"response.completed\",\"response\":{\"id\":\"" ++ turn[0] ++ "\",\"status\":\"completed\",\"model\":\"gpt-6-x\",\"output\":[],\"usage\":{\"input_tokens\":" ++ turn[1] ++ ",\"output_tokens\":" ++ turn[2] ++ "}}}");
+    }
+    // The program sends its next call before the outcome of the last one reached it.
+    try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    try s.say(.reply, "{\"type\":\"response.created\",\"response\":{\"id\":\"r4\",\"status\":\"in_progress\",\"model\":\"gpt-6-x\",\"output\":[]}}");
+    try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    try s.say(.reply, "{\"type\":\"response.completed\",\"response\":{\"id\":\"r4\",\"status\":\"completed\",\"model\":\"gpt-6-x\",\"output\":[],\"usage\":{\"input_tokens\":14000,\"output_tokens\":7}}}");
+    try s.say(.reply, "{\"type\":\"response.completed\",\"response\":{\"id\":\"r5\",\"status\":\"completed\",\"model\":\"gpt-6-x\",\"output\":[],\"usage\":{\"input_tokens\":15000,\"output_tokens\":8}}}");
+    const lines = try s.end();
+    inline for (.{ .{ "4", "14000", "7" }, .{ "5", "15000", "8" } }) |turn| {
+        const input = "\"request\":" ++ turn[0] ++ ",\"side\":\"reply\",\"fact\":\"tokens.input=" ++ turn[1] ++ "\"";
+        const output = "\"request\":" ++ turn[0] ++ ",\"side\":\"reply\",\"fact\":\"tokens.output=" ++ turn[2] ++ "\"";
+        try testing.expect(std.mem.find(u8, lines, input) != null);
+        try testing.expect(std.mem.find(u8, lines, output) != null);
+    }
+    inline for (.{ .{ "1", "12000", "300", "r1" }, .{ "2", "12500", "900", "r2" }, .{ "3", "13000", "150", "r3" } }) |turn| {
+        inline for (.{ "model_asked=gpt-6", "model_answered=gpt-6-x", "stop=completed", "reply_id=" ++ turn[3], "tokens.input=" ++ turn[1], "tokens.output=" ++ turn[2] }) |fact| {
+            errdefer std.debug.print("turn {s}: {s}\n{s}\n", .{ turn[0], fact, lines });
+            var found: usize = 0;
+            var it = std.mem.splitScalar(u8, lines, '\n');
+            while (it.next()) |line| {
+                if (std.mem.find(u8, line, "\"request\":" ++ turn[0] ++ ",") == null) continue;
+                if (std.mem.find(u8, line, "\"fact\":\"" ++ fact ++ "\"") != null) found += 1;
+            }
+            try testing.expectEqual(@as(usize, 1), found);
+        }
+    }
+}
