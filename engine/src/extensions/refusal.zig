@@ -452,7 +452,7 @@ fn ruleWords(field: []const u8) []const u8 {
     }
     if (std.mem.endsWith(u8, field, ".fact")) return "a fact is a name in small letters, digits and underscores, such as tool_declared";
     if (std.mem.endsWith(u8, field, ".method")) return print("a method is up to {d} capital letters, such as POST, and is only for a rule on a service", .{l.method_bytes});
-    if (std.mem.endsWith(u8, field, ".path")) return print("a path starts with /, is up to {d} visible ASCII characters with no \"..\", no \";\" and no escaped slash, and is only for a rule on a service", .{l.path_bytes});
+    if (std.mem.endsWith(u8, field, ".path")) return print("a path starts with /, is up to {d} visible ASCII characters with no \"..\", \";\", \"?\" or \"#\" and no escaped slash, and is only for a rule on a service", .{l.path_bytes});
     if (std.mem.endsWith(u8, field, ".host")) return "a rule is on a host or on a service, never on both";
     if (std.mem.find(u8, field, ".when.kind") != null) return print("the kind is one of \"equals\" and \"versioned_prefix\" with a text of up to {d} letters, digits and - _ . : /, and is only for a rule on a host", .{l.match_bytes});
     return "a rule on a host does not look at this";

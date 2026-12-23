@@ -1163,6 +1163,8 @@ const Reader = struct {
                 if (when.get("path")) |pv| {
                     const given = try self.string(pv, "path");
                     if (!validPrefixPath(given)) return self.fail(error.BadRule, "path", .{});
+                    // A `?` or a `#` ends a request's path: the rule would match none.
+                    if (!self.kept and std.mem.findAny(u8, given, "?#") != null) return self.fail(error.BadRule, "path", .{});
                     path = try self.a.dupe(u8, given);
                 }
                 if (when.get("field")) |fv| field_match = try self.field(fv);

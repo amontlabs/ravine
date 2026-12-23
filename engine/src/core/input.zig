@@ -360,12 +360,12 @@ fn mutationInto(wire: *const api.SealedCall, out: *Call) void {
     }
 }
 
-fn check(body: *const Body, comptime verify_callback_port: bool) ValidationError!void {
+fn check(body: *const Body, comptime from_log: bool) ValidationError!void {
     switch (body.*) {
         .register => {},
         .request => |*r| {
             if (ids.raw(r.session) == 0 or r.number == 0) return error.InvalidInput;
-            try checkCall(&r.call);
+            try checkCall(&r.call, from_log);
         },
         .driver => |d| {
             if (ids.raw(d.effect) == 0 or ids.raw(d.op) == 0) return error.InvalidInput;
@@ -376,7 +376,7 @@ fn check(body: *const Body, comptime verify_callback_port: bool) ValidationError
                 if (!validUrl(url)) return error.InvalidInput;
                 // The port is the URL's, never one a computer names apart from it. `validate`
                 // just derived `callback_port` via `callbackPort`; `fromLog` re-verifies it.
-                if (comptime verify_callback_port) {
+                if (comptime from_log) {
                     if (try callbackPortWith(url, .any) != l.callback_port) return error.InvalidInput;
                 }
             },
@@ -438,7 +438,7 @@ fn text(t: anytype) ValidationError![]const u8 {
     return t.checkedSlice() orelse error.InvalidInput;
 }
 
-fn checkCall(call: *const Call) ValidationError!void {
+fn checkCall(call: *const Call, from_log: bool) ValidationError!void {
     switch (call.*) {
         .computers_setup => |*a| {
             try checkName(try text(&a.name));
@@ -447,7 +447,12 @@ fn checkCall(call: *const Call) ValidationError!void {
         .computers_import => |*a| try checkImport(&a.spec),
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
         .network_set_mode, .network_ask_unlisted => {},
-        .network_add_rule => |*a| try checkRule(&a.rule),
+        .network_add_rule => |*a| {
+            try checkRule(&a.rule);
+            // Held to more than a rule in the log is: an engine that refused one there would not
+            // start on the data of a build that took it.
+            if (!from_log and !inARequestPath(try text(&a.rule.path))) return error.InvalidInput;
+        },
         .network_remove_rule => |*a| {
             if (!validRuleId(try text(&a.id))) return error.InvalidInput;
         },
@@ -639,6 +644,13 @@ pub fn validRulePath(path: []const u8) bool {
         } else true;
         if (only_dots and (dots == 1 or dots == 2)) return false;
     }
+    return true;
+}
+
+/// Whether a request's path can hold every byte of `path`: visible ASCII, and neither `?` nor `#`,
+/// which end it. A rule for any other path matches no request.
+pub fn inARequestPath(path: []const u8) bool {
+    for (path) |c| if (c <= 0x20 or c >= 0x7f or c == '?' or c == '#') return false;
     return true;
 }
 
@@ -1073,6 +1085,40 @@ test "a rule's path prefix has one reading: no path parameter, escaped slash or 
     }
     for ([_][]const u8{ "", "/", "/v1/", "/a//b", "/a.b/c..d", "/%7euser", "/a/...", "/files%3Bpublic" }) |p| {
         try std.testing.expect(validRulePath(p));
+    }
+}
+
+test "a rule is added only with a path a request can have, and one an older build took is still read from the log" {
+    const buf = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(buf);
+    const base: api.Rule = .{ .id = try api.RuleId.init("no-force"), .action = .deny, .host = try api.Host.init("api.example.com"), .method = .{}, .path = .{}, .reason = .{} };
+    for ([_]struct { path: []const u8, taken: bool }{
+        .{ .path = "", .taken = true },
+        .{ .path = "/v1/delete", .taken = true },
+        .{ .path = "/caf%C3%A9", .taken = true },
+        .{ .path = "/v1/delete?force=true", .taken = false },
+        .{ .path = "/a#b", .taken = false },
+        .{ .path = "/a b", .taken = false },
+        .{ .path = "/caf\xc3\xa9", .taken = false },
+    }) |k| {
+        var rule = base;
+        rule.path = try api.RulePath.init(k.path);
+        const history = std.mem.zeroes(ids.HistoryId);
+        const wire: api.SealedRequest = .{ .history = history, .call = .{ .network = .{ .add_rule = .{ .computer = @fromBackingInt(1), .rule = rule } } } };
+        const sealed = try api.encodeToBuffer(api.SealedRequest, &wire, buf);
+        const raw: Raw = .{ .frame = .{
+            .origin = .host,
+            .header = .{ .version = api.version, .kind = .request, .session = 1, .number = 1, .body_size = @intCast(sealed.len), .body_crc = 0 },
+            .sealed = sealed,
+        } };
+        if (validate(&raw)) |_| {
+            try std.testing.expect(k.taken);
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidInput, err);
+            try std.testing.expect(!k.taken);
+        }
+        const logged: Body = .{ .request = .{ .origin = .host, .history = history, .session = @fromBackingInt(1), .number = 1, .content_hash = @splat(0), .call = .{ .network_add_rule = .{ .computer = @fromBackingInt(1), .rule = rule } } } };
+        _ = try fromLog(&logged);
     }
 }
 
