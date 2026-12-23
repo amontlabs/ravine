@@ -3065,9 +3065,13 @@ const Exchange = struct {
 
     /// `answer`, with `lines`, whole header lines, in its head.
     fn answerWith(self: *Exchange, status: []const u8, lines: []const u8, why: []const u8) void {
-        var buf: [512]u8 = undefined;
         var body_buf: [200]u8 = undefined;
-        const body = std.fmt.bufPrint(&body_buf, "Ravine did not forward this: {s}.\n", .{why}) catch return;
+        self.say(status, lines, std.fmt.bufPrint(&body_buf, "Ravine did not forward this: {s}.\n", .{why}) catch return);
+    }
+
+    /// Answers the program itself with `body`.
+    fn say(self: *Exchange, status: []const u8, lines: []const u8, body: []const u8) void {
+        var buf: [512]u8 = undefined;
         const text = http1.formatPlainReplyWith(&buf, status, lines, body) orelse return;
         bestEffort(self.conn.client.writeAll(text, self.idleMs()));
     }
@@ -3259,7 +3263,7 @@ const Exchange = struct {
             self.clen = rest.len;
         } else {
             self.upload = .of(body, rest, request_coding);
-            early_reply = try self.sendBody();
+            early_reply = self.sendBody() catch |err| return self.notSent(err);
         }
         var tools_past = false;
         var call_read = sent_body.read_whole;
@@ -3336,7 +3340,7 @@ const Exchange = struct {
             self.wipeHead(swapped_len, scratch_used);
             try sent;
             self.upload = .ofHeld(self.held.items, self.cbuf[0..self.clen]);
-            early_reply = try self.sendBody();
+            early_reply = self.sendBody() catch |err| return self.notSent(err);
         }
         // What it sends may be `held`, let go on return.
         defer self.dropUpload();
@@ -3500,7 +3504,13 @@ const Exchange = struct {
             const reply_head_len = (http1.readHead(HostHead{ .ex = self }, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
                 error.Closed => return error.Closed,
                 error.Cut => return error.Cut,
-                error.TimedOut => return error.TimedOut,
+                error.TimedOut => {
+                    self.note("\"reply-cut\",\"why\":\"no-reply-in-time\"", .{});
+                    var words: [160]u8 = undefined;
+                    const seconds = @divTrunc(self.conn.shared.timeouts.response_header_ms, 1000);
+                    self.say("504 Gateway Timeout", "", std.fmt.bufPrint(&words, "Ravine forwarded this, and its host did not begin to reply within {d} seconds.\n", .{seconds}) catch return false);
+                    return false;
+                },
                 else => {
                     self.note("\"reply-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
                     self.answer("502 Bad Gateway", "the host's reply could not be read");
@@ -3825,6 +3835,18 @@ const Exchange = struct {
             try self.waitWith(&self.conn.upstream, c.POLL.IN, &limit);
         }
         return false;
+    }
+
+    /// Says in the record that a request's body stopped on its way: its program sent no more of it,
+    /// or its host took no more, for as long as either may.
+    fn notSent(self: *Exchange, err: OneError) OneError {
+        switch (err) {
+            error.TimedOut => {
+                self.note("\"request-cut\",\"why\":\"nothing-moved-in-time\"", .{});
+                return error.Cut;
+            },
+            error.Closed, error.Cut => return err,
+        }
     }
 
     /// How long a wait for the host goes before the program's side is looked at.
@@ -7385,6 +7407,33 @@ test "a request held with a long path is refused by no rule on another path, and
         try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
     }
+}
+
+test "a host that does not begin its reply in time is told to the program and to the record" {
+    const h = try Harness.create(ruledPolicy("1", ""), null);
+    defer h.destroy();
+    h.shared.timeouts.response_header_ms = 200;
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(request_k);
+    try testing.expect((try t.host.message(&hb)).len > 0);
+    const told = try t.program.message(&pb);
+    try testing.expect(std.mem.startsWith(u8, told, "HTTP/1.1 504 "));
+    try testing.expect(std.mem.find(u8, told, "Ravine forwarded this") != null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"kind\":\"reply-cut\",\"why\":\"no-reply-in-time\"") != null);
+}
+
+test "a request whose body stops half way is told to the record" {
+    const h = try Harness.create(ruledPolicy("1", ""), null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 200;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write("POST /x HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 10\r\n\r\n01234");
+    try testing.expect(try t.program.ended());
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"kind\":\"request-cut\",\"why\":\"nothing-moved-in-time\"") != null);
 }
 
 test "two requests with the same amz-sdk-invocation-id and other bodies are two asks: a yes for one never lets the other through" {

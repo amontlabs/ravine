@@ -872,7 +872,7 @@ const Channel = struct {
             const until = if (looks) @min(deadline, net.deadlineIn(look_ms)) else deadline;
             const ready = self.waitBoth(.{ .read = reads_body, .write = reply.out.len > 0 }, .{ .read = reply.out.len == 0 and !ended, .write = writes_body }, until) catch |err| switch (err) {
                 error.TimedOut => {
-                    if (!looks or net.monotonicMs() >= deadline) return error.TimedOut;
+                    if (!looks or net.monotonicMs() >= deadline) return self.tooLate(&reply, all_sent or stopped);
                     if (relay.peerGone(self.client.fd, true)) {
                         try self.takeLast(&last);
                         last_waits = last.items.len > 0;
@@ -953,6 +953,16 @@ const Channel = struct {
                 }
             }
         }
+    }
+
+    /// Ends a call past its limit, `sent` when the service has all it takes of it. The program is
+    /// told when nothing of a reply came: past that, only the cut tells it.
+    fn tooLate(self: *Channel, reply: *const Reply, sent: bool) OneError {
+        if (reply.status != null or reply.out.len > 0 or !sent) return self.cut("nothing-moved-in-time");
+        var words: [160]u8 = undefined;
+        const seconds = @divTrunc(self.shared.timeouts.response_header_ms, 1000);
+        self.answer("504 Gateway Timeout", std.fmt.bufPrint(&words, "Ravine forwarded this call, and the service on this Mac did not begin to reply within {d} seconds.", .{seconds}) catch "the service did not reply in time");
+        return self.cut("no-reply-in-time");
     }
 
     /// Takes the last of the call's body, once its program ended its side: what came with the head
@@ -2203,6 +2213,37 @@ test "a rule on a field is not passed by a form that reads as JSON" {
     try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
     // JSON sent as a form without meaning it, as `curl -d` does, goes on.
     try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, Call.of("{\"action\":\"status\"}"), &buf)));
+}
+
+test "a service that does not begin its reply in time is told to the program and to the record" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    service.stall.store(true, .release);
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    b.h.shared.timeouts.response_header_ms = 200;
+    var buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings("HTTP/1.1 504", statusOf(try b.call(service.port, tags_call, &buf)));
+    try testing.expect(std.mem.find(u8, try b.lines(), "\"kind\":\"reply-cut\",\"id\":1,\"call\":1,") != null);
+    try testing.expect(std.mem.find(u8, try b.lines(), "\"why\":\"no-reply-in-time\"") != null);
+}
+
+test "a call or a reply that stops half way is told to the record" {
+    var service: FakeService = .{ .early = .echoes };
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    b.h.shared.timeouts.idle_ms = 200;
+    const p = try b.connect(service.port);
+    defer net.close(p.fd);
+    try p.write("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n01234");
+    var buf: [4096]u8 = undefined;
+    while (try p.readSome(&buf) != 0) {}
+    try testing.expect(std.mem.find(u8, try b.lines(), "\"why\":\"nothing-moved-in-time\"") != null);
 }
 
 test "a call whose fact cannot be written is refused and never reaches the service" {
