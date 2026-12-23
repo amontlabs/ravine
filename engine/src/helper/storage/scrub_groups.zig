@@ -1,7 +1,7 @@
 //! The files of a fork's disk that hold SQLite databases (`scrub_sqlite.zig`), as the scrub's pass over
 //! files (`scrub_files.zig`) meets them. That pass knows one by its first bytes and puts it aside;
 //! once it went over every other file, each is scrubbed here as a database. One that does not read
-//! as SQLite's format goes by the rule of every other file.
+//! as SQLite's format goes by the rule of every other file, and so does one past `aside_max`.
 //!
 //! A database is read with the log or the journal beside it, which the pass over folders notes by their
 //! names. One whose database is not found is a database's state by itself when it holds the first page. When it
@@ -12,6 +12,7 @@ const std = @import("std");
 const ext4 = @import("ext4.zig");
 const files = @import("scrub_files.zig");
 const sqlite = @import("scrub_sqlite.zig");
+const io_mod = @import("io.zig");
 
 const block_size = ext4.block_size;
 const Block = ext4.Block;
@@ -26,6 +27,9 @@ const size_per_held = 2;
 /// files beside them: past them a log is one that found no database.
 const notes_max = 4096;
 const search_blocks_max = 1 << 18;
+/// The most files put aside. An inode costs a guest little, and many may name one block: past them a
+/// file goes by the plain rule as the pass over files meets it.
+pub const aside_max = 65536;
 
 /// What the first bytes of a file say it is.
 pub const Kind = enum {
@@ -162,7 +166,8 @@ const Map = struct {
         return m.end <= size_per_held * m.held and size / block_size <= size_per_held * m.held;
     }
 
-    /// The run that block `b` of the file is in, or the hole.
+    /// The run that block `b` of the file is in, or the hole: one that a broken tree leaves goes as far as
+    /// what is broken, since a file may say that it ends at any block.
     fn find(m: *Map, b: u64) ext4.Error!Run {
         if (b >= m.last.first and b - m.last.first < m.last.len) return m.last;
         m.last = try m.search(b);
@@ -177,7 +182,7 @@ const Map = struct {
         for (0..ext4.depth_max + 1) |level| {
             const count = ext4.le16(bytes, 2);
             const below = ext4.le16(bytes, 6);
-            if (ext4.le16(bytes, 0) != 0xF30A or 12 + 12 * @as(usize, count) > bytes.len or below != depth orelse below) return .{ .first = b, .len = 1 };
+            if (ext4.le16(bytes, 0) != 0xF30A or 12 + 12 * @as(usize, count) > bytes.len or below != depth orelse below) return hole;
             // The last entry that starts at the block or before it.
             var from: usize = 0;
             var to: usize = count;
@@ -195,7 +200,7 @@ const Map = struct {
                 const len: u64 = if (written) said else said - 32768;
                 if (b - first >= len) return hole;
                 const at = @as(u64, ext4.le32(e, 8)) | @as(u64, ext4.le16(e, 6)) << 32;
-                if (!m.fs.geo.within(at, len)) return .{ .first = b, .len = 1 };
+                if (!m.fs.geo.within(at, len)) return hole;
                 return .{ .first = first, .len = len, .at = if (written) at else null };
             }
             if (level == ext4.depth_max) break;
@@ -210,7 +215,7 @@ const Map = struct {
             bytes = &node.bytes;
             depth = below - 1;
         }
-        return .{ .first = b, .len = 1 };
+        return hole;
     }
 
     fn read(ctx: *anyopaque, first: u64, out: []u8) sqlite.Error!void {
@@ -334,3 +339,116 @@ const Work = struct {
         for (members) |*m| try m.map.keep();
     }
 };
+
+const testing = std.testing;
+const image = @import("image.zig");
+
+test "what a file's tree no longer names is one hole, however long the file says it is" {
+    const disk = try testing.allocator.alloc(u8, 40 * block_size);
+    defer testing.allocator.free(disk);
+    try image.format(disk, true);
+    // Two leaves below the inode; the second holds the file's last block.
+    image.writeInodeTree(disk, 11, 0x8180, 0, 1, 30, &.{.{ .start = 32, .len = 1 }}, 1);
+    const inode = image.inodeBytes(disk, 11);
+    const root = inode[40..100];
+    @memcpy(root[24..36], root[12..24]);
+    std.mem.writeInt(u16, root[2..4], 2, .little);
+    std.mem.writeInt(u32, root[24..28], 7, .little);
+    std.mem.writeInt(u32, root[28..32], 31, .little);
+    @memcpy(disk[31 * block_size ..][0..block_size], disk[30 * block_size ..][0..block_size]);
+    std.mem.writeInt(u32, disk[31 * block_size + 12 ..][0..4], std.math.maxInt(u32), .little);
+    std.mem.writeInt(u32, disk[31 * block_size + 20 ..][0..4], 33, .little);
+    var mem: image.MemReader = .{ .img = disk };
+    var geo = try ext4.Geo.parse(testing.allocator, disk[1024..2048], mem.reader());
+    defer geo.deinit(testing.allocator);
+    var counter: files.Counter = .{ .from = mem.reader() };
+    var where: files.Where = .{};
+    var fs = try Fs.init(testing.allocator, undefined, undefined, &geo, &counter, disk[1024..2048], &where);
+    defer fs.deinit();
+    var map: Map = undefined;
+    try map.open(&fs, &(try ext4.Inode.parse(inode)), &.{});
+    try testing.expectEqual(1 << 32, map.end);
+    try testing.expectEqual(33, (try map.find(std.math.maxInt(u32))).at);
+    try testing.expectEqual(32, (try map.find(0)).at);
+    // A page of zeros that a database empties, on the second leaf.
+    @memset(disk[31 * block_size ..][0..block_size], 0);
+    try map.keep();
+    try testing.expect(fs.kept.isSet(32) and !fs.kept.isSet(33));
+}
+
+/// Writes a disk of `groups_n` groups of 32,768 files each. They share one table of inodes, whose every
+/// file is the block that starts with `start`; inode 2 is the root folder.
+fn manyFiles(gpa: std.mem.Allocator, groups_n: u32, start: []const u8) ![]u8 {
+    const per_group = 32768;
+    const table = 40;
+    const table_blocks = per_group * image.inode_size / block_size;
+    const data = table + table_blocks;
+    const bpg = 512;
+    const disk = try gpa.alloc(u8, @max(groups_n * bpg, data + 1) * block_size);
+    errdefer gpa.free(disk);
+    try image.format(disk[0 .. 40 * block_size], true);
+    @memset(disk[40 * block_size ..], 0);
+    const sb = disk[1024..2048];
+    const n: u32 = @intCast(try std.math.divCeil(usize, disk.len / block_size, bpg));
+    for ([_][2]u32{ .{ 0, n * per_group }, .{ 4, @intCast(disk.len / block_size) }, .{ 32, bpg }, .{ 40, per_group }, .{ 0x5C, 0 } }) |field| std.mem.writeInt(u32, sb[field[0]..][0..4], field[1], .little);
+    const root = image.inodeBytes(disk, image.root_ino).*;
+    image.writeInode(disk, 11, 0x8180, block_size, 1, data, 1, 1);
+    const file = image.inodeBytes(disk, 11).*;
+    for (0..per_group) |i| disk[table * block_size + i * image.inode_size ..][0..image.inode_size].* = if (i + 1 == image.root_ino) root else file;
+    @memset(disk[image.ibitmap_block * block_size ..][0..block_size], 0xFF);
+    @memset(disk[image.bbitmap_block * block_size ..][0..block_size], 0xFF);
+    for (0..n) |g| {
+        const d = disk[image.gdt_block * block_size + 32 * g ..][0..32];
+        @memset(d, 0);
+        for ([_]u32{ image.bbitmap_block, image.ibitmap_block, table }, 0..) |b, k| std.mem.writeInt(u32, d[4 * k ..][0..4], b, .little);
+    }
+    @memcpy(disk[data * block_size ..][0..start.len], start);
+    return disk;
+}
+
+test "a disk of many files that all start as a database takes no more memory for each" {
+    const disk = try manyFiles(testing.allocator, 16, sqlite.magic);
+    defer testing.allocator.free(disk);
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const s = sim.storage();
+    const h = try s.create("fork.tmp", true);
+    defer s.close(h);
+    try s.pwrite(h, disk, 0);
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer testing.expect(limited.deinit() == .ok) catch @panic("leak");
+    limited.requested_memory_limit = 12 << 20;
+    // Together they say that they hold more blocks than the disk has.
+    try testing.expectError(error.Extent, @import("scrub.zig").scrub(limited.allocator(), s, h, &.{"ghp_"}));
+}
+
+test "a database past the most that are put aside goes by the rule of every other file, and the scrub says so" {
+    const disk = try testing.allocator.alloc(u8, 40 * block_size);
+    defer testing.allocator.free(disk);
+    try image.format(disk, true);
+    try image.makeFile(disk, 11, 30, image.root_block, "state.db", sqlite.magic ++ "say ghp_0123456789abcdefghijABCDEFGHIJ012345 ");
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const s = sim.storage();
+    const h = try s.create("fork.tmp", true);
+    defer s.close(h);
+    try s.pwrite(h, disk, 0);
+    var mem: image.MemReader = .{ .img = disk };
+    var geo = try ext4.Geo.parse(testing.allocator, disk[1024..2048], mem.reader());
+    defer geo.deinit(testing.allocator);
+    var counter: files.Counter = .{ .from = mem.reader() };
+    var where: files.Where = .{};
+    var fs = try Fs.init(testing.allocator, s, h, &geo, &counter, disk[1024..2048], &where);
+    defer fs.deinit();
+    const stream = try testing.allocator.create(files.Stream);
+    defer testing.allocator.destroy(stream);
+    const inode = try ext4.Inode.parse(image.inodeBytes(disk, 11));
+    try fs.aside.appendNTimes(testing.allocator, .{ .ino = 1, .kind = .blank }, aside_max - 1);
+    for (0..3) |k| {
+        try fs.scrubFile(stream, &inode, &.{"ghp_"}, null, 11 + @as(u32, @intCast(k)));
+        const text = (sim.contents("fork.tmp") orelse return error.TestUnexpectedResult)[30 * block_size ..][0..64];
+        try testing.expectEqual(k == 0, std.mem.find(u8, text, "ghp_") != null);
+        try testing.expectEqual(aside_max, fs.aside.items.len);
+        try testing.expectEqual(@as(u32, if (k == 0) 0 else 12), where.past_aside);
+    }
+}

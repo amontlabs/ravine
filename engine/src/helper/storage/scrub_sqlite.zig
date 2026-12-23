@@ -16,9 +16,10 @@
 //! A log holds newer images of pages, and the journal of a change that was cut short the older ones
 //! that SQLite puts back. A reader gets those, and the database's file for the rest; someone who
 //! removes the log or the journal gets the file alone. Both states are gone over, so both stay sound. A
-//! long row that both hold may start on two images of one page and go on in the same others. The file
-//! alone is gone over first, and nothing is written there that a reader of both gets: each of the two
-//! is judged by the whole text, before a part of it is gone.
+//! long row that both hold may start on two images of one page and go on in the same others, or start on
+//! one page and go on in two images of another. The file alone is gone over first, and nothing is
+//! written there that a reader of both gets: each of the two is judged by the whole text, before a
+//! part of it is gone.
 //!
 //! Every byte is the guest's. What does not read as SQLite's own format is left to the plain rule,
 //! which reads a file as a run of bytes. Each page joins one row at most and the list of free pages
@@ -599,8 +600,8 @@ const View = struct {
     /// The pages a reader sees, and the last of them that has an image.
     count: u32,
     top: u32 = 0,
-    /// The state that a reader gets, when this is that of the file alone: this one's rows are gone over
-    /// for the pages that the other hides, and no more.
+    /// The state that a reader gets, when this is that of the file alone: this one is written only on the
+    /// pages that the other hides.
     live: ?*const View = null,
     /// It keeps page maps.
     maps: bool = false,
@@ -749,7 +750,7 @@ const Row = struct {
     /// on the row's own page, which is held.
     file: *File,
     at: u64,
-    write: bool = true,
+    write: bool,
     here: usize,
     held: ?[]const u8,
     /// The bytes on the pages after this part, the number of the next, and where the last one read
@@ -894,13 +895,21 @@ const Scrub = struct {
             .journal => |j| try Journal.nameAt(s.room, j.file) == j.file.size,
         } else false;
 
-        if (apart) |*v| try s.values(v, .look);
+        var shares = false;
+        if (apart) |*v| {
+            try s.values(v, .look);
+            shares = !half and s.isLeft(v);
+            if (shares) try s.shared(v, .look);
+        }
         if (half) if (s.group.database) |db| db.used.unsetAll();
         try s.values(&live, .look);
         try s.rest(&live, alone, .look);
         // A piece of a key, with neither its header nor its end line, looks like nothing.
         if (s.key) {
-            if (apart) |*v| if (!half) try s.values(v, .empty);
+            if (apart) |*v| if (!half) {
+                try s.values(v, .empty);
+                if (shares) try s.shared(v, .empty);
+            };
             try s.values(&live, .empty);
         }
         if (s.found) try s.rest(&live, alone, .empty);
@@ -998,6 +1007,26 @@ const Scrub = struct {
         }
     }
 
+    /// Whether `v` has a page of its own that is not free and that nothing led to.
+    fn isLeft(s: *const Scrub, v: *const View) bool {
+        for (1..@as(usize, v.top) + 1) |n| {
+            const p: u32 = @intCast(n);
+            if (!v.owns(p) or v.isMap(p) or v.free.isSet(p)) continue;
+            if (!s.isUsed(v.image(p) orelse continue)) return true;
+        }
+        return false;
+    }
+
+    /// Goes over the rows of `v` on the pages that are in both states: SQLite writes only the pages that
+    /// differ of a long row, so one may go on in pages of `v` alone. `values` went over those before.
+    fn shared(s: *Scrub, v: *View, pass: Pass) Error!void {
+        for (1..@as(usize, v.top) + 1) |n| {
+            const p: u32 = @intCast(n);
+            if (!v.owns(p)) try s.leaf(v, p, pass);
+        }
+    }
+
+    /// Goes over the rows of page `p`, and over its free space when it is a page of `v` alone.
     fn leaf(s: *Scrub, v: *View, p: u32, pass: Pass) Error!void {
         if (v.isMap(p) or v.free.isSet(p) or v.seen.isSet(p)) return;
         const im = v.image(p) orelse return;
@@ -1007,21 +1036,24 @@ const Scrub = struct {
         const bytes = s.room.page[0..v.usable];
         try s.room.cache.read(im.file, im.at, bytes);
         const tree = Tree.parse(bytes, p == 1, &v.taken) orelse return;
-        s.use(im);
+        const owned = v.owns(p);
+        if (owned) s.use(im);
         for (0..tree.cells) |i| {
             const c = tree.cell(i) orelse continue;
-            if (c.row.size > 0) try s.row(v, im, &c.row, pass);
+            if (c.row.size > 0 and (owned or c.row.local < c.row.size)) try s.row(v, im, &c.row, owned, pass);
         }
-        try s.gaps(v, im, &tree, pass);
+        if (owned) try s.gaps(v, im, &tree, pass);
     }
 
-    /// Goes over the values of the row of `cell`, on the page held, whose image is `own`.
-    fn row(s: *Scrub, v: *View, own: Image, cell: *const Cell, pass: Pass) Error!void {
+    /// Goes over the values of the row of `cell`, on the page held, whose image is `own` and which is
+    /// written when `owned`.
+    fn row(s: *Scrub, v: *View, own: Image, cell: *const Cell, owned: bool, pass: Pass) Error!void {
         var r: Row = .{
             .s = s,
             .view = v,
             .file = own.file,
             .at = own.at + cell.at,
+            .write = owned,
             .here = cell.local,
             .held = s.room.page[cell.at..][0..cell.local],
             .left = cell.size - cell.local,
@@ -1031,7 +1063,7 @@ const Scrub = struct {
             // SQLite cannot read this row: its part on this page is one text, and each further page
             // is one by itself, as a page that nothing leads to.
             try s.leaveOut(v, cell.next, r.pages);
-            if (pass.looks()) try s.piece(own.file, own.at + cell.at, cell.local);
+            if (owned and pass.looks()) try s.piece(own.file, own.at + cell.at, cell.local);
             return;
         };
         var at = head.columns;
@@ -1132,13 +1164,16 @@ const Scrub = struct {
                 const im: Image = .{ .file = db, .at = @as(u64, p - 1) * s.page };
                 const replaced = p > live.count or live.placeOf(p) != null;
                 if (s.isUsed(im)) {
-                    try s.extension(live, im, pass);
+                    // Read by the state whose page it is.
+                    try s.extension(if (live.hides(p)) alone orelse live else live, im, pass);
                     continue;
                 }
                 // The state that this image is a free page of, or a page that another took the place of.
                 const of: ?*const View = if (p == 1) null else if (replaced) alone else if (live.isFree(p)) live else null;
                 if (of) |v| if (!v.isMap(p)) {
-                    try s.unused(live, im, try s.numbersLen(v, p), pass);
+                    // The file alone may keep numbers in a page that is only free to a reader of both.
+                    const numbers = @max(try s.numbersLen(v, p), if (alone) |w| try s.numbersLen(w, p) else 0);
+                    try s.unused(v, im, numbers, pass);
                     continue;
                 };
                 // A page of numbers, or one that nothing leads to.
@@ -1175,10 +1210,10 @@ const Scrub = struct {
             var end: u64 = 0;
             while (n < j.held) switch (try walk.next(s.room) orelse break) {
                 .head => |at| {
-                    // The rest of a header's sector is zeros, and so is what stands before one.
-                    if (!pass.looks()) continue;
-                    try s.piece(f, end, at - end);
-                    try s.piece(f, at + Journal.head_size, j.sector - Journal.head_size);
+                    // SQLite writes a header's whole sector, and passes over what stands before it.
+                    try s.stale(live, f, end, at, pass);
+                    if (pass.looks()) try s.piece(f, at + Journal.head_size, j.sector - Journal.head_size);
+                    end = at + j.sector;
                 },
                 .image => |im| {
                     try s.stood(live, .{ .file = f, .at = im.at }, im.page, pass);
@@ -1188,13 +1223,16 @@ const Scrub = struct {
             };
             from = j.after;
         }
-        // What the journal held before lies at any place in it.
-        if (name > from) {
-            s.room.text.shifted = true;
-            defer s.room.text.shifted = false;
-            try s.loose(live, f, from, name - from, pass);
-        }
+        if (name > from) try s.stale(live, f, from, name, pass);
         if (pass.looks()) try s.piece(f, f.size, f.count * block_size - f.size);
+    }
+
+    /// Goes over what journal `f` held before, from byte `from` to `to`: a journal that is kept is written
+    /// over from its start, so a page may lie at any place in it.
+    fn stale(s: *Scrub, live: *const View, f: *File, from: u64, to: u64, pass: Pass) Error!void {
+        s.room.text.shifted = true;
+        defer s.room.text.shifted = false;
+        try s.loose(live, f, from, to - from, pass);
     }
 
     /// Goes over `im`, an image of page `p` in a log or a journal, when no view read it.
@@ -1206,21 +1244,23 @@ const Scrub = struct {
         if (pass.looks()) try s.piece(im.file, im.at, s.page);
     }
 
-    /// Goes over the bytes at the end of `im`, a page that a view read, which SQLite leaves to an
+    /// Goes over the bytes at the end of `im`, a page that `v` read, which SQLite leaves to an
     /// extension.
     fn extension(s: *Scrub, v: *const View, im: Image, pass: Pass) Error!void {
         if (pass.looks()) try s.piece(im.file, im.at + v.usable, s.page - v.usable);
     }
 
-    /// Goes over the page image `im`, which no reader gets, past its first `numbers` bytes.
+    /// Goes over the page image `im` of state `v`, which no reader gets, past its first `numbers` bytes.
     fn unused(s: *Scrub, v: *const View, im: Image, numbers: u32, pass: Pass) Error!void {
         if (pass.looks() and !s.key) {
             var start: [number_size + rest_max]u8 = undefined;
             try s.room.cache.read(im.file, im.at, &start);
             s.lookAtRest(&start, number_size);
         }
-        try s.loose(v, im.file, im.at + numbers, v.usable - numbers, pass);
-        try s.loose(v, im.file, im.at + v.usable, s.page - v.usable, pass);
+        // The numbers may be of a state that uses more of a page than `v`.
+        const end = @max(numbers, v.usable);
+        try s.loose(v, im.file, im.at + numbers, end - numbers, pass);
+        try s.loose(v, im.file, im.at + end, s.page - end, pass);
     }
 
     /// Whether a long row goes on at `at` of `bytes`, which nothing uses, with the rest of a token or
