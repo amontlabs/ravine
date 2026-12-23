@@ -39,6 +39,7 @@ const refusal = @import("refusal.zig");
 const rules = @import("rules.zig");
 const host_names = @import("names.zig");
 const placeholders = @import("placeholders.zig");
+const keys = @import("keys.zig");
 
 /// Limits on each phase of a connection, in milliseconds on the monotonic clock.
 pub const Timeouts = struct {
@@ -117,7 +118,7 @@ const Share = struct {
 const HostSet = struct {
     host: []const u8,
     set: match.Set,
-    /// The name of each secret of the set, in its order.
+    /// The name of the secret each part searched for belongs to, in the set's order.
     names: []const []const u8,
     /// False once a newer policy detached a value of the set: the set is freed and its values
     /// wiped, and no connection reaches the host by this policy.
@@ -253,16 +254,27 @@ pub const Applied = struct {
                 for (cfg.secrets, 0..) |other, oi| {
                     if (!cfg.holds(other)) continue;
                     if (!config.Config.inList(other.hosts, host)) continue;
-                    // The part nothing in the computer knows: after the prefix the secret's
-                    // kind makes public. In `runs`, at least after what its placeholder shares
-                    // with it, since a run that starts in the public part answers guesses; in
-                    // `whole` only the whole value matches, and no guess is answered.
-                    const other_from = switch (cfg.removal) {
-                        .runs => swap.knownPrefix(other, cfg.known_prefix[oi]),
-                        .whole => @min(cfg.known_prefix[oi], other.value.len),
+                    // The parts nothing in the computer knows. In `runs`, none of what the
+                    // secret's kind makes public, nor of what its placeholder shares with it: a run
+                    // that holds some of it answers guesses. In `whole` only the whole value
+                    // matches, and no guess is answered.
+                    var parts_buf: [keys.parts_max]keys.Part = undefined;
+                    const parts = switch (cfg.removal) {
+                        .runs => keys.parts(other.value, swap.knownPrefix(other, cfg.known_prefix[oi]), &parts_buf),
+                        .whole => one: {
+                            parts_buf[0] = .{ .start = @min(cfg.known_prefix[oi], other.value.len), .end = other.value.len };
+                            break :one parts_buf[0..1];
+                        },
                     };
-                    try ins.append(a, .{ .value = other.value[other_from..], .mask = try maskFor(a, other, other_from), .public = other.value[0..other_from] });
-                    try names.append(gpa, other.name);
+                    for (parts, 0..) |part, pi| {
+                        const mask = try maskFor(a, other, part.start);
+                        try ins.append(a, .{
+                            .value = other.value[part.start..part.end],
+                            .mask = mask[0 .. part.end - part.start],
+                            .public = if (pi == 0) other.value[0..part.start] else "",
+                        });
+                        try names.append(gpa, other.name);
+                    }
                 }
                 var set = match.Set.init(gpa, ins.items, .{ .mode = cfg.removal, .window = cfg.window }) catch return error.BadSecrets;
                 errdefer set.deinit(gpa);
@@ -5330,6 +5342,141 @@ test "a short value that begins as its placeholder does is attached, and searche
         errdefer std.debug.print("{s}\n", .{value});
         try testing.expectEqual(@as(u64, 1), try searchedFor(testing.allocator, value, text));
         try testing.expect(std.mem.find(u8, text, value) == null);
+    }
+}
+
+/// Characters a key is made of, past what is public of it.
+const key_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+test "a host that gives back what it is sent never tells a guess at a key next to what everyone knows of it" {
+    const gpa = testing.allocator;
+    const mark = "T3Blbk" ++ "FJ";
+    // Each kind of key, a `?` for each character only its owner knows.
+    const q20 = "????????????????????";
+    const q43 = q20 ++ q20 ++ "???";
+    const shapes = [_][]const u8{
+        "sk-ant-" ++ "api03-" ++ q43 ++ q43,
+        "sk-proj-" ++ q43 ++ mark ++ q43,
+        "sk-" ++ q20 ++ mark ++ q20,
+        "sk-or-v1-" ++ q43 ++ q20,
+        "sk_live_" ++ "51BTUDGJAJfZb9HEB" ++ q43 ++ q20,
+        "github_pat_" ++ "11ABCDEFG0123456789abc_" ++ q43,
+        "ghp_" ++ q20 ++ "????????????????",
+        "glpat-" ++ q20,
+        "AIzaSy" ++ q20 ++ "?????????????",
+        "xoxb-" ++ "012345678901-0123456789012-" ++ q20 ++ "????",
+        "pypi-AgEIcHlwaS5vcmcCJDAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMAACKlszLCJ1c2VyIl0AAAYg" ++ q20 ++ q20 ++ "??",
+        "7123456789:AA" ++ q20 ++ "?????????????",
+        "MTA5NjU0MzIxMDk4NzY1NDMyMQ.GaBcDe." ++ q20 ++ "??????????????????",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUiOiJzZXJ2aWNlX3JvbGUifQ." ++ q43,
+    };
+    var prng = std.Random.DefaultPrng.init(21);
+    for (shapes) |shape| {
+        errdefer std.debug.print("{s}\n", .{shape});
+        const value = try gpa.dupe(u8, shape);
+        defer gpa.free(value);
+        for (value) |*b| if (b.* == '?') {
+            b.* = key_chars[prng.random().uintLessThan(usize, key_chars.len)];
+        };
+        const cfg = try attachedAs(gpa, "api.example.com", value);
+        defer gpa.free(cfg);
+        const applied = try Applied.create(gpa, try config.parse(gpa, cfg));
+        defer applied.release();
+        const set = &applied.setFor("api.example.com").?.set;
+        // Every piece of it with three characters to guess, as it is and in base64 at each of the
+        // places it can start in a group of three: 250,000 guesses, and no more, would tell them.
+        for (0..value.len) |from| {
+            var to = from;
+            var guessed: usize = 0;
+            while (to < value.len and (guessed < 3 or shape[to] != '?')) : (to += 1) guessed += @intFromBool(shape[to] == '?');
+            var removals: redact.Removals = .{};
+            var piece_buf: [256]u8 = undefined;
+            const piece = piece_buf[0 .. to - from];
+            @memcpy(piece, value[from..to]);
+            try escaped.redactAll(gpa, set, piece, &removals, .{});
+            for ([_][]const u8{ "", "x", "xy" }) |before| {
+                var plain_buf: [256]u8 = undefined;
+                var enc_buf: [400]u8 = undefined;
+                const plain = try std.fmt.bufPrint(&plain_buf, "{s}{s}", .{ before, value[from..to] });
+                const enc = std.base64.standard.Encoder.encode(&enc_buf, plain);
+                try escaped.redactAll(gpa, set, enc_buf[0..enc.len], &removals, .{});
+            }
+            errdefer std.debug.print("told by {s}\n", .{shape[from..to]});
+            try testing.expectEqual(@as(u64, 0), removals.count());
+        }
+        // The whole of it, sent back, loses every character only its owner knows, and no other.
+        const whole = try gpa.dupe(u8, value);
+        defer gpa.free(whole);
+        var removals: redact.Removals = .{};
+        try escaped.redactAll(gpa, set, whole, &removals, .{});
+        for (whole, value, shape) |got, was, kind| try testing.expectEqual(if (kind == '?') '*' else was, got);
+    }
+}
+
+test "a program never reads a key out of a host that gives back what it is sent" {
+    const gpa = testing.allocator;
+    const prefix = "sk-ant-" ++ "api03-";
+    var value: [48]u8 = undefined;
+    @memcpy(value[0..prefix.len], prefix);
+    var prng = std.Random.DefaultPrng.init(7);
+    for (value[prefix.len..]) |*b| b.* = key_chars[prng.random().uintLessThan(usize, key_chars.len)];
+    const text = try attachedAs(gpa, "api.anthropic.com", &value);
+    defer gpa.free(text);
+    const h = try Harness.create(text, null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    var hb: [8192]u8 = undefined;
+    var pb: [8192]u8 = undefined;
+    // What it knows of the key, one character more with each request: it sends the last 11 with
+    // each character that may follow, and looks which came back masked.
+    var known: [value.len]u8 = @splat('?');
+    @memcpy(known[0..prefix.len], prefix);
+    var k: usize = prefix.len;
+    next: while (k < value.len) : (k += 1) {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        for (key_chars) |ch| try body.print(gpa, "{s}{c}\n", .{ known[k - 11 .. k], ch });
+        const request = try std.fmt.allocPrint(gpa, "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: ravine-secret-0000000000000001\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.items.len, body.items });
+        defer gpa.free(request);
+        try t.program.write(request);
+        const at_host = try t.host.message(&hb);
+        const said = at_host[std.mem.find(u8, at_host, "\r\n\r\n").? + 4 ..];
+        const reply = try std.fmt.allocPrint(gpa, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ said.len, said });
+        defer gpa.free(reply);
+        try t.host.write(reply);
+        const back = try t.program.message(&pb);
+        // The pipe the record is read from is emptied: the relay waits on a full one.
+        _ = try h.lines();
+        var lines = std.mem.splitScalar(u8, back[std.mem.find(u8, back, "\r\n\r\n").? + 4 ..], '\n');
+        var i: usize = 0;
+        while (lines.next()) |line| : (i += 1) {
+            if (!std.mem.eql(u8, line, "************")) continue;
+            known[k] = key_chars[i];
+            continue :next;
+        }
+        break;
+    }
+    try testing.expectEqual(prefix.len, k);
+}
+
+test "a reply that says how a key starts, or holds another token of its kind, passes as it came" {
+    const header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUi";
+    const cases = [_]struct { value: []const u8, reply: []const u8 }{
+        .{
+            .value = "sk-ant-" ++ "api03-0a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T",
+            .reply = "An API key starts with sk-ant-" ++ "api03-, keep it out of git.",
+        },
+        .{
+            .value = header ++ "OiJzZXJ2aWNlX3JvbGUifQ.0a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9TaBc",
+            .reply = "{\"access_token\":\"" ++ header ++ "OiJhdXRoZW50aWNhdGVkIn0.Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2H1g0ZyX\"}",
+        },
+    };
+    for (cases) |case| {
+        const text = try testing.allocator.dupe(u8, case.reply);
+        defer testing.allocator.free(text);
+        try testing.expectEqual(@as(u64, 0), try searchedFor(testing.allocator, case.value, text));
+        try testing.expectEqualStrings(case.reply, text);
     }
 }
 

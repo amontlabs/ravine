@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const http1 = @import("http1.zig");
+const keys = @import("keys.zig");
 
 pub const Place = union(enum) {
     /// A named header: the placeholder is swapped wherever it stands in the header's value.
@@ -195,8 +196,9 @@ const Scratch = struct {
     }
 };
 
-/// How much of a secret's value the computer already holds: the prefix the configuration names
-/// (`known_prefix`), and at least what its placeholder, shaped like the value, shares with it.
+/// How much of the start of a secret's value the computer already knows: what is public of a key of
+/// its kind (`keys.publicStart`), the prefix the configuration names (`known_prefix`), or what its
+/// placeholder, when it is shaped like the value, shares with it, whichever is most.
 /// A search for runs of the value leaves it out: a host that sends back what it is sent would
 /// otherwise answer, 12 bytes at a time, whether a guess that starts with it is in the value.
 ///
@@ -206,18 +208,15 @@ pub fn knownPrefix(secret: Secret, configured: usize) usize {
     var shared: usize = 0;
     const n = @min(secret.placeholder.len, secret.value.len);
     while (shared < n and secret.placeholder[shared] == secret.value[shared]) shared += 1;
-    return @min(@max(configured, shared), secret.value.len -| run_len);
+    return @min(@max(configured, shared, keys.publicStart(secret.value)), secret.value.len -| keys.run_len);
 }
 
-/// How many bytes in a row of a value a search for runs of it replaces (`match.Options.window`).
-const run_len = 12;
-
-test "a placeholder shaped like its value gives away its public prefix, and no more" {
+test "a placeholder shaped like its value gives away its public prefix, and one that is not leaves what its kind makes public" {
     const s: Secret = .{ .name = "a", .computer = "c1", .placeholder = "sk-ant-" ++ "api03-PLACEHOLDERxxxxxxxxxxxxxxxxxxxxxxxx", .value = "sk-ant-" ++ "api03-R3alV4lueR3alV4lueR3alV4lueR3alV4l", .hosts = &.{}, .places = &.{} };
     try std.testing.expectEqual(@as(usize, 13), knownPrefix(s, 0));
     try std.testing.expectEqual(@as(usize, 20), knownPrefix(s, 20));
     const opaque_ph: Secret = .{ .name = "b", .computer = "c1", .placeholder = "ravine-secret-7", .value = "ghp" ++ "_0a1B2c3D4e5F6g7H8i9J0k", .hosts = &.{}, .places = &.{} };
-    try std.testing.expectEqual(@as(usize, 0), knownPrefix(opaque_ph, 0));
+    try std.testing.expectEqual(@as(usize, 4), knownPrefix(opaque_ph, 0));
 }
 
 fn isUnreserved(c: u8) bool {

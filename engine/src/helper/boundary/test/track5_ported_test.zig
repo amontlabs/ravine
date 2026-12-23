@@ -289,11 +289,9 @@ test "secret-values (runs): a host that echoes answers, 12 bytes at a time, whet
     var prng = std.Random.DefaultPrng.init(7);
     for (value[prefix.len..]) |*b| b.* = alphabet[prng.random().uintLessThan(usize, alphabet.len)];
     const mask: [value.len]u8 = @splat('*');
-    // The set the patched boundary builds for the host by default: `known_prefix` is 0, and the
-    // placeholder, shaped like the value, shares its public prefix with it.
-    var placeholder: [value.len]u8 = @splat('x');
-    @memcpy(placeholder[0..prefix.len], prefix);
-    const from = swap.knownPrefix(.{ .name = "a", .computer = "c1", .placeholder = &placeholder, .value = &value, .hosts = &.{}, .places = &.{} }, 0);
+    // The set the boundary builds for the host: `known_prefix` is 0, and the placeholder is the one
+    // Ravine makes, which shares nothing with the value.
+    const from = swap.knownPrefix(.{ .name = "a", .computer = "c1", .placeholder = "ravine-secret-0000000000000001", .value = &value, .hosts = &.{}, .places = &.{} }, 0);
     var set = try match.Set.init(gpa, &.{.{ .value = value[from..], .mask = mask[from..] }}, .{ .mode = .runs });
     defer set.deinit(gpa);
 
