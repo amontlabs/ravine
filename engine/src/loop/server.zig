@@ -217,6 +217,9 @@ pub const Engine = struct {
     next_clock_ns: u64,
     /// The machine's awake time as the loop last read it: when a connection last moved bytes.
     now_ns: u64 = 0,
+    /// The awake time up to which the loop listened to its peers, or left what it did instead out of
+    /// their time (`leaveOutTurn`).
+    listened_ns: u64 = 0,
     /// While set, the listening socket is not waited on, until this awake time: a connection
     /// that could not be taken stays waiting, and would wake the loop again at once.
     accept_paused_until: ?u64 = null,
@@ -479,6 +482,26 @@ pub const Engine = struct {
         return self.now_ns;
     }
 
+    /// A turn of the loop shorter than this is no time a peer could have used.
+    const long_turn_ns = 100 * std.time.ns_per_ms;
+
+    /// Takes the time the loop spent at something else since it last listened out of what its peers
+    /// and the sources are given: what they sent meanwhile waits in their sockets, where nobody
+    /// looked, and one whose socket was full could send no more. One that is slow, or silent, is so
+    /// while the loop listens. Keeps what it read of the clock as `awake` does.
+    fn leaveOutTurn(self: *Engine) sys.ClockError!void {
+        const now = try self.awake();
+        const spent = now -| self.listened_ns;
+        self.listened_ns = now;
+        if (spent < long_turn_ns) return;
+        for (&self.conns) |*c| {
+            if (c.frame_started_ns) |*t| t.* +|= spent;
+            c.last_active_ns +|= spent;
+        }
+        self.records.leaveOut(spent);
+        for (self.rt.recording.counts.values()) |c| c.counts.leaveOut(spent);
+    }
+
     /// Runs until `requestStop`, or until a write or the wait fails. Every socket is
     /// non-blocking: the loop waits only in `poll`, so no peer can hold up the others, the clock
     /// or the drivers.
@@ -487,14 +510,17 @@ pub const Engine = struct {
         // knows which computers the engine holds.
         self.tellSinkLive();
         for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
-        self.next_clock_ns = (try self.awake()) + ms(self.opts.clock_interval_ms);
+        self.listened_ns = try self.awake();
+        self.next_clock_ns = self.listened_ns + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2 + record_server.conns_max + 1]socket.PollFd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
             self.stats.add(.turns, 1);
             const more = try self.fromDrivers();
+            try self.leaveOutTurn();
             try self.tickClock();
-            const now = try self.awake();
+            try self.leaveOutTurn();
+            const now = self.now_ns;
             self.expireConns(now);
             self.records.expire(now);
             if (self.accept_paused_until) |until| {
@@ -532,7 +558,7 @@ pub const Engine = struct {
             };
             // The wait may have lasted up to a minute. Bytes sent from here on, and those for
             // what the drivers hand in at the next turn's start, are stamped with the time after it.
-            _ = try self.awake();
+            self.listened_ns = try self.awake();
             if (fds[0].revents != 0) self.wake.drain();
             if (fds[1].revents & socket.poll_in != 0) try self.acceptAll();
             self.records.onPoll(fds[callers_end..n], self.now_ns);

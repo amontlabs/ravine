@@ -610,6 +610,13 @@ pub fn Counts(comptime Log: type) type {
             };
         }
 
+        /// Nobody listened to the sources for the last `ns`: that time is no quiet of theirs.
+        pub fn leaveOut(self: *Self, ns: u64) void {
+            for (&self.slots) |*s| if (s.open) |*o| {
+                o.quiet_since_ns +|= ns;
+            };
+        }
+
         fn slotOfCount(self: *Self, count: u64) ?*Slot {
             for (&self.slots) |*s| if (s.open) |o| if (o.count == count) return s;
             return null;
