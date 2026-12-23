@@ -228,6 +228,9 @@ const Stale = struct {
     epoch: u64 = 0,
     /// Secrets the lease must no longer hold; 0 is a free place.
     secrets: [lease_mod.secrets_max]u64 = @splat(0),
+    /// What the lease lacks is being asked: until it is carried out the computer's network is kept
+    /// ended, as that of any stale computer, and the computer is not stopped.
+    waits: bool = false,
     /// When the monitor asked the computer's helper to stop; null before it asked.
     stop_asked_ns: ?u64 = null,
 
@@ -900,7 +903,7 @@ pub const HelperDriver = struct {
     /// seen gone. So is one being restored whose swap has not begun: a restore that ends before it
     /// leaves the computer running under the helper it has.
     /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
-    /// marked stale, which stops it. A mark of a computer the engine no longer holds is let go.
+    /// marked stale, which stops it, or ends its network while what the lease lacks is asked. A mark of a computer the engine no longer holds is let go.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
         const self = of(ctx);
         self.view = view;
@@ -922,7 +925,8 @@ pub const HelperDriver = struct {
     /// Marks computer `row` stale when its lease is behind the engine's state: below the last
     /// narrowing asked of it, or attaching a secret neither attached to it nor being attached.
     /// Its helper may hold what the lease holds: a narrowing asked while no engine ran, or whose
-    /// effect had not reached the lease, may never have reached it either.
+    /// effect had not reached the lease, may never have reached it either. One still under way is
+    /// issued again once the engine runs, and asked until it holds: the computer waits for it.
     fn staleOnAdoption(self: *HelperDriver, st: *const core.State, row: *const api.ComputerRow) void {
         const id: u64 = @backingInt(row.id);
         var dir_buf: sys.PathBuf = undefined;
@@ -940,10 +944,10 @@ pub const HelperDriver = struct {
         // compatible updates keep speaking its format and the computer stays up without stopping.
         self.setWatchedLeaseVersion(id, l.lease_version);
         for (st.computer_marks.constSlice()) |*m| if (m.id == row.id and l.policy.epoch < m.last_narrowing) {
-            self.markStale(.{ .computer = id, .epoch = m.last_narrowing });
+            self.markBehind(.{ .computer = id, .epoch = m.last_narrowing }, narrowingAsked(st, row.id, m.last_narrowing));
         };
         for (l.secrets[0..l.secret_count]) |secret| {
-            if (!attachedOrAttaching(st, row.id, @fromBackingInt(secret))) self.markStale(.{ .computer = id, .secret = secret });
+            if (!attachedOrAttaching(st, row.id, @fromBackingInt(secret))) self.markBehind(.{ .computer = id, .secret = secret }, leaving(st, row.id, @fromBackingInt(secret)));
         }
     }
 
@@ -991,14 +995,21 @@ pub const HelperDriver = struct {
     /// its gvproxy now. With no place left to note it, which one place per computer the engine
     /// holds never lets happen, its helper is killed at once.
     fn markStale(self: *HelperDriver, n: Narrowing) void {
+        self.markBehind(n, false);
+    }
+
+    /// As `markStale`. With `asked`, the narrowing is about to be issued again: the computer waits for it
+    /// (`Stale.waits`), unless its mark holds another that is not.
+    fn markBehind(self: *HelperDriver, n: Narrowing, asked: bool) void {
         const noted = noted: {
             self.stale_mutex.lock();
             defer self.stale_mutex.unlock();
             const st = self.staleOf(n.computer) orelse for (&self.stale) |*free| {
                 if (free.used) continue;
-                free.* = .{ .used = true, .computer = n.computer };
+                free.* = .{ .used = true, .computer = n.computer, .waits = asked };
                 break free;
             } else break :noted false;
+            if (!asked) st.waits = false;
             st.epoch = @max(st.epoch, n.epoch);
             const secret = n.secret orelse break :noted true;
             if (std.mem.indexOfScalar(u64, &st.secrets, secret) != null) break :noted true;
@@ -3969,7 +3980,7 @@ pub const HelperDriver = struct {
         {
             self.stale_mutex.lock();
             defer self.stale_mutex.unlock();
-            for (&self.stale) |*st| if (st.used) {
+            for (&self.stale) |*st| if (st.used and !st.waits) {
                 ids[n] = st.computer;
                 n += 1;
             };
@@ -4312,6 +4323,27 @@ fn leaseMode(mode: api.NetworkMode) lease_mod.Mode {
 fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, secret: core.ids.SecretId) bool {
     for (st.attachments.constSlice()) |*a| if (a.computer == computer and a.secret == secret) return true;
     for (st.operations.constSlice()) |*op| if (attachTo(op, computer)) |change| if (change.secret == secret) return true;
+    return false;
+}
+
+/// Whether narrowing `epoch` of `computer`'s policy is under way: it is asked until it holds.
+fn narrowingAsked(st: *const core.State, computer: core.ids.ComputerId, epoch: u64) bool {
+    for (st.operations.constSlice()) |*op| {
+        const p = op.work.policyInfo() orelse continue;
+        if (p.narrowing and !p.is_secret and p.computer == computer and p.epoch == epoch) return true;
+    }
+    return false;
+}
+
+/// Whether `secret` is being detached from `computer`, or deleted there, which is asked until it holds.
+fn leaving(st: *const core.State, computer: core.ids.ComputerId, secret: core.ids.SecretId) bool {
+    for (st.operations.constSlice()) |*op| switch (op.work) {
+        .detach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
+        .delete_secret => |*w| if (w.secret == secret and std.mem.indexOfScalar(core.ids.ComputerId, w.holders.constSlice(), computer) != null) return true,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
+        .grant_service, .revoke_service => {},
+    };
     return false;
 }
 

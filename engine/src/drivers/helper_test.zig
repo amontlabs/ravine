@@ -5780,3 +5780,68 @@ test "a restore of a computer that ran is not gone on with by a later engine, wh
         }.gone);
     };
 }
+
+test "a computer whose network you closed as the engine ended has it cut by the next engine, and runs on, closed" {
+    const Case = enum { closed, detached, deleted, reaches_neither };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .lifeline_retry_ms = 10 });
+        defer b.deinit();
+        try b.setUp(1, "main", .open);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.sink.setLive(&.{cid(1)});
+        const change: api.Attach = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") };
+        try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = change, .epoch = 1 } }));
+        // What you asked is in the engine's log, and it ended before the lease held it.
+        const row = b.computerRow(0);
+        row.state = .running;
+        row.helper_gen = 1;
+        try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+        switch (case) {
+            .closed, .reaches_neither => {
+                try b.world.attach(9, 1);
+                row.network_mode = .closed;
+                row.policy_epoch = 5;
+                b.world.state.computer_marks.items[0].last_narrowing = 5;
+                try b.world.operation(70, .{ .set_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 5, .narrowing = true } });
+            },
+            .detached => try b.world.operation(70, .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 5, .narrowing = true } }),
+            .deleted => {
+                var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+                try holders.append(cid(1));
+                try b.world.operation(70, .{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } });
+            },
+        }
+        b.driver.driver().setView(b.world.view());
+        // Each network stack the helper starts is ended, and the helper is not.
+        var waited_us: u64 = 0;
+        while (f.linesEnded(2, 0) < 2 and f.isUp() and waited_us < 5_000_000) : (waited_us += 500) sleepUs(500);
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+        try testing.expect(f.linesEnded(2, 0) >= 2);
+        // The engine hands out what was under way.
+        const op = b.world.state.operations.items[0].effectRow();
+        if (case == .reaches_neither) {
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try lockFolder(&b, 1, true);
+            defer lockFolder(&b, 1, false) catch |err| std.debug.panic("{t}", .{err});
+            try testing.expectEqual(failed, try b.runRow(&op));
+            try testing.expect(stoppedWithin(&f, 5_000));
+            continue;
+        }
+        try testing.expectEqual(ok, try b.runRow(&op));
+        try testing.expect(!b.driver.leaseStale(1));
+        const l = try b.leaseOf(1);
+        try testing.expect(if (case == .closed) l.policy.mode == .closed and l.policy.epoch == 5 else !l.attaches(9));
+        // The next network stack stays.
+        const ended = f.linesEnded(std.math.maxInt(usize), 0);
+        try testing.expect(f.linesGiven(ended + 1, 5_000) > ended);
+        try testing.expectEqual(ended, f.linesEnded(ended + 1, 60));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    }
+}
