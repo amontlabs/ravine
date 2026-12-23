@@ -1,9 +1,10 @@
 //! Every allocation that can fail, failed (`tigerstyle-by-place`: the loop, the recorder and the
 //! client allocate under a cap, and never swallow a failure). Each entry point that allocates
-//! is run once for every allocation it makes, that allocation failing: it must return
-//! `OutOfMemory`, free everything it took, close every descriptor it opened and stop on no
-//! assertion. One that carries on after an allocation failed, without saying so, is caught too
-//! (`SwallowedOutOfMemoryError`).
+//! is run twice for every allocation it makes, that allocation failing alone, then with every one
+//! after it: it must return `OutOfMemory`, free everything it took, close every descriptor it
+//! opened and stop on no assertion. One that carries on after an allocation failed, without
+//! saying so, is caught too (`SwallowedOutOfMemoryError`); the runtime may, which writes a line of
+//! the record it had no memory for before the next input, and then its record must be whole.
 //!
 //! The entry points run so: the vault's redaction; JSON of a whole state, plain and through a
 //! filter; receipts read, rendered and bundled, from lines whose text must be escaped; a scope of the record opened with lines past its
@@ -48,6 +49,81 @@ const SimSys = io.sim_sys.SimSys;
 const Vault = loop.secret_vault.Vault;
 const testing = std.testing;
 
+/// An allocator whose request `fail_at` for a new block fails: that one alone, or with `on` it and
+/// every one after it. Alone, code that takes a failed allocation for "nothing there" succeeds,
+/// and shows; with the rest failing too, the next allocation hides it. A block that cannot grow in
+/// place is moved to a new one, so what grows is never made to fail.
+const Failing = struct {
+    child: std.mem.Allocator,
+    on: bool,
+    count: usize = 0,
+    fail_at: usize = never,
+    failed: bool = false,
+    live: usize = 0,
+
+    const never = std.math.maxInt(usize);
+
+    fn allocator(f: *Failing) std.mem.Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn of(ctx: *anyopaque) *Failing {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const f = of(ctx);
+        const i = f.count;
+        f.count += 1;
+        if (i == f.fail_at or (f.on and f.fail_at != never and i > f.fail_at)) {
+            f.failed = true;
+            return null;
+        }
+        const r = f.child.rawAlloc(len, alignment, ra) orelse return null;
+        f.live += 1;
+        return r;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        return of(ctx).child.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return of(ctx).child.rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const f = of(ctx);
+        f.child.rawFree(memory, alignment, ra);
+        f.live -= 1;
+    }
+};
+
+/// Runs `step(gpa, extra...)` once for every allocation it makes, that one failing with every one
+/// after it, then alone.
+fn failEach(comptime step: anytype, extra: anytype) !void {
+    try testing.checkAllAllocationFailures(testing.allocator, step, extra);
+    try failAlone(.stops, step, extra);
+}
+
+/// Runs `step` once for every allocation it makes, that one failing alone. A step that `stops` must
+/// return `OutOfMemory`; one that `recovers` may go on, and then checks itself that nothing is lost.
+fn failAlone(what: enum { stops, recovers }, comptime step: anytype, extra: anytype) !void {
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var failing: Failing = .{ .child = testing.allocator, .on = false, .fail_at = at };
+        const result = @call(.auto, step, .{failing.allocator()} ++ extra);
+        if (failing.live != 0) return error.MemoryLeakDetected;
+        if (!failing.failed) return result;
+        if (result) |_| {
+            if (what == .stops) return error.SwallowedOutOfMemoryError;
+        } else |err| if (err != error.OutOfMemory) {
+            std.debug.print("allocation {d} failed alone: {t}\n", .{ at, err });
+            return err;
+        }
+    }
+}
+
 /// The machine of one run: allocated by the test's own allocator, never the one that fails, so
 /// that only the code under test meets the failure.
 fn machine() SimSys {
@@ -77,7 +153,7 @@ fn vaultRedact(gpa: std.mem.Allocator) !void {
 }
 
 test "the vault's redaction, every allocation failed" {
-    try testing.checkAllAllocationFailures(testing.allocator, vaultRedact, .{});
+    try failEach(vaultRedact, .{});
 }
 
 fn jsonOfState(gpa: std.mem.Allocator, state: *const core.State) !void {
@@ -117,8 +193,8 @@ test "JSON of a whole state, plain and through a filter that allocates, every al
     const state = try testing.allocator.create(core.State);
     defer testing.allocator.destroy(state);
     core.invariants.fixture(state);
-    try testing.checkAllAllocationFailures(testing.allocator, jsonOfState, .{state});
-    try testing.checkAllAllocationFailures(testing.allocator, jsonFiltered, .{state});
+    try failEach(jsonOfState, .{state});
+    try failEach(jsonFiltered, .{state});
 }
 
 const record_text =
@@ -148,7 +224,7 @@ fn receiptsEveryFormat(gpa: std.mem.Allocator) !void {
 }
 
 test "receipts read, rendered and bundled, every allocation failed" {
-    try testing.checkAllAllocationFailures(testing.allocator, receiptsEveryFormat, .{});
+    try failEach(receiptsEveryFormat, .{});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -230,7 +306,7 @@ fn scopeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
 }
 
 test "a scope opened with lines past its head, written, committed, queried and verified, every allocation failed" {
-    try testing.checkAllAllocationFailures(testing.allocator, scopeLife, .{});
+    try failEach(scopeLife, .{});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -301,7 +377,7 @@ fn startWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
 }
 
 test "a store replayed and a record caught up and written, every allocation failed" {
-    try testing.checkAllAllocationFailures(testing.allocator, startEngineData, .{});
+    try failEach(startEngineData, .{});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -407,6 +483,7 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     try rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init("https://login.example.com/?code=" ++ value) } } }, &c.sink);
     try testing.expectEqual(@as(u64, 1), rt.stats.dropped);
     try testing.expectEqual(@as(usize, 0), rt.state().links.len);
+    try testing.expectEqual(@as(usize, 1), rt.vault.count());
     try rt.tick(try ops.awakeNs(), &c.sink);
     // Made after the start that follows a clean stop: its event carries its label, which its
     // line is made from.
@@ -425,10 +502,19 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     } else null;
     try testing.expectEqualStrings("first", reached.?.label.?.slice());
     try testing.expect(reached.?.taken);
+    // What a want of memory kept from the record is written before the next input.
+    try c.register();
+    try testing.expect(!rt.record_behind);
+    try testing.expectEqual(rt.state().ring.last, rt.recording.engine_scope.last_engine_event);
+    try testing.expectEqual(recorder.Outcome.intact, (try rt.recording.engine_scope.verify()).outcome);
+    try testing.expectEqual(recorder.Outcome.intact, (try rt.recording.existingScope(@backingInt(main)).?.verify()).outcome);
 }
 
 test "the runtime: a start, every input that allocates, a stop and a start again, every allocation failed" {
     try testing.checkAllAllocationFailures(testing.allocator, runtimeLife, .{});
+    // An input that is durable and lacks the memory for its lines is answered, and the next writes
+    // them (`Runtime.catchUpRecord`).
+    try failAlone(.recovers, runtimeLife, .{});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -457,7 +543,7 @@ fn clientWithNoEngine(gpa: std.mem.Allocator) !void {
 }
 
 test "a client that finds no engine, every allocation failed" {
-    try testing.checkAllAllocationFailures(testing.allocator, clientWithNoEngine, .{});
+    try failEach(clientWithNoEngine, .{});
 }
 
 /// The status of a call, as the allocation that failed in it shows: `out_of_memory`, or a failure
@@ -487,7 +573,7 @@ fn cInterfaceWithNoEngine(gpa: std.mem.Allocator) !void {
 }
 
 test "the C interface's open with no engine, every allocation failed" {
-    try testing.checkAllAllocationFailures(testing.allocator, cInterfaceWithNoEngine, .{});
+    try failEach(cInterfaceWithNoEngine, .{});
 }
 
 /// A call, a read of the whole state and a read, each answered as it should be.
@@ -554,26 +640,26 @@ test "a client against a live engine, every allocation failed, then carrying on"
         break :blk id;
     };
     const modes = [_]api.NetworkMode{ .open, .closed, .limited };
-    var k: usize = 0;
-    while (true) : (k += 1) {
-        var failing: std.testing.FailingAllocator = .init(gpa, .{});
+    for ([_]bool{ false, true }) |on| for (0..5000) |k| {
+        errdefer std.debug.print("allocation {d} failed, and those after it: {}\n", .{ k, on });
+        var failing: Failing = .{ .child = gpa, .on = on };
         const c = try client_mod.Client.open(failing.allocator(), tmp.path(), .{ .retry_delay_ms = 10, .io_timeout_ms = 5000 });
         defer c.close();
         // Allocation `k` from here on fails, whichever of the three it is in.
-        failing.fail_index = failing.alloc_index + k;
+        failing.fail_at = failing.count + k;
         try support.waitIdle(tmp.path());
-        clientSteps(c, failing.allocator(), computer, modes[k % modes.len]) catch |err| switch (err) {
-            error.OutOfMemory => {},
-            else => return err,
-        };
-        const failed = failing.has_induced_failure;
-        failing.fail_index = std.math.maxInt(usize);
+        const result = clientSteps(c, failing.allocator(), computer, modes[k % modes.len]);
+        const failed = failing.failed;
+        failing.fail_at = Failing.never;
+        if (result) |_| {
+            if (failed) return error.SwallowedOutOfMemoryError;
+        } else |err| if (err != error.OutOfMemory) return err;
         // The same client carries on: a call that took a number is never sent again as another
         // call, and a read cut short leaves nothing for the next one to read.
         try support.waitIdle(tmp.path());
         try clientSteps(c, failing.allocator(), computer, modes[(k + 1) % modes.len]);
         if (!failed) break;
-    }
+    } else return error.TestUnexpectedResult;
     running = false;
     try r.stop(gpa);
 }
@@ -674,16 +760,15 @@ test "the command against a live engine, every allocation failed, then carrying 
         defer full.deinit(gpa);
         try full.appendSlice(gpa, &.{ "--data", d });
         try full.appendSlice(gpa, case.args);
-        var k: usize = 0;
-        while (true) : (k += 1) {
-            errdefer std.debug.print("ravine {s} {s}, allocation {d} failed\n", .{ case.args[0], case.args[1], k });
-            var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = k });
+        for ([_]bool{ false, true }) |on| for (0..5000) |k| {
+            errdefer std.debug.print("ravine {s} {s}, allocation {d} failed, and those after it: {}\n", .{ case.args[0], case.args[1], k, on });
+            var failing: Failing = .{ .child = gpa, .on = on, .fail_at = k };
             var out: std.Io.Writer.Allocating = .init(gpa);
             defer out.deinit();
             const before = try lastEvent(reads);
             const got = runCommand(failing.allocator(), full.items, &out);
             const moved = try lastEvent(reads) - before;
-            if (!failing.has_induced_failure) {
+            if (!failing.failed) {
                 // Every allocation the command makes was failed in turn: this run failed none.
                 try testing.expectEqual(@as(?command.failure.Failure, null), try got);
                 if (case.json) |v| try expectWholeLines(out.written(), v);
@@ -712,7 +797,7 @@ test "the command against a live engine, every allocation failed, then carrying 
             try testing.expectEqual(@as(?command.failure.Failure, null), try runCommand(gpa, full.items, &again));
             if (case.json) |v| try expectWholeLines(again.written(), v);
             if (!case.mutates) try testing.expectEqual(before_again, try lastEvent(reads));
-        }
+        } else return error.TestUnexpectedResult;
     }
     // And the engine answers as before.
     var status: std.Io.Writer.Allocating = .init(gpa);
@@ -733,7 +818,18 @@ fn swallows(gpa: std.mem.Allocator) !void {
 }
 
 test "planted: an allocation failure carried on from without a word is caught" {
-    try testing.expectError(error.SwallowedOutOfMemoryError, testing.checkAllAllocationFailures(testing.allocator, swallows, .{}));
+    try testing.expectError(error.SwallowedOutOfMemoryError, failEach(swallows, .{}));
+}
+
+/// Takes a failed allocation for nothing to read, then allocates again.
+fn takesForNothing(gpa: std.mem.Allocator) !void {
+    if (gpa.alloc(u8, 16)) |buf| gpa.free(buf) else |_| {}
+    gpa.free(try gpa.alloc(u8, 16));
+}
+
+test "planted: an allocation failure hidden by the next one is caught" {
+    try testing.checkAllAllocationFailures(testing.allocator, takesForNothing, .{});
+    try testing.expectError(error.SwallowedOutOfMemoryError, failEach(takesForNothing, .{}));
 }
 
 fn opensThenFails(gpa: std.mem.Allocator) !void {
@@ -751,5 +847,5 @@ fn opensThenFails(gpa: std.mem.Allocator) !void {
 }
 
 test "planted: a descriptor left open when an allocation fails is caught" {
-    try testing.expectError(error.DescriptorLeaked, testing.checkAllAllocationFailures(testing.allocator, opensThenFails, .{}));
+    try testing.expectError(error.DescriptorLeaked, failEach(opensThenFails, .{}));
 }
