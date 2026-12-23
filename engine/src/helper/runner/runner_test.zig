@@ -62,6 +62,8 @@ const FakeState = struct {
     write_on_resume: ?u64 = null,
     /// Called once the machine is paused, before the waited pause is answered.
     on_pause: ?*const fn (slot: usize) void = null,
+    /// Called as the machine is about to go on, before any of its vCPUs runs.
+    on_resume: ?*const fn (slot: usize) void = null,
     /// What a waited resume answers, once it wrote what `write_on_resume` asks; null: it is done.
     resume_says: ?[:0]const u8 = null,
     resume_write: ?anyerror!void = null,
@@ -111,6 +113,7 @@ const FakeState = struct {
         s.pauses.store(0, .release);
         s.resumes.store(0, .release);
         s.on_pause = null;
+        s.on_resume = null;
         s.write_on_resume = null;
         s.resume_says = null;
         s.resume_write = null;
@@ -405,6 +408,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
         fn resume_wait(_: krun.KrunVmmHandle, _: u32, err: *krun.KrunError) callconv(.c) krun.KrunResult {
             const s = st();
             _ = s.resumes.fetchAdd(1, .acq_rel);
+            if (s.on_resume) |call| call(slot);
             if (s.write_on_resume) |block| {
                 const bytes: [storage.ext4.block_size]u8 = @splat('R');
                 s.resume_write = s.guestWrite(block * storage.ext4.block_size, &bytes);
@@ -3404,6 +3408,108 @@ fn caseB20fPauseOnFault(slot: usize) !void {
     try run.stop();
 }
 
+/// What the network of a computer was as its machine went on, by the slot of its stand-in.
+const AtResume = struct {
+    var runner: [max_fake_slots]?*managed.Runner = @splat(null);
+    var is_off: [max_fake_slots]bool = @splat(false);
+    var is_told: [max_fake_slots]bool = @splat(false);
+
+    fn look(slot: usize) void {
+        // Whoever has the machine go on holds the runner's lock.
+        const r = runner[slot] orelse return;
+        is_off[slot] = isOff(r);
+        is_told[slot] = fakeOf(slot).shutdown_asked.load(.acquire);
+    }
+
+    fn isOff(r: *managed.Runner) bool {
+        const shared = r.net.shared orelse return false;
+        return shared.policies.current.cfg.mode == boundaryMode(.closed) and !r.net.gvproxyRunning();
+    }
+};
+
+/// A stop of a paused computer has it go on with its network off, so that it hears that it is to
+/// shut down and writes its files out, whether you paused it or a full disk did.
+fn caseStopOfPausedComputer(slot: usize) !void {
+    const fake = fakeOf(slot);
+    for ([_]enum { asked, fault }{ .asked, .fault }) |why| {
+        var w = try World.make(1, .{ .epoch = 1, .mode = .open });
+        defer w.remove();
+        var run: Running = undefined;
+        try run.startGvproxyIn(slot, &w, 1);
+        defer run.end();
+        switch (why) {
+            .asked => try expectOk(try ask(run.r, .pause)),
+            .fault => copyFailed(run.r),
+        }
+        try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
+        AtResume.runner[slot] = run.r;
+        AtResume.is_off[slot] = false;
+        fake.on_resume = AtResume.look;
+        // The machine does not take the first ask: the network stays off all the same, tick after tick.
+        fake.shutdown_fails = true;
+        try expectErr(.failed, try ask(run.r, .stop));
+        try testing.expectEqual(@as(u32, 1), fake.resumes.load(.acquire));
+        try testing.expect(AtResume.is_off[slot]);
+        try testing.expect(!AtResume.is_told[slot]);
+        try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
+        sys.sleepMs(100);
+        {
+            run.r.mutex.lock();
+            defer run.r.mutex.unlock();
+            try testing.expect(AtResume.isOff(run.r));
+        }
+        // Nothing asked of it now opens it again.
+        _ = try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .open } });
+        sys.sleepMs(50);
+        {
+            run.r.mutex.lock();
+            defer run.r.mutex.unlock();
+            try testing.expect(AtResume.isOff(run.r));
+        }
+        fake.shutdown_fails = false;
+        try run.stop();
+        try testing.expectEqual(@as(u32, 1), fake.resumes.load(.acquire));
+    }
+}
+
+/// A computer that runs keeps its network until it is off: its programs may still have to say
+/// something as they end.
+fn caseStopOfRunningComputer(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .open });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    fake.shutdown_fails = true;
+    try expectErr(.failed, try ask(run.r, .stop));
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(boundaryMode(.open), shared.policies.current.cfg.mode);
+    try testing.expectEqual(@as(u32, 0), fake.resumes.load(.acquire));
+    fake.shutdown_fails = false;
+    try run.stop();
+}
+
+/// The record of a computer whose power was cut says so at its next start, once.
+fn casePowerCutIsRecorded(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    try sys.writeFileAtomic(w.dir(), storage.chain.power_cut, "");
+    for ([_]bool{ true, false }, 1..) |was_cut, generation| {
+        try w.setLease(generation, .{ .epoch = 1, .mode = .closed });
+        var run: Running = undefined;
+        try run.startIn(slot, &w, generation);
+        defer run.end();
+        const link = run.r.link orelse return error.TestUnexpectedResult;
+        const tap = link.snapshot(.disk_tap);
+        const said = std.mem.count(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"power_cut\"");
+        try testing.expectEqual(@as(usize, @intFromBool(was_cut)), said);
+        var pb: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.power_cut })));
+        try run.stop();
+    }
+}
+
 fn caseResumeAfterFault(slot: usize) !void {
     const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
@@ -3979,6 +4085,9 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseFactLineAfterFaultGap,
         caseDiskNobodyCanReadIsOneGap,
         caseJournalMovedBetweenStarts,
+        caseStopOfPausedComputer,
+        caseStopOfRunningComputer,
+        casePowerCutIsRecorded,
         caseResumeAfterFault,
         caseStatusSaysWhy,
         caseResumeRefusedAfterFault,

@@ -832,10 +832,27 @@ const port_agent_cases_py =
     \\t.join(5)
     \\assert not t.is_alive(), "the bridge is held for as long as the program likes"
     \\print("stuck-program-let-go")
+    \\
+    \\# Neither side ended, and neither says anything for much longer than a bridge that lost one may stay quiet.
+    \\mac, program, t = start(0.3)
+    \\time.sleep(1.5)
+    \\assert t.is_alive(), "a quiet bridge was cut while both its sides were open"
+    \\mac.sendall(b"still here")
+    \\assert read(program, 10) == b"still here", "the Mac's bytes did not come after the quiet"
+    \\program.sendall(b"so am I")
+    \\assert read(mac, 7) == b"so am I", "the program's bytes did not come after the quiet"
+    \\print("quiet-bridge-kept")
+    \\
+    \\# Once one side ended, the other has its time and no more.
+    \\mac.shutdown(socket.SHUT_WR)
+    \\assert read(program) == b"", "the Mac's end was not passed on"
+    \\t.join(5)
+    \\assert not t.is_alive(), "a bridge that lost a side is held for as long as the other likes"
+    \\print("half-open-bridge-let-go")
 ;
 
 test "the port agent passes on what a program says to an upload it does not take, and holds no bridge for one that takes nothing" {
-    try expectCases(guestScript("/usr/local/sbin/ravine-ports"), port_agent_cases_py, &.{ "refused-upload-answered\n", "answer-outlives-upload\n", "both-ways-whole\n", "stuck-program-let-go\n" });
+    try expectCases(guestScript("/usr/local/sbin/ravine-ports"), port_agent_cases_py, &.{ "refused-upload-answered\n", "answer-outlives-upload\n", "both-ways-whole\n", "stuck-program-let-go\n", "quiet-bridge-kept\n", "half-open-bridge-let-go\n" });
 }
 
 test "a fork's own host key is on its disk before the token that says it was made, and both before SSH answers" {

@@ -281,6 +281,8 @@ pub const Runner = struct {
     /// the helper's own succeeds, secrets are applied under the policy applied, never the one
     /// in force, and gvproxy starts again only once the boundary took that policy back.
     boundary_dirty: bool = false,
+    /// The network was ended for a paused computer to shut down: it stays off until the helper ends.
+    network_ended: bool = false,
     /// The policy applied before the widening applied now: what an engine that takes that widening
     /// back asks for, at the widening's own number. Null once anything else is applied.
     before: ?lease.Policy = null,
@@ -545,6 +547,20 @@ pub const Runner = struct {
         r.opinions = try record_mod.Opinions.open(r.dir(), l.process);
     }
 
+    /// Puts in the record that the power was cut before the computer had shut down, when whoever cut it
+    /// left word of it (`storage.chain.power_cut`), and lets go of the word.
+    fn tellPowerCut(r: *Runner) void {
+        const l = r.link orelse return;
+        var buf: sys.PathBuf = undefined;
+        const path = r.pathIn(&buf, storage.chain.power_cut) catch return;
+        _ = sys.stat(path) catch return;
+        l.powerCut();
+        sys.unlink(path) catch |err| switch (err) {
+            // Said again at the next start: a cut told twice, never one not told.
+            error.WriteFailed => {},
+        };
+    }
+
     fn startStorage(r: *Runner) !void {
         r.sio = try storage.io.PosixStorageIo.init(r.dir());
         const sio = if (r.sio) |*p| p else return error.NoStorage;
@@ -556,6 +572,7 @@ pub const Runner = struct {
         r.store = started.store;
         const st = if (r.store) |*x| x else return error.NoStorage;
         if (r.link) |l| l.diskAt(st.newest);
+        r.tellPowerCut();
         var buf: sys.PathBuf = undefined;
         const disk_path = try r.pathIn(&buf, storage.chain.disk_name);
         const info = try sys.stat(disk_path);
@@ -906,6 +923,39 @@ pub const Runner = struct {
         return if (r.stop_asked.load(.acquire)) .stopped else .failed;
     }
 
+    /// Has the guest power off, whether it runs or is paused. False when libkrun could not ask it.
+    ///
+    /// A paused guest hears nothing: its power would be cut in the end, and what it had not written
+    /// to its disk lost. So it goes on first, with its network off for good, so that on its way out
+    /// its programs do nothing outside that you had stopped by pausing it. One whose disk is still
+    /// full pauses again as it writes, and is then left to whoever asked. Under the lock.
+    fn stop(r: *Runner) bool {
+        switch (r.phase) {
+            .paused => {
+                r.endNetwork();
+                switch (r.unpause()) {
+                    .ok => {},
+                    else => r.sayLine("the computer was paused and did not go on to shut down", .{}),
+                }
+            },
+            .waiting, .holding, .booted, .exited => {},
+        }
+        return r.requestStop();
+    }
+
+    /// Ends the computer's network until it is started again: the boundary lets nothing through, and
+    /// gvproxy is ended and stays so.
+    fn endNetwork(r: *Runner) void {
+        r.network_ended = true;
+        const nothing: lease.Policy = .{ .epoch = r.helper.applied.epoch, .mode = .closed };
+        var list: [lease.secrets_max]net_mod.Secret = undefined;
+        r.applyBoundary(&nothing, r.secretList(&list, null, null)) catch |err| switch (err) {
+            // With gvproxy ended, nothing reaches the boundary.
+            error.OutOfMemory, error.Refused, error.TimedOut, error.Failed => {},
+        };
+        r.net.killGvproxy();
+    }
+
     /// Asks the guest to power off. False when libkrun could not ask it.
     pub fn requestStop(r: *Runner) bool {
         r.stop_asked.store(true, .release);
@@ -1122,7 +1172,7 @@ pub const Runner = struct {
     /// stays off, and the next tick tries again.
     fn restartGvproxy(r: *Runner) void {
         r.net.sweep();
-        if (!r.net.gvproxyEnded()) return;
+        if (!r.net.gvproxyEnded() or r.network_ended) return;
         if (r.net.lingering() > 0) return;
         const applied = r.helper.applied;
         // In force at the boundary beyond the policy applied: a narrowing whose apply timed
@@ -1325,7 +1375,7 @@ pub const Runner = struct {
             if (r.stopping.load(.acquire)) return;
             r.mutex.lock();
             defer r.mutex.unlock();
-            _ = r.requestStop();
+            _ = r.stop();
         }
     }
 
@@ -1494,7 +1544,7 @@ pub const Runner = struct {
             .@"resume" => r.unpause(),
             // Taken before the lock, by `command`.
             .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .checkpoint, .fork => refused,
-            .stop => if (r.requestStop()) .ok else failed,
+            .stop => if (r.stop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
         };
@@ -1557,6 +1607,8 @@ pub const Runner = struct {
 
     fn applyPolicy(r: *Runner, a: *const control.ApplyPolicy) control.Reply {
         const p = a.policy() orelse return .{ .err = .{ .code = .bad_command } };
+        // Nothing is narrower than a network that ended, and none is opened again.
+        if (r.network_ended) return if (a.narrowing) .ok else failed;
         // An older narrowing is in the newer policy applied already; an older widening is not,
         // and is never answered as if it were.
         if (p.epoch < r.helper.applied.epoch) return if (a.narrowing) .ok else failed;
@@ -1839,7 +1891,8 @@ pub const Runner = struct {
             .done, .late, .refused => false,
         };
         r.vcpus_held.store(false, .release);
-        r.reached.setPaused(false);
+        // One that goes on only to shut down takes no new connection either.
+        r.reached.setPaused(r.network_ended);
         return if (r.unsure) failed else .ok;
     }
 

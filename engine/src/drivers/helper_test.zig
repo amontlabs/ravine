@@ -1141,6 +1141,8 @@ const Bench = struct {
             .import_workers = 1,
         };
         inline for (@typeInfo(@TypeOf(tune)).@"struct".field_names) |name| @field(config, name) = @field(tune, name);
+        // A helper here that does not stop never will: a test about that time gives its own.
+        if (!@hasField(@TypeOf(tune), "stop_timeout_ms")) config.stop_timeout_ms = config.cmd_timeout_ms;
         self.driver = try HelperDriver.init(testing.allocator, config);
         self.driver.driver().attach(self.sink);
         self.driver.driver().setView(self.world.view());
@@ -1360,6 +1362,15 @@ fn b64Of(comptime blob: []const u8) *const [std.base64.standard.Encoder.calcSize
 fn writeSidecars(b: *Bench, pub_text: []const u8) !void {
     try writeTestFile(b.tmp.path(), "id_ed25519", test_identity, 0o600);
     try writeTestFile(b.tmp.path(), "ssh_host_ed25519_key.pub", pub_text, 0o600);
+}
+
+/// Puts in `dir`, the folder of a computer not set up yet, the disk of one that an earlier Ravine
+/// made: a copy of the base with no token beside it.
+fn olderDisk(b: *Bench, dir: [:0]const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try b.tmp.sub(&buf, "computers"));
+    try sys.mkdirPrivate(dir);
+    try writeTestFile(dir, "disk.raw", "a disk", 0o600);
 }
 
 fn sshFile(buf: *sys.PathBuf, data: []const u8, id: u64, name: []const u8) ![:0]const u8 {
@@ -1966,10 +1977,18 @@ test "setup with auto_prepare_base_image downloads, preps offline, clones disk, 
     defer testing.allocator.free(id_text);
     try testing.expect(std.mem.startsWith(u8, id_text, "-----BEGIN OPENSSH PRIVATE KEY-----\n"));
 
+    // The base's host key is kept beside it, for a computer whose disk has no key of its own to make.
+    var key_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try sys.pathZ(&key_buf, "{s}/base/ssh_host_ed25519_key.pub", .{base_tmp.path()})));
+    b.world.state.computers.len = 0;
+    var old_buf: sys.PathBuf = undefined;
+    try olderDisk(&b, try computerDir(&old_buf, b.tmp.path(), 10));
+    try b.setUp(10, "old", .limited);
     var kh_buf: sys.PathBuf = undefined;
-    const kh_text = try readAll(try sshFile(&kh_buf, b.tmp.path(), 9, "known_hosts"));
+    const kh_text = try readAll(try sshFile(&kh_buf, b.tmp.path(), 10, "known_hosts"));
     defer testing.allocator.free(kh_text);
-    try testing.expect(std.mem.startsWith(u8, kh_text, "ravine-9 ssh-ed25519 "));
+    try testing.expect(std.mem.startsWith(u8, kh_text, "ravine-10 ssh-ed25519 "));
+    try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 9, "known_hosts")));
 }
 
 test "helper driver lifecycle, policy, secret, import, and adoption scenarios run concurrently" {
@@ -2000,6 +2019,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                     try helper.removeTree(testing.allocator, cdir, 6);
                 }
                 try writeSidecars(&b, bad);
+                try olderDisk(&b, cdir);
                 try b.setUp(7, "main", .limited);
                 var kh_buf: sys.PathBuf = undefined;
                 try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
@@ -2271,7 +2291,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             const other = try computerDir(&other_buf, b.tmp.path(), 6);
             try testing.expect(!claim.placedIn(other));
             var kh_buf: sys.PathBuf = undefined;
-            try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 6, "known_hosts")));
+            try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 6, "known_hosts")));
 
             try b.setUp(7, "web", .limited);
             var dir_buf: sys.PathBuf = undefined;
@@ -2961,9 +2981,14 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             defer testing.allocator.free(base);
             try testing.expectEqualSlices(u8, base, disk);
             var token_buf: sys.PathBuf = undefined;
-            try testing.expect(!exists(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir})));
+            const token = try readAll(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir}));
+            defer testing.allocator.free(token);
+            var stamp_buf: sys.PathBuf = undefined;
+            const stamped = try readAll(try b.tmp.sub(&stamp_buf, "recipes/claims/web/fork.token"));
+            defer testing.allocator.free(stamped);
+            try testing.expect(!std.mem.eql(u8, std.mem.trimEnd(u8, token, "\n"), std.mem.trimEnd(u8, stamped, "\n")));
             var kh_buf: sys.PathBuf = undefined;
-            try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+            try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
             // The dead stamp is where it was, for the next maker to remove.
             var claims_buf: sys.PathBuf = undefined;
             try testing.expect(exists(try b.tmp.sub(&claims_buf, "recipes/claims/web/disk.raw")));
@@ -3498,15 +3523,16 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expect(!b.driver.leaseStale(1));
         }
 
-        // a setup gives the computer the base's SSH key and pins the base's host key, private to the user
+        // a setup gives the computer the base's SSH key, and one whose disk an earlier Ravine made has the base's host key pinned, private to the user
         fn case34() !void {
             var b: Bench = undefined;
             try b.make(.{});
             defer b.deinit();
             try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ " root@ravine-base\n");
-            try b.setUp(7, "main", .limited);
             var dir_buf: sys.PathBuf = undefined;
             const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+            try olderDisk(&b, dir);
+            try b.setUp(7, "main", .limited);
             var ssh_buf: sys.PathBuf = undefined;
             try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}))).mode & 0o777);
             var id_buf: sys.PathBuf = undefined;
@@ -4627,7 +4653,11 @@ test "a computer that made its own host keys is pinned again once it went back t
         var dir_buf: sys.PathBuf = undefined;
         const dir = try restoringTo4(&b, &dir_buf, .stopped);
         // It ran since checkpoint 4, and its helper pinned the key it answered with.
-        if (own) try writeTestFile(dir, "fork.token", "00112233445566aa\n", 0o600);
+        // One of the base's is on a disk an earlier Ravine made, with no token.
+        if (!own) {
+            var token_buf: sys.PathBuf = undefined;
+            try sys.unlink(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir}));
+        }
         var ssh_buf: sys.PathBuf = undefined;
         try writeTestFile(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "ravine-1 ssh-ed25519 K1\n", 0o600);
         try testing.expectEqual(ok, try b.runRow(&swap_of_4));
@@ -7101,4 +7131,306 @@ test "SSH entries that cannot be written do not hide which names are the user's,
     try b.setUp(3, "stage", .limited);
     const made = sshSaid(&b, 3, "stage");
     try testing.expect(!made.alias and !made.info.config_installed);
+}
+
+test "a fork that takes longer than every limit of the driver is waited for, and made" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 400, .fork_timeout_ms = 100, .workers = engine_workers });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    f.keep(.fork);
+    const fork = rowOf(try forkOf(&b, 1, 20));
+    b.driver.driver().issue(&fork, b.sink);
+    try f.waitSent(.fork, 1);
+    sys.sleepMs(1_200);
+    try testing.expect(b.underWay(fork.id));
+    f.letGo(.fork);
+    try testing.expectEqual(ok, try b.outcomeOf(&fork));
+    try testing.expectEqual(@as(usize, 1), f.asked(.fork));
+}
+
+test "a fork whose helper ends without an answer is not waited for" {
+    var b: Bench = undefined;
+    try b.make(.{ .workers = engine_workers });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    f.keep(.fork);
+    const fork = rowOf(try forkOf(&b, 1, 20));
+    b.driver.driver().issue(&fork, b.sink);
+    try f.waitSent(.fork, 1);
+    f.goDown();
+    // The checkpoint is not in the folder of the computer, which is stopped now.
+    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.outcomeOf(&fork));
+}
+
+/// What `helper.log` of computer `id` holds, or nothing.
+fn logOf(b: *Bench, id: u64) ![]u8 {
+    var dir_buf: sys.PathBuf = undefined;
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/helper.log", .{try computerDir(&dir_buf, b.tmp.path(), id)});
+    if (!exists(path)) return testing.allocator.dupe(u8, "");
+    return readAll(path);
+}
+
+fn powerCutNoted(b: *Bench, id: u64) !bool {
+    var dir_buf: sys.PathBuf = undefined;
+    var buf: sys.PathBuf = undefined;
+    return exists(try sys.pathZ(&buf, "{s}/{s}", .{ try computerDir(&dir_buf, b.tmp.path(), id), storage.chain.power_cut }));
+}
+
+test "a computer is given its time to shut down, which is more than a command's, and its power is not cut" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 200, .stop_timeout_ms = 30_000 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    // Its programs take longer to end than a command may take.
+    f.keep(.stop);
+    const stop = rowOf(.{ .stop_computer = .{ .computer = cid(1) } });
+    b.driver.driver().issue(&stop, b.sink);
+    try f.waitSent(.stop, 1);
+    sys.sleepMs(900);
+    try testing.expect(b.underWay(stop.id));
+    f.letGo(.stop);
+    try testing.expectEqual(ok, try b.outcomeOf(&stop));
+    const said = try logOf(&b, 1);
+    defer testing.allocator.free(said);
+    try testing.expect(!holds(said, "power"));
+    try testing.expect(!try powerCutNoted(&b, 1));
+}
+
+test "the time a computer has to shut down is thirty seconds" {
+    try testing.expectEqual(@as(u32, 30_000), (helper.Config{ .data_dir = "", .helper_bin = "", .base_disk_path = "" }).stop_timeout_ms);
+}
+
+test "a computer whose power was cut says so in its log, and leaves word of it for its next start" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 200, .stop_timeout_ms = 1_000 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    const h = try Stubborn.start(b.tmp.path(), 1);
+    var gone = false;
+    defer if (!gone) h.end();
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.driver.driver().setView(b.world.view());
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    gone = true;
+    try testing.expectEqual(@as(u32, 9), ((try h.ended()) orelse return error.TestUnexpectedResult).signal);
+    const said = try logOf(&b, 1);
+    defer testing.allocator.free(said);
+    try testing.expectEqualStrings("ravine-engine: the computer had not shut down after 1 s: its power was cut, and what it had not written to its disk yet is lost\n", said);
+    try testing.expect(try powerCutNoted(&b, 1));
+}
+
+/// The token computer `id` was made with, or null when it has none.
+fn tokenOf(b: *Bench, id: u64) !?[17]u8 {
+    var dir_buf: sys.PathBuf = undefined;
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/fork.token", .{try computerDir(&dir_buf, b.tmp.path(), id)});
+    if (!exists(path)) return null;
+    const text = try readAll(path);
+    defer testing.allocator.free(text);
+    if (text.len != 17) return error.TestUnexpectedResult;
+    return text[0..17].*;
+}
+
+test "each computer made from the base disk makes a host key and a machine id of its own, and one from before keeps the base's" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
+    var kh_buf: sys.PathBuf = undefined;
+    for ([_]u64{ 1, 2 }, [_][]const u8{ "main", "second" }) |id, name| {
+        try b.setUp(id, name, .limited);
+        // It answers with a key it makes at its first boot, never the base's.
+        try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), id, "known_hosts")));
+    }
+    const one = (try tokenOf(&b, 1)) orelse return error.TestUnexpectedResult;
+    const two = (try tokenOf(&b, 2)) orelse return error.TestUnexpectedResult;
+    try testing.expect(!std.mem.eql(u8, &one, &two));
+    for (one[0..16]) |ch| try testing.expect(std.ascii.isHex(ch) and !std.ascii.isUpper(ch));
+    try testing.expectEqual(@as(u8, '\n'), one[16]);
+    // The same setup, issued again after a restart, changes nothing: the computer may have booted.
+    try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(1), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
+    try testing.expectEqualStrings(&one, &((try tokenOf(&b, 1)) orelse return error.TestUnexpectedResult));
+    // A disk an older Ravine made has the base's keys, and no token.
+    var dir_buf: sys.PathBuf = undefined;
+    try olderDisk(&b, try computerDir(&dir_buf, b.tmp.path(), 3));
+    try b.setUp(3, "old", .limited);
+    try testing.expectEqual(@as(?[17]u8, null), try tokenOf(&b, 3));
+    try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 3, "known_hosts")));
+}
+
+/// The lines the driver said of what it did by itself.
+const Said = struct {
+    var mutex: sys.Mutex = .{};
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+
+    fn say(line: []const u8) void {
+        mutex.lock();
+        defer mutex.unlock();
+        const n = @min(line.len, buf.len - len);
+        @memcpy(buf[len..][0..n], line[0..n]);
+        len += n;
+    }
+
+    fn clear() void {
+        mutex.lock();
+        defer mutex.unlock();
+        len = 0;
+    }
+
+    fn has(want: []const u8) bool {
+        mutex.lock();
+        defer mutex.unlock();
+        return holds(buf[0..len], want);
+    }
+
+    fn lines() usize {
+        mutex.lock();
+        defer mutex.unlock();
+        return std.mem.count(u8, buf[0..len], "\n");
+    }
+};
+
+/// Leaves in `dir` what a fork stopped before its end leaves.
+fn writeUnfinished(dir: [:0]const u8) !void {
+    try sys.mkdirPrivate(dir);
+    try writeTestFile(dir, "fork.token", "00112233445566aa\n", 0o600);
+    try writeTestFile(dir, "disk.raw", "a fork's disk", 0o600);
+}
+
+fn fileIn(dir: [:0]const u8, name: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
+    return sys.pathZ(buf, "{s}/{s}", .{ dir, name });
+}
+
+/// Starts the engine again and waits until what it does by itself is done.
+fn startAgainAndSweep(b: *Bench) !void {
+    try startAgain(b);
+    b.driver.finishSshStart();
+    b.driver.finishSweep();
+}
+
+test "an engine that starts removes the folder of a fork that was never finished, and says which" {
+    var b: Bench = undefined;
+    try b.make(.{ .say = Said.say });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    Said.clear();
+    var dir_buf: sys.PathBuf = undefined;
+    // Cut after its disk, and with all a fork is given before its lease.
+    try writeUnfinished(try computerDir(&dir_buf, b.tmp.path(), 0x2a));
+    const whole = try computerDir(&dir_buf, b.tmp.path(), 0x2b);
+    try writeUnfinished(whole);
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try fileIn(whole, "ssh", &ssh_buf);
+    try sys.mkdirPrivate(ssh_dir);
+    try writeTestFile(ssh_dir, "id_ed25519", test_identity, 0o600);
+    try writeTestFile(whole, "machine.json", "{}", 0o600);
+    try writeTestFile(whole, "journal.place", "x", 0o600);
+    try writeTestFile(whole, ".new-00112233445566aa", "cut", 0o600);
+    // One whose removal an engine that stopped had begun.
+    var begun_buf: sys.PathBuf = undefined;
+    const begun = try b.tmp.sub(&begun_buf, "computers/c-000000000000002c.fork");
+    try sys.mkdirPrivate(begun);
+    try writeTestFile(begun, "disk.raw", "a fork's disk", 0o600);
+
+    try startAgainAndSweep(&b);
+
+    for ([_]u64{ 0x2a, 0x2b }) |id| try testing.expect(!exists(try computerDir(&dir_buf, b.tmp.path(), id)));
+    try testing.expect(!exists(begun));
+    var left_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try b.tmp.sub(&left_buf, "computers/c-000000000000002a.fork")));
+    for ([_][]const u8{ "c-000000000000002a", "c-000000000000002b", "c-000000000000002c" }) |name| try testing.expect(Said.has(name));
+    try testing.expectEqual(@as(usize, 3), Said.lines());
+    try testing.expect(exists(try computerDir(&dir_buf, b.tmp.path(), 1)));
+}
+
+test "an engine that starts removes no folder that may be a computer's, or that holds anything but an unfinished fork" {
+    const Case = enum {
+        no_token,
+        listed,
+        leased,
+        lease_damaged,
+        booted,
+        locked,
+        checkpoint,
+        users_file,
+        folder,
+        pinned,
+        linked_disk,
+        linked_ssh,
+        linked_folder,
+        other_name,
+        mark_with_more,
+        mark_of_listed,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var b: Bench = undefined;
+        try b.make(.{ .say = Said.say });
+        defer b.deinit();
+        Said.clear();
+        var kept_buf: sys.PathBuf = undefined;
+        const at: []const u8 = switch (case) {
+            .other_name => "computers/c-2A",
+            .mark_with_more, .mark_of_listed => "computers/c-000000000000002a.fork",
+            else => "computers/c-000000000000002a",
+        };
+        var computers_buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try b.tmp.sub(&computers_buf, "computers"));
+        const dir = try b.tmp.sub(&kept_buf, at);
+        var buf: sys.PathBuf = undefined;
+        if (case == .linked_folder) {
+            const real = try b.tmp.sub(&buf, "elsewhere");
+            try writeUnfinished(real);
+            try testing.expectEqual(@as(c_int, 0), c.symlink(real.ptr, dir.ptr));
+        } else try writeUnfinished(dir);
+        var held: ?lock_mod.Lock = null;
+        defer if (held) |*h| h.release();
+        switch (case) {
+            .no_token => try sys.unlink(try fileIn(dir, "fork.token", &buf)),
+            .listed, .mark_of_listed => try b.world.computer(0x2a, "fork", .stopped, .limited, 0),
+            .leased => {
+                const l: lease_mod.Lease = .{ .computer = 0x2a };
+                try lease_mod.write(dir, &l);
+            },
+            .lease_damaged => try writeTestFile(dir, "lease", "not a lease", 0o600),
+            .booted => try writeTestFile(dir, "booted", "1", 0o600),
+            .locked => held = (try lock_mod.tryTake(try fileIn(dir, lock_mod.file_name, &buf))) orelse return error.TestUnexpectedResult,
+            .checkpoint => try writeTestFile(dir, "ckpt-000000000001.idx", "", 0o600),
+            .users_file, .mark_with_more => try writeTestFile(dir, "notes.txt", "mine", 0o600),
+            .folder => try sys.mkdirPrivate(try fileIn(dir, "imports", &buf)),
+            .pinned => {
+                const ssh_dir = try fileIn(dir, "ssh", &buf);
+                try sys.mkdirPrivate(ssh_dir);
+                try writeTestFile(ssh_dir, "known_hosts", "ravine-42 ssh-ed25519 K\n", 0o600);
+            },
+            .linked_disk => {
+                const disk = try fileIn(dir, "disk.raw", &buf);
+                try sys.unlink(disk);
+                try testing.expectEqual(@as(c_int, 0), c.symlink("/etc/hosts", disk.ptr));
+            },
+            .linked_ssh => try testing.expectEqual(@as(c_int, 0), c.symlink("/etc", (try fileIn(dir, "ssh", &buf)).ptr)),
+            .linked_folder, .other_name => {},
+        }
+        const before = try sys.listDir(testing.allocator, dir);
+        defer sys.freeNames(testing.allocator, before);
+
+        try startAgainAndSweep(&b);
+
+        try testing.expect(exists(dir));
+        const after = try sys.listDir(testing.allocator, dir);
+        defer sys.freeNames(testing.allocator, after);
+        try testing.expectEqual(before.len, after.len);
+        try testing.expectEqual(@as(usize, 0), Said.lines());
+    }
 }

@@ -68,6 +68,7 @@ const recipes = @import("recipes");
 const driver_mod = @import("driver.zig");
 const base_image = @import("base_image.zig");
 const peer = @import("peer.zig");
+const unfinished = @import("unfinished.zig");
 /// The copy of a file or folder of the Mac into a computer (`files-imported-from-your-mac`).
 pub const import = @import("import/import.zig");
 
@@ -153,10 +154,13 @@ pub const Config = struct {
     opener_runner: ?signin.opener.Runner = null,
     /// How long a start waits for its helper to report it booted.
     start_timeout_ms: u32 = 60_000,
-    /// How long one command, or a stop, waits for its helper.
+    /// How long one command waits for its helper.
     cmd_timeout_ms: u32 = 10_000,
-    /// How long a fork made by a running source's helper may take: a clone, its deltas laid
-    /// over it and the login scrub of the whole disk.
+    /// How long a computer told to stop has to shut down before its power is cut.
+    stop_timeout_ms: u32 = 30_000,
+    /// How long a stop, a widening or a secret waits for a helper that is at a fork: one of an earlier
+    /// Ravine takes nothing else until the fork is made (`askPastDisk`). The fork itself has no limit:
+    /// it reads the whole disk, and a large one takes longer than any time chosen here.
     fork_timeout_ms: u32 = 120_000,
     /// How long a checkpoint made by a running computer's helper may take: on a slow disk it waits for
     /// a flush of the computer's own, then for its own flush of the whole disk.
@@ -170,6 +174,8 @@ pub const Config = struct {
     tool_stop_ms: u32 = 5_000,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
+    /// Where a line about what the driver did by itself goes: the engine's log.
+    say: *const fn (line: []const u8) void = sayToLog,
     /// The bytes free on the volume of a folder, or null when the system does not say.
     free_bytes: *const fn (dir: [:0]const u8) ?u64 = freeBytes,
     /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
@@ -783,6 +789,10 @@ pub const HelperDriver = struct {
     /// The last copy handed in of the computers' names, and its number: the entries are of these.
     ssh_names: Names = .{},
     ssh_names_seq: u64 = 0,
+    /// The thread that removes what unfinished forks left (`sweep`).
+    sweeper: ?std.Thread = null,
+    /// Whether they were looked for since the driver started: only then has no job made a folder yet.
+    swept: bool = false,
     /// The thread that writes the entries once the engine gave its view.
     ssh_writer: ?std.Thread = null,
     /// The computers whose entry is set aside (`writeSsh`): known before the entries are written, so
@@ -1056,6 +1066,7 @@ pub const HelperDriver = struct {
     fn start(self: *HelperDriver, sink: *Sink) void {
         self.detach();
         self.stopping.store(false, .release);
+        self.swept = false;
         self.sink = sink;
         self.monitor_wake = sys.Wake.init() catch null;
         const n: usize = @min(@max(self.config.workers, 1), workers_max);
@@ -1083,6 +1094,39 @@ pub const HelperDriver = struct {
         self.monitor = std.Thread.spawn(.{}, monitorMain, .{self}) catch |err| switch (err) {
             error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => null,
         };
+    }
+
+    /// Has the folders of forks and setups that were cut before they ended, and that the engine does
+    /// not make again, removed (`unfinished.zig`). They are found and set aside here, on the engine's
+    /// thread as it starts: no job is out yet, so every folder a job may be at is of a computer in `st`.
+    fn sweep(self: *HelperDriver, st: *const core.State) void {
+        if (self.swept) return;
+        self.swept = true;
+        if (!unfinished.setAside(self.gpa, self.config.data_dir, .{ .ctx = st, .has = isListed })) return;
+        var kept: api.List(u64, core.limits.computers) = .{};
+        for (st.computers.constSlice()) |*row| kept.append(@backingInt(row.id)) catch |err| switch (err) {
+            // One place for each computer the engine can hold.
+            error.Full => return,
+        };
+        self.sweeper = std.Thread.spawn(.{}, sweepMain, .{ self, kept }) catch |err| switch (err) {
+            // They stay aside until the next start.
+            error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => null,
+        };
+    }
+
+    fn isListed(ctx: *const anyopaque, computer: u64) bool {
+        const st: *const core.State = @ptrCast(@alignCast(ctx));
+        return computerRow(st, @fromBackingInt(computer)) != null;
+    }
+
+    fn sweepMain(self: *HelperDriver, kept: api.List(u64, core.limits.computers)) void {
+        unfinished.removeAsides(self.gpa, self.config.data_dir, kept.constSlice(), &self.stopping, self.config.say);
+    }
+
+    /// Waits until what `setView` found unfinished is removed.
+    pub fn finishSweep(self: *HelperDriver) void {
+        if (self.sweeper) |t| t.join();
+        self.sweeper = null;
     }
 
     fn wakeMonitor(self: *HelperDriver) void {
@@ -1113,6 +1157,7 @@ pub const HelperDriver = struct {
         };
         if (self.monitor) |th| th.join();
         self.monitor = null;
+        self.finishSweep();
         self.finishSshStart();
         // The monitor started them, and nobody else does. Each wakes the monitor as it ends: what
         // wakes it is closed after the last one.
@@ -1149,12 +1194,14 @@ pub const HelperDriver = struct {
     /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
     /// marked stale, which stops it, or ends its network while what the lease lacks is asked. A mark
     /// of a computer the engine no longer holds is let go.
-    /// The SSH entries are written of the computers it holds.
+    /// The SSH entries are written of the computers it holds, and at the first view what forks that
+    /// were never finished left is removed.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
         const self = of(ctx);
         self.view = view;
         const v = view orelse return;
         const st = v.state();
+        self.sweep(st);
         self.keepStaleOf(st);
         for (st.computers.constSlice()) |*row| {
             const adopt = switch (row.state) {
@@ -2356,12 +2403,15 @@ pub const HelperDriver = struct {
                 };
             }
             var tmp_buf: sys.PathBuf = undefined;
-            const tmp = sys.pathZ(&tmp_buf, "{s}/disk.raw.tmp", .{dir}) catch return failed;
+            const tmp = sys.pathZ(&tmp_buf, "{s}/{s}", .{ dir, unfinished.disk_tmp_name }) catch return failed;
             // The base disk may be a link to one on another drive, which a copy does not follow.
             var real_buf: [sys.path_max]u8 = undefined;
             const real = sys.realpath(base, &real_buf) catch return failed;
             var from_buf: sys.PathBuf = undefined;
             const from = sys.pathZ(&from_buf, "{s}", .{real}) catch return failed;
+            // Every copy of the base has its host key and its machine id. The token is there before the
+            // disk is: a computer never boots without the order to make its own.
+            writeToken(dir) catch return failed;
             cloneFile(from, tmp) catch |err| return switch (err) {
                 error.NoSpace => .{ .failed = .disk_too_small },
                 error.Failed => failed,
@@ -2379,7 +2429,8 @@ pub const HelperDriver = struct {
             error.Damaged, error.VersionNewer => return failed,
         }
         // A computer with a token of its own makes its own host keys at its first boot, as a
-        // fork does: the base's is not its.
+        // fork does: the base's is not its. One without was made by an earlier Ravine, and has the
+        // base's.
         var token_buf: sys.PathBuf = undefined;
         const own_identity = exists(sys.pathZ(&token_buf, "{s}/{s}", .{ dir, recipes.builder.fork_token_file }) catch return failed);
         self.provideSsh(dir, null, if (own_identity) null else id) catch return failed;
@@ -2388,11 +2439,11 @@ pub const HelperDriver = struct {
 
     /// Gives the computer in `dir` what its managed SSH entry names: `ssh/id_ed25519`, the key
     /// `ssh` signs in with, copied from `from` (a source's folder) or else from beside the base
-    /// disk; and, for a computer that boots with the base's own host keys (`pin` its id),
-    /// `ssh/known_hosts` pinning the host key `prep-base.sh` saved beside the base, as
-    /// `ravine-<id>`, the entry's HostKeyAlias. A fork and a computer made from a recipe pin
-    /// nothing here: each makes its own host keys at its first boot, and the helper pins them at
-    /// the first SSH connection. A file already there is kept, also one another writer puts
+    /// disk; and, for a computer that boots with the base's own host keys (`pin` its id), as those an
+    /// earlier Ravine made do, `ssh/known_hosts` pinning the host key `prep-base.sh` saved beside the
+    /// base, as `ravine-<id>`, the entry's HostKeyAlias. Every other computer pins nothing here: it
+    /// makes its own host keys at its first boot, and the helper pins them at the first SSH
+    /// connection. A file already there is kept, also one another writer puts
     /// there between the check and the write, and a file missing beside the base, as on a disk
     /// made for tests, gives nothing.
     fn provideSsh(self: *const HelperDriver, dir: [:0]const u8, from: ?[:0]const u8, pin: ?u64) error{Failed}!void {
@@ -2653,8 +2704,9 @@ pub const HelperDriver = struct {
 
     const Stop = enum { stopped, still_running };
 
-    /// Stops the computer's helper and waits until its lock is free; kills it once its time
-    /// passed. A helper that holds its lock after that is watched again.
+    /// Stops the computer's helper and waits until its lock is free, for as long as a computer has to
+    /// shut down; kills it once that time passed, which cuts the computer's power, and says so. A
+    /// helper that holds its lock after that is watched again.
     fn stopHelper(self: *HelperDriver, client: *control.Client, id: u64) Stopping!Stop {
         const w = self.unwatch(id);
         switch (self.life(id)) {
@@ -2670,19 +2722,37 @@ pub const HelperDriver = struct {
         switch (try self.askPastDisk(client, id, .stop)) {
             .ok, .err, .status, .keyed, .absent, .lost => {},
         }
-        if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
+        if (try self.waitGone(id, self.config.stop_timeout_ms)) {
             if (w) |old| self.forget(old);
             self.bootout(id);
             return self.stoppedNow(id);
         }
         if (w) |*old| self.kill(id, old.pid, if (old.process) |*held| held else null) else self.kill(id, null, null);
         if (try self.waitGone(id, self.config.cmd_timeout_ms)) {
+            self.tellPowerCut(id);
             if (w) |old| self.forget(old);
             self.bootout(id);
             return self.stoppedNow(id);
         }
         if (w) |old| self.watchAgain(&old);
         return .still_running;
+    }
+
+    /// Says in the log of computer `id` that its power was cut, and leaves word of it for its next
+    /// start, which puts it in the record.
+    fn tellPowerCut(self: *HelperDriver, id: u64) void {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return;
+        var line: [192]u8 = undefined;
+        const said = "ravine-engine: the computer had not shut down after {d} s: its power was cut, and what it had not written to its disk yet is lost\n";
+        helper_daemon.logLine(dir, std.fmt.bufPrint(&line, said, .{self.config.stop_timeout_ms / 1000}) catch |err| switch (err) {
+            // `line` holds the longest number of seconds; an empty line is none.
+            error.NoSpaceLeft => "",
+        });
+        sys.writeFileAtomic(dir, storage.chain.power_cut, "") catch |err| switch (err) {
+            // Its log says it all the same.
+            error.WriteFailed, error.NameTooLong => {},
+        };
     }
 
     /// The helper of computer `id` is gone: nothing is asked of it that could wait.
@@ -3427,7 +3497,7 @@ pub const HelperDriver = struct {
         var disk_buf: sys.PathBuf = undefined;
         const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         for (0..fork_tries) |_| {
-            switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
+            switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, null)) {
                 .ok => return .ok,
                 // The disk is put there last, by this fork's own request alone: one there by now is that
                 // of an ask from before the engine started again, which the helper was still at.
@@ -3484,12 +3554,7 @@ pub const HelperDriver = struct {
             helper_daemon.logLine(src, why.buffered());
             result catch |err| return storageFailure(err);
         }
-        var raw_tok: [8]u8 = undefined;
-        sys.randomBytes(&raw_tok) catch return failed;
-        var token: [17]u8 = undefined;
-        lease_mod.hex16(token[0..16], std.mem.readInt(u64, &raw_tok, .little));
-        token[16] = '\n';
-        sys.writeFileAtomic(dst, "fork.token", &token) catch return failed;
+        writeToken(dst) catch return failed;
         if (storage.journal_place.doubted(s, checkpoint_id))
             sys.writeFileAtomic(dst, storage.chain.journal_place, storage.journal_place.forked_unfollowed) catch return failed;
         var from_buf: sys.PathBuf = undefined;
@@ -3659,8 +3724,10 @@ pub const HelperDriver = struct {
         return false;
     }
 
-    /// As `ask`, with `timeout_ms` for the command in place of `cmd_timeout_ms`.
-    fn askWithin(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command, timeout_ms: u32) Stopping!Asked {
+    /// As `ask`, with `answer_ms` for the answer in place of `cmd_timeout_ms`. With null, the helper is
+    /// reached and told in the time of any command, and its answer has no limit: the wait ends with
+    /// it, with the helper, whose end closes the connection, or as the driver stops (`asking`).
+    fn askWithin(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command, answer_ms: ?u32) Stopping!Asked {
         // A stop is asked all the same: what comes after it is the kill.
         const is_stop = switch (cmd) {
             .stop => true,
@@ -3668,6 +3735,7 @@ pub const HelperDriver = struct {
         };
         if (!is_stop and self.isSilent(id)) return .lost;
         // A helper that says things unasked without end never holds the command past its time.
+        const timeout_ms = answer_ms orelse self.config.cmd_timeout_ms;
         const deadline = deadlineIn(timeout_ms);
         const conn = switch (try self.connect(id, deadline)) {
             .made => |fd| fd,
@@ -3697,9 +3765,10 @@ pub const HelperDriver = struct {
             }
             return .lost;
         };
+        if (answer_ms == null) socket.setTimeouts(conn, 0);
         while (true) {
             if (place != null and self.stopped()) return error.Stopping;
-            if (passed(deadline)) return .lost;
+            if (answer_ms != null and passed(deadline)) return .lost;
             const r = client.next() catch |err| {
                 if (place != null and self.stopped()) return error.Stopping;
                 switch (err) {
@@ -5023,6 +5092,17 @@ fn importSummary(s: import.Summary) api.ImportSummary {
 /// holds the effect.
 pub const restore_mark_name = "restore.effect";
 
+/// Writes a new `fork.token` in `dir`, durably. The computer's kernel is started with it, and a disk
+/// that has not seen it makes a host key and a machine id of its own before it answers anything.
+fn writeToken(dir: [:0]const u8) error{Failed}!void {
+    var raw: [8]u8 = undefined;
+    sys.randomBytes(&raw) catch return error.Failed;
+    var token: [17]u8 = undefined;
+    lease_mod.hex16(token[0..16], std.mem.readInt(u64, &raw, .little));
+    token[16] = '\n';
+    sys.writeFileAtomic(dir, recipes.builder.fork_token_file, &token) catch return error.Failed;
+}
+
 /// Lets go of the SSH host key pinned for the computer in `dir`, stopped, whose disk went back, when
 /// it makes its keys itself at its first boot (`fork.token`): a disk from before that boot makes
 /// others, and the pin would have every session and import refused. The helper pins the key the
@@ -5392,7 +5472,7 @@ fn exists(path: [:0]const u8) bool {
 }
 
 /// The key `ssh` signs in to a computer with, in `{computer}/ssh/` and beside the base disk.
-const ssh_identity = "id_ed25519";
+const ssh_identity = unfinished.ssh_identity;
 /// The base image's SSH host key, saved beside the base disk by `prep-base.sh`.
 const base_host_key = "ssh_host_ed25519_key.pub";
 /// The longest SSH key file read.
@@ -5407,6 +5487,13 @@ fn readOptional(gpa: std.mem.Allocator, path: [:0]const u8) error{Failed}!?[]u8 
 }
 
 /// The awake deadline `ms` from now; null when the clock does not read.
+/// Standard error is the engine's log. A line that cannot be written changes nothing of what it is about.
+fn sayToLog(line: []const u8) void {
+    sys.writeAll(c.STDERR_FILENO, line) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+}
+
 fn deadlineIn(ms: u32) ?socket.Deadline {
     return socket.Deadline.afterMs(ms) catch null;
 }

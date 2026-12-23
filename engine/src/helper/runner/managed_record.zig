@@ -1175,11 +1175,21 @@ pub const Link = struct {
     /// Records a storage fault pause as a `disk_gap` fact so the immutable record shows why the
     /// helper paused the computer (`B20f`).
     pub fn storageFault(l: *Link) void {
+        l.sayOwnGap("paused_by_fault");
+    }
+
+    /// Records that the computer's power was cut before it had shut down: what its guest had not
+    /// written to its disk by then is lost, and no other line says so.
+    pub fn powerCut(l: *Link) void {
+        l.sayOwnGap("power_cut");
+    }
+
+    fn sayOwnGap(l: *Link, comptime reason: []const u8) void {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
             l.mark(.disk_tap);
-            l.ownGap("paused_by_fault");
+            l.ownGap(reason);
         }
         l.notify();
     }
