@@ -1176,14 +1176,14 @@ private struct SpineNowCell: View {
 
 // MARK: - More Menu, Inline SSH & Fork Popovers
 
-private enum SpineMorePage: Equatable {
+enum SpineMorePage: Equatable {
     case menu
     case ssh
     case fork(checkpoint: UInt64, history: String?)
     case importFiles(history: String?)
 }
 
-private struct SpineMorePopover: View {
+struct SpineMorePopover: View {
     let store: RavineStore
     let computer: ComputerRow
     let scope: ComputerScope
@@ -1296,6 +1296,11 @@ private struct SpineMorePopover: View {
         }
     }
 
+    /// The check reads the whole record, not the lines held: a record numbers its lines from one.
+    static func verifying(_ log: RecordLog) -> String {
+        log.lastSeq.map { "Verifying \(WorkbenchFormat.number($0)) \($0 == 1 ? "line" : "lines")…" } ?? "Verifying…"
+    }
+
     @ViewBuilder
     private var verifyRow: some View {
         let verify = store.recordVerifyByComputer[computer.id]
@@ -1307,7 +1312,7 @@ private struct SpineMorePopover: View {
             HStack(spacing: 9) {
                 BusySpinner(size: 11, color: palette.ink2)
                     .frame(width: 14)
-                Text(verbatim: "Verifying \(WorkbenchFormat.number(feed.log.lines.count)) lines…")
+                Text(verbatim: Self.verifying(feed.log))
                     .font(.ravine(.small))
                     .foregroundStyle(palette.ink2)
                 Spacer(minLength: 8)

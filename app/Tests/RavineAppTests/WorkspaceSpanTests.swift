@@ -98,6 +98,14 @@ import Testing
         await h.stop()
     }
 
+    /// Verify reads the whole record, however little of it the app holds.
+    @Test func verifyingCountsTheLinesOfTheRecord() async throws {
+        let (h, c) = try await afterARestore()
+        #expect(SpineMorePopover.verifying(h.store.feed(c).log) == "Verifying \(WorkbenchFormat.number(13_305)) lines…")
+        #expect(SpineMorePopover.verifying(RecordLog()) == "Verifying…")
+        await h.stop()
+    }
+
     /// A tab counts the lines held, which are not all of a long record: it says that there are more.
     @Test func aTabOfALongRecordSaysThatThereIsMore() async throws {
         let (h, c) = try await afterARestore()
