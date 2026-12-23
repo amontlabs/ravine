@@ -344,6 +344,69 @@ pub fn reap(pid: Pid) void {
     endTalk(pid);
 }
 
+/// The most a shell of the other machine may print of its own before the command it was given: its
+/// settings may greet every session, or set a terminal's title.
+pub const greeting_max = 64 * 1024;
+
+/// Reads past what the shell of the other machine printed before the command's own first word,
+/// which is `first`, and leaves that to be read. False when it does not come: the session ended, or
+/// `wait_ms` passed, or more than `greeting_max` bytes came before it.
+pub fn passGreeting(fd: Fd, first: []const u8, wait_ms: u32) bool {
+    const deadline = socket.Deadline.afterMs(wait_ms) catch return false;
+    var passed: usize = 0;
+    var over_already = false;
+    var buf: [512]u8 = undefined;
+    std.debug.assert(first.len > 0 and first.len < buf.len);
+    while (true) {
+        const seen = peek(fd, &buf, deadline) orelse return false;
+        const at = std.mem.indexOf(u8, seen, first);
+        // The start of `first` at the end of what came may be its beginning.
+        const before = at orelse seen.len - startOf(first, seen);
+        passed += before;
+        if (passed > greeting_max) return false;
+        if (before > 0 and (sys.readFull(fd, buf[0..before]) catch return false) != before) return false;
+        if (at != null) return true;
+        if (before > 0) continue;
+        // That start is still there, and would end the next wait at once. Once the session is over it
+        // is all there ever is, but for what came since it was seen.
+        if (over_already) return false;
+        var fds = [_]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
+        _ = socket.pollMany(&fds, 0) catch return false;
+        over_already = fds[0].revents & (socket.poll_hup | socket.poll_err) != 0;
+        if (!over_already) sys.sleepMs(1);
+    }
+}
+
+/// How many bytes at the end of `text` are the start of `word` and not the whole of it.
+fn startOf(word: []const u8, text: []const u8) usize {
+    var n = @min(word.len - 1, text.len);
+    while (n > 0 and !std.mem.endsWith(u8, text, word[0..n])) n -= 1;
+    return n;
+}
+
+/// Waits for the session to bring something, and gives what is there without taking it. Null when it
+/// ended, or `deadline` passed first.
+fn peek(fd: Fd, buf: []u8, deadline: socket.Deadline) ?[]const u8 {
+    while (true) {
+        const left_ms = deadline.remainingMs() catch return null;
+        if (left_ms == 0) return null;
+        if (!(socket.pollReadable(fd, left_ms) catch return null)) return null;
+        const got = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
+        if (got > 0) return buf[0..@intCast(got)];
+        if (got == 0) return null;
+        switch (c.errno(got)) {
+            .INTR, .AGAIN => {},
+            else => return null,
+        }
+    }
+}
+
+/// What a command printed, from its own first words `first` on, without what the shell of its machine
+/// printed before them; all of it when they are not there.
+pub fn afterGreeting(said: []const u8, first: []const u8) []const u8 {
+    return said[std.mem.indexOf(u8, said, first) orelse 0 ..];
+}
+
 /// Sees that the machine at the other end of a session is still there when nothing comes from it.
 ///
 /// ssh asks that itself on a connection it makes (`fixed_options`), and ends the session with it. Over
@@ -1110,6 +1173,53 @@ const SharedSsh = struct {
         }
     }
 };
+
+test "what the other machine's shell prints before a command's first word is passed over, however it is cut" {
+    const Case = struct { pieces: []const []const u8, left: ?[]const u8 };
+    const long: [greeting_max]u8 = @splat('R');
+    for ([_]Case{
+        .{ .pieces = &.{"RAVN1"}, .left = "RAVN1" },
+        .{ .pieces = &.{"Welcome to devbox\nRAVN1"}, .left = "RAVN1" },
+        // No end of line, and a start of the word that is not one.
+        .{ .pieces = &.{ "\x1b]0;RA\x07RAV", "N1" }, .left = "RAVN1" },
+        .{ .pieces = &.{ "R", "A", "V", "RAVN", "1" }, .left = "RAVN1" },
+        .{ .pieces = &.{ &long, "RAVN1" }, .left = "RAVN1" },
+        .{ .pieces = &.{ &long, "RRAVN1" }, .left = null },
+        // The session ends first.
+        .{ .pieces = &.{ "no such command\n", "RAV" }, .left = null },
+        .{ .pieces = &.{}, .left = null },
+    }) |case| {
+        const ends = try makeSocketPair();
+        defer sys.close(ends[0]);
+        const talk = try std.Thread.spawn(.{}, struct {
+            fn go(fd: Fd, pieces: []const []const u8) void {
+                defer sys.close(fd);
+                for (pieces) |piece| {
+                    sys.writeAll(fd, piece) catch return;
+                    sys.sleepMs(3);
+                }
+            }
+        }.go, .{ ends[1], case.pieces });
+        defer talk.join();
+        const deadline = try socket.Deadline.afterMs(20_000);
+        try testing.expectEqual(case.left != null, passGreeting(ends[0], "RAVN", 60_000));
+        // The end of a session is not waited out.
+        try testing.expect(!deadline.expired());
+        const left = case.left orelse {
+            // A session given up is closed, which ends whoever still writes to it.
+            _ = c.shutdown(ends[0], c.SHUT.RDWR);
+            continue;
+        };
+        var buf: [16]u8 = undefined;
+        try testing.expectEqualStrings(left, buf[0..try sys.readFull(ends[0], &buf)]);
+    }
+    // One that says nothing at all is waited for no longer than asked.
+    const ends = try makeSocketPair();
+    defer for (ends) |end| sys.close(end);
+    try testing.expect(!passGreeting(ends[0], "RAVN", 20));
+    try sys.writeAll(ends[1], "RAV");
+    try testing.expect(!passGreeting(ends[0], "RAVN", 20));
+}
 
 test "a machine behind a connection the user shares is asked for a sign of life, and is gone once it gives none" {
     var ssh: SharedSsh = undefined;

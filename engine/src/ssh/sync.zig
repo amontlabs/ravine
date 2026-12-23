@@ -114,16 +114,21 @@ pub const Uname = struct {
 
 /// Runs `uname -sm` on `ssh_target` over ssh. Null when ssh reaches no host or fails.
 pub fn probePlatform(opts: RunOpts, ssh_target: []const u8) ?Uname {
-    var stack_buf: [512]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-    const ran = (session(fba.allocator(), opts, ssh_target, &.{ "uname", "-sm" }, .{ .stdout_max = 128 }) catch return null) orelse return null;
+    const gpa = std.heap.page_allocator;
+    const ran = (session(gpa, opts, ssh_target, &.{ "uname", "-sm" }, .{ .stdout_max = 128 + remote.greeting_max }) catch return null) orelse return null;
+    defer ran.deinit(gpa);
     if (ran.timed_out) return null;
     switch (ran.ended) {
         .exited => |code| if (code != 0) return null,
         .signalled, .gone => return null,
     }
     var out: Uname = .{};
-    var words = std.mem.tokenizeAny(u8, ran.stdout, " \t\r\n");
+    // The answer is the last line. What a shell printed before it may have no end of line, as what
+    // sets a terminal's title, which ends with a control character.
+    const text = std.mem.trimEnd(u8, ran.stdout, "\r\n");
+    var from = text.len;
+    while (from > 0 and !std.ascii.isControl(text[from - 1])) from -= 1;
+    var words = std.mem.tokenizeScalar(u8, text[from..], ' ');
     if (words.next()) |first| out.os_len = Uname.keep(&out.os_buf, first);
     if (words.next()) |second| out.arch_len = Uname.keep(&out.arch_buf, second);
     return out;
@@ -233,7 +238,7 @@ pub fn signKeyOnHost(
     var words: [6][]const u8 = undefined;
     const said = try session(gpa, opts, h.ssh_target, commandOn(&words, h, &.{ "server", "sign-key" }), .{
         .input = key_line,
-        .stdout_max = cert.cert_line_max,
+        .stdout_max = cert.cert_line_max + remote.greeting_max,
         .stderr_max = 4096,
     }) orelse return .spawn_failed;
     defer said.deinit(gpa);
@@ -242,7 +247,8 @@ pub fn signKeyOnHost(
         .exited => |code| switch (code) {
             0 => {
                 if (said.cut or !said.sent) return .refused;
-                cert.verifyClientCert(gpa, said.stdout, key_line, null) catch |err| switch (err) {
+                const line = remote.afterGreeting(said.stdout, cert.cert_type_name ++ " ");
+                cert.verifyClientCert(gpa, line, key_line, null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.BadCert,
                     error.BadSubjectKey,
@@ -257,7 +263,7 @@ pub fn signKeyOnHost(
                     error.BadSignature,
                     => return .refused,
                 };
-                saveCertOf(gpa, real_data, h, said.stdout) catch |err| switch (err) {
+                saveCertOf(gpa, real_data, h, line) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Unregistered => return .unregistered,
                     error.BadHost, error.BadCert, error.WriteFailed, error.NameTooLong => return .write_failed,
@@ -337,7 +343,7 @@ pub fn syncHost(
         .write_failed => return .write_failed,
         .unregistered => return .unregistered,
         .unsupported => {
-            const said = try runOn(gpa, opts, h, commandOn(&words, h, &.{ "host", "authorize-key" }), key_line, 4096) orelse return .spawn_failed;
+            const said = try runOn(gpa, opts, h, commandOn(&words, h, &.{ "host", "authorize-key" }), key_line, 4096 + remote.greeting_max) orelse return .spawn_failed;
             auth_text = said.text;
             switch (wentOf(&said)) {
                 .done => {},
@@ -352,14 +358,14 @@ pub fn syncHost(
         },
     }
 
-    const entries = try runOn(gpa, opts, h, commandOn(&words, h, &.{"ssh-entries"}), "", fleet.listing_max) orelse return .spawn_failed;
+    const entries = try runOn(gpa, opts, h, commandOn(&words, h, &.{"ssh-entries"}), "", fleet.listing_max + remote.greeting_max) orelse return .spawn_failed;
     defer gpa.free(entries.text);
     switch (wentOf(&entries)) {
         .done => {},
         .unreachable_host => return .unreachable_host,
         .failed => return .entries_failed,
     }
-    const kept = keepOf(gpa, real_data, h, entries.text) catch |err| return switch (err) {
+    const kept = keepOf(gpa, real_data, h, remote.afterGreeting(entries.text, fleet.form_line ++ "\n")) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Unregistered => .unregistered,
         error.UnknownForm => .unknown_form,
@@ -468,6 +474,17 @@ test "probePlatform parses uname -sm in lowercase and returns null on failure" {
     try testing.expectEqualStrings("linux", evil.os().?);
     try testing.expectEqual(null, evil.arch());
 
+    // A shell that greets every command, and one that sets a terminal's title.
+    for ([_][]const u8{ "echo 'Welcome to mini, a Mac'", "printf '\\033]0;mini a b\\007'" }, 0..) |greets, i| {
+        var name_buf: [16]u8 = undefined;
+        var body_buf: [128]u8 = undefined;
+        var greet_buf: sys.PathBuf = undefined;
+        const greeting = try remote.writeFakeSsh(td.path(), try std.fmt.bufPrint(&name_buf, "ssh-greet-{d}", .{i}), try std.fmt.bufPrint(&body_buf, "{s}\necho 'Darwin arm64'", .{greets}), &greet_buf);
+        const greeted = probePlatform(.{ .ssh_path = greeting }, "me@mini").?;
+        try testing.expectEqualStrings("darwin", greeted.os() orelse "");
+        try testing.expectEqualStrings("arm64", greeted.arch() orelse "");
+    }
+
     var fail_buf: sys.PathBuf = undefined;
     const fail_ssh = try remote.writeFakeSsh(td.path(), "ssh-fail", "exit 255", &fail_buf);
     try testing.expect(probePlatform(.{ .ssh_path = fail_ssh }, "me@mini") == null);
@@ -566,6 +583,56 @@ test "syncHost signs second Mac key via server sign-key, verifies and saves cert
     var want_buf: [1024]u8 = undefined;
     const want_cert = try std.fmt.bufPrint(&want_buf, "  CertificateFile \"{s}\"\n", .{saved_cert_path});
     try testing.expect(std.mem.indexOf(u8, conf, want_cert) != null);
+}
+
+test "a server whose shell greets every command still signs the key and lists its computers" {
+    const gpa = testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/mac", .{td.path()});
+    var srv_buf: sys.PathBuf = undefined;
+    const srv = try sys.pathZ(&srv_buf, "{s}/server", .{td.path()});
+    for ([_][:0]const u8{ data, srv }) |dir| try sys.mkdirPrivate(dir);
+    var key_buf: [clients.line_len + 1]u8 = undefined;
+    const key_line = try ensureIdentityLine(gpa, data, &key_buf);
+    const signed_cert = try cert.signUserKey(gpa, srv, key_line);
+    defer gpa.free(signed_cert);
+    try writeFixtureFile(srv, "cert.out", signed_cert);
+    var host_pair = try keygen.generateFromSeed(gpa, @splat(0x51), 1, "");
+    defer host_pair.deinit(gpa);
+    var listing_buf: [512]u8 = undefined;
+    try writeFixtureFile(srv, "listing.out", try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n3 api ravine {s}\n", .{clients.keyOf(host_pair.public_line).?}));
+    // A line, then a terminal's title, which has no end of line.
+    var body_buf: [2048]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf,
+        \\printf 'Welcome to devbox\n\033]0;devbox\007'
+        \\case "$2:$3" in
+        \\  server:sign-key) cat >/dev/null; cat "{0s}/cert.out" ;;
+        \\  ssh-entries:*) cat "{0s}/listing.out" ;;
+        \\  *) exit 2 ;;
+        \\esac
+    , .{srv});
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake_ssh = try remote.writeFakeSsh(td.path(), "ssh", body, &ssh_buf);
+    const h: hosts.Host = .{ .name = "devbox", .ssh_target = "me@devbox", .added_at_ns = 1 };
+    try register(gpa, data, &h);
+    switch (try syncHost(gpa, .{ .ssh_path = fake_ssh }, data, &h, key_line)) {
+        .done => |done| {
+            defer gpa.free(done.authorize_text);
+            try testing.expect(done.cert_signed);
+            try testing.expectEqual(@as(usize, 1), done.kept.pinned);
+        },
+        else => |other| {
+            std.debug.print("synced: {t}\n", .{other});
+            return error.TestUnexpectedResult;
+        },
+    }
+    // What is kept is the certificate alone.
+    var cert_buf: sys.PathBuf = undefined;
+    const saved = try sys.readFileAlloc(gpa, (try fleet.certPathIfPresent(&cert_buf, data, "devbox")).?, cert.cert_line_max);
+    defer gpa.free(saved);
+    try testing.expectEqualStrings(signed_cert, saved);
 }
 
 test "syncHost refuses tampered or wrong-subject certificate from a hostile server without fallback" {

@@ -308,6 +308,10 @@ const Conn = struct {
         socket.sendMessageVersioned(c.fd, c.buf, hello_header_ver, .hello, 0, 0, &socket.no_nonce, &hello) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
+        switch (route.*) {
+            .local => {},
+            .ssh => if (!remote.passGreeting(c.fd, &api.magic, timeout_ms)) return error.EngineUnreachable,
+        }
         var count: u64 = 0;
         switch (socket.readFrame(c.fd, c.buf, &count)) {
             .message => |msg| switch (msg.header.kind) {
@@ -3260,6 +3264,26 @@ test "a host that does not answer over ssh is an engine that is not reached, and
     try testing.expectError(error.EngineUnreachable, Follower.openAt(testing.allocator, .{ .ssh = .{ .target = "me@devbox" } }, opts));
     // Each session's exit was taken when its connection closed.
     try testing.expectEqual(std.c.E.CHILD, askForChild());
+}
+
+test "a line the server's shell prints for every command does not hide its engine" {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sshTestDir(&dir_buf);
+    defer sys.removeTreeQuiet(testing.allocator, dir, 2);
+    const frame = try testing.allocator.create(socket.FrameBuf);
+    defer testing.allocator.destroy(frame);
+    const welcome: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(7), .last_event = @fromBackingInt(1), .nonce = @splat(9) };
+    try sys.writeFileAtomic(dir, "welcome", socket.encodeMessage(frame, .welcome, 0, 0, &socket.no_nonce, &welcome));
+    for ([_][]const u8{ "", "echo 'Welcome to devbox'\n", "printf '\\033]0;devbox\\007'\n" }, 0..) |said, i| {
+        var body_buf: [sys.path_max + 128]u8 = undefined;
+        var name_buf: [16]u8 = undefined;
+        var ssh_buf: sys.PathBuf = undefined;
+        const body = try std.fmt.bufPrint(&body_buf, "{s}cat '{s}/welcome'\nexec cat >/dev/null", .{ said, dir });
+        const fake = try remote.writeFakeSsh(dir, try std.fmt.bufPrint(&name_buf, "ssh-{d}", .{i}), body, &ssh_buf);
+        const client = try ReadClient.connectSsh(testing.allocator, "me@devbox", null, .{ .retries = 0, .io_timeout_ms = 20_000, .ssh_path = fake });
+        defer client.close();
+        try testing.expectEqual(@as(u128, 7), @backingInt(client.history()));
+    }
 }
 
 test "a target or a data directory ssh or a shell would read as more than a word runs no ssh" {
