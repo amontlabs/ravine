@@ -107,6 +107,11 @@ pub fn lastRefusal() c_int {
     return refusal.load(.monotonic);
 }
 
+/// Keeps the error number a program between this one and the one it was to start met; 0 says none.
+pub fn noteRefusal(code: c_int) void {
+    if (code != 0) refusal.store(code, .monotonic);
+}
+
 /// The environment a child gets when its spec gives no other: a fixed `PATH` and a locale.
 pub const clean_env = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C" };
 

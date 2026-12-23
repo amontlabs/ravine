@@ -469,18 +469,20 @@ comptime {
 }
 
 /// How gvproxy's start went, as the guard reports it: a tag (0 started, 1 not found, 2 failed)
-/// and gvproxy's pid, 5 bytes.
+/// and a number, 5 bytes. The number is gvproxy's pid, or, when it did not start, the system's
+/// error, 0 when none is known.
 const Report = enum(u8) { started = 0, not_found = 1, failed = 2 };
 
-fn writeReport(fd: c.fd_t, tag: Report, pid: c.pid_t) bool {
+fn writeReport(fd: c.fd_t, tag: Report, number: i32) bool {
     var buf: [5]u8 = undefined;
     buf[0] = @backingInt(tag);
-    std.mem.writeInt(i32, buf[1..5], pid, .little);
+    std.mem.writeInt(i32, buf[1..5], number, .little);
     sys.writeAll(fd, &buf) catch return false;
     return true;
 }
 
-/// Reads the guard's report: its tag and gvproxy's pid, or `null` when the guard ended first.
+/// Reads the guard's report: its tag, with its number left in `buf`, or `null` when the guard ended
+/// first.
 fn readReport(fd: c.fd_t, buf: *[5]u8) ?Report {
     const got = sys.readFull(fd, buf) catch return null;
     if (got != buf.len) return null;
@@ -505,7 +507,7 @@ pub fn runGuardArgs(args: []const [:0]const u8) noreturn {
             error.NotFound => .not_found,
             error.Unsupported, error.SpawnFailed, error.BadSpec => .failed,
         };
-        _ = writeReport(guard_report, tag, 0);
+        _ = writeReport(guard_report, tag, spawn.lastRefusal());
         c._exit(126);
     };
     _ = c.close(guard_link);
@@ -649,6 +651,7 @@ pub fn Supervisor(comptime conns_cap: usize) type {
                     error.WaitFailed => return error.SpawnFailed,
                 };
                 const t = tag orelse return error.SpawnFailed;
+                spawn.noteRefusal(std.mem.readInt(i32, buf[1..5], .little));
                 return switch (t) {
                     .not_found => error.NotFound,
                     .started, .failed => error.SpawnFailed,
@@ -1138,6 +1141,25 @@ test "the helper's own kill of a guarded gvproxy closes its line, and signals no
     var bad: Supervisor(4) = .init(.{ .program = "/nonexistent/gvproxy", .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
     try testing.expectError(error.NotFound, bad.start(&applied, &leased));
     try testing.expect(bad.pid == null);
+}
+
+test "why the system would not start gvproxy is known to the helper, also when its guard was told" {
+    var link = try Pipe.make();
+    defer link.close();
+    var engine_line = try Pipe.make();
+    defer engine_line.close();
+    var applied = try mkPolicy(1, .open, &.{});
+    const leased = try mkPolicy(1, .open, &.{});
+    // A folder is no program, and one that is not there is refused otherwise.
+    const cases = [_]struct { program: [*:0]const u8, why: c.E }{ .{ .program = "/", .why = .ACCES }, .{ .program = "/nonexistent/gvproxy", .why = .NOENT } };
+    for (cases) |case| {
+        var s: Supervisor(4) = .init(.{ .program = case.program, .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
+        if (s.start(&applied, &leased)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+            error.NotFound, error.SpawnFailed => {},
+            else => return err,
+        }
+        try testing.expectEqual(@as(c_int, @backingInt(case.why)), spawn.lastRefusal());
+    }
 }
 
 test "neither the guard nor gvproxy holds a descriptor the helper did not give it, at any number" {
