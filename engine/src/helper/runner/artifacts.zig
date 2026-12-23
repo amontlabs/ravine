@@ -204,9 +204,16 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/journal.place",
         .kind = .internal_state,
-        .writer = "src/helper/runner/managed.zig (keepPlace)",
-        .consumer = "src/helper/runner/managed.zig (firstPlace), src/helper/storage/observer.zig",
-        .purpose = "Where the disk's journal was at its first start, so that the log of one moved since is said as followed by nobody",
+        .writer = "src/helper/storage/journal_place.zig",
+        .consumer = "src/helper/storage/journal_place.zig (Observer.placeAtStart)",
+        .purpose = "Where the disk's journal was when a run last followed all its log holds, so that a start says of a log nobody followed that it is one",
+    },
+    .{
+        .pattern = "computers/<id>/journal.tmp",
+        .kind = .internal_state,
+        .writer = "src/helper/storage/journal_place.zig",
+        .consumer = "src/helper/storage/journal_place.zig",
+        .purpose = "journal.place as it is written, renamed once it is on the drive",
     },
     .{
         .pattern = "computers/<id>/opinions.jsonl",

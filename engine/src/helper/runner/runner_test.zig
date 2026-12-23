@@ -3550,14 +3550,24 @@ fn caseDiskNobodyCanReadIsOneGap(slot: usize) !void {
     try run.startIn(slot, &w, 1);
     defer run.end();
     try expectDiskUnread(&run);
+    // Whatever the guest writes meanwhile, nobody follows.
+    try expectPlace(&w, "nobody\n");
     try run.stop();
 }
 
+fn expectPlace(w: *const World, want: []const u8) !void {
+    var pb: sys.PathBuf = undefined;
+    const kept = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.journal_place }), 4096);
+    defer gpa.free(kept);
+    try testing.expectEqualStrings(want, kept);
+}
+
 /// The next start of a computer whose log waits says a gap only when root moved the journal meanwhile:
-/// nobody followed what is written back then.
+/// nobody followed what is written back then. Once it was, the starts after say none.
 fn caseJournalMovedBetweenStarts(slot: usize) !void {
     const image = storage.image;
     const bs = storage.ext4.block_size;
+    const fake = fakeOf(slot);
     for ([_]bool{ false, true }) |moved| {
         var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
         defer w.remove();
@@ -3567,13 +3577,9 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             defer run.end();
             try run.stop();
         }
-        var pb: sys.PathBuf = undefined;
-        {
-            // The blocks themselves, and no number made of them.
-            const kept = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.journal_place }), 4096);
-            defer gpa.free(kept);
-            try testing.expectEqualStrings(std.fmt.comptimePrint("{d}+{d}\n", .{ image.journal_block, image.journal_blocks }), kept);
-        }
+        // The blocks themselves, and no number made of them.
+        const at_first = std.fmt.comptimePrint("{d}+{d}\n", .{ image.journal_block, image.journal_blocks });
+        try expectPlace(&w, at_first);
         const disk = try gpa.alloc(u8, disk_blocks * bs);
         defer gpa.free(disk);
         try image.format(disk, true);
@@ -3583,13 +3589,15 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
         defer touched.deinit(gpa);
         var j: image.Journal = .{ .base = base };
         try j.commit(disk, disk, &.{image.inodeBlock(20)}, &touched, gpa);
+        var pb: sys.PathBuf = undefined;
         {
             const fd = try sys.open(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.disk_name }), .write_existing);
             defer sys.close(fd);
             try sys.pwriteAll(fd, disk, 0);
         }
-        // The start after it says it as well: what a restore brings back may be from before either.
-        for (2..4) |generation| {
+        // The first of these starts ends before its kernel wrote the log back; the second writes it back, and
+        // leaves one of its own.
+        for (2..5) |generation| {
             try w.setLease(generation, .{ .epoch = 1, .mode = .closed });
             var run: Running = undefined;
             try run.startIn(slot, &w, generation);
@@ -3597,8 +3605,16 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             const link = run.r.link orelse return error.TestUnexpectedResult;
             const tap = link.snapshot(.disk_tap);
             const said = std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null;
-            try testing.expectEqual(moved, said);
+            try testing.expectEqual(moved and generation < 4, said);
             try testing.expect(run.r.obs != null);
+            if (generation == 3) {
+                const js = disk[@intCast(base * bs)..][0..bs];
+                std.mem.writeInt(u32, js[0x18..0x1C], j.seq, .big);
+                std.mem.writeInt(u32, js[0x1C..0x20], j.head, .big);
+                image.sealJournal(js);
+                try fake.guestWrite(base * bs, js);
+            }
+            try expectPlace(&w, if (!moved) at_first else if (generation == 2) "nobody\n" else "100+16\n");
             try run.stop();
         }
     }

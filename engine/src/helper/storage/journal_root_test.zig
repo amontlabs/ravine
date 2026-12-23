@@ -21,7 +21,9 @@ const std = @import("std");
 const csum = @import("csum.zig");
 const ext4 = @import("ext4.zig");
 const image = @import("image.zig");
+const io = @import("io.zig");
 const jbd2 = @import("jbd2.zig");
+const journal_place = @import("journal_place.zig");
 const observer = @import("observer.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -165,8 +167,9 @@ const World = struct {
     len: u32 = journal_len,
     /// The blocks of a transaction the observer keeps.
     room: u32 = 5,
-    /// Where the journal was at the disk's first start.
-    place: ?@import("journal_place.zig").Text = null,
+    /// The computer's folder.
+    folder: io.SimStorageIo,
+    keeper: journal_place.Keeper = undefined,
     /// The transactions the log keeps, and for each block the newest that gave it and was not
     /// written in place.
     txns: std.ArrayList(Txn) = .empty,
@@ -194,8 +197,7 @@ const World = struct {
     gap: bool = false,
     /// A transaction was applied in the write being told.
     commits: bool = false,
-    /// Since the start: a journal gap was said, and that the log it found was written back; whether the one
-    /// it found lay elsewhere than at first.
+    /// Since the start: a journal gap was said, and that the log it found was written back.
     journal_said: bool = false,
     written_back: bool = false,
     /// The transaction applied last.
@@ -409,14 +411,14 @@ const World = struct {
     fn start(w: *World) !void {
         w.held = true;
         errdefer w.held = false;
+        w.keeper = .{ .s = w.folder.storage(), .ctx = w, .failed = journal_place.quiet };
         w.obs = try observer.Observer.init(gpa, .{ .ctx = w, .read = read }, .{ .ctx = w, .emit = emit }, 1, .{
             .journal_blocks = w.room,
             .shadows = @intCast(1 + w.rand.uintLessThan(usize, 6)),
             .names = .{ .names = 256, .bytes = 1 << 16, .dirs = 16, .blocks = 32, .key = w.rand.int(u64) },
             .logged = 32,
-            .journal_place = if (w.place) |*p| p.slice() else null,
+            .place = &w.keeper,
         });
-        if (w.place == null) w.place = w.obs.journalPlace();
         w.reader = try observer.NameReader.init(gpa, &w.obs, .{ .ctx = w, .lock = lock, .unlock = unlock });
         w.held = false;
         w.live = true;
@@ -599,8 +601,6 @@ const World = struct {
         if (w.busy) w.steps(40);
         w.busy = false;
         w.settleAll();
-        // The log of a journal that was moved was followed by nobody.
-        if (at != image.journal_block and w.written_back and !w.journal_said) return error.WrittenBackAlone;
         return true;
     }
 
@@ -926,6 +926,7 @@ const World = struct {
     fn deinit(w: *World) void {
         w.stop();
         for ([_]*Disk{ &w.disk, &w.worth, &w.mem, &w.kept, &w.own, &w.spare, &w.made }) |d| gpa.free(d.img);
+        w.folder.deinit();
         w.txns.deinit(gpa);
         w.named.deinit(gpa);
         w.past.deinit(gpa);
@@ -935,7 +936,7 @@ const World = struct {
 
 /// A disk with an honest kernel's empty log on it, and root's file beside it.
 fn begin(w: *World, rand: std.Random, checksums: bool) !void {
-    w.* = .{ .rand = rand, .disk = undefined, .worth = undefined, .mem = undefined, .kept = undefined, .own = undefined, .spare = undefined, .made = undefined };
+    w.* = .{ .rand = rand, .disk = undefined, .worth = undefined, .mem = undefined, .kept = undefined, .own = undefined, .spare = undefined, .made = undefined, .folder = .init(gpa, 1) };
     const img = try gpa.alloc(u8, blocks * bs);
     errdefer gpa.free(img);
     try image.format(img, checksums);

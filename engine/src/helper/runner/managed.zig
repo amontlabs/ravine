@@ -226,6 +226,7 @@ pub const Runner = struct {
     // Storage.
     sio: ?storage.io.PosixStorageIo = null,
     store: ?storage.Store = null,
+    place: ?storage.journal_place.Keeper = null,
     disk_bytes: u64 = 0,
     disk: ext4.FdBlockReader = .{ .fd = -1, .size = 0 },
     obs: ?*observer.Observer = null,
@@ -541,23 +542,16 @@ pub const Runner = struct {
         var key: [8]u8 = undefined;
         try sys.randomBytes(&key);
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
-        var first_start = false;
-        const place: ?[]const u8 = r.firstPlace() catch |err| blk: {
-            switch (err) {
-                error.NotFound => first_start = true,
-                else => r.sayLine("where the disk's journal was at first is not known: {t}", .{err}),
-            }
-            break :blk null;
-        };
-        defer if (place) |p| r.gpa.free(p);
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = if (place) |p| std.mem.trimEnd(u8, p, "\n") else null })) |o| {
+        r.place = .{ .s = s, .ctx = r, .failed = placeFailed };
+        const place = if (r.place) |*p| p else return error.NoStorage;
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .place = place })) |o| {
             obs.* = o;
             r.obs = obs;
-            if (first_start) if (obs.journalPlace()) |now| r.keepPlace(&now);
         } else |err| {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
             onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
+            place.keep(null);
             if (r.link) |l| l.diskUnread();
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
@@ -566,18 +560,9 @@ pub const Runner = struct {
         if (r.obs != null) r.threads[4] = try std.Thread.spawn(.{}, namesLoop, .{r});
     }
 
-    /// Where the disk's journal was at its first start, by the file that start wrote. A guest's root can
-    /// move the journal: the log a later start finds elsewhere was followed by no run.
-    fn firstPlace(r: *Runner) ![]u8 {
-        var buf: sys.PathBuf = undefined;
-        return sys.readFileAlloc(r.gpa, try r.pathIn(&buf, storage.chain.journal_place), storage.journal_place.text_max + 1);
-    }
-
-    fn keepPlace(r: *Runner, place: *const storage.journal_place.Text) void {
-        var buf: [storage.journal_place.text_max + 1]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{s}\n", .{place.slice()}) catch return;
-        sys.writeFileAtomic(r.dir(), storage.chain.journal_place, text) catch |err|
-            r.sayLine("where the disk's journal is could not be kept, for the starts after this one: {t}", .{err});
+    fn placeFailed(ctx: *anyopaque, what: []const u8, err: storage.io.Error) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        r.sayLine("whether the log of the disk is followed could not be {s}: {t}", .{ what, err });
     }
 
     /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
