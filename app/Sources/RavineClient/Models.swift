@@ -816,20 +816,26 @@ public struct HostLists: Hashable, Sendable, Decodable {
     public let read: [String]
     public let seen: [String]
     public let denied: [String]
+    /// How many hosts seen and denied the record holds past those listed, the ones named last.
+    public var seenLeftOut: UInt32 = 0
+    public var deniedLeftOut: UInt32 = 0
     /// The ports of your Mac the computer is granted, each with its label and grant id.
     public var services: [ServiceGrant] = []
 }
 
 extension HostLists {
-    private enum Keys: String, CodingKey { case allowed, read, seen, denied, services }
+    private enum Keys: String, CodingKey { case allowed, read, seen, denied, seenLeftOut, deniedLeftOut, services }
 
-    /// A list from an engine that sends no `services` has none.
+    /// A list from an engine that sends no `services` has none, and one of before protocol 10 counts nothing
+    /// left out.
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         allowed = try c.decode([String].self, forKey: .allowed)
         read = try c.decode([String].self, forKey: .read)
         seen = try c.decode([String].self, forKey: .seen)
         denied = try c.decode([String].self, forKey: .denied)
+        seenLeftOut = try c.decodeIfPresent(UInt32.self, forKey: .seenLeftOut) ?? 0
+        deniedLeftOut = try c.decodeIfPresent(UInt32.self, forKey: .deniedLeftOut) ?? 0
         services = try c.decodeIfPresent([ServiceGrant].self, forKey: .services) ?? []
     }
 }
@@ -839,6 +845,8 @@ public struct SecretSummary: Hashable, Sendable, Decodable {
     public let name: String
     public let allowedHosts: [String]
     public let attachedComputers: [UInt64]
+    /// The engine no longer has its value. Nil from an engine that does not say.
+    public var valueMissing: Bool? = nil
 }
 
 public enum CheckpointTrigger: String, Codable, Sendable, CaseIterable {
