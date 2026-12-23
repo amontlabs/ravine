@@ -30,6 +30,10 @@ const json = io.json;
 /// when they are next written.
 pub const open_scopes_max = 16;
 
+/// The longest line a source writes: one that a page of `record.query` holds with its end of line.
+/// A page that began at a longer one could hold nothing, and no reader would pass it.
+pub const source_line_max = api.RecordText.capacity - 1;
+
 pub const Recording = struct {
     gpa: std.mem.Allocator,
     dir: *const datadir.DataDir,
@@ -141,6 +145,7 @@ pub const Recording = struct {
         var buf: sys.PathBuf = undefined;
         self.engine_scope = try recorder.Scope.openWithSysOptions(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0, .{ .distrust = distrust });
         self.engine_scope.segment_size_max = self.segment_size_max;
+        self.engine_scope.source_line_max = source_line_max;
         self.engine_scope.scratch = self.scratch;
         errdefer self.closeScopes();
         // Room for every computer the state can hold, so that writing to their scopes
@@ -398,6 +403,7 @@ pub const Recording = struct {
         errdefer self.gpa.destroy(scope);
         scope.* = try recorder.Scope.openWithSysOptions(self.gpa, self.dir.ops, p, computer, opts);
         scope.segment_size_max = self.segment_size_max;
+        scope.source_line_max = source_line_max;
         scope.scratch = self.scratch;
         errdefer scope.close();
         try self.computers.put(self.gpa, computer, scope);

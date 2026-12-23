@@ -562,6 +562,9 @@ pub const Scope = struct {
     dir_len: usize,
     computer: u64,
     segment_size_max: u64,
+    /// The longest line a source may write, by what a reader is handed at once. The engine's own
+    /// lines are its own to keep short.
+    source_line_max: usize = segment.line_size_max,
     /// The open segment, or -1 when none is open: before the first line, or after `closeFd`.
     fd: sys.Fd = -1,
     segment: u32 = 0,
@@ -1366,7 +1369,10 @@ pub const Scope = struct {
     /// never before it.
     fn appendFramed(self: *Scope, frame: []u8, time_ns: i64, kind_name: []const u8, source: Source) AppendError!void {
         const bytes = frame[segment.frame_header_size..];
-        if (bytes.len > segment.line_size_max) return error.LineTooLong;
+        if (bytes.len > switch (source) {
+            .engine_event => segment.line_size_max,
+            .outside_fact, .inside_report => @min(self.source_line_max, segment.line_size_max),
+        }) return error.LineTooLong;
         segment.encodeFrameHeader(bytes, frame[0..segment.frame_header_size]);
         if (self.cut_due) try self.cutTail();
         const room = self.blocks.capacity > self.blocks.items.len;

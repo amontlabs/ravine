@@ -9750,3 +9750,54 @@ test "a removal of an extension sent again leaves the one imported since" {
     try std.testing.expect(e.reply.call == .accepted);
     try std.testing.expect(e.registry.find("acme") == null);
 }
+
+test "a report too long for a page of the record is said missing, and hides nothing that comes after it" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    // As short as the helper takes them, and six times as long as the record writes them.
+    var fields: std.Io.Writer.Allocating = .init(gpa);
+    defer fields.deinit();
+    try fields.writer.writeAll("{\"op\":\"exec\",\"pid\":7,\"pser\":7,\"thread\":false,\"argv\":[\"");
+    for (0..12_000) |_| try fields.writer.writeByte(0x7f);
+    try fields.writer.writeAll("\"]}");
+    const cs = Engine.recordCounts(e, 1).?;
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    const kernel: recorder.counts.Origin = .{ .inside_report = .kernel_ring };
+    try cs.hello(boundary, 9, 1, null, 0);
+    try cs.hello(kernel, 9, 1, null, 0);
+    try cs.line(boundary, 1, 1, "host_reached", "{\"host\":\"before.org\"}", 0);
+    try cs.line(kernel, 2, 1, "process", fields.written(), 0);
+    try cs.line(kernel, 2, 2, "process", "{\"op\":\"exit\",\"pid\":7}", 0);
+    try cs.line(boundary, 1, 2, "host_reached", "{\"host\":\"after.org\",\"denied\":true}", 0);
+    e.records.flushCounts(1, 0);
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var after: ?u64 = null;
+    while (true) {
+        try expectReply(try e.answerFor(&.{ .record = .{ .query = .{ .computer = @fromBackingInt(1), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = after } } }, api.version));
+        const page = switch (e.reply.read) {
+            .record_query => |*page| page,
+            else => return error.TestUnexpectedResult,
+        };
+        try text.appendSlice(gpa, page.lines.slice());
+        after = page.next_seq orelse break;
+    }
+    for ([_][]const u8{ "before.org", "after.org", "\"op\":\"exit\"", "\"kind\":\"gap\"" }) |said| {
+        try std.testing.expect(std.mem.indexOf(u8, text.items, said) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, text.items, "\"op\":\"exec\"") == null);
+}
