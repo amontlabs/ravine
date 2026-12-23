@@ -1,0 +1,431 @@
+From f6adc55d48273f34db71beb09fe20cd89697596a Mon Sep 17 00:00:00 2001
+From: Ravine <ravine@localhost>
+Date: Wed, 23 Dec 2026 17:21:37 +0100
+Subject: [PATCH] outbound: hand over connections to placeholders the embedder
+ gave
+
+198.18.0.0/15 is refused in every mode, since proxy apps on the host
+answer there. The program behind -outbound-handoff may itself answer the
+guest's lookups with addresses from that range, to learn which name a
+connection is for before anything is looked up. Those connections were
+refused before the hand-off, so that program only got a denied notice.
+
+-handoff-placeholders CIDR, or `stack.handoffPlaceholders`, hands TCP
+connections to that range to the socket, over the always-denied list and
+the deny list: host-networks covers the range where a proxy app's
+interface is in it. gvproxy opens nothing there either way. UDP and ICMP
+stay refused, both the address asked for and the one after NAT must be
+in the range, and it needs -outbound-handoff and an IPv4 network. It
+cannot go with -closed, which hands nothing over.
+---
+ README.md                          |   4 +-
+ cmd/gvproxy/config.go              |  13 +++
+ cmd/gvproxy/config_test.go         |  22 ++++
+ pkg/outbound/deny.go               |   6 +-
+ pkg/outbound/handoff.go            |  25 ++++
+ pkg/outbound/handoff_test.go       |  15 +++
+ pkg/types/configuration.go         |   7 ++
+ pkg/virtualnetwork/handoff_test.go | 179 +++++++++++++++++++++++++++++
+ pkg/virtualnetwork/services.go     |   9 ++
+ 9 files changed, 277 insertions(+), 3 deletions(-)
+ create mode 100644 pkg/virtualnetwork/handoff_test.go
+
+diff --git a/README.md b/README.md
+index bf545631..8846ecb3 100644
+--- a/README.md
++++ b/README.md
+@@ -228,7 +228,9 @@ connection of the VM is handed to that unix socket, preceded by a
+ carries the VM's address and the destination it asked for (after NAT). The program listening
+ there, a proxy that HAProxy, Envoy, nginx or Go's `go-proxyproto` can be, decides and opens the
+ connection. Outbound UDP and pings are dropped. If nothing listens, the VM's connections are reset.
+-Combine it with `--dns-upstream` to have the same program answer the VM's lookups.
++Combine it with `--dns-upstream` to have the same program answer the VM's lookups. If that program
++answers some names with addresses of its own making, `--handoff-placeholders CIDR` hands it the TCP
++connections to them, even in a range that is otherwise refused; it must never dial them.
+ 
+ ### DNS
+ 
+diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
+index a1d08529..8040971b 100644
+--- a/cmd/gvproxy/config.go
++++ b/cmd/gvproxy/config.go
+@@ -57,6 +57,7 @@ type GvproxyArgs struct {
+ 	dnsUpstream        arrayFlags
+ 	outboundDeny       arrayFlags
+ 	outboundHandoff    string
++	handoffPlaceholder string
+ 	sealed             bool
+ 	maxUDPFlows        int
+ 	maxPings           int
+@@ -166,6 +167,7 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
+ 	flagSet.Var(&args.dnsUpstream, "dns-upstream", "DNS server (ip:port) asked for names outside gvproxy's own zones, instead of the host's resolver; repeatable. \"none\" refuses those names")
+ 	flagSet.Var(&args.outboundDeny, "outbound-deny", "Destinations no outbound TCP, UDP or ICMP of the guest may reach: an address, a CIDR, private, host, host-networks or all; repeatable or separated by commas")
+ 	flagSet.StringVar(&args.outboundHandoff, "outbound-handoff", "", "Unix socket path: hand every outbound TCP connection of the guest to it after a PROXY protocol v2 header, dial nothing, drop outbound UDP and ICMP")
++	flagSet.StringVar(&args.handoffPlaceholder, "handoff-placeholders", "", "IPv4 CIDR whose addresses the program behind -outbound-handoff made up for the guest: TCP connections to it are handed over whatever -outbound-deny says. Not with -closed")
+ 	flagSet.IntVar(&args.maxUDPFlows, "max-udp-flows", 0, "Most UDP flows of the guest holding a host socket at once; this computer's share of the host's ephemeral ports (default 1024)")
+ 	flagSet.IntVar(&args.maxPings, "max-pings", 0, "Most pings of the guest waiting for a reply at once (default 64)")
+ 	flagSet.IntVar(&args.maxDNSLookups, "max-dns-lookups", 0, "Most DNS queries waiting on the upstream at once; more are answered SERVFAIL (default 128)")
+@@ -326,6 +328,17 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+ 	if args.outboundHandoff != "" {
+ 		config.Stack.OutboundHandoff = args.outboundHandoff
+ 	}
++	if args.handoffPlaceholder != "" {
++		config.Stack.HandoffPlaceholders = args.handoffPlaceholder
++	}
++	if config.Stack.HandoffPlaceholders != "" {
++		if config.Stack.OutboundHandoff == "" {
++			return config, errors.New("handoff-placeholders: set -outbound-handoff, the program that gave them")
++		}
++		if args.closed {
++			return config, errors.New("handoff-placeholders: a closed network hands no connection over")
++		}
++	}
+ 	if len(args.dnsUpstream) > 0 {
+ 		config.Stack.DNSUpstream = args.dnsUpstream
+ 	}
+diff --git a/cmd/gvproxy/config_test.go b/cmd/gvproxy/config_test.go
+index 49ef2a65..12256b1a 100644
+--- a/cmd/gvproxy/config_test.go
++++ b/cmd/gvproxy/config_test.go
+@@ -932,6 +932,28 @@ func TestOutboundHandoff(t *testing.T) {
+ 	}
+ }
+ 
++func TestHandoffPlaceholders(t *testing.T) {
++	t.Parallel()
++	configure := func(argv ...string) (string, error) {
++		var cnf GvproxyConfig
++		var args GvproxyArgs
++		_, err := GvproxyArgParse(flag.NewFlagSet(os.Args[0], flag.ContinueOnError), &args, argv)
++		require.NoError(t, err)
++		_, err = GvproxyConfigure(&cnf, &args, "testing")
++		return cnf.Stack.HandoffPlaceholders, err
++	}
++	got, err := configure("-sealed", "-dns-upstream", "none", "-outbound-handoff", "/h.sock", "-handoff-placeholders", "198.18.0.0/15")
++	require.NoError(t, err)
++	assert.Equal(t, "198.18.0.0/15", got)
++	got, err = configure("-sealed", "-dns-upstream", "none", "-outbound-handoff", "/h.sock")
++	require.NoError(t, err)
++	assert.Empty(t, got)
++	_, err = configure("-sealed", "-dns-upstream", "none", "-handoff-placeholders", "198.18.0.0/15")
++	require.Error(t, err, "nothing to hand them to")
++	_, err = configure("-closed", "-outbound-handoff", "/h.sock", "-handoff-placeholders", "198.18.0.0/15")
++	require.Error(t, err, "a closed network hands nothing over")
++}
++
+ func TestSealedAndClosed(t *testing.T) {
+ 	t.Parallel()
+ 	configure := func(argv ...string) *GvproxyConfig {
+diff --git a/pkg/outbound/deny.go b/pkg/outbound/deny.go
+index cd6fe078..94b84ffb 100644
+--- a/pkg/outbound/deny.go
++++ b/pkg/outbound/deny.go
+@@ -41,7 +41,8 @@ var privatePrefixes = []netip.Prefix{
+ //     IPv4 address, private ones included, which no IPv4 check sees;
+ //   - 2002::/16 is 6to4, which embeds an IPv4 address the same way;
+ //   - 198.18.0.0/15 is where proxy and VPN apps on the host answer for the names they intercept
+-//     ("fake IP" DNS), and benchmark networks;
++//     ("fake IP" DNS), and benchmark networks. AdmitPlaceholders may hand its TCP connections to
++//     the handoff socket, which dials none of its addresses;
+ //   - 192.0.0.0/24 holds 192.0.0.170 and 192.0.0.171, the names a host resolves to find its NAT64
+ //     prefix, and other addresses the IETF assigns to special uses;
+ //   - 168.63.129.16/32 is Azure's WireServer: on an Azure machine it answers for the host itself
+@@ -56,7 +57,8 @@ var alwaysDenied = []netip.Prefix{
+ }
+ 
+ // AlwaysDenied refuses a request whose destination, before or after NAT translation, is one that
+-// no mode may reach (see alwaysDenied). gvproxy chains it before every other dial filter.
++// no mode may reach (see alwaysDenied). gvproxy chains it before every other dial filter but
++// AdmitPlaceholders.
+ func AlwaysDenied(req types.DialRequest) error {
+ 	for _, a := range []netip.Addr{req.DialAddress.Addr().Unmap(), req.Destination.Addr().Unmap()} {
+ 		for _, p := range alwaysDenied {
+diff --git a/pkg/outbound/handoff.go b/pkg/outbound/handoff.go
+index 5c106dc7..208646fb 100644
+--- a/pkg/outbound/handoff.go
++++ b/pkg/outbound/handoff.go
+@@ -251,6 +251,31 @@ func NotifyDenied(path string, inner func(types.DialRequest) error) func(types.D
+ 	}
+ }
+ 
++// AdmitPlaceholders wraps inner so that a TCP request to an address of cidr, before and after NAT
++// translation, is allowed whatever inner says; inner decides every other request. The addresses of
++// cidr are ones the program behind the handoff socket made up for the guest: they name something
++// only to that program, which gets the connection and must never dial them. gvproxy opens nothing
++// to them either, so this is sound only together with Handoff. A range that a proxy app on the
++// host also uses, and which is refused everywhere else, thus still cannot be reached.
++func AdmitPlaceholders(cidr string, inner func(types.DialRequest) error) (func(types.DialRequest) error, error) {
++	p, err := netip.ParsePrefix(cidr)
++	if err != nil {
++		return nil, fmt.Errorf("handoff placeholders: %w", err)
++	}
++	if !p.Addr().Is4() {
++		return nil, fmt.Errorf("handoff placeholders: %s is not an IPv4 network", cidr)
++	}
++	return func(req types.DialRequest) error {
++		if req.Network == "tcp" && p.Contains(req.Destination.Addr().Unmap()) && p.Contains(req.DialAddress.Addr().Unmap()) {
++			return nil
++		}
++		if inner == nil {
++			return nil
++		}
++		return inner(req)
++	}, nil
++}
++
+ // NewHandoffFilter returns a dial filter for OutboundHandoff: TCP is allowed
+ // through to Handoff, while UDP and ICMP are refused with ErrHandoffTCPOnly
+ // and asynchronously reported to path as header-only PROXY v2 notices so the
+diff --git a/pkg/outbound/handoff_test.go b/pkg/outbound/handoff_test.go
+index 8a21a1a6..a21f22d6 100644
+--- a/pkg/outbound/handoff_test.go
++++ b/pkg/outbound/handoff_test.go
+@@ -243,6 +243,21 @@ var _ = ginkgo.Describe("Handoff", func() {
+ 		gomega.Expect(time.Since(start)).To(gomega.BeNumerically("<", time.Second))
+ 	})
+ 
++	ginkgo.It("admits placeholders by both addresses, before and after NAT, and only over TCP", func() {
++		filter, err := AdmitPlaceholders("198.18.0.0/15", AlwaysDenied)
++		gomega.Expect(err).ToNot(gomega.HaveOccurred())
++		ask := func(network, dst, dial string) error {
++			return filter(types.DialRequest{Network: network, Destination: netip.MustParseAddrPort(dst), DialAddress: netip.MustParseAddrPort(dial)})
++		}
++		gomega.Expect(ask("tcp", "198.18.0.1:443", "198.18.0.1:443")).To(gomega.Succeed())
++		gomega.Expect(ask("tcp", "[::ffff:198.19.0.1]:443", "[::ffff:198.19.0.1]:443")).To(gomega.Succeed())
++		gomega.Expect(ask("tcp", "203.0.113.10:443", "203.0.113.10:443")).To(gomega.Succeed())
++		gomega.Expect(ask("tcp", "198.18.0.1:443", "203.0.113.10:443")).To(gomega.HaveOccurred())
++		gomega.Expect(ask("tcp", "203.0.113.10:443", "198.18.0.1:443")).To(gomega.HaveOccurred())
++		gomega.Expect(ask("udp", "198.18.0.1:443", "198.18.0.1:443")).To(gomega.HaveOccurred())
++		gomega.Expect(ask("icmp", "198.18.0.1:0", "198.18.0.1:0")).To(gomega.HaveOccurred())
++	})
++
+ 	ginkgo.It("notifies the handoff socket of denied TCP attempts without allowing them through", func() {
+ 		path := filepath.Join(ginkgo.GinkgoT().TempDir(), "handoff-tcp.sock")
+ 		ln, err := net.Listen("unix", path)
+diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
+index 9c059780..c1018dee 100644
+--- a/pkg/types/configuration.go
++++ b/pkg/types/configuration.go
+@@ -134,6 +134,13 @@ type Configuration struct {
+ 	// UDP and ICMP are dropped. See outbound.Handoff.
+ 	OutboundHandoff string `yaml:"outboundHandoff,omitempty"`
+ 
++	// HandoffPlaceholders, when set, is an IPv4 CIDR whose addresses the
++	// program behind OutboundHandoff gives the guest in place of real ones, as
++	// a resolver that answers names itself does. TCP connections to it are
++	// handed to the socket whatever the deny list says; UDP and ICMP are
++	// refused as elsewhere. See outbound.AdmitPlaceholders.
++	HandoffPlaceholders string `yaml:"handoffPlaceholders,omitempty"`
++
+ 	// DNSObserver, when set, is called with the addresses of every A or AAAA
+ 	// answer the embedded DNS server returns from its upstream resolver,
+ 	// before the answer is sent. name has no trailing dot.
+diff --git a/pkg/virtualnetwork/handoff_test.go b/pkg/virtualnetwork/handoff_test.go
+new file mode 100644
+index 00000000..62ba56df
+--- /dev/null
++++ b/pkg/virtualnetwork/handoff_test.go
+@@ -0,0 +1,179 @@
++package virtualnetwork
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/containers/gvisor-tap-vsock/pkg/outbound"
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/checksum"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++)
++
++// A handoffGuest is the guest's end of a sealed network whose connections are handed to a unix
++// socket.
++type handoffGuest struct {
++	link net.Conn
++	got  chan []byte
++}
++
++func newHandoffGuest(t *testing.T, configure func(*types.Configuration)) *handoffGuest {
++	// A unix socket's path is short: macOS's own temporary directory leaves little of it.
++	dir, err := os.MkdirTemp("", "gv")
++	require.NoError(t, err)
++	t.Cleanup(func() { os.RemoveAll(dir) })
++	path := filepath.Join(dir, "h.sock")
++	ln, err := net.Listen("unix", path)
++	require.NoError(t, err)
++	t.Cleanup(func() { ln.Close() })
++	g := &handoffGuest{got: make(chan []byte, 8)}
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			h := make([]byte, 28)
++			if _, err := io.ReadFull(c, h); err == nil {
++				g.got <- h
++			}
++			c.Close()
++		}
++	}()
++
++	config := &types.Configuration{
++		MTU:               1500,
++		Subnet:            "192.168.127.0/24",
++		GatewayIP:         "192.168.127.1",
++		GatewayMacAddress: "5a:94:ef:e4:0c:dd",
++		DNSUpstream:       []string{"none"},
++		OutboundDeny:      []string{"private", "host", "host-networks"},
++		OutboundHandoff:   path,
++	}
++	configure(config)
++	n, err := New(config)
++	require.NoError(t, err)
++	t.Cleanup(func() { n.Close() })
++	guest, host := net.Pipe()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(func() { cancel(); guest.Close(); host.Close() })
++	go func() { _ = n.AcceptVfkit(ctx, host) }()
++	go func() { _, _ = io.Copy(io.Discard, guest) }()
++	g.link = guest
++	return g
++}
++
++// send writes the first packet of a connection to dst: a TCP SYN or a UDP datagram.
++func (g *handoffGuest) send(t *testing.T, proto tcpip.TransportProtocolNumber, dst netip.AddrPort) {
++	src := tcpip.AddrFrom4([4]byte{192, 168, 127, 2})
++	to := tcpip.AddrFrom4(dst.Addr().As4())
++	size := header.TCPMinimumSize
++	if proto == header.UDPProtocolNumber {
++		size = header.UDPMinimumSize
++	}
++	frame := make([]byte, header.EthernetMinimumSize+header.IPv4MinimumSize+size)
++	header.Ethernet(frame).Encode(&header.EthernetFields{
++		SrcAddr: "\x5a\x94\xef\xe4\x0c\xee",
++		DstAddr: "\x5a\x94\xef\xe4\x0c\xdd",
++		Type:    header.IPv4ProtocolNumber,
++	})
++	ip := header.IPv4(frame[header.EthernetMinimumSize:])
++	ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(ip)), TTL: 64, Protocol: uint8(proto), SrcAddr: src, DstAddr: to})
++	ip.SetChecksum(^ip.CalculateChecksum())
++	sum := header.PseudoHeaderChecksum(proto, src, to, uint16(size))
++	if proto == header.UDPProtocolNumber {
++		u := header.UDP(ip.Payload())
++		u.Encode(&header.UDPFields{SrcPort: 40000, DstPort: dst.Port(), Length: uint16(size)})
++		u.SetChecksum(^u.CalculateChecksum(sum))
++	} else {
++		s := header.TCP(ip.Payload())
++		s.Encode(&header.TCPFields{SrcPort: 40000, DstPort: dst.Port(), SeqNum: 1, DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagSyn, WindowSize: 65535})
++		s.SetChecksum(^checksum.Checksum(s, sum))
++	}
++	_, err := g.link.Write(frame)
++	require.NoError(t, err)
++}
++
++func (g *handoffGuest) receive(t *testing.T) []byte {
++	select {
++	case h := <-g.got:
++		return h
++	case <-time.After(5 * time.Second):
++		t.Fatal("nothing reached the hand-off socket")
++		return nil
++	}
++}
++
++var handoffGuestAddr = netip.MustParseAddrPort("192.168.127.2:40000")
++
++func withPlaceholders(c *types.Configuration) { c.HandoffPlaceholders = "198.18.0.0/15" }
++
++func TestPlaceholderConnectionIsHandedOff(t *testing.T) {
++	g := newHandoffGuest(t, withPlaceholders)
++	for _, s := range []string{"198.18.0.1:443", "198.19.135.55:443", "203.0.113.10:443"} {
++		dst := netip.MustParseAddrPort(s)
++		g.send(t, header.TCPProtocolNumber, dst)
++		assert.Equal(t, outbound.ProxyHeaderV2(handoffGuestAddr, dst), g.receive(t), s)
++	}
++}
++
++// A deny list that names the range, as host-networks does on a host where a proxy app holds it,
++// does not keep a placeholder from the program that gave it.
++func TestPlaceholderIsHandedOffOverTheDenyList(t *testing.T) {
++	g := newHandoffGuest(t, func(c *types.Configuration) {
++		withPlaceholders(c)
++		c.OutboundDeny = append(c.OutboundDeny, "198.18.0.0/16")
++	})
++	dst := netip.MustParseAddrPort("198.18.0.7:443")
++	g.send(t, header.TCPProtocolNumber, dst)
++	assert.Equal(t, outbound.ProxyHeaderV2(handoffGuestAddr, dst), g.receive(t))
++}
++
++func TestPlaceholdersOpenNothingElse(t *testing.T) {
++	g := newHandoffGuest(t, withPlaceholders)
++	for _, s := range []string{"198.17.255.255:443", "198.20.0.1:443"} {
++		dst := netip.MustParseAddrPort(s)
++		g.send(t, header.TCPProtocolNumber, dst)
++		assert.Equal(t, outbound.ProxyHeaderV2(handoffGuestAddr, dst), g.receive(t), "%s is a public address, handed over as any other", s)
++	}
++	for _, s := range []string{"192.168.1.1:443", "10.0.0.1:443", "169.254.169.254:80", "192.0.0.170:443", "168.63.129.16:80"} {
++		dst := netip.MustParseAddrPort(s)
++		g.send(t, header.TCPProtocolNumber, dst)
++		assert.Equal(t, outbound.ProxyHeaderV2DeniedTCP(netip.MustParseAddrPort("0.0.0.0:0"), dst), g.receive(t), s)
++	}
++	dst := netip.MustParseAddrPort("198.18.0.1:443")
++	g.send(t, header.UDPProtocolNumber, dst)
++	assert.Equal(t, outbound.ProxyHeaderV2Proto("udp", netip.MustParseAddrPort("0.0.0.0:0"), dst), g.receive(t), "UDP is refused")
++}
++
++func TestPlaceholderRangeIsRefusedUnlessNamed(t *testing.T) {
++	g := newHandoffGuest(t, func(_ *types.Configuration) {})
++	dst := netip.MustParseAddrPort("198.18.0.1:443")
++	g.send(t, header.TCPProtocolNumber, dst)
++	assert.Equal(t, outbound.ProxyHeaderV2DeniedTCP(netip.MustParseAddrPort("0.0.0.0:0"), dst), g.receive(t))
++}
++
++func TestPlaceholdersNeedAHandoffAndAnIPv4Network(t *testing.T) {
++	for name, configure := range map[string]func(*types.Configuration){
++		"no handoff": func(c *types.Configuration) { withPlaceholders(c); c.OutboundHandoff = "" },
++		"no CIDR":    func(c *types.Configuration) { c.HandoffPlaceholders = "198.18.0.1" },
++		"IPv6":       func(c *types.Configuration) { c.HandoffPlaceholders = "2001:db8::/32" },
++	} {
++		config := &types.Configuration{
++			MTU: 1500, Subnet: "192.168.127.0/24", GatewayIP: "192.168.127.1", GatewayMacAddress: "5a:94:ef:e4:0c:dd",
++			DNSUpstream: []string{"none"}, OutboundHandoff: "/h.sock",
++		}
++		configure(config)
++		_, err := New(config)
++		assert.Error(t, err, name)
++	}
++}
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index a41b96c5..616e9952 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -51,7 +51,16 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 			return nil, errors.New("outbound handoff and DialTCP cannot both be set")
+ 		}
+ 		dialTCP = outbound.Handoff(configuration.OutboundHandoff)
++		if configuration.HandoffPlaceholders != "" {
++			admit, err := outbound.AdmitPlaceholders(configuration.HandoffPlaceholders, dialFilter)
++			if err != nil {
++				return nil, err
++			}
++			dialFilter = admit
++		}
+ 		dialFilter = outbound.NotifyDenied(configuration.OutboundHandoff, outbound.Chain(outbound.HandoffFilter, dialFilter))
++	} else if configuration.HandoffPlaceholders != "" {
++		return nil, errors.New("handoff placeholders need an outbound handoff: gvproxy would dial them itself")
+ 	}
+ 
+ 	tcpForwarder := forwarder.TCP(s, translation, &natLock, configuration.Ec2MetadataAccess,
+-- 
+2.54.0 (Apple Git-157)
+

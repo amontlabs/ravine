@@ -4,7 +4,9 @@
 //! With "ask on unlisted hosts" on, Ravine's resolver answers a name not on the list with an
 //! address of its own from `198.18.0.0/15`, and asks no upstream server about the name
 //! (`NoUnlistedUpstreamDns`). The range is for benchmarking, never routed on the internet, and the
-//! boundary's egress check refuses it: a connection to a placeholder never leaves the Mac. When the
+//! boundary's egress check refuses it: a connection to a placeholder never leaves the Mac. The
+//! network stack refuses the range too, and hands its TCP connections to the boundary only because
+//! the helper names it (`-handoff-placeholders`, `daemon/gvproxy.zig`). When the
 //! computer connects to a placeholder, the boundary reads the host it stands for here, checks the
 //! name in the handshake is that host, and holds the connection for your answer. Only a yes makes
 //! Ravine look the real host up.
@@ -19,6 +21,8 @@ const std = @import("std");
 const net = @import("net.zig");
 const c = std.c;
 
+/// The range as the network stack is told it.
+pub const cidr = "198.18.0.0/15";
 /// `198.18.0.0/15`: 131,072 addresses. The first and last are not given.
 pub const base: u32 = (198 << 24) | (18 << 16);
 pub const size: u32 = 1 << 17;

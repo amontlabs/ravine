@@ -1056,10 +1056,13 @@ const Connection = struct {
     /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
     send_tls_alert: bool = true,
 
-    /// The dialed address as the record writes it, empty before one is chosen.
+    /// The dialed address as the record writes it, empty before one is chosen. A connection to the
+    /// placeholder range that names no host is written with the address it asked for: nothing else
+    /// says what it tried to reach.
     fn dialedText(self: *const Connection, buf: *[64]u8) []const u8 {
-        const a = self.dialed orelse return "";
-        return a.written(buf);
+        if (self.dialed) |a| return a.written(buf);
+        const a = self.asked orelse return "";
+        return if (self.host.len == 0 and placeholders.isPlaceholder(a)) a.written(buf) else "";
     }
 
     /// What the registry hands a connection it lets through: the policy it was decided by.
@@ -1194,7 +1197,16 @@ const Connection = struct {
                 self.refuse("network-closed", clienthello.alert_access_denied, null);
                 return;
             },
-            .open, .limited => {},
+            // The network stack hands over every connection to the placeholder range. An open
+            // computer is given no placeholder, so there the range is only what a proxy or VPN on
+            // this Mac answers with: out of reach, and refused without waiting for a hello.
+            .open => if (self.asked) |a| if (placeholders.isPlaceholder(a)) {
+                self.dialed = a;
+                self.send_tls_alert = false;
+                self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, null);
+                return;
+            },
+            .limited => {},
         }
         const allow_plain_tcp = self.named == null and switch (initial_mode) {
             .open => true,
@@ -6158,6 +6170,93 @@ test "denied TCP handoff notifications record refused private and outbound attem
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"169.254.169.254:80\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"192.168.1.1:80\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"93.184.216.34:443\",\"way\":\"refused\",\"why\":\"outbound-denied\"") != null);
+}
+
+test "a connection handed over to a placeholder waits for your answer, and only the name it was given for may use it" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    var cfg_buf: [512]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"limited\",\"ask_unlisted\":true,\"allow\":[\"listed.example\"],\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    const h = try Harness.create(cfg, null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "placeholder");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const dst = placeholders.address(h.shared.placeholders.give("new.example").?, 443);
+    var buf: [4096]u8 = undefined;
+
+    // Another name on it, listed or not, is refused at once: nothing is held, nothing dialed.
+    const denied = clienthello.alert(clienthello.alert_access_denied);
+    for ([_][]const u8{ "other.example", "listed.example" }) |name| {
+        try testing.expectEqualSlices(u8, &denied, try handOff(path, dst, name, &buf));
+    }
+    var addr_buf: [64]u8 = undefined;
+    var want_buf: [256]u8 = undefined;
+    for ([_][]const u8{ "other.example", "listed.example" }) |name| {
+        const want = try std.fmt.bufPrint(&want_buf, "\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"address-not-resolved-for-host\"", .{ name, dst.written(&addr_buf) });
+        try testing.expect(std.mem.find(u8, try h.lines(), want) != null);
+    }
+    try testing.expectEqual(@as(usize, 0), h.shared.holds.counts().parked);
+
+    const Program = struct {
+        fn run(p: []const u8, a: net.Address, out: *[4096]u8, got: *[]const u8) void {
+            got.* = handOff(p, a, "new.example", out) catch "";
+        }
+    };
+    var got: []const u8 = "";
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, dst, &buf, &got });
+    try waitParked(h, 1);
+    try testing.expectEqual(@as(u32, 0), host.served.load(.acquire));
+    const key = hold.Fingerprint.ofConnection("new.example", 443).key;
+    try testing.expectEqual(hold.Table.Applied.applied, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 }));
+    th.join();
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+}
+
+test "an address of the placeholder range is refused before any hello in an open computer, and recorded with no name in a limited one" {
+    const dst: net.Address = .{ .ip = @bitCast([4]u8{ 198, 18, 0, 1 }), .port = 443 };
+    var buf: [64]u8 = undefined;
+    var path_buf: [128]u8 = undefined;
+    {
+        const h = try Harness.create(
+            \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+        , null);
+        defer h.destroy();
+        const path = try testSocketPath(&path_buf, "range-open");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const fd = try connectUnix(path);
+        defer net.close(fd);
+        const p: Peer = .{ .fd = fd };
+        // Its header alone, no byte after it: the end comes without waiting for one.
+        try p.write(&proxyHeader(dst));
+        try testing.expectEqual(@as(usize, 0), try p.readSome(&buf));
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"host\":\"\",\"address\":\"198.18.0.1:443\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"") != null);
+    }
+    {
+        const h = try Harness.create(
+            \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+        , null);
+        defer h.destroy();
+        const path = try testSocketPath(&path_buf, "range-limited");
+        var l: HandoffListener = undefined;
+        try l.start(h.shared, path, .{});
+        defer l.stop();
+        const fd = try connectUnix(path);
+        defer net.close(fd);
+        const p: Peer = .{ .fd = fd };
+        try p.write(&proxyHeader(dst));
+        try p.write("GET / HTTP/1.1\r\nHost: new.example\r\n\r\n");
+        _ = try p.readSome(&buf);
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"host\":\"\",\"address\":\"198.18.0.1:443\",\"way\":\"refused\",\"why\":\"no-tls-hello\"") != null);
+        try testing.expectEqual(@as(usize, 0), h.shared.holds.counts().parked);
+    }
 }
 
 test "B20h: an open computer's unparseable model request fails closed before reaching the host" {
