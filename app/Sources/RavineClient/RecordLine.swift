@@ -293,11 +293,15 @@ public struct RecordLine: Hashable, Sendable {
     public var taken: Bool? { fields["taken"]?.boolValue }
     /// For `computer_checkpoint`: the text the checkpoint was asked for with, if any.
     public var label: String? { fields["label"]?.stringValue }
-    /// Whether the line is the disk tap's mark of a checkpoint's moment: a word of Ravine's to
-    /// itself, by which it puts each file under the checkpoint that holds it. Nothing happened: only
-    /// the raw log shows it (`engine/src/receipts/disk_tap.zig`, `isMark`).
+    /// Whether the line is a mark of a checkpoint's moment, which each source of a computer's helper
+    /// writes: a word of Ravine's to itself, by which it puts each line under the checkpoint it came
+    /// before. Nothing happened: only the raw log shows it (`engine/src/receipts/tap.zig`, `isMark`).
     public var isMomentMark: Bool {
-        kind == .control && source == .outside("disk_tap") && fields["control"]?.stringValue == "checkpoint_moment"
+        guard kind == .control, fields["control"]?.stringValue == "checkpoint_moment" else { return false }
+        return switch (source) {
+        case .outside("boundary"), .outside("disk_tap"), .inside("kernel_ring"), .inside("cli_report"): true
+        default: false
+        }
     }
 
     /// The engine event a fact of source `engine_event` records, read back from its fields.
