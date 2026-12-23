@@ -596,6 +596,8 @@ pub const Link = struct {
     marks: [stream_count]enum { in, owed, late } = @splat(.in),
     /// Nothing reads the disk's changes: said after each mark, so in the span of each checkpoint.
     disk_unread: bool = false,
+    /// Nothing reads the kernel's reports: the same.
+    kernel_unread: bool = false,
     /// The kernel's report rings, while something reads them; and whether the guest's kernel laid
     /// them out.
     rings: ?ring_drain.Region = null,
@@ -854,10 +856,20 @@ pub const Link = struct {
     /// The rings `region` hold what the guest's kernel reports from now on, and something reads them
     /// (`ringsRead`); null once nothing does. `region` stays until then.
     pub fn readsRings(l: *Link, region: ?ring_drain.Region) void {
+        l.setRings(region, false);
+    }
+
+    /// The rings were unmapped while they were read, and nothing looks at them again: how many reports
+    /// were left in them is not known, and one is said missing.
+    pub fn ringsUnmapped(l: *Link) void {
+        l.setRings(null, true);
+    }
+
+    fn setRings(l: *Link, region: ?ring_drain.Region, unmapped: bool) void {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
-            if (region == null) l.sayUnread();
+            if (region == null) l.sayUnread(unmapped);
             l.rings = region;
             l.rings_laid_out = false;
             l.rings_read = null;
@@ -880,16 +892,20 @@ pub const Link = struct {
     /// Nothing reads the rings again: a gap for what lies in them unread, for what was passed over
     /// since the last record handed on, and for what the kernel dropped since its last report, which
     /// only a next one would have said. A place unread may be a piece of a report: the gap may be wider
-    /// than what was lost, never narrower. Under the lock.
-    fn sayUnread(l: *Link) void {
+    /// than what was lost, never narrower, but for rings `unmapped`, which are not looked at. Under the
+    /// lock.
+    fn sayUnread(l: *Link, unmapped: bool) void {
         const region = l.rings orelse return;
+        if (unmapped) l.streams[indexOf(.kernel_ring)].skip(1);
         const read = l.rings_read orelse return;
         for ([_]ring_drain.Ring{ .proc, .file }) |ring| {
             const i = @backingInt(ring);
-            const head = ring_drain.headWord(region, ring);
-            const ahead: u32 = @as(u32, @truncate(head)) -% @as(u32, @truncate(read.cursor[i]));
-            // Further on than the ring holds, it is the guest's own making.
-            const theirs = if (ahead <= read.nslots[i]) ahead + ((head >> 32) & ring_drain.drops_max) else 0;
+            const theirs = if (unmapped) 0 else blk: {
+                const head = ring_drain.headWord(region, ring);
+                const ahead: u32 = @as(u32, @truncate(head)) -% @as(u32, @truncate(read.cursor[i]));
+                // Further on than the ring holds, it is the guest's own making.
+                break :blk if (ahead <= read.nslots[i]) ahead + ((head >> 32) & ring_drain.drops_max) else 0;
+            };
             l.streams[indexOf(.kernel_ring)].skip((read.unsaid[i] + theirs) -| l.kernel_told[i]);
             l.kernel_told[i] = 0;
         }
@@ -1033,7 +1049,12 @@ pub const Link = struct {
     }
 
     fn putOwed(l: *Link, m: *Moment) void {
-        if (l.putMark(.kernel_ring, m.id, m.late, !m.passed)) m.in = true else m.late = true;
+        if (!l.putMark(.kernel_ring, m.id, m.late, !m.passed)) {
+            m.late = true;
+            return;
+        }
+        m.in = true;
+        if (l.kernel_unread) l.streams[indexOf(.kernel_ring)].skip(1);
     }
 
     /// Puts in the mark there was no room for, and lets go of the moments that are over: under the
@@ -1062,6 +1083,19 @@ pub const Link = struct {
         l.mutex.lock();
         defer l.mutex.unlock();
         l.disk_unread = true;
+    }
+
+    /// Nothing reads the kernel's reports in this run: one is said missing now, and again after each
+    /// mark.
+    pub fn kernelUnread(l: *Link) void {
+        {
+            l.mutex.lock();
+            defer l.mutex.unlock();
+            l.kernel_unread = true;
+            l.mark(.kernel_ring);
+            l.streams[indexOf(.kernel_ring)].skip(1);
+        }
+        l.notify();
     }
 
     /// A gap of the disk tap's that the helper found itself: under the lock.
@@ -1987,6 +2021,20 @@ fn kernelKind(r: *const ring_drain.Record) ?[]const u8 {
     };
 }
 
+/// `text`, cut at some byte, without the start of a character the cut left at its end.
+fn wholeChars(text: []const u8) []const u8 {
+    var back: usize = 1;
+    while (back <= @min(text.len, 3)) : (back += 1) {
+        const b = text[text.len - back];
+        if (b & 0xc0 == 0x80) continue;
+        const len = std.unicode.utf8ByteSequenceLength(b) catch |err| switch (err) {
+            error.Utf8InvalidStartByte => return text,
+        };
+        return if (len > back) text[0 .. text.len - back] else text;
+    }
+    return text;
+}
+
 fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.Record) std.Io.Writer.Error!void {
     try jw.beginObject();
     try jwField(jw, "op", @tagName(r.kind));
@@ -1998,12 +2046,17 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
             // The kernel writes the parent's serial in `tid` and the child's in `pser`.
             .fork => try jwField(jw, "parent", r.tid),
             .exec => {
+                // The kernel keeps the first bytes of a long list, and none it could not read, and says
+                // how long the whole was. A piece out of place ends the text there.
+                const cut = r.flags & (ring_drain.f_trunc | ring_drain.f_fault) != 0 or !r.text_whole;
+                const text = if (cut) wholeChars(r.text) else r.text;
                 try jw.objectField("argv");
                 try jw.beginArray();
-                var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.text, "\x00"), 0);
+                // A NUL ends each argument, the last too.
+                var parts = std.mem.splitScalar(u8, if (std.mem.endsWith(u8, text, "\x00")) text[0 .. text.len - 1] else text, 0);
                 var room: usize = 2 * name_json_max;
                 var wrote: Wrote = .{};
-                while (parts.next()) |a| {
+                if (!cut or text.len > 0) while (parts.next()) |a| {
                     // The quotes and the comma of each count too: a program may have thousands.
                     wrote.cut = room < 3;
                     if (wrote.cut) break;
@@ -2012,13 +2065,21 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                     wrote.escaped = wrote.escaped or one.escaped;
                     wrote.cut = one.cut;
                     if (wrote.cut) break;
-                }
+                };
                 try jw.endArray();
-                try jwHow(jw, "argv", wrote, r.text);
-                // Nothing says which of them was escaped: the digest tells two such lists apart.
-                if (wrote.escaped and !wrote.cut) {
-                    var hex: [16]u8 = undefined;
-                    try jwField(jw, "argv_digest", digestOf(r.text, &hex));
+                if (cut) {
+                    if (wrote.escaped) try jwField(jw, "argv_escaped", true);
+                    try jwField(jw, "argv_cut", true);
+                    // With no digest: two commands that start the same would have the same one.
+                    const all = r.aux >> 32;
+                    if (all > text.len) try jwField(jw, "argv_bytes", all);
+                } else {
+                    try jwHow(jw, "argv", wrote, r.text);
+                    // Nothing says which of them was escaped: the digest tells two such lists apart.
+                    if (wrote.escaped and !wrote.cut) {
+                        var hex: [16]u8 = undefined;
+                        try jwField(jw, "argv_digest", digestOf(r.text, &hex));
+                    }
                 }
             },
             .exit => try jwField(jw, "exit_code", r.aux32),
@@ -2037,7 +2098,10 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 try jwName(jw, "old_name", parts.old.slice());
                 try jwField(jw, "old_dir", parts.old_dir);
             },
-            else => if (r.text.len > 0) try jwName(jw, "name", r.text),
+            else => if (r.text.len > 0) {
+                try jwName(jw, "name", if (r.text_whole) r.text else wholeChars(r.text));
+                if (!r.text_whole) try jwField(jw, "name_cut", true);
+            },
         }
     } else {
         var b: [64]u8 = undefined;
@@ -2987,6 +3051,94 @@ test "what the rings still hold as nothing reads them any more is one gap up to 
     // The four places, and the mark that waited.
     try testing.expectEqualStrings("m0, gap 5, m2 late, ", try kernelSays(link, &out));
     try testing.expectEqual(@as(usize, 0), link.moments_len);
+}
+
+test "a command keeps the empty arguments it ends with" {
+    const out = try testing.allocator.alloc(u8, 4 * 1024);
+    defer testing.allocator.free(out);
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 3, .dev = 0, .aux32 = 0, .aux = 0, .text = "", .text_whole = true, .passed_over_before = 0 };
+    for ([_][2][]const u8{
+        .{ "grep\x00\x00", "\"argv\":[\"grep\",\"\"]}" },
+        .{ "git\x00commit\x00-m\x00\x00", "\"argv\":[\"git\",\"commit\",\"-m\",\"\"]}" },
+        .{ "\x00", "\"argv\":[\"\"]}" },
+        .{ "ls\x00", "\"argv\":[\"ls\"]}" },
+    }) |case| {
+        r.text = case[0];
+        const fields = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+        errdefer std.debug.print("{s}\n", .{fields});
+        try testing.expect(std.mem.endsWith(u8, fields, case[1]));
+    }
+}
+
+test "a command the kernel cut says so, and how long it was" {
+    const out = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(out);
+    // What `__ravine_exec` sends of `sh -c '<5,000 bytes>'`: the first 1,024 bytes, `f_trunc`, and the
+    // whole length in the high half of `aux`.
+    const args = "sh\x00-c\x00" ++ @as([1018]u8, @splat('x'));
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = ring_drain.f_trunc, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 3, .dev = 0, .aux32 = 0, .aux = args.len | (5007 << 32), .text = args, .text_whole = true, .passed_over_before = 0 };
+    const cut = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, cut, "xxx\"],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // Bytes that are no text are said escaped, with no digest of a part.
+    r.text = "sh\x00\xff";
+    const escaped = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, escaped, "],\"argv_escaped\":true,\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // The start of a character the cut left is no byte of a name.
+    r.text = "sh\x00caf\xc3";
+    const halved = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, halved, "\"argv\":[\"sh\",\"caf\"],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // The kernel could not read them: all it says is how many they were.
+    r.flags = ring_drain.f_fault;
+    r.text = "";
+    const unread = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, unread, "\"argv\":[],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // A piece out of place, of a command and of a name.
+    r.flags = 0;
+    r.text = "sh\x00-c";
+    r.text_whole = false;
+    const torn = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, torn, "\"argv\":[\"sh\",\"-c\"],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    r.kind = .create;
+    r.ring = .file;
+    const name = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, name, ",\"name_cut\":true}"));
+    r.kind = .exec;
+    r.ring = .proc;
+    r.text_whole = true;
+    // Whole, it says nothing.
+    r.flags = 0;
+    r.text = "sh\x00-c\x00true\x00";
+    r.aux = r.text.len | (@as(u64, r.text.len) << 32);
+    const whole = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, whole, "\"argv\":[\"sh\",\"-c\",\"true\"]}"));
+}
+
+test "rings unmapped while they were read are not looked at again, and a report is said missing" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true });
+    defer link.destroy();
+    var t = try TestRings.make();
+    link.diskAt(0);
+    // The rings on pages of their own, as libkrun maps the guest's memory.
+    const len = std.mem.alignForward(usize, t.region.len, std.heap.pageSize());
+    const raw = c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    try testing.expect(raw != c.MAP_FAILED);
+    const pages: [*]align(8) u8 = @ptrCast(@alignCast(raw));
+    @memcpy(pages[0..t.region.len], t.region);
+    const on_heap = t.region;
+    t.region = pages[0..on_heap.len];
+    testing.allocator.free(on_heap);
+    link.readsRings(t.region);
+    var reader = try ring_drain.Reader.init(t.region);
+    t.write(0, t.reserve(0), 10);
+    t.read(&reader, link);
+    // Written, and not read before the pages go.
+    t.write(0, t.reserve(0), 11);
+    try testing.expectEqual(@as(c_int, 0), c.munmap(@alignCast(raw), len));
+    link.ringsUnmapped();
+    link.diskAt(2);
+    try testing.expectEqualStrings("m0, 10@0, gap 1, m2, ", try kernelSays(link, &out));
 }
 
 test "a guest that never writes a report it reserved, says its ring is further on than it can be, or whose rings do not read holds up no mark past its time" {

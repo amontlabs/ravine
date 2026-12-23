@@ -17,7 +17,8 @@
 //!    callbacks on 2202, the boundary's authority on 2203, the services of your Mac on 2206 and
 //!    their ports on 2207), hvc0 on a pty read into
 //!    `console.log`, a balloon, a random number device and the stop device.
-//! 5. **Control.** `{data}/h/<hex16>.sock`, served to every connection at once (`serve.zig`).
+//! 5. **Control.** `{data}/h/<hex16>.sock`, served to every connection at once (`serve.zig`). The
+//!    computer's other sockets are beside it (`control.Socket`).
 //!
 //! From the start, the lines of the boundary, the disk tap and Ravine's kernel go to the engine's
 //! recorder on `{data}/run/record.sock`, and the matcher's opinions to
@@ -138,6 +139,8 @@ pub const Options = struct {
     say: ?*const fn (line: []const u8) void = null,
     /// hvc0 on a pty read into `console.log`; false: libkrun's log.
     pty: bool = true,
+    /// How large `console.log` and `krun.log` grow, each.
+    log_max: u64 = daemon.bounded_log.size_max,
     /// How often the lease is read while the lock is held by another helper.
     lock_poll_ms: u32 = 100,
     /// How often the supervisor looks at gvproxy and the store.
@@ -147,9 +150,9 @@ pub const Options = struct {
     names_wait_ms: u32 = 1000,
     /// The link of the computer's lines to the engine's recorder.
     record: record_mod.Options = .{},
-    /// What a `signin.sock` sender has to finish its frame.
+    /// What a sender of a sign-in link has to finish its frame.
     links_frame_timeout_ms: u32 = signin_mod.frame_timeout_ms,
-    /// What a `ca.sock` reader has to take the authority PEM and close.
+    /// What a reader of the authority has to take its PEM text and close.
     ca_send_timeout_ms: u32 = net_mod.ca_send_timeout_ms,
 };
 
@@ -279,14 +282,20 @@ pub const Runner = struct {
     // The machine.
     vm: ?krun.Vm = null,
     handle: ?krun.Handle = null,
-    krun_log: Fd = -1,
+    krun_log: daemon.bounded_log.Log = .{},
     pty: ?process.Pty = null,
-    console_log: Fd = -1,
+    console_log: daemon.bounded_log.Log = .{},
     /// The report rings and their reader. Once the threads run, read and set under
     /// `bridge_mutex` only.
     reader: ?ring_drain.Reader = null,
     region: ?ring_drain.Region = null,
-    /// The helper's own mapping of the rings, which `region` is in: unmapped at its end.
+    /// The guest's vCPUs are asked to stop, or stopped: a report one of them was writing stays half
+    /// written, for as long as the pause lasts.
+    vcpus_held: std.atomic.Value(bool) = .init(false),
+    /// The machine has rings, and nothing can read them. Set before the machine runs.
+    rings_unread: bool = false,
+    /// The helper's own mapping of the rings, which `region` is in: unmapped at its end. Null where
+    /// `region` is libkrun's.
     ring_alias: ?ring_map.Alias = null,
 
     // Threads and sockets.
@@ -352,6 +361,32 @@ pub const Runner = struct {
         return r.sock_buf[0..r.sock_len :0];
     }
 
+    /// Where the computer's other sockets are.
+    pub fn sockets(r: *const Runner) control.Sockets {
+        return .{ .data_dir = r.opts.data, .computer = r.opts.computer };
+    }
+
+    /// Makes the folder of the helpers' sockets. The computer's own folder may hold those of a helper
+    /// that kept them there: the lock is held, so none is in use.
+    fn makeSocketsFolder(r: *const Runner) !void {
+        var buf: sys.PathBuf = undefined;
+        sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/h", .{r.opts.data})) catch |err| switch (err) {
+            // There already, or not makeable: the listener says which.
+            error.WriteFailed => {},
+        };
+        for ([_][]const u8{ "ssh.sock", "signin.sock", "callback.sock", "ports.sock", "ca.sock", "env.sock", "services.sock", "services-list.sock", "handoff.sock" }) |name| {
+            const old = try r.pathIn(&buf, name);
+            const info = sys.stat(old) catch continue;
+            switch (info.kind) {
+                .socket => sys.unlink(old) catch |err| switch (err) {
+                    // It stays, unused, until the computer goes.
+                    error.WriteFailed => {},
+                },
+                .file, .directory, .symlink, .other => {},
+            }
+        }
+    }
+
     fn pathIn(r: *const Runner, buf: *sys.PathBuf, name: []const u8) error{NameTooLong}![:0]const u8 {
         return sys.pathZ(buf, "{s}/{s}", .{ r.dir(), name });
     }
@@ -378,10 +413,11 @@ pub const Runner = struct {
         if (r.opts.shipped_roots) |read| r.roots_load = mac_roots.Load.begin(r.gpa, read) catch null;
         try r.startRecord();
         try r.startStorage();
+        try r.makeSocketsFolder();
         r.useShippedRoots();
         r.net_started = true;
         r.net.hold_events = .{ .ctx = r, .held = heldEvent, .spent = spentEvent, .ended = endedEvent };
-        try r.net.start(r.dir(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
+        try r.net.start(r.dir(), r.sockets(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
         r.dropHeldRoots();
         try r.buildMachine();
         try r.startControl();
@@ -713,36 +749,37 @@ pub const Runner = struct {
 
     fn buildMachine(r: *Runner) !void {
         var lb: sys.PathBuf = undefined;
-        r.krun_log = try sys.open(try r.pathIn(&lb, "krun.log"), .append_create);
-        try r.lib.initLog(r.krun_log, krun.log_level_warn, null);
+        r.krun_log = try .open(try r.pathIn(&lb, "krun.log"), r.opts.log_max);
+        // The file itself, no pipe: what libkrun says as it ends the process is in it.
+        try r.lib.initLog(r.krun_log.fd, krun.log_level_warn, null);
         var cmd_buf: [512]u8 = undefined;
         const cmd = try r.cmdline(&cmd_buf);
         var disk_buf: sys.PathBuf = undefined;
         const disk_path = try r.pathIn(&disk_buf, storage.chain.disk_name);
         const disks = [_]krun.Disk{.{ .id = "root", .path = disk_path, .sync_mode = krun.sync_mode_full, .hook = &r.block }};
-        var ssh_buf: sys.PathBuf = undefined;
-        var links_buf: sys.PathBuf = undefined;
-        var cb_buf: sys.PathBuf = undefined;
-        var ca_buf: sys.PathBuf = undefined;
-        var env_buf: sys.PathBuf = undefined;
-        var services_buf: sys.PathBuf = undefined;
-        var services_list_buf: sys.PathBuf = undefined;
-        var agent_buf: sys.PathBuf = undefined;
+        var ssh_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var links_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var cb_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var ca_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var env_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var services_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var services_list_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        var agent_buf: [io.socket.path_len_max + 1]u8 = undefined;
         const ports = [_]krun.VsockPort{
-            .{ .port = 22, .path = try r.pathIn(&ssh_buf, "ssh.sock"), .listen = true },
+            .{ .port = 22, .path = try r.sockets().path(&ssh_buf, .ssh), .listen = true },
             // The guest connects out: libkrun connects to the helper's socket.
-            .{ .port = signin_mod.browser_port, .path = try r.pathIn(&links_buf, "signin.sock"), .listen = false },
-            .{ .port = signin_mod.callback_port, .path = try r.pathIn(&cb_buf, "callback.sock"), .listen = true },
-            // The helper connects in: libkrun connects `ports.sock` to the guest's port agent.
-            .{ .port = ports_mod.agent_port, .path = try r.pathIn(&agent_buf, "ports.sock"), .listen = true },
+            .{ .port = signin_mod.browser_port, .path = try r.sockets().path(&links_buf, .signin), .listen = false },
+            .{ .port = signin_mod.callback_port, .path = try r.sockets().path(&cb_buf, .callback), .listen = true },
+            // The helper connects in: libkrun connects the `ports` socket to the guest's port agent.
+            .{ .port = ports_mod.agent_port, .path = try r.sockets().path(&agent_buf, .ports), .listen = true },
             // The guest reads the boundary's authority: libkrun connects to the helper's socket.
-            .{ .port = net_mod.ca_port, .path = try r.pathIn(&ca_buf, "ca.sock"), .listen = false },
-            // The guest reads attached placeholder env vars (never real values): libkrun connects to env.sock (`B2`).
-            .{ .port = net_mod.env_port, .path = try r.pathIn(&env_buf, "env.sock"), .listen = false },
+            .{ .port = net_mod.ca_port, .path = try r.sockets().path(&ca_buf, .ca), .listen = false },
+            // The guest reads attached placeholder env vars (never real values): libkrun connects to the `env` socket (`B2`).
+            .{ .port = net_mod.env_port, .path = try r.sockets().path(&env_buf, .env), .listen = false },
             // The guest calls the services of your Mac it is granted, and reads their ports:
             // libkrun connects to the boundary's sockets (`host-service-channel`).
-            .{ .port = net_mod.services_port, .path = try r.pathIn(&services_buf, "services.sock"), .listen = false },
-            .{ .port = net_mod.services_list_port, .path = try r.pathIn(&services_list_buf, "services-list.sock"), .listen = false },
+            .{ .port = net_mod.services_port, .path = try r.sockets().path(&services_buf, .services), .listen = false },
+            .{ .port = net_mod.services_list_port, .path = try r.sockets().path(&services_list_buf, .services_list), .listen = false },
         };
         var console: krun.Console = .log;
         if (r.opts.pty) {
@@ -750,7 +787,7 @@ pub const Runner = struct {
                 r.pty = p;
                 console = .{ .pty = p.slave };
                 var cl: sys.PathBuf = undefined;
-                r.console_log = try sys.open(try r.pathIn(&cl, "console.log"), .append_create);
+                r.console_log = try .open(try r.pathIn(&cl, "console.log"), r.opts.log_max);
             } else |err| switch (err) {
                 // No terminal to be had: hvc0 goes to libkrun's log, escaped and bounded there.
                 error.Unavailable => {},
@@ -771,33 +808,34 @@ pub const Runner = struct {
         r.vm = try krun.Vm.build(r.lib, &cfg, null);
         const vm = if (r.vm) |*v| v else return error.NoMachine;
         r.handle = try vm.handle(null);
-        if (vm.ringSlice()) |region| {
-            if (ring_map.owned) {
-                // The helper's own mapping of the rings, or none: never libkrun's, which goes
-                // when its loop ends while the helper's loops may still read it.
-                if (ring_map.alias(region)) |a| {
-                    r.ring_alias = a;
-                    r.region = a.region;
-                }
-            } else {
-                r.region = region;
-            }
-        } else |err| switch (err) {
+        const region = vm.ringSlice() catch |err| switch (err) {
             // A machine with no ring reports nothing: the matcher hears only the disk.
-            error.NoRing, error.Unaligned, error.TooSmall, error.TooLarge => {},
-        }
+            error.NoRing => return,
+            error.Unaligned, error.TooSmall, error.TooLarge => return r.ringsUnread(@errorName(err)),
+        };
+        if (ring_map.alias(region)) |a| {
+            r.ring_alias = a;
+            r.region = a.region;
+        } else if (ring_map.owned) {
+            // Never libkrun's mapping where the helper can have its own: libkrun's goes when its loop
+            // ends, while the helper's loops may still read it.
+            r.ringsUnread("they could not be mapped");
+        } else r.region = region;
+    }
+
+    /// Nothing reads the reports of the guest's kernel in this run: the log says why, and the record
+    /// that they are missing, in the span of each checkpoint.
+    fn ringsUnread(r: *Runner, why: []const u8) void {
+        r.sayLine("the reports of the computer's kernel are not read in this run: {s}", .{why});
+        r.rings_unread = true;
+        if (r.link) |l| l.kernelUnread();
     }
 
     fn startControl(r: *Runner) !void {
-        var hb: sys.PathBuf = undefined;
-        const h_dir = try sys.pathZ(&hb, "{s}/h", .{r.opts.data});
-        sys.mkdirPrivate(h_dir) catch |err| switch (err) {
-            // There already, or not makeable: the listener says which.
-            error.WriteFailed => {},
-        };
-        try r.ports.init(r.gpa, &r.server, r.dir());
+        var pb: [io.socket.path_len_max + 1]u8 = undefined;
+        try r.ports.init(r.gpa, &r.server, try r.sockets().path(&pb, .callback));
         r.ports_ready = true;
-        try r.reached.init(r.gpa, &r.server, r.dir(), r.opts.computer);
+        try r.reached.init(r.gpa, &r.server, try r.sockets().path(&pb, .ports), r.opts.computer);
         r.reached_ready = true;
         r.reached.boundary = .{ .ctx = r, .connect_fn = previewConnect, .refuse_fn = previewRefuse };
         r.server = .{
@@ -808,17 +846,17 @@ pub const Runner = struct {
         };
         try r.server.start();
         r.serving = true;
-        var sb: sys.PathBuf = undefined;
+        var sb: [io.socket.path_len_max + 1]u8 = undefined;
         r.links = .{
             .server = &r.server,
             .owed = &r.owed_links,
-            .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")),
+            .listener = try control.Listener.open(try r.sockets().path(&sb, .signin)),
             .frame_timeout_ms = r.opts.links_frame_timeout_ms,
         };
         try r.links.start();
         r.links_running = true;
-        var eb: sys.PathBuf = undefined;
-        r.env_server = .{ .listener = try control.Listener.open(try r.pathIn(&eb, "env.sock")) };
+        var eb: [io.socket.path_len_max + 1]u8 = undefined;
+        r.env_server = .{ .listener = try control.Listener.open(try r.sockets().path(&eb, .env)) };
         try r.env_server.start();
         r.env_running = true;
         try r.reached.startProbe();
@@ -866,7 +904,7 @@ pub const Runner = struct {
         // stays until its end; with none, nothing reads the rings again.
         if (r.ring_alias == null) {
             r.bridge_mutex.lock();
-            if (r.link) |l| l.readsRings(null);
+            if (r.link) |l| l.ringsUnmapped();
             r.region = null;
             r.reader = null;
             r.letBridgeGo();
@@ -973,9 +1011,7 @@ pub const Runner = struct {
         r.vault.wipeAll();
         for (&r.secrets) |*s| s.wipe();
         if (r.pty) |*p| p.close();
-        for ([_]Fd{ r.console_log, r.krun_log }) |fd| {
-            if (fd >= 0) sys.close(fd);
-        }
+        for ([_]*daemon.bounded_log.Log{ &r.console_log, &r.krun_log }) |l| l.close();
         if (r.signals) |*w| w.deinit();
         if (r.wake) |*w| w.deinit();
         if (r.held) |*l| l.release();
@@ -1028,6 +1064,8 @@ pub const Runner = struct {
             if (r.stopping.load(.acquire)) return;
             if (r.hook_ready) r.hook.nudge();
             r.tick();
+            // libkrun writes it, and never looks at how large it is.
+            r.krun_log.hold();
             // With no lock of the runner's: a monitor that does not read is waited for, briefly.
             r.sayOwed();
         }
@@ -1079,7 +1117,9 @@ pub const Runner = struct {
             .booted => {
                 const h = r.handle orelse return;
                 r.reached.setPaused(true);
+                r.vcpus_held.store(true, .release);
                 h.pauseWait(pause_timeout_ms, null) catch {
+                    r.vcpus_held.store(false, .release);
                     r.reached.setPaused(false);
                     return;
                 };
@@ -1113,7 +1153,10 @@ pub const Runner = struct {
         while (!r.stopping.load(.acquire)) {
             r.sleepOrWake(20);
             if (r.stopping.load(.acquire)) break;
-            r.drain();
+            r.bridge_mutex.lock();
+            defer r.letBridgeGo();
+            r.drainRingsAs(if (r.vcpus_held.load(.acquire)) .again else .timed);
+            r.settleLocked();
         }
         // Once more as the machine stops: the guest's last reports, from the helper's own
         // mapping of the rings where there is one.
@@ -1147,20 +1190,38 @@ pub const Runner = struct {
 
     fn drainLocked(r: *Runner) void {
         r.drainRingsLocked();
+        r.settleLocked();
+    }
+
+    /// The facts the rings were read for are given, and what the matcher decides is written.
+    fn settleLocked(r: *Runner) void {
         r.bridge.flushFacts();
         r.noteOpinions();
     }
 
+    fn drainRingsLocked(r: *Runner) void {
+        r.drainRingsAs(.again);
+    }
+
+    /// Whether the guest had time to write what it reserved since the last drain that was `timed`:
+    /// only then is a report still unwritten held against it (`Reader.counts_stalls`). A drain a
+    /// commit, a connection or a checkpoint asks for may follow another at once.
+    const Drained = enum { timed, again };
+
     /// Drains the rings while a drain fills its budget, `drain_slots` slots of each ring a
     /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
     /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
-    fn drainRingsLocked(r: *Runner) void {
+    fn drainRingsAs(r: *Runner, how: Drained) void {
         // However it ends: a mark waits for what is read here, and for a time.
         defer if (r.link) |l| l.ringsRead(if (r.reader) |*reader| .of(reader) else null);
-        const region = r.region orelse return r.bridge.ringsGone();
+        const region = r.region orelse return if (r.rings_unread) r.bridge.ringsUnread() else r.bridge.ringsGone();
         if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
         const reader = if (r.reader) |*x| x else return;
-        for (0..drain_batches) |_| {
+        for (0..drain_batches) |i| {
+            reader.counts_stalls = switch (how) {
+                .timed => i == 0,
+                .again => false,
+            };
             const stops = r.bridge.drainRings(reader, region, drain_slots);
             const more = for (stops) |st| switch (st) {
                 .budget => break true,
@@ -1219,9 +1280,7 @@ pub const Runner = struct {
             // The buffer holds every line one read can end: what did not fit is dropped.
             error.WriteFailed => {},
         };
-        sys.writeAll(r.console_log, wr.buffered()) catch |err| switch (err) {
-            error.WriteFailed => {},
-        };
+        r.console_log.write(wr.buffered());
     }
 
     fn signalLoop(r: *Runner) void {
@@ -1451,8 +1510,8 @@ pub const Runner = struct {
     fn connect(ctx: *anyopaque, port: u16) ?Fd {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (port != 22) return null;
-        var buf: sys.PathBuf = undefined;
-        const path = r.pathIn(&buf, "ssh.sock") catch return null;
+        var buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const path = r.sockets().path(&buf, .ssh) catch return null;
         // A computer with no host key pinned, a fork at its first boot, has the guest's pinned
         // first, so the managed entry's strict check passes; one pinned is never read again.
         r.ssh_pin_mutex.lock();
@@ -1641,7 +1700,7 @@ pub const Runner = struct {
         return .ok;
     }
 
-    /// Publishes attached placeholder env vars (`ENV_VAR=ravine-secret-<16hex>\n`) on `env.sock` (`B2`).
+    /// Publishes attached placeholder env vars (`ENV_VAR=ravine-secret-<16hex>\n`) on the `env` socket (`B2`).
     /// Never writes or touches real secret values.
     fn syncEnv(r: *Runner) void {
         if (!r.env_running) return;
@@ -1699,7 +1758,9 @@ pub const Runner = struct {
         // Connections through the computer's ports end before it is paused, and none is taken
         // while it is.
         r.reached.setPaused(true);
+        r.vcpus_held.store(true, .release);
         h.pauseWait(pause_timeout_ms, null) catch {
+            r.vcpus_held.store(false, .release);
             r.reached.setPaused(false);
             return failed;
         };
@@ -1743,6 +1804,7 @@ pub const Runner = struct {
                 if (r.hook_ready) r.hook.stayPaused();
                 r.phase = .paused;
                 r.unsure = false;
+                r.vcpus_held.store(true, .release);
                 r.reached.setPaused(true);
                 return failed;
             },
@@ -1756,6 +1818,7 @@ pub const Runner = struct {
             .unknown => true,
             .done, .late, .refused => false,
         };
+        r.vcpus_held.store(false, .release);
         r.reached.setPaused(false);
         return if (r.unsure) failed else .ok;
     }

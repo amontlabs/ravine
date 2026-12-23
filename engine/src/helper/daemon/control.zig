@@ -66,6 +66,64 @@ pub fn socketPath(buf: *[socket.path_len_max + 1]u8, data_dir: []const u8, compu
     return socket.helperSocketPath(buf, data_dir, computer);
 }
 
+/// The sockets a computer's helper and libkrun open for the guest and for gvproxy, each beside the
+/// control socket: `{data_dir}/h/<hex16>-<name>`. No name is longer than `.sock`, so where the control
+/// socket has room these have too. In the computer's own folder, whose path is longer, a Unix socket
+/// has no room under the home of many an account.
+pub const Socket = enum {
+    ssh,
+    signin,
+    callback,
+    ports,
+    ca,
+    env,
+    services,
+    services_list,
+    handoff,
+
+    pub fn name(s: Socket) []const u8 {
+        return switch (s) {
+            .ssh => "ssh",
+            .signin => "sign",
+            .callback => "call",
+            .ports => "port",
+            .ca => "ca",
+            .env => "env",
+            .services => "serv",
+            .services_list => "list",
+            .handoff => "hand",
+        };
+    }
+};
+comptime {
+    for (std.enums.values(Socket)) |s| {
+        if (1 + s.name().len > ".sock".len) @compileError("a socket's name is longer than the control socket's");
+    }
+}
+
+/// Where the sockets of one computer are.
+pub const Sockets = struct {
+    data_dir: []const u8,
+    computer: u64,
+
+    pub fn path(s: Sockets, buf: *[socket.path_len_max + 1]u8, which: Socket) error{ PathTooLong, BadPath }![:0]const u8 {
+        const main = try socketPath(buf, s.data_dir, s.computer);
+        const at = main.len - ".sock".len;
+        const end = std.fmt.bufPrintSentinel(buf[at..], "-{s}", .{which.name()}, 0) catch |err| switch (err) {
+            error.NoSpaceLeft => return error.PathTooLong,
+        };
+        return buf[0 .. at + end.len :0];
+    }
+
+    /// Removes the socket files left of a computer whose helper ended, the control socket too.
+    pub fn remove(s: Sockets) error{WriteFailed}!void {
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        // With no room for a path, none was made.
+        try sys.unlink(socketPath(&buf, s.data_dir, s.computer) catch return);
+        for (std.enums.values(Socket)) |which| try sys.unlink(s.path(&buf, which) catch return);
+    }
+};
+
 /// The longest rule as a frame carries it, each tab written `\t`, with its quotes and a comma:
 /// a tool rule's eight texts at their longest, or a service rule's at its longest, which names
 /// no host and no kind, and up to `lease.rule_field_values_max` values.
@@ -1047,6 +1105,17 @@ test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot 
     try testing.expectEqual(@as(usize, 103), (try socketPath(&buf, dir[0..79], std.math.maxInt(u64))).len);
     try testing.expectError(error.PathTooLong, socketPath(&buf, &dir, 1));
     try testing.expect(socket.path_len_max >= socket_path_max);
+    // The computer's other sockets have room wherever that one has.
+    const longest: [79]u8 = @splat('d');
+    const others: Sockets = .{ .data_dir = &longest, .computer = std.math.maxInt(u64) };
+    for (std.enums.values(Socket)) |which| {
+        const at = try others.path(&buf, which);
+        try testing.expect(at.len <= socket_path_max);
+        try testing.expect(std.mem.endsWith(u8, at, which.name()));
+    }
+    try testing.expectEqualStrings("/data/h/00000000c0ffee01-list", try (Sockets{ .data_dir = "/data", .computer = 0xc0ffee01 }).path(&buf, .services_list));
+    const too_long: [80]u8 = @splat('d');
+    try testing.expectError(error.PathTooLong, (Sockets{ .data_dir = &too_long, .computer = 1 }).path(&buf, .ca));
 }
 
 test "a status names a fault only when there is one, and is today's line when there is none" {

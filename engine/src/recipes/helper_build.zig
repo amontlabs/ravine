@@ -520,9 +520,20 @@ pub const SshDeliver = struct {
 /// The arguments of one start.
 pub const Args = proc.Argv(39, 8 * sys.path_max);
 
-/// Removes a build computer's folder and what the helper left in it, one folder deep. What
-/// cannot be removed stays in the build's own data directory, where nothing reads it.
+/// Removes a build computer's folder, `{data}/computers/c-<hex16>`, what the helper left in it, one
+/// folder deep, and its sockets. What cannot be removed stays in the build's own data directory, where
+/// nothing reads it.
 fn removeFolder(dir: [:0]const u8) void {
+    const computers = std.fs.path.dirnamePosix(dir) orelse "";
+    const name = std.fs.path.basenamePosix(dir);
+    if (std.fs.path.dirnamePosix(computers)) |data| if (std.fmt.parseInt(u64, name[@min(2, name.len)..], 16)) |id| {
+        const sockets: helper_daemon.control.Sockets = .{ .data_dir = data, .computer = id };
+        sockets.remove() catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+    } else |err| switch (err) {
+        error.InvalidCharacter, error.Overflow => {},
+    };
     sys.removeTreeQuiet(std.heap.page_allocator, dir, 1);
 }
 
