@@ -5134,9 +5134,32 @@ const Mixed = struct {
     secrets: std.ArrayList(ids.SecretId),
     /// The effects handed out and not answered yet.
     out: std.ArrayList(core.EffectRow),
+    focus: Focus,
+
+    const every_step: [40]u32 = blk: {
+        var all: [40]u32 = undefined;
+        for (&all, 0..) |*n, i| n.* = i;
+        break :blk all;
+    };
+
+    /// What a run does most of, for what takes many steps of one kind to meet.
+    const Focus = enum {
+        all,
+        rules,
+        asks,
+
+        /// The steps it picks from, as `step` numbers them.
+        fn steps(f: Focus) []const u32 {
+            return switch (f) {
+                .all => &every_step,
+                .rules => &.{ 0, 1, 2, 3, 8, 11, 12, 20, 21, 22, 23, 24, 25, 26 },
+                .asks => &.{ 0, 1, 2, 3, 4, 5, 8, 31, 32, 33, 34, 35, 37, 38, 39 },
+            };
+        }
+    };
 
     const hosts = [_][]const u8{ "api.acme.dev", "pypi.org" };
-    const rule_ids = [_][]const u8{ "one", "two", "three" };
+    const rule_ids = [_][]const u8{ "one", "two" };
     const tools = [_][]const u8{ "web_search_", "web_fetch_" };
 
     fn take(m: *Mixed) !void {
@@ -5158,21 +5181,35 @@ const Mixed = struct {
 
     fn rule(m: *Mixed, of_acme: bool) !api.Rule {
         const id = rule_ids[m.r.uintLessThan(usize, rule_ids.len)];
-        const host = hosts[m.r.uintLessThan(usize, hosts.len)];
+        // Rules act on each other where they are of one host.
+        const host = hosts[0];
         const tool: api.ToolMatch = if (of_acme or m.r.boolean()) .{ .versioned_prefix = try api.ToolKind.init(tools[m.r.uintLessThan(usize, tools.len)]) } else .none;
         const action = m.r.enumValue(api.RuleAction);
         return if (of_acme) acmeRule(id, action, host, tool) else userRule(id, action, host, tool);
     }
 
     fn step(m: *Mixed) !void {
-        const c = m.computers[m.r.uintLessThan(usize, 2)];
+        // What overlaps is of one computer: the other has a small share.
+        const c = m.computers[@intFromBool(m.r.uintLessThan(u32, 8) == 0)];
         const host = hosts[m.r.uintLessThan(usize, hosts.len)];
         const gen = genOf(m.h, c);
-        switch (m.r.uintLessThan(u32, 40)) {
+        const steps = m.focus.steps();
+        switch (steps[m.r.uintLessThan(usize, steps.len)]) {
             // An answer to what is out, in any order.
-            0...11 => if (m.out.items.len > 0) {
-                const row = m.out.swapRemove(m.r.uintLessThan(usize, m.out.items.len));
-                const outcome: core.effects.DriverOutcome = switch (m.r.uintLessThan(u32, 6)) {
+            0...7 => if (m.out.items.len > 0) {
+                const at = m.r.uintLessThan(usize, m.out.items.len);
+                // What a helper is slow to answer, or never does, is what others overtake.
+                const slow = switch (m.out.items[at].effect) {
+                    .change_rules, .answer_ask => m.r.uintLessThan(u32, 4) > 0,
+                    else => false,
+                };
+                const lost = switch (m.out.items[at].effect) {
+                    .answer_ask => true,
+                    else => false,
+                };
+                if (slow and !lost) return;
+                const row = m.out.swapRemove(at);
+                const outcome: core.effects.DriverOutcome = if (slow) .gave_up else switch (m.r.uintLessThan(u32, 6)) {
                     0 => .gave_up,
                     1 => .{ .failed = .failed },
                     else => .ok,
@@ -5180,25 +5217,25 @@ const Mixed = struct {
                 try m.h.finish(row, outcome);
                 try m.take();
             },
-            12, 13 => try m.call(.{ .computers = .{ .start = .{ .computer = c } } }),
-            14 => try m.call(.{ .computers = .{ .stop = .{ .computer = c } } }),
-            15 => try m.call(.{ .checkpoints = .{ .create = .{ .computer = c, .label = null } } }),
-            16 => try m.call(.{ .checkpoints = .{ .restore = .{ .computer = c, .checkpoint = ids.make(ids.CheckpointId, m.r.intRangeAtMost(u64, 1, 3)) } } }),
-            17 => try m.call(.{ .network = .{ .set_mode = .{ .computer = c, .mode = m.r.enumValue(api.NetworkMode) } } }),
-            18 => try m.call(try hostCall(.allow, c, host)),
-            19 => try m.call(try hostCall(.revoke, c, host)),
-            20 => try m.call(try hostCall(.read, c, host)),
-            21 => try m.call(try hostCall(.unread, c, host)),
-            22, 23 => try m.call(.{ .network = .{ .add_rule = .{ .computer = c, .rule = try m.rule(false) } } }),
-            24, 25, 26 => try m.call(.{ .network = .{ .remove_rule = .{ .computer = c, .id = try api.RuleId.init(rule_ids[m.r.uintLessThan(usize, rule_ids.len)]) } } }),
-            27, 28 => {
+            8...10 => try m.call(.{ .computers = .{ .start = .{ .computer = c } } }),
+            11 => try m.call(.{ .computers = .{ .stop = .{ .computer = c } } }),
+            12 => try m.call(.{ .checkpoints = .{ .create = .{ .computer = c, .label = null } } }),
+            13 => try m.call(.{ .checkpoints = .{ .restore = .{ .computer = c, .checkpoint = ids.make(ids.CheckpointId, m.r.intRangeAtMost(u64, 1, 3)) } } }),
+            14 => try m.call(.{ .network = .{ .set_mode = .{ .computer = c, .mode = m.r.enumValue(api.NetworkMode) } } }),
+            15 => try m.call(try hostCall(.allow, c, host)),
+            16 => try m.call(try hostCall(.revoke, c, host)),
+            17 => try m.call(try hostCall(.read, c, host)),
+            18 => try m.call(try hostCall(.unread, c, host)),
+            19 => try m.call(.{ .network = .{ .add_rule = .{ .computer = c, .rule = try m.rule(false) } } }),
+            20, 21 => try m.call(.{ .network = .{ .remove_rule = .{ .computer = c, .id = try api.RuleId.init(rule_ids[m.r.uintLessThan(usize, rule_ids.len)]) } } }),
+            22, 23, 24 => {
                 var items: [3]input.ExtensionItem = undefined;
                 var n: usize = 0;
                 if (m.r.boolean()) {
                     items[n] = .{ .host = try api.Host.init(host) };
                     n += 1;
                 }
-                for (0..m.r.uintLessThan(usize, 3)) |_| {
+                for (0..m.r.intRangeAtMost(usize, 1, 2)) |_| {
                     items[n] = .{ .rule = try m.rule(true) };
                     n += 1;
                 }
@@ -5207,13 +5244,13 @@ const Mixed = struct {
                 m.next += 1;
                 try m.take();
             },
-            29, 30 => try m.call(try disableCall(c)),
-            31 => try m.call(try removeCall()),
-            32 => {
+            25, 26 => try m.call(try disableCall(c)),
+            27 => try m.call(try removeCall()),
+            28 => {
                 var name: [16]u8 = undefined;
                 try m.call(try secretAdd(try std.fmt.bufPrint(&name, "s{d}", .{m.r.uintLessThan(u32, 3)}), host, "a-secret-value"));
             },
-            33, 34 => if (m.secrets.items.len > 0) {
+            29, 30 => if (m.secrets.items.len > 0) {
                 const s = m.secrets.items[m.r.uintLessThan(usize, m.secrets.items.len)];
                 try m.call(.{ .secrets = switch (m.r.uintLessThan(u32, 4)) {
                     0 => .{ .delete = .{ .secret = s } },
@@ -5221,11 +5258,11 @@ const Mixed = struct {
                     else => .{ .attach = .{ .secret = s, .computer = c, .env_var = try api.EnvVar.init(if (m.r.boolean()) "KEY" else "TOKEN") } },
                 } });
             },
-            35, 36 => {
-                try m.h.run(try heldOf(c, gen, @intCast(m.r.intRangeAtMost(u32, 1, 2)), host, 0, m.r.uintLessThan(u16, 2)));
+            31, 32 => {
+                try m.h.run(try heldOf(c, gen, 1, hosts[1], 0, 1));
                 try m.take();
             },
-            37 => if (m.h.state.ask_lines.len > 0) {
+            33...35 => if (m.h.state.ask_lines.len > 0) {
                 const line = m.h.state.ask_lines.items[m.r.uintLessThan(usize, m.h.state.ask_lines.len)];
                 if (m.r.boolean()) {
                     try m.h.run(.{ .observation = .{ .yes_spent = .{ .computer = line.computer, .helper_gen = genOf(m.h, line.computer), .fingerprint = line.fingerprint, .line = line.line } } });
@@ -5236,12 +5273,12 @@ const Mixed = struct {
                     try m.take();
                 }
             },
-            38 => {
+            36 => {
                 try m.h.run(exitOf(m.h, c));
                 try m.take();
             },
             else => {
-                try m.h.run(.{ .clock = .{ .awake_ns = m.h.state.awake_ns + m.r.uintLessThan(u64, 12) * std.time.ns_per_s } });
+                try m.h.run(.{ .clock = .{ .awake_ns = m.h.state.awake_ns + m.r.uintLessThan(u64, 5) * std.time.ns_per_s } });
                 try m.take();
             },
         }
@@ -5254,7 +5291,7 @@ test "whatever calls, answers and words of computers overlap, each state between
         var h = try Harness.init();
         defer h.deinit();
         const session = try h.register();
-        var m: Mixed = .{ .h = &h, .r = prng.random(), .session = session, .next = 1, .computers = undefined, .secrets = .empty, .out = .empty };
+        var m: Mixed = .{ .h = &h, .r = prng.random(), .session = session, .next = 1, .computers = undefined, .secrets = .empty, .out = .empty, .focus = @fromBackingInt(@intCast(seed % 3)) };
         defer m.secrets.deinit(testing.allocator);
         defer m.out.deinit(testing.allocator);
         for (&m.computers, [_][]const u8{ "main", "other" }) |*c, name| {
@@ -5262,7 +5299,7 @@ test "whatever calls, answers and words of computers overlap, each state between
             m.next += 1;
             try h.driverOk();
         }
-        for (0..60) |n| m.step() catch |err| {
+        for (0..100) |n| m.step() catch |err| {
             std.debug.print("seed {d}, step {d}: {t}\n", .{ seed, n, err });
             return err;
         };
