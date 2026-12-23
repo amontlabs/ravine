@@ -540,9 +540,15 @@ pub const Runner = struct {
         var key: [8]u8 = undefined;
         try sys.randomBytes(&key);
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names })) |o| {
+        var first_start = false;
+        const place = r.firstPlace() catch |err| blk: {
+            if (err == error.NotFound) first_start = true else r.sayLine("where the disk's journal was at first is not known: {t}", .{err});
+            break :blk null;
+        };
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = place })) |o| {
             obs.* = o;
             r.obs = obs;
+            if (first_start) if (obs.journalPlace()) |now| r.keepPlace(now);
         } else |err| {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
@@ -553,6 +559,22 @@ pub const Runner = struct {
         r.hook_ready = true;
         r.block = r.hook.blockHook();
         if (r.obs != null) r.threads[4] = try std.Thread.spawn(.{}, namesLoop, .{r});
+    }
+
+    /// Where the disk's journal was at its first start, by the file that start wrote. A guest's root can
+    /// move the journal: the log a later start finds elsewhere was followed by no run.
+    fn firstPlace(r: *Runner) !u64 {
+        var buf: sys.PathBuf = undefined;
+        const text = try sys.readFileAlloc(r.gpa, try r.pathIn(&buf, storage.chain.journal_place), 32);
+        defer r.gpa.free(text);
+        return std.fmt.parseInt(u64, std.mem.trimEnd(u8, text, "\n"), 16);
+    }
+
+    fn keepPlace(r: *Runner, place: u64) void {
+        var buf: [17]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{x:0>16}\n", .{place}) catch return;
+        sys.writeFileAtomic(r.dir(), storage.chain.journal_place, text) catch |err|
+            r.sayLine("where the disk's journal is could not be kept, for the starts after this one: {t}", .{err});
     }
 
     /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
