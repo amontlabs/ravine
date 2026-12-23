@@ -120,7 +120,8 @@ pub const Law = enum {
     innocent_not_framed,
     /// An act with no report, nothing lost in its window and no other report that reaches it: no
     /// report, exactly. A change of several parts with one of them hidden is one. Where an act of before
-    /// the checkpoint its count starts from could look the same, it is a gap.
+    /// a checkpoint could look the same, and its report was lost or is of the count a restore left, it is a
+    /// gap.
     hidden_shown,
     /// The freeing of an inode is what was said of the act that left it with no name; a gap where a name
     /// of it could have gone unseen, and nothing else but one where something was lost.
@@ -399,12 +400,13 @@ const Cp = struct {
     moment: T.Moment,
     /// Acts made before the moment.
     acts: u8,
+    start: Start,
     taken_line: ?u32 = null,
 };
 
-/// Where a count starts from: the last transaction begun by the moment of a checkpoint, and the time of the
-/// first commit from that one on.
-const Start = struct { begun: T.Tid, time: ?u64 = null };
+/// A moment past which an act of before it can still show: the last transaction begun by then, the time of
+/// the first commit from that one on, and the kernel's number.
+const Start = struct { begun: T.Tid, kq: Number, time: ?u64 = null };
 
 const Op = union(enum) {
     none,
@@ -602,8 +604,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         forgot_in: [T.limits.counts]bool = @splat(false),
         /// By count, the checkpoint a restore opened it at.
         starts: [T.limits.counts]?Start = @splat(null),
-        /// The time given last in the open count.
+        /// The time given last in the open count, and its last transaction applied.
         clock: ?u64 = null,
+        applied: T.Tid = 0,
         // What earlier steps saw, for the step laws.
         seen_rec: [max_lines]Line = undefined,
         seen_rec_len: u32 = 0,
@@ -1137,9 +1140,11 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             act.clock = self.clock;
             if (!act.kind.boundary()) {
                 self.clock = self.timeOf(act.tid);
-                if (self.starts[self.m.count()]) |*x| if (x.time == null and x.begun <= act.tid) {
-                    x.time = self.clock;
-                };
+                self.applied = @max(self.applied, act.tid);
+                if (self.starts[self.m.count()]) |*x| self.time(x);
+                for (self.cps[0..self.cp_len]) |*c| {
+                    if (c.moment.count == self.m.count() and c.taken_line != null) self.time(&c.start);
+                }
             }
             switch (act.kind) {
                 .tcp => {
@@ -1211,6 +1216,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             self.append(.{ .fact = a });
         }
 
+        fn time(self: *const Self, x: *Start) void {
+            if (x.time == null and x.begun <= self.applied) x.time = self.clock;
+        }
+
         /// The kernel frees the inode of file `key`, which has no name left, in one more transaction.
         fn freeOf(self: *Self, key: u64, step: Step) void {
             const n = self.named(key);
@@ -1240,6 +1249,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 .tx = self.tx,
                 .moment = .{ .count = self.m.count(), .kernel = self.kq, .kernel_at_line = self.kq, .commit = self.tx - 1, .boundary = self.boundary },
                 .acts = self.act_len,
+                .start = .{ .begun = self.tx - 1, .kq = self.kq },
             };
             self.cp_len += 1;
             self.window_lo = self.kq;
@@ -1251,6 +1261,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             self.cps[c].taken_line = self.rec_len;
             self.append(.{ .cp = .{ .cp = c, .taken = true } });
             self.at = c;
+            self.time(&self.cps[c].start);
             try self.both("checkpoint", .{self.cps[c].moment});
         }
 
@@ -1485,8 +1496,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.kq = cp.kq;
                     self.tx = cp.tx;
                     self.window_lo = cp.kq;
-                    self.starts[self.m.count()] = .{ .begun = cp.moment.commit };
+                    self.starts[self.m.count()] = .{ .begun = cp.moment.commit, .kq = cp.kq };
                     self.clock = null;
+                    self.applied = cp.moment.commit;
                     // The disk source starts again from the checkpoint's disk.
                     self.forgot_at = @splat(null);
                     self.append(.{ .cp = .{ .cp = t, .taken = false } });
@@ -1601,19 +1613,53 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return false;
         }
 
-        /// Whether an act of before the checkpoint its count starts from could show as act `a` does: one in a
-        /// transaction under way then, data that lands within a write's minute or that a sync brings, a packet
-        /// sent again, a UDP socket that speaks again.
+        /// Whether an act from before a checkpoint, of which no report is known, could show as act `a` does:
+        /// any from before the one its count starts from, and in the count one whose report the ring lost.
         fn couldBeOlder(self: *const Self, a: u8) bool {
             const act = &self.acts[a];
-            const from = self.starts[act.count] orelse return false;
-            const since = matcher.match.write_window_ns;
+            const start = self.starts[act.count];
+            // From the last checkpoint before it back to the first that no act could reach past.
+            var from: Number = if (start) |x| x.kq else 0;
+            var c = self.cp_len;
+            while (c > 0) {
+                c -= 1;
+                const x = &self.cps[c];
+                if (x.moment.count != act.count or x.acts > a or x.taken_line == null) continue;
+                if (self.reachesBack(a, &x.start, false)) continue;
+                from = x.kq;
+                break;
+            } else if (start) |*x| if (self.reachesBack(a, x, true)) return true;
+            for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, count, ring| {
+                if (ring == .act and count == act.count and from <= n and n < act.lo) return true;
+            }
+            return false;
+        }
+
+        /// Whether an act of before moment `x` could show as act `a` does: one in a transaction under way then,
+        /// data that lands within a write's minute or that a sync brings once later, a UDP socket that speaks
+        /// again; and past a restore a packet sent again.
+        fn reachesBack(self: *const Self, a: u8, x: *const Start, restored: bool) bool {
+            const act = &self.acts[a];
+            if (!act.kind.boundary() and act.tid <= x.begun) return true;
             return switch (act.kind) {
                 .udp => true,
-                .tcp => (act.clock orelse 0) -| (from.time orelse return true) <= matcher.match.packet_window_ns,
-                .write, .share, .raw => act.tid <= from.begun or self.timeOf(act.tid) -| from.time.? <= since or self.isSynced(a),
-                .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => act.tid <= from.begun,
+                .tcp => restored and (act.clock orelse return true) -| (x.time orelse return true) <= matcher.match.packet_window_ns,
+                .write, .share, .raw => self.timeOf(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
+                    (self.isSynced(a) and !self.landedSince(a, x.begun)),
+                .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => false,
             };
+        }
+
+        /// Whether data of the file landed before act `a` in a transaction past `begun`.
+        fn landedSince(self: *const Self, a: u8, begun: T.Tid) bool {
+            for (self.acts[0..a], 0..) |*o, oi| {
+                if (o.key != self.acts[a].key or o.tid <= begun or !self.hist.isSet(oi)) continue;
+                switch (o.kind) {
+                    .write, .share => return true,
+                    .tcp, .udp, .create, .chmod, .link, .dirty, .raw, .meta, .unlink, .slot, .unnamed, .free, .parts => {},
+                }
+            }
+            return false;
         }
 
         /// Whether a sync of its file, reported by its fact's mark, makes act `a`'s transaction or a later one

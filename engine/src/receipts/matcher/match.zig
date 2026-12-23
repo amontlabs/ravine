@@ -15,8 +15,10 @@
 //!   restore it comes after, never at that checkpoint's line, to its mark; it reaches back to the
 //!   earliest report that accounts for the fact when that report came before the moment. A gap of
 //!   the act ring in it makes the fact unattributed: gap, since the lost report could have been
-//!   any run's. A gap outside it reaches nothing. A gap of the lifecycle ring before a report
-//!   makes what the report's process is unknown: a fork or a `ptrace` attach may be lost.
+//!   any run's. A gap outside it reaches nothing, but for a fact no report accounts for that can show
+//!   an act of before the moment: data lands up to a write's minute after it, and a UDP socket reports
+//!   its first send alone. A gap of the lifecycle ring before a report makes what the report's process
+//!   is unknown: a fork or a `ptrace` attach may be lost.
 //! - Name reports account for the facts of names in their transaction; attribute reports for
 //!   the changes of mode or size in theirs. Both are folded per transaction and held against the
 //!   names made and removed and the state the disk shows after it.
@@ -805,7 +807,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64, secret: u128) Error!void {
             // A field added to any of these is set here too, or this stops compiling.
             comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 55);
-            comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 6);
+            comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 7);
             // A last row for each source.
             comptime std.debug.assert(size.skips >= 2);
             self.root_dev = root_dev;
@@ -1630,7 +1632,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
 
         /// A checkpoint's line, with its moment.
         pub fn checkpoint(self: *Self, m: Moment) Error!void {
-            try self.counts.addMoment(m);
+            try self.counts.addMoment(m, if (m.count == self.current) self.clock else null);
         }
 
         /// A restore to the checkpoint whose moment is `to`, or a fork from it: a new count,
@@ -1799,25 +1801,39 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 return .{ .unattributed = .gap };
             }
             const said = sum.opinion();
-            if (said.eql(.{ .unattributed = .no_report }) and try self.couldBeOlder(i, &sum)) return .{ .unattributed = .gap };
+            if (said.eql(.{ .unattributed = .no_report }) and try self.couldBeOlder(i, &sum, place, lo)) return .{ .unattributed = .gap };
             return said;
         }
 
-        /// Whether a report that is not known, from before the checkpoint the fact's count starts from, could
-        /// account for what no report known does.
-        fn couldBeOlder(self: *Self, i: u32, sum: *const Summary) Error!bool {
-            const p = self.counts.infos[self.facts[i].count].parent orelse return false;
-            return self.reachesBack(i, sum, p.commit, p.time);
+        /// Whether a report that is not known, from before the fact's window (`lo`), could account for what no
+        /// report known does: one the act ring lost before a checkpoint the fact could show an act of before,
+        /// or any from before the checkpoint its count starts from.
+        fn couldBeOlder(self: *Self, i: u32, sum: *const Summary, place: Counts.Place, lo: Number) Error!bool {
+            const c = self.facts[i].count;
+            const info = &self.counts.infos[c];
+            if (info.parent == null and !self.counts.gapIn(c, info.start, lo)) return false;
+            // The older a checkpoint, the fewer facts can show an act of before it.
+            var at = self.counts.moment_len;
+            while (at > 0) {
+                at -= 1;
+                const m = &self.counts.moments[at];
+                if (m.count != c or !place.isAfter(m)) continue;
+                const from = if (planted == .window_at_line) m.kernel_at_line else m.kernel;
+                if (!try self.reachesBack(i, sum, m.commit, self.counts.times[at], false)) return self.counts.gapIn(c, from, lo);
+            }
+            if (info.parent) |p| if (try self.reachesBack(i, sum, p.commit, p.time, true)) return true;
+            return self.counts.gapIn(c, info.start, lo);
         }
 
         /// Whether an act from before a moment can be what fact `i` shows: `begun` is the last transaction
-        /// begun by then, `time` that of the first commits from it on.
-        fn reachesBack(self: *Self, i: u32, sum: *const Summary, begun: Tid, time: ?u64) Error!bool {
+        /// begun by then, `time` that of the first commits from it on. `restored`: the count starts there, and
+        /// a packet the boundary saw before is new to it.
+        fn reachesBack(self: *Self, i: u32, sum: *const Summary, begun: Tid, time: ?u64, restored: bool) Error!bool {
             const f = &self.facts[i];
             const h = switch (f.body) {
                 .file => |*x| x,
                 .connection => |*k| return switch (k.of.proto) {
-                    .tcp => (k.time orelse return true) -| (time orelse return true) <= packet_window_ns,
+                    .tcp => restored and (k.time orelse return true) -| (time orelse return true) <= packet_window_ns,
                     // A UDP socket reports its first send alone, and can speak again however long after.
                     .udp => true,
                 },

@@ -608,6 +608,53 @@ test "after a restore, a report in a transaction under way at its checkpoint is 
     try testing.expectEqual(ReportOpinion{ .none = .kernel_gap }, w.m.ofReport(said).?);
 }
 
+test "what lands after a checkpoint is a gap when its report was lost before it, never a hidden act" {
+    // The report of a write, of a raw write or of a UDP socket's first send; and what shows it.
+    for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |lost| {
+        errdefer std.debug.print("taken {any}, a report lost {any}\n", .{ taken, lost });
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const want: FactOpinion = if (lost) gap_said else hidden_said;
+        const udp: types.Connection = .{ .proto = .udp, .flow = .{ .sport = 4000, .dst = ip4(1, 1, 1, 1), .dport = 53 }, .boundary_n = 1 };
+        _ = try w.commitAt(10, 10 * second, &.{});
+        // A checkpoint more than a minute before the facts: what was lost before it is of none of them,
+        // but for the socket.
+        if (lost) try w.lostAct();
+        _ = try checkpointNow(&w, 10, 12);
+        _ = try w.commitAt(12, 20 * second, &.{});
+        const quiet = try w.commitAt(21, 105 * second, &.{ wfact(notes, 5000), unowned(8001) });
+        for (0..2) |k| try w.expect(quiet + k, hidden_said);
+        try w.expect(try w.conn(udp), want);
+        if (taken) try w.take(&tally);
+
+        if (lost) try w.lostAct();
+        _ = try checkpointNow(&w, 21, 23);
+        const landed = try w.commitAt(24, 110 * second, &.{
+            inodeChange(notes, .{}, 9000), blocksFact(notes, 9000, 6200, 3), wfact(.{ .dev = root_dev, .ino = 2903, .gen = 1 }, 8000), unowned(8001),
+        });
+        for (0..4) |k| try w.expect(landed + k, want);
+        // What a transaction begun since the checkpoint shows was done since; so was a mode set beside data
+        // that lands, and a cut.
+        const since = try w.commitAt(25, 115 * second, &.{
+            .{ .op = .create, .file = .{ .dev = root_dev, .ino = 2904, .gen = 1 }, .mode = 0o644, .entry = try entry(500, "h") },
+            inodeChange(notes, .{ .mode = true }, 9000),
+            inodeChange(notes, .{ .size = true }, 0),
+        });
+        for (0..3) |k| try w.expect(since + k, hidden_said);
+        // A report from after the checkpoint is its run's, whatever was lost before.
+        try w.rep(100, write(notes, 26));
+        try w.expect(try w.commitAt(26, 120 * second, &.{wfact(notes, 5000)}), .{ .matched = run_a });
+        if (taken) try w.take(&tally);
+        const late = try w.commitAt(40, 175 * second, &.{ wfact(notes, 5000), unowned(8001) });
+        for (0..2) |k| try w.expect(late + k, hidden_said);
+        // A socket's port can come again for good.
+        var again = udp;
+        again.boundary_n = 2;
+        try w.expect(try w.conn(again), want);
+    };
+}
+
 test "one count across a restore frames the innocent run (planted)" {
     var w = try World(.one_count_across_restore).init();
     defer w.deinit();
