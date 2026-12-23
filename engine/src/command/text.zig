@@ -1114,12 +1114,13 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
     try w.writeAll(", ");
     try writeEscaped(w, stringOf(top.get("where")) orelse return error.NotAPanel);
     try w.writeAll(")\n");
-    try w.print("{d} lines read, {d} skipped; {d} {s} counted", .{
+    try w.print("{d} lines read, {d} skipped; {d} ", .{
         countOf(top.get("read")) orelse return error.NotAPanel,
         countOf(top.get("skipped")) orelse return error.NotAPanel,
         countOf(top.get("counted")) orelse return error.NotAPanel,
-        stringOf(top.get("rows")) orelse return error.NotAPanel,
     });
+    try writeEscaped(w, stringOf(top.get("rows")) orelse return error.NotAPanel);
+    try w.writeAll(" counted");
     const split = countOf(top.get("calls_split")) orelse return error.NotAPanel;
     if (split > 0) try w.print(", {d} split for want of room", .{split});
     try w.writeAll(".\n");
