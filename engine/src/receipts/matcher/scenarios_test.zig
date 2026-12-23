@@ -697,6 +697,20 @@ test "after a restore, a report in a transaction under way at its checkpoint is 
     try testing.expectEqual(ReportOpinion{ .none = .kernel_gap }, w.m.ofReport(said).?);
 }
 
+test "a commit a crash gives back late, with its own time, dates no checkpoint" {
+    var w = try W.init();
+    defer w.deinit();
+    const c = w.m.count();
+    try w.lostAct();
+    try w.m.commitTimed(c, 22, 154 * second, w.n, 0, &.{});
+    try w.m.commitTimed(c, 14, 98 * second, w.n, 0, &.{});
+    try w.m.delivered(c, 22);
+    // Nothing is under way at the checkpoint: it is of the time of transaction 22.
+    try w.m.checkpoint(.{ .count = c, .kernel = w.n, .kernel_at_line = w.n, .commit = 22, .boundary = 0 });
+    try w.expect(try w.commitAt(30, 210 * second, &.{wfact(notes, 5000)}), gap_said);
+    try w.expect(try w.commitAt(31, 217 * second, &.{wfact(notes, 5000)}), hidden_said);
+}
+
 test "what lands after a checkpoint is a gap when its report was lost before it, never a hidden act" {
     // The report of a write, of a raw write or of a UDP socket's first send; and what shows it.
     for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |lost| {

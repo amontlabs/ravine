@@ -796,7 +796,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Something a report's opinion can hang on changed since reports were last settled.
         unsettled: bool,
         current: Count,
-        /// The time given last in it.
+        /// The latest time given in it: the comparer gives a commit back after later ones.
         clock: ?u64,
         /// What was reported in it lately, and what was before the checkpoint it starts from.
         recent: past_mod.Recent,
@@ -1472,7 +1472,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 s.time = time;
             }
             if (time) |t| {
-                self.clock = t;
+                self.clock = @max(self.clock orelse 0, t);
                 self.recent.pass(t, write_window_ns / 2);
                 try self.counts.timed(c, through, t);
             }

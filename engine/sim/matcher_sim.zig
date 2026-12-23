@@ -1157,7 +1157,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const key = fileKey(act.key);
             const links = self.linksAt(a);
             if (!act.kind.boundary()) {
-                self.clock = self.timeOf(act.tid);
+                self.clock = @max(self.clock orelse 0, self.timeOf(act.tid));
                 self.applied = @max(self.applied, act.tid);
                 if (self.starts[self.m.count()]) |*x| self.time(x);
                 for (self.cps[0..self.cp_len]) |*c| {
