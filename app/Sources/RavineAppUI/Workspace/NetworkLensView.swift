@@ -156,6 +156,8 @@ enum NetworkHostTally {
         var refused = 0
         var bytesOut: UInt64 = 0
         var bytesIn: UInt64 = 0
+        /// How many of the connections have no count of their bytes: those Ravine reads say it when they end.
+        var uncounted = 0
         /// The host's lines, oldest first.
         var lines: [RecordLine] = []
 
@@ -168,7 +170,12 @@ enum NetworkHostTally {
         // A boundary-terminated TLS connection emits both `way: "ended"` (open) and `way: "closed"`
         // (close with byte counts) for the same connection id. Deduplicate them so one connection
         // is counted as one reach, while a lone `closed` (opened before the span) still counts (B20i).
-        var endedIds: [String: Set<UInt64>] = [:]
+        // Each computer numbers its connections from one, and again each time it starts.
+        struct Begun: Hashable {
+            let computer: RecordScope
+            let id: UInt64
+        }
+        var begun: [String: Set<Begun>] = [:]
         var endedNoId: [String: Int] = [:]
         for line in lines where line.kind == .hostReached && line.is == .fact {
             guard let host = line.reachedHost else { continue }
@@ -180,14 +187,15 @@ enum NetworkHostTally {
                 if way == "ended" {
                     entry.reaches += 1
                     if let cid = line.fields["id"]?.uint64Value {
-                        endedIds[host, default: []].insert(cid)
+                        // One of the same number that never ended is another, cut with its helper.
+                        if !begun[host, default: []].insert(Begun(computer: line.computer, id: cid)).inserted { entry.uncounted += 1 }
                     } else {
                         endedNoId[host, default: 0] += 1
                     }
                 } else if way == "closed" {
                     let matchedOpen: Bool
                     if let cid = line.fields["id"]?.uint64Value {
-                        matchedOpen = endedIds[host]?.remove(cid) != nil
+                        matchedOpen = begun[host]?.remove(Begun(computer: line.computer, id: cid)) != nil
                     } else if let open = endedNoId[host], open > 0 {
                         endedNoId[host] = open - 1
                         matchedOpen = true
@@ -208,6 +216,7 @@ enum NetworkHostTally {
             entry.lines.append(line)
             byHost[host] = entry
         }
+        for host in byHost.keys { byHost[host]!.uncounted += (begun[host]?.count ?? 0) + (endedNoId[host] ?? 0) }
         return byHost.values.sorted { ($0.reaches, $0.refused, $1.host) > ($1.reaches, $1.refused, $0.host) }
     }
 
@@ -231,8 +240,8 @@ enum NetworkHostTally {
     }
 }
 
-/// The columns of one host, each a lower bound written `≥` when the span may lack lines. No
-/// refusal is `—`.
+/// The columns of one host, each a lower bound written `≥` when the span may lack lines, or while a
+/// connection goes on for its bytes. No refusal is `—`, and so are bytes nothing says yet.
 struct NetworkColumns: Equatable {
     let reaches: String
     let bytesOut: String
@@ -246,8 +255,13 @@ struct NetworkColumns: Equatable {
 
 extension NetworkColumns {
     init(_ entry: NetworkHostTally.Entry, whole: SpanWholeness) {
+        /// What the connections counted moved: a lower bound while others go on, and nothing known when it is none.
+        func bytes(_ n: UInt64) -> String {
+            if entry.uncounted == 0 { return whole.bytes(n) }
+            return n == 0 ? "—" : "≥\(ByteText.of(n))"
+        }
         self.init(
-            reaches: whole.count(entry.reaches), bytesOut: whole.bytes(entry.bytesOut), bytesIn: whole.bytes(entry.bytesIn),
+            reaches: whole.count(entry.reaches), bytesOut: bytes(entry.bytesOut), bytesIn: bytes(entry.bytesIn),
             refused: entry.refused == 0 ? "—" : whole.count(entry.refused))
     }
 }

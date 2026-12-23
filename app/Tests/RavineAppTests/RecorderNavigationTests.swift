@@ -198,6 +198,37 @@ import Testing
         #expect(line(["way": "refused", "why": "outbound-denied", "denied": true]) == "refused")
     }
 
+    /// The bytes of a connection Ravine reads are told when it ends: until then they are not zero.
+    @Test func theBytesOfAnOpenConnectionAreNotSaidToBeNone() throws {
+        func opened(_ seq: UInt64, _ id: Int) -> RecordLine { Self.line(seq, ["id": id, "host": "api.example.com", "way": "ended"]) }
+        func closed(_ seq: UInt64, _ id: Int) -> RecordLine {
+            Self.line(seq, ["id": id, "host": "api.example.com", "way": "closed", "bytes_out": 10_000, "bytes_in": 20_000])
+        }
+        func columns(_ lines: [RecordLine]) throws -> [String] {
+            let columns = NetworkColumns(try #require(NetworkHostTally.of(lines).first), whole: SpanWholeness(gapCount: 0, isCut: false, unreadableCount: 0, receiptLeftOut: nil))
+            return [columns.reaches, columns.bytesOut, columns.bytesIn]
+        }
+        #expect(try columns([opened(1, 1)]) == ["1", "—", "—"])
+        #expect(try columns([opened(1, 1), closed(2, 1)]) == ["1", "10 KB", "20 KB"])
+        #expect(try columns([opened(1, 1), closed(2, 1), opened(3, 2)]) == ["2", "≥10 KB", "≥20 KB"])
+    }
+
+    /// Two computers of one receipt number their connections alike, and so do two runs of one: each is a
+    /// connection of its own.
+    @Test func connectionsOfOneNumberAreToldApart() throws {
+        func line(_ seq: UInt64, _ way: String, computer: UInt64 = 1) -> RecordLine {
+            var fields: [String: Any] = ["id": 7, "host": "api.example.com", "way": way]
+            if way == "closed" { fields.merge(["bytes_out": 1_000, "bytes_in": 2_000]) { a, _ in a } }
+            return Self.line(seq, computer: computer, fields)
+        }
+        // Computer 9's goes on; computer 1's began before the span.
+        let across = try #require(NetworkHostTally.of([line(1, "ended", computer: 9), line(2, "closed")]).first)
+        #expect(across.reaches == 2 && across.uncounted == 1)
+        // The first run ended with its helper.
+        let runs = try #require(NetworkHostTally.of([line(1, "ended"), line(2, "ended"), line(3, "closed")]).first)
+        #expect(runs.reaches == 2 && runs.uncounted == 1 && runs.bytesOut == 1_000)
+    }
+
     /// A connection refused before its host is known has only an address: it is named by it.
     @Test func aConnectionWithoutAHostIsNamedByItsAddress() {
         let entries = NetworkHostTally.of([
