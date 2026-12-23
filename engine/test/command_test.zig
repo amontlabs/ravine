@@ -7080,6 +7080,30 @@ test "list-hosts says when a list is full, and the command it gives names the ho
     try expectHolds(record.out, "drop.example");
 }
 
+test "a wrong ravine recipe line is said as JSON wherever --json stands in it" {
+    for ([_][]const []const u8{
+        &.{ "recipe", "plan", "tools.toml", "--arch", "riscv", "--json" },
+        &.{ "recipe", "plan", "tools.toml", "--json", "--arch", "riscv" },
+        &.{ "recipe", "nonsense", "--json" },
+        &.{ "--json", "recipe", "nonsense" },
+    }) |args| {
+        const ran = try runArgs(args, .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        try testing.expectEqualStrings("", ran.out);
+        try testing.expect(std.mem.startsWith(u8, ran.err, "{"));
+    }
+    // A word after `--` or in a flag's value is no flag.
+    for ([_][]const []const u8{
+        &.{ "recipe", "nonsense", "--", "--json" },
+        &.{ "recipe", "nonsense", "--data", "--json" },
+    }) |args| {
+        const ran = try runArgs(args, .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        try testing.expect(!std.mem.startsWith(u8, ran.err, "{"));
+    }
+}
 fn writeFiles20000(scope: *recorder.Scope, t: i64) anyerror!void {
     for (0..20_000) |i| {
         var buf: [400]u8 = undefined;
