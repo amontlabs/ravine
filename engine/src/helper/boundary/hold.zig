@@ -506,6 +506,9 @@ pub const Hooks = struct {
     held: *const fn (ctx: *anyopaque, fp: *const Fingerprint, copies: u16) void,
     /// A yes was spent, or used up by a deny: the engine marks its line done.
     spent: *const fn (ctx: *anyopaque, key: Key, gen: u32) void,
+    /// The same yes said spent again, to an engine that may not have heard it: nothing happened
+    /// now. Null: said by `spent`.
+    spent_again: ?*const fn (ctx: *anyopaque, key: Key, gen: u32) void = null,
     /// The action the rules in force give a request with this fingerprint now, or null when no
     /// rule matches.
     decide: *const fn (ctx: *anyopaque, fp: *const Fingerprint) ?Action,
@@ -1268,9 +1271,13 @@ pub const Table = struct {
         // told after, so it opens a line of its own rather than joining one about to close.
         const keys = t.spent.keys();
         const told = keys[keys.len -| reraised_spent_max..];
-        for (told) |sp| t.hooks.spent(t.hooks.ctx, sp.key, sp.gen);
+        for (told) |sp| t.saySpentAgain(sp.key, sp.gen);
         var it = t.head;
         while (it) |w| : (it = w.next) t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
+    }
+
+    fn saySpentAgain(t: *Table, key: Key, gen: u32) void {
+        (t.hooks.spent_again orelse t.hooks.spent)(t.hooks.ctx, key, gen);
     }
 
     // --- after a request was released
@@ -1355,7 +1362,7 @@ pub const Table = struct {
         defer t.unlock();
         t.settleOwed();
         if (t.isSpent(g.key, g.gen)) {
-            t.hooks.spent(t.hooks.ctx, g.key, g.gen);
+            t.saySpentAgain(g.key, g.gen);
             return .spent;
         }
         // A Deny on a line whose yes is kept for the next copy, or waits for its version, uses

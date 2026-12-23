@@ -620,7 +620,7 @@ pub const Shared = struct {
     }
 
     fn holdHooks(self: *Shared) hold.Hooks {
-        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
+        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .spent_again = spentAgainHook, .decide = decideHook, .ended = endedHook, .let_go = letGoHook };
     }
 
     /// Writes into `f` what an ask shows of a held request, or of a held call to a service, and
@@ -679,6 +679,12 @@ pub const Shared = struct {
     fn spentHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d}", .{ key, gen });
+        if (self.hold_events) |e| e.spent(e.ctx, key, gen);
+    }
+
+    /// The engine is told; the record holds the line of when it was spent.
+    fn spentAgainHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
         if (self.hold_events) |e| e.spent(e.ctx, key, gen);
     }
 
@@ -5523,6 +5529,8 @@ const HeldSeen = struct {
     rule_len: usize = 0,
     tool_buf: [rules.tool_kind_max]u8 = undefined,
     tool_len: usize = 0,
+    /// How many times the engine was told a yes was spent.
+    spent_n: usize = 0,
     fn events(self: *HeldSeen) Shared.HoldEvents {
         return .{ .ctx = self, .held = held, .spent = spent, .ended = ended };
     }
@@ -5537,7 +5545,10 @@ const HeldSeen = struct {
         self.tool_len = fp.heldTool().len;
         @memcpy(self.tool_buf[0..self.tool_len], fp.heldTool());
     }
-    fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
+    fn spent(ctx: *anyopaque, _: hold.Key, _: u32) void {
+        const self: *HeldSeen = @ptrCast(@alignCast(ctx));
+        self.spent_n += 1;
+    }
     fn ended(_: *anyopaque, _: hold.Key, _: hold.Ended) void {}
 };
 
@@ -6232,6 +6243,32 @@ test "a yes for a plain request is no yes for a WebSocket on the same path: that
     try testing.expect(std.mem.find(u8, try t.host.message(&hb), "Upgrade: websocket") != null);
     try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ ws_accept ++ "\r\n\r\n");
     try testing.expect(std.mem.startsWith(u8, try t.program.message(&pb), "HTTP/1.1 101"));
+}
+
+test "a yes is recorded as used when it is, once, and only the engine hears it again" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    const yes: hold.Given = .{ .key = seen.key, .gen = 1, .answer = .once, .version = 1 };
+    _ = try h.shared.holds.answer(yes);
+    _ = try t.host.message(&hb);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    _ = try t.program.message(&pb);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    try testing.expectEqual(@as(usize, 1), seen.spent_n);
+    // The engine connects again twice, then sends the answer once more.
+    h.shared.holds.reraise();
+    h.shared.holds.reraise();
+    try testing.expectEqual(hold.Table.Applied.spent, try h.shared.holds.answer(yes));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, try h.lines(), "\"kind\":\"yes-spent\""));
+    try testing.expectEqual(@as(usize, 4), seen.spent_n);
 }
 
 /// The address Ravine's own resolver answers a computer's lookup of `name`, on `port`.
