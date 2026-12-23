@@ -621,6 +621,21 @@ test "after a restore, content that can hold what another wrote before its check
     }
 }
 
+test "after a restore, a write accounts for no change of the transaction before it that another could have made" {
+    for ([_]bool{ false, true }) |of_b| {
+        errdefer std.debug.print("B wrote it before the checkpoint {any}\n", .{of_b});
+        var w = try W.init();
+        defer w.deinit();
+        _ = try w.commit(20, &.{});
+        // The time B's write sets joins the transaction under way; A writes the file in the next.
+        if (of_b) try w.rep(200, write(notes, 22));
+        try restoreTo(&w, try checkpointNow(&w, 20, 22), 20);
+        try w.rep(100, write(notes, 23));
+        try w.expect(try w.commit(22, &.{inodeChange(notes, .{ .mtime = true }, 9000)}), if (of_b) gap_said else .{ .matched = run_a });
+        try w.expect(try w.commit(23, &.{inodeChange(notes, .{ .mtime = true }, 9000)}), .{ .matched = run_a });
+    }
+}
+
 test "after a restore, only what was reported in the minutes before its checkpoint is in doubt" {
     // Long before the checkpoint, B wrote one file; just before it, A wrote another, or a report was lost, or
     // the checkpoint gave its place to later ones.

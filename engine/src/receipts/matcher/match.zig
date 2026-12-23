@@ -1868,6 +1868,14 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             return self.isInPast(i) and try self.landsOlder(i, p.commit, p.time);
         }
 
+        /// Whether fact `i` is of a transaction under way at the checkpoint its count starts from, that a report
+        /// of before it can be of too.
+        fn isCut(self: *const Self, i: u32) bool {
+            const f = &self.facts[i];
+            const p = self.counts.infos[f.count].parent orelse return false;
+            return f.commit <= p.commit and self.isInPast(i);
+        }
+
         /// Whether what fact `i` shows can be what a report from the minutes before the checkpoint its count
         /// starts from was of.
         fn isInPast(self: *const Self, i: u32) bool {
@@ -2131,7 +2139,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (data) try self.accountsOpen(sum, i, l, ended, c_time, landed);
                 // One `write(2)` can change the time in one transaction and the size in the next: the
                 // report names the last, and accounts for a change of time or size alone in the one
-                // before. Its data, and blocks allocated for it, never land before it.
+                // before, unless one from before a checkpoint can be of that. Its data, and blocks allocated
+                // for it, never land before it.
                 const near: Parts = switch (h.op) {
                     .change => if (h.is.truncate) .{} else .content,
                     .write => .all,
@@ -2140,7 +2149,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (!near.isNone()) for (self.within(l.writes_by_tid, c, c)) |j| {
                     if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, near);
                 };
-                if (h.op == .change and !h.is.truncate and !h.parts.blocks and c < never) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
+                if (h.op == .change and !h.is.truncate and !h.parts.blocks and c < never and !self.isCut(i)) for (self.within(l.writes_by_tid, c + 1, c + 1)) |j| {
                     if (inWindow(&self.kept[j], f)) self.accountWrite(sum, j, h.parts, .{ .size = true, .time = true });
                 };
             }
