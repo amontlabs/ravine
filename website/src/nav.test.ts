@@ -639,6 +639,79 @@ describe('persistent shell router (nav.ts)', () => {
     }
   });
 
+  it('over random walks, ends on the page its address names, at the walkthrough it names', async () => {
+    // A small generator with a seed, so that a walk that fails can be taken again.
+    const random = (seed: number) => () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let v = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      v = (v + Math.imul(v ^ (v >>> 7), 61 | v)) ^ v;
+      return ((v ^ (v >>> 14)) >>> 0) / 4294967296;
+    };
+    const tick = () => new Promise((done) => setTimeout(done, 0));
+    const asked: Array<() => void> = [];
+    Object.defineProperty(document, 'startViewTransition', {
+      configurable: true,
+      value: (update: () => void) => {
+        asked.push(update);
+        return { finished: Promise.resolve(), skipTransition: () => {} };
+      },
+    });
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    try {
+      for (let walk = 0; walk < 25; walk += 1) {
+        const next = random(walk);
+        window.history.pushState(null, '', '/');
+        const dom = mountShell('home');
+        const home = makeController('home', dom.main).controller;
+        const workshop = makeController('workshop').controller;
+        const stage = { film: 'overview' };
+        home.activate = (url) => { stage.film = url.searchParams.get('watch') ?? stage.film; };
+        // The other page's code comes when the walk says so.
+        let arrive!: () => void;
+        const code = new Promise<void>((done) => { arrive = done; });
+        activeNav = installNavigation({
+          initial: home,
+          loaders: { home: async () => home, workshop: () => code.then(() => workshop) },
+          prewarmOnIdle: false,
+        });
+        const taken: string[] = [];
+        const does: Record<string, () => unknown> = {
+          home: () => void activeNav!.navigate('/?watch=overview'),
+          technical: () => void activeNav!.navigate('/?watch=architecture'),
+          workshop: () => void activeNav!.navigate('/workshop'),
+          built: () => void activeNav!.navigate('/workshop#built'),
+          back: () => window.history.back(),
+          forward: () => window.history.forward(),
+          arrive: () => arrive(),
+          draw: () => asked.shift()?.(),
+          wait: tick,
+        };
+        const names = Object.keys(does);
+        for (let step = 0; step < 24; step += 1) {
+          const name = names[Math.floor(next() * names.length)];
+          taken.push(name);
+          await does[name]();
+        }
+        arrive();
+        for (let rest = 0; rest < 8; rest += 1) {
+          await tick();
+          for (const update of asked.splice(0)) update();
+        }
+        const { pathname, search } = window.location;
+        const said = `walk ${walk}: ${taken.join(' ')}`;
+        expect(document.querySelectorAll('main'), said).toHaveLength(1);
+        expect(document.querySelector('main')!.dataset.page, said).toBe(routeForPath(pathname));
+        expect(activeNav.current(), said).toBe(routeForPath(pathname));
+        const film = new URLSearchParams(search).get('watch');
+        if (pathname === '/' && film) expect(stage.film, said).toBe(film);
+        activeNav.destroy();
+        activeNav = null;
+      }
+    } finally {
+      Reflect.deleteProperty(document, 'startViewTransition');
+    }
+  });
+
   it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
     const dom = mountShell('home');
     const home = makeController('home', dom.main);
