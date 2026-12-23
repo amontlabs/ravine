@@ -1237,3 +1237,38 @@ test "a tool the program runs that Anthropic is told of inside the conversation 
     try testing.expect(got.sent);
     try testing.expect(std.mem.find(u8, got.record, "\"fact\":\"tools=1\"") != null);
 }
+
+/// Reads `docs`, each a message of a WebSocket, as the reply to a call to `path`.
+fn readReplyMessages(path: []const u8, docs: []const []const u8, lines: *Lines) !void {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    const reader = d.open(d.route(path) orelse return error.NoRoute, .reply, .messages, lines.sink()) orelse return error.NoReader;
+    defer reader.release();
+    for (docs) |doc| {
+        reader.plain(doc);
+        reader.endDocument();
+    }
+    try testing.expectEqual(@as(u64, 0), reader.finishReply().unread);
+}
+
+test "a call in a Responses reply is told with its name and its id, in the order OpenAI writes them" {
+    var lines: Lines = .{};
+    defer lines.deinit();
+    try readReplyMessages("/v1/responses", &.{
+        \\{"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1","type":"function_call","status":"completed","arguments":"{\"cmd\":\"ls\"}","call_id":"call_1","name":"exec_command"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":2,"item":{"id":"ctc_1","type":"custom_tool_call","status":"completed","call_id":"call_2","input":"*** Begin Patch","name":"apply_patch"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":3,"item":{"id":"mcp_1","type":"mcp_call","status":"completed","approval_request_id":null,"arguments":"{}","error":null,"name":"roll","output":"4","server_label":"dmcp"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":4,"item":{"id":"lsh_1","type":"local_shell_call","status":"completed","action":{"type":"exec","command":["ls"],"env":{}},"call_id":"call_4"}}
+        ,
+    }, &lines);
+    try testing.expectEqualStrings(
+        \\reply tool_call index=1 runs=program kind=function_call id=call_1 name=exec_command
+        \\reply tool_call index=2 runs=program kind=custom_tool_call id=call_2 name=apply_patch
+        \\reply tool_call index=3 runs=provider kind=mcp_call id=mcp_1 name=roll
+        \\reply tool_call index=4 runs=program kind=local_shell_call id=call_4 name=
+        \\
+    , lines.out.items);
+}
