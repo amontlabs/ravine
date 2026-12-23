@@ -151,13 +151,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .onExitCommand { handleEscape() }
         .onAppear { KeyboardFocusTracker.shared.install() }
         .task(id: FleetPollKey(epoch: store.epoch, isLive: store.connectionState.isLive)) {
-            guard store.connectionState.isLive else { return }
-            while !Task.isCancelled && store.connectionState.isLive {
-                if FleetFollow.isVisible {
-                    await store.pollFleetRecords(activeOnly: true)
-                }
-                do { try await Task.sleep(for: .seconds(FleetFollow.pollSeconds)) } catch { return }
-            }
+            await FleetFollow.follow(store: store) { FleetFollow.isVisible }
         }
         .onChange(of: store.visibleDockHost, initial: true) { _, host in
             AppKitTracerBridge.shared.noteDockHostChanged(host)
@@ -246,15 +240,19 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         shell.unwindEscape(in: store)
     }
 
-    private struct FleetPollKey: Equatable {
-        let epoch: UInt64
-        let isLive: Bool
-    }
 }
 
-/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from
-/// `RootShellView.body` so decay ticks never rebuild the shell.
-private struct FleetApertureClockObserver: View {
+/// A connection: what reads on a timer starts again with each.
+struct FleetPollKey: Equatable {
+    let epoch: UInt64
+    let isLive: Bool
+    /// Whether what shows the reads is on screen.
+    var isShown = true
+}
+
+/// Keeps every computer's aperture decaying across Overview, Workspace and the menu bar panel,
+/// isolated from the view it is behind so decay ticks never rebuild it.
+struct FleetApertureClockObserver: View {
     let store: RavineStore
 
     var body: some View {
@@ -275,8 +273,17 @@ private struct FleetApertureClockObserver: View {
 }
 
 @MainActor
-private enum FleetFollow {
+enum FleetFollow {
     static let pollSeconds: Double = 4
+
+    /// Reads what is new in the records of the computers of `store` that run, at once and every few
+    /// seconds while `isShown`, until the task is cancelled or the engine is gone.
+    static func follow(store: RavineStore, while isShown: @MainActor () -> Bool) async {
+        while !Task.isCancelled && store.connectionState.isLive {
+            if isShown() { await store.pollFleetRecords(activeOnly: true) }
+            do { try await Task.sleep(for: .seconds(pollSeconds)) } catch { return }
+        }
+    }
 
     struct ClockEntry: Equatable {
         let id: UInt64

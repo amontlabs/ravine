@@ -11,9 +11,18 @@ struct MenuBarDeck: View {
     let store: RavineStore
     let fleet: FleetStore
     let shell: ShellState
+    /// Whether the panel is on screen: its view may outlive its closing.
+    @State private var isShown: Bool
 
     @Environment(\.openWindow) private var openWindow
     @Environment(\.palette) private var palette
+
+    init(store: RavineStore, fleet: FleetStore, shell: ShellState, isShown: Bool = false) {
+        self.store = store
+        self.fleet = fleet
+        self.shell = shell
+        _isShown = State(initialValue: isShown)
+    }
 
     private static let width: CGFloat = 340
     private static let linkLimit = 4
@@ -80,6 +89,14 @@ struct MenuBarDeck: View {
         }
         .frame(width: Self.width)
         .background(palette.e2)
+        // The window reads the records of the server it shows, and only while it is on screen: what
+        // this panel says of this Mac's computers is read, and ages, from here.
+        .background { FleetApertureClockObserver(store: store) }
+        .background { WindowShownReader { isShown = $0 } }
+        .task(id: FleetPollKey(epoch: store.epoch, isLive: store.connectionState.isLive, isShown: isShown)) {
+            guard isShown else { return }
+            await FleetFollow.follow(store: store) { true }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(RavineAccessibilityID.menuBarDeck)
         .accessibilityLabel("Ravine")
@@ -374,5 +391,42 @@ private struct DeckComputerRow: View {
             }
         }
         .padding(.bottom, 4)
+    }
+}
+
+/// Tells each time the window it is in comes on screen, and each time it goes.
+private struct WindowShownReader: NSViewRepresentable {
+    let onChange: @MainActor (Bool) -> Void
+
+    func makeNSView(context: Context) -> Reader { Reader(onChange: onChange) }
+    func updateNSView(_ view: Reader, context: Context) { view.onChange = onChange }
+
+    final class Reader: NSView {
+        var onChange: @MainActor (Bool) -> Void
+        private var last = false
+
+        init(onChange: @escaping @MainActor (Bool) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable) required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+            guard let window else { return }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(tell), name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            tell()
+        }
+
+        @objc private func tell() {
+            let shown = window?.occlusionState.contains(.visible) ?? false
+            guard shown != last else { return }
+            last = shown
+            // Not from inside the pass that puts the view in its window.
+            Task { @MainActor [onChange] in onChange(shown) }
+        }
     }
 }

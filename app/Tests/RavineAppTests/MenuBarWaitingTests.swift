@@ -77,4 +77,30 @@ import Testing
         #expect(gone.places.isEmpty)
         await h.cleanUp()
     }
+
+    /// The window is closed, or shows a server: the panel reads what This Mac's computers do by
+    /// itself, and what it says of the last five minutes goes once they passed.
+    @Test func thePanelReadsAndAgesTheRecordsOfThisMac() async throws {
+        let h = try FleetHarness(remotes: [:])
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.run(.setUpComputer(name: "web", networkMode: .limited), on: .local, h.localEngine)
+        let id = try #require(h.localEngine.currentState.computers.first?.id)
+        try await h.run(.start(computer: id), on: .local, h.localEngine)
+        try await h.eventually("the start was read") { h.fleet.local.recordsByComputer[id]?.isLoading != true }
+        func refused() -> Int? { h.fleet.local.fleetSummary.computers.first { $0.id == id }?.recentRefusedCount }
+        #expect(refused() == 0)
+
+        // Refused almost five minutes ago: read now, and too old a moment later.
+        let timeNs = GrainBenchClock.nowNs() - StratumProfile.activityWindowNs + 6_000_000_000
+        let denied = Wire.recordLine(
+            seq: 10_000, history: h.localEngine.currentState.history, eventSeq: 10_000, computer: id, timeNs: timeNs,
+            kind: "host_reached", fields: ["host": "pypi.org", "denied": true], outside: "test")
+        h.localEngine.locked { h.localEngine.extraRecordLines[id] = [denied] }
+        let deck = HostedView(MenuBarDeck(store: h.fleet.local, fleet: h.fleet, shell: ShellState(), isShown: true), width: 340)
+        try await h.eventually("the refusal is read", timeout: .seconds(5)) { refused() == 1 }
+        try await h.eventually("it is too old to say") { refused() == 0 }
+        deck.close()
+        await h.cleanUp()
+    }
 }
