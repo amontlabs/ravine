@@ -348,6 +348,76 @@ import Testing
         await h.stop()
     }
 
+    /// The lines of `lines` up to number `at`, then others: a gap, as a start of the engine writes one where it
+    /// mended a record, and a line that takes the number of one lost.
+    private func mended(_ lines: [RecordLine], at: UInt64, _ computer: UInt64?, _ history: String) -> [RecordLine] {
+        let time = 1_764_000_200_000_000_000 as Int64
+        return lines.filter { $0.seq <= at } + [
+            Wire.recordLine(
+                seq: at + 1, history: history, eventSeq: 0, computer: computer, timeNs: time, kind: "gap",
+                fields: ["cause": "not_on_disk"], outside: "recorder"),
+            Wire.recordLine(
+                seq: at + 2, history: history, eventSeq: 0, computer: computer, timeNs: time + 1, kind: "host_reached",
+                fields: ["host": "evil.example", "denied": true], outside: "boundary"),
+        ]
+    }
+
+    /// A start of the engine can mend a record: lines the app holds are gone, and their numbers are others'.
+    /// What the record holds now is shown, the gap and the new lines, though it is shorter than before.
+    @Test func aRecordMendedWhileTheAppWasAwayIsReadAgain() async throws {
+        let (h, c) = try await running()
+        for n in 1...6 { try await go(h, .allowHost(computer: c, host: "h\(n).example")) }
+        try await settled(h, c)
+        let held = try #require(h.store.recordsByComputer[c]?.value?.lines), own = try #require(h.store.engineRecord.value?.lines)
+        #expect(h.store.historyEntries.count == 8)
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        let at = held[held.count - 5].seq
+        let now = mended(held, at: at, c, h.engine.history), ownNow = mended(own, at: at, nil, h.engine.history)
+        h.engine.locked { h.engine.mendedRecords = [c: now, nil: ownNow] }
+        h.engine.restart()
+        try await h.converge("back")
+        try await settled(h, c)
+        #expect(h.store.recordsByComputer[c]?.value == RecordLog(lines: now))
+        #expect(h.store.engineRecord.value == RecordLog(lines: ownNow))
+        #expect(h.store.feed(c).log == RecordLog(lines: now))
+        #expect(h.store.fleetSummary.computers.first?.hasRecentGap == true)
+        var grain = GrainSeries()
+        grain.append(lines: now[...], unreadableTimes: [])
+        #expect(h.store.feed(c).grain == grain)
+
+        // A connection made again to the same record reads one line of it.
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        h.engine.restart()
+        try await h.converge("back")
+        try await settled(h, c)
+        #expect(h.engine.locked { h.engine.recordAnswers["records:\(c)"]?.last } == [at + 2])
+        #expect(h.store.recordsByComputer[c]?.value == RecordLog(lines: now))
+        await h.stop()
+    }
+
+    /// The same of the pieces of a record that was not read whole yet.
+    @Test func aRecordMendedInTheMiddleOfItsReadingIsReadFromItsStart() async throws {
+        let (h, c) = try await opened(3_000)
+        let key = "records:\(c)"
+        h.engine.locked { h.engine.gateReads = true }
+        h.store.start()
+        try await hold(h, key, piece: 3)
+        h.engine.crash()
+        try await h.eventually("lost") { h.disconnected }
+        letGo(h)
+        let lines = h.engine.locked { h.engine.recordLines(c) }
+        let now = mended(lines, at: lines[200].seq, c, h.engine.history)
+        h.engine.locked { h.engine.mendedRecords = [c: now] }
+        h.engine.restart()
+        try await h.converge("back")
+        try await h.eventually("the record read") { h.store.recordsByComputer[c]?.value != nil }
+        try await settled(h, c)
+        #expect(h.store.recordsByComputer[c]?.value == RecordLog(lines: now))
+        await h.stop()
+    }
+
     /// A reading's pieces have fewer lines where the lines are long: over ssh every page is waited for.
     @Test func longLinesMakeSmallPieces() throws {
         let engine = FakeEngine()

@@ -265,6 +265,8 @@ public final class RavineStore {
     /// What was read so far of each record under way, or cut by a refusal or a lost connection: it is
     /// begun from the lines held now, so it goes once others are.
     @ObservationIgnored private var recordReadings: [ReadKey: RecordReading] = [:]
+    /// The connection each record was last read on.
+    @ObservationIgnored private var recordReadOn: [ReadKey: UInt64] = [:]
     /// The last number given in `recordVersionByComputer`. It only goes up.
     @ObservationIgnored private var lastRecordVersion: UInt64 = 0
     /// The last `ReadNumber` given. It only goes up, for the life of the store.
@@ -749,6 +751,7 @@ public final class RavineStore {
         drop(&checkpointsByComputer, where: absent)
         drop(&recordsByComputer) { !recordsKept.contains($0) }
         recordReadings = recordReadings.filter { $0.key.computer.map(recordsKept.contains) ?? true }
+        recordReadOn = recordReadOn.filter { $0.key.computer.map(recordsKept.contains) ?? true }
         keep(&recordVersionByComputer, recordsKept)
         drop(&recordVerifyByComputer, where: absent); drop(&recordHeadByComputer, where: absent)
         drop(&opinionsByComputer, where: absent); drop(&hostsByComputer, where: absent); drop(&sshInfoByComputer, where: absent)
@@ -812,7 +815,7 @@ public final class RavineStore {
         completedOpsInHistory = CompletedOps(); importsByComputer = [:]
         observedComputerNames = [:]; historyComputerNames = [:]; historyEntries = []
         historyGeneration += 1; liveEvents = []; liveEventsSkippedTo = nil; historyLacksEvents = false
-        recordItemsByComputer = [:]; engineRecordItems = []; recordReadings = [:]
+        recordItemsByComputer = [:]; engineRecordItems = []; recordReadings = [:]; recordReadOn = [:]
         scopeByComputer = [:]; lensByComputer = [:]; historyFilter = nil; historyComputers = []
         activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
     }
@@ -1766,12 +1769,14 @@ public final class RavineStore {
         let key: ReadKey = computer.map { .records($0) } ?? .engineRecord
         let slot = recordSlot(computer)
         let client = c.client, calls = c.calls
+        let sameEngine = recordReadOn[key] == c.id
         var reading: RecordReading
         if let cut = recordReadings[key], cut.full == full {
             reading = cut
-            reading.goOn()
+            reading.goOn(sameEngine: sameEngine)
         } else {
-            reading = RecordReading(computer: computer, before: slot.get()?.value, full: full, nowNs: Self.recordClockNs())
+            reading = RecordReading(
+                computer: computer, before: slot.get()?.value, full: full, sameEngine: sameEngine, nowNs: Self.recordClockNs())
         }
         recordReadings[key] = nil
         spawn {
@@ -1788,6 +1793,7 @@ public final class RavineStore {
                     guard slot.get()?.reading?.current == n else { return }
                     reading = next
                     self.recordReadings[key] = next
+                    self.recordReadOn[key] = c.id
                 case .failure(let error):
                     self.recordFailed(computer, key, n, c, slot, error)
                     return

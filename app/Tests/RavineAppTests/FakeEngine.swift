@@ -171,6 +171,9 @@ final class FakeEngine: @unchecked Sendable {
     /// The lines of this history's events already made, by record and number: a long record is asked for
     /// many times.
     private var writtenLines: [UInt64?: [UInt64: RecordLine]] = [:]
+    /// The records, by computer or nil for the engine's own, that a start of the engine mended: each holds
+    /// these lines and none else.
+    var mendedRecords: [UInt64?: [RecordLine]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
     /// What every diff answers; nil for an engine that has none.
@@ -1742,6 +1745,7 @@ final class FakeEngine: @unchecked Sendable {
     /// The record of computer `c`: one line for each event of this history that names it. The
     /// engine's own record, for a nil `c`, holds every event.
     func recordLines(_ c: UInt64?) -> [RecordLine] {
+        if let mended = mendedRecords[c] { return mended }
         let lines = eventData.keys.sorted().compactMap { seq -> RecordLine? in
             guard let (kind, data) = eventData[seq] else { return nil }
             if let c, (data["computer"] as? UInt64) != c { return nil }

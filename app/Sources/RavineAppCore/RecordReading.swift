@@ -17,6 +17,13 @@ struct RecordReading: Sendable {
     let full: Bool
     /// The lines held when it began.
     private let before: RecordLog?
+    /// It reads from the record's first line, asked to or because the record is another one now.
+    private var fromFirst: Bool
+    /// The record may be another one than the last line taken was read from: a start of the engine mends a
+    /// record that lost lines, and gives their numbers to others.
+    private var checksLast: Bool
+    /// It was: nothing read before says anything of it.
+    private var isAnother = false
     private var log: RecordLog
     /// Where the last line taken stands. One in which the app reads no number stands after the last that has
     /// one, so the next piece begins with it again.
@@ -31,21 +38,47 @@ struct RecordReading: Sendable {
     /// The record had no line more when it was last asked.
     private(set) var isWhole = false
 
-    init(computer: UInt64?, before: RecordLog?, full: Bool, nowNs: Int64) {
+    /// `sameEngine`: the lines held were read on the connection it reads on.
+    init(computer: UInt64?, before: RecordLog?, full: Bool, sameEngine: Bool = true, nowNs: Int64) {
         self.computer = computer
         self.full = full
         self.before = before
+        fromFirst = full
+        checksLast = !sameEngine && !full
         let base = full ? nil : before
         log = base ?? RecordLog()
         update = computer.map { _ in RecordFeedRead(before: before, base: base, observedAt: nowNs) }
     }
 
-    private var base: RecordLog? { full ? nil : before }
+    private var base: RecordLog? { fromFirst ? nil : before }
 
     /// Goes on with one that was cut: lines may have come since the last piece.
-    mutating func goOn() {
+    mutating func goOn(sameEngine: Bool) {
         isWhole = false
         limit = Self.firstLines
+        if !sameEngine { checksLast = true }
+    }
+
+    /// Whether `entry` is the last line taken, byte for byte. Each line holds the hash of the one before it, so
+    /// all before it are the same then too.
+    private func isLast(_ entry: RecordEntry) -> Bool {
+        guard let seq = log.lastSeq, entry.position == RecordPosition(seq: seq, sub: 0) else { return false }
+        switch entry {
+        case .line(let line): return log.lines.last.map { $0.seq == seq && RecordLog.sameBytes($0.raw, line.raw) } ?? false
+        case .unreadable(let line):
+            return log.unreadable.last { $0.seq == seq }.map { RecordLog.sameBytes($0.raw, line.raw) } ?? false
+        }
+    }
+
+    /// The record is another one: it is read from its first line, and takes the place of the lines held.
+    private mutating func startOver() {
+        fromFirst = true
+        checksLast = false
+        isAnother = true
+        log = RecordLog()
+        (merged, rewroteExisting, through, limit) = (false, false, nil, Self.firstLines)
+        newEngineEvents = []
+        update = update.map { RecordFeedRead(before: before, base: nil, observedAt: $0.observedAt) }
     }
 
     /// Reads the next piece, page by page, so that no more than the lines kept and a page are held. One that
@@ -54,7 +87,18 @@ struct RecordReading: Sendable {
         let held = base?.lastSeq.map { RecordPosition(seq: $0, sub: 0) }
         let after = log.lastSeq, asked = limit
         var lines = 0, bytes = 0
-        try client.recordEntries(RecordQuery(computer: computer, limit: asked, afterSeq: after)) { answered in
+        // The last line taken comes first in the answer, when it is still there.
+        let checked = checksLast ? after : nil
+        var unseen = checked != nil
+        let query = RecordQuery(
+            computer: computer, limit: unseen ? asked + 1 : asked, afterSeq: checked.map { $0 > 1 ? $0 - 1 : nil } ?? after)
+        try client.recordEntries(query) { page in
+            var answered = page
+            if unseen {
+                guard let first = answered.first, isLast(first) else { return }
+                answered.removeFirst()
+                unseen = false
+            }
             lines += answered.count
             bytes += answered.reduce(0) { $0 + $1.byteCount }
             let page = through.map { taken in Array(answered.drop { $0.position <= taken }) } ?? answered
@@ -72,6 +116,8 @@ struct RecordReading: Sendable {
             update?.append(page)
             through = last.position
         }
+        if unseen { return startOver() }
+        checksLast = false
         isWhole = lines < Int(asked) || asked == .max
         if log.lastSeq == after {
             // The app reads no number in any of these lines, so the next piece begins at them again: it has
@@ -112,6 +158,7 @@ struct RecordReading: Sendable {
     private func nextItems(after held: [HistoryBuilder.Item], changed: Bool) -> ([HistoryBuilder.Item]?, Bool) {
         guard let before else { return (HistoryBuilder.recordItems(log.lines), true) }
         if !changed { return (nil, false) }
+        if isAnother { return (HistoryBuilder.recordItems(log.lines), true) }
         if full || rewroteExisting {
             let oldest = log.lines.first?.seq ?? 0
             let older = held.filter { $0.recordLineSeq.map { $0 < oldest } ?? false }
