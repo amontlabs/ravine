@@ -227,7 +227,8 @@ pub const Ports = struct {
     pub const OpenError = error{ BadLink, BadId, InUse, Full, OpenFailed, OutOfMemory, ThreadFailed, Closed };
 
     /// Opens the callback port `link_text`'s `redirect_uri` names, as port `id`. One not closed yet
-    /// whose sign-in is done goes for it, when it holds that port of the Mac or the last place.
+    /// whose sign-in is done goes for it, when it holds that port of the Mac or the last place. Asked
+    /// again for a port it opened, by an engine that did not hear so, it says so again.
     pub fn open(p: *Ports, id: u64, link_text: []const u8) OpenError!void {
         const link = signin.url.parse(link_text) catch return error.BadLink;
         const id32 = std.math.cast(u32, id) orelse return error.BadId;
@@ -245,7 +246,7 @@ pub const Ports = struct {
                 if (free == null) free = i;
                 continue;
             };
-            if (s.id == id) return error.InUse;
+            if (s.id == id) return if (s.port.matchesLink(&link)) {} else error.InUse;
             if (!s.finished.load(.acquire)) continue;
             const same = s.port.port == link.port;
             if (done == null or same) done = i;

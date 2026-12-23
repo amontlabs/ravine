@@ -1546,8 +1546,12 @@ fn caseCallbackPortAndContract(slot: usize) !void {
         const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
         try expectOk(try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
         try testing.expect(run.r.ports.isOpen(9));
-        // The port is the helper's now: a second open of it is refused.
-        try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
+        // The port is the helper's now: asked twice, it is bound once, and another link's is refused.
+        try expectOk(try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
+        var other_buf: [256]u8 = undefined;
+        const other = try std.fmt.bufPrint(&other_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=xyz", .{port});
+        try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = other } }));
+        try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 11, .link_url = other } }));
         // A link with no redirect opens no port.
         try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 10, .link_url = "https://example.com/authorize" } }));
         try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));

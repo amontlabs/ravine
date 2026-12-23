@@ -59,6 +59,8 @@ const Helper = struct {
     /// `loses_done` says, and never answered.
     loses: std.atomic.Value(u32) = .init(0),
     loses_done: bool = false,
+    /// The opens of a port whose answer it still loses, the port bound.
+    loses_opens: std.atomic.Value(u32) = .init(0),
     /// The requests held for you.
     holds: hold.Table = undefined,
     /// What the rules in force say of each of them; set before `applyVersion` alone.
@@ -105,6 +107,10 @@ const Helper = struct {
             .numbered => return if (h.older) .{ .err = .{ .code = .bad_command } } else .ok,
             .open_port => |o| {
                 h.ports.open(o.port_id, o.link_url) catch return .{ .err = .{ .code = .refused } };
+                if (h.loses_opens.load(.acquire) > 0) {
+                    _ = h.loses_opens.fetchSub(1, .acq_rel);
+                    _ = std.c.shutdown(conn.fd, 2);
+                }
                 return .ok;
             },
             .close_port => |k| {
@@ -902,4 +908,22 @@ test "you are asked no more about a request once a rule of yours lets it go, or 
         };
         try until(h, cl, None.left);
     }
+}
+
+test "a sign-in whose port was bound and the answer lost goes on, and leaves the port free" {
+    var x: SignedIn = undefined;
+    try x.start("so-ports-open", false);
+    defer x.end();
+    x.h.loses_opens.store(1, .release);
+    const d = try driverOf(x.tmp.path());
+    defer d.deinit();
+    const r = try x.engineOf(d);
+    defer stopEngine(r);
+    try x.s.begin();
+    try testing.expectEqual(@as(u32, 0), x.h.loses_opens.load(.acquire));
+    const fd = try x.s.callback();
+    defer sys.close(fd);
+    try x.s.arrived();
+    try SignIns.page(fd);
+    try x.s.letGo();
 }

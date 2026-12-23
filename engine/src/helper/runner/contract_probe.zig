@@ -171,11 +171,15 @@ pub fn probe(path: []const u8) !void {
     const port = try anyPort();
     var link_buf: [128]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb", .{port});
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .ok);
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .refused);
+    // Asked again for one it opened, it says so again; for another link, or once closed, it does not.
+    for (0..2) |_| try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .ok);
+    var other_buf: [128]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb2", .{port});
+    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = other } }, .refused);
     try expectAnswer(path, .{ .open_port = .{ .port_id = 42, .link_url = "not a link" } }, .refused);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
+    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = link } }, .refused);
     // A forward or a preview out of its bounds; one of another generation, and one of an id
     // closed before, which no helper binds (`GenFence`, `Tombstone`). None of them binds a port.
     try expectAnswer(path, .{ .open_forward = .{ .port_id = 0, .guest_port = 3000, .host_port = 49152, .helper_gen = 1 } }, .bad_command);
@@ -211,8 +215,7 @@ pub fn probeStopped(path: []const u8) !void {
     const port = try anyPort();
     var link_buf: [128]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://auth.example.com/o?redirect_uri=http://127.0.0.1:{d}/cb", .{port});
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 43, .link_url = link } }, .ok);
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 43, .link_url = link } }, .refused);
+    for (0..2) |_| try expectAnswer(path, .{ .open_port = .{ .port_id = 43, .link_url = link } }, .ok);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 43 } }, .ok);
     try expectAnswer(path, .pause, .refused);
     try expectAnswer(path, .@"resume", .refused);
