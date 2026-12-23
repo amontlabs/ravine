@@ -588,9 +588,11 @@ pub fn nonEmptyFile(s: *const Sys, path: [:0]const u8) bool {
 pub const PublishedError = error{ IoFailed, OutOfMemory };
 
 /// Whether the entry of `key` is published for the base system `base_id`: its disk is there,
-/// of the size its `meta.json` says, and its `meta.json` names this recipe, this architecture
-/// and this base.
-pub fn published(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, key: *const CacheKey, base_id: []const u8) PublishedError!bool {
+/// of the size its `meta.json` says and `disk_min` bytes at least, and its `meta.json` names this
+/// recipe, this architecture and this base. A disk's file system is as large as the disk was when
+/// it was built: an older Ravine built every disk at the size of the base system's, and one of
+/// those smaller than its recipe asks for is not kept for it.
+pub fn published(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, key: *const CacheKey, base_id: []const u8, disk_min: u64) PublishedError!bool {
     var dir_buf: sys.PathBuf = undefined;
     const dir = cachePath(&dir_buf, data_dir, key, "") catch return error.IoFailed;
     var disk_buf: sys.PathBuf = undefined;
@@ -608,7 +610,7 @@ pub fn published(s: *const Sys, gpa: std.mem.Allocator, data_dir: []const u8, ke
         error.IoFailed => return error.IoFailed,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    if (info.size == 0 or info.size != meta.disk_bytes) return false;
+    if (info.size == 0 or info.size != meta.disk_bytes or info.size < disk_min) return false;
     if (meta.key.arch != key.arch) return false;
     if (!std.mem.eql(u8, &meta.key.content_hash, &key.content_hash)) return false;
     return sameBase(meta.baseId(), base_id);

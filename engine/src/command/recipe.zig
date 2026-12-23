@@ -543,7 +543,7 @@ fn listOne(world: *const World, registry: *const Registry, name: []const u8) (st
     var loaded = try registry.load(world.gpa, name);
     defer loaded.deinit(world.gpa);
     const key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
-    const built = try cacheMeta(world.gpa, registry.data_dir, &key) != null;
+    const built = try cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskBytes(loaded.recipe)) != null;
     try world.out.print("{s}  {s}  {d}  {s}  {s}  {s}\n", .{
         name,
         loaded.recipe.system.name(),
@@ -554,14 +554,14 @@ fn listOne(world: *const World, registry: *const Registry, name: []const u8) (st
     });
 }
 
-fn cacheMeta(gpa: std.mem.Allocator, data: []const u8, key: *const store.CacheKey) store.PublishedError!?store.Meta {
+fn cacheMeta(gpa: std.mem.Allocator, data: []const u8, key: *const store.CacheKey, disk_min: u64) store.PublishedError!?store.Meta {
     var dir_buf: sys.PathBuf = undefined;
     const dir = store.cachePath(&dir_buf, data, key, "") catch return error.IoFailed;
     const meta = store.readMeta(&sys.real, gpa, dir) catch |err| switch (err) {
         error.NotFound, error.Corrupt => return null,
         error.IoFailed, error.OutOfMemory => |e| return e,
     };
-    return if (try store.published(&sys.real, gpa, data, key, meta.baseId())) meta else null;
+    return if (try store.published(&sys.real, gpa, data, key, meta.baseId(), disk_min)) meta else null;
 }
 
 fn planFile(world: *const World, path: []const u8, arch: Arch, json: bool) Error!?Failure {
@@ -1050,7 +1050,7 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
     // A disk that is kept was built already, and takes no network. A lock an earlier Ravine
     // registered may be from anywhere: its commits are asked about before it is built.
     const key: store.CacheKey = .{ .arch = planned.arch, .content_hash = content_hash };
-    const kept_already = store.published(&sys.real, world.gpa, data, &key, vm.base_id) catch |err| switch (err) {
+    const kept_already = store.published(&sys.real, world.gpa, data, &key, vm.base_id, preflight.diskBytes(planned.recipe)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.IoFailed => return .{ .recipe = .recipe_io_failed },
     };
@@ -1193,7 +1193,7 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
     var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
     defer loaded.deinit(world.gpa);
     var key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
-    const meta = (cacheMeta(world.gpa, registry.data_dir, &key) catch |err| return try registryFailure(err)) orelse
+    const meta = (cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskBytes(loaded.recipe)) catch |err| return try registryFailure(err)) orelse
         return .{ .recipe = .recipe_not_built };
     var dir_buf: sys.PathBuf = undefined;
     const dest = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return .{ .recipe = .recipe_io_failed };

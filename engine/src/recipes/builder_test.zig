@@ -226,6 +226,7 @@ const Seen = struct {
     cpus: u8 = 0,
     mem_mib: u32 = 0,
     hash: [nix.hash_hex_len]u8 = undefined,
+    disk_bytes: u64 = 0,
     /// Whether the disk it was handed held, byte for byte, what the base system's disk does.
     disk_was_base: bool = false,
 };
@@ -262,6 +263,7 @@ const FakeBuild = struct {
         gpa.free(self.seen.script);
         self.seen = .{ .arch = launch.arch, .cpus = launch.cpus, .mem_mib = launch.mem_mib, .hash = launch.content_hash.* };
         self.seen.script = gpa.dupe(u8, launch.script) catch return error.RunnerFailed;
+        self.seen.disk_bytes = (sys.stat(launch.disk_path) catch return error.RunnerFailed).size;
         for (launch.allow_hosts) |host| {
             self.seen.hosts[self.seen.host_count] = host;
             self.seen.host_count += 1;
@@ -325,7 +327,8 @@ const FakeBuild = struct {
             }
         }
 
-        const img = try fixtures.readFile(launch.disk_path);
+        // The stand-in leaves its file system at the size it had, at the start of the disk.
+        const img = try headOf(launch.disk_path, self.base.len);
         defer gpa.free(img);
         self.seen.disk_was_base = std.mem.eql(u8, img, self.base);
         try buildOnDisk(img, launch.content_hash, .{
@@ -333,7 +336,9 @@ const FakeBuild = struct {
             .marker = self.mode != .no_marker,
             .unclean = self.mode == .unclean,
         });
-        try fixtures.writeFile(launch.disk_path, img);
+        const fd = try sys.open(launch.disk_path, .write_existing);
+        defer sys.close(fd);
+        try sys.pwriteAll(fd, img, 0);
         try log.print(gpa, "ravine-recipe: built {s}\n", .{launch.content_hash});
         return true;
     }
@@ -645,14 +650,16 @@ const Harness = struct {
     }
 
     fn builtDisk(h: *const Harness, hash: *const [nix.hash_hex_len]u8) ![]u8 {
-        const img = try gpa.dupe(u8, h.base);
-        errdefer gpa.free(img);
-        try buildOnDisk(img, hash, .{});
-        return img;
+        const disk = try gpa.alloc(u8, small_disk);
+        errdefer gpa.free(disk);
+        @memset(disk, 0);
+        @memcpy(disk[0..h.base.len], h.base);
+        try buildOnDisk(disk[0..h.base.len], hash, .{});
+        return disk;
     }
 
     fn published(h: *const Harness, key: *const store.CacheKey) !bool {
-        return store.published(&sys.real, gpa, h.dataDir(), key, "base-1");
+        return store.published(&sys.real, gpa, h.dataDir(), key, "base-1", small_disk);
     }
 
     fn entryNames(h: *const Harness, key: *const store.CacheKey) ![]u8 {
@@ -674,6 +681,16 @@ const Harness = struct {
         return out.toOwnedSlice(gpa);
     }
 };
+
+/// How large `smallPlan` makes a disk, in bytes: larger than the base system's stand-in.
+const small_disk: u64 = 1024 * 1024;
+
+/// The plan of `source` at `resolved`, for a disk that is copied whole in no time.
+fn smallPlan(report: *preflight.Report, source: []const u8, resolved: *const nix.Resolved, arch: catalog.Arch) !*const preflight.Plan {
+    _ = try preflight.check(report, source, resolved, arch, mac);
+    report.outcome.plan.disk_mib = small_disk / (1024 * 1024);
+    return &report.outcome.plan;
+}
 
 /// What a published entry's folder holds, and nothing else.
 const published_names = "build.log build.sh disk.raw flake.nix lock.json meta.json";
@@ -733,7 +750,7 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     defer loaded.deinit(gpa);
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, loaded.source, &loaded.resolved.value, .arm64, mac);
+    const plan = try smallPlan(report, loaded.source, &loaded.resolved.value, .arm64);
 
     var build: builder.Report = .{};
     const first = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build);
@@ -820,7 +837,7 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     // folder before its disk.
     for ([_]builder.Stamped{ a, b }) |stamped| {
         for (stamped.token) |digit| try testing.expect(std.ascii.isDigit(digit) or (digit >= 'a' and digit <= 'f'));
-        try testing.expectEqual(@as(u64, 20 * 1024 * 1024 * 1024), stamped.disk_bytes);
+        try testing.expectEqual(small_disk, stamped.disk_bytes);
     }
     try testing.expect(!std.mem.eql(u8, &a.token, &b.token));
     for ([_]struct { [:0]const u8, builder.Stamped }{ .{ dir_a, a }, .{ dir_b, b } }) |made| {
@@ -829,7 +846,7 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
         defer gpa.free(token);
         try testing.expectEqualStrings(&made[1].token, token);
         const computer_disk = try sys.pathZ(&path_buf, "{s}/disk.raw", .{made[0]});
-        try testing.expectEqual(@as(u64, 20 * 1024 * 1024 * 1024), (try sys.stat(computer_disk)).size);
+        try testing.expectEqual(small_disk, (try sys.stat(computer_disk)).size);
         const head = try headOf(computer_disk, kept.len);
         defer gpa.free(head);
         try testing.expectEqualSlices(u8, kept, head);
@@ -971,7 +988,7 @@ test "recipe-preflight-refuses-unknown-capability-or-bad-package" {
     // unambiguous direct package passes preflight, builds, and stamps a computer.
     var resolved = try validFullResolved();
     defer resolved.deinit();
-    const plan = try preflight.check(report, fixtures.full, &resolved.value, .arm64, mac);
+    const plan = try smallPlan(report, fixtures.full, &resolved.value, .arm64);
     out.clearRetainingCapacity();
     try report.writeText(&out.writer);
     try expectHolds(out.written(), "A computer of ubuntu-26.04 on arm64 (Nix ");
@@ -1011,7 +1028,7 @@ test "package-download-differs-from-the-lock" {
     defer loaded.deinit(gpa);
     const lock_before = try gpa.dupe(u8, loaded.lock_text);
     defer gpa.free(lock_before);
-    const plan = try preflight.check(report, loaded.source, &loaded.resolved.value, .arm64, mac);
+    const plan = try smallPlan(report, loaded.source, &loaded.resolved.value, .arm64);
     const key = try keyOf(plan, &loaded.resolved.value);
 
     var build: builder.Report = .{};
@@ -1130,7 +1147,7 @@ test "lock-moves-only-on-update" {
     const lock1 = try gpa.dupe(u8, loaded1.lock_text);
     defer gpa.free(lock1);
 
-    const plan1 = try preflight.check(report, loaded1.source, &loaded1.resolved.value, .arm64, mac);
+    const plan1 = try smallPlan(report, loaded1.source, &loaded1.resolved.value, .arm64);
     var build: builder.Report = .{};
     const b1 = try builder.ensureBuilt(gpa, &cfg, plan1, &loaded1.resolved.value, &build);
     try testing.expect(b1.built);
@@ -1160,7 +1177,7 @@ test "lock-moves-only-on-update" {
     try testing.expectEqualStrings("0.24.2", loaded2.resolved.value.findPackage("lychee").?.version);
     try testing.expectEqual(@as(usize, 2), loaded2.resolved.value.nixpkgs.len);
 
-    const plan2 = try preflight.check(report, loaded2.source, &loaded2.resolved.value, .arm64, mac);
+    const plan2 = try smallPlan(report, loaded2.source, &loaded2.resolved.value, .arm64);
     const b2 = try builder.ensureBuilt(gpa, &cfg, plan2, &loaded2.resolved.value, &build);
     try testing.expect(b2.built);
     try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
@@ -1192,6 +1209,47 @@ test "what a build computer is started with has no member for a secret" {
     inline for (names, want) |name, wanted| try testing.expectEqualStrings(wanted, name);
 }
 
+test "a build has the disk its recipe asks for, and grows the file system to it before it builds" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var fake: FakeBuild = .{ .mode = .cannot_start };
+    defer fake.deinit();
+    const cfg = h.config(&sys.real, &fake);
+    var resolved = try validFullResolved();
+    defer resolved.deinit();
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    const plan = try preflight.check(report, fixtures.full, &resolved.value, .arm64, mac);
+    var build: builder.Report = .{};
+    try testing.expectError(error.BuildFailed, builder.ensureBuilt(gpa, &cfg, plan, &resolved.value, &build));
+    try testing.expectEqual(@as(u64, 20 * 1024 * 1024 * 1024), fake.seen.disk_bytes);
+    const grown = std.mem.indexOf(u8, fake.seen.script, "systemctl start systemd-growfs-root.service\n") orelse return error.TestUnexpectedResult;
+    try testing.expect(grown < std.mem.indexOf(u8, fake.seen.script, "stage='nix-install'").?);
+}
+
+test "a disk kept smaller than its recipe asks for is built again, once" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var fake: FakeBuild = .{};
+    defer fake.deinit();
+    const cfg = h.config(&sys.real, &fake);
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+    var plan = (try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64)).*;
+    var build: builder.Report = .{};
+    const first = try builder.ensureBuilt(gpa, &cfg, &plan, &fixtures.packages_only_resolved, &build);
+    plan.disk_mib = 2;
+    const second = try builder.ensureBuilt(gpa, &cfg, &plan, &fixtures.packages_only_resolved, &build);
+    try testing.expectEqual(first.key, second.key);
+    try testing.expect(second.built);
+    try testing.expect(!(try builder.ensureBuilt(gpa, &cfg, &plan, &fixtures.packages_only_resolved, &build)).built);
+
+    // A computer may be given a disk larger still, of the disk that is kept.
+    var dir_buf: sys.PathBuf = undefined;
+    const stamped = try builder.stamp(gpa, &cfg, &second.key, try h.computer(&dir_buf, "c-0000000000000001"), 3);
+    try testing.expectEqual(@as(u64, 3 * 1024 * 1024), stamped.disk_bytes);
+}
+
 test "a built disk that holds an identity, lacks its marker or was not unmounted is not kept" {
     const Case = struct { mode: Mode, failure: builder.Report.Failure, refused: []const u8 };
     const cases = [_]Case{
@@ -1210,7 +1268,7 @@ test "a built disk that holds an identity, lacks its marker or was not unmounted
         const cfg = h.config(&s, &fake);
         const report = try gpa.create(preflight.Report);
         defer gpa.destroy(report);
-        const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+        const plan = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64);
         const key = try keyOf(plan, &fixtures.packages_only_resolved);
 
         var build: builder.Report = .{};
@@ -1286,7 +1344,7 @@ test "a build computer that cannot start, never ends, or is called off keeps not
     const s = ts.ops();
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const plan = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64);
     const key = try keyOf(plan, &fixtures.packages_only_resolved);
     var build: builder.Report = .{};
     var path_buf: sys.PathBuf = undefined;
@@ -1349,7 +1407,7 @@ test "what a stopped build left is removed by the next, and a disk kept for anot
     var cfg = h.config(&s, &fake);
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const plan = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64);
     const key = try keyOf(plan, &fixtures.packages_only_resolved);
     var build: builder.Report = .{};
 
@@ -1384,17 +1442,17 @@ test "what a stopped build left is removed by the next, and a disk kept for anot
     try testing.expect(again.built);
     try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
     try testing.expect(!try h.published(&key));
-    try testing.expect(try store.published(&sys.real, gpa, h.dataDir(), &key, "base-2"));
+    try testing.expect(try store.published(&sys.real, gpa, h.dataDir(), &key, "base-2", small_disk));
     const found = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
     try testing.expect(!found.built);
     try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
 
-    const x86 = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .x86_64, mac);
+    const x86 = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .x86_64);
     const x86_built = try builder.ensureBuilt(gpa, &cfg, x86, &fixtures.packages_only_resolved, &build);
     try testing.expect(x86_built.built);
     try testing.expectEqual(catalog.Arch.x86_64, fake.seen.arch);
     try testing.expectEqualStrings(&key.content_hash, &x86_built.key.content_hash);
-    const other = try preflight.check(report, fixtures.bare, &fixtures.bare_resolved, .arm64, mac);
+    const other = try smallPlan(report, fixtures.bare, &fixtures.bare_resolved, .arm64);
     const other_built = try builder.ensureBuilt(gpa, &cfg, other, &fixtures.bare_resolved, &build);
     try testing.expect(other_built.built);
     try testing.expect(!std.mem.eql(u8, &key.content_hash, &other_built.key.content_hash));
@@ -1408,7 +1466,7 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
     defer resolved.deinit();
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.full, &resolved.value, .arm64, mac);
+    const plan = try smallPlan(report, fixtures.full, &resolved.value, .arm64);
     const key = try keyOf(plan, &resolved.value);
 
     const calls: u64 = blk: {
@@ -1483,7 +1541,7 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
 test "a copy for a computer stopped at any call leaves the folder with no disk or the whole one" {
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const plan = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64);
     const key = try keyOf(plan, &fixtures.packages_only_resolved);
 
     var h = try Harness.init();
@@ -1592,7 +1650,7 @@ test "two callers at once build a recipe once, and the second finds it kept" {
     fake.base = h.base;
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const plan = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64);
 
     var callers = [_]Caller{ .{ .h = &h, .fake = &fake, .plan = plan }, .{ .h = &h, .fake = &fake, .plan = plan } };
     var threads: [callers.len]std.Thread = undefined;
@@ -1618,7 +1676,7 @@ test "a kept disk is still there after a restart gave the volume another device 
     var cfg = h.config(&s, &fake);
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const plan = try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64);
     var build: builder.Report = .{};
 
     // Kept by a Ravine that wrote the device's number before the rest of what names the base disk.
@@ -1638,6 +1696,6 @@ test "a kept disk is still there after a restart gave the volume another device 
     for ([_][3]u64{ .{ info.ino + 1, info.size, 1 }, .{ info.ino, info.size + 1, 1 }, .{ info.ino, info.size, 2 } }) |other| {
         var other_buf: [store.base_id_max]u8 = undefined;
         const id = try std.fmt.bufPrint(&other_buf, "{x}:{x}:{x}", .{ other[0], other[1], info.mtime_ns + other[2] - 1 });
-        try testing.expect(!try store.published(&sys.real, gpa, h.dataDir(), &first.key, id));
+        try testing.expect(!try store.published(&sys.real, gpa, h.dataDir(), &first.key, id, small_disk));
     }
 }

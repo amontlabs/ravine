@@ -31,6 +31,11 @@ pub const default_memory_mib: u64 = 4096;
 /// The base system's own disk.
 pub const default_disk_mib: u64 = 8 * 1024;
 
+/// How large the disk of `recipe`'s computers is, in bytes.
+pub fn diskBytes(recipe: *const Recipe) u64 {
+    return (recipe.computer.disk_mib orelse default_disk_mib) * 1024 * 1024;
+}
+
 /// What the host can give one computer.
 pub const HostBounds = struct {
     cpus: u32,

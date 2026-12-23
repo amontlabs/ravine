@@ -1245,6 +1245,13 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, 
         \\cd "$dir"
         \\rm -f "$dir"/built-*
         \\
+        \\stage='disk'
+        \\# The disk is as large as the recipe asks, and its file system as large as the base
+        \\# system's: it grows now, for the build, and at each start of a computer given a disk
+        \\# larger still.
+        \\systemctl start systemd-growfs-root.service
+        \\systemctl --no-reload add-wants local-fs.target systemd-growfs-root.service
+        \\
         \\stage='flake'
         \\cat > "$dir/flake/flake.nix" <<'{[end]s}'
         \\

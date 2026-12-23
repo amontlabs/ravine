@@ -83,7 +83,7 @@ pub const Error = error{
 /// build has none.
 pub const BuildLaunch = struct {
     /// The disk the build computer boots from and leaves its result on: a copy of the base
-    /// system's. When the build has ended well, the built disk is at this path.
+    /// system's, as large as the recipe asks for. When the build has ended well, the built disk is at this path.
     disk_path: [:0]const u8,
     /// The script to run as root in the build computer, once.
     script: []const u8,
@@ -210,8 +210,8 @@ fn unlinkQuiet(s: *const Sys, path: [:0]const u8) void {
     };
 }
 
-fn isPublished(cfg: *const Config, gpa: std.mem.Allocator, key: *const store.CacheKey) Error!bool {
-    return store.published(cfg.s, gpa, cfg.data_dir, key, cfg.base_id) catch |err| switch (err) {
+fn isPublished(cfg: *const Config, gpa: std.mem.Allocator, key: *const store.CacheKey, disk_min: u64) Error!bool {
+    return store.published(cfg.s, gpa, cfg.data_dir, key, cfg.base_id, disk_min) catch |err| switch (err) {
         error.IoFailed => error.IoFailed,
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -551,15 +551,16 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     var lock = try nix.lockAlloc(gpa, plan.recipe, resolved);
     defer lock.deinit(gpa);
     const key: store.CacheKey = .{ .arch = plan.arch, .content_hash = lock.content_hash };
+    const disk_bytes = std.math.mul(u64, plan.disk_mib, 1024 * 1024) catch return error.IoFailed;
 
     // A kept disk is found with no write at all.
-    if (try isPublished(cfg, gpa, &key)) return .{ .key = key, .built = false };
+    if (try isPublished(cfg, gpa, &key, disk_bytes)) return .{ .key = key, .built = false };
     try ensureEntryDir(cfg, &key);
 
     var held = try takeLock(cfg, &key);
     defer held.release();
     // Another caller built it while this one waited.
-    if (try isPublished(cfg, gpa, &key)) return .{ .key = key, .built = false };
+    if (try isPublished(cfg, gpa, &key, disk_bytes)) return .{ .key = key, .built = false };
     if (stopped(cfg)) return error.Cancelled;
 
     var dir_buf: sys.PathBuf = undefined;
@@ -601,6 +602,9 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
 
     try copyFile(s, base, tmp);
     errdefer unlinkQuiet(s, tmp);
+    // The script grows the file system to the disk it finds: the build has the room the
+    // recipe asks for, and so does every computer made from the disk.
+    try growTo(s, tmp, disk_bytes);
 
     const hosts = plan.build_hosts.slice();
     for (hosts) |host| {
@@ -690,11 +694,11 @@ pub const Stamped = struct {
 };
 
 /// Makes the disk of a new computer in `computer_dir`, which is there and holds no disk: a
-/// copy of the kept disk of `key`, `disk_mib` large when the kept disk is smaller, and a new
-/// `fork.token`. The token is durable before the disk appears, and the disk appears whole.
+/// copy of the kept disk of `key`, `disk_mib` large when the kept disk is smaller, which its file
+/// system then grows to as the computer starts (`nix.writeBuildScript`), and a new `fork.token`. The token is durable before the disk appears, and the disk appears whole.
 pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.CacheKey, computer_dir: []const u8, disk_mib: u64) Error!Stamped {
     const s = cfg.s;
-    if (!try isPublished(cfg, gpa, key)) return error.NotBuilt;
+    if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
 
     var dir_buf: sys.PathBuf = undefined;
     const computer = sys.pathZ(&dir_buf, "{s}", .{computer_dir}) catch return error.IoFailed;
@@ -708,7 +712,7 @@ pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.Cache
     var held = try takeLock(cfg, key);
     defer held.release();
     // The disk may have been removed for a build on another base while this call waited.
-    if (!try isPublished(cfg, gpa, key)) return error.NotBuilt;
+    if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
     try sweepEntry(cfg, gpa, key);
 
     var disk_buf: sys.PathBuf = undefined;
