@@ -253,9 +253,9 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/helper.log",
         .kind = .diagnostic_log,
-        .writer = "launchd (launchd.plist), or systemd-run and the helper in its scope, from src/drivers/helper.zig; src/helper/daemon/daemon.zig (logLine)",
+        .writer = "the helper, a child of the engine's, a launchd job (launchd.plist) or in a systemd scope with systemd-run, from src/drivers/helper.zig; src/helper/daemon/daemon.zig (logLine)",
         .consumer = "operator diagnostics",
-        .purpose = "The helper's standard output and error as a launchd job or in a systemd scope, why a fork of the computer was not made, and which file of one held a private key that is cut",
+        .purpose = "The helper's standard output and error, why a fork of the computer was not made, and which file of one held a private key that is cut",
     },
     .{
         .pattern = "computers/<id>/helper.plist",

@@ -3224,7 +3224,8 @@ pub const HelperDriver = struct {
     const Launched = struct { pid: ?c.pid_t, lifeline: ?sys.Fd };
 
     /// Starts the helper of generation `gen`: as a child of the engine, with the read end of its
-    /// lifeline at descriptor 3, as a launchd job, or in a systemd scope.
+    /// lifeline at descriptor 3, as a launchd job, or in a systemd scope. In each, what it says is
+    /// added to its log in `dir`.
     fn launch(self: *HelperDriver, dir: [:0]const u8, id: u64, gen: u32) error{LaunchFailed}!Launched {
         var hex: [16]u8 = undefined;
         lease_mod.hex16(&hex, id);
@@ -3245,11 +3246,21 @@ pub const HelperDriver = struct {
                 for (fds) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
                 argv.add("--lifeline") catch return error.LaunchFailed;
                 argv.add("3") catch return error.LaunchFailed;
+                // What it says goes to its own log, as in the other modes. A log that does not open
+                // keeps no computer from starting: what it says is then lost.
+                var log_buf: sys.PathBuf = undefined;
+                const log: ?sys.Fd = if (sys.pathZ(&log_buf, "{s}/helper.log", .{dir})) |p| sys.open(p, .append_create) catch null else |_| null;
+                defer if (log) |fd| sys.close(fd);
+                const keep = [_]spawn.Keep{
+                    .{ .from = fds[0], .to = 3 },
+                    .{ .from = log orelse -1, .to = c.STDOUT_FILENO },
+                    .{ .from = log orelse -1, .to = c.STDERR_FILENO },
+                };
                 const pid = spawn.spawn(.{
                     .path = argv.ptr(0),
                     .argv = argv.list(),
                     .env = &spawn.clean_env,
-                    .keep = &.{.{ .from = fds[0], .to = 3 }},
+                    .keep = if (log == null) keep[0..1] else &keep,
                 }) catch {
                     sys.close(fds[0]);
                     sys.close(fds[1]);

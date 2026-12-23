@@ -4110,6 +4110,29 @@ const Stubborn = struct {
     }
 };
 
+test "a helper started as the engine's child says in helper.log why it did not start" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 2_000 });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "ravine-helper");
+    try writeTestFile(b.tmp.path(), "ravine-helper", "#!/bin/sh\necho 'ravine-helper: no disk' >&2\necho out\nexit 1\n", 0o700);
+    b.driver.config.helper_bin = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // What it said before is kept.
+    try writeTestFile(dir, "helper.log", "earlier\n", 0o600);
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const text = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("earlier\nravine-helper: no disk\nout\n", text);
+}
+
 test "a helper that outlived the engine which started it and ignores stop is killed, and its computer is stopped, then dropped" {
     if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
