@@ -1,4 +1,5 @@
 import Foundation
+import RavineClient
 
 /// What the app says of a link a program inside a computer asked to open in the owner's
 /// browser, beside the link itself.
@@ -31,7 +32,10 @@ public enum LinkHost {
 
     /// The decoded query string of a link and its UTF-8 byte length (`link-channel-rule`).
     public struct QuerySummary: Hashable, Sendable {
+        /// The query as a person reads it (`ShownText.escaped`): the program that made the link chose
+        /// it, and none of it is blank lines, invisible or turned around.
         public let decoded: String
+        /// The length of the query itself, before what is unseen in it was written out.
         public let byteLength: Int
 
         public init(decoded: String, byteLength: Int) {
@@ -53,7 +57,7 @@ public enum LinkHost {
         guard let qIndex = beforeFragment.firstIndex(of: "?") else { return nil }
         let rawQuery = beforeFragment[beforeFragment.index(after: qIndex)...]
         let decoded = percentDecodeQuery(rawQuery)
-        return QuerySummary(decoded: decoded, byteLength: decoded.utf8.count)
+        return QuerySummary(decoded: ShownText.escaped(decoded), byteLength: decoded.utf8.count)
     }
 
     private static func percentDecodeQuery(_ raw: Substring) -> String {
