@@ -932,3 +932,26 @@ test "a sign-in whose port was bound and the answer lost goes on, and leaves the
     try SignIns.page(fd);
     try x.s.letGo();
 }
+
+test "a sign-in given up and started again goes through, each time" {
+    for ([_]bool{ false, true }) |older| {
+        var x: SignedIn = undefined;
+        try x.start("so-ports-again", older);
+        defer x.end();
+        const d = try driverOf(x.tmp.path());
+        defer d.deinit();
+        const r = try x.engineOf(d);
+        defer stopEngine(r);
+        // Its tab is closed before the provider answers, more often than a helper has ports.
+        for (0..helper_runner.signin.ports_max + 1) |_| try x.s.begin();
+        const fd = try x.s.callback();
+        defer sys.close(fd);
+        try until(&x.h, &x.h, struct {
+            fn f(h: *Helper) anyerror!bool {
+                return h.guest.got.load(.acquire) == 1;
+            }
+        }.f);
+        try SignIns.page(fd);
+        try x.s.letGo();
+    }
+}

@@ -257,6 +257,8 @@ const state_rules = [_]Rule{
     .{ .path = "operations.work.open_port.port.computer", .rule = .live },
     .{ .path = "operations.work.close_port.port", .rule = .live },
     .{ .path = "operations.work.close_port.computer", .rule = .live },
+    // The link a close makes room for may be denied, or its time pass, before the close is answered.
+    .{ .path = "operations.work.close_port.then", .rule = .issued },
     .{ .path = "operations.work.change_rules.change.computer", .rule = .live },
     .{ .path = "operations.work.answer_ask.computer", .rule = .live },
     .{ .path = "operations.work.apply_extension.change.computer", .rule = .live },
@@ -329,6 +331,8 @@ fn homeOf(comptime T: type) ?IdHome {
 }
 
 fn ruleIndex(comptime rules: []const Rule, comptime path: []const u8) ?usize {
+    // A byte compared is a branch: every path against the longest name there is.
+    @setEvalBranchQuota(100 * rules.len);
     for (rules, 0..) |rule, i| {
         if (std.mem.eql(u8, rule.path, path)) return i;
     }

@@ -250,6 +250,9 @@ pub const ClosingPort = struct {
     /// was no longer wanted. It is asked again while the helper may hold the port, and never
     /// leaves the port open (`MustClose`).
     must: bool,
+    /// The link you said yes to that waits for this port: one of the same computer, whose sign-in was
+    /// given up. Its own port is bound as this one is closed (`CloseFirst`).
+    then: ?ids.LinkId = null,
     retry: effects.Retry = .{},
 };
 
