@@ -199,12 +199,18 @@ const Scratch = struct {
 /// (`known_prefix`), and at least what its placeholder, shaped like the value, shares with it.
 /// A search for runs of the value leaves it out: a host that sends back what it is sent would
 /// otherwise answer, 12 bytes at a time, whether a guess that starts with it is in the value.
+///
+/// What is left is one run at least, or the whole of a shorter value: with less there is nothing to
+/// search for, and a value may begin as its placeholder does by chance.
 pub fn knownPrefix(secret: Secret, configured: usize) usize {
     var shared: usize = 0;
     const n = @min(secret.placeholder.len, secret.value.len);
     while (shared < n and secret.placeholder[shared] == secret.value[shared]) shared += 1;
-    return @min(@max(configured, shared), secret.value.len);
+    return @min(@max(configured, shared), secret.value.len -| run_len);
 }
+
+/// How many bytes in a row of a value a search for runs of it replaces (`match.Options.window`).
+const run_len = 12;
 
 test "a placeholder shaped like its value gives away its public prefix, and no more" {
     const s: Secret = .{ .name = "a", .computer = "c1", .placeholder = "sk-ant-" ++ "api03-PLACEHOLDERxxxxxxxxxxxxxxxxxxxxxxxx", .value = "sk-ant-" ++ "api03-R3alV4lueR3alV4lueR3alV4lueR3alV4l", .hosts = &.{}, .places = &.{} };

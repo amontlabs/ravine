@@ -5305,6 +5305,34 @@ test "a value a late detach could not wipe is wiped by the detach tried again" {
     try testing.expect(std.mem.allEqual(u8, first.cfg.secrets[0].value, 0));
 }
 
+/// A computer's policy with `value` attached to `host`, as the helper writes it: a placeholder that
+/// shares nothing with the value but by chance, and no known prefix.
+fn attachedAs(gpa: std.mem.Allocator, host: []const u8, value: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"open\",\"read\":[\"{s}\"],\"roots\":\"r\",\"secrets\":[{{\"name\":\"k\",\"computer\":\"c1\",\"placeholder\":\"ravine-secret-0000000000000001\",\"value\":\"{s}\",\"hosts\":[\"{s}\"],\"places\":[\"authorization:Bearer\",\"header:x-api-key\",\"query:key\"]}}]}}", .{ host, value, host });
+}
+
+/// Searches `text` for `value`, attached to a host as the helper attaches it, and replaces what it
+/// finds. Returns how many removals.
+fn searchedFor(gpa: std.mem.Allocator, value: []const u8, text: []u8) !u64 {
+    const cfg = try attachedAs(gpa, "api.example.com", value);
+    defer gpa.free(cfg);
+    const applied = try Applied.create(gpa, try config.parse(gpa, cfg));
+    defer applied.release();
+    var removals: redact.Removals = .{};
+    try escaped.redactAll(gpa, &applied.setFor("api.example.com").?.set, text, &removals, .{});
+    return removals.count();
+}
+
+test "a short value that begins as its placeholder does is attached, and searched for" {
+    for ([_][]const u8{ "r3dst0rm", "rabbitmq", "raspberry", "ravioli-42", "ravine-pass" }) |value| {
+        var buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "it is {s}, he said", .{value});
+        errdefer std.debug.print("{s}\n", .{value});
+        try testing.expectEqual(@as(u64, 1), try searchedFor(testing.allocator, value, text));
+        try testing.expect(std.mem.find(u8, text, value) == null);
+    }
+}
+
 test "a policy applied while no connection holds the one before frees it once, after wiping what it detached" {
     const h = try Harness.create(
         \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
