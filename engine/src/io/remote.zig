@@ -407,6 +407,13 @@ pub fn afterGreeting(said: []const u8, first: []const u8) []const u8 {
     return said[std.mem.indexOf(u8, said, first) orelse 0 ..];
 }
 
+/// Whether a session brings anything before it ends, or `deadline` passes: then its machine was
+/// reached. What came is left to be read.
+pub fn brings(fd: Fd, deadline: socket.Deadline) bool {
+    var one: [1]u8 = undefined;
+    return peek(fd, &one, deadline) != null;
+}
+
 /// Sees that the machine at the other end of a session is still there when nothing comes from it.
 ///
 /// ssh asks that itself on a connection it makes (`fixed_options`), and ends the session with it. Over
