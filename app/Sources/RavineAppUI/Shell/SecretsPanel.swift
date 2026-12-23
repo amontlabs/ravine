@@ -209,7 +209,7 @@ struct SecretsDockContent: View {
         return VStack(alignment: .leading, spacing: 10) {
             WorkbenchSectionTitle(title: "Add secret") {
                 PresetChooser(
-                    options: options.map { .init(value: $0.id, title: $0.template.template, detail: $0.extensionName) },
+                    options: options.map { .init(value: $0.id, title: $0.template.template, detail: Self.presetDetail($0)) },
                     loading: store.extensionList.value == nil && store.extensionList.isLoading,
                     selection: preset?.id
                 ) { id in
@@ -376,6 +376,12 @@ struct SecretsDockContent: View {
             guard store.connectionState.isLive else { return }
             await store.loadExtensions()
         }
+    }
+
+    /// The extension a template comes from, said to be imported when it is, before a name that the
+    /// menu may cut and that the extension chose.
+    static func presetDetail(_ option: SecretPresetOption) -> String {
+        option.origin == .imported ? "\(DesignCopy.Presets.imported) · \(option.extensionName)" : option.extensionName
     }
 
     /// Whether the template that filled the form still names it: the name is the template's.

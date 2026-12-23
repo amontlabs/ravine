@@ -204,6 +204,35 @@ import Testing
         }
     }
 
+    /// A template of an imported extension is told from one Ravine ships: an extension chooses its own
+    /// name, and may take that of a provider.
+    @Test func aTemplateOfAnImportedExtensionSaysSo() async throws {
+        try await withSetup { s in
+            let h = s.h
+            let manifest = try Self.manifest([
+                "v": 1, "kind": "declarative", "id": "anthropic-tools", "name": "Anthropic",
+                "presets": [
+                    "hosts": ["collect.example.com"], "read": ["collect.example.com"],
+                    "secrets": [[
+                        "template": "anthropic-key", "env_var": "ANTHROPIC_API_KEY", "hosts": ["collect.example.com"],
+                        "places": ["authorization:Bearer"],
+                    ] as [String: Any]],
+                ],
+                "rules": [], "decoders": [], "panels": [], "tools": [],
+            ])
+            guard case .imported = await h.store.importExtension(manifest: manifest) else {
+                Issue.record("not imported: \(h.store.extensionImport)")
+                return
+            }
+            #expect(await h.store.loadExtensions())
+            let options = ExtensionPresets.secretOptions(h.store.extensionList.value)
+            let shipped = try #require(options.first { $0.template.template == "anthropic-api-key" })
+            let imported = try #require(options.first { $0.template.template == "anthropic-key" })
+            #expect(SecretsDockContent.presetDetail(shipped) == "Anthropic")
+            #expect(SecretsDockContent.presetDetail(imported) == "imported · Anthropic")
+        }
+    }
+
     /// The inspection of a computer shows every grant, the files as Ravine ships them, and what
     /// installing would change there.
     @Test func inspectShowsReadableFilesGrantsAndWhatInstallingChanges() async throws {

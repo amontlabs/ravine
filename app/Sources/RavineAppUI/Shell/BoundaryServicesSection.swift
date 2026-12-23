@@ -551,7 +551,7 @@ struct ServicePresetLines: View {
 
     /// The name the port is granted under: the service's id in the manifest when it is one, else the
     /// nearest to it. An id may start with a digit and be longer, and the engine takes no such name.
-    static func grantName(_ preset: ExtensionServicePreset) -> String {
+    nonisolated static func grantName(_ preset: ExtensionServicePreset) -> String {
         if ServiceName.isValid(preset.id) { return preset.id }
         return [preset.id, preset.name].lazy.map(ServiceName.suggested).first(where: ServiceName.isValid)
             ?? "service-\(preset.port)"
