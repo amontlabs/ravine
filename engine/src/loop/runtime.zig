@@ -344,6 +344,8 @@ pub const Runtime = struct {
                 const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value)) and
                     (rt.item_digest_only or secret_vault.coreRecorded(&rt.seal_key, recorded, item.value));
                 if (own_value and !rt.vault.has(own)) {
+                    // The items read before this one may have taken every place.
+                    try rt.vault.reserve();
                     rt.vault.put(own, item.value) catch |err| switch (err) {
                         error.Full, error.TooLong => return error.KeychainUnavailable,
                     };
@@ -1843,4 +1845,39 @@ test "an operation that ends while a checkpoint is being taken leaves the checkp
     // The host's operation ends first.
     try c.drive();
     try testing.expectEqual(@as(usize, 1), try countLines(c, main, "\"source_counts\":[{\"count\":1,\"last\":2}]"));
+}
+
+/// A token renewed `times` times, each value deleted before the next is added: the engine starts
+/// again, and hands out the value of the one that is left.
+fn startsAfterRenewals(times: usize) !void {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    var running = true;
+    defer if (running) c.close();
+    var buf: [32]u8 = undefined;
+    for (0..times) |i| {
+        const old = (try c.accepted(try addSecret("token", &.{"api.example.com"}, try std.fmt.bufPrint(&buf, "short-lived-{d:0>4}", .{i})))).secret.secret;
+        _ = try c.accepted(.{ .secrets = .{ .delete = .{ .secret = old } } });
+        try c.drive();
+    }
+    const live = (try c.accepted(try addSecret("token", &.{"api.example.com"}, "the-token-of-today"))).secret.secret;
+    try testing.expect(c.rt.vaultComplete());
+    c.sim.crash();
+    c.rt.close(.crash);
+    c.sim.restart();
+    c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface }) catch |err| {
+        running = false;
+        c.sim.deinit();
+        c.kc.deinit();
+        return err;
+    };
+    try testing.expectEqualStrings("the-token-of-today", c.rt.vault.value(live).?);
+    // Every value deleted is still searched for.
+    try testing.expectEqual(times + 1, c.rt.vault.searched());
+    for (0..times) |i| try testing.expect(c.rt.vault.appearsIn(try std.fmt.bufPrint(&buf, "short-lived-{d:0>4}", .{i})));
+}
+
+test "the engine starts however many values were deleted before" {
+    for ([_]usize{ core.limits.secrets - 1, core.limits.secrets, core.limits.secrets + 1, 3 * core.limits.secrets }) |times| try startsAfterRenewals(times);
 }
