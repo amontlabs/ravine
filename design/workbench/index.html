@@ -3750,11 +3750,10 @@ function closeDock() {
 function openMenu(kind, anchor, data = {}) { S.ui.menu = { kind, anchor, ...data }; renderMenu(); if (kind !== 'tags') { renderTitlebarAria(); } }
 function closeMenu() { if (!S.ui.menu) return false; const k = S.ui.menu.kind; S.ui.menu = null; renderMenu(); renderTitlebarAria(); if (k !== 'tags') focusList(); return true; }
 function renderTitlebarAria() { for (const b of $$('[aria-haspopup]')) b.setAttribute('aria-expanded', !!(S.ui.menu && S.ui.menu.anchor === b)); }
-// What the network of a fork starts with, given the mode of the computer it is made from. The Mac
-// app's `forkStartingNetworkNote` says the same.
+// What the network of a fork starts with, given the mode of the computer it is made from. Worded
+// from `design/copy.json` (`CP.fork`), as the Mac app's `forkStartingNetworkNote` is.
 function forkStartingNetworkNote(mode) {
-  return mode === 'closed' ? 'The fork starts in closed mode with no hosts, rules, services or secrets.'
-    : 'The fork starts in limited mode with no hosts, rules, services or secrets.';
+  return mode === 'closed' ? CP.fork.closed : CP.fork.limited;
 }
 function menuHTML(m) {
   const cid = S.cid, c = comp(cid), w = cid ? ws(cid) : null;

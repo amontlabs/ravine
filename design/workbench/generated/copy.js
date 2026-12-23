@@ -6,6 +6,10 @@ window.RAVINE_COPY = Object.freeze({
     "drop": "This cannot be undone.",
     "deleteSecret": "This cannot be undone."
   },
+  "fork": {
+    "limited": "The fork starts in limited mode with no hosts, rules, services or secrets.",
+    "closed": "The fork starts in closed mode with no hosts, rules, services or secrets."
+  },
   "progress": {
     "setUp": "Setting up computer",
     "start": "Starting",

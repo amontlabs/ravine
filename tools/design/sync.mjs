@@ -263,7 +263,7 @@ export function renderGeneratedSwift(tokens, geometry, copy) {
   ].map(([n, b]) => swiftEnum(n, b)).join('\n\n');
 
   const copyEnums = [
-    ['Consequence', copy.consequences], ['Progress', copy.progress], ['StateWord', copy.stateWords],
+    ['Consequence', copy.consequences], ['Fork', copy.fork], ['Progress', copy.progress], ['StateWord', copy.stateWords],
     ['Hosts', copy.hosts], ['Asks', copy.asks], ['Presets', copy.presets], ['Extensions', copy.extensions],
     ['Imports', copy.imports], ['Panels', copy.panels], ['PortKindLabel', copy.portKinds], ['Ports', copy.ports],
     ['Onboarding', copy.onboarding], ['EpistemicBadge', copy.epistemicBadges],
