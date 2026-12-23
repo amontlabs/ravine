@@ -2004,6 +2004,11 @@ pub const Opinions = struct {
     fd: Fd,
     process: u64,
 
+    /// The most one append writes, and so the most that is taken back when it fails or its helper
+    /// dies at it. The engine remembers no place of the file nearer to its end than its own
+    /// `OpinionPlaces.apart`, which is no less than this.
+    pub const append_max = 8 * 1024;
+
     pub fn open(dir: []const u8, process: u64) error{ NameTooLong, OpenFailed }!Opinions {
         var buf: sys.PathBuf = undefined;
         const p = sys.pathZ(&buf, "{s}/opinions.jsonl", .{dir}) catch return error.NameTooLong;
@@ -2045,7 +2050,7 @@ pub const Opinions = struct {
     /// call. `link` says what each line is called in the record as its opinion is written: the
     /// matcher lets go of no fact or report before that.
     pub fn catchUp(o: *Opinions, m: *matcher_mod.Matcher, link: ?*Link) void {
-        var buf: [8 * 1024]u8 = undefined;
+        var buf: [append_max]u8 = undefined;
         var len: usize = 0;
         var at = m.untaken();
         while (true) {
