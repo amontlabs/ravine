@@ -830,9 +830,8 @@ pub const ScopeLog = struct {
             .line => if (self.shut()) return error.VaultIncomplete,
             .open, .end, .gap, .lost, .silence => {},
         }
-        const now = try self.scope.ops.wallNs();
-        // A scope's lines never go back in time, even when the wall clock does.
-        const time_ns = @max(now, self.scope.last_time_ns orelse now);
+        // The clock as it reads, before the line above it or not: a line's place is its number.
+        const time_ns = try self.scope.ops.wallNs();
         const recorder_source: Source = .{ .outside_fact = .recorder };
         const fields: EntryFields = .{ .entry = e, .guard = self.guard };
         switch (e) {
@@ -2576,4 +2575,26 @@ test "counts on a scope: a heartbeat the vault gate refuses is still a sign of l
     shut = true;
     try testing.expectError(error.VaultIncomplete, b.c.heartbeat(origin, 1, 0, 2800));
     try testing.expect(!b.c.openOf(origin).?.silent);
+}
+
+test "counts on a scope: after the clock is set back each line has the time it was written at" {
+    const b = try testing.allocator.create(Bench);
+    defer testing.allocator.destroy(b);
+    b.* = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    try b.open(null);
+    defer b.close();
+    const origin: Origin = .{ .outside_fact = .boundary };
+    const right: i64 = 1_798_000_000 * std.time.ns_per_s;
+    // An hour ahead, then put right.
+    b.sim.wall_ns = right + 3600 * std.time.ns_per_s;
+    try b.c.hello(origin, 7, 1, null, 0);
+    for (1..4) |n| {
+        errdefer std.debug.print("line {d}\n", .{n});
+        b.sim.wall_ns = right + @as(i64, @intCast(n)) * std.time.ns_per_s;
+        try b.c.line(origin, 1, n, "host_reached", "{\"host\":\"a.example\"}", 1);
+        _ = try b.flush();
+        try testing.expectEqual(@as(?i64, b.sim.wall_ns), b.scope.last_time_ns);
+    }
 }

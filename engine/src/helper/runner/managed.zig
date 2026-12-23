@@ -281,6 +281,9 @@ pub const Runner = struct {
     /// the helper's own succeeds, secrets are applied under the policy applied, never the one
     /// in force, and gvproxy starts again only once the boundary took that policy back.
     boundary_dirty: bool = false,
+    /// The policy applied before the widening applied now: what an engine that takes that widening
+    /// back asks for, at the widening's own number. Null once anything else is applied.
+    before: ?lease.Policy = null,
 
     // The machine.
     vm: ?krun.Vm = null,
@@ -1130,7 +1133,7 @@ pub const Runner = struct {
         const target = lease.newer(lease.newer(&applied, &now.policy), &held).*;
         var list: [lease.secrets_max]net_mod.Secret = undefined;
         r.applyBoundary(&target, r.secretList(&list, null, null)) catch return;
-        _ = r.helper.apply(&target);
+        if (r.helper.apply(&target)) r.before = null;
         r.net.startGvproxy(&r.helper.applied, &now.policy);
     }
 
@@ -1444,15 +1447,17 @@ pub const Runner = struct {
     /// While its connection is open, no newer one that waited for its answer has been sent. Looked
     /// at under the lock it is carried out under: a newer one then waits for that lock.
     ///
-    /// What only takes away is carried out all the same: a policy that narrows, whose epoch says
-    /// when it is an old one; a secret deleted, for good; the stop of this helper; and a detach,
-    /// unless the secret was attached at a later epoch.
+    /// What only takes away is carried out all the same: a policy that narrows, at an epoch newer
+    /// than the one applied; a secret deleted, for good; the stop of this helper; and a detach,
+    /// unless the secret was attached at its epoch or a later one. What came at the very epoch applied
+    /// takes back a change that failed, and an engine started since may have asked for that change
+    /// again, and been told that it is applied.
     fn givenUp(r: *Runner, conn: *const serve.Conn, cmd: *const control.Command) bool {
         if (peerThere(conn.fd)) return false;
         return switch (cmd.*) {
             .pause, .@"resume", .attach_secret, .checkpoint, .fork => true,
-            .apply_policy => |a| !a.narrowing,
-            .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch > d.epoch else false,
+            .apply_policy => |a| !a.narrowing or a.epoch <= r.helper.applied.epoch,
+            .detach_secret => |d| if (r.findSecret(d.id)) |s| d.epoch != 0 and s.epoch >= d.epoch else false,
             .wipe_secret, .stop, .status, .status_why, .ping => false,
             // Decided before any lock.
             .open_port, .close_port, .open_forward, .open_preview, .open_keyed_preview, .answer, .ask_again, .numbered, .taken, .register_launch, .connect, .lifeline => false,
@@ -1533,10 +1538,11 @@ pub const Runner = struct {
         return failed;
     }
 
-    /// A widening the boundary failed to apply: the boundary takes the policy the helper applies
-    /// back, so it reads and reaches nothing the widening would have added, and the network stays
-    /// up. Only when that fails too is the network ended, as for a narrowing, and the boundary
-    /// marked dirty: gvproxy starts again only once it took the policy applied back.
+    /// A widening that failed, at the boundary or because gvproxy did not start for it: the boundary
+    /// takes the policy the helper applies back, so it reads and reaches nothing the widening would
+    /// have added, and the network stays up, or starts again with that policy at the next tick.
+    /// When that fails too the network is ended, as for a narrowing, and the boundary marked dirty:
+    /// gvproxy starts again only once it took the policy applied back.
     fn wideningFailed(r: *Runner, err: net_mod.Net.ApplyError, list: []const net_mod.Secret) control.Reply {
         switch (err) {
             // Refused before it was in force: there is nothing to take back.
@@ -1554,7 +1560,7 @@ pub const Runner = struct {
         // An older narrowing is in the newer policy applied already; an older widening is not,
         // and is never answered as if it were.
         if (p.epoch < r.helper.applied.epoch) return if (a.narrowing) .ok else failed;
-        if (p.epoch == r.helper.applied.epoch) return r.applyAtEpochApplied(&p);
+        if (p.epoch == r.helper.applied.epoch) return r.applyAtEpochApplied(&p, a.narrowing);
         // The boundary first: every connection the policy no longer allows is cut before the
         // helper says it applies it (ConnsCut). Until then the helper applies the one before.
         var list: [lease.secrets_max]net_mod.Secret = undefined;
@@ -1562,14 +1568,20 @@ pub const Runner = struct {
         r.applyBoundary(&p, secrets) catch |err| {
             return if (a.narrowing) r.boundaryFailed(err) else r.wideningFailed(err, secrets);
         };
-        var gv_applied = r.helper.applied;
-        _ = r.helper.apply(&p);
+        const before = r.helper.applied;
+        var gv_applied = before;
         r.net.applyGvproxy(&gv_applied, &p) catch {
-            r.sayLine("gvproxy did not start again for policy {d}; the last program not started had error {d}: it is tried again at once", .{ p.epoch, daemon.spawn.lastRefusal() });
-            // gvproxy starts again with it on the next tick.
+            r.sayLine("gvproxy did not start for policy {d}; the last program not started had error {d}: it is started again at the next tick", .{ p.epoch, daemon.spawn.lastRefusal() });
             r.net.killGvproxy();
+            // Told failed, a widening is in force nowhere: gvproxy starts again with the policy
+            // before it. A narrowing is applied all the same.
+            if (!a.narrowing) return r.wideningFailed(error.Failed, secrets);
+            _ = r.helper.apply(&p);
+            r.before = null;
             return failed;
         };
+        _ = r.helper.apply(&p);
+        r.before = if (a.narrowing) null else before;
         return .ok;
     }
 
@@ -1579,14 +1591,20 @@ pub const Runner = struct {
     /// a host read that the policy applied does not read), and answers ok only when that is
     /// the policy sent. Whatever it takes away is cut as a narrowing is, and gvproxy, which
     /// takes a policy only at a newer epoch, starts again with it.
-    fn applyAtEpochApplied(r: *Runner, p: *const lease.Policy) control.Reply {
+    ///
+    /// The policy applied before the widening of that epoch is the engine taking the widening back:
+    /// it is applied as it is. What both let through would keep the holds and denies that came with
+    /// the widening, as an extension's do.
+    fn applyAtEpochApplied(r: *Runner, p: *const lease.Policy, narrowing: bool) control.Reply {
         const applied = r.helper.applied;
         if (lease.samePayload(&applied, p)) return .ok;
-        const both = lease.narrowest(&applied, p);
+        const back = narrowing and if (r.before) |*b| lease.samePayload(b, p) else false;
+        const both = if (back) p.* else lease.narrowest(&applied, p);
         if (!lease.samePayload(&both, &applied)) {
             var list: [lease.secrets_max]net_mod.Secret = undefined;
             r.applyBoundary(&both, r.secretList(&list, null, null)) catch |err| return r.boundaryFailed(err);
             r.helper.applied = both;
+            r.before = null;
             r.net.killGvproxy();
         }
         return if (lease.samePayload(&both, p)) .ok else failed;

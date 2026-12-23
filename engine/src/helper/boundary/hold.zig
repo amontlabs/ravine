@@ -32,6 +32,9 @@
 //! - **A deny needs no room**: it uses the yes up in memory at once, and on disk by a line of its
 //!   own or, on a full disk, by writing over the line that holds the yes.
 //!
+//! - **What a held request is outlives the helper.** It is kept in the log as it is held, so that a yes
+//!   that comes after a restart is one the rules can decide, as any other, before a copy comes.
+//!
 //! The durable log, `answers.log` in the helper's own folder, is outside every checkpoint and
 //! never copied into a fork: a fork's requests are not the requests you answered.
 
@@ -682,7 +685,8 @@ pub const Table = struct {
     /// The durable log, or -1 when the table keeps nothing on disk (a test that says so).
     log_fd: c.fd_t = -1,
     log_dir: ?[:0]const u8 = null,
-    /// The bytes of the log's whole lines, each of them durable.
+    /// The bytes of the log's whole lines, each of them durable but those of held requests since the
+    /// last that is (`keepSeen`).
     log_bytes: usize = 0,
     /// A write that failed may have left more than `log_bytes` in the file.
     torn: bool = false,
@@ -865,7 +869,10 @@ pub const Table = struct {
         _ = std.fmt.hexToBytes(&key, it.next() orelse return error.Bad) catch return error.Bad;
         const gen = std.fmt.parseInt(u32, it.next() orelse return error.Bad, 10) catch return error.Bad;
         if (std.mem.eql(u8, kind, "S")) {
-            try t.markSpent(key, gen);
+            // Of a line no ask has: what a held request was (`keepSeen`).
+            if (gen == held_gen) {
+                if (fpRead(key, &it) catch null) |fp| _ = t.remember(&fp);
+            } else try t.markSpent(key, gen);
         } else if (std.mem.eql(u8, kind, "A")) {
             const given = Answer.parse(it.next() orelse return error.Bad) orelse return error.Bad;
             const version = std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10) catch return error.Bad;
@@ -1019,6 +1026,7 @@ pub const Table = struct {
         defer text.deinit(t.gpa);
         for (t.spent.keys()) |sp| try t.addLine(&text, "S {x} {d}", .{ sp.key, sp.gen });
         var fp_buf: [fp_text_max]u8 = undefined;
+        for (t.seen.items) |*f| if (keptWhole(f)) try t.addLine(&text, "S {x} {d}{s}", .{ f.key, held_gen, fpText(f, &fp_buf) });
         for (t.late.items) |*l| try t.addLine(&text, "L {x} {d} {s}{d}{s}", .{ l.key, l.gen, l.mark(), l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) });
         // A yes a released request carries comes back as a late yes if the helper crashes
         // before it is spent: the answer that gave it is not written again.
@@ -1083,14 +1091,38 @@ pub const Table = struct {
         return null;
     }
 
-    fn remember(t: *Table, fp: *const Fingerprint) void {
-        for (t.seen.items) |*f| if (std.mem.eql(u8, &f.key, &fp.key)) return;
+    /// Returns whether it was not remembered yet.
+    fn remember(t: *Table, fp: *const Fingerprint) bool {
+        for (t.seen.items, 0..) |*f, i| if (std.mem.eql(u8, &f.key, &fp.key)) {
+            // The one held last is the last to be forgotten.
+            std.mem.rotate(Fingerprint, t.seen.items[i..], 1);
+            return false;
+        };
         if (t.seen.items.len == seen_max) _ = t.seen.orderedRemove(0);
         // Not remembered when memory is short: an answer after the hold is then decided when
         // the next copy comes.
         t.seen.append(t.gpa, fp.*) catch |err| switch (err) {
-            error.OutOfMemory => {},
+            error.OutOfMemory => return false,
         };
+        return true;
+    }
+
+    /// Keeps in the log what the request held now is, so that the rules can decide a yes for it that
+    /// comes after a restart. The line is not made durable by itself: a computer has requests held as
+    /// fast as it likes, and a power cut that takes the line leaves the request known by its key alone.
+    /// So does a disk that takes none.
+    fn keepSeen(t: *Table, fp: *const Fingerprint) void {
+        if (t.log_fd < 0 or t.torn or t.folder_unsure or !keptWhole(fp)) return;
+        if (builtin.is_test and !t.faults.disk.grows()) return;
+        var fp_buf: [fp_text_max]u8 = undefined;
+        var buf: [line_max]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "S {x} {d}{s}\n", .{ fp.key, held_gen, fpText(fp, &fp_buf) }) catch return;
+        if (writeAll(t.log_fd, line)) {
+            t.log_bytes += line.len;
+            return;
+        }
+        t.torn = true;
+        _ = t.cutBack();
     }
 
     /// Keeps a yes for the next exact copy, or lets it go when as many are kept as may be. The log
@@ -1197,7 +1229,7 @@ pub const Table = struct {
         w.linked = true;
         t.head = w;
         t.parked_n += 1;
-        t.remember(&w.fp);
+        if (t.remember(&w.fp)) t.keepSeen(&w.fp);
         t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
         return .parked;
     }
@@ -1648,6 +1680,16 @@ const service_text_max = 7;
 /// The tools of a model call as a line keeps them: ` T`, `!` when there were more, and each
 /// tool's runner and kind in hex, with a comma between two.
 const tools_text_max = 3 + model.tools_max * (2 + 2 * model.tool_kind_max);
+
+/// The number of the lines that say what a held request was: `S`, which every helper reads as a yes
+/// spent, of an ask line that is never given out.
+const held_gen = 0;
+
+/// Whether a line keeps all that the rules decide `f` by. The fields of a call to a service are not
+/// kept: a rule that denies by one would take a field it cannot see for a match, and use the yes up.
+fn keptWhole(f: *const Fingerprint) bool {
+    return f.fields_len == 0;
+}
 
 /// What a late yes's line keeps of its request, so that the rules decide it after a restart
 /// before any copy comes: whether Ravine read it, `R` or `C`, and what it asks its server to take

@@ -2012,7 +2012,8 @@ test "a held call's ask, its lines and the answers log hold no value of a secret
     if (fd < 0) return error.OpenFailed;
     defer _ = c.close(fd);
     const file = file_buf[0..@intCast(@max(0, c.read(fd, &file_buf, file_buf.len)))];
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, file, " S"));
+    // Each call's port: in the line of what was held, and in that of its yes.
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, file, " S"));
     try testing.expect(std.mem.find(u8, file, std.fmt.comptimePrint("{x}", .{value})) == null);
 }
 

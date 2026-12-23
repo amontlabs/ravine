@@ -737,8 +737,7 @@ pub const Recording = struct {
             }
         };
         const scope = &self.engine_scope;
-        const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
-        try written(scope.append(time_ns, "caller", .{ .outside_fact = .recorder }, Fields{ .id = id, .session = session, .text_filter = self.filter() }));
+        try written(scope.append(wall_ns, "caller", .{ .outside_fact = .recorder }, Fields{ .id = id, .session = session, .text_filter = self.filter() }));
     }
 
     /// Writes, in the engine's record, where the values of secrets are kept when it is not the
@@ -762,8 +761,7 @@ pub const Recording = struct {
             }
         };
         const scope = &self.engine_scope;
-        const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
-        try written(scope.append(time_ns, "keychain_store", .{ .outside_fact = .recorder }, Fields{ .store = store }));
+        try written(scope.append(wall_ns, "keychain_store", .{ .outside_fact = .recorder }, Fields{ .store = store }));
         try written(scope.commit());
     }
 

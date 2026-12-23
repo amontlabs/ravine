@@ -1092,8 +1092,7 @@ pub const Scope = struct {
 
         var aw: std.Io.Writer.Allocating = .init(self.gpa);
         defer aw.deinit();
-        const last_time = self.last_time_ns orelse 0;
-        const time_ns = @max(ops.wallNs() catch last_time, last_time);
+        const time_ns = ops.wallNs() catch self.last_time_ns orelse 0;
         if (self.segment == 0) {
             var header: [segment.header_size]u8 = undefined;
             segment.encodeHeader(.{ .computer = self.computer, .segment = 1, .first_seq = self.next_seq, .prev = self.prev }, &header);

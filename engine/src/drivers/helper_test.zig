@@ -369,6 +369,15 @@ const Fake = struct {
 
     // What the helper answers.
     apply_reply: control.Reply = .ok,
+    /// How many policies it applies whose answer is lost with the connection, and how many secrets it
+    /// takes.
+    loses_applies: u32 = 0,
+    loses_attaches: u32 = 0,
+    /// It applies no narrowing: its boundary refuses each.
+    refuses_narrowings: bool = false,
+    /// At the number it applies already, it applies what both policies let through, and refuses one
+    /// that says anything else, as the last release does.
+    keeps_narrowest: bool = false,
     checkpoint_reply: control.Reply = .ok,
     open_port_reply: control.Reply = .ok,
     close_port_reply: control.Reply = .ok,
@@ -798,10 +807,24 @@ const Fake = struct {
                 .paused => f.fault,
                 .waiting, .holding, .booted, .exited => "",
             }),
-            .apply_policy => |a| {
-                r = f.apply_reply;
+            .apply_policy => |a| apply: {
+                r = if (f.refuses_narrowings and a.narrowing) .{ .err = .{ .code = .failed } } else f.apply_reply;
                 switch (r) {
-                    .ok => f.policy = a.policy(),
+                    .ok => {
+                        const p = a.policy();
+                        if (f.keeps_narrowest) if (p) |*new| if (f.policy) |*old| if (new.epoch == old.epoch) {
+                            const both = lease_mod.narrowest(old, new);
+                            if (!lease_mod.samePayload(&both, new)) r = .{ .err = .{ .code = .failed } };
+                            f.policy = both;
+                            break :apply;
+                        };
+                        f.policy = p;
+                        if (f.loses_applies > 0) {
+                            f.loses_applies -= 1;
+                            _ = c.shutdown(fd, c.SHUT.RDWR);
+                            return false;
+                        }
+                    },
                     .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners, .preview_opened => {},
                 }
             },
@@ -817,6 +840,11 @@ const Fake = struct {
                 f.secret_placeholder_len = a.placeholder.len;
                 @memcpy(f.secret_env_var[0..a.env_var.len], a.env_var);
                 f.secret_env_var_len = a.env_var.len;
+                if (f.loses_attaches > 0) {
+                    f.loses_attaches -= 1;
+                    _ = c.shutdown(fd, c.SHUT.RDWR);
+                    return false;
+                }
             },
             .detach_secret => |d| {
                 r = f.detach_reply;
@@ -4417,12 +4445,14 @@ test "a secret its helper refused is not left in the lease, for the next engine 
     const attach: core.Effect = .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } };
     try testing.expectEqual(failed, try b.run(attach));
     try testing.expect(!(try b.leaseOf(1)).attaches(9));
-    // One it held already stays when it is refused again.
+    // Attached by an engine that ended before it was told, and refused when it is asked for again: it
+    // is shown attached to nothing, so the helper gives it back.
     f.attach_reply = .ok;
     try testing.expectEqual(ok, try b.run(attach));
     f.attach_reply = .{ .err = .{ .code = .refused } };
     try testing.expectEqual(failed, try b.run(attach));
-    try testing.expect((try b.leaseOf(1)).attaches(9));
+    try testing.expect(!(try b.leaseOf(1)).attaches(9));
+    try testing.expectEqual(@as(u64, 9), (f.detached orelse return error.TestUnexpectedResult).id);
 }
 
 test "a start that fails for a secret its helper cannot be given says which one in helper.log" {
@@ -6515,4 +6545,258 @@ test "a start given up once its helper holds the computer says when that helper 
         }
     }.gone);
     try testing.expectEqual(1, b.seen.exitOf(1).?);
+}
+
+/// Computer 1 on a helper of launchd's, limited to one host, as `launchdStarted` leaves it.
+fn wideningOf(host: []const u8, epoch: u64) !core.Effect {
+    return .{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init(host) }, .epoch = epoch } };
+}
+
+/// Whether the fake's helper applies policy `epoch`, and lets `host` through.
+fn applies(f: *Fake, epoch: u64, host: []const u8) !bool {
+    f.mutex.lock();
+    defer f.mutex.unlock();
+    const p = if (f.policy) |*p| p else return error.TestUnexpectedResult;
+    try testing.expectEqual(epoch, p.epoch);
+    return p.hosts.contains(host);
+}
+
+/// Waits until computer 1 is marked, or not.
+fn waitStale(b: *Bench, want: bool) !void {
+    const begun = try sys.tryAwakeNs();
+    while (b.driver.leaseStale(1) != want) {
+        if (try msSince(begun) > patience_ms) return error.TimedOut;
+        sleepUs(500);
+    }
+}
+
+test "a host, a mode or a service allowed while the disk is full is told failed, and is in force nowhere" {
+    var b: Bench = undefined;
+    try b.make(.{ .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    try lockFolder(&b, 1, true);
+    defer lockFolder(&b, 1, false) catch {};
+    const change: api.HostChange = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") };
+    const web: api.ServiceGrantChange = .{ .computer = cid(1), .port = 8080, .name = try api.ServiceName.init("web") };
+    for ([_]core.Effect{
+        .{ .allow_host = .{ .change = change, .epoch = 2 } },
+        .{ .read_host = .{ .change = change, .epoch = 3 } },
+        .{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .open }, .epoch = 4, .narrowing = false } },
+        .{ .grant_service = .{ .change = web, .epoch = 5 } },
+    }, 2..) |effect, epoch| {
+        errdefer std.debug.print("{t}\n", .{std.meta.activeTag(effect)});
+        try testing.expectEqual(failed, try b.run(effect));
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        const p = if (f.policy) |*p| p else return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, epoch), p.epoch);
+        try testing.expectEqual(lease_mod.Mode.limited, p.mode);
+        try testing.expectEqual(@as(usize, 0), p.hosts.len + p.read_hosts.len + p.services.slice().len);
+    }
+    // The network was never cut for it, and the change is done once there is room.
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 0));
+    try lockFolder(&b, 1, false);
+    try testing.expectEqual(ok, try b.run(.{ .allow_host = .{ .change = change, .epoch = 6 } }));
+    try testing.expect(try applies(&f, 6, "api.anthropic.com"));
+    try testing.expect((try b.leaseOf(1)).policy.allows("api.anthropic.com"));
+}
+
+test "a host whose helper's answer was lost is told failed, and taken back until the helper confirms, with the network off and the computer running" {
+    var b: Bench = undefined;
+    try b.make(.{ .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    // Taken back at once.
+    f.loses_applies = 1;
+    try testing.expectEqual(failed, try b.run(try wideningOf("api.one.com", 2)));
+    try testing.expect(!try applies(&f, 2, "api.one.com"));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 0));
+    // Not taken back when asked: its network goes off, and stays off however often gvproxy starts.
+    f.mutex.lock();
+    f.loses_applies = 1;
+    f.refuses_narrowings = true;
+    f.mutex.unlock();
+    try testing.expectEqual(Outcome.gave_up, try b.run(try wideningOf("api.two.com", 3)));
+    try testing.expect(b.driver.leaseStale(1));
+    try testing.expectEqual(@as(usize, 3), f.linesEnded(3, 5_000));
+    try testing.expect(try applies(&f, 3, "api.two.com"));
+    // Once the helper takes it, the network is let on again.
+    f.mutex.lock();
+    f.refuses_narrowings = false;
+    f.mutex.unlock();
+    try waitStale(&b, false);
+    try testing.expect(!try applies(&f, 3, "api.two.com"));
+    const ended = f.linesEnded(0, 0);
+    try testing.expectEqual(ended + 1, f.linesGiven(ended + 1, 5_000));
+    sys.sleepMs(40);
+    try testing.expectEqual(ended, f.linesEnded(ended + 1, 0));
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    try testing.expect(f.isUp());
+}
+
+test "a policy the helper confirms ends what it was asked back" {
+    var b: Bench = undefined;
+    // Asked back once a minute: the next change comes first.
+    try b.make(.{ .lifeline_retry_ms = 60_000 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    f.loses_applies = 1;
+    f.refuses_narrowings = true;
+    try testing.expectEqual(Outcome.gave_up, try b.run(try wideningOf("api.one.com", 2)));
+    try testing.expect(b.driver.leaseStale(1));
+    try testing.expectEqual(ok, try b.run(try wideningOf("api.two.com", 3)));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expect(try applies(&f, 3, "api.two.com"));
+    try testing.expect(!try applies(&f, 3, "api.one.com"));
+}
+
+test "a helper of the last release takes back an extension's host, and keeps what it denies until the next change" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    f.keeps_narrowest = true;
+    // What an extension's install leaves: a host, and a rule that denies.
+    const wide: lease_mod.Policy = wide: {
+        var p: lease_mod.Policy = .{ .epoch = 2, .mode = .limited };
+        try p.hosts.add("api.one.com");
+        try p.rules.add(try lease_mod.Rule.init(.deny, "x-deny", "api.one.com", "", "", ""));
+        break :wide p;
+    };
+    f.mutex.lock();
+    f.policy = wide;
+    f.mutex.unlock();
+    var client: control.Client = .{ .fd = -1 };
+    const before: lease_mod.Policy = .{ .epoch = 2, .mode = .limited };
+    try testing.expect(try b.driver.askBackForTest(&client, 1, &wide, &before));
+    try testing.expect(!try applies(&f, 2, "api.one.com"));
+    f.mutex.lock();
+    defer f.mutex.unlock();
+    try testing.expectEqual(@as(usize, 1), f.policy.?.rules.slice().len);
+}
+
+test "an engine that starts takes back what a helper applies beyond its lease, and leaves alone one that applies its lease" {
+    for ([_]bool{ true, false }) |beyond| {
+        errdefer std.debug.print("beyond the lease: {}\n", .{beyond});
+        var b: Bench = undefined;
+        try b.make(.{ .lifeline_retry_ms = 10 });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        var l = try b.leaseOf(1);
+        l.generation = 1;
+        l.run = true;
+        var dir_buf: sys.PathBuf = undefined;
+        try lease_mod.write(try computerDir(&dir_buf, b.tmp.path(), 1), &l);
+        // An earlier engine told this one failed, and ended before the helper confirmed.
+        var wide: lease_mod.Policy = .{ .epoch = l.policy.epoch + @intFromBool(beyond), .mode = .limited };
+        try wide.hosts.add("api.one.com");
+        f.policy = wide;
+        const row = b.computerRow(0);
+        row.state = .running;
+        row.helper_gen = 1;
+        row.policy_epoch = wide.epoch;
+        try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+        b.driver.driver().setView(b.world.view());
+        if (beyond) {
+            try f.waitSent(.apply_policy, 1);
+            const begun = try sys.tryAwakeNs();
+            while (try applies(&f, wide.epoch, "api.one.com")) {
+                if (try msSince(begun) > patience_ms) return error.TimedOut;
+                sleepUs(500);
+            }
+        } else {
+            try f.waitSent(.status_why, 1);
+            sys.sleepMs(40);
+            try testing.expectEqual(@as(usize, 0), f.asked(.apply_policy));
+        }
+        // Its network was never cut for it.
+        try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+        try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+        try testing.expect(!b.driver.leaseStale(1));
+    }
+}
+
+test "a host allowed while its helper answers nothing costs the computer no network, and is asked back once the helper answers" {
+    var b: Bench = undefined;
+    try b.make(.{ .lifeline_retry_ms = 10, .cmd_timeout_ms = 200 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    // It leaves a pause unanswered, and its pings with it: it is asked nothing more.
+    f.keep(.pause);
+    f.keep(.ping);
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .pause_computer = .{ .computer = cid(1) } }));
+    try testing.expectEqual(Outcome.gave_up, try b.run(try wideningOf("api.one.com", 2)));
+    try testing.expectEqual(@as(usize, 0), f.came.getPtr(.apply_policy).load(.acquire));
+    sys.sleepMs(40);
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 0));
+    f.letGo(.pause);
+    f.letGo(.ping);
+    try f.waitSent(.apply_policy, 1);
+    sys.sleepMs(40);
+    try testing.expect(!try applies(&f, 2, "api.one.com"));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 0));
+}
+
+test "a secret whose helper's answer was lost is told not attached, and given back until the helper confirms, with the computer running" {
+    var b: Bench = undefined;
+    try b.make(.{ .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+    try b.world.secret(10, "other", "sk-ant-other", "api.anthropic.com");
+    // Given back at once.
+    f.loses_attaches = 1;
+    const env = try api.EnvVar.init("KEY");
+    try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = env }, .epoch = 2 } }));
+    try testing.expectEqual(control.DetachSecret{ .id = 9, .epoch = 2 }, f.detached orelse return error.TestUnexpectedResult);
+    try testing.expect(!(try b.leaseOf(1)).attaches(9));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 0));
+    // Not given back when asked: its network goes off until it is.
+    f.mutex.lock();
+    f.loses_attaches = 1;
+    f.detach_reply = .{ .err = .{ .code = .failed } };
+    f.mutex.unlock();
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(10), .computer = cid(1), .env_var = env }, .epoch = 3 } }));
+    try testing.expect(b.driver.leaseStale(1));
+    try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 5_000));
+    f.mutex.lock();
+    f.detach_reply = .ok;
+    f.mutex.unlock();
+    try waitStale(&b, false);
+    try testing.expectEqual(control.DetachSecret{ .id = 10, .epoch = 3 }, f.detached orelse return error.TestUnexpectedResult);
+    // The lease is written a moment after the helper confirmed.
+    const begun = try sys.tryAwakeNs();
+    while ((try b.leaseOf(1)).attaches(10)) {
+        if (try msSince(begun) > patience_ms) return error.TimedOut;
+        sleepUs(500);
+    }
+    // The engine started next finds nothing to stop the computer over.
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    try testing.expect(f.isUp());
 }
