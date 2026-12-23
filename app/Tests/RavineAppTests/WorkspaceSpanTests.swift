@@ -150,6 +150,28 @@ import Testing
         await next.stop()
     }
 
+    /// A lane of Overview begins when its computer did: as lines of a long record are let go it neither
+    /// moves nor changes places with another.
+    @Test func aLaneKeepsItsStartAsLinesAreLetGo() async throws {
+        let h = Harness()
+        try await h.start()
+        let old = try await h.setUpComputer("old"), new = try await h.setUpComputer("new")
+        func files(_ c: UInt64, _ seqs: ClosedRange<UInt64>) -> [RecordLine] {
+            seqs.map { Self.line($0, c, "file_change", ["op": "write", "path": "/f\($0)"], outside: "disk_tap") }
+        }
+        await show(files(old, 1001...1010), checkpoints: [], of: old, in: h)
+        await show(files(new, 2001...2010), checkpoints: [], of: new, in: h)
+        func lanes() -> [OverviewWorkbenchModel.Lane] { OverviewWorkbenchModel.build(store: h.store, nowNs: Self.base + 20_000_000_000).lanes }
+        let before = lanes()
+        #expect(before.map(\.computerId) == [old, new])
+        h.engine.locked { h.engine.extraRecordLines[old]! += files(old, 3001...14_000) }
+        #expect(await h.store.loadRecords(computer: old))
+        #expect(h.store.recordsByComputer[old]?.value?.isTruncated == true)
+        #expect(lanes().map(\.computerId) == [old, new])
+        #expect(lanes().map(\.startNs) == before.map(\.startNs))
+        await h.stop()
+    }
+
     /// Verify reads the whole record, however little of it the app holds.
     @Test func verifyingCountsTheLinesOfTheRecord() async throws {
         let (h, c) = try await afterARestore()

@@ -723,7 +723,8 @@ struct OverviewWorkbenchModel: Equatable {
             let firstCpNs = cps.first?.createdAtNs
             let lastCpNs = cps.last?.createdAtNs
 
-            let candidatesStart = [firstLineNs, firstCpNs].compactMap { $0 }
+            // What the app lets go of a long record does not move the start of its computer.
+            let candidatesStart = [feed.grain.firstNs, firstLineNs, firstCpNs].compactMap { $0 }
             let startNs = candidatesStart.min() ?? (nowNs - 5 * OverviewTimeRange.minuteNs)
             startByComputer[row.id] = startNs
 

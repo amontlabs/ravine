@@ -768,7 +768,7 @@ private enum SpineModelBuilder {
                 nil
             }
 
-            let earliestHere = [feed.log.lines.first?.timeNs, cps.first?.createdAtNs].compactMap { $0 }.min()
+            let earliestHere = [feed.grain.firstNs, feed.log.lines.first?.timeNs, cps.first?.createdAtNs].compactMap { $0 }.min()
             let startNs: Int64
             if idx == 0 {
                 startNs = earliestHere ?? endNs ?? (emptyFallbackNowNs &- 60_000_000_000)
