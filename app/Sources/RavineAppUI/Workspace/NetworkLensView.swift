@@ -211,6 +211,12 @@ enum NetworkHostTally {
         return byHost.values.sorted { ($0.reaches, $0.refused, $1.host) > ($1.reaches, $1.refused, $0.host) }
     }
 
+    /// What a line says of its connection. One Ravine reads has a line when it begins and one when it ends.
+    static func word(_ line: RecordLine) -> String {
+        if line.fields["denied"]?.boolValue == true { return "refused" }
+        return line.fields["way"]?.stringValue == "closed" ? "ended" : "reached"
+    }
+
     static let inspectorLineLimit = 60
 
     /// The newest `limit` lines from `lines` (oldest first), ordered newest first.
@@ -400,6 +406,7 @@ private struct NetworkHostInspector: View {
     private func inspectorBody(_ entry: NetworkHostTally.Entry) -> some View {
         let columns = NetworkColumns(entry, whole: whole)
         let totalLines = entry.lines.count
+        let connections = entry.reaches + entry.refused
         let recentLines = NetworkHostTally.recentLines(entry.lines)
 
         VStack(alignment: .leading, spacing: 10) {
@@ -422,9 +429,9 @@ private struct NetworkHostInspector: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                WorkbenchSectionTitle(title: "CONNECTIONS", detail: WorkbenchFormat.number(totalLines))
+                WorkbenchSectionTitle(title: "CONNECTIONS", detail: whole.prefix(connections == 0) + WorkbenchFormat.number(connections))
                 if totalLines > NetworkHostTally.inspectorLineLimit {
-                    Text(verbatim: "· last \(NetworkHostTally.inspectorLineLimit)")
+                    Text(verbatim: "· last \(NetworkHostTally.inspectorLineLimit) lines")
                         .font(RavineFonts.font(size: 10.5))
                         .foregroundStyle(palette.ink3)
                 }
@@ -441,7 +448,7 @@ private struct NetworkHostInspector: View {
                         : "↑ \(WorkbenchFormat.bytes(out)) ↓ \(WorkbenchFormat.bytes(inc))"
                     WorkbenchInspectorLinkRow(
                         seq: line.seq,
-                        text: refused ? "refused" : "reached",
+                        text: NetworkHostTally.word(line),
                         textColor: refused ? palette.carmine : palette.ink,
                         trailing: trailing,
                         action: { onJumpToLine?(line.lineID) })

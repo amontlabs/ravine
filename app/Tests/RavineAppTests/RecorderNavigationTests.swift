@@ -190,6 +190,14 @@ import Testing
 
     // MARK: Hosts
 
+    /// A connection Ravine reads has two lines, which do not both say that a host was reached.
+    @Test func theTwoLinesOfAConnectionAreToldApart() {
+        func line(_ fields: [String: Any]) -> String { NetworkHostTally.word(Self.line(1, fields.merging(["host": "a.example", "id": 1]) { a, _ in a })) }
+        #expect(line(["way": "ended"]) == "reached" && line(["way": "closed", "bytes_out": 1, "bytes_in": 1]) == "ended")
+        #expect(line(["way": "passed", "bytes_out": 1, "bytes_in": 1]) == "reached" && line([:]) == "reached")
+        #expect(line(["way": "refused", "why": "outbound-denied", "denied": true]) == "refused")
+    }
+
     /// A connection refused before its host is known has only an address: it is named by it.
     @Test func aConnectionWithoutAHostIsNamedByItsAddress() {
         let entries = NetworkHostTally.of([
