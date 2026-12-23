@@ -136,6 +136,24 @@ import Testing
         await h.stop()
     }
 
+    /// The preview windows follow what the app watches of each host. A port opened while a preview is
+    /// open is part of it: the page in the window may load that port from then on.
+    @Test func aPortOpenedOrClosedAfterThePreviewIsFollowed() async throws {
+        let (h, previews) = try await start()
+        try await show(h, previews)
+        func followed() -> PreviewKeep { PreviewKeep(host: .local, projection: h.store.projection) }
+        let one = followed()
+        await h.store.submitAnswered(.openPort(computer: previews.computer, guestPort: 8000, kind: .forward))
+        try await h.converge("8000 open")
+        let two = followed()
+        #expect(two != one)
+        let port = try #require(h.store.projection?.ports.first { $0.guestPort == 8000 })
+        await h.store.submitAnswered(.closePort(port: port.id))
+        try await h.converge("8000 closed")
+        #expect(followed() != two)
+        await h.stop()
+    }
+
     /// An engine that started again while a preview was open no longer has its key: the app closes
     /// the preview and opens it again, once, and its window has the new one's key. A window that is
     /// there has its key and is never asked about.

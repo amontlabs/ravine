@@ -500,18 +500,19 @@ private struct MenuBarLabel: View {
     }
 }
 
-/// What the preview windows follow on one host: its computers and their preview proxies.
-private struct PreviewKeep: Equatable {
+/// What the preview windows follow on one host: its computers, their preview proxies, and the
+/// forwards a page in one of them may load.
+struct PreviewKeep: Equatable {
     let host: HostID
     let history: String?
     let computers: [UInt64]
-    let proxies: [PortRow]
+    let ports: [PortRow]
 
     init(host: HostID, projection p: RavineProjection?) {
         self.host = host
         history = p?.history
         computers = p?.computers.map(\.id) ?? []
-        proxies = p?.ports.filter { $0.kind == .preview } ?? []
+        ports = p?.ports.filter { $0.kind == .preview || $0.kind == .forward } ?? []
     }
 }
 
