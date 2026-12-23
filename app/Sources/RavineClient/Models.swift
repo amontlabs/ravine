@@ -666,11 +666,16 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     /// Whether the line holds a call to a service on your Mac.
     public var isServiceCall: Bool { service != 0 }
 
-    /// Whether a rule can name its host, matching the engine's `input.validHost`: `_` is allowed
-    /// inside non-final labels (such as `my_app.example.com`), never at the start or end of a
-    /// label and never in the final label.
+    /// Whether a rule can name its host, matching the engine's `input.validHost`: at most 253 bytes,
+    /// no inside names (`.local`, `.home.arpa`, `.internal`, `.localhost`), and `_` allowed only
+    /// inside non-final labels (such as `my_app.example.com`).
     public var hostTakesARule: Bool {
-        let labels = host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+        let utf8 = host.utf8
+        guard !utf8.isEmpty, utf8.count <= 253 else { return false }
+        for suffix in [".local", ".home.arpa", ".internal", ".localhost"] {
+            if host.hasSuffix(suffix) || host == suffix.dropFirst() { return false }
+        }
+        let labels = utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
         guard labels.count >= 2,
               let last = labels.last,
               let first = last.first,

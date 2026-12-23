@@ -293,7 +293,11 @@ import Testing
 
     /// A host no rule can name offers no rule either.
     @Test func aHostNoRuleCanNameOffersAllowOnceAndDenyAndNothingElse() {
-        for host in ["_dmarc.example.com", "a_.example.com", "example.a_b", "a-.example.com", "example.1com", "single"] {
+        let tooLong = String(repeating: "a.", count: 126) + "com"
+        for host in [
+            "_dmarc.example.com", "a_.example.com", "example.a_b", "a-.example.com", "example.1com", "single",
+            "foo.local", "foo.internal", "foo.home.arpa", "foo.localhost", tooLong,
+        ] {
             #expect(AskAnswers.offered(for: line(service: 0, host: host)).map(\.action) == [.deny, .allowOnce], "\(host)")
         }
         for host in ["my_app.example.com", "cdn.playwright.dev", "a-b.example.com", "xn--caf-dma.fr", "1.example.com"] {
