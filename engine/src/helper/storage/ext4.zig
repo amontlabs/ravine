@@ -461,7 +461,14 @@ pub const Part = enum {
     }
 };
 
-pub const Extent = struct { lblk: u32, pblk: u64, len: u32 };
+pub const Extent = struct {
+    lblk: u32,
+    pblk: u64,
+    len: u32,
+    /// Whether the file wrote these blocks. One it was only given (`fallocate`) reads as zeros,
+    /// and holds on the disk what an earlier file left there.
+    written: bool = true,
+};
 
 /// The extents of an inode, in `out`, and the blocks of its tree in `tree`; returns how many of
 /// each. Fast symlinks, devices and inline data have none.

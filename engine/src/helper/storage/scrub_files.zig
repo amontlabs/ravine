@@ -920,6 +920,10 @@ pub const Fs = struct {
         const held = self.held;
         var new = ino;
         while (try pieces.next()) |e| {
+            if (!e.written) {
+                try self.empty(e);
+                continue;
+            }
             // As many blocks as the stream holds: none is written before the first is looked at.
             const n = if (new == null) 0 else @min(e.len, stream_blocks);
             try self.feedRun(stream, tokens, e.lblk, e.pblk, n);
@@ -939,6 +943,13 @@ pub const Fs = struct {
             c.setRangeValue(.{ .start = @intCast(e.pblk), .end = end }, true);
         }
         try self.flush(stream, tokens, true);
+    }
+
+    /// Empties blocks a file was given and never wrote, as free blocks are: no program reads what
+    /// they hold, and what an earlier file left there may be a login in no known form.
+    pub fn empty(self: *Fs, e: ext4.Extent) Error!void {
+        std.debug.assert(!e.written);
+        try self.s.punch(self.h, e.pblk * block_size, @as(u64, e.len) * block_size);
     }
 
     /// Scrubs block `b` of the inode table, whose bytes are `raw` and whose first inode is `first`:
@@ -1258,7 +1269,7 @@ const Pieces = struct {
             if (len == 0 or lblk < p.next_lblk or !p.fs.geo.within(pblk, len)) return error.Extent;
             p.next_lblk = @as(u64, lblk) + len;
             try p.fs.count(len);
-            return .{ .lblk = lblk, .pblk = pblk, .len = len };
+            return .{ .lblk = lblk, .pblk = pblk, .len = len, .written = raw <= 32768 };
         }
         return null;
     }
