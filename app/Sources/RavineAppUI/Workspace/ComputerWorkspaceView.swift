@@ -193,7 +193,7 @@ struct ComputerWorkspaceView: View {
                                 stepEvent: lensStepEvent?.lens == .diff ? lensStepEvent : nil,
                                 onCountChange: {
                                     lensCounts.diff = $0
-                                    hasDiffCount = true
+                                    hasDiffCount = $0 != nil
                                 },
                                 onSelectionSpanChange: { if lens == .diff { lensSelectedSpan = $0 } },
                                 onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .diff, narrowDock: narrowDock) },
@@ -559,6 +559,10 @@ final class WorkspaceLensCountCache {
         let recordVersions: [UInt64]
         let unreadableCount: Int
         let diffRowCount: Int?
+        /// The checkpoints Diff compares live, and the versions of the records their span is read from,
+        /// while their diff is not read.
+        let compared: ReceiptSpan?
+        let comparedVersions: [UInt64]
     }
 
     private var cachedKey: Key?
@@ -569,25 +573,23 @@ final class WorkspaceLensCountCache {
         // Live with no two checkpoints to compare, the Diff lens lists nothing.
         let diffRowCount = pair == nil && scope.isLive
             ? 0 : pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.rows.count }
+        let compared = scope.isLive && diffRowCount == nil ? pair.map { ReceiptSpan(from: $0.from, to: $0.to) } : nil
         let key = Key(
             window: span.window,
             recordVersions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
             unreadableCount: span.unreadable.count,
-            diffRowCount: diffRowCount)
+            diffRowCount: diffRowCount,
+            compared: compared,
+            comparedVersions: compared == nil ? [] : (ReceiptCut.ancestors(of: computerId, store: store) + [computerId]).map(store.recordVersion))
         if cachedKey == key { return cachedCounts }
 
         let lines = span.receiptLines
         let runs = HelperRuns(lines)
-        var paths = Set<FilePath>()
         var hosts = Set<String>()
         var calls = Set<TrafficCallKey>()
         var callsWithoutKey = 0
         for line in lines where line.is == .fact {
             switch line.kind {
-            case .fileChange:
-                if diffRowCount == nil, let path = line.fields["path"]?.stringValue, !path.isEmpty {
-                    paths.insert(FilePath(path))
-                }
             case .hostReached:
                 if let host = line.reachedHost {
                     hosts.insert(host)
@@ -600,12 +602,23 @@ final class WorkspaceLensCountCache {
         }
         let next = LensCounts(
             record: lines.count + span.unreadable.count,
-            diff: diffRowCount ?? paths.count,
+            diff: diffRowCount ?? Self.filesChanged(in: compared.map {
+                WorkspaceScoping.span(store: store, computer: computerId, scope: .receipt($0), receiptShown: false)
+            } ?? span),
             network: hosts.count,
             traffic: calls.count + callsWithoutKey)
         cachedKey = key
         cachedCounts = next
         return next
+    }
+
+    /// How many files the record says changed in `span`, for a diff that is not read; nil when lines of
+    /// the span are not held.
+    private static func filesChanged(in span: WorkspaceSpan) -> Int? {
+        guard span.isRead, span.window.isResolved, !span.isCut else { return nil }
+        let paths = span.receiptLines.lazy.filter { $0.is == .fact && $0.kind == .fileChange }
+            .compactMap { $0.fields["path"]?.stringValue }.filter { !$0.isEmpty }
+        return Set(paths.map(FilePath.init)).count
     }
 }
 
@@ -787,7 +800,7 @@ private struct WorkspaceLensBar: View {
         .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
     }
 
-    private func count(for option: ComputerLens) -> Int {
+    private func count(for option: ComputerLens) -> Int? {
         switch option {
         case .record: counts.record
         case .diff: counts.diff
@@ -929,7 +942,7 @@ private struct WorkspaceLensBar: View {
 
 private struct LensTabButton: View {
     let title: String
-    let count: Int
+    let count: Int?
     let shortcutIndex: Int
     let isSelected: Bool
     let showsVerifyDot: Bool
@@ -944,9 +957,11 @@ private struct LensTabButton: View {
                 Text(title)
                     .font(.ravine(.body, weight: .medium))
                     .foregroundStyle(isSelected || hovering ? palette.ink : palette.ink2)
-                Text(verbatim: WorkbenchFormat.number(count))
-                    .font(.ravineMono(.body))
-                    .foregroundStyle(palette.ink3)
+                if let count {
+                    Text(verbatim: WorkbenchFormat.number(count))
+                        .font(.ravineMono(.body))
+                        .foregroundStyle(palette.ink3)
+                }
                 if showsVerifyDot {
                     Circle()
                         .fill(palette.carmine)

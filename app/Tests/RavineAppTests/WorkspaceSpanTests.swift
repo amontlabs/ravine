@@ -98,4 +98,13 @@ import Testing
         await h.stop()
     }
 
+    /// Live, the tab of the Diff lens counts the files between the two checkpoints it compares, not
+    /// every file of the record.
+    @Test func theDiffTabCountsWhatDiffLists() async throws {
+        let (h, c) = try await afterARestore()
+        let counts = WorkspaceLensCountCache().counts(
+            store: h.store, computerId: c, scope: .live, span: WorkspaceScoping.span(store: h.store, computer: c, scope: .live))
+        #expect(counts.diff == 300)
+        await h.stop()
+    }
 }

@@ -75,7 +75,8 @@ struct SelectedRecordTimeSpan: Equatable, Sendable {
 /// Live counts shown beside the four tabs of the single 36pt Workspace Lens Bar.
 struct LensCounts: Equatable, Sendable {
     var record: Int = 0
-    var diff: Int = 0
+    /// Nil while nothing read says how many files there are.
+    var diff: Int? = 0
     var network: Int = 0
     var traffic: Int = 0
 }

@@ -16,7 +16,8 @@ struct DiffPaneView: View {
     var showsInspector: Bool = true
     var selectedPathRequest: String? = nil
     var stepEvent: LensStepEvent? = nil
-    var onCountChange: (@MainActor (Int) -> Void)? = nil
+    /// How many files the list has, nil while the diff is not read.
+    var onCountChange: (@MainActor (Int?) -> Void)? = nil
     var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
     var onOpenInspector: (@MainActor () -> Void)? = nil
     var onCloseInspector: (@MainActor () -> Void)? = nil
@@ -97,7 +98,7 @@ struct DiffPaneView: View {
             await store.readDiffUntilWhole(key)
         }
         .onChange(of: key) { selection = nil }
-        .onChange(of: rows.count, initial: true) { _, count in
+        .onChange(of: key == nil && scope.isLive ? 0 : state?.value?.rows.count, initial: true) { _, count in
             onCountChange?(count)
         }
         .onChange(of: selectedPathRequest, initial: true) { _, requested in
