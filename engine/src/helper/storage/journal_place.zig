@@ -10,7 +10,8 @@
 //! The runs are there themselves, and no number made of them, which a guest could find another journal for.
 //!
 //! The order of the writes (`Observer.placeAtStart`, `Observer.keepPlace`). Each is on the drive before
-//! what comes after it, so that a crash between two costs one gap too many at most, and never one:
+//! what comes after it. After a crash between two, the next start says one gap too many at most, and never
+//! one too few:
 //!
 //! 1. A start that finds a log the file does not say was followed says the gap, and writes `nobody`. Only
 //!    then does the guest run.
