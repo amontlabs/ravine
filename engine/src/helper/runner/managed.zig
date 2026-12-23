@@ -1819,6 +1819,7 @@ pub const Runner = struct {
         errdefer if (made_dir) sys.rmdir(dest) catch |err| switch (err) {
             error.WriteFailed => {},
         };
+        var doubted = false;
         {
             // The store is the write hook's: no change lands while the fork reads it.
             r.hook.enter();
@@ -1834,6 +1835,7 @@ pub const Runner = struct {
             const result = storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said);
             daemon.logLine(r.dir(), said.buffered());
             result catch return error.Failed;
+            doubted = storage.journal_place.doubted(st.s, target_id);
         }
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
@@ -1850,6 +1852,12 @@ pub const Runner = struct {
         token[16] = '\n';
         sys.writeFileAtomic(dest, "fork.token", &token) catch return error.Failed;
         errdefer sys.unlink(dest_token) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        var pb: sys.PathBuf = undefined;
+        const dest_place = sys.pathZ(&pb, "{s}/{s}", .{ dest_dir, storage.chain.journal_place }) catch return error.Refused;
+        if (doubted) sys.writeFileAtomic(dest, storage.chain.journal_place, storage.journal_place.forked_unfollowed) catch return error.Failed;
+        errdefer if (doubted) sys.unlink(dest_place) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         sys.rename(made, dest_disk) catch return error.Failed;

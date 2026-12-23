@@ -25,6 +25,9 @@
 //!
 //! So a move is said by the run that sees it and by the next start that finds a log, and by none after it.
 //!
+//! A fork's disk has an empty log: the host wrote it back as it made the disk. Where nobody followed that
+//! log in the parent, the fork's file says `nobody, written back`, and its first start says the gap.
+//!
 //! A file that cannot be read says nothing of any log: the start says the gap whatever log it finds. One
 //! that cannot be written is a gap too, as the next start may believe what it said before.
 
@@ -36,6 +39,8 @@ const StorageIo = io_mod.StorageIo;
 const Error = io_mod.Error;
 
 const nobody = "nobody";
+/// The line of a fork whose parent's log nobody followed, which the host wrote back.
+pub const forked_unfollowed = "nobody, written back\n";
 
 /// The most runs a journal has here (`Observer.openJournal`), and room for each as it is written.
 pub const runs_max = 64;
@@ -67,6 +72,8 @@ pub const Last = union(enum) {
     /// There is none: the disk's first start, or its first since computers have one.
     none,
     nobody,
+    /// Nobody followed the log that the host wrote back as it made this disk.
+    written_back,
     /// All that the log of these runs holds was followed.
     followed: []const u8,
 };
@@ -83,6 +90,7 @@ fn read(s: StorageIo, text: *Text) Error!Said {
     text.len = try s.pread(h, &text.buf, 0);
     const line = std.mem.trimEnd(u8, text.slice(), "\n");
     if (std.mem.eql(u8, line, nobody)) return .{ .last = .nobody };
+    if (std.mem.eql(u8, text.slice(), forked_unfollowed)) return .{ .last = .written_back };
     const end = std.mem.indexOf(u8, line, since_text) orelse return error.Failed;
     const since = std.fmt.parseInt(u64, line[end + since_text.len ..], 10) catch |err| switch (err) {
         error.Overflow, error.InvalidCharacter => return error.Failed,
@@ -96,9 +104,16 @@ fn followedAt(s: StorageIo, checkpoint: u64) Error!bool {
     const said = try read(s, &text);
     return switch (said.last) {
         .none => true,
-        .nobody => false,
+        .nobody, .written_back => false,
         .followed => checkpoint > said.since,
     };
+}
+
+/// Whether a fork of `checkpoint` holds what a log gave that nobody followed, or may.
+pub fn doubted(s: StorageIo, checkpoint: u64) bool {
+    return !(followedAt(s, checkpoint) catch |err| switch (err) {
+        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed, error.Crashed => false,
+    });
 }
 
 /// A restore of `checkpoint` is about to make the disk of that time the live one.

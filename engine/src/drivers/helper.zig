@@ -2652,6 +2652,8 @@ pub const HelperDriver = struct {
         lease_mod.hex16(token[0..16], std.mem.readInt(u64, &raw_tok, .little));
         token[16] = '\n';
         sys.writeFileAtomic(dst, "fork.token", &token) catch return failed;
+        if (storage.journal_place.doubted(s, checkpoint_id))
+            sys.writeFileAtomic(dst, storage.chain.journal_place, storage.journal_place.forked_unfollowed) catch return failed;
         var from_buf: sys.PathBuf = undefined;
         const from = sys.pathZ(&from_buf, "{s}/{s}", .{ src, made_name }) catch return failed;
         var to_buf: sys.PathBuf = undefined;

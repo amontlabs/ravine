@@ -1093,6 +1093,17 @@ fn caseCheckpointAndFork(slot: usize) !void {
     for (token[0..16]) |ch| try testing.expect(std.ascii.isHex(ch) and !std.ascii.isUpper(ch));
     // A fork never lands over a disk that is there.
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest } }));
+    // Nobody followed the log of this disk: the fork's first start has to know, and one of a disk whose log
+    // was followed has nothing to.
+    var place_buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&place_buf, "{s}/journal.place", .{dest})));
+    try sys.writeFileAtomic(w.dir(), "journal.place", "nobody\n");
+    var doubted_buf: sys.PathBuf = undefined;
+    const doubted = try sys.pathZ(&doubted_buf, "{s}/computers/c-00000000000f0e03", .{w.data()});
+    try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = doubted, .fork_id = 6 } }));
+    const unfollowed = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&place_buf, "{s}/journal.place", .{doubted}), 4096);
+    defer testing.allocator.free(unfollowed);
+    try testing.expectEqualStrings(storage.journal_place.forked_unfollowed, unfollowed);
     // A checkpoint that was never taken forks nothing.
     var dest2_buf: sys.PathBuf = undefined;
     const dest2 = try sys.pathZ(&dest2_buf, "{s}/computers/c-00000000000f0e02", .{w.data()});

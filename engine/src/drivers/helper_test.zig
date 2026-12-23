@@ -1787,6 +1787,8 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             const fork_dir = try computerDir(&fork_buf, b.tmp.path(), 2);
             var fork_disk: sys.PathBuf = undefined;
             try testing.expect(exists(try sys.pathZ(&fork_disk, "{s}/disk.raw", .{fork_dir})));
+            var place_buf: sys.PathBuf = undefined;
+            try testing.expect(!exists(try sys.pathZ(&place_buf, "{s}/journal.place", .{fork_dir})));
             try testing.expectEqual(@as(u64, 2), (try b.leaseOf(2)).computer);
             try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(98), .fork = cid(3), .name = try api.ComputerName.init("other") } }));
             var ssh_buf: sys.PathBuf = undefined;
@@ -1802,7 +1804,9 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));
-            // A fork that is made of a disk where a private key was cut: the computer's log says so.
+            // A fork that is made of a disk where a private key was cut: the computer's log says so. And nobody
+            // followed the log of that disk, which the fork's first start has to know.
+            try sys.writeFileAtomic(dir, "journal.place", "nobody\n");
             var disk_buf: sys.PathBuf = undefined;
             const disk = try sys.open(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}), .write_existing);
             defer sys.close(disk);
@@ -1815,6 +1819,11 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(9), .label = null, .trigger = .asked } }));
             try b.world.computer(4, "cut", .setting_up, .open, 0);
             try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(9), .fork = cid(4), .name = try api.ComputerName.init("cut") } }));
+            {
+                const unfollowed = try readAll(try sys.pathZ(&place_buf, "{s}/journal.place", .{try computerDir(&fork_buf, b.tmp.path(), 4)}));
+                defer testing.allocator.free(unfollowed);
+                try testing.expectEqualStrings(storage.journal_place.forked_unfollowed, unfollowed);
+            }
             // A disk the scrub refuses makes no fork, and the log says why.
             try sys.pwriteAll(disk, &@as([4096]u8, @splat('X')), 0);
             try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(10), .label = null, .trigger = .asked } }));

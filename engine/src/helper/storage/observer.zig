@@ -988,6 +988,7 @@ pub const Observer = struct {
         const said = k.last(&buf);
         const followed = if (said) |l| switch (l) {
             .none => true,
+            .written_back => false,
             .nobody => blk: {
                 self.kept = false;
                 break :blk false;
@@ -1001,7 +1002,11 @@ pub const Observer = struct {
         } else false;
         const found = self.tail.pos != 0;
         if (!followed and found) self.unfollowed = self.tail;
-        const doubt = said == null or (!followed and found);
+        const written_back = if (said) |l| switch (l) {
+            .written_back => true,
+            .none, .nobody, .followed => false,
+        } else false;
+        const doubt = said == null or written_back or (!followed and found);
         if (doubt) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
         if (!self.keepPlace() and !doubt) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
     }
@@ -7561,6 +7566,30 @@ test "a disk restored from a time when nobody followed its log is one nobody fol
         var obs = try r.next();
         defer obs.deinit();
         try testing.expectEqual(want, r.gapsOf(.journal));
+    }
+}
+
+test "a fork of a computer whose log nobody followed says so once, at its first start" {
+    const r = try movableRig();
+    defer r.deinit();
+    {
+        var obs = try r.next();
+        defer obs.deinit();
+        try testing.expect(!journal_place.doubted(r.folder.storage(), 1));
+        r.disk[1024 + 0xE0] = 12;
+        try plantJournal(r, &obs, 40, true, .free_counts);
+        r.land(&obs, 0);
+        try testing.expect(journal_place.doubted(r.folder.storage(), 1));
+    }
+    var fork = try movableRig();
+    defer fork.deinit();
+    try fork.folder.writeDurable("journal.place", journal_place.forked_unfollowed);
+    // A fork of it that has not started yet is in as much doubt.
+    try testing.expect(journal_place.doubted(fork.folder.storage(), 1));
+    for ([_]usize{ 1, 0 }) |want| {
+        var obs = try fork.next();
+        defer obs.deinit();
+        try testing.expectEqual(want, fork.gapsOf(.journal));
     }
 }
 
