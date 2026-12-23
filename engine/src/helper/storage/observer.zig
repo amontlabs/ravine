@@ -608,12 +608,8 @@ pub const Observer = struct {
     sink: Sink,
     dev: u32,
     geo: ext4.Geo,
-    /// The first 1024 bytes of block 0, before the superblock, as they were at the start.
-    boot: [1024]u8,
-    /// The superblock as it was at the start: what the kernel's own writes of it are held to.
-    super_base: [1024]u8,
-    /// The rest of block 0 past the superblock, as it was at the start.
-    tail_base: [block_size - 2048]u8,
+    /// Block 0 as it was at the start: what the kernel's own writes of the superblock are held to.
+    block_0: Block,
     /// Whether block 0 on the disk says that the log is to be written back; null once it was written and
     /// not read.
     recovers: ?bool = null,
@@ -741,9 +737,7 @@ pub const Observer = struct {
             .sink = sink,
             .dev = dev,
             .geo = geo,
-            .boot = b0[0..1024].*,
-            .super_base = b0[1024..2048].*,
-            .tail_base = b0[2048..block_size].*,
+            .block_0 = b0,
             .reader = reader,
             .sup = null,
             .jruns = &.{},
@@ -1736,8 +1730,11 @@ pub const Observer = struct {
                 .place => false,
             };
             var held: Block = undefined;
-            const same = (self.known() or self.early) and self.readNewest(b, &held) and std.mem.eql(u8, &held, data);
-            if (same or self.superWrite(b, data)) {
+            const read = (self.known() or self.early) and self.readNewest(b, &held);
+            const same = read and std.mem.eql(u8, &held, data);
+            // The log still gives its copy of the superblock: it is let go of once the kernel's own write
+            // says nothing else than it.
+            if (same or self.superWrite(b, if (read) &held else &self.block_0, data)) {
                 self.settle(b);
                 // A log that gives a transaction early may give the block other bytes than these.
                 if (!self.early and (!crossed or !same)) return;
@@ -1750,7 +1747,7 @@ pub const Observer = struct {
             return self.outside(b, pending);
         }
         if (self.isMetadata(b)) {
-            if (!self.superWrite(b, data)) self.outside(b, pending);
+            if (!self.superWrite(b, &self.block_0, data)) self.outside(b, pending);
             return;
         }
         self.endStep(b);
@@ -1788,25 +1785,24 @@ pub const Observer = struct {
     }
 
     /// Whether `data`, written in place at `b`, is the kernel's own write of the primary
-    /// superblock: `ext4_commit_super()` writes it outside the journal at mount, at unmount and on
-    /// errors. It is taken when block 0 holds the superblock, the boot sector before it and the
-    /// rest of the block after it are as they were, its checksum holds when the filesystem keeps
-    /// checksums, and every byte that differs from the superblock at the start is one of
-    /// `super_runtime`, or the recovery or orphan file's bit of the features. Anything else is a
-    /// gap.
-    fn superWrite(self: *const Observer, b: u64, data: *const Block) bool {
+    /// superblock over what `was` says: `ext4_commit_super()` writes it outside the journal at mount, at
+    /// unmount and on errors. It is taken when block 0 holds the superblock, the boot sector before it
+    /// and the rest of the block after it are as they were, its checksum holds when the filesystem keeps
+    /// checksums, and every byte of the superblock that differs is one of `super_runtime`, or the
+    /// recovery or orphan file's bit of the features. Anything else is a gap.
+    fn superWrite(self: *const Observer, b: u64, was: *const Block, data: *const Block) bool {
         if (b != 0 or self.geo.first_data != 0) return false;
-        if (!std.mem.eql(u8, data[0..1024], &self.boot)) return false;
-        if (!std.mem.eql(u8, data[2048..block_size], &self.tail_base)) return false;
+        if (!std.mem.eql(u8, data[0..1024], was[0..1024])) return false;
+        if (!std.mem.eql(u8, data[2048..block_size], was[2048..block_size])) return false;
         const sb = data[1024..2048];
-        const base = &self.super_base;
+        const base = was[1024..2048];
         if (meta_csum.metadataCsum(base) and !meta_csum.superOk(sb)) return false;
         const recover: u32 = ext4.incompat_recover;
         if ((ext4.le32(sb, 0x60) ^ ext4.le32(base, 0x60)) & ~recover != 0) return false;
         const orphan_bit: u32 = if (ext4.le32(base, 0x5C) & ext4.compat_orphan_file != 0) ext4.ro_orphan_present else 0;
         if ((ext4.le32(sb, 0x64) ^ ext4.le32(base, 0x64)) & ~orphan_bit != 0) return false;
-        for (sb, base, 0..) |now, was, i| {
-            if (now == was) continue;
+        for (sb, base, 0..) |now, then, i| {
+            if (now == then) continue;
             if (i >= 0x60 and i < 0x68) continue;
             for (super_runtime) |range| {
                 if (i >= range[0] and i < range[1]) break;
@@ -1961,19 +1957,17 @@ pub const Observer = struct {
 
     /// Lets go of the copies of the blocks the transaction revokes: the kernel that starts writes none
     /// of those the log had until then, and each that waited is said as a block of the filesystem's own.
-    /// A kernel revokes only what it freed. When the filesystem still holds one that waited, when one is
-    /// of its own tables, or when the transaction gave `own` itself, what the log said of it is taken
-    /// back: one gap says so for the transaction, and the names and files are read again. Whether anything
-    /// that is known went.
+    /// A kernel revokes only what it freed. When the filesystem still holds one that waited, or when the
+    /// transaction gave `own` itself, what the log said of it is taken back: one gap says so for the
+    /// transaction, and the names and files are read again. Whether anything that is known went.
     fn takeBack(self: *Observer, sup: *const jbd2.Super, own: ?u64) bool {
         var held = own;
         var freed: ?FileFact = null;
         var revokes = self.txn.revokes(sup, self.source());
         while (revokes.next()) |b| {
             const waited = self.newest(b).waits();
-            // The kernel's own write of the superblock lets its copy go, which the log still gives.
-            if (held == null and (if (waited) !self.isFreed(b) else self.isStatic(b))) held = b;
             if (!waited) continue;
+            if (held == null and !self.isFreed(b)) held = b;
             self.settle(b);
             if (freed) |*f| {
                 if (joins(f, b)) continue;
@@ -4730,7 +4724,7 @@ test "a revoke of the block that lists a file's is a gap, whatever the bitmap sa
     try testing.expectEqual(@as(usize, 0), r.facts(.write));
 }
 
-test "a revoke of one of the filesystem's own tables is a gap, whether a copy of it waits or not" {
+test "a revoke of one of the filesystem's own tables takes back what the log gives it, whatever was written in its place" {
     const r = try ubuntuRig();
     defer r.deinit();
     std.mem.writeInt(u32, r.disk[1024 + 0x60 ..][0..4], ext4.le32(r.disk, 1024 + 0x60) | ext4.incompat_recover, .little);
@@ -4745,12 +4739,12 @@ test "a revoke of one of the filesystem's own tables is a gap, whether a copy of
     meta_csum.sealSuper(r.logical[1024..2048]);
     try j.commit(r.logical, r.disk, &.{0}, &r.touched, testing.allocator);
     r.feed(&obs, &.{});
-    // The superblock as it was but for the time it was written, in place: the kernel's own write.
+    // The superblock as it was but for the time it was written, in place.
     var own = r.disk[0..block_size].*;
     std.mem.writeInt(u32, own[1024 + 0x30 ..][0..4], 12345, .little);
     meta_csum.sealSuper(own[1024..2048]);
     r.write(&obs, 0, &own);
-    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    try testing.expectEqual(@as(usize, 1), r.gapsOf(.metadata_outside_journal));
     // The log still gives the first, until a transaction revokes it.
     try testing.expect(logGives(r.disk, 0) != null);
     r.logical[46 * block_size] = 1;
@@ -6839,4 +6833,37 @@ test "a commit of the kernel's whose blocks were broken on their way is named, w
     r.feed(&obs, &.{});
     try testing.expectEqual(@as(usize, 1), r.facts(.create));
     try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+}
+
+test "the log's copy of block 0 is taken back by no superblock unsaid, whatever was written in its place" {
+    // The kernel's own write in place: of block 0 as the log has it, and as it was before that.
+    for ([_]bool{ true, false }) |logged| {
+        const r = try ubuntuRig();
+        defer r.deinit();
+        std.mem.writeInt(u32, r.disk[1024 + 0x60 ..][0..4], ext4.le32(r.disk, 1024 + 0x60) | ext4.incompat_recover, .little);
+        meta_csum.sealSuper(r.disk[1024..2048]);
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var j: image.Journal = .{};
+        // A transaction gives block 0 with another first inode.
+        std.mem.writeInt(u32, r.logical[1024 + 0x54 ..][0..4], 99, .little);
+        meta_csum.sealSuper(r.logical[1024..2048]);
+        try j.commit(r.logical, r.disk, &.{0}, &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+        // Then the superblock with the time it was written, in place.
+        var own = (if (logged) r.logical else r.disk)[0..block_size].*;
+        std.mem.writeInt(u32, own[1024 + 0x30 ..][0..4], 12345, .little);
+        meta_csum.sealSuper(own[1024..2048]);
+        r.write(&obs, 0, &own);
+        try testing.expectEqual(@as(usize, if (logged) 0 else 1), r.rec.gaps());
+        // The journal's superblock says that the log is empty: block 0 is worth what is in its place.
+        r.rec.events.clearRetainingCapacity();
+        try testing.expect(logGives(r.disk, 0) != null);
+        r.write(&obs, image.journal_block, &logFrom(r, image.journal_block, j.seq, 0));
+        try testing.expect(logGives(r.disk, 0) == null);
+        try testing.expectEqual(@as(usize, if (logged) 0 else 1), r.rec.gaps());
+    }
 }
