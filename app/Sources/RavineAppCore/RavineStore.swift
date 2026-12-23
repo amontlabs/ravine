@@ -2038,17 +2038,24 @@ public final class RavineStore {
             case .hostAllowed(let c, _), .hostRevoked(let c, _), .hostRead(let c, _), .hostUnread(let c, _),
                  .networkMode(let c, _), .ruleRemoved(let c, _):
                 if hostsByComputer[c] != nil { add(.hosts(c)) }; addInspects(c)
-            case .secretAdded, .secretDeleted: add(.engineRecord)
+            // No operation ends with these, and nothing else reads the record of a computer that does not
+            // run: its last lines, a gap where its helper went, are in it by now.
+            case .computerState(let c, .stopped, _), .computerState(let c, .paused, _):
+                if projection?.computer(c) != nil { add(.records(c)) }
+            case .portGranted(let range), .portRevoked(let range):
+                if projection?.computer(range.computer) != nil { add(.records(range.computer)) }
+            // The record of a computer that is gone is not read: the engine's own holds this too.
+            case .secretAdded, .secretDeleted, .computerDropped: add(.engineRecord)
             case .operationFinished(_, _, let c): if let c, projection?.computer(c) != nil { add(.records(c)) }
             case .ruleAdded(let row): if hostsByComputer[row.computer] != nil { add(.hosts(row.computer)) }; addInspects(row.computer)
             case .extensionRow(let row):
                 if extensionList.answer != nil || extensionList.isLoading { add(.extensions) }; addInspects(row.computer)
             case .extensionRowRemoved(let c, _):
                 if extensionList.answer != nil || extensionList.isLoading { add(.extensions) }; addInspects(c)
-            case .computerDropped, .sessionRegistered, .sessionEvicted, .callRefused,
+            case .sessionRegistered, .sessionEvicted, .callRefused,
                  .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs, .askUnlisted, .askLine,
-                 .askLineClosed, .filesImported, .serviceGranted, .serviceRevoked, .listenersChanged, .portGranted, .portRevoked:
+                 .askLineClosed, .filesImported, .serviceGranted, .serviceRevoked, .listenersChanged:
                 break
             }
         }

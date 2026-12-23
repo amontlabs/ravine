@@ -931,6 +931,24 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// The helper of computer `c` is gone and nobody asked for that: as the core, the computer is stopped
+    /// at once, by no operation. With `gap`, the recorder first says in its record that lines are missing,
+    /// as it does when a helper's link closes.
+    func exit(_ c: UInt64, gap: Bool = false) {
+        locked {
+            guard let i = index(c), [.running, .paused, .notObserved].contains(state.computers[i].state) else { return }
+            if gap {
+                // Its line takes the number of an event that no computer's record holds.
+                input([(.sessionRegistered, ["session": id()])])
+                extraRecordLines[c, default: []].append(Wire.recordLine(
+                    seq: state.seq, history: state.history, eventSeq: 0, computer: c,
+                    timeNs: 1_764_000_000_000_000_000 + Int64(state.seq) * 1_000_000, kind: "gap",
+                    fields: ["cause": "source_died"], outside: "recorder"))
+            }
+            input([setState(c, .stopped)])
+        }
+    }
+
     private func tick() -> Int64 {
         clock += 1_000_000_000
         return clock

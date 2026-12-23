@@ -35,6 +35,67 @@ import Testing
     private func reads(_ h: Harness, _ key: String) -> Int { h.engine.reads(of: key).count }
 
     // -----------------------------------------------------------------------------------------
+    // What nobody asked for
+    // -----------------------------------------------------------------------------------------
+
+    /// The same of a pause for the disk.
+    @Test func aPauseNobodyAskedForHasItsTimeInHistory() async throws {
+        let (h, c) = try await running()
+        h.engine.pauseForDisk(c, .diskFull)
+        try await h.converge("paused by its helper")
+        try await settled(h, c)
+        let entry = try #require(h.store.historyEntries.first)
+        #expect(entry.title == "Paused web: disk full")
+        #expect(entry.time != nil)
+        await h.stop()
+    }
+
+    /// Pre-granting a port is no operation either, and nothing reads the record of a computer that does
+    /// not run after it.
+    @Test func whatIsPreGrantedOnAStoppedComputerHasItsTimeInHistory() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        try await settled(h, c)
+        for action in [UserAction.grantPorts(computer: c, first: 3000, last: 3010), .revokePorts(computer: c, first: 3000, last: 3010)] {
+            try await go(h, action)
+            try await settled(h, c)
+            #expect(h.store.historyEntries.first?.title.contains("3000") == true)
+            #expect(h.store.historyEntries.first?.time != nil, "\(action.kind)")
+        }
+        await h.stop()
+    }
+
+    /// The record of a computer that was dropped is no longer the app's to read: the engine's own holds
+    /// the line that says so.
+    @Test func aDroppedComputersLastEntryHasItsTimeInHistory() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        try await settled(h, c)
+        try await go(h, .drop(computer: c))
+        try await settled(h, c)
+        #expect(h.store.historyEntries.first?.title == "Dropped web")
+        #expect(h.store.historyEntries.first?.time != nil)
+        await h.stop()
+    }
+
+    /// An asked stop ends its operation as its state comes: one read of the record holds both.
+    @Test func anAskedStopReadsTheRecordOnce() async throws {
+        let (h, c) = try await running()
+        let before = reads(h, "records:\(c)")
+        let sent = h.store.submit(.stop(computer: c))
+        guard case .started = sent else { throw TimedOut(description: "\(sent)") }
+        try await h.eventually("stopping shown") { h.store.projection?.computer(c)?.state == .stopping }
+        h.engine.finishAll()
+        try await h.converge("stopped")
+        try await settled(h, c)
+        #expect(h.store.historyEntries.first?.title == "Stopped web")
+        #expect(reads(h, "records:\(c)") == before + 1)
+        await h.stop()
+    }
+
+    // -----------------------------------------------------------------------------------------
     // A long record
     // -----------------------------------------------------------------------------------------
 
