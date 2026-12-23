@@ -8,8 +8,9 @@
 //! newest the disk then held; the stretch of a checkpoint holds the lines from the checkpoint taken
 //! just before it, on the same computer, up to it. The mark of a moment, a `control` line, goes in
 //! before the first line after that moment: once a mark names a checkpoint or a newer one, its
-//! helper's lines of that source from before it have all come. `Tap` reads one source, and `Taps`
-//! all four, each by the same rules.
+//! helper's lines of that source from before it have all come, but for a mark that says some may still
+//! come (`unread`), with a gap before it. `Tap` reads one source, and `Taps` all four, each by the same
+//! rules.
 //!
 //! Each start of a computer has a helper of its own, one process, whose first line is a mark: where
 //! the disk was as it started. The engine's lines say when a helper may run and when it is known
@@ -348,11 +349,14 @@ pub const Tap = struct {
     const Save = struct { save: u64, seq: u64 };
 
     /// A helper heard: its process, the checkpoint its first mark named, the line its first count
-    /// opened at, that its time began at, and the newest mark read of it.
-    const Helper = struct { process: u64, born: ?u64 = null, at: u64, from: u64, newest: u64 };
-    /// A count of the source; its helper, null when its lines name no checkpoint; and the newest
-    /// mark read of the helper before the count opened: an older line in it is one sent again.
-    const Count = struct { id: u64, helper: ?u32, held: ?u64 = null };
+    /// opened at, that its time began at, the newest mark read of it, or the checkpoint before it, and
+    /// its marks read.
+    const Helper = struct { process: u64, born: ?u64 = null, at: u64, from: u64, newest: u64, marks: Marks = .{} };
+    /// The newest mark read of a helper, and the newest that says no line from before it is to come.
+    const Marks = struct { any: ?u64 = null, whole: ?u64 = null };
+    /// A count of the source; its helper, null when its lines name no checkpoint; the marks read of the
+    /// helper before the count opened; and the last line of the count that is one of those again.
+    const Count = struct { id: u64, helper: ?u32, held: Marks = .{}, again: u64 = 0 };
     /// The first and the last line that name a checkpoint.
     const Span = struct { since: u64, first: u64, last: u64 };
 
@@ -429,7 +433,9 @@ pub const Tap = struct {
         const since = receipts.intField(l.object, "since") orelse return;
         if (!isMark(l)) return t.fact(gpa, l.seq, since);
         const late = if (l.object.get("late")) |v| v == .bool and v.bool else false;
+        const unread = if (l.object.get("unread")) |v| v == .bool and v.bool else false;
         t.mark(count, since, late);
+        t.markRead(l.seq, count, since, unread);
     }
 
     /// Takes in a line of the source that names the checkpoint `since`, and is no mark.
@@ -576,10 +582,14 @@ pub const Tap = struct {
     // --- What the recorder says of the source's counts.
 
     fn countOf(t: *const Tap, id: u64) ?*const Count {
+        return &t.counts.items[t.countAt(id) orelse return null];
+    }
+
+    fn countAt(t: *const Tap, id: u64) ?usize {
         var i = t.counts.items.len;
         while (i > 0) {
             i -= 1;
-            if (t.counts.items[i].id == id) return &t.counts.items[i];
+            if (t.counts.items[i].id == id) return i;
         }
         return null;
     }
@@ -611,7 +621,7 @@ pub const Tap = struct {
             break :new @intCast(t.helpers.items.len - 1);
         };
         const helper = &t.helpers.items[h];
-        t.counts.appendAssumeCapacity(.{ .id = id, .helper = h, .held = if (helper.born != null) helper.newest else null });
+        t.counts.appendAssumeCapacity(.{ .id = id, .helper = h, .held = helper.marks });
         if (!mine) {
             t.gone(t.time.helper);
             t.time = .{ .on = true, .from = seq, .floor = t.lastTaken(), .helper = h, .count = id, .stands = .open };
@@ -720,6 +730,18 @@ pub const Tap = struct {
         t.newest_mark = @max(t.newest_mark orelse 0, since);
     }
 
+    /// The mark of `since` is the line numbered `seq`, for what is sent again (`sentAgain`).
+    fn markRead(t: *Tap, seq: u64, count: u64, since: u64, unread: bool) void {
+        const i = t.countAt(count) orelse return;
+        const c = &t.counts.items[i];
+        if (c.held.any) |any| if (since <= any) {
+            c.again = seq;
+        };
+        const marks = &t.helpers.items[c.helper orelse return].marks;
+        marks.any = @max(marks.any orelse 0, since);
+        if (!unread) marks.whole = @max(marks.whole orelse 0, since);
+    }
+
     /// A helper's first mark says where its disk was as it started. Checkpoints taken in its time
     /// and before that are an earlier helper's, never heard. One older than a save the computer
     /// went back from is of the helper from before.
@@ -777,14 +799,21 @@ pub const Tap = struct {
         if (since < s.before or since >= s.id) return false;
         const counted = receipts.countedOf(l) orelse return true;
         const c = t.countOf(counted.count) orelse return true;
-        // One sent again in a new count names an older checkpoint than a mark the record held of an
-        // earlier one, and so held the line before it. Within a count no line is sent twice, and
-        // each is taken at its word whatever its place.
-        if (c.held) |held| if (since < held) return false;
+        if (sentAgain(c, l.seq, since)) return false;
         // What a helper from before the save did after it was put away.
         const h = c.helper orelse return true;
         if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return false;
         return true;
+    }
+
+    /// Whether the line numbered `seq` of the count `c`, which names the checkpoint `since`, is one the
+    /// record held in an earlier count. A helper sends its lines in order, so the record held every line
+    /// that is before a mark it held: those before that mark comes again, and those from before the
+    /// moment of a mark that left none to come. After a mark that says some may still come, a line from
+    /// before it may be one of those: it is shown, at worst twice, for no other line says what it does.
+    /// Within a count no line is sent twice, and each is taken at its word whatever its place.
+    fn sentAgain(c: *const Count, seq: u64, since: u64) bool {
+        return seq < c.again or if (c.held.whole) |whole| since < whole else false;
     }
 
     /// The gap kept that the line numbered `seq` says, one of a count whose lines name checkpoints.
