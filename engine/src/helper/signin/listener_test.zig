@@ -127,8 +127,13 @@ pub fn readAllFd(fd: c.fd_t, buf: []u8) usize {
 }
 
 pub fn readable(fd: c.fd_t) bool {
+    return readableWithin(fd, 0);
+}
+
+/// Whether `fd` has something to read, or a connection to accept, before `wait_ms` pass.
+fn readableWithin(fd: c.fd_t, wait_ms: c_int) bool {
     var pfd: [1]c.pollfd = .{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
-    return c.poll(&pfd, 1, 0) > 0;
+    return c.poll(&pfd, 1, wait_ms) > 0;
 }
 
 pub fn statusOf(response: []const u8) ClientError!u16 {
@@ -177,17 +182,23 @@ fn roundTrip(l: *Listener, v6: bool, port: u16, request: []const u8) !Answer {
 pub fn freePort() !u16 {
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
-        const v4 = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
-        if (v4 < 0) return error.TestUnexpectedResult;
-        defer _ = c.close(v4);
-        var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
-        if (c.bind(v4, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) continue;
-        var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-        if (c.getsockname(v4, @ptrCast(&addr), &len) != 0) continue;
-        const port = std.mem.bigToNative(u16, addr.port);
+        const port = blk: {
+            const v4 = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+            if (v4 < 0) return error.TestUnexpectedResult;
+            defer _ = c.close(v4);
+            var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+            if (c.bind(v4, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) continue;
+            var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+            if (c.getsockname(v4, @ptrCast(&addr), &len) != 0) continue;
+            break :blk std.mem.bigToNative(u16, addr.port);
+        };
         if (port < 1024) continue;
         const rival = rivalBind(true, port, true, false) orelse continue;
         _ = c.close(rival);
+        // macOS binds a loopback address over a program that has the port on every address, and
+        // the listener refuses such a port. Asked with no other socket on the port, which Linux
+        // would refuse the probe for.
+        listener.wildcardFree(port) catch continue;
         return port;
     }
     return error.TestUnexpectedResult;
@@ -659,7 +670,8 @@ test "a program of the Mac that listens on every address at the port keeps its l
                 try testing.expect(!l.isOpen());
                 const client = try clientSocket(false, port);
                 defer _ = c.close(client);
-                try testing.expect(readable(mine));
+                // The client is connected a moment before its connection is there to accept.
+                try testing.expect(readableWithin(mine, 3000));
             }
             try l.open(config, g.hooks());
             l.close();
