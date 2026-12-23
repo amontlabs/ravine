@@ -240,8 +240,12 @@ pub const Engine = struct {
     opinion_places: std.AutoHashMapUnmanaged(u64, OpinionPlaces) = .empty,
     /// 1-block verified cache reused across sequential `record.query` pages.
     block_cache: recorder.BlockCache = .{},
-    /// The rows of the diff asked for last, while pages of it are left to ask for.
-    kept_diff: ?KeptDiff = null,
+    /// The rows of the diff each client asked for last, while pages of it are left to ask for.
+    kept_diffs: [kept_diffs_max]?KeptDiff = @splat(null),
+    /// The connection whose read is being answered.
+    asking: ?*const Conn = null,
+    /// The pages of diffs handed out, which orders those kept.
+    diff_turns: u64 = 0,
     /// The extensions the engine holds: those Ravine ships, and those imported into its store,
     /// `<data>/extensions/`.
     registry: extensions.registry.Registry,
@@ -282,7 +286,9 @@ pub const Engine = struct {
         self.indexes = .empty;
         self.opinion_places = .empty;
         self.block_cache = .{};
-        self.kept_diff = null;
+        self.kept_diffs = @splat(null);
+        self.asking = null;
+        self.diff_turns = 0;
         self.preview_ports = .{};
         self.preview_ports.sync(self.rt.store.state);
         try self.loadExtensions();
@@ -460,7 +466,7 @@ pub const Engine = struct {
         while (places.next()) |p| p.list.deinit(self.gpa);
         self.opinion_places.deinit(self.gpa);
         self.opinion_places = .empty;
-        self.dropKeptDiff();
+        self.dropKeptDiffs();
         self.block_cache.deinit(self.gpa);
     }
 
@@ -711,7 +717,7 @@ pub const Engine = struct {
     }
 
     fn closeConn(self: *Engine, c: *Conn) void {
-        if (self.kept_diff) |*k| if (k.reader == c) self.dropKeptDiff();
+        self.dropKeptDiff(c);
         if (c.fd >= 0) {
             socket.close(c.fd);
             // A descriptor is free again: a connection waiting to be taken may be.
@@ -1680,20 +1686,11 @@ pub const Engine = struct {
         };
         // A read of another history would page through rows that are not this history's.
         if (self.read_request.history != self.rt.store.state.history) return self.readRefused(c, msg, .session_evicted);
-        const call_value = &self.read_request.call;
-        const how = self.answerFor(call_value, c.negotiated_version) catch |err| switch (err) {
+        self.asking = c;
+        defer self.asking = null;
+        const how = self.answerFor(&self.read_request.call, c.negotiated_version) catch |err| switch (err) {
             error.OutOfMemory => return self.closeOutOfMemory(c),
         };
-        switch (call_value.*) {
-            .checkpoints => |q| switch (q) {
-                // The gaps of a diff are asked while another reading of it may be under way.
-                .diff => |d| if (d.after != api.diff_gaps) if (self.kept_diff) |*k| {
-                    k.reader = c;
-                },
-                .list => {},
-            },
-            else => {},
-        }
         switch (how) {
             .reply => self.sendReply(c, msg),
             .snapshot => {
@@ -3349,8 +3346,10 @@ pub const Engine = struct {
         /// Holds `rows` and their paths.
         arena: std.heap.ArenaAllocator,
         rows: []const DiffFold,
-        /// The connection handed the last page: when it closes, nothing asks for the next one.
-        reader: ?*const Conn = null,
+        /// The connection its pages are handed to: when it closes, nothing asks for the next one.
+        reader: ?*const Conn,
+        /// The turn a page of it was handed out in last.
+        turn: u64,
 
         /// Whether `d` asks for the rows after some of these: from a row there is, past the
         /// first. A first page is always read again, and so is one at a place no page ends.
@@ -3361,9 +3360,39 @@ pub const Engine = struct {
         }
     };
 
-    fn dropKeptDiff(self: *Engine) void {
-        if (self.kept_diff) |*k| k.arena.deinit();
-        self.kept_diff = null;
+    /// The most diffs kept at once. A client past them takes the place of the one that has asked for
+    /// no page for longest, whose next page reads the record again.
+    const kept_diffs_max = 8;
+
+    fn keptDiffOf(self: *Engine, reader: ?*const Conn) ?*KeptDiff {
+        for (&self.kept_diffs) |*slot| if (slot.*) |*k| if (k.reader == reader) return k;
+        return null;
+    }
+
+    fn dropKeptDiff(self: *Engine, reader: ?*const Conn) void {
+        for (&self.kept_diffs) |*slot| if (slot.*) |*k| if (k.reader == reader) {
+            k.arena.deinit();
+            slot.* = null;
+        };
+    }
+
+    fn dropKeptDiffs(self: *Engine) void {
+        for (&self.kept_diffs) |*slot| if (slot.*) |*k| {
+            k.arena.deinit();
+            slot.* = null;
+        };
+    }
+
+    /// A place for the rows of one more diff.
+    fn placeForDiff(self: *Engine) *?KeptDiff {
+        var oldest: *?KeptDiff = &self.kept_diffs[0];
+        for (&self.kept_diffs) |*slot| {
+            const k = if (slot.*) |*k| k else return slot;
+            if (k.turn < oldest.*.?.turn) oldest = slot;
+        }
+        oldest.*.?.arena.deinit();
+        oldest.* = null;
+        return oldest;
     }
 
     /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
@@ -3375,18 +3404,22 @@ pub const Engine = struct {
     /// the rows kept for that one alone.
     fn checkpointDiff(self: *Engine, d: *const api.Diff) RecordError!Answered {
         if (d.after == api.diff_gaps) return self.diffGaps(d);
-        const known = if (self.kept_diff) |*k| k.answers(d, &self.rt.vault) else false;
+        const reader = self.asking;
+        const known = if (self.keptDiffOf(reader)) |k| k.answers(d, &self.rt.vault) else false;
         if (!known) {
-            self.dropKeptDiff();
+            self.dropKeptDiff(reader);
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
             errdefer arena.deinit();
             const rows = try self.diffRows(arena.allocator(), d) orelse {
                 arena.deinit();
                 return self.refuse(.not_allowed);
             };
-            self.kept_diff = .{ .computer = d.computer, .from = d.from, .to = d.to, .values_kept = self.rt.vault.values_kept, .arena = arena, .rows = rows };
+            self.placeForDiff().* = .{ .computer = d.computer, .from = d.from, .to = d.to, .values_kept = self.rt.vault.values_kept, .arena = arena, .rows = rows, .reader = reader, .turn = 0 };
         }
-        const rows = self.kept_diff.?.rows;
+        const kept = self.keptDiffOf(reader).?;
+        self.diff_turns += 1;
+        kept.turn = self.diff_turns;
+        const rows = kept.rows;
 
         self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
         const out = &self.reply.read.checkpoints_diff;
@@ -3410,7 +3443,7 @@ pub const Engine = struct {
             };
         }
         // The last page was handed out: nothing asks for the rows again.
-        if (out.next == null) self.dropKeptDiff();
+        if (out.next == null) self.dropKeptDiff(reader);
         return .reply;
     }
 
@@ -5226,7 +5259,9 @@ fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Alloc
     e.indexes = .empty;
     e.opinion_places = .empty;
     e.block_cache = .{};
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
     e.preview_ports = .{};
     e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
@@ -5539,7 +5574,9 @@ test "a follower that takes its events is active, and one that stopped reading i
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
     e.now_ns = 0;
     var peers: [followers_max + 1]sys.Fd = @splat(-1);
     defer for (peers) |fd| if (fd >= 0) sys.close(fd);
@@ -5586,7 +5623,9 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
     e.now_ns = 0;
     e.out_buf = try gpa.create(socket.FrameBuf);
     defer gpa.destroy(e.out_buf);
@@ -6823,7 +6862,9 @@ test "a half-close during a frame drains replies owed for earlier requests" {
     e.stats = .{};
     e.now_ns = 0;
     e.accept_paused_until = null;
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
 
     var fds: [2]sys.Fd = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
@@ -7530,6 +7571,8 @@ test "the rows of a diff go with the client that reads it, whichever page it lea
     const peer_buf = try gpa.create(socket.FrameBuf);
     defer gpa.destroy(peer_buf);
     const Client = struct {
+        from: u64 = 1,
+        to: u64 = 2,
         conn: Conn,
         fd: sys.Fd,
         nonce: @FieldType(api.Welcome, "nonce"),
@@ -7551,7 +7594,7 @@ test "the rows of a diff go with the client that reads it, whichever page it lea
         }
 
         fn ask(c: *@This(), eng: *Engine, buf: *socket.FrameBuf, after: ?u32) !void {
-            const call: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } };
+            const call: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(c.from), .to = @fromBackingInt(c.to), .after = after } } };
             const body = try api.encodeRead(eng.rt.store.state.history, &call, buf[api.header_size..]);
             try socket.sendRawVersioned(c.fd, buf, api.version, .read, 0, 0, &c.nonce, body.len);
             try eng.onReadable(&c.conn);
@@ -7572,15 +7615,35 @@ test "the rows of a diff go with the client that reads it, whichever page it lea
     defer e.closeConn(&other.conn);
     // Another client leaves: the pages go on. The one that reads them does: nothing is kept.
     try one.ask(e, peer_buf, null);
-    try std.testing.expect(e.kept_diff != null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) != null);
     // Nor does one that asks what the same diff is missing take them with it.
     try other.ask(e, peer_buf, api.diff_gaps);
     try other.leave(e);
-    try std.testing.expect(e.kept_diff != null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) != null);
     try one.ask(e, peer_buf, 48);
-    try std.testing.expect(e.kept_diff != null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) != null);
     try one.leave(e);
-    try std.testing.expect(e.kept_diff == null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) == null);
+
+    // Two that read a large diff each, a page in turn: each record is read once for each.
+    var first: Client = undefined;
+    try first.open(e, peer_buf);
+    defer e.closeConn(&first.conn);
+    defer sys.close(first.fd);
+    var second: Client = undefined;
+    try second.open(e, peer_buf);
+    defer e.closeConn(&second.conn);
+    defer sys.close(second.fd);
+    second.from = 2;
+    second.to = 1;
+    try first.ask(e, peer_buf, null);
+    try second.ask(e, peer_buf, null);
+    const read = sim.op_calls.get(.pread);
+    for ([_]u32{ 48, 96 }) |after| {
+        try first.ask(e, peer_buf, after);
+        try second.ask(e, peer_buf, after);
+    }
+    try std.testing.expectEqual(read, sim.op_calls.get(.pread));
 }
 
 test "what a diff is missing is said while another reading of it is under way" {
@@ -7592,7 +7655,7 @@ test "what a diff is missing is said while another reading of it is under way" {
     defer gpa.destroy(e);
     var h = try openForReads(e, gpa, &ops);
     defer {
-        e.dropKeptDiff();
+        e.dropKeptDiffs();
         e.dropIndexes();
         e.rt.close(.crash);
         gpa.destroy(e.reply);
@@ -7619,14 +7682,14 @@ test "what a diff is missing is said while another reading of it is under way" {
         }
     };
     const next = (try Asked.page(e, null)).checkpoints_diff.next.?;
-    const kept = e.kept_diff.?.rows;
+    const kept = e.keptDiffOf(null).?.rows;
     // The answer to what is missing is no page of rows, and takes none from the reading under way.
     const missing = (try Asked.page(e, api.diff_gaps)).receipts_get.facts.constSlice();
     try std.testing.expect(missing.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, missing[missing.len - 1].text.slice(), "\"cause\":\"source_died\"") != null);
-    try std.testing.expectEqual(kept.ptr, e.kept_diff.?.rows.ptr);
+    try std.testing.expectEqual(kept.ptr, e.keptDiffOf(null).?.rows.ptr);
     const second = &(try Asked.page(e, next)).checkpoints_diff;
-    try std.testing.expectEqual(kept.ptr, e.kept_diff.?.rows.ptr);
+    try std.testing.expectEqual(kept.ptr, e.keptDiffOf(null).?.rows.ptr);
     try std.testing.expectEqualStrings(kept[next].path, second.rows.constSlice()[0].path.slice());
 }
 
