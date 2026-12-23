@@ -130,8 +130,8 @@ const Leaf = struct { host: []u8, der: []u8, made: i64, used_seq: u64 };
 pub const leaf_der_max = 2048;
 /// Maximum number of host leaf certificates kept in memory at once.
 pub const leaves_max: usize = 1024;
-/// Short-lived per-computer CA (`ending-the-encrypted-connection-v2`, B19) and leaf lifetimes:
-/// a new leaf is minted a week before the old one ends, and the CA outlives every leaf it signs.
+/// Short-lived per-computer CA (`ending-the-encrypted-connection-v3`, B19) and leaf lifetimes.
+/// A leaf is renewed a week before it ends. The CA is renewed when the computer restarts.
 pub const authority_days: u32 = 30;
 const leaf_days = 14;
 const leaf_used_days = leaf_days - 7;
@@ -1791,6 +1791,16 @@ const Connection = struct {
         self.endUpstream(false);
     }
 
+    /// Why the TLS with the program failed. A program refuses a certificate whose authority ended with
+    /// one of several alerts, each library its own, and only a restart makes a new authority.
+    fn computerHandshakeWhy(self: *const Connection, failure: *const tls.Fail) []const u8 {
+        const why = tls.whyComputerSide(failure);
+        if (!std.mem.eql(u8, why, "certificate-refused")) return why;
+        const authority = std.crypto.Certificate.parse(.{ .buffer = self.shared.authority.cert, .index = 0 }) catch return why;
+        const ended = @divTrunc(net.nowMs(), 1000) > authority.validity.not_after;
+        return if (ended) "authority-ended-restart-the-computer" else why;
+    }
+
     /// Ends the TLS of both sides here and relays the requests inside. The host of an `unreached`
     /// connection is reached once a request to it is let go.
     fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello) void {
@@ -1839,7 +1849,7 @@ const Connection = struct {
             tls.stls_failure(client_conn, &f);
             var detail: [260]u8 = undefined;
             shared.record.write("\"kind\":\"handshake-failed\",\"id\":{d},\"host\":\"{s}\",\"side\":\"computer\",\"why\":\"{s}\",\"alert_received\":\"{s}\",\"alert_sent\":\"{s}\",\"certificate_sent\":{},\"detail\":\"{s}\"", .{
-                self.id,                                                            host_esc,                                                   tls.whyComputerSide(&f),
+                self.id,                                                            host_esc,                                                   self.computerHandshakeWhy(&f),
                 if (f.alert_received >= 0) tls.alertName(f.alert_received) else "", if (f.alert_sent >= 0) tls.alertName(f.alert_sent) else "", f.cert_sent != 0,
                 rec.esc(&detail, f.text()),
             });
@@ -6816,10 +6826,15 @@ const TlsRig = struct {
     shared: *Shared,
 
     fn start(h: *Harness) !TlsRig {
+        return startAfter(h, 0);
+    }
+
+    /// `start`, of a computer that has run for `days_up` days.
+    fn startAfter(h: *Harness, days_up: i64) !TlsRig {
         const gpa = testing.allocator;
         const now = @divTrunc(net.nowMs(), 1000);
         h.shared.leaf_key = try mint.KeyPair.generateDeterministic(@splat(5));
-        h.shared.authority = try mint.Authority.create(gpa, @splat(6), "Test authority", now, 30);
+        h.shared.authority = try mint.Authority.create(gpa, @splat(6), "Test authority", now - days_up * 86400, authority_days);
         errdefer h.shared.authority.deinit(gpa);
         const text = try mint.pem(gpa, "CERTIFICATE", h.shared.authority.cert);
         defer gpa.free(text);
@@ -6910,13 +6925,18 @@ const ReadRig = struct {
     /// `resolved` says whether the policy places the host, which is otherwise looked up at
     /// `upstream`.
     fn start(r: *ReadRig, more: []const u8, resolved: bool) !void {
+        return r.startAfter(more, resolved, 0);
+    }
+
+    /// `start`, of a computer that has run for `days_up` days.
+    fn startAfter(r: *ReadRig, more: []const u8, resolved: bool, days_up: i64) !void {
         r.host = .{};
         try r.host.start();
         errdefer r.host.stop();
         var buf: [1024]u8 = undefined;
         r.h = try Harness.create(try policyText(&buf, 1, if (resolved) r.host.port else 0, more), null);
         errdefer r.h.destroy();
-        r.tls = try TlsRig.start(r.h);
+        r.tls = try TlsRig.startAfter(r.h, days_up);
         errdefer r.tls.stop();
         r.host.tls = &r.tls;
         r.h.shared.dial = .{ .test_unchecked = true };
@@ -8480,6 +8500,24 @@ test "B20h: an open computer's unparseable model request fails closed before rea
     try testing.expectEqual(@as(usize, 0), got.host.len);
     try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 ") or std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
     try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"model-call-not-read\"") != null);
+}
+
+test "a program that refuses a computer's authority once it ended is recorded with that reason and the way out" {
+    for ([_]i64{ authority_days - 1, authority_days + 1 }) |days_up| {
+        errdefer std.debug.print("day {d}\n", .{days_up});
+        var r: ReadRig = undefined;
+        try r.startAfter(read_new, true, days_up);
+        defer r.stop();
+        const shaken = r.tls.program(r.path, r.host.port);
+        if (days_up < authority_days) {
+            var p = try shaken;
+            p.end(false);
+            continue;
+        }
+        try testing.expectError(error.Closed, shaken);
+        try waitRecorded(r.h, "\"kind\":\"handshake-failed\"");
+        try testing.expectEqualStrings("authority-ended-restart-the-computer", whyIn(try r.h.lines(), "handshake-failed"));
+    }
 }
 
 test "B19: per-computer CA is short-lived (not 10 years)" {
