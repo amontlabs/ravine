@@ -698,6 +698,27 @@ import Testing
         await h.stop()
     }
 
+    /// A computer that reached more hosts than the engine lists: the dock says how many more there are.
+    @Test func boundarySaysHowManyHostsAreNotListed() async throws {
+        let h = Harness()
+        try await h.start()
+        await h.store.submitAnswered(.setUpComputer(name: "dev", networkMode: .limited))
+        h.engine.finishAll()
+        try await h.converge("dev set up")
+        let c = try #require(h.store.projection?.computers.first?.id)
+        h.engine.locked {
+            h.engine.hostsSeen = ["cdn.example"]
+            h.engine.hostsLeftOut = (210, 3)
+        }
+        await h.store.loadHosts(computer: c)
+        let (dock, spine) = try views(h, c)
+        let said = await dock.settle { dock.reads("and 210 more reached, 3 more refused, in the record") }
+        #expect(said)
+        dock.close()
+        spine.close()
+        await h.stop()
+    }
+
     /// The Boundary dock and the spine of `computer`, as a window shows them.
     private func views(_ h: Harness, _ computer: UInt64) throws -> (dock: HostedView, spine: HostedView) {
         let row = try #require(h.store.projection?.computer(computer))

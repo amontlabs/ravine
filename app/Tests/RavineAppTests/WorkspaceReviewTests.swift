@@ -40,6 +40,13 @@ import Testing
         #expect(strip.lead == "Verify failed." && strip.why == error.userMessage, "the strip says why as the menu does")
     }
 
+    @Test func aCheckThatCouldNotRunSaysSoAndNotThatItFailed() {
+        let pin = VerifyPin(seq: nil, message: "The engine did not answer.", checkedLines: nil, couldNotCheck: true)
+        #expect(RecordVerifyStatus.of(nil, head: nil, pin: pin) == .notChecked)
+        let strip = ShellHealthStrip.verifyText(pin)
+        #expect(strip.lead == "Could not check the record." && strip.why == "The engine did not answer.")
+    }
+
     /// The head is read after the check, so a computer that writes in between has another one.
     @Test func theHeadIsNamedOnlyWhenTheCheckEndedAtIt() {
         let intact = LoadState(value: Self.verify(ok: true, lines: 12))

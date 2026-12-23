@@ -91,12 +91,20 @@ public final class ComputerFeed {
         case .success(let result):
             let message = result.firstBadSeq.map { "Failed at seq \($0)" } ?? "Record failed verification"
             setVerifyFailure(VerifyPin(seq: result.firstBadSeq, message: message, checkedLines: result.checkedLines))
+        case .failure(let error) where error.code != .logDamaged && error.code != .stateDamaged:
+            // A check that did not run takes nothing back from the last one that did.
+            if verifyFailure?.couldNotCheck != false {
+                setVerifyFailure(VerifyPin(seq: nil, message: error.userMessage, checkedLines: nil, couldNotCheck: true))
+            }
         case .failure(let error):
             // An error tells nothing about a corrupt line the last completed check located.
             setVerifyFailure(VerifyPin(seq: verifyFailure?.seq, message: error.userMessage,
                                        checkedLines: verifyFailure?.checkedLines))
         }
     }
+
+    /// Whether a check found something wrong, and not only that it could not run.
+    var recordFailedVerify: Bool { verifyFailure?.couldNotCheck == false }
 
     func setVerifyFailure(_ pin: VerifyPin?) {
         if verifyFailure != pin { verifyFailure = pin }

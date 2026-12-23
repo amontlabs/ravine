@@ -971,8 +971,8 @@ struct ShellHealthStrip: View {
             }
 
         case .verifyFailed(let computer, let pin):
-            HealthStripRow(tone: .bad) {
-                Circle().fill(palette.carmine).frame(width: 7, height: 7)
+            HealthStripRow(tone: pin.couldNotCheck ? .attention : .bad) {
+                Circle().fill(pin.couldNotCheck ? palette.amber : palette.carmine).frame(width: 7, height: 7)
             } message: {
                 let says = Self.verifyText(pin)
                 let lead = Text(says.lead).fontWeight(.semibold)
@@ -985,14 +985,17 @@ struct ShellHealthStrip: View {
                         store.selectLens(.record, computer: computer)
                     }
                     .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
+                } else if pin.couldNotCheck {
+                    Button("Try again") { Task { await store.checkRecord(computer: computer) } }
+                        .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
                 }
             }
         }
     }
 
-    /// What the row of a check says: the line it failed at, or why there is none, which is also why a
-    /// check that could not be made has no answer.
+    /// What the row of a check says: the line it failed at, or why there is none, or why it could not run.
     static func verifyText(_ pin: VerifyPin) -> (lead: String, why: String?) {
+        if pin.couldNotCheck { return ("Could not check the record.", pin.message) }
         guard let seq = pin.seq else { return ("Verify failed.", pin.message) }
         return ("Verify failed at line \(WorkbenchFormat.number(seq))", nil)
     }
@@ -1027,7 +1030,7 @@ private enum HealthRowModel: Equatable, Identifiable {
 }
 
 private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: View {
-    enum Tone { case neutral, bad }
+    enum Tone { case neutral, bad, attention }
 
     let tone: Tone
     @ViewBuilder var leading: () -> Leading
@@ -1049,9 +1052,17 @@ private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: Vie
         .padding(.leading, 14)
         .padding(.trailing, 10)
         .frame(height: 28)
-        .background(tone == .bad ? palette.carmineWash : palette.e2, ignoresSafeAreaEdges: [])
+        .background(fill, ignoresSafeAreaEdges: [])
         .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
         .accessibilityElement(children: .contain)
+    }
+
+    private var fill: Color {
+        switch tone {
+        case .neutral: palette.e2
+        case .bad: palette.carmineWash
+        case .attention: palette.amberWash
+        }
     }
 }
 
@@ -1492,6 +1503,13 @@ private struct WaitingAskRow: View {
                     }
                 }
 
+                if fleetHost.host.isRemote {
+                    Text(verbatim: "Ravine cannot open a link from \(fleetHost.host.displayName) on this Mac yet.")
+                        .font(RavineFonts.font(size: 11.5))
+                        .foregroundStyle(palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let problem = answer.problem { WaitingRowProblem(text: problem) }
             }
             .frame(minWidth: 60, maxWidth: .infinity, alignment: .leading)
@@ -1515,15 +1533,18 @@ private struct WaitingAskRow: View {
                     .buttonStyle(TitlebarMachinedButtonStyle())
                     .disabled(answer.isDisabled(live: live))
 
-                    ActionButton(
-                        title: "Open in browser",
-                        symbol: "arrow.up.right.square",
-                        role: host != nil ? .primary : .secondary
-                    ) {
-                        store.submit(.approveLink(link: link.id), history: pinnedHistory)
+                    // The engine opens a link on its own machine, which for a server is not this Mac.
+                    if !fleetHost.host.isRemote {
+                        ActionButton(
+                            title: "Open in browser",
+                            symbol: "arrow.up.right.square",
+                            role: host != nil ? .primary : .secondary
+                        ) {
+                            store.submit(.approveLink(link: link.id), history: pinnedHistory)
+                        }
+                        .disabled(answer.isDisabled(live: live))
+                        .help(host != nil ? "Open in browser" : "Read the whole link first")
                     }
-                    .disabled(answer.isDisabled(live: live))
-                    .help(host != nil ? "Open in browser" : "Read the whole link first")
                 }
             }
             .frame(minWidth: 214, alignment: .trailing)

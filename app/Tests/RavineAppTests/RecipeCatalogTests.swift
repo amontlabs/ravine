@@ -232,6 +232,10 @@ import Testing
 
         #expect(RecipeCatalog(dataDirectory: data.path).recipes().map(\.name) == ["dev"])
         #expect(RecipeCatalog(dataDirectory: data.path).entry(named: "../definitions/dev") == nil)
+        // Of those, the one an earlier Ravine registered is no damaged one.
+        #expect(RecipeCatalog(dataDirectory: data.path).recipesOfEarlierRavine() == ["old-v1"])
+        try data.register("newer", recipe: Self.bareRecipe, lock: #"{"lock_version": 3}"#)
+        #expect(RecipeCatalog(dataDirectory: data.path).recipesOfEarlierRavine() == ["old-v1"])
     }
 
     @Test func aNameIsARecipesOnlyAsRavineRegistersOne() {

@@ -295,6 +295,24 @@ import Testing
         #expect(BoundarySeenHost(host: "x", listedRefused: true).summary == "refused")
     }
 
+    /// The engine lists a computer's first hosts only and says how many more its record holds. Those a line
+    /// held here shows are above that count, so they are not in it.
+    @Test func hostsPastThoseListedAreCounted() {
+        func said(_ seen: UInt32, _ denied: UInt32, _ lines: [RecordLine] = []) -> String? {
+            var lists = HostLists(allowed: [], read: [], seen: ["cdn.example"], denied: ["evil.example"])
+            lists.seenLeftOut = seen
+            lists.deniedLeftOut = denied
+            return BoundarySeenHost.leftOut(lists: lists, lines: lines)
+        }
+        #expect(said(0, 0) == nil && BoundarySeenHost.leftOut(lists: nil, lines: []) == nil)
+        #expect(said(210, 0) == "and 210 more reached, in the record")
+        #expect(said(0, 3) == "and 3 more refused, in the record")
+        #expect(said(210, 3) == "and 210 more reached, 3 more refused, in the record")
+        let lines = [reached(1, "cdn.example:443", out: 1), reached(2, "pypi.org:443", out: 1), reached(3, "ads.example", denied: true)]
+        #expect(said(210, 3, lines) == "and 209 more reached, 2 more refused, in the record")
+        #expect(said(1, 1, lines) == nil)
+    }
+
     /// Boundary and the Network lens count the connections of one record alike: a connection Ravine
     /// opened has a line when it begins and one when it ends, and one refused before it named a host
     /// has an address, which no list takes.

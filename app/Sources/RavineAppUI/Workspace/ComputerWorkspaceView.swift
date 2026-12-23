@@ -774,7 +774,7 @@ struct WorkspaceLensBar: View {
                         count: Self.count(option, of: counts, whole: whole),
                         shortcutIndex: index + 1,
                         isSelected: lens == option,
-                        showsVerifyDot: option == .record && failure != nil
+                        showsVerifyDot: option == .record && failure?.couldNotCheck == false
                     ) {
                         onSelectLens(option)
                     }
@@ -997,11 +997,14 @@ private struct LensTabButton: View {
 enum RecordVerifyStatus: Equatable {
     /// `head` is how the hash of the last line begins, when the check ended at that line.
     case intact(text: String, head: String?)
-    /// The line it failed at, or why there is none: also why a check could not be made.
+    /// The line it failed at, or why there is none.
     case failed(text: String, seq: UInt64?)
+    /// The check could not run, so it says nothing of the record.
+    case notChecked
 
     /// Nil for a record not checked, and while its first check runs.
     static func of(_ verify: LoadState<RecordVerify>?, head: RecordHead?, pin: VerifyPin?) -> RecordVerifyStatus? {
+        if pin?.couldNotCheck == true { return .notChecked }
         if let pin {
             return .failed(text: pin.seq.map { "Failed at line \(WorkbenchFormat.number($0))" } ?? pin.message, seq: pin.seq)
         }
@@ -1084,7 +1087,7 @@ struct WorkspaceSpan {
     /// Lines of the span lie before the 10,000 the app holds.
     let isCut: Bool
     /// Gap lines in the window, and gaps of the receipt read.
-    let gapCount: Int
+    var gapCount: Int
     /// The lines in the span the app cannot read, oldest first: shown apart from every kind.
     var unreadable: [PresentedUnreadableLine] = []
     /// A computer this one was forked from whose lines the receipt holds, and whose record is not read.
@@ -1271,7 +1274,7 @@ enum WorkspaceScoping {
     ) -> String? {
         guard store.connectionState.isLive else { return store.connectionState.userMessage }
         let receipt = store.receiptDetailCache[key]
-        if let error = receipt?.error { return receiptErrorText(error) }
+        if let error = receipt?.error { return store.readText(error) }
         if let reason = receipt?.unsupportedReason { return reason }
         // Not asked yet counts as being read only when the strip is there to ask for it. Only a
         // first read counts: one read again after an answer or a failure is the live poll, every
@@ -1286,11 +1289,6 @@ enum WorkspaceScoping {
 
     private static func isFirstRead<Value>(_ state: LoadState<Value>) -> Bool {
         state.isLoading && state.value == nil && state.error == nil && state.unsupportedReason == nil
-    }
-
-    /// What the engine's refusal of a receipt means.
-    static func receiptErrorText(_ error: RavineError) -> String {
-        error.readMessage
     }
 
     /// `lines` without the marks Ravine writes to itself (`RecordLine.isMomentMark`).
@@ -1406,7 +1404,7 @@ struct WorkspaceSpanNotices: View {
         if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty || span.staleError != nil || missing != nil {
             VStack(spacing: 0) {
                 if let error = span.staleError {
-                    RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
+                    RecordStaleBand(reason: store.readText(error), isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
                         Task { await store.loadRecords(computer: computerId, full: true) }
                     }
                 }
@@ -1438,7 +1436,7 @@ struct WorkspaceSpanNotices: View {
                             .foregroundStyle(palette.crimsonText)
                             .frame(width: EpistemicRailGeometry.width)
                             .accessibilityHidden(true)
-                        Text(verbatim: "The lines of \(store.recordName(.computer(above))) are not read. \(error.readMessage)")
+                        Text(verbatim: "The lines of \(store.recordName(.computer(above))) are not read. \(store.readText(error))")
                             .font(.ravine(.small))
                             .foregroundStyle(palette.ink)
                             .lineLimit(2)
@@ -1590,7 +1588,7 @@ struct WorkspaceRecordState: View {
             WorkspaceNotice(symbol: "info.circle", text: reason)
         } else if let error = span.error {
             VStack(spacing: 8) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: store.readText(error), tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadRecords(computer: computerId, full: true) }
                 }

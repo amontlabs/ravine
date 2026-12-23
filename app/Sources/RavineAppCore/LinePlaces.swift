@@ -85,6 +85,12 @@ struct LinePlaces: Sendable {
     /// for each source.
     func stretch(of id: UInt64) -> Stretch? { taps[.diskTap]!.stretch(of: id) }
 
+    /// The checkpoint the computer's disk was last at, taken or gone back to, and the line that says so.
+    var lastPlace: (checkpoint: UInt64, seq: UInt64)? { taps[.diskTap]!.lastPlace }
+
+    /// What comes after the last checkpoint taken. No line says yet where it ends.
+    var open: Stretch { taps[.diskTap]!.open }
+
     /// Whether `line` belongs to one of `stretches`, which follow one another, the oldest first; nil for a
     /// line that is cut by its place, as all others are. One stretch alone can hold it: the first that ends
     /// after the checkpoint the line names.
@@ -106,6 +112,15 @@ struct LinePlaces: Sendable {
             return taps[.diskTap]!.counts(id)
         default: return false
         }
+    }
+
+    /// Whether what a gap with `fields` lacks may be a change of a file. Only the disk tap says those: a
+    /// gap that names another source, or a count another source opened, hides none. One whose source is
+    /// not known may.
+    func mayHideFiles(_ fields: [String: JSONValue]) -> Bool {
+        if let which = Which(opening: fields) { return which == .diskTap }
+        guard case .object(let count)? = fields["count"], let id = count["id"]?.uint64Value else { return true }
+        return taps[.diskTap]!.counts(id) || !taps.values.contains { $0.counts(id) }
     }
 
     /// The lines that hold all `holds` may keep for `s`, the first and the last.
@@ -177,6 +192,7 @@ private struct LineTap: Sendable {
     private var ranWhenAsked = false
     private var wentBack = false
     private var taken: [Stretch] = []
+    private(set) var lastPlace: (checkpoint: UInt64, seq: UInt64)?
     private var time = Time()
     private var helpers: [Helper] = []
     private var counts: [UInt64: Count] = [:]
@@ -229,6 +245,7 @@ private struct LineTap: Sendable {
             ranWhenAsked = runs
         case .event(.computerCheckpoint):
             guard let id = line.fields["checkpoint"]?.uint64Value else { return }
+            lastPlace = (id, line.seq)
             if line.taken == true { checkpoint(id, seq: line.seq) } else { back() }
         default: return
         }
@@ -237,6 +254,8 @@ private struct LineTap: Sendable {
     // MARK: What the engine says
 
     private var lastTaken: UInt64 { taken.last?.id ?? 0 }
+
+    var open: Stretch { Stretch(id: .max, seq: .max, before: lastTaken, restored: wentBack) }
 
     private mutating func checkpoint(_ id: UInt64, seq: UInt64) {
         // A record that shows a checkpoint twice, or one older than the last, is cut by the first.

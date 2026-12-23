@@ -165,6 +165,8 @@ struct MachinedMenuPicker<Value: Hashable>: View {
         let title: String
         /// A second column in mono, such as a count or a host.
         var detail: String?
+        /// False for a row that is shown greyed and cannot be picked.
+        var isEnabled = true
 
         var id: Value { value }
     }
@@ -279,7 +281,7 @@ struct MachinedMenuList<Value: Hashable>: View {
             return .handled
         }
         .onKeyPress(.return) {
-            if let cursor, items.indices.contains(cursor) { onPick(items[cursor].value) }
+            if let cursor, items.indices.contains(cursor), items[cursor].isEnabled { onPick(items[cursor].value) }
             return .handled
         }
         .onKeyPress(.escape) {
@@ -300,7 +302,7 @@ struct MachinedMenuList<Value: Hashable>: View {
                     .frame(width: 14)
                 Text(item.title)
                     .font(.ravine(.small))
-                    .foregroundStyle(palette.ink)
+                    .foregroundStyle(item.isEnabled ? palette.ink : palette.ink3)
                     .lineLimit(1)
                 Spacer(minLength: 16)
                 if let detail = item.detail {
@@ -319,8 +321,9 @@ struct MachinedMenuList<Value: Hashable>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!item.isEnabled)
         .onHover { inside in
-            if inside { cursor = index }
+            if inside, item.isEnabled { cursor = index }
         }
         .accessibilityAddTraits(item.value == selection ? .isSelected : [])
     }
@@ -893,7 +896,7 @@ struct MachinedMenuRow: View {
     var isActive: Bool = false
     let action: @MainActor () -> Void
 
-    enum Tone: Sendable { case normal, danger, ok, bad }
+    enum Tone: Sendable { case normal, danger, ok, bad, attention }
 
     @State private var hovering = false
     @Environment(\.palette) private var palette
@@ -951,6 +954,7 @@ struct MachinedMenuRow: View {
         case .normal: palette.ink
         case .danger, .bad: palette.carmine
         case .ok: palette.emerald
+        case .attention: palette.amberText
         }
     }
 
@@ -959,6 +963,7 @@ struct MachinedMenuRow: View {
         case .normal: palette.ink2
         case .danger, .bad: palette.carmine
         case .ok: palette.emerald
+        case .attention: palette.amberText
         }
     }
 }

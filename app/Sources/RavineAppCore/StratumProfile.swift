@@ -343,6 +343,42 @@ extension RecordLog {
     /// engine's to say.
     public var fileGaps: [RecordLine] { lines.filter(places.saysFilesMissing) }
 
+    /// Whether what a gap with `fields` lacks may be a change of a file: false only when the record says
+    /// that it is of a source that reports none.
+    public func mayHideFiles(_ fields: [String: JSONValue]) -> Bool { places.mayHideFiles(fields) }
+
+    /// What the lines held say of the files since the computer's disk was last at a checkpoint.
+    public struct SinceCheckpoint: Sendable {
+        /// The checkpoint, taken or gone back to, or the one the computer was forked at.
+        public let checkpoint: UInt64
+        /// The changes Ravine saw, oldest first.
+        public let fileChanges: [RecordLine]
+        /// The gaps since then that may hide a change of a file.
+        public let fileGapCount: Int
+        public let unreadableCount: Int
+        /// Some of the lines since then are past what the app holds.
+        public let isCut: Bool
+    }
+
+    /// Nil for a computer that never was at a checkpoint. A line of the disk's source names the
+    /// checkpoint its change came after, as its line can come after that of a later one.
+    public func sinceCheckpoint(forkedAt: UInt64?) -> SinceCheckpoint? {
+        guard let checkpoint = places.lastPlace?.checkpoint ?? forkedAt else { return nil }
+        let from = places.lastPlace?.seq ?? 0, open = places.open
+        var changes: [RecordLine] = [], gaps = 0
+        for line in lines {
+            if line.kind == .fileChange, line.is == .fact {
+                if places.holds(line, amongOldestFirst: [open]) ?? (line.seq > from) { changes.append(line) }
+            } else if line.seq > from, EpistemicClassifier.classify(recordLine: line) == .gap, places.mayHideFiles(line.fields) {
+                gaps += 1
+            }
+        }
+        return SinceCheckpoint(
+            checkpoint: checkpoint, fileChanges: changes, fileGapCount: gaps,
+            unreadableCount: unreadable.count { $0.position.seq.map { $0 > from } ?? true },
+            isCut: isTruncated && lines.first.map { $0.seq > from + 1 } ?? true)
+    }
+
     func timeAnchor(for unreadable: UnreadableRecordLine) -> Int64? {
         let next = lines.partitionPoint { RecordEntry.line($0).position < unreadable.position }
         return next > 0 ? lines[next - 1].timeNs : lines.first?.timeNs

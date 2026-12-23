@@ -166,6 +166,27 @@ struct ShellStateTests {
         await h.stop()
     }
 
+    /// A sign-in answers on the port its page names. One another program holds is said with that port and
+    /// what helps: there is no other port to choose.
+    @Test func aSignInWhosePortIsTakenSaysWhatHelps() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await runningComputer(h)
+        let link = try #require(h.engine.requestLink(c))
+        try await h.converge("link asked")
+        h.engine.locked { h.engine.portsInUse = [8_400] }
+        let refused = try started(h.store.submit(.approveLink(link: link)))
+        try await h.eventually("refused") { endOf(h, refused) != nil }
+        let said = "Port 8400 is in use on your Mac. Close the program that uses it, or paste the address the browser ends on."
+        #expect(LinkAnswer(store: h.store, link: link).problem == said)
+        #expect(h.store.toasts.items.map(\.message).contains(said))
+        for text in [UserAction.Kind.approveLink.words(for: .portBusy), UserAction.Kind.approveLink.words(ofFailure: .portBusy)] {
+            #expect(text?.hasPrefix("The port of this sign-in is in use on your Mac.") == true)
+        }
+        #expect(UserAction.Kind.openPort.words(for: .portBusy) == nil, "a forward may take another port")
+        await h.stop()
+    }
+
     /// A secret's attach, detach and delete are busy for as long as the store holds
     /// them under way, on the keys the rows read, whatever row or panel sent them.
     @Test func aSecretRowReadsItsBusyStateFromTheStore() async throws {

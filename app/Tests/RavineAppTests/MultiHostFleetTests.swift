@@ -483,14 +483,42 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// The size typed above the command that grows a store is in the command, ready to copy.
+    @Test func theSizeTypedIsInTheCommandThatGrowsAStore() async throws {
+        let h = try FleetHarness()
+        h.fleet.start()
+        try await h.eventually("devbox live") { h.fleet.canAct(on: devbox) }
+        let hosted = HostedView(
+            ServerDetailView(
+                fleet: h.fleet, host: try #require(h.fleet.entry(for: devbox)), growOpen: .constant(true), removeAsk: .constant(nil),
+                uninstalling: .constant(false), onRemoved: { _ in }),
+            width: 460, height: 700)
+        let asked = await hosted.settle { hosted.field() != nil }
+        #expect(asked)
+        #expect(hosted.reads("store grow SIZE_IN_GIB"))
+        let field = try #require(hosted.field())
+        let editor = try #require(hosted.edit(field))
+        editor.insertText("500", replacementRange: NSRange(location: 0, length: 0))
+        let filled = await hosted.settle { hosted.reads("store grow 500 ") }
+        #expect(filled)
+        hosted.close()
+        await h.cleanUp()
+    }
+
     /// The command that grows a server's store names the server's own `ravine`, which a command over ssh
     /// has not in its path, and the folder the server keeps its data in: root's own is another one.
     @Test func theCommandThatGrowsAStoreNamesTheServersRavineAndFolder() async throws {
         let h = try FleetHarness(remotes: ["devbox": .linux, "custom": .linux], registered: ["devbox"])
         try await h.fleet.addHost(HostEntry(
             name: "custom", sshTarget: "me@custom", remoteDataDir: "/srv/ravine", remoteRavinePath: "/opt/ravine/bin/ravine"))
-        #expect(h.fleet.storeGrowCommand(for: .remote("custom"))
-            == #"ssh -t me@custom 'sudo "/opt/ravine/bin/ravine" store grow SIZE_IN_GIB --data "/srv/ravine"'"#)
+        let plain = #"ssh -t me@custom 'sudo "/opt/ravine/bin/ravine" store grow SIZE_IN_GIB --data "/srv/ravine"'"#
+        #expect(h.fleet.storeGrowCommand(for: .remote("custom")) == plain)
+        // The size typed stands in the command once it is one. Anything else never reaches a shell.
+        #expect(h.fleet.storeGrowCommand(for: .remote("custom"), size: " 200 ")
+            == #"ssh -t me@custom 'sudo "/opt/ravine/bin/ravine" store grow 200 --data "/srv/ravine"'"#)
+        for no in ["", "0", "-5", "+5", "20GB", "1.5", "2 00", "99999999999", "1; reboot", "\u{0665}"] {
+            #expect(h.fleet.storeGrowCommand(for: .remote("custom"), size: no) == plain, "\(no)")
+        }
         #expect(h.fleet.storeGrowCommand(for: .local) == nil)
         await h.cleanUp()
     }
@@ -1147,6 +1175,7 @@ final class FleetHarness {
         _ = await store.loadSshInfo(computer: c)
         #expect(h.fleet.sshCommand(ref) == "ssh prod")
         #expect(try shown().copyCommand == "ssh prod" && shown().configText == "installed in ~/.ssh/config")
+        #expect(try shown().note == nil)
 
         // The person gives a host that name. The engine finds it as it next writes the entries, for a change of
         // any computer, and is asked again after each.
@@ -1157,6 +1186,7 @@ final class FleetHarness {
         #expect(h.fleet.sshCommandOnceEnabled(ref) == aside)
         #expect(try shown().copyCommand == aside && shown().command == aside)
         #expect(try shown().configText == "not installed", "its entry is not in what the settings include")
+        #expect(try shown().note == "Your SSH settings have a host named prod. Rename one of the two to use ssh prod.")
 
         // Free again, while the app was away.
         engine.crash()
@@ -1485,14 +1515,9 @@ final class FleetHarness {
                 return HostSshSyncResult(ok: true, computers: 2, pinned: keyed.count, entries: keyed.count, keyed: keyed)
             },
             syncAgainAfter: [.milliseconds(20), .milliseconds(30), .milliseconds(40)])
-        func made() -> Int { calls.withLock { $0 } }
         func quiet() async throws -> Int {
-            var last = -1
-            while last != made() {
-                last = made()
-                try await Task.sleep(for: .milliseconds(120))
-            }
-            return last
+            try await waitUntil("no sync left to make") { h.fleet.sshSyncsAreOver(for: "devbox") }
+            return calls.withLock { $0 }
         }
         h.fleet.start()
         try await h.settle(devbox, h.remote(), "devbox live")
@@ -1504,8 +1529,8 @@ final class FleetHarness {
 
         try await h.run(.start(computer: c), on: devbox, h.remote())
         let running = try await quiet()
-        // Starting and running, one after the other or at once, then the three.
-        #expect((4...6).contains(running - stopped), "\(running - stopped)")
+        // Starting and running, each with the three asks after it, or fewer when the second comes before they end.
+        #expect((4...8).contains(running - stopped), "\(running - stopped)")
         // The next change begins again, and ends with the key.
         _ = keyed.withLock { $0.insert(c) }
         try await h.run(.createCheckpoint(computer: c), on: devbox, h.remote())
@@ -1523,7 +1548,7 @@ final class FleetHarness {
         let other = try #require(h.remote().currentState.computers.first { $0.name == "try-1" }?.id)
         try await h.run(.start(computer: other), on: devbox, h.remote())
         let both = try await quiet()
-        #expect((4...6).contains(both - resumed), "\(both - resumed)")
+        #expect((4...8).contains(both - resumed), "\(both - resumed)")
         await h.cleanUp()
     }
 
@@ -2159,7 +2184,8 @@ final class FleetHarness {
     @Test(arguments: [ServerCheckResult(outcome: .unreachable), nil])
     func aVersionCheckThatDidNotReachTheServerIsMadeAgain(first: ServerCheckResult?) async throws {
         let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
-        try await updating([first, older]) { fleet, engine, checks, installs in
+        // A wait this long leaves out the look at a server that stays offline.
+        try await updating([first, older], recheckAfter: .seconds(3600)) { fleet, engine, checks, installs in
             try await waitUntil("the first check failed") { checks() == 1 && fleet.reachability(of: devbox) == .live }
             engine.crash()
             try await waitUntil("devbox offline") { !fleet.reachability(of: devbox).isLive }
@@ -2719,7 +2745,7 @@ final class FleetHarness {
             ([noReflink], "The XFS disk of the data directory was made without a feature Ravine needs (reflink), and must be "
                 + "made again, which erases it. The script that makes one is engine/scripts/linux-setup-xfs-store.sh, "
                 + "at github.com/amontlabs/ravine. \(lingering)", nil),
-            ([mac], "Ravine updates no Mac over ssh. Install Ravine 0.2.0 there.", nil),
+            ([mac], "Update Ravine on devbox: this Mac cannot do it over ssh.", nil),
         ] as [([ServerCheckResult], String, String?)] {
             try await updating(checked, unsupported: true) { fleet, _, checks, installs in
                 var needs: ServerNeed?
@@ -2735,11 +2761,117 @@ final class FleetHarness {
             }
         }
         // Without the server files there is no update to promise, whatever root does.
-        #expect(ServerNeed(denied, version: "0.2.0", hasServerFiles: false)?.command == nil)
+        #expect(ServerNeed(denied, hostName: "devbox", version: "0.2.0", hasServerFiles: false)?.command == nil)
         try await updating([older, denied, denied, older], unsupported: true) { fleet, _, _, installs in
             try await waitUntil("devbox updated once root did its part") { fleet.reachability(of: devbox) == .live }
             #expect(installs() == 1)
         }
+    }
+
+    private func servers(_ fleet: FleetStore) -> HostedView {
+        HostedView(ServersListView(fleet: fleet, shell: ShellState(), uninstallFeedback: nil, onDismissFeedback: {}), width: 460, height: 400)
+    }
+
+    private func detail(_ fleet: FleetStore) throws -> HostedView {
+        HostedView(
+            ServerDetailView(
+                fleet: fleet, host: try #require(fleet.entry(for: devbox)), growOpen: .constant(false), removeAsk: .constant(nil),
+                uninstalling: .constant(false), onRemoved: { _ in }),
+            width: 460, height: 600)
+    }
+
+    /// A server whose update failed goes on with the Ravine it has: it can be used, its row says that the
+    /// update failed, and Try again makes it once more.
+    @Test func aConnectedServerSaysThatItsUpdateFailedAndTriesAgain() async throws {
+        let older = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.1.4", installedProtocol: 8)
+        try await updating([older], ends: [.failed, .ok], detail: "no space left", recheckAfter: .seconds(3600)) { fleet, _, _, installs in
+            try await waitUntil("the failure is known") { fleet.failedUpdates[devbox] != nil }
+            #expect(fleet.canAct(on: devbox) && fleet.badge(of: devbox) == "Update failed")
+            let list = servers(fleet)
+            let panel = try detail(fleet)
+            let badged = await list.settle { list.reads("devbox, Update failed") }
+            let said = await panel.settle {
+                panel.reads("Ravine on devbox could not be updated (0.1.4 → 0.2.0). No space left. It is tried again when you open Ravine again.")
+            }
+            let pressed = panel.press("Try again: update Ravine on devbox")
+            #expect(badged && said && pressed)
+            try await waitUntil("updated") { installs() == 2 && fleet.failedUpdates[devbox] == nil && fleet.badge(of: devbox) == "Live" }
+            await list.settle { list.reads("devbox, Live") }
+            let offered = list.middle(ofButton: "Try again: update Ravine on devbox")
+            #expect(list.reads("devbox, Live") && offered == nil)
+            list.close()
+            panel.close()
+        }
+        // Something else updated it since: known as it connects again, and nothing is installed.
+        let same = ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9)
+        try await updating([older, older, same], ends: [.failed], recheckAfter: .seconds(3600)) { fleet, engine, _, installs in
+            try await waitUntil("the failure is known") { fleet.failedUpdates[devbox] != nil }
+            engine.crash()
+            try await waitUntil("offline") { !fleet.reachability(of: devbox).isLive }
+            engine.restart()
+            try await waitUntil("it is no longer said") { fleet.badge(of: devbox) == "Live" && fleet.failedUpdates[devbox] == nil }
+            #expect(installs() == 1)
+        }
+    }
+
+    /// Nothing runs on a server whose update was cut, so it is offline: the app looks once why, says it, and
+    /// Finish ends the update.
+    @Test func anOfflineServerSaysThatItsUpdateWasCutAndFinishesIt() async throws {
+        let same = ServerCheckResult(outcome: .installed, installedVersion: "0.2.0", installedProtocol: 9)
+        let cut = ServerCheckResult(outcome: .olderInstalled, installedVersion: "0.2.0", installedProtocol: 9, cutInstall: true)
+        try await updating([same, nil, cut], recheckAfter: .milliseconds(30)) { fleet, engine, _, installs in
+            try await waitUntil("live") { fleet.reachability(of: devbox).isLive }
+            engine.crash()
+            try await waitUntil("the cut is known") { fleet.cutUpdates.contains(devbox) }
+            #expect(fleet.badge(of: devbox) == "Update cut" && installs() == 0)
+            let panel = try detail(fleet)
+            let said = await panel.settle { panel.reads("An update was cut on devbox. Finish it to run Ravine there again.") }
+            #expect(said)
+            let pressed = panel.press("Finish: update Ravine on devbox")
+            #expect(pressed)
+            try await waitUntil("the update is made again") { installs() == 1 && fleet.cutUpdates.isEmpty }
+            engine.restart()
+            try await waitUntil("live again") { fleet.badge(of: devbox) == "Live" && fleet.cutUpdates.isEmpty }
+            panel.close()
+        }
+        try await updating([same], recheckAfter: .milliseconds(20)) { fleet, engine, checks, _ in
+            try await waitUntil("live") { fleet.reachability(of: devbox).isLive && checks() == 1 }
+            engine.crash()
+            try await waitUntil("it is looked at") { checks() == 2 }
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(checks() == 2 && fleet.cutUpdates.isEmpty, "one answer is enough")
+        }
+    }
+
+    /// `ravine server` changes the list while the app is open: read again, a server added is followed, one
+    /// removed is not, and one at another address is reached there.
+    @Test func theServersAreReadAgain() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "gpu": .linux], registered: ["devbox"])
+        h.fleet.start()
+        try await h.settle(devbox, h.remote(), "devbox live")
+        let kept = try #require(h.fleet.store(for: devbox))
+        try h.registry.add(HostEntry(name: "gpu", sshTarget: "me@gpu"), nowNs: 2)
+        await h.fleet.rereadRegistry().value
+        #expect(h.fleet.remoteHosts.map(\.name) == ["devbox", "gpu"])
+        #expect(h.fleet.store(for: devbox) === kept, "one that did not change keeps its connection")
+        try await h.eventually("gpu live") { h.fleet.reachability(of: .remote("gpu")).isLive }
+
+        _ = try h.registry.remove(name: "gpu")
+        _ = try h.registry.remove(name: "devbox")
+        try h.registry.add(HostEntry(name: "devbox", sshTarget: "me@elsewhere"), nowNs: 3)
+        await h.fleet.rereadRegistry().value
+        #expect(h.fleet.remoteHosts.map(\.sshTarget) == ["me@elsewhere"])
+        #expect(try h.registry.load().map(\.sshTarget) == ["me@elsewhere"])
+
+        // A file nobody can read takes no server away, and is said.
+        try Data("{".utf8).write(to: h.registry.fileURL)
+        await h.fleet.rereadRegistry().value
+        #expect(h.fleet.remoteHosts.count == 1)
+        guard case .unreadable? = h.fleet.registryError else {
+            Issue.record("the file cannot be read")
+            return
+        }
+        await h.cleanUp()
     }
 
     @Test func disconnectReconnectAfterAutoUpdateDoesNotTriggerSecondAutoUpdateLoop() async throws {
@@ -2815,7 +2947,8 @@ final class FleetHarness {
             // Asked as it connected, and again just before the install.
             #expect(stub.lock.withLock { stub.checkCounts["me@okbox"] } == 2)
             #expect(stub.lock.withLock { stub.installCounts["me@okbox"] } == 1)
-            #expect(stub.lock.withLock { stub.checkCounts["me@failbox"] } == 2)
+            // One whose update failed is asked at each connection too, whether something else updated it.
+            #expect(stub.lock.withLock { stub.checkCounts["me@failbox"] } == 4)
             #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 1)
 
             // Manual updateServer explicitly bypasses the auto-update latch.

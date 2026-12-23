@@ -183,6 +183,36 @@ import Testing
         #expect(await footer(form: 1_200) == CGRect(x: 0, y: 254, width: 400, height: 46))
     }
 
+    /// A recipe an earlier Ravine registered is named in New computer with how to get it back, also when it
+    /// is the only one. It cannot be picked.
+    @Test func aRecipeOfAnEarlierRavineIsShownAndNotOffered() async throws {
+        let data = try RecipeCatalogTests.DataDirectory()
+        try data.register("dev", recipe: RecipeCatalogTests.bareRecipe, lock: RecipeCatalogTests.legacyV1Lock)
+        let h = Harness()
+        try await h.start()
+        let panel = NewComputerPanel(store: h.store) {}
+            .environment(\.recipeService, RecipeService(dataDirectory: data.path, run: nil))
+        let hosted = HostedView(panel, width: 640, height: 720)
+        let said = await hosted.settle {
+            hosted.reads("dev was registered by an earlier Ravine. Its text is kept: run ravine recipe list in Terminal to see how to register it again.")
+        }
+        #expect(said)
+        hosted.close()
+
+        var picked: [String] = []
+        let list = HostedView(
+            MachinedMenuList(
+                items: [.init(value: "dev", title: "dev", isEnabled: false), .init(value: "api", title: "api")], selection: nil,
+                onPick: { picked.append($0) }, onClose: {}),
+            width: 240, height: 100)
+        await list.settle { list.reads("api") }
+        _ = list.press("dev")
+        #expect(picked.isEmpty)
+        #expect(list.press("api") && picked == ["api"])
+        list.close()
+        await h.stop()
+    }
+
     /// What New computer says of a try, as why it failed, stands between the form and the buttons, in view
     /// however long the recipe is. With nothing to say it takes no room.
     @Test func whatNewComputerSaysStaysInViewUnderALongRecipe() async {

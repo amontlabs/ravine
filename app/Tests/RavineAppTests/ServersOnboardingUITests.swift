@@ -104,6 +104,21 @@ import Testing
         #expect(host.fittingSize.width > 0)
     }
 
+    /// Terminal does not look in `~/.local/bin` on its own, so a link there comes with what to do. Homebrew's
+    /// folder needs nothing.
+    @Test func aLinkInTheHomeFolderSaysWhatTerminalNeeds() async throws {
+        for (path, isSaid) in [("~/.local/bin/ravine", true), ("/Users/me/.local/bin/ravine", true), ("/opt/homebrew/bin/ravine", false)] {
+            let setup = try await makeFleet(cliState: LocalCliLinkState(
+                status: .linked, linkPath: path, targetPath: "/Applications/Ravine.app/Contents/Helpers/ravine", dirOnPath: true))
+            let hosted = HostedView(ThisMacView(fleet: setup.fleet), width: 540, height: 600)
+            let linked = await hosted.settle { hosted.reads("Linked at") }
+            #expect(linked)
+            #expect(hosted.reads("If Terminal does not find ravine, add ~/.local/bin to your PATH.") == isSaid, "\(path)")
+            hosted.close()
+            setup.cleanup()
+        }
+    }
+
     /// The server the window shows is uninstalled from the Servers panel: the window goes to another
     /// host and makes its panel anew, so what was said is kept by the shell, for the panel that shows.
     @Test func whatAnUninstallSaidOutlivesTheWindowOfItsServer() async throws {

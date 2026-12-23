@@ -99,6 +99,23 @@ struct LensStepEvent: Equatable, Sendable {
     }
 }
 
+/// The calendar day of the last moment given, in the time zone of the Mac. Its bounds are kept, so the
+/// calendar is asked once a day and not once a line.
+struct WorkbenchDay {
+    private var bounds: Range<Int64>?
+
+    /// Whether `ns` is on the day held, or the first given; the day held is then that of `ns`.
+    mutating func takes(_ ns: Int64) -> Bool {
+        if let bounds, bounds.contains(ns) { return true }
+        let isFirst = bounds == nil
+        let at = Date(timeIntervalSince1970: Double(ns / 1_000_000_000))
+        guard let day = WorkbenchFormat.calendar().dateInterval(of: .day, for: at) else { return true }
+        let start = Int64(day.start.timeIntervalSince1970) * 1_000_000_000
+        bounds = start..<max(start + 1, Int64(day.end.timeIntervalSince1970) * 1_000_000_000)
+        return isFirst
+    }
+}
+
 /// Exact number, byte, token, duration and clock formatting matching `design/workbench/index.html`.
 enum WorkbenchFormat {
     private static let narrowSpace = "\u{202F}"
@@ -239,6 +256,12 @@ enum WorkbenchFormat {
     static func moment(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs(), seconds: Bool = true) -> String {
         let clock = seconds ? clock(ns: ns) : hourMinute(ns: ns)
         return dayUnlessToday(ns: ns, nowNs: nowNs).map { "\($0) \(clock)" } ?? clock
+    }
+
+    /// The day of a moment, with its year when that is not the year of `nowNs`.
+    static func day(ns: Int64, nowNs: Int64 = GrainBenchClock.nowNs()) -> String {
+        let (then, _) = localParts(ns: ns)
+        return date(then, withYear: then.tm_year != localParts(ns: nowNs).tm.tm_year)
     }
 
     /// The date of a moment, with its year when that is another; nil on the day of `nowNs`.

@@ -143,6 +143,34 @@ import Testing
         #expect(Self.files(.init(endingAt: 3), b.log) == ["/c"])
     }
 
+    /// What changed since the last checkpoint is what no receipt holds yet: also a line that comes before
+    /// the checkpoint's own is left out by the checkpoint it names, and one gone back to begins again.
+    @Test func theFilesSinceTheLastCheckpointAreThoseNoReceiptHolds() {
+        func since(_ b: Builder, forkedAt: UInt64? = nil) -> (UInt64, [String])? {
+            b.log.sinceCheckpoint(forkedAt: forkedAt).map { ($0.checkpoint, $0.fileChanges.compactMap { $0.fields["path"]?.stringValue }) }
+        }
+        var b = Builder(1)
+        b.added()
+        b.state("running")
+        b.tapOpens(7, process: 70)
+        b.moment(0, count: 7, n: 1)
+        b.file("/a", since: 0, count: 7, n: 2)
+        #expect(since(b) == nil, "no checkpoint to count from")
+        #expect(since(b, forkedAt: 9)! == (9, ["/a"]))
+        b.taken(1)
+        b.file("/late", since: 0, count: 7, n: 3)
+        #expect(since(b)! == (1, []))
+        b.moment(1, count: 7, n: 4)
+        b.file("/b", since: 1, count: 7, n: 5)
+        b.file("/old-helper", since: nil, count: 7, n: 6)
+        #expect(since(b)! == (1, ["/b", "/old-helper"]))
+        b.taken(2)
+        #expect(since(b)! == (2, []))
+        b.wentBack(1)
+        b.file("/after", since: nil, count: 7, n: 7)
+        #expect(since(b)! == (1, ["/after"]))
+    }
+
     /// So is a line of any source of the helper's: a host reached and a program started just before a
     /// checkpoint are of that checkpoint's receipt, though their lines come after its own.
     @Test func aLineOfEachSourceIsInTheReceiptOfTheCheckpointItNames() {

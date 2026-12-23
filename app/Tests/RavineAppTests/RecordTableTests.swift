@@ -30,7 +30,8 @@ import Testing
             h.engine.extraRecordLines[c] = lines.enumerated().map { at, line in
                 Wire.recordLine(
                     seq: UInt64(1001 + at), history: Wire.historyHex(1), eventSeq: 1, computer: c,
-                    timeNs: 1_764_000_000_000_000_000 + Int64(at) * 1_000_000, kind: line.0, fields: line.1, outside: "boundary")
+                    timeNs: 1_764_000_000_000_000_000 + Int64(at) * 1_000_000, kind: line.0, fields: line.1,
+                    outside: line.0 == "computer_checkpoint" ? nil : "boundary")
             }
         }
         #expect(await h.store.loadRecords(computer: c, full: true))
@@ -61,6 +62,29 @@ import Testing
         await asked.settle { (Self.place(asked, rows: 100) ?? 0) > 1_000 }
         #expect(try #require(Self.place(asked, rows: 100)) > 1_000)
         asked.close()
+        await h.stop()
+    }
+
+    /// Live, the files changed since the last checkpoint are listed, said to come from the record, above
+    /// the diff of the two checkpoints before.
+    @Test func theLiveDiffListsWhatTheRecordHoldsSinceTheLastCheckpoint() async throws {
+        let (h, c) = try await open([
+            ("file_change", ["op": "write", "path": "/old", "size": 1]),
+            ("computer_checkpoint", ["checkpoint": 2, "parent": 1, "taken": true]),
+            ("file_change", ["op": "write", "path": "/new", "size": 1]),
+            ("file_change", ["op": "write", "path": "/new", "size": 2]),
+        ])
+        let live = HostedView(
+            DiffPaneView(store: h.store, computerId: c, scope: .live, showsInspector: false), width: 600, height: 400)
+        #expect(await live.settle { live.reads("Since #2, from the record") })
+        #expect(live.reads("/new") && live.reads("1 file") && !live.reads("/old"))
+        live.close()
+        let receipt = HostedView(
+            DiffPaneView(store: h.store, computerId: c, scope: .receipt(ReceiptSpan(from: 1, to: 2)), showsInspector: false),
+            width: 600, height: 400)
+        await receipt.settle(for: 20)
+        #expect(!receipt.reads("from the record"))
+        receipt.close()
         await h.stop()
     }
 

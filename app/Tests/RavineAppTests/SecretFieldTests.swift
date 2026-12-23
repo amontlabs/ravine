@@ -2,12 +2,54 @@ import AppKit
 import RavineClient
 import Testing
 
+@testable import RavineAppCore
 @testable import RavineAppUI
 
 // What a secret's field takes of what is pasted in it, as `ravine secrets add` does: one newline at
 // the end is not part of the value, and a value is one line. The pasteboard is the test's own.
 
 @Suite(.serialized) @MainActor struct SecretFieldTests {
+    /// A secret whose value the engine lost is named on its own row, and wherever a read is refused for it.
+    @Test func aSecretWithoutItsValueIsNamed() async throws {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = true
+        for name in ["github", "stripe"] {
+            let value = SecretBytes(copying: Array("example-value".utf8))
+            await h.store.submitAnswered(.addSecret(name: name, allowedHosts: ["api.example"], value: value))
+        }
+        await h.store.submitAnswered(.setUpComputer(name: "dev", networkMode: .limited))
+        try await h.converge("set up")
+        let c = try #require(h.store.projection?.computers.first?.id)
+        let ids = try #require(h.store.projection?.secrets.map(\.id))
+        let refused = RavineError.failed(.notAllowed, message: "")
+        #expect(h.store.readText(refused) == refused.readMessage)
+
+        h.engine.locked { h.engine.secretsWithoutValue = [ids[0]] }
+        h.engine.failNextRead["hosts:\(c)"] = refused
+        await h.store.loadHosts(computer: c)
+        try await h.eventually("the engine asked which secret it is") { !h.store.secretsWithoutValue.isEmpty }
+        let one = "Ravine no longer has the value of github. Delete it and add it again."
+        #expect(h.store.hostsByComputer[c]?.error.map(h.store.readText) == one)
+        let other = RavineError.failed(.logDamaged, message: "")
+        #expect(h.store.readText(other) == other.userMessage)
+
+        let hosted = HostedView(SecretsDockContent(store: h.store, shell: ShellState(), host: .overview), width: 360, height: 700)
+        let named = await hosted.settle { hosted.reads(one) }
+        #expect(named)
+        #expect(!hosted.reads("the value of stripe"))
+        hosted.close()
+
+        h.engine.locked { h.engine.secretsWithoutValue = Set(ids) }
+        await h.store.loadSecrets()
+        #expect(h.store.readText(refused) == "Ravine no longer has the value of github and stripe. Delete them and add them again.")
+        // One deleted is not named any more.
+        await h.store.submitAnswered(.deleteSecret(secret: ids[1]))
+        try await h.converge("deleted")
+        #expect(h.store.readText(refused) == one)
+        await h.stop()
+    }
+
     /// Pastes `texts` one after the other and gives the value the field then holds.
     private func pasted(_ texts: String...) async throws -> (value: String?, refused: Bool) {
         let handle = SecretInputHandle()

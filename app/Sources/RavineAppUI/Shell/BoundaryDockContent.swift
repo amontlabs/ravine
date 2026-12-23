@@ -364,6 +364,22 @@ struct BoundarySeenHost: Equatable, Identifiable {
         }
     }
 
+    /// The hosts the engine left out of `lists` and that no line of the record held shows either, in words:
+    /// `and 210 more reached, 3 more refused, in the record`. Nil when there are none. One host may be both
+    /// reached and refused, so the two are not added up.
+    static func leftOut(lists: HostLists?, lines: [RecordLine]) -> String? {
+        guard let lists, lists.seenLeftOut > 0 || lists.deniedLeftOut > 0 else { return nil }
+        let tallies = NetworkHostTally.of(lines.filter { $0.fields["host"]?.stringValue?.isEmpty == false })
+        func rest(_ leftOut: UInt32, past listed: [String], _ shown: (NetworkHostTally.Entry) -> Bool) -> Int {
+            max(0, Int(leftOut) - Set(tallies.filter(shown).map { bare($0.host) }).subtracting(listed.map(bare)).count)
+        }
+        let reached = rest(lists.seenLeftOut, past: lists.seen) { $0.reaches > 0 }
+        let refused = rest(lists.deniedLeftOut, past: lists.denied) { $0.refused > 0 }
+        let said = [reached > 0 ? "\(reached) more reached" : nil, refused > 0 ? "\(refused) more refused" : nil]
+            .compactMap { $0 }
+        return said.isEmpty ? nil : "and \(said.joined(separator: ", ")), in the record"
+    }
+
     /// `api.example.com` of `api.example.com:443`.
     static func bare(_ host: String) -> String {
         guard let colon = host.lastIndex(of: ":"), !host[host.index(after: colon)...].isEmpty,
@@ -818,7 +834,7 @@ private struct BoundarySeenSection: View {
         let lists = store.hostsByComputer[computer.id]
         let feed = store.feed(computer.id)
         // A host with a row of its own in the host list is not "not on the list".
-        let seen = cache.entries(
+        let (seen, leftOut) = cache.entries(
             computerId: computer.id, logVersion: feed.logVersion,
             lists: lists?.value, lines: feed.log.lines,
             listed: BoundaryHostRow.rows(of: computer, rules: store.projection?.rules ?? []).map(\.host))
@@ -838,7 +854,7 @@ private struct BoundarySeenSection: View {
             // A read that failed is said, even over the lists an older read left: those may no
             // longer stand.
             if let error = lists?.error {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: store.readText(error), tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadHosts(computer: computer.id) }
                 }
@@ -915,6 +931,12 @@ private struct BoundarySeenSection: View {
                     ActionProblem(store.lastProblem(key), top: 4)
                 }
             }
+            if let leftOut {
+                Text(verbatim: leftOut)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -929,15 +951,17 @@ private final class BoundarySeenCache {
     }
 
     private var cachedKey: Key?
-    private var cachedEntries: [BoundarySeenHost] = []
+    private var cachedEntries: (hosts: [BoundarySeenHost], leftOut: String?) = ([], nil)
 
     func entries(
         computerId: UInt64, logVersion: UInt64, lists: HostLists?, lines: [RecordLine],
         listed: [String]
-    ) -> [BoundarySeenHost] {
+    ) -> (hosts: [BoundarySeenHost], leftOut: String?) {
         let key = Key(computerId: computerId, logVersion: logVersion, lists: lists, listed: listed)
         if cachedKey == key { return cachedEntries }
-        let next = BoundarySeenHost.build(lists: lists, lines: lines, allowed: listed)
+        let next = (
+            BoundarySeenHost.build(lists: lists, lines: lines, allowed: listed),
+            BoundarySeenHost.leftOut(lists: lists, lines: lines))
         cachedKey = key
         cachedEntries = next
         return next

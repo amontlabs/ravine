@@ -90,6 +90,17 @@ public enum ServerVersionState: Equatable, Sendable {
     case updateFailed(from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil)
 }
 
+/// An update of a server that did not succeed. It stays said while the server goes on with the Ravine it has.
+public struct ServerUpdateFailure: Equatable, Sendable {
+    public var from: String?
+    public let to: String
+    public var needs: ServerNeed?
+    public let why: ServerInstallResult?
+
+    /// Whether another try can succeed, once a command is run there when it needs one.
+    public var canTryAgain: Bool { needs.map { $0.command != nil } ?? true }
+}
+
 /// What an older server needs, there, before Ravine can update it.
 public struct ServerNeed: Equatable, Sendable {
     /// What is missing, in whole sentences.
@@ -99,9 +110,9 @@ public struct ServerNeed: Equatable, Sendable {
     public let command: String?
 
     /// Nil for a server that needs nothing.
-    public init?(_ check: ServerCheckResult, version: String, hasServerFiles: Bool) {
+    public init?(_ check: ServerCheckResult, hostName: String, version: String, hasServerFiles: Bool) {
         if check.platform == .mac {
-            missing = "Ravine updates no Mac over ssh. Install Ravine \(version) there."
+            missing = "Update Ravine on \(hostName): this Mac cannot do it over ssh."
             command = nil
         } else if !hasServerFiles {
             missing = "This build of Ravine does not hold the files of a Linux server."
@@ -241,9 +252,16 @@ public struct FleetSshDetails: Equatable, Sendable {
     /// reached.
     public let command: String?
     public let installed: Bool
+    /// Why the command is not `ssh <name>`: a host of the person's own SSH settings has the name. Nil
+    /// while none has.
+    public let nameTaken: String?
 
     /// Said where the command would stand.
     public static let nameRefused = "this computer's name cannot be used with ssh"
+
+    static func nameTaken(_ name: String) -> String {
+        "Your SSH settings have a host named \(name). Rename one of the two to use ssh \(name)."
+    }
 }
 
 /// Every host the app follows: this Mac and each registered remote host, one independent
@@ -301,6 +319,11 @@ public final class FleetStore {
     public private(set) var remoteVersions: [HostID: String] = [:]
     /// Version/update status per remote server.
     public private(set) var serverUpdateState: [HostID: ServerVersionState] = [:]
+    /// The last update of each server that did not succeed, until it has one that did or is found to need none.
+    public private(set) var failedUpdates: [HostID: ServerUpdateFailure] = [:]
+    /// The servers found with an install that was cut, and not reached since: their Ravine may not run
+    /// until an install ends it.
+    public private(set) var cutUpdates: Set<HostID> = []
     /// The last failure to read or write `hosts.json`, until a later one succeeds.
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
@@ -340,9 +363,12 @@ public final class FleetStore {
 
     @ObservationIgnored private var transports: [String: any RemoteHostTransport] = [:]
     @ObservationIgnored let registry: HostRegistry?
-    /// Whether the servers of `hosts.json` were read as the store was made. They are read only then:
-    /// until they are, that they could not be stays said.
+    /// Whether the servers of `hosts.json` were read. Until they are, that they could not be stays said.
     @ObservationIgnored private var registryLoaded = false
+    /// Counts the servers this app added to `hosts.json` or took out of it: a read made meanwhile says
+    /// nothing of them.
+    @ObservationIgnored private var registryChanges: UInt64 = 0
+    @ObservationIgnored private var registryReread: Task<Void, Never>?
     @ObservationIgnored private let transportFactory: TransportFactory
     @ObservationIgnored private let storeFactory: StoreFactory
     @ObservationIgnored private let sshIncludeReaderOp: SshIncludeOp
@@ -383,7 +409,7 @@ public final class FleetStore {
     /// until a change of the server begins the count again.
     @ObservationIgnored private let syncAgainAfter: [Duration]
     /// How many of them were made since the server's last change, and the one that waits.
-    @ObservationIgnored private var syncsAgain: [String: (made: Int, next: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var syncsAgain: [String: (made: Int, waits: Bool, next: Task<Void, Never>)] = [:]
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
     /// The installs of each remote host in a row that were cut while its files were sent, or whose end
@@ -400,6 +426,9 @@ public final class FleetStore {
     @ObservationIgnored private var nextVersionChecks: [String: ContinuousClock.Instant] = [:]
     @ObservationIgnored private let recheckAfter: Duration
     @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
+    /// Looks for a cut install on each server that is offline: once, after `recheckAfter`, and again after
+    /// each look the server did not answer. Kept until the server is reached.
+    @ObservationIgnored private var cutLooks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var addServerGeneration: UInt64 = 0
     /// Counts the changes made to this Mac's SSH include and CLI link, each once it is shown.
     @ObservationIgnored private var localSetupChanges: UInt64 = 0
@@ -715,6 +744,20 @@ public final class FleetStore {
         return HostReachability(store.connectionState, lastSeenNs: lastSeenNs[host] ?? entry(for: host)?.lastSeenNs)
     }
 
+    /// The badge of `host` in the list of servers: how it is reached, or what became of its update where
+    /// that says more.
+    public func badge(of host: HostID) -> String {
+        let reach = reachability(of: host)
+        switch reach {
+        case .live:
+            guard let failed = failedUpdates[host] else { break }
+            return HostReachability.updateFailed(from: failed.from, to: failed.to, needs: failed.needs, why: failed.why).badge()
+        case .offline where cutUpdates.contains(host): return "Update cut"
+        default: break
+        }
+        return reach.badge()
+    }
+
     private static func isVersionUnsupportedError(_ error: RavineError) -> Bool {
         switch error {
         case .failed(.versionUnsupported, _), .unsupportedVersion: true
@@ -747,11 +790,16 @@ public final class FleetStore {
     /// grow` run on that host over SSH, with a terminal for its questions, once the person put the new size
     /// in place of `SIZE_IN_GIB`. Growing is root's alone; the program and the data folder are named, since
     /// a command over SSH has not `~/.local/bin` in its path, and root's own data folder is another one.
-    public func storeGrowCommand(for host: HostID) -> String? {
+    /// `size` is the new size as the person typed it: it goes into the command only when it is a whole
+    /// number of GiB above zero.
+    public func storeGrowCommand(for host: HostID, size: String = "") -> String? {
         guard let entry = entry(for: host) else { return nil }
         let ravine = entry.remoteRavinePath ?? "$HOME/.local/bin/ravine"
         let data = entry.remoteDataDir ?? "$HOME/.local/share/ravine"
-        return "ssh -t \(entry.sshTarget) 'sudo \"\(ravine)\" store grow SIZE_IN_GIB --data \"\(data)\"'"
+        let typed = size.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits = typed.utf8.allSatisfy { (0x30...0x39).contains($0) }
+        let gib = digits ? UInt32(typed).flatMap { $0 > 0 ? String($0) : nil } : nil
+        return "ssh -t \(entry.sshTarget) 'sudo \"\(ravine)\" store grow \(gib ?? "SIZE_IN_GIB") --data \"\(data)\"'"
     }
 
     /// Registers a remote host in `hosts.json` and starts following it, unless the remote hosts
@@ -777,7 +825,9 @@ public final class FleetStore {
             stamped.addedAtNs = nowNs()
         }
         noteRegistryWritten()
-        guard !remoteHostsStopped else { return }
+        registryChanges += 1
+        // `rereadRegistry` can have found it in the file first.
+        guard !remoteHostsStopped, !remoteHosts.contains(where: { $0.name == entry.name }) else { return }
         attach(stamped)
         if started { remoteStores[entry.name]?.start() }
     }
@@ -791,21 +841,75 @@ public final class FleetStore {
             removal = underWay
         } else {
             guard entry(for: .remote(name)) != nil else { throw .unknown(name) }
-            removal = Task {
-                do throws(HostRegistryError) { return .success(try await takeOut(name)) }
-                catch { return .failure(error) }
-            }
-            removals[name] = removal
+            removal = beginRemoval(of: name)
         }
         let outcome = await removal.value
         if removals[name] == removal { removals[name] = nil }
         try outcome.get()
     }
 
-    private func takeOut(_ name: String) async throws(HostRegistryError) {
+    private func beginRemoval(of name: String, isInFile: Bool = true) -> Task<Result<Void, HostRegistryError>, Never> {
+        let removal: Task<Result<Void, HostRegistryError>, Never> = Task {
+            do throws(HostRegistryError) { return .success(try await takeOut(name, isInFile: isInFile)) }
+            catch { return .failure(error) }
+        }
+        removals[name] = removal
+        return removal
+    }
+
+    /// Reads `hosts.json` again, which `ravine` changes too: a server it added is followed from now on, one
+    /// it took out no longer is, and one it gave another address is reached there. A file that cannot be read,
+    /// or not whole, takes no server away.
+    @discardableResult public func rereadRegistry() -> Task<Void, Never> {
+        if let registryReread { return registryReread }
+        let task = Task {
+            defer { registryReread = nil }
+            guard let registry else { return }
+            var changes: UInt64
+            var found: Result<(hosts: [HostEntry], whole: Bool), HostRegistryError>
+            repeat {
+                changes = registryChanges
+                found = await Self.runBlockingIO(on: registryQueue) {
+                    Result { () throws(HostRegistryError) in try registry.read() }
+                }
+            } while changes != registryChanges
+            guard !remoteHostsStopped else { return }
+            switch found {
+            case .failure(let error): registryError = error
+            case .success(let file):
+                registryLoaded = true
+                if case .unreadable = registryError { registryError = nil }
+                await follow(file.hosts, isWhole: file.whole, readAt: changes)
+            }
+        }
+        registryReread = task
+        return task
+    }
+
+    /// Follows the servers `hosts.json` named when `registryChanges` was `readAt`; it stops at a change this app
+    /// makes meanwhile, which the next read has.
+    private func follow(_ hosts: [HostEntry], isWhole: Bool, readAt: UInt64) async {
+        let named = Dictionary(hosts.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        for held in remoteHosts where removals[held.name] == nil {
+            guard registryChanges == readAt else { return }
+            let now = named[held.name]
+            guard now.map({ $0.sshTarget != held.sshTarget || $0.remoteDataDir != held.remoteDataDir }) ?? isWhole else { continue }
+            let removal = beginRemoval(of: held.name, isInFile: false)
+            _ = await removal.value
+            if removals[held.name] == removal { removals[held.name] = nil }
+        }
+        for entry in hosts where removals[entry.name] == nil && !remoteHosts.contains(where: { $0.name == entry.name }) {
+            guard !remoteHostsStopped, registryChanges == readAt else { return }
+            attach(entry)
+            if started { remoteStores[entry.name]?.start() }
+        }
+    }
+
+    /// `isInFile` is false for one that `hosts.json` no longer names, or names at another address.
+    private func takeOut(_ name: String, isInFile: Bool) async throws(HostRegistryError) {
         hostChanges.enter()
         defer { hostChanges.leave() }
-        if let registry {
+        if let registry, isInFile {
             do throws(HostRegistryError) {
                 _ = try await Self.runBlockingIO { () throws(HostRegistryError) in try registry.remove(name: name) }
             } catch .unknown {
@@ -813,7 +917,10 @@ public final class FleetStore {
             }
         }
         guard let index = remoteHosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
-        noteRegistryWritten()
+        if isInFile {
+            noteRegistryWritten()
+            registryChanges += 1
+        }
         let host = HostID.remote(name)
         let inflightSyncs = [syncTasks.removeValue(forKey: name), abandonedSyncs.removeValue(forKey: name)]
         for sync in inflightSyncs { sync?.cancel() }
@@ -830,6 +937,9 @@ public final class FleetStore {
         observedPlatforms[host] = nil
         remoteVersions[host] = nil
         serverUpdateState[host] = nil
+        failedUpdates[host] = nil
+        cutUpdates.remove(host)
+        cutLooks.removeValue(forKey: name)?.cancel()
         if selectedHost == host { selectedHost = .local }
         remoteHosts.remove(at: index)
         lastSeenNs[host] = nil
@@ -901,6 +1011,7 @@ public final class FleetStore {
     private func observe(_ store: RavineStore, as host: HostID) {
         let previousConn = store.connectionObserver
         var wasLive = false
+        var wasRefused = false
         var lastComputers: [ComputerSyncKey]? = nil
 
         store.connectionObserver = { [weak self, weak store] state in
@@ -918,6 +1029,10 @@ public final class FleetStore {
             }
             self.slept[host] = nil
             let updating = if case .remote(let name) = host { self.updateTasks[name] != nil } else { false }
+            if case .disconnected(let error?) = state {
+                wasRefused = Self.isVersionUnsupportedError(error)
+                if !wasRefused, case .remote(let name) = host { self.lookForCutInstall(on: name) }
+            }
             if !updating, case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
                 let asks: Bool
                 switch self.serverUpdateState[host] {
@@ -935,6 +1050,11 @@ public final class FleetStore {
                 self.timesReached[name, default: 0] += 1
                 self.nextVersionChecks.removeValue(forKey: name)
                 self.versionProbeTasks.removeValue(forKey: name)?.cancel()
+                self.cutLooks.removeValue(forKey: name)?.cancel()
+                self.cutUpdates.remove(host)
+                // One that shares a protocol again has another Ravine than the one that was not updated.
+                if wasRefused { self.failedUpdates[host] = nil } else { self.recheckFailedUpdate(of: name) }
+                wasRefused = false
                 switch self.serverUpdateState[host] {
                 case .newer, .unread, .older, .updateFailed, .otherEngine: self.serverUpdateState[host] = .same
                 case .same, .updating, nil: break
@@ -992,11 +1112,18 @@ public final class FleetStore {
         guard made < syncAgainAfter.count else { return }
         let wait = syncAgainAfter[made]
         syncsAgain[hostName]?.next.cancel()
-        syncsAgain[hostName] = (made + 1, Task { [weak self] in
+        syncsAgain[hostName] = (made + 1, true, Task { [weak self] in
             do { try await Task.sleep(for: wait) } catch { return }
-            guard let self, canAct(on: .remote(hostName)) else { return }
+            guard let self else { return }
+            syncsAgain[hostName]?.waits = false
+            guard canAct(on: .remote(hostName)) else { return }
             syncSsh(for: hostName)
         })
+    }
+
+    /// Whether no sync of `hostName` runs, waits for its turn, or is to be asked for again.
+    func sshSyncsAreOver(for hostName: String) -> Bool {
+        syncTasks[hostName] == nil && syncsAgain[hostName]?.waits != true
     }
 
     private func syncSsh(for hostName: String) {
@@ -1438,10 +1565,63 @@ public final class FleetStore {
         updateFollowUps.removeValue(forKey: hostName)?.cancel()
     }
 
+    private func need(of check: ServerCheckResult, _ hostName: String) -> ServerNeed? {
+        ServerNeed(check, hostName: hostName, version: localVersion, hasServerFiles: hasServerFiles)
+    }
+
+    /// Keeps the failed update of a server only while `check` finds it older.
+    private func noteFailedUpdate(of hostName: String, _ check: ServerCheckResult) {
+        let host = HostID.remote(hostName)
+        if !check.cutInstall { cutUpdates.remove(host) }
+        guard failedUpdates[host] != nil else { return }
+        if check.runsOlder {
+            failedUpdates[host]?.from = check.installedVersion
+            failedUpdates[host]?.needs = need(of: check, hostName)
+        } else {
+            failedUpdates[host] = nil
+        }
+    }
+
+    /// Asks a server whose update failed, as it connects, whether something else updated it since. It is
+    /// not updated again unasked.
+    private func recheckFailedUpdate(of hostName: String) {
+        guard failedUpdates[.remote(hostName)] != nil, updateTasks[hostName] == nil, let hostEntry = entry(for: .remote(hostName)) else { return }
+        let checker = serverChecker, version = localVersion
+        Task { @MainActor [weak self] in
+            let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
+            guard let self, self.remoteStores[hostName] != nil, self.updateTasks[hostName] == nil,
+                  let check, check.outcome != .unreachable else { return }
+            self.noteFailedUpdate(of: hostName, check)
+        }
+    }
+
+    /// A server whose install was cut can have no Ravine that runs, so nothing connects to it and nothing else
+    /// says why it is offline.
+    private func lookForCutInstall(on hostName: String) {
+        let host = HostID.remote(hostName)
+        guard started, cutLooks[hostName] == nil, platform(of: host) != .mac, hasServerFiles,
+              hasCustomServerChecker || transports[hostName] is SSHRelayTransport else { return }
+        let checker = serverChecker, version = localVersion, wait = recheckAfter
+        cutLooks[hostName] = Task { @MainActor [weak self] in
+            while true {
+                do { try await Task.sleep(for: wait) } catch { return }
+                // An update under way, or one that is followed up, finds it out itself.
+                guard let self, let hostEntry = self.entry(for: host) else { return }
+                if self.updateTasks[hostName] != nil || self.updateFollowUps[hostName] != nil { continue }
+                let check = await Self.runBlockingIO { try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version) }
+                guard !Task.isCancelled else { return }
+                guard let check, check.outcome != .unreachable else { continue }
+                if check.cutInstall { self.cutUpdates.insert(host) }
+                return
+            }
+        }
+    }
+
     /// Shows a server that is not updated, by what `check` said of it.
     private func showUnupdated(_ hostName: String, _ check: ServerCheckResult) {
         updateEndKnown(hostName)
         checkVersionLater(hostName)
+        noteFailedUpdate(of: hostName, check)
         let host = HostID.remote(hostName)
         if remoteStores[hostName]?.connectionState.isLive == true {
             remoteVersions[host] = check.installedVersion
@@ -1455,7 +1635,7 @@ public final class FleetStore {
             let why: ServerInstallResult? = if case .updateFailed(_, _, _, let said) = serverUpdateState[host] { said } else { nil }
             serverUpdateState[host] = .updateFailed(
                 from: check.installedVersion, to: localVersion,
-                needs: ServerNeed(check, version: localVersion, hasServerFiles: hasServerFiles), why: why)
+                needs: need(of: check, hostName), why: why)
         } else if !check.tellsRunningEngine {
             remoteVersions[host] = nil
             serverUpdateState[host] = .unread
@@ -1644,6 +1824,8 @@ public final class FleetStore {
                 guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
             }
             remoteVersions[host] = targetVersion
+            failedUpdates[host] = nil
+            cutUpdates.remove(host)
             // Until it connects, the engine from before the install can be the one that runs.
             let live = remoteStores[hostName]?.connectionState.isLive == true
             serverUpdateState[host] = live ? .same : .older(remoteVersion: check.installedVersion)
@@ -1653,6 +1835,8 @@ public final class FleetStore {
         } else {
             checkVersionLater(hostName)
             serverUpdateState[host] = .updateFailed(from: check.installedVersion, to: targetVersion, why: result)
+            failedUpdates[host] = ServerUpdateFailure(from: check.installedVersion, to: targetVersion, needs: nil, why: result)
+            cutUpdates.remove(host)
         }
     }
 
@@ -1847,6 +2031,8 @@ public final class FleetStore {
         attemptedAutoUpdateVersions.removeAll()
         for (_, task) in versionProbeTasks { task.cancel() }
         versionProbeTasks.removeAll()
+        for (_, task) in cutLooks { task.cancel() }
+        cutLooks.removeAll()
         nextVersionChecks.removeAll()
         // Side by side: one that waits for a server that does not answer takes no time from the others,
         // each of which was last seen now.
@@ -2022,7 +2208,8 @@ public final class FleetStore {
         }
         return FleetSshDetails(
             alias: ref.host.qualifiedName(bareAlias), user: sshInfo?.user ?? "agent", configText: configText,
-            command: sshCommand(ref.host, name: computerName, info: sshInfo), installed: installed)
+            command: sshCommand(ref.host, name: computerName, info: sshInfo), installed: installed,
+            nameTaken: ref.host == .local && sshInfo?.isSetAside == true ? FleetSshDetails.nameTaken(bareAlias) : nil)
     }
 
     public func select(host: HostID) { if store(for: host) != nil { selectedHost = host } }

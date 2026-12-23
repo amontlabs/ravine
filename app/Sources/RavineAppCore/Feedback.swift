@@ -80,7 +80,29 @@ public enum UserText {
     public static let secretOrComputerBusy =
         "The secret is being attached, detached or deleted, or the computer is busy. Wait until that ends."
     public static let portBusy = "The port is being opened or closed, or its computer is busy. Wait until that ends."
+    /// A sign-in needs the very port its page answers on, so another one is no way out.
+    public static func signInPortBusy(_ port: UInt16?) -> String {
+        "\(port.map { "Port \($0)" } ?? "The port of this sign-in") is in use on your Mac. "
+            + "Close the program that uses it, or paste the address the browser ends on."
+    }
     public static let extensionAlreadyEnabled = "This extension is already enabled on this computer."
+    /// `a`, `a and b`, `a, b and c`.
+    static func listed(_ names: [String]) -> String {
+        names.count < 2 ? names.joined() : names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+    }
+    /// Recipes a Ravine before this one registered. The command says for each how it is registered again.
+    public static func recipesOfEarlierRavine(_ names: [String]) -> String {
+        names.count == 1
+            ? "\(listed(names)) was registered by an earlier Ravine. Its text is kept: "
+                + "run ravine recipe list in Terminal to see how to register it again."
+            : "\(listed(names)) were registered by an earlier Ravine. Their text is kept: "
+                + "run ravine recipe list in Terminal to see how to register them again."
+    }
+    /// The engine no longer has the values of the secrets `names`, as after a move to a new Mac.
+    public static func secretValueLost(_ names: [String]) -> String {
+        "Ravine no longer has the value of \(listed(names)). "
+            + (names.count == 1 ? "Delete it and add it again." : "Delete them and add them again.")
+    }
     /// A secret's value is already on its way with another secret.
     public static let secretValueInUse = "This value is already being sent with another secret. Nothing was changed."
     /// An export the engine does not write: where to, or what is in it.
@@ -153,8 +175,10 @@ public enum UserText {
     public static var all: [String] {
         [
             notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
-            askChanged, askAnsweredOrBusy, askWaitsForAnswer, secretBusy, secretOrComputerBusy, portBusy, extensionAlreadyEnabled,
-            secretValueInUse,
+            askChanged, askAnsweredOrBusy, askWaitsForAnswer, secretBusy, secretOrComputerBusy, portBusy, signInPortBusy(1455), signInPortBusy(nil),
+            extensionAlreadyEnabled,
+            secretValueInUse, secretValueLost(["github"]), secretValueLost(["github", "stripe"]),
+            recipesOfEarlierRavine(["dev"]), recipesOfEarlierRavine(["dev", "api"]),
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
             attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
             exportWritten, exportCopied, exportNotAllowed,

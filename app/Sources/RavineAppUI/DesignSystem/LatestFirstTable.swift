@@ -290,7 +290,7 @@ private struct Table: NSViewRepresentable {
                     return true
                 }
                 return false
-            case .segment, .line:
+            case .segment, .day, .line:
                 return false
             }
         }
@@ -488,10 +488,11 @@ private struct Table: NSViewRepresentable {
                 let entry = shown.entries[row]
                 if let rowView = rowView as? RecorderRowView {
                     let changed = rowView.palette != configuration.palette
-                        || rowView.isSegment != entry.isSegment
+                        || rowView.isSegment != entry.isSegment || rowView.isDay != entry.isDay
                         || rowView.isGap
                     rowView.palette = configuration.palette
                     rowView.isSegment = entry.isSegment
+                    rowView.isDay = entry.isDay
                     rowView.isGap = false
                     if changed { rowView.needsDisplay = true }
                 }
@@ -512,7 +513,7 @@ private struct Table: NSViewRepresentable {
 
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
             guard shown.entries.indices.contains(row) else { return false }
-            return !shown.entries[row].isSegment
+            return shown.entries[row].holdsLine
         }
 
         func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
@@ -529,6 +530,7 @@ private struct Table: NSViewRepresentable {
             if let configuration { view.palette = configuration.palette }
             let isSeg = shown.entries.indices.contains(row) && shown.entries[row].isSegment
             view.isSegment = isSeg
+            view.isDay = shown.entries.indices.contains(row) && shown.entries[row].isDay
             view.isGap = false
             view.isHovered = !isSeg && (tableView as? RecorderTableView)?.hoveredRow == row
             return view

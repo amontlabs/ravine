@@ -283,6 +283,15 @@ final class FakeEngine: @unchecked Sendable {
     private var nextGateId: UInt64 = 1
     /// The next read of each key fails with its error, once, after any gate.
     var failNextRead: [String: RavineError] = [:]
+    /// The secrets whose value the engine no longer has.
+    var secretsWithoutValue: Set<UInt64> = []
+    /// What `network_list_hosts` says beside the hosts allowed and read: those seen and denied, and how many
+    /// more of each the record holds.
+    var hostsSeen: [String] = []
+    var hostsDenied: [String] = []
+    var hostsLeftOut: (seen: Int, denied: Int) = (0, 0)
+    /// The ports of the Mac another program holds: a sign-in that needs one is refused.
+    var portsInUse: Set<UInt16> = []
     /// The next `follow` of any client fails with this error, once, leaving the client open.
     var failNextFollow: RavineError?
     /// The next close of a client waits, before the client is closed, until `releaseClose()`.
@@ -1602,6 +1611,9 @@ final class FakeEngine: @unchecked Sendable {
 
     func resolveLink(_ l: UInt64, _ outcome: LinkOutcome) throws(RavineError) -> RavineAcceptedResult {
         guard let i = state.links.firstIndex(where: { $0.id == l }) else { throw .failed(.unknownLink, message: "") }
+        if outcome == .approved, let port = state.links[i].callbackPort, portsInUse.contains(port) {
+            throw .failed(.portBusy, message: "")
+        }
         let c = state.links[i].computer
         state.links.remove(at: i)
         input([(.linkResolved, ["link": l, "outcome": outcome.rawValue, "computer": c])])
@@ -1894,7 +1906,8 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists {
         try engine.read(self, key: "hosts:\(computer)") { e throws(RavineError) in
             guard let i = e.index(computer) else { throw .failed(.unknownComputer, message: "") }
-            return Wire.decode(HostLists.self, ["allowed": e.state.computers[i].hosts, "read": e.state.computers[i].readHosts, "seen": [String](), "denied": [String]()] as [String: Any])
+            return Wire.decode(HostLists.self, ["allowed": e.state.computers[i].hosts, "read": e.state.computers[i].readHosts, "seen": e.hostsSeen, "denied": e.hostsDenied,
+                "seen_left_out": e.hostsLeftOut.seen, "denied_left_out": e.hostsLeftOut.denied] as [String: Any])
         }
     }
 
@@ -1902,7 +1915,17 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
         defer { value.wipe() }
         return try engine.mutate(self) { e throws(RavineError) in try e.addSecret(name, allowedHosts, value) }
     }
-    func secretsList() throws(RavineError) -> [SecretSummary] { try notHere() }
+    func secretsList() throws(RavineError) -> [SecretSummary] {
+        try engine.read(self, key: "secrets") { e in
+            e.state.secrets.map { s in
+                Wire.decode(SecretSummary.self, [
+                    "id": s.id, "name": s.name, "allowed_hosts": s.hosts,
+                    "attached_computers": e.state.attachments.filter { $0.secret == s.id }.map(\.computer),
+                    "value_missing": e.secretsWithoutValue.contains(s.id),
+                ] as [String: Any])
+            }
+        }
+    }
     func secretsAttach(secret: UInt64, computer: UInt64, envVar: String) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.attach(secret, computer, envVar) }
     }

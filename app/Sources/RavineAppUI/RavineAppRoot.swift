@@ -133,6 +133,12 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         ) { [fleet] _ in
             MainActor.assumeIsolated { fleet.macWillSleep() }
         }
+        // `ravine server add` in a terminal changes the servers while the app is behind.
+        _ = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [fleet] _ in
+            MainActor.assumeIsolated { _ = fleet.rereadRegistry() }
+        }
         fleet.start()
     }
 

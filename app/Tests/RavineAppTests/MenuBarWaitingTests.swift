@@ -52,6 +52,45 @@ import Testing
         await h.cleanUp()
     }
 
+    /// The sidebar counts what the menu bar counts: a sign-in link waits as a held request does.
+    @Test func theSidebarCountsLinksAsTheMenuBarDoes() async throws {
+        let h = try FleetHarness()
+        let remote = h.remote()
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.settle(devbox, remote, "devbox live")
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
+        let id = try #require(remote.currentState.computers.first?.id)
+        _ = try #require(remote.requestLink(id))
+        try await h.settle(devbox, remote, "the link of devbox")
+        let sidebar = HostedView(FleetHostSidebar(fleet: h.fleet, shell: ShellState()), width: 260, height: 500)
+        #expect(await sidebar.settle { sidebar.reads("1 waiting") })
+        sidebar.close()
+        await h.cleanUp()
+    }
+
+    /// Ravine opens a link on the machine of the engine, which for a server is not this Mac.
+    @Test func aLinkOfAServerIsNotOfferedToOpenHere() async throws {
+        let h = try FleetHarness()
+        h.fleet.start()
+        for (host, engine, opens) in [(HostID.local, h.localEngine, true), (devbox, h.remote(), false)] {
+            try await h.settle(host, engine, "\(host) live")
+            try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: host, engine)
+            let id = try #require(engine.currentState.computers.first?.id)
+            _ = try #require(engine.requestLink(id))
+            try await h.settle(host, engine, "the link of \(host)")
+            let strip = HostedView(
+                ShellWaitingAsksStrip(store: try #require(h.fleet.store(for: host)), narrow: false, maxHeight: 400)
+                    .environment(\.fleetHost, FleetHostContext(host: host)),
+                width: 900, height: 400)
+            #expect(await strip.settle { strip.middle(ofButton: "Deny") != nil })
+            #expect((strip.middle(ofButton: "Open in browser") != nil) == opens)
+            #expect(strip.reads("Ravine cannot open a link from devbox on this Mac yet.") == !opens)
+            strip.close()
+        }
+        await h.cleanUp()
+    }
+
     /// The panel lists what the number counts: with this Mac's engine gone, no link or request of
     /// it, though the last state the app read still holds both.
     @Test func nothingOfAnEngineThatIsGoneIsListedAsWaiting() async throws {

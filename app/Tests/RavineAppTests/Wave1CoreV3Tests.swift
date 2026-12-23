@@ -305,6 +305,28 @@ import Testing
         #expect(feed.verifyFailure?.seq == 9 && feed.verifyFailure?.checkedLines == 16)
     }
 
+    /// A check that could not run says nothing against the record, and takes nothing back from one that failed.
+    @MainActor
+    @Test func aCheckThatCouldNotRunIsNoFailure() async throws {
+        let feed = ComputerFeed(id: 1)
+        let unreachable = RavineError.failed(.engineUnreachable, message: "")
+        feed.settleVerify(.failure(unreachable))
+        #expect(feed.verifyFailure?.couldNotCheck == true)
+        let verdict = Wire.decode(RecordVerify.self, ["ok": false, "checked_lines": 16, "first_bad_seq": 9] as [String: Any])
+        feed.settleVerify(.success(verdict))
+        #expect(feed.verifyFailure?.couldNotCheck == false)
+        feed.settleVerify(.failure(unreachable))
+        #expect(feed.verifyFailure == VerifyPin(seq: 9, message: "Failed at seq 9", checkedLines: 16))
+
+        try await withHarness { h in
+            let c = try await h.setUpComputer()
+            h.engine.locked { h.engine.failNextRead["verify:\(c)"] = .decodingFailed("cut short") }
+            #expect(await h.store.verifyRecord(computer: c))
+            #expect(h.store.feed(c).verifyFailure?.couldNotCheck == true)
+            #expect(h.store.fleetSummary.computers.first?.hasVerifyFailure == false)
+        }
+    }
+
     @MainActor
     @Test func anUnreadableOnlyRecordAgesFromItsFirstRead() {
         let feed = ComputerFeed(id: 1)

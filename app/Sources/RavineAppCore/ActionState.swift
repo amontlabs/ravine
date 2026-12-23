@@ -187,6 +187,7 @@ extension UserAction.Kind {
         case (.deleteSecret, .operationUnderWay): UserText.secretBusy
         case (.openPort, .operationUnderWay), (.closePort, .operationUnderWay): UserText.portBusy
         case (.enableExtension, .extensionEnabled): UserText.extensionAlreadyEnabled
+        case (.approveLink, .portBusy): UserText.signInPortBusy(nil)
         default: nil
         }
     }

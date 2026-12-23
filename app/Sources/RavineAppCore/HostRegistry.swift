@@ -242,7 +242,7 @@ public struct HostRegistry: Sendable {
     }
 
     /// The servers of the file, by name, and whether they are all it names.
-    private func read() throws(HostRegistryError) -> (hosts: [HostEntry], whole: Bool) {
+    func read() throws(HostRegistryError) -> (hosts: [HostEntry], whole: Bool) {
         let data: Data
         do {
             data = try Data(contentsOf: fileURL)

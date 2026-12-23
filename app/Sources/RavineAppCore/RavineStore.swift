@@ -52,6 +52,8 @@ enum ReadKey: Hashable, Sendable {
     case diff(DiffKey)
     /// Every extension the engine holds.
     case extensions
+    /// Every secret, with whether the engine still has its value.
+    case secrets
     case extensionInspect(ExtensionInspectKey)
     /// The panels of every extension that show on the Traffic screen.
     case trafficPanels
@@ -61,7 +63,7 @@ enum ReadKey: Hashable, Sendable {
     /// computer's reads. Nil for a read of the engine as a whole.
     var computer: UInt64? {
         switch self {
-        case .engineStatus, .engineRecord, .extensions, .trafficPanels: nil
+        case .engineStatus, .engineRecord, .extensions, .secrets, .trafficPanels: nil
         case .extensionInspect(let key): key.computer
         case .panel(let key): key.computer
         case .checkpoints(let c), .records(let c), .recordHead(let c), .recordVerify(let c), .opinions(let c), .hosts(let c), .sshInfo(let c): c
@@ -77,7 +79,7 @@ enum ReadKey: Hashable, Sendable {
         switch self {
         case .engineRecord, .records: true
         case .engineStatus, .checkpoints, .recordHead, .recordVerify, .opinions, .hosts, .sshInfo, .receipts, .receipt, .diff,
-             .extensions, .extensionInspect, .trafficPanels, .panel: false
+             .extensions, .secrets, .extensionInspect, .trafficPanels, .panel: false
         }
     }
 
@@ -88,7 +90,7 @@ enum ReadKey: Hashable, Sendable {
         case .recordHead: "recordHead"; case .recordVerify: "recordVerify"
         case .opinions: "opinions"; case .hosts: "hosts"; case .sshInfo: "sshInfo"
         case .receipts: "receipts"; case .receipt: "receipt"; case .diff: "diff"
-        case .extensions: "extensions"; case .extensionInspect: "extensionInspect"
+        case .extensions: "extensions"; case .secrets: "secrets"; case .extensionInspect: "extensionInspect"
         case .trafficPanels: "trafficPanels"; case .panel: "panel"
         }
     }
@@ -188,6 +190,9 @@ public final class RavineStore {
     /// Every extension the engine holds, shipped, imported and missing: what the preset pickers
     /// and the Extensions panel show. Where each is installed now is the state shown's.
     public private(set) var extensionList: LoadState<ExtensionList> = .idle
+    /// Every secret as the engine lists it: the state shown does not say which have lost their value. Read
+    /// when a view shows the secrets, and when the engine shows no text because of them.
+    public private(set) var secretList: LoadState<[SecretSummary]> = .idle
     /// Each extension's manifest, grants and files, with what installing it on a computer would
     /// change there when one is named.
     public private(set) var extensionInspects: [ExtensionInspectKey: LoadState<ExtensionInspect>] = [:]
@@ -826,6 +831,7 @@ public final class RavineStore {
         fleetRecorderStatus = nil
         checkpointsByComputer = [:]; recordsByComputer = [:]; recordVersionByComputer = [:]
         engineRecord = .idle; engineStatus = .idle; extensionList = .idle; trafficPanels = .idle
+        secretList = .idle
         recordVerifyByComputer = [:]; recordHeadByComputer = [:]; opinionsByComputer = [:]
         hostsByComputer = [:]; sshInfoByComputer = [:]; receiptsByQuery = [:]
         receiptDetailCache.removeAll(); diffCache.removeAll()
@@ -850,7 +856,7 @@ public final class RavineStore {
         func idle<K: Hashable, V>(_ c: inout LRUCache<K, LoadState<V>>) {
             if c.keys.contains(where: { c.peek($0)?.isLoading == true }) { c.modifyAll { _ = $0.abandon() } }
         }
-        idle(&engineStatus); idle(&engineRecord); idle(&extensionList); idle(&trafficPanels)
+        idle(&engineStatus); idle(&engineRecord); idle(&extensionList); idle(&trafficPanels); idle(&secretList)
         idle(&checkpointsByComputer); idle(&recordsByComputer); idle(&recordVerifyByComputer); idle(&recordHeadByComputer)
         idle(&opinionsByComputer); idle(&hostsByComputer); idle(&sshInfoByComputer)
         idle(&receiptsByQuery); idle(&extensionInspects); idle(&panelViews)
@@ -1254,6 +1260,20 @@ public final class RavineStore {
         for e in ended { sequenceStepEnded(e) }
     }
 
+    /// What the person reads of `ended`: nil for `done`. A sign-in refused for its port names the port, while
+    /// the state shown holds the link.
+    public func text(of ended: ActionEnded) -> String? {
+        let code: RavineErrorCode? = switch ended.end {
+        case .refused(let error): error.code
+        case .failed(let code): code
+        case .done, .unknown: nil
+        }
+        if ended.kind == .approveLink, code == .portBusy, case .link(let id) = ended.key {
+            return UserText.signInPortBusy(projection?.links.first { $0.id == id }?.callbackPort)
+        }
+        return ended.text
+    }
+
     /// What the person is told of an end that came from `phase`: a secret's placeholder once
     /// the state shown holds what the action made, or why it was not done. Returns true for an
     /// unknown end the person was not told of yet, which the caller says: one whose outcome
@@ -1272,9 +1292,9 @@ public final class RavineStore {
             }
         case .refused(let error):
             let notSent = error.code == .handleClosed || error.code == .historyChanged
-            toasts.push(notSent ? .warning : .error, host.placed(ended.text ?? error.userMessage))
+            toasts.push(notSent ? .warning : .error, host.placed(text(of: ended) ?? error.userMessage))
         case .failed(let code):
-            let fallback = host.placed(ended.kind.words(ofFailure: code) ?? UserText.operationFailed(code))
+            let fallback = host.placed(text(of: ended) ?? UserText.operationFailed(code))
             if let began = setupBegan, code == .driverFailed, let dir = dataDirectory, !dir.isEmpty {
                 // The engine says there why it has no Linux image, before the setup fails for it. What
                 // an earlier setup left there says nothing of this one.
@@ -1425,7 +1445,7 @@ public final class RavineStore {
                 id: id, name: row.name, state: row.state, networkMode: row.networkMode,
                 sshAlias: sshInfoByComputer[id]?.value?.sshAlias, waitingLinkCount: waiting[id, default: 0],
                 recentRefusedCount: feed?.aperture.refusedCount ?? 0, hasRecentGap: feed?.aperture.hasRecentGap ?? false,
-                hasVerifyFailure: feed?.verifyFailure != nil, pauseCause: row.pauseCause)
+                hasVerifyFailure: feed?.recordFailedVerify == true, pauseCause: row.pauseCause)
         }
         let lag = fleetRecorderStatus.map { $0.eventSeq - min($0.eventSeq, $0.recorderAckedSeq) }
         let next = FleetSummary(computers: computers, totalWaitingLinks: projection.links.count,
@@ -1436,9 +1456,9 @@ public final class RavineStore {
 
     private func recordVerifySettled(_ result: Result<RecordVerify, RavineError>, computer: UInt64) {
         let feed = feed(computer)
-        let hadFailure = feed.verifyFailure != nil
+        let hadFailure = feed.recordFailedVerify
         feed.settleVerify(result)
-        if hadFailure != (feed.verifyFailure != nil) { updateFleetSummary() }
+        if hadFailure != feed.recordFailedVerify { updateFleetSummary() }
     }
 
     /// Reads the engine's own record as `loadRecords` reads a computer's.
@@ -1507,6 +1527,22 @@ public final class RavineStore {
             wait = min(wait * 2, readAgain.most)
         }
     }
+    @discardableResult public func loadSecrets() async -> Bool { await read(.secrets) }
+
+    /// The secrets of the state shown whose value the engine no longer has, as on a new Mac.
+    public var secretsWithoutValue: [SecretRow] {
+        let missing = Set((secretList.value ?? []).filter { $0.valueMissing == true }.map(\.id))
+        return missing.isEmpty ? [] : (projection?.secrets ?? []).filter { missing.contains($0.id) }
+    }
+
+    /// Why a read failed, for the person. The engine shows no text while it lacks the value of a secret, so
+    /// each such secret is named with the way out.
+    public func readText(_ error: RavineError) -> String {
+        let lost = secretsWithoutValue
+        guard error.code == .notAllowed, !lost.isEmpty else { return error.readMessage }
+        return UserText.secretValueLost(lost.map(\.name))
+    }
+
     @discardableResult public func loadExtensions() async -> Bool { await read(.extensions) }
     @discardableResult public func loadExtensionInspect(id: String, computer: UInt64?) async -> Bool {
         await read(.extensionInspect(ExtensionInspectKey(id: id, computer: computer)))
@@ -1737,6 +1773,7 @@ public final class RavineStore {
             }
         case .diff(let d): return step(diffSlot(d)) { c throws(RavineError) in try c.checkpointsDiff(computer: d.computer, from: d.from, to: d.to) }
         case .extensions: return step(slot(\.extensionList)) { c throws(RavineError) in try c.extensionsList() }
+        case .secrets: return step(slot(\.secretList)) { c throws(RavineError) in try c.secretsList() }
         case .extensionInspect(let k): return step(slot(\.extensionInspects, k)) { c throws(RavineError) in try c.extensionsInspect(id: k.id, computer: k.computer) }
         case .trafficPanels: return step(slot(\.trafficPanels)) { c throws(RavineError) in try c.panelsList(where: .traffic) }
         case .panel(let k): return step(slot(\.panelViews, k)) { c throws(RavineError) in try c.panelsShow(computer: k.computer, extension: k.extension, panel: k.panel) }
@@ -1915,6 +1952,8 @@ public final class RavineStore {
         traceReadAnswer(key, n, c, taken: "kept")
         slot.put(state)
         kept(state)
+        // `not_allowed` is also what the engine answers while it lacks the value of a secret: the list says so.
+        if case .failure(let e) = result, e.code == .notAllowed, key != .secrets { refresh(.secrets) }
         resume([n], kept: true)
         if case .startNext(let m, let full) = settled { route(key, .run(m, full: full, on: c)) }
         return true
@@ -1944,7 +1983,7 @@ public final class RavineStore {
         func noteAll<K, V>(_ prefix: String, _ d: [K: LoadState<V>]) { for (k, s) in d { note("\(prefix):\(k)", s) } }
         func noteCache<K, V>(_ prefix: String, _ c: LRUCache<K, LoadState<V>>) { for k in c.keys { note("\(prefix):\(k)", c.peek(k)) } }
         note("engineStatus", engineStatus); note("engineRecord", engineRecord)
-        note("extensions", extensionList); note("trafficPanels", trafficPanels)
+        note("extensions", extensionList); note("trafficPanels", trafficPanels); note("secrets", secretList)
         noteAll("checkpoints", checkpointsByComputer); noteAll("records", recordsByComputer)
         noteAll("verify", recordVerifyByComputer); noteAll("head", recordHeadByComputer)
         noteAll("opinions", opinionsByComputer); noteAll("hosts", hostsByComputer); noteAll("ssh", sshInfoByComputer)
@@ -2106,7 +2145,10 @@ public final class RavineStore {
             case .portGranted(let range), .portRevoked(let range):
                 if projection?.computer(range.computer) != nil { add(.records(range.computer)) }
             // The record of a computer that is gone is not read: the engine's own holds this too.
-            case .secretAdded, .secretDeleted, .computerDropped: add(.engineRecord)
+            case .secretAdded, .secretDeleted:
+                add(.engineRecord)
+                if secretList.answer != nil || secretList.isLoading { add(.secrets) }
+            case .computerDropped: add(.engineRecord)
             case .operationFinished(_, _, let c):
                 if let c, projection?.computer(c) != nil { add(.records(c)) }
                 // A computer made or dropped, by now with its SSH entry written or gone. A server's engine
@@ -2373,6 +2415,7 @@ extension UserAction.Kind {
             "This computer holds 256 checkpoints, the most Ravine keeps of one. Fork a checkpoint to go on in a new computer."
         case (.restoreCheckpoint, .tableFull):
             "Ravine keeps at most 256 checkpoints and 128 restores of a computer, and this one is at that limit. Fork the checkpoint to go back to it in a new computer."
+        case (.approveLink, .portBusy): UserText.signInPortBusy(nil)
         default: nil
         }
     }

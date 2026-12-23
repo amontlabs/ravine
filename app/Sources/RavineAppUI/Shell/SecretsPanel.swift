@@ -75,6 +75,9 @@ struct SecretsDockContent: View {
             secretHandle.onSubmit = { addSecret() }
             shell.registerInlineDockEscape(for: host) { handleInlineEscape() }
         }
+        .task(id: store.connectionState.isLive) {
+            if store.connectionState.isLive { await store.loadSecrets() }
+        }
         .onDisappear {
             shell.clearInlineDockEscape(for: host)
             mine = nil
@@ -750,6 +753,13 @@ struct SecretRowView: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Sent only to \(secret.hosts.joined(separator: ", "))")
+
+            if store.secretsWithoutValue.contains(secret) {
+                Text(verbatim: UserText.secretValueLost([secret.name]))
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.amberText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if !attachments.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {

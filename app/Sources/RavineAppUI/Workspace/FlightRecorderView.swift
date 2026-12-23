@@ -1058,7 +1058,7 @@ struct FlightRecorderView: View {
         case .line(_, _, let foldKey?, _):
             let target = model.newestLineID(inFoldKey: foldKey) ?? selection
             toggleFold(key: foldKey, targetLine: target)
-        case .segment, .line:
+        case .segment, .day, .line:
             break
         }
     }
@@ -1113,7 +1113,7 @@ struct FlightRecorderView: View {
             }
         case .newest:
             pendingNavigation = nil
-            if let first = model.entries.first(where: { !$0.isSegment })?.primaryLineID {
+            if let first = model.entries.first(where: \.holdsLine)?.primaryLineID {
                 selection = first
                 reveal = request.id
             }
@@ -1480,15 +1480,26 @@ struct RecorderModel: Sendable {
         case segment(id: String, computerName: String, spanDetail: String)
         case folded(FoldedRun)
         case line(DisplayRow, bracket: FoldBracket?, foldKey: String?, foldCount: Int?)
+        /// The date of the lines under it, where the one above is of another day: `ns` is the time of the
+        /// line right under it.
+        case day(id: String, ns: Int64)
+
+        /// False for a header, which no selection lands on.
+        var holdsLine: Bool { primaryLineID != nil }
 
         var isSegment: Bool {
             if case .segment = self { return true }
             return false
         }
 
+        var isDay: Bool {
+            if case .day = self { return true }
+            return false
+        }
+
         var primaryLineID: RecordLineID? {
             switch self {
-            case .segment: nil
+            case .segment, .day: nil
             case .folded(let run): run.id
             case .line(let row, _, _, _): row.id
             }
@@ -1496,7 +1507,7 @@ struct RecorderModel: Sendable {
 
         func matches(_ id: RecordLineID) -> Bool {
             switch self {
-            case .segment: false
+            case .segment, .day: false
             case .folded(let run): run.contains(id)
             case .line(let row, _, _, _): row.id == id
             }
@@ -1575,7 +1586,7 @@ struct RecorderModel: Sendable {
         // A step of none stays on the line selected, and else goes to the newest.
         let direction = step == 0 ? 1 : step.signum()
         var at = (selected ?? (direction > 0 ? -1 : entries.count)) + (selected == nil && step == 0 ? 1 : step)
-        while entries.indices.contains(at), entries[at].isSegment { at += direction }
+        while entries.indices.contains(at), !entries[at].holdsLine { at += direction }
         return entries.indices.contains(at) ? entries[at].primaryLineID : nil
     }
 
@@ -1595,7 +1606,7 @@ struct RecorderModel: Sendable {
     func selectionSpan(for id: RecordLineID, fallbackComputer: UInt64) -> SelectedRecordTimeSpan? {
         guard let entry = entry(for: id) else { return nil }
         switch entry {
-        case .segment:
+        case .segment, .day:
             return nil
         case .folded(let run):
             let cid: UInt64 = if case .computer(let c) = run.newest.id.scope { c } else { fallbackComputer }
@@ -1649,6 +1660,8 @@ struct RecorderModel: Sendable {
             switch (lhs, rhs) {
             case (.segment(let idA, let nameA, let detA), .segment(let idB, let nameB, let detB)):
                 idA == idB && nameA == nameB && detA == detB
+            case (.day(let idA, _), .day(let idB, _)):
+                idA == idB
             case (.folded(let a), .folded(let b)):
                 a.foldKey == b.foldKey && a.count == b.count && a.oldest.id == b.oldest.id && a.newest.id == b.newest.id
             case (.line(let a, let brA, let fkA, let fcA), .line(let b, let brB, let fkB, let fcB)):
@@ -1708,6 +1721,13 @@ struct RecorderModel: Sendable {
             case folded(range: Range<Int>, key: String)
         }
 
+        // The day of the line above, going down the list.
+        var day = WorkbenchDay()
+        func openDay(_ row: DisplayRow) {
+            guard !day.takes(row.line.timeNs) else { return }
+            entries.append(.day(id: "day:\(scopePrefix(row.id.scope)):\(row.id.seq)", ns: row.line.timeNs))
+        }
+
         for slice in slices.reversed() {
             if showSegmentHeaders {
                 let meta = segmentByScope[slice.scope]
@@ -1719,14 +1739,16 @@ struct RecorderModel: Sendable {
             var i = slice.range.lowerBound
             let end = slice.range.upperBound
             var key = foldEnabled ? WorkbenchFormat.foldKey(for: rows[i].line) : nil
+            var runDay = WorkbenchDay()
             while i < end {
                 if i & 255 == 0, Task.isCancelled { return nil }
                 // The run of lines that share the key of line `i`, and the key of the line after it.
                 var j = i + 1
                 var nextKey: String?
+                _ = runDay.takes(rows[i].line.timeNs)
                 while foldEnabled, j < end {
                     nextKey = WorkbenchFormat.foldKey(for: rows[j].line)
-                    guard key != nil, nextKey == key else { break }
+                    guard key != nil, nextKey == key, runDay.takes(rows[j].line.timeNs) else { break }
                     j += 1
                 }
                 if j - i >= 3 {
@@ -1741,8 +1763,10 @@ struct RecorderModel: Sendable {
             for item in items.reversed() {
                 switch item {
                 case .single(let idx):
+                    openDay(rows[idx])
                     entries.append(.line(rows[idx], bracket: nil, foldKey: nil, foldCount: nil))
                 case .folded(let range, let runKey):
+                    openDay(rows[range.upperBound - 1])
                     if unfoldedKeys.contains(runKey) {
                         for x in stride(from: range.upperBound - 1, through: range.lowerBound, by: -1) {
                             let bracket: FoldBracket =
@@ -1833,7 +1857,7 @@ struct RecorderModel: Sendable {
         entryIndexByID.reserveCapacity(rows.count)
         for (idx, entry) in entries.enumerated() {
             switch entry {
-            case .segment:
+            case .segment, .day:
                 break
             case .line(let row, _, _, _):
                 entryIndexByID[row.id] = idx
@@ -1860,7 +1884,8 @@ struct RecorderModel: Sendable {
 
 /// The band under the sub-bar when reading the record again failed and the lines kept are from the last read that worked: it says so, gives the error in full, and offers to read again while the engine is connected.
 struct RecordStaleBand: View {
-    let error: RavineError
+    /// Why the read failed, in words.
+    let reason: String
     /// A read is under way, so Try again waits for it.
     let isReading: Bool
     let canRetry: Bool
@@ -1880,7 +1905,7 @@ struct RecordStaleBand: View {
                     .font(.ravine(.small, weight: .medium))
                     .foregroundStyle(palette.ink)
                     .layoutPriority(1)
-                Text(error.readMessage)
+                Text(reason)
                     .font(.ravine(.small))
                     .foregroundStyle(palette.ink2)
                     .lineLimit(3)
@@ -1924,7 +1949,7 @@ private struct RecordInspector: View {
 
     private var hasSelection: Bool {
         switch entry {
-        case nil, .segment: false
+        case nil, .segment, .day: false
         case .folded, .line: true
         }
     }
@@ -1957,7 +1982,7 @@ private struct RecordInspector: View {
             headerTitle
         } content: {
             switch entry {
-            case nil, .segment:
+            case nil, .segment, .day:
                 EmptyView()
             case .folded(let run):
                 foldedBody(run)
@@ -1980,7 +2005,7 @@ private struct RecordInspector: View {
     @ViewBuilder
     private var headerTitle: some View {
         switch entry {
-        case nil, .segment:
+        case nil, .segment, .day:
             Text("Inspector")
                 .font(.ravine(.body, weight: .semibold))
                 .foregroundStyle(palette.ink)
@@ -2551,6 +2576,11 @@ final class RecorderRowView: NSTableRowView {
         didSet { if isSegment != oldValue { needsDisplay = true } }
     }
 
+    /// Holds a date and no line, so the pointer over it changes nothing.
+    var isDay = false {
+        didSet { if isDay != oldValue { needsDisplay = true } }
+    }
+
     var isGap = false {
         didSet { if isGap != oldValue { needsDisplay = true } }
     }
@@ -2594,7 +2624,7 @@ final class RecorderRowView: NSTableRowView {
             bounds.fill(using: .sourceOver)
             return
         }
-        if isHovered, !isSelected {
+        if isHovered, !isSelected, !isDay {
             palette.nsE2.setFill()
             bounds.fill(using: .sourceOver)
         }
@@ -2657,6 +2687,7 @@ final class FlightRecorderRowView: NSView {
     private var entry: RecorderModel.DisplayEntry?
     private var cached: CachedLines?
     private var cachedSegment: CachedSegment?
+    private var cachedDay: CTLine?
     private var palette = Palette(scheme: .dark)
     private var phase: CGFloat = 0
     private var failedFrom: UInt64?
@@ -2707,11 +2738,12 @@ final class FlightRecorderRowView: NSView {
             self.entry = entry
             cached = nil
             cachedSegment = nil
+            cachedDay = nil
         }
         let phaseChanged: Bool = {
             guard self.phase != phase else { return false }
             switch entry {
-            case .segment:
+            case .segment, .day:
                 return false
             case .folded(let run):
                 return run.newest.kind == .report || run.newest.kind == .gap
@@ -2734,7 +2766,7 @@ final class FlightRecorderRowView: NSView {
 
     private func updateToolTip(for entry: RecorderModel.DisplayEntry) {
         switch entry {
-        case .segment:
+        case .segment, .day:
             toolTip = nil
         case .folded(let run):
             let item = run.newest
@@ -2751,6 +2783,8 @@ final class FlightRecorderRowView: NSView {
         switch entry {
         case .segment(_, let name, let detail):
             return "\(name) \(detail)"
+        case .day(_, let ns):
+            return WorkbenchFormat.day(ns: ns)
         case .folded(let run):
             let item = run.newest
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
@@ -2772,6 +2806,10 @@ final class FlightRecorderRowView: NSView {
             drawSegment(computerName: computerName, spanDetail: spanDetail, context: context)
             return
         }
+        if case .day(_, let ns) = entry {
+            drawDay(ns: ns, context: context)
+            return
+        }
 
         let item: RecorderModel.DisplayRow
         let bracket: RecorderModel.FoldBracket?
@@ -2780,7 +2818,7 @@ final class FlightRecorderRowView: NSView {
         let isVerifyBreak: Bool
 
         switch entry {
-        case .segment:
+        case .segment, .day:
             return
         case .folded(let run):
             item = run.newest
@@ -2904,6 +2942,19 @@ final class FlightRecorderRowView: NSView {
             seg.detail,
             in: CGRect(x: detailX, y: 0, width: max(0, bounds.maxX - 14 - detailX), height: bounds.height),
             color: palette.nsInk2, context: context)
+    }
+
+    /// The date in the time column, then a hairline across the row.
+    private func drawDay(ns: Int64, context: CGContext) {
+        let date = cachedDay ?? Self.plainLine(WorkbenchFormat.day(ns: ns), font: Self.segmentDetailFont)
+        cachedDay = date
+        let width = ceil(Self.width(date))
+        Self.draw(date, in: CGRect(x: 99, y: 0, width: width, height: bounds.height), color: palette.nsInk3, context: context)
+        context.setFillColor(palette.cgColor(.line))
+        let y = floor(bounds.midY)
+        context.fill(CGRect(x: 12, y: y, width: 99 - 8 - 12, height: 1))
+        let after = 99 + width + 8
+        context.fill(CGRect(x: after, y: y, width: max(0, bounds.maxX - 14 - after), height: 1))
     }
 
     private func drawFoldBracket(_ bracket: RecorderModel.FoldBracket, context: CGContext) {

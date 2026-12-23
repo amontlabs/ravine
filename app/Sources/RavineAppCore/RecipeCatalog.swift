@@ -95,6 +95,8 @@ public struct RecipeCatalog: Sendable {
 
     static let recipeFile = "recipe.toml"
     static let lockFile = "lock.json"
+    /// The form of `lock.json` this Ravine reads.
+    static let lockVersion = 2
     /// The largest of either file read: a recipe is at most 64 KiB, and its lock a little more.
     static let fileMax = 512 * 1024
 
@@ -108,6 +110,19 @@ public struct RecipeCatalog: Sendable {
     public func recipes() -> [RecipeEntry] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: definitionsDirectory)) ?? []
         return names.filter(Self.validName).sorted().compactMap(entry(named:))
+    }
+
+    /// The names of the recipes an earlier Ravine registered, whose lock this one does not read
+    /// (`olderForm` in `engine/src/recipes/nix.zig`): no computer is made from one until it is registered again.
+    public func recipesOfEarlierRavine() -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: definitionsDirectory)) ?? []
+        return names.filter(Self.validName).sorted().filter { name in
+            let folder = (definitionsDirectory as NSString).appendingPathComponent(name)
+            guard let lock = Self.read((folder as NSString).appendingPathComponent(Self.lockFile)),
+                  let form = try? JSONDecoder().decode(LockForm.self, from: lock)
+            else { return false }
+            return form.lock_version >= 1 && form.lock_version < Self.lockVersion
+        }
     }
 
     /// The recipe registered under `name`, or nil when there is none that reads.
@@ -140,6 +155,11 @@ public struct RecipeCatalog: Sendable {
         return FileManager.default.contents(atPath: path)
     }
 
+    /// What a `lock.json` of any form says first.
+    private struct LockForm: Decodable {
+        let lock_version: Int
+    }
+
     /// What v2 `lock.json` holds that the dialog shows.
     private struct Lock: Decodable {
         struct Commit: Decodable {
@@ -168,7 +188,7 @@ public struct RecipeCatalog: Sendable {
     /// The entry the two files give, or nil when either does not read or is not lock_version 2.
     static func entry(name: String, recipe: String, lock: Data) -> RecipeEntry? {
         guard let held = try? JSONDecoder().decode(Lock.self, from: lock),
-              held.lock_version == 2,
+              held.lock_version == lockVersion,
               let primary = held.nixpkgs.first,
               let hosts = RecipeText.strings(in: recipe, section: "rules", key: "allow"),
               let secrets = RecipeText.strings(in: recipe, section: "secrets", key: "require")

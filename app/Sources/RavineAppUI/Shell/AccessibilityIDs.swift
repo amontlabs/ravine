@@ -66,6 +66,7 @@ enum RavineAccessibilityID {
     static let panelHostsRemoveFromMac = "ravine.panel.hosts.removeFromMac"
     static let panelHostsUninstall = "ravine.panel.hosts.uninstall"
     static let panelHostsGrowStore = "ravine.panel.hosts.growStore"
+    static let panelHostsGrowSize = "ravine.panel.hosts.growSize"
     static let panelHostsInstallAndAdd = "ravine.panel.hosts.installAndAdd"
     static let panelHostsCheckAgain = "ravine.panel.hosts.checkAgain"
     static let panelHostsOpenHost = "ravine.panel.hosts.openHost"

@@ -110,10 +110,10 @@ struct FleetHostSidebar: View {
                 }
                 .accessibilityIdentifier(RavineAccessibilityID.hostSidebarManage)
                 Spacer(minLength: 0)
-                let asks = fleet.pendingAsks.count
-                if asks > 0 {
-                    StatusBadge(text: "\(asks) waiting", tone: .attention)
-                        .help("Held requests across all servers")
+                let waiting = MenuBarWaiting(fleet: fleet).count
+                if waiting > 0 {
+                    StatusBadge(text: "\(waiting) waiting", tone: .attention)
+                        .help("Held requests and sign-in links across all servers")
                 }
             }
             .padding(.horizontal, 8)

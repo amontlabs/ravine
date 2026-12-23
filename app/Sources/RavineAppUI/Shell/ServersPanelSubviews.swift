@@ -12,6 +12,13 @@ enum OnboardingCopy {
         template.replacingOccurrences(of: "/opt/homebrew/bin/ravine", with: linkPath)
     }
 
+    /// Said under a link in `~/.local/bin`, which macOS does not put in the PATH of Terminal. What Terminal
+    /// has there is not known here, so it is said each time.
+    static func pathHint(linkPath: String) -> String? {
+        linkPath.hasSuffix("/.local/bin/ravine")
+            ? "If Terminal does not find ravine, add ~/.local/bin to your PATH." : nil
+    }
+
     static func reachabilityColor(_ reachability: HostReachability, palette: Palette) -> Color {
         switch reachability {
         case .live, .connecting: palette.ink3
@@ -101,7 +108,7 @@ enum OnboardingCopy {
     /// The head of a plan that waits for a change on the server: what is missing, and the command when
     /// one does all of it. Without one, nobody is told to run something as root.
     static func rootStep(_ check: ServerCheckResult, hostName: String, version: String) -> (title: String, lines: [String], command: String?) {
-        let need = ServerNeed(check, version: version, hasServerFiles: true)
+        let need = ServerNeed(check, hostName: hostName, version: version, hasServerFiles: true)
         let missing = [need?.missing].compactMap { $0 }.filter { !$0.isEmpty }
         guard let command = need?.command else {
             return (
@@ -113,17 +120,23 @@ enum OnboardingCopy {
             missing + [CopyTemplate.fill(DesignCopy.Onboarding.rootStepWhy, ["host": hostName])], command)
     }
 
+    /// `isLive`: the server goes on with the Ravine it has, and this Mac is connected to it.
     static func updateFailedNote(
-        hostName: String, from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil
+        hostName: String, from: String?, to: String, needs: ServerNeed? = nil, why: ServerInstallResult? = nil, isLive: Bool = false
     ) -> String {
+        let meanwhile = isLive ? "" : " ssh still works."
         if let needs {
             let versions = "Ravine on \(hostName) needs an update (\(from ?? "older") → \(to))."
             let missing = needs.missing.isEmpty ? "" : " \(needs.missing)"
             let next = needs.command == nil ? "" : " Run this in a terminal, and Ravine updates it."
-            return versions + missing + next + " ssh still works."
+            return versions + missing + next + meanwhile
         }
         let reason = why.flatMap { installFailure($0, hostName: hostName) }.map { " \($0)" } ?? ""
-        return "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)).\(reason) It is tried again when you open Ravine again. ssh still works."
+        return "Ravine on \(hostName) could not be updated (\(from ?? "older") → \(to)).\(reason) It is tried again when you open Ravine again.\(meanwhile)"
+    }
+
+    static func cutUpdateNote(hostName: String) -> String {
+        "An update was cut on \(hostName). Finish it to run Ravine there again."
     }
 
     @MainActor
@@ -550,8 +563,9 @@ struct ServersListView: View {
 
                         ForEach(fleet.remoteHosts, id: \.name) { host in
                             let reach = fleet.reachability(of: host.id)
-                            let badge = reach.badge()
-                            ShellRow(radius: Metrics.Radius.control, horizontalPadding: 9) {
+                            let badge = fleet.badge(of: host.id)
+                            let says = badge != reach.badge()
+                            HStack(spacing: 6) { ShellRow(radius: Metrics.Radius.control, horizontalPadding: 9) {
                                 shell.serversRoute = .server(host.name)
                             } label: {
                                 HStack(spacing: 9) {
@@ -568,7 +582,7 @@ struct ServersListView: View {
                                     Spacer(minLength: 6)
                                     Text(verbatim: badge)
                                         .font(RavineFonts.monoFont(size: 11))
-                                        .foregroundStyle(OnboardingCopy.reachabilityColor(reach, palette: palette))
+                                        .foregroundStyle(says ? palette.amberText : OnboardingCopy.reachabilityColor(reach, palette: palette))
                                         .lineLimit(1)
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 10, weight: .semibold))
@@ -578,6 +592,10 @@ struct ServersListView: View {
                                 .frame(height: 36)
                             }
                             .accessibilityLabel("\(host.name), \(badge)")
+                            if let title = UpdateServerButton.title(fleet, host.id) {
+                                UpdateServerButton(fleet: fleet, name: host.name, title: title)
+                                    .padding(.trailing, 6)
+                            } }
                         }
                     }
                     .padding(5)
@@ -648,6 +666,37 @@ struct ServersListView: View {
     }
 }
 
+/// Updates a server whose last update failed or was cut. It is busy from the click until the end is known,
+/// as the server is asked for its version first.
+private struct UpdateServerButton: View {
+    let fleet: FleetStore
+    let name: String
+    let title: String
+
+    @State private var isBusy = false
+
+    /// Nil when there is no update to try, or none that this Mac can make.
+    static func title(_ fleet: FleetStore, _ host: HostID) -> String? {
+        let reach = fleet.reachability(of: host)
+        if case .updating = reach { return nil }
+        if !reach.isLive, fleet.cutUpdates.contains(host) { return "Finish" }
+        if case .updateFailed(_, _, let needs, _) = reach { return needs.map { $0.command != nil } ?? true ? "Try again" : nil }
+        return fleet.failedUpdates[host]?.canTryAgain == true ? "Try again" : nil
+    }
+
+    var body: some View {
+        ActionButton(title: title, role: .secondary, size: .compact, isBusy: isBusy) {
+            isBusy = true
+            Task {
+                await fleet.updateServer(name)
+                isBusy = false
+            }
+        }
+        .fixedSize()
+        .accessibilityLabel("\(title): update Ravine on \(name)")
+    }
+}
+
 // MARK: - Subview: Server detail
 
 struct ServerDetailView: View {
@@ -659,6 +708,8 @@ struct ServerDetailView: View {
     let onRemoved: @MainActor (_ feedback: String?) -> Void
 
     @State private var removeError: String?
+    /// The new size of the store, as typed.
+    @State private var growSize = ""
     @Environment(\.palette) private var palette
 
     private var isLinux: Bool { fleet.platform(of: host.id) != .mac }
@@ -758,6 +809,20 @@ struct ServerDetailView: View {
                             if let command = needs?.command ?? why?.journalCommand {
                                 OnboardingCmdBox(command: command, wrap: true)
                             }
+                        } else if fleet.cutUpdates.contains(host.id) {
+                            OnboardingNoteBox(tone: .amber, text: OnboardingCopy.cutUpdateNote(hostName: host.name))
+                        } else if let failed = fleet.failedUpdates[host.id] {
+                            OnboardingNoteBox(
+                                tone: .amber,
+                                text: OnboardingCopy.updateFailedNote(
+                                    hostName: host.name, from: failed.from, to: failed.to, needs: failed.needs, why: failed.why,
+                                    isLive: reach.isLive))
+                            if let command = failed.needs?.command ?? failed.why?.journalCommand {
+                                OnboardingCmdBox(command: command, wrap: true)
+                            }
+                        }
+                        if let title = UpdateServerButton.title(fleet, host.id) {
+                            UpdateServerButton(fleet: fleet, name: host.name, title: title)
                         }
 
                         if let syncError = fleet.sshSyncErrors[host.id] {
@@ -767,10 +832,21 @@ struct ServerDetailView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
 
-                    if isLinux, growOpen, let growCommand = fleet.storeGrowCommand(for: host.id) {
+                    if isLinux, growOpen, let growCommand = fleet.storeGrowCommand(for: host.id, size: growSize) {
                         Hairline()
                         VStack(alignment: .leading, spacing: 8) {
                             SectionHeader(DesignCopy.Onboarding.growStore)
+                            HStack(spacing: 8) {
+                                Text("New size in GiB")
+                                    .font(.ravine(.small))
+                                    .foregroundStyle(palette.ink2)
+                                    .accessibilityHidden(true)
+                                RavineTextField(
+                                    placeholder: "200", text: $growSize, compact: true, monospaced: true,
+                                    accessibilityLabel: "New size in GiB",
+                                    accessibilityIdentifier: RavineAccessibilityID.panelHostsGrowSize)
+                                    .frame(width: 88)
+                            }
                             Text(DesignCopy.Onboarding.growStoreWhy)
                                 .font(.ravine(.small))
                                 .foregroundStyle(palette.ink2)
@@ -1739,6 +1815,12 @@ struct ThisMacView: View {
                                     fleet.removeCliLink()
                                 }
                                 .accessibilityIdentifier(RavineAccessibilityID.panelHostsRemoveCli)
+                            }
+                            if let hint = OnboardingCopy.pathHint(linkPath: cli.linkPath) {
+                                Text(verbatim: hint)
+                                    .font(.ravine(.small))
+                                    .foregroundStyle(palette.ink2)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
 

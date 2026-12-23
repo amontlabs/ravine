@@ -119,7 +119,7 @@ extension RavineStore {
     /// says beside itself, so a refusal inside a sheet is never only a notice behind it.
     func lastProblem(_ key: ActionKey) -> String? {
         guard actions[key] == nil else { return nil }
-        return (actions.lastEnd(key)?.text).map(host.placed)
+        return actions.lastEnd(key).flatMap(text(of:)).map(host.placed)
     }
 
     /// The action under way on `key` when it is of `kind`: the one a button of that kind shows

@@ -264,6 +264,38 @@ import Testing
         #expect(unfolded.entries.filter { if case .line(_, _, run.foldKey, _) = $0 { true } else { false } }.last?.primaryLineID?.seq == 3)
     }
 
+    /// A date stands between two lines of different days, above the older ones. A run of equal lines ends
+    /// at the change of day, and no key or click lands on the date.
+    @MainActor
+    @Test func aDateDividesTheLinesWhereTheDayChanges() async throws {
+        let calendar = WorkbenchFormat.calendar()
+        let midnight = try #require(calendar.date(from: DateComponents(year: 2025, month: 12, day: 4)))
+        let midnightNs = Int64(midnight.timeIntervalSince1970) * 1_000_000_000
+        func reached(_ seq: UInt64, _ secondsAfterMidnight: Int64) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: midnightNs + secondsAfterMidnight * 1_000_000_000,
+                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 1, "bytes_in": 1])
+        }
+        let before = [reached(1, -4), reached(2, -3), reached(3, -1)]
+        let lines = before + [reached(4, 0), reached(5, 1), reached(6, 2)]
+        let same = try #require(await RecorderModel.build(lines: before, key: WorkspaceReviewTests.key(before), version: 1))
+        #expect(same.entries.count == 1, "no date while the day does not change")
+
+        let model = try #require(await RecorderModel.build(lines: lines, key: WorkspaceReviewTests.key(lines), version: 2, reusing: same))
+        guard model.entries.count == 3, case .folded(let newer) = model.entries[0], case .day(_, let ns) = model.entries[1],
+              case .folded(let older) = model.entries[2]
+        else {
+            Issue.record("expected the older day under its date")
+            return
+        }
+        #expect(newer.oldest.id.seq == 4 && older.newest.id.seq == 3)
+        #expect(WorkbenchFormat.day(ns: ns, nowNs: midnightNs) == "3 Dec")
+        #expect(WorkbenchFormat.day(ns: ns, nowNs: midnightNs + 60 * 86_400_000_000_000) == "3 Dec 2025")
+        #expect(model.entriesRevision.generation == same.entriesRevision.generation, "the lines held keep their place")
+        #expect(model.line(from: older.id, by: -1) == newer.id && model.line(from: newer.id, by: 1) == older.id)
+        #expect(!model.entries[1].holdsLine)
+    }
+
     @MainActor
     @Test func crossForkSegmentsInsertHeadersAboveEachComputersSlice() async throws {
         let baseNs: Int64 = 1_764_000_000_000_000_000

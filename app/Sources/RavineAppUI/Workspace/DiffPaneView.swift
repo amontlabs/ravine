@@ -4,7 +4,8 @@ import SwiftUI
 
 /// The files that changed between two checkpoints: the engine's diff, and beside it the
 /// `file_change` facts the record and the receipt hold for the same span. When the engine cannot
-/// diff yet, it says so, and only the recorded facts are shown: no change is ever made up. A gap
+/// diff yet, it says so, and only the recorded facts are shown: no change is ever made up. Live, what
+/// the record says changed since the last checkpoint comes first (`DiffSinceSection`). A gap
 /// of the record in the span shows as a row at the top of the list, so the record's lines about
 /// files are never read as whole.
 struct DiffPaneView: View {
@@ -57,6 +58,9 @@ struct DiffPaneView: View {
 
         HStack(spacing: 0) {
             VStack(spacing: 0) {
+                if scope.isLive {
+                    DiffSinceSection(store: store, computerId: computerId, query: effectiveQuery, onJumpToLine: onJumpToLine)
+                }
                 workbenchHeader(pair: pair)
                 Hairline()
                 content(
@@ -266,7 +270,12 @@ struct DiffPaneView: View {
                     window: span.window, from: pair?.from, computer: computerId, own: own,
                     forkedAt: store.projection?.computer(computerId)?.parentCheckpoint),
                 // Cut by line, the span holds the lines of the receipt and no other.
-                receiptIsWhole: facts.receiptLeftOut == nil && span.window.bySeq)
+                receiptIsWhole: facts.receiptLeftOut == nil && span.window.bySeq,
+                mayHideFiles: { fields, of in
+                    // A receipt's gap does not say whose it is: it is left out when no record it may be of keeps it.
+                    (of.map { [$0] } ?? computers).contains { store.recordsByComputer[$0]?.value?.mayHideFiles(fields) ?? true }
+                })
+            facts.span?.gapCount = facts.gaps.count
             return facts
         }
     }
@@ -339,7 +348,7 @@ struct DiffPaneView: View {
                 .workspaceHardScrollTop()
             } else if let error = state?.error {
                 VStack(spacing: 8) {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
+                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: store.readText(error), tone: .alert)
                         .fixedSize()
                     ActionButton(title: "Try again", role: .secondary, size: .compact) {
                         store.tryAgain()
@@ -373,7 +382,7 @@ struct DiffPaneView: View {
             WorkspaceNotice(symbol: "info.circle", text: reason)
         } else if state?.value == nil, let error = state?.error {
             VStack(alignment: .leading, spacing: 8) {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.readMessage, tone: .alert)
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: store.readText(error), tone: .alert)
                 ActionButton(title: "Try again", role: .secondary, size: .compact) {
                     Task { await store.loadCheckpoints(computer: computerId) }
                 }
@@ -545,13 +554,20 @@ struct DiffGapItem: Identifiable, Equatable {
     /// says, some lines are held by the engine alone, and a line that says it (`fileGaps`, all that are
     /// held) can stand in the span of another checkpoint than the one it is about. Such a line gives its
     /// gap a time and a place to jump to. A last row counts the gaps the engine left out.
+    ///
+    /// `mayHideFiles` says whether a gap with these fields, of this computer or of one not known, may hide a
+    /// change of a file: the others are in the Record and the receipt, not here.
     @MainActor
     static func of(
         lines: [RecordLine], receiptGaps: [PresentedFact], diff: CheckpointDiff? = nil, fileGaps: [RecordLine] = [],
-        computer: UInt64, pin: VerifyPin?, acrossAFork: Bool = false, receiptIsWhole: Bool = false
+        computer: UInt64, pin: VerifyPin?, acrossAFork: Bool = false, receiptIsWhole: Bool = false,
+        mayHideFiles: (_ fields: [String: JSONValue], _ computer: UInt64?) -> Bool = { _, _ in true }
     ) -> [DiffGapItem] {
         let told = Told(diff, held: fileGaps)
-        let lines = told.placed(among: lines)
+        let lines = told.placed(among: lines).filter { line in
+            guard EpistemicClassifier.classify(recordLine: line) == .gap, case .computer(let id) = line.computer else { return true }
+            return mayHideFiles(line.fields, id)
+        }
         let recorded = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.reversed().map { line in
             DiffGapItem(
                 id: "line:\(line.computer):\(line.seq)",
@@ -572,7 +588,9 @@ struct DiffGapItem: Identifiable, Equatable {
         // A gap both the receipt and the diff name is one.
         var inReceipt: [String: Int] = [:]
         for fact in receiptGaps { inReceipt[fact.text, default: 0] += 1 }
-        var facts = receiptGaps.enumerated().map { (id: "receipt:\($0.offset)", text: $0.element.text) }.filter { !told.texts.contains($0.text) }
+        var facts = receiptGaps.enumerated().map { (id: "receipt:\($0.offset)", text: $0.element.text) }.filter { fact in
+            !told.texts.contains(fact.text) && fields(of: fact.text).map { mayHideFiles($0, nil) } ?? true
+        }
         for (index, gap) in (diff?.gaps ?? []).enumerated() where !told.texts.contains(gap.text) {
             if let left = inReceipt[gap.text], left > 0 {
                 inReceipt[gap.text] = left - 1
@@ -648,13 +666,17 @@ struct DiffGapItem: Identifiable, Equatable {
         return window.bySeq ? window.ancestors.contains { $0.computer != computer } : !own.contains(from)
     }
 
+    private static func fields(of fact: String) -> [String: JSONValue]? {
+        try? JSONDecoder().decode([String: JSONValue].self, from: Data(fact.utf8))
+    }
+
     /// The fields of the line a fact was written from, when they name that line alone: the engine
     /// writes a fact as its line's own fields. A numbered line of a source holds its count and its
     /// number, and the recorder writes the lines missing at one place of a count once. Nil for a text
     /// cut to fit, for a line of no count, and for a silence, which a source can fall into twice at
     /// one place.
     private static func fieldsNamingALine(_ fact: String) -> [String: JSONValue]? {
-        guard let fields = try? JSONDecoder().decode([String: JSONValue].self, from: Data(fact.utf8)),
+        guard let fields = fields(of: fact),
               case .object(let count)? = fields["count"], count["n"] != nil || fields["missing"] != nil
         else { return nil }
         return fields

@@ -186,11 +186,11 @@ import Testing
     /// one code says so of a read and of an export, and neither is an action the person may not take.
     @Test func aReadKeptBackForASecretSaysSo() {
         let kept = RavineError.failed(.notAllowed, message: "not_allowed")
-        #expect(WorkspaceScoping.receiptErrorText(kept) == "Ravine does not show this: it might show a secret's value.")
+        #expect(kept.readMessage == "Ravine does not show this: it might show a secret's value.")
         #expect(ExportFailure.engine(kept).userMessage
             == "Ravine does not write this: the place is in its own data or behind a link, or the text might show a secret's value.")
         let other = RavineError.failed(.logDamaged, message: "log_damaged")
-        #expect(WorkspaceScoping.receiptErrorText(other) == other.userMessage && ExportFailure.engine(other).userMessage == other.userMessage)
+        #expect(other.readMessage == other.userMessage && ExportFailure.engine(other).userMessage == other.userMessage)
     }
 
     // MARK: Gaps
@@ -253,6 +253,34 @@ import Testing
                 diff: CheckpointDiff(rows: [], gaps: [said(5, 1)]), fileGaps: disk, computer: 1, pin: nil, acrossAFork: acrossAFork)
             #expect(items.map(\.seq) == [8, 4])
         }
+    }
+
+    /// Files lists the gaps that may hide a change of a file: those of the disk's source, and any whose
+    /// source is not known. Lines the network's source lost hide none.
+    @Test func filesListsOnlyTheGapsThatMayHideAFile() {
+        func opened(_ seq: UInt64, count: Int, _ source: [String: Any]) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "mark",
+                fields: ["mark": "count_open", "count": ["id": count, "source": source], "process": 1, "source_version": 2], outside: "recorder")
+        }
+        func gap(_ seq: UInt64, _ fields: [String: Any]) -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: 1, timeNs: Int64(seq), kind: "gap", fields: fields, outside: "recorder")
+        }
+        func missing(_ count: Int) -> [String: Any] { ["count": ["id": count], "first": 1, "missing": 3] }
+        let gaps = [gap(3, missing(5)), gap(4, missing(6)), gap(5, missing(9)), gap(6, ["missing": NSNull(), "cause": "recorder_stopped"])]
+        let log = RecordLog(lines: [opened(1, count: 5, ["outside": "disk_tap"]), opened(2, count: 6, ["outside": "boundary"])] + gaps)
+        func fact(_ text: String) -> PresentedFact { PresentedFact(kind: .gap, factKind: .gap, text: text) }
+        let items = DiffGapItem.of(
+            lines: gaps,
+            receiptGaps: [
+                fact(#"{"count":{"id":6},"first":7,"missing":1}"#), fact(#"{"count":{"id":5},"first":7,"missing":1}"#),
+                fact(#"{"missing":null,"cause":"not_yet_recorded","source":{"outside":"boundary"}}"#),
+                fact(#"{"missing":null,"cause":"not_yet_recorded","source":{"outside":"disk_tap"}}"#), fact("cut to f"),
+            ],
+            computer: 1, pin: nil, mayHideFiles: { fields, _ in log.mayHideFiles(fields) })
+        #expect(items.compactMap(\.seq) == [6, 5, 3])
+        #expect(items.filter { $0.line == nil }.map(\.id) == ["receipt:1", "receipt:3", "receipt:4"])
     }
 
     /// The Record shows a receipt's own lines, and live this computer's: a gap offers to go to its line

@@ -65,6 +65,8 @@ struct NewComputerPanel: View {
     @State private var chainComputer: UInt64?
     /// The recipes registered on this Mac, read when the dialog opens.
     @State private var recipes: [RecipeEntry] = []
+    /// Those an earlier Ravine registered, shown and not offered.
+    @State private var olderRecipes: [String] = []
     /// What the computer starts from: nil is read as blank.
     @State private var source: ComputerSource? = .blank
     @State private var recipeRun = RecipeSetupRun()
@@ -117,6 +119,9 @@ struct NewComputerPanel: View {
     private var sourceItems: [MachinedMenuPicker<ComputerSource>.Item] {
         [.init(value: .blank, title: ComputerSource.blankTitle)]
             + recipes.map { .init(value: .recipe($0.name), title: $0.name, detail: $0.system) }
+            + olderRecipes.map {
+                .init(value: .recipe($0), title: $0, detail: "from an earlier Ravine", isEnabled: false)
+            }
     }
 
     /// Where the setup's copy-in is, once the setup made its computer.
@@ -161,6 +166,7 @@ struct NewComputerPanel: View {
             recipeRun.isShown = true
             // Read before the first frame, so the choice is there when the dialog is.
             recipes = recipeService.catalog.recipes()
+            olderRecipes = recipeService.catalog.recipesOfEarlierRavine()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true)
         }
         .task {
@@ -242,7 +248,7 @@ struct NewComputerPanel: View {
                 )
                 .disabled(isTaken)
             }
-            if !recipes.isEmpty {
+            if !recipes.isEmpty || !olderRecipes.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionHeader("Starts from")
                     MachinedMenuPicker(
@@ -252,6 +258,12 @@ struct NewComputerPanel: View {
                     .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerSource)
                     if let recipe = pickedRecipe {
                         RecipeSummaryList(rows: recipe.summary)
+                    }
+                    if !olderRecipes.isEmpty {
+                        Text(verbatim: UserText.recipesOfEarlierRavine(olderRecipes))
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .disabled(busy)
