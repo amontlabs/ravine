@@ -15,8 +15,9 @@
 //! calls between the two (`childLinux`): `close_range` marks every descriptor from 3 up
 //! close-on-exec before the kept ones are copied into place, and `PR_SET_PDEATHSIG` has the
 //! kernel send the child SIGTERM when its parent ends. The kernel counts the thread that forked
-//! as the parent: a child is started by a thread that lives as long as the child is wanted. A
-//! kernel without `close_range` and its `CLOSE_RANGE_CLOEXEC` (before Linux 5.11) starts nothing.
+//! as the parent: a child is started by a thread that lives as long as the child is wanted, or
+//! asks for no such signal (`Spec.ends_with_thread`). A kernel without `close_range` and its
+//! `CLOSE_RANGE_CLOEXEC` (before Linux 5.11) starts nothing.
 //!
 //! The helper itself ignores SIGPIPE: a write to a peer that went away fails, it does not end the
 //! helper.
@@ -72,6 +73,9 @@ pub const Spec = struct {
     env: [*:null]const ?[*:0]const u8,
     /// The descriptors the child keeps. 0, 1 and 2 not named here are `/dev/null`.
     keep: []const Keep = &.{},
+    /// Whether Linux ends the child with the thread that starts it. False for one that sees by itself
+    /// that the helper ended, and may be started by a thread that ends before.
+    ends_with_thread: bool = true,
 };
 
 /// Descriptors a spawn keeps, at most.
@@ -316,7 +320,7 @@ fn sysOk(rc: usize) bool {
 fn childLinux(spec: Spec, top: c.fd_t, report: c.fd_t, parent: c.pid_t, kin: Kin) noreturn {
     const linux = std.os.linux;
     switch (kin) {
-        .child => {
+        .child => if (spec.ends_with_thread) {
             // SIGTERM once the helper ends. A helper that ended before this call sends nothing:
             // the child looks for it once, and ends itself.
             const death = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.TERM), 0, 0, 0);

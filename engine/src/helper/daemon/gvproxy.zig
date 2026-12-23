@@ -29,6 +29,10 @@ const spawn = @import("spawn.zig");
 const Policy = lease.Policy;
 const c = std.c;
 const is_darwin = builtin.os.tag.isDarwin();
+const is_linux = switch (builtin.os.tag) {
+    .linux => true,
+    else => false,
+};
 
 /// The policy a helper starts gvproxy with: the newer of what it applies and what its lease
 /// file holds now (GvLease).
@@ -624,7 +628,9 @@ pub fn Supervisor(comptime conns_cap: usize) type {
                 .{ .from = hl[0], .to = guard_helper_line },
                 .{ .from = rp[1], .to = guard_report },
             };
-            const pid = spawn.spawn(.{ .path = g.program, .argv = &argv, .env = &spawn.clean_env, .keep = &keep }) catch |err| {
+            // The guard ends gvproxy and itself once the helper's line ends, whatever thread starts it: a
+            // policy across closed does, on that of the connection that brought it.
+            const pid = spawn.spawn(.{ .path = g.program, .argv = &argv, .env = &spawn.clean_env, .keep = &keep, .ends_with_thread = false }) catch |err| {
                 _ = c.close(rp[1]);
                 _ = c.close(hl[1]);
                 return err;
@@ -1191,6 +1197,41 @@ test "a policy across closed and the rest starts gvproxy again, and traffic goes
     _ = try s.killNow();
     try testing.expect(restartsGvproxy(.closed, .limited));
     try testing.expect(!restartsGvproxy(.limited, .open));
+}
+
+test "gvproxy started by a thread that then ends runs on, and ends with the helper's line" {
+    if (!is_darwin and !is_linux) return;
+    var link = try Pipe.make();
+    defer link.close();
+    var engine_line = try Pipe.make();
+    defer engine_line.close();
+    var s: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
+    // As a policy across closed starts it: on the thread of the connection that brought the policy,
+    // which ends once it is answered.
+    const Connection = struct {
+        fn apply(sup: *Supervisor(4), applied: *Policy, p: *const Policy, out: *bool) void {
+            out.* = switch (sup.applyPolicy(applied, p) catch return) {
+                .restarted => true,
+                .applied, .unchanged => false,
+            };
+        }
+    };
+    var applied = try mkPolicy(1, .closed, &.{});
+    _ = try s.start(&applied, &applied);
+    const open = try mkPolicy(2, .open, &.{});
+    var restarted = false;
+    const t = try std.Thread.spawn(.{}, Connection.apply, .{ &s, &applied, &open, &restarted });
+    t.join();
+    try testing.expect(restarted);
+    const gv = s.gv_pid orelse return error.TestUnexpectedResult;
+    for (0..40) |_| {
+        try testing.expectEqual(@as(?spawn.Exit, null), try s.poll());
+        @import("io").sys.sleepMs(5);
+    }
+    try testing.expect(!processGone(gv));
+    // The helper ends: nothing of it is left.
+    try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, (try s.killNow()) orelse return error.TestUnexpectedResult);
+    try testing.expect(processGone(gv));
 }
 
 test "a guard whose helper died before its report neither dies of SIGPIPE nor leaves gvproxy" {
