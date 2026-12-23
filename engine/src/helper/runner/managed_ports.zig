@@ -802,6 +802,10 @@ const Forward = struct {
     /// - the client ends in its body, or takes no more of the reply: both ends close at once, which
     ///   is how the program is told;
     /// - the program takes no more of the body: its reply goes on;
+    /// - the client ends after its whole request: the program is told by a half-close, as on a connection
+    ///   of its own, and decides. Node's server ends the reply at once; one that goes on is waited for
+    ///   while its reply comes, and no longer than `send_timeout_ms` without a byte of it. A client that
+    ///   left and one that only ended its writing look the same until something is written to them;
     /// - the program's reply is whole: the body goes on, for as long as the program takes it. A reply
     ///   that says `Connection: close`, which is what each request asks for here, says that no other
     ///   request is taken, not that this one's body is unwanted: only the program's own end, or a
@@ -825,7 +829,7 @@ const Forward = struct {
             }
             const body_owed = up.over == null and (down.head != null or !down.live());
             // The client is owed no more time to go on with its body than it had for its head.
-            const wait: i32 = if (body_owed) @intCast(head_ms) else if (down.head != null) reply_head_ms else half_open_ms;
+            const wait: i32 = if (body_owed) @intCast(head_ms) else if (up.client_ended) @intCast(up.send_ms) else if (down.head != null) reply_head_ms else half_open_ms;
             if (turn(up, &down, wait)) continue;
             if (down.head != null) return;
             break;
@@ -1675,16 +1679,20 @@ const Lane = struct {
     over: ?Over = null,
     /// How much more is taken from it; null: all it sends.
     left: ?usize = null,
-    /// A request's body: the end of it is told by its length, not by a half-close.
+    /// A request's body: the end of it is told by its length. A half-close after it says that the
+    /// client ended.
     body: bool = false,
     /// The client ended its writing, and the rest of the body waits to be read.
     from_said_all: bool = false,
+    /// The client ended its writing after its whole request, and the program was told so.
+    client_ended: bool = false,
     /// Where the guest's reply is read until its head is whole; null once it is, or for bytes that
     /// are no reply.
     head: ?*ReplyHead = null,
     /// When the bytes that wait came, or `to` last took some: a write has its whole time from there.
     since: u64 = 0,
-    /// How long `to` may take nothing of what waits. Tests only: other than `send_timeout_ms`.
+    /// How long `to` may take nothing of what waits, and how long a program may say nothing once its
+    /// client ended. Tests only: other than `send_timeout_ms`.
     send_ms: u32 = send_timeout_ms,
 
     const Over = enum {
@@ -1751,7 +1759,16 @@ const Lane = struct {
     }
 
     fn reads(l: *const Lane) bool {
-        return l.pending() == 0 and (l.over == null or l.drops());
+        return l.pending() == 0 and (l.over == null or l.drops() or l.awaitsEnd());
+    }
+
+    /// Whether the client's end is all that is still looked for: its request, body and all, is with
+    /// the program.
+    fn awaitsEnd(l: *const Lane) bool {
+        return l.body and !l.client_ended and switch (l.over orelse return false) {
+            .whole => true,
+            .from_ended, .to_refused => false,
+        };
     }
 
     /// Takes what the poll of `fromFd` found.
@@ -1774,6 +1791,15 @@ const Lane = struct {
         l.at = 0;
         l.end = 0;
         if (l.head) |h| return h.read(l);
+        if (l.awaitsEnd()) {
+            // What comes after the request is no part of it, and is dropped: another request goes on
+            // no connection that already has one.
+            const got = io.socket.recvSome(l.from, &l.buf) catch 0;
+            if ((got orelse return) > 0) return;
+            l.client_ended = true;
+            _ = c.shutdown(l.to, c.SHUT.WR);
+            return;
+        }
         const want = @min(l.buf.len, l.left orelse l.buf.len);
         const got = io.socket.recvSome(l.from, l.buf[0..want]) catch 0;
         const n = got orelse return;
@@ -3949,6 +3975,120 @@ test "a client that leaves once its whole body is on the way takes none of it ba
     var got: [body_len]u8 = undefined;
     try testing.expectEqual(@as(usize, body_len), try recvToEnd(e.server, &got));
     try expectEnd(e.server);
+}
+
+test "a client that ends once its whole request is here is passed on as an end, and may still read its reply" {
+    const early = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream";
+    const reply = early ++ "\r\nConnection: close\r\n\r\n";
+    const Case = enum { answered, gone, ignored };
+    for ([_]usize{ 0, 1, 120_000 }) |body_len| for ([_]Case{ .answered, .gone, .ignored }) |case| {
+        errdefer std.debug.print("body of {d}, {s}\n", .{ body_len, @tagName(case) });
+        var e = try Ends.makeTcp();
+        var client: ?Fd = e.client;
+        defer if (client) |fd| sys.close(fd);
+        var server: ?Fd = e.server;
+        defer if (server) |fd| sys.close(fd);
+        switch (case) {
+            .ignored => e.send_ms = 300,
+            .answered, .gone => {},
+        }
+        for ([_]Fd{ e.client, e.server }) |fd| io.socket.setTimeouts(fd, 5000);
+        const relay = try std.Thread.spawn(.{}, Ends.exchange, .{ &e, body_len, 60_000 });
+        var joined = false;
+        defer if (!joined) {
+            // What is left of a relay that heard nothing ends with its two ends.
+            if (client) |fd| sys.close(fd);
+            client = null;
+            if (server) |fd| sys.close(fd);
+            server = null;
+            relay.join();
+        };
+        const body = try testing.allocator.alloc(u8, body_len + 1);
+        defer testing.allocator.free(body);
+        @memset(body, 'b');
+        try sendAll(e.client, body[0..body_len]);
+        try sendAll(e.server, early ++ "\r\n\r\n");
+        var got: [reply.len + 4]u8 = undefined;
+        try testing.expectEqual(reply.len, try recvToEnd(e.client, got[0..reply.len]));
+        switch (case) {
+            .answered => _ = c.shutdown(e.client, c.SHUT.WR),
+            .gone, .ignored => {
+                sys.close(e.client);
+                client = null;
+            },
+        }
+        // All of the body, then the end of it.
+        try testing.expectEqual(body_len, try recvToEnd(e.server, body));
+        switch (case) {
+            .answered => {
+                try sendAll(e.server, "last");
+                sys.close(e.server);
+                server = null;
+                try testing.expectEqual(@as(usize, 4), try recvToEnd(e.client, &got));
+                try testing.expectEqualStrings("last", got[0..4]);
+            },
+            .gone => {
+                sys.close(e.server);
+                server = null;
+            },
+            // The program says nothing and goes on: its place is free again after `send_ms`.
+            .ignored => {},
+        }
+        const began = nowMs();
+        relay.join();
+        joined = true;
+        try testing.expect(nowMs() - began < 10_000);
+    };
+}
+
+test "a page that opens a quiet stream and is reloaded again and again goes on loading" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var ports: Ports = undefined;
+    try ports.init(testing.allocator, undefined, agentIn(&dir), 7);
+    defer ports.closeAll();
+    const agent = try io.socket.listen(ports.agentPath());
+    defer sys.close(agent);
+    var next_id: u64 = 1;
+    const fwd = try openFresh(&ports, &next_id, .forward, 3000);
+    var streams: [bridges_max]Fd = @splat(-1);
+    defer for (streams) |fd| if (fd >= 0) sys.close(fd);
+    for (&streams, 0..) |*stream, i| {
+        var buf: [256]u8 = undefined;
+        // By an `EventSource`, or by a `fetch` that posts and reads a stream.
+        const request = if (i % 2 == 0)
+            try std.fmt.bufPrint(&buf, "GET /events HTTP/1.1\r\nHost: 3000.c7.localhost:{d}\r\n\r\n", .{fwd.port})
+        else
+            try std.fmt.bufPrint(&buf, "POST /chat HTTP/1.1\r\nHost: 3000.c7.localhost:{d}\r\nContent-Length: 4\r\n\r\nping", .{fwd.port});
+        const page = connectLoopback(fwd.port) orelse return error.TestUnexpectedResult;
+        // The reload: the browser closes the stream of the page it leaves.
+        defer sys.close(page);
+        io.socket.setTimeouts(page, 5000);
+        try sendAll(page, request);
+        try testing.expect(try io.socket.pollReadable(agent, 5000));
+        stream.* = try io.socket.acceptNext(agent) orelse return error.TestUnexpectedResult;
+        setBlocking(stream.*);
+        io.socket.setTimeouts(stream.*, 5000);
+        var ask: [6]u8 = undefined;
+        try testing.expectEqual(@as(usize, 6), try io.socket.recvFull(stream.*, &ask));
+        try sendAll(stream.*, "\x00");
+        var head: [256]u8 = undefined;
+        _ = try replyHead(stream.*, &head);
+        try sendAll(stream.*, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+        try testing.expectEqual(@as(u16, 200), try statusOf(try replyHead(page, &head)));
+    }
+    // Each program is told that its page left, and ends its stream, as Node's server does.
+    for (&streams) |*stream| {
+        try expectEnd(stream.*);
+        sys.close(stream.*);
+        stream.* = -1;
+    }
+    for (0..250) |_| {
+        const page = connectLoopback(fwd.port) orelse return error.TestUnexpectedResult;
+        defer sys.close(page);
+        if (try io.socket.pollReadable(agent, 20)) return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 /// The other end of `fd` closes within seconds. None of what waits on `fd` is read, which would make
