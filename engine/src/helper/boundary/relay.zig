@@ -1914,7 +1914,7 @@ const Flow = struct {
     }
 
     fn wrote(w: *Flow, n: usize) void {
-        if (w.frames) |f| f.wrote(n, w.tap) else w.start += n;
+        if (w.frames) |f| f.wrote(n) else w.start += n;
     }
 
     /// Reads, or writes what is held, as far as the sockets let it without waiting, one piece at
@@ -1925,6 +1925,7 @@ const Flow = struct {
         while (true) {
             const held = w.pending();
             if (held.len > 0) {
+                if (w.frames) |f| if (w.tap) |t| f.tell(t);
                 switch (w.to.tryWrite(held) catch return w.lose(.to, moved)) {
                     .moved => |n| {
                         w.wrote(n);
@@ -2109,6 +2110,8 @@ const HostFrames = struct {
     raw: ?redact.Detector = null,
     /// When the bytes being read came.
     now: i64 = 0,
+    /// How many bytes of `outgoing` the reading map was handed.
+    told: usize = 0,
 
     const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || decode.Error || error{ OutOfMemory, ValueInCompressedFrame };
 
@@ -2314,11 +2317,19 @@ const HostFrames = struct {
         return if (f.r) |r| r.ready() else f.out.items[f.out_sent..f.out_ready];
     }
 
-    /// The first `n` bytes of `outgoing` were sent. `tap` is handed them: a reply's reading map reads
-    /// its messages as the program receives them, every value of a secret in them replaced
-    /// (`reading-maps-and-provider-extensions`).
-    fn wrote(f: *HostFrames, n: usize, tap: ?*Tap) void {
-        if (tap) |t| t.bytes(f.outgoing()[0..n]);
+    /// Hands `tap` what of `outgoing` it was not handed yet, before any of it is sent: a reply's
+    /// reading map reads its messages as the program receives them, every value of a secret in them
+    /// replaced (`reading-maps-and-provider-extensions`), and the record has a tool call before the
+    /// program can act on it.
+    fn tell(f: *HostFrames, tap: *Tap) void {
+        const out = f.outgoing();
+        if (f.told < out.len) tap.bytes(out[f.told..]);
+        f.told = out.len;
+    }
+
+    /// The first `n` bytes of `outgoing` were sent.
+    fn wrote(f: *HostFrames, n: usize) void {
+        f.told -|= n;
         if (f.r) |r| {
             r.consume(n);
             return f.giveBack(r);
@@ -8414,7 +8425,7 @@ test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret
                         w.err = e;
                         return;
                     };
-                    w.frames.wrote(ready.len, null);
+                    w.frames.wrote(ready.len);
                 }
                 w.frames.finish() catch |e| {
                     w.err = e;
@@ -8860,7 +8871,7 @@ fn heldCuts(red: *redact.Redactor, set: *const match.Set, kind: CutKind, texts: 
                 _ = frames.letGo(now + after);
                 const n = frames.outgoing().len;
                 try out.append(gpa, n);
-                frames.wrote(n, null);
+                frames.wrote(n);
             }
             now += redact.end_wait_ms;
         }
@@ -8976,7 +8987,7 @@ test "the start of a value waits at the end of a message or an event for what co
             try frames.feed(wire.items, 1000);
             _ = frames.letGo(1000 + if (i == 0) apart else redact.end_wait_ms);
             try got.appendSlice(gpa, frames.outgoing()[0..]);
-            frames.wrote(frames.outgoing().len, null);
+            frames.wrote(frames.outgoing().len);
         }
         const let_go: usize = if (apart < redact.end_wait_ms or n > 11) 0 else n;
         // Two heads of two bytes each, and the value in the two messages.
@@ -8994,7 +9005,7 @@ fn takeOutgoing(frames: *HostFrames, got: *std.ArrayList(u8)) !void {
     while (frames.outgoing().len > 0) {
         const out = frames.outgoing();
         try got.appendSlice(testing.allocator, out);
-        frames.wrote(out.len, null);
+        frames.wrote(out.len);
     }
 }
 
@@ -10047,6 +10058,90 @@ test "a WebSocket's messages are each read apart, whatever came between them cou
     // Frames that break the format stop the reading, which is said once.
     for (0..5) |_| tap.bytes("\xf3\x00");
     try testing.expectEqual(@as(u64, 2), tap.unread);
+}
+
+test "what a host says over a WebSocket is read for the record before the program can act on it, in as many pieces as it goes" {
+    const gpa = testing.allocator;
+    // Reads a reply's text, and looks whether the program has any of what it is told.
+    const Early = struct {
+        program: net.Fd,
+        text: std.ArrayList(u8) = .empty,
+        late: usize = 0,
+
+        fn plain(ptr: *anyopaque, bytes: []const u8) void {
+            const e: *@This() = @ptrCast(@alignCast(ptr));
+            var pfd = [1]c.pollfd{.{ .fd = e.program, .events = c.POLL.IN, .revents = 0 }};
+            if (c.poll(&pfd, 1, 0) > 0) e.late += 1;
+            e.text.appendSlice(testing.allocator, bytes) catch return;
+        }
+        fn endDocument(_: *anyopaque) void {}
+        fn finishRequest(_: *anyopaque) model.Unreadable!model.RequestRead {
+            return error.Unreadable;
+        }
+        fn finishReply(_: *anyopaque) model.ReplyRead {
+            return .{ .documents = 0, .unread = 0, .lone_halves = 0 };
+        }
+        fn release(_: *anyopaque) void {}
+        const vtable: model.Reader.VTable = .{ .plain = plain, .endDocument = endDocument, .finishRequest = finishRequest, .finishReply = finishReply, .release = release };
+    };
+    var host: [2]net.Fd = undefined;
+    var program: [2]net.Fd = undefined;
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &host));
+    defer for (host) |fd| net.close(fd);
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &program));
+    defer for (program) |fd| net.close(fd);
+    try net.setNonBlocking(host[0]);
+    try net.setNonBlocking(program[0]);
+    var from: net.Stream = .{ .fd = host[0] };
+    var to: net.Stream = .{ .fd = program[0] };
+    var early: Early = .{ .program = program[1] };
+    defer early.text.deinit(gpa);
+    var body: model.MaybeReader = .{ .reader = .{ .ptr = &early, .vtable = &Early.vtable } };
+    var scratch: [4096]u8 = undefined;
+    var tap: Tap = .{ .body = &body, .scratch = &scratch };
+    defer tap.deinit();
+    var frames: HostFrames = .{ .r = null, .set = null, .gpa = gpa };
+    defer frames.deinit();
+    const buf = try gpa.alloc(u8, read_max);
+    defer gpa.free(buf);
+    var down: Flow = .{ .from = &from, .to = &to, .buf = buf, .tap = &tap, .frames = &frames };
+
+    // One message, then one larger than the program's socket holds at once.
+    var said: std.ArrayList(u8) = .empty;
+    defer said.deinit(gpa);
+    const large = try gpa.alloc(u8, 12 * 1024);
+    defer gpa.free(large);
+    @memset(large, 'x');
+    // The host's end takes either whole.
+    for ([_]net.Fd{ host[1], host[0], program[0], program[1] }, [_]c_int{ 64 * 1024, 64 * 1024, 4096, 4096 }) |fd, size| {
+        for ([_]c_int{ c.SO.SNDBUF, c.SO.RCVBUF }) |which| try testing.expectEqual(@as(c_int, 0), c.setsockopt(fd, c.SOL.SOCKET, @intCast(which), &size, @sizeOf(c_int)));
+    }
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    for ([_][]const u8{ "{\"tool\":\"rm\"}", large }) |text| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        try ws.writeFrame(&wire, gpa, .text, true, false, null, text);
+        try said.appendSlice(gpa, text);
+        const peer: Peer = .{ .fd = host[1] };
+        try peer.write(wire.items);
+        const until = got.items.len + wire.items.len;
+        var steps: usize = 0;
+        while (got.items.len < until) : (steps += 1) {
+            try testing.expect(steps < 1000);
+            _ = try down.step(false);
+            // The program reads what it has before the next step.
+            var piece: [32 * 1024]u8 = undefined;
+            while (got.items.len < until) {
+                const n = c.recv(program[1], &piece, piece.len, c.MSG.DONTWAIT);
+                if (n <= 0) break;
+                try got.appendSlice(gpa, piece[0..@intCast(n)]);
+            }
+        }
+        // All of it, once, and none after the program had it.
+        try testing.expectEqualStrings(said.items, early.text.items);
+        try testing.expectEqual(@as(usize, 0), early.late);
+    }
 }
 
 test "a host whose whole reply came before the upload ended still gets the rest of the upload" {
