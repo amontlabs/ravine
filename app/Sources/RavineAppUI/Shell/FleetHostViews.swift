@@ -187,7 +187,7 @@ private struct FleetComputerRowView: View {
     var body: some View {
         Button { fleet.open(row.ref) } label: {
             HStack(spacing: 7) {
-                ComputerStatusMark(state: row.state, cause: row.pauseCause)
+                ComputerStatusMark(state: row.state, cause: row.pauseCause, isFollowed: row.actionsEnabled)
                 Text(verbatim: row.name)
                     .font(.ravineMono(.small))
                     .foregroundStyle(palette.ink)
@@ -234,8 +234,6 @@ struct HostsPanel: View {
     @State private var growOpen = false
     @State private var removeAsk: String?
     @State private var uninstalling = false
-    @State private var uninstallFeedback: String?
-    @State private var isMounted = true
 
     @Environment(\.palette) private var palette
 
@@ -285,7 +283,6 @@ struct HostsPanel: View {
             }
         }
         .onAppear {
-            isMounted = true
             if shell.serversRoute == .add, case .live = fleet.addServerStage {
                 fleet.resetAddServer()
             }
@@ -294,7 +291,6 @@ struct HostsPanel: View {
             AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: true)
         }
         .onDisappear {
-            isMounted = false
             shell.clearInlineOverlayEscape(for: .panel(.hosts))
             ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: false)
@@ -306,7 +302,7 @@ struct HostsPanel: View {
             growOpen = false
             removeAsk = nil
             if route != .list {
-                uninstallFeedback = nil
+                shell.serversFeedback = nil
             }
             if route == .add, case .live = fleet.addServerStage {
                 fleet.resetAddServer()
@@ -354,8 +350,8 @@ struct HostsPanel: View {
             ServersListView(
                 fleet: fleet,
                 shell: shell,
-                uninstallFeedback: uninstallFeedback,
-                onDismissFeedback: { uninstallFeedback = nil })
+                uninstallFeedback: shell.serversFeedback,
+                onDismissFeedback: { shell.serversFeedback = nil })
 
         case .server(let name):
             if let host = fleet.remoteHosts.first(where: { $0.name == name }) {
@@ -366,11 +362,7 @@ struct HostsPanel: View {
                     removeAsk: $removeAsk,
                     uninstalling: $uninstalling
                 ) { feedback in
-                    guard isMounted, shell.panel == .hosts else { return }
-                    uninstallFeedback = feedback
-                    if shell.serversRoute == .server(name) {
-                        shell.serversRoute = .list
-                    }
+                    shell.serverRemoved(name, feedback: feedback)
                 }
             }
 

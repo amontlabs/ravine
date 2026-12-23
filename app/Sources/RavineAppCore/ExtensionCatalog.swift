@@ -43,7 +43,9 @@ public enum ExtensionPresets {
     /// Every secret template, with the extension it comes from: what the Add Secret picker lists.
     public static func secretOptions(_ list: ExtensionList?) -> [SecretPresetOption] {
         options(list).flatMap { option in
-            option.secrets.map { SecretPresetOption(extensionId: option.id, extensionName: option.name, template: $0) }
+            option.secrets.map {
+                SecretPresetOption(extensionId: option.id, extensionName: option.name, origin: option.origin, template: $0)
+            }
         }
     }
 
@@ -58,6 +60,8 @@ public enum ExtensionPresets {
 public struct SecretPresetOption: Equatable, Sendable, Identifiable {
     public let extensionId: String
     public let extensionName: String
+    /// Where the extension comes from: one imported chose its name itself.
+    public let origin: ExtensionOrigin
     public let template: ExtensionSecretTemplate
 
     public var id: String { "\(extensionId)/\(template.template)" }
@@ -172,7 +176,7 @@ public struct HostPresetDraft: Equatable, Sendable {
 extension ExtensionPresetCatalog {
     /// The Add Secret form filled from a template the engine listed, with no value.
     public static func prefillAddSecret(from template: ExtensionSecretTemplate) -> PresetSecretDraft {
-        SecretPresetOption(extensionId: "", extensionName: "", template: template).draft
+        SecretPresetOption(extensionId: "", extensionName: "", origin: .shipped, template: template).draft
     }
 }
 
