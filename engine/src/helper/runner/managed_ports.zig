@@ -1993,6 +1993,7 @@ fn bindLoopback(v6: bool, port: u16) BindError!Fd {
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+const recvToEnd = @import("runner_test.zig").recvToEnd;
 
 /// Where a test's port agent listens, in `dir`: one path at a time in each thread.
 fn agentIn(dir: *const daemon.lock.TestDir) []const u8 {
@@ -3614,7 +3615,7 @@ test "a program that refuses an upload before it read it all has its answer pass
     defer upload.join();
     io.socket.setTimeouts(e.client, 10_000);
     var got: [256]u8 = undefined;
-    const n = try io.socket.recvFull(e.client, &got);
+    const n = try recvToEnd(e.client, &got);
     try testing.expectEqualStrings("HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo big", got[0..n]);
 }
 
@@ -3642,7 +3643,7 @@ fn echoedWhole(comptime head: []const u8) !void {
     const want = head ++ "\r\nConnection: close\r\n\r\n";
     const got = try testing.allocator.alloc(u8, want.len + body_len + 1);
     defer testing.allocator.free(got);
-    const n = try io.socket.recvFull(e.client, got);
+    const n = try recvToEnd(e.client, got);
     try testing.expectEqual(want.len + body_len, n);
     try testing.expectEqualStrings(want, got[0..want.len]);
     try testing.expect(std.mem.eql(u8, body, got[want.len..n]));
@@ -3670,10 +3671,10 @@ test "an interim answer reaches a client that waits for it before its body, and 
     io.socket.setTimeouts(e.client, 5000);
     const first = "HTTP/1.1 100 Continue\r\n\r\n";
     var got: [256]u8 = undefined;
-    try testing.expectEqual(first.len, try io.socket.recvFull(e.client, got[0..first.len]));
+    try testing.expectEqual(first.len, try recvToEnd(e.client, got[0..first.len]));
     try testing.expectEqualStrings(first, got[0..first.len]);
     try sendAll(e.client, "hello");
-    const n = try io.socket.recvFull(e.client, &got);
+    const n = try recvToEnd(e.client, &got);
     try testing.expectEqualStrings("HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", got[0..n]);
 }
 
@@ -3687,13 +3688,13 @@ test "an upload goes on to a program that answered it before it read it" {
     const reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     for ([_]Fd{ e.client, e.server }) |fd| io.socket.setTimeouts(fd, 5000);
     var got: [256]u8 = undefined;
-    try testing.expectEqual(reply.len, try io.socket.recvFull(e.client, got[0..reply.len]));
+    try testing.expectEqual(reply.len, try recvToEnd(e.client, got[0..reply.len]));
     try testing.expectEqualStrings(reply, got[0..reply.len]);
     // The whole reply is with the client, and none of the body was sent yet.
     Ends.write(e.client, "hel");
-    try testing.expectEqual(@as(usize, 3), try io.socket.recvFull(e.server, got[0..3]));
+    try testing.expectEqual(@as(usize, 3), try recvToEnd(e.server, got[0..3]));
     Ends.write(e.client, "lo");
-    try testing.expectEqual(@as(usize, 2), try io.socket.recvFull(e.server, got[3..5]));
+    try testing.expectEqual(@as(usize, 2), try recvToEnd(e.server, got[3..5]));
     try testing.expectEqualStrings("hello", got[0..5]);
 }
 
@@ -3865,7 +3866,7 @@ test "a client slow to read gets the whole of a reply whose head came with its f
     io.socket.setTimeouts(e.client, 5000);
     const got = try testing.allocator.alloc(u8, filler + want.len + 1);
     defer testing.allocator.free(got);
-    const have = try io.socket.recvFull(e.client, got);
+    const have = try recvToEnd(e.client, got);
     try testing.expectEqual(filler + want.len, have);
     try testing.expect(std.mem.eql(u8, want, got[filler..have]));
 }
@@ -3880,14 +3881,14 @@ test "a program is told at once when its client leaves in the middle of an uploa
     for ([_]Fd{ e.client, e.server }) |fd| io.socket.setTimeouts(fd, 5000);
     try sendAll(e.client, "ten bytes.");
     var got: [256]u8 = undefined;
-    try testing.expectEqual(@as(usize, 10), try io.socket.recvFull(e.server, got[0..10]));
+    try testing.expectEqual(@as(usize, 10), try recvToEnd(e.server, got[0..10]));
     const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
     try sendAll(e.server, head ++ "\r\n\r\n");
     const reply = head ++ "\r\nConnection: close\r\n\r\n";
-    try testing.expectEqual(reply.len, try io.socket.recvFull(e.client, got[0..reply.len]));
+    try testing.expectEqual(reply.len, try recvToEnd(e.client, got[0..reply.len]));
     sys.close(e.client);
     client = null;
-    try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(e.server, &got));
+    try testing.expectEqual(@as(usize, 0), try recvToEnd(e.server, &got));
 }
 
 test "a program that ends in the middle of an upload has its whole reply passed on, to a client that sends all before it reads" {
@@ -3917,7 +3918,7 @@ test "a program that ends in the middle of an upload has its whole reply passed 
     try sendAll(e.client, body);
     const want = "HTTP/1.1 200 OK\r\nContent-Length: 12288\r\nConnection: close\r\n\r\n";
     var got: [want.len + reply_len + 1]u8 = undefined;
-    try testing.expectEqual(want.len + reply_len, try io.socket.recvFull(e.client, &got));
+    try testing.expectEqual(want.len + reply_len, try recvToEnd(e.client, &got));
     try testing.expectEqualStrings(want, got[0..want.len]);
 }
 
@@ -3936,7 +3937,7 @@ test "a client that leaves in its upload to a program that neither reads nor clo
         try sendAll(e.server, reply);
         io.socket.setTimeouts(e.client, 5000);
         var got: [want.len]u8 = undefined;
-        try testing.expectEqual(want.len, try io.socket.recvFull(e.client, &got));
+        try testing.expectEqual(want.len, try recvToEnd(e.client, &got));
         try testing.expectEqualStrings(want, &got);
         const block: [16 * 1024]u8 = @splat('b');
         if (backed_up) {
@@ -3979,13 +3980,13 @@ test "a client that leaves once its whole body is on the way takes none of it ba
     try sendAll(e.client, &body);
     const want = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     var reply: [want.len]u8 = undefined;
-    try testing.expectEqual(want.len, try io.socket.recvFull(e.client, &reply));
+    try testing.expectEqual(want.len, try recvToEnd(e.client, &reply));
     sys.close(e.client);
     // The program begins once the relay had the time to see that the client is gone.
     sys.sleepMs(3 * watch_ms);
     io.socket.setTimeouts(e.server, 5000);
     var got: [body_len]u8 = undefined;
-    try testing.expectEqual(@as(usize, body_len), try io.socket.recvFull(e.server, &got));
+    try testing.expectEqual(@as(usize, body_len), try recvToEnd(e.server, &got));
     try expectEnd(e.server);
 }
 
@@ -4009,7 +4010,7 @@ test "a program that refuses an upload from its head is heard, though the body's
     defer relay.join();
     io.socket.setTimeouts(e.client, 5000);
     var got: [256]u8 = undefined;
-    const n = try io.socket.recvFull(e.client, &got);
+    const n = try recvToEnd(e.client, &got);
     try testing.expectEqualStrings("HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntoo big", got[0..n]);
 }
 
@@ -4044,7 +4045,7 @@ test "a signal that interrupts the relay's wait ends neither a request nor a raw
             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
         io.socket.setTimeouts(e.client, 5000);
         var got: [128]u8 = undefined;
-        try testing.expectEqual(want.len, try io.socket.recvFull(e.client, got[0..want.len]));
+        try testing.expectEqual(want.len, try recvToEnd(e.client, got[0..want.len]));
         try testing.expectEqualStrings(want, got[0..want.len]);
         _ = c.shutdown(e.client, c.SHUT.WR);
     }
@@ -4066,7 +4067,7 @@ test "a connection that is not HTTP carries much both ways at once" {
     io.socket.setTimeouts(e.client, 10_000);
     const got = try testing.allocator.alloc(u8, len + 1);
     defer testing.allocator.free(got);
-    const n = try io.socket.recvFull(e.client, got);
+    const n = try recvToEnd(e.client, got);
     try testing.expectEqual(@as(usize, len), n);
     try testing.expect(std.mem.eql(u8, sent, got[0..n]));
 }

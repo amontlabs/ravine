@@ -1570,7 +1570,7 @@ fn caseStopShutdownFailsPlainFallback(slot: usize) !void {
         io.socket.setTimeouts(fd, 5000);
         try io.socket.sendAll(fd, "shutdown\n");
         var buf: [3]u8 = undefined;
-        const n = try io.socket.recvFull(fd, &buf);
+        const n = try recvToEnd(fd, &buf);
         try testing.expectEqualStrings("ok\n", buf[0..n]);
     }
     try run.finish();
@@ -1622,7 +1622,7 @@ test "the prep boot answers shutdown as prep-base.sh sends it, and ends with not
         io.socket.setTimeouts(fd, 5000);
         try io.socket.sendAll(fd, "shutdown\n");
         var buf: [3]u8 = undefined;
-        const n = try io.socket.recvFull(fd, &buf);
+        const n = try recvToEnd(fd, &buf);
         try testing.expectEqualStrings("ok\n", buf[0..n]);
     }
     t.join();
@@ -2282,6 +2282,20 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
 }
 
+/// Reads `fd` until `buf` is full or its peer ended, and returns how much. Each part is waited for
+/// with `poll`: on macOS a `read` that goes to sleep as its peer ends the writing side of a Unix
+/// socket may not be woken, and sleeps to the socket's own time limit, or for ever.
+pub fn recvToEnd(fd: sys.Fd, buf: []u8) !usize {
+    var n: usize = 0;
+    while (n < buf.len) {
+        if (!try io.socket.pollReadable(fd, 10_000)) return error.Timeout;
+        const got = (try io.socket.recvSome(fd, buf[n..])) orelse continue;
+        if (got == 0) break;
+        n += got;
+    }
+    return n;
+}
+
 /// A callback in the middle of its exchange: the browser asked, and the guest was sent the request
 /// and says nothing yet.
 const Exchange = struct {
@@ -2318,7 +2332,7 @@ const Exchange = struct {
         errdefer sys.close(e.guest);
         io.socket.setTimeouts(e.guest, 5000);
         var got: [512]u8 = undefined;
-        const n = try io.socket.recvFull(e.guest, &got);
+        const n = try recvToEnd(e.guest, &got);
         try testing.expectEqualStrings("SILC", got[0..4]);
         try testing.expectEqual(port, std.mem.readInt(u16, got[4..6], .big));
         try testing.expectEqualStrings(text, got[6..n]);
@@ -2332,18 +2346,6 @@ const Exchange = struct {
         removeTree(e.dir.path());
     }
 };
-
-/// Reads what the helper sends the guest on `fd` to its end. macOS gives an accepted socket the
-/// listener's O_NONBLOCK, so each read waits for the bytes first.
-fn readRequest(fd: sys.Fd, buf: []u8) ![]u8 {
-    var n: usize = 0;
-    while (try io.socket.pollReadable(fd, 5000)) {
-        const got = (try io.socket.recvSome(fd, buf[n..])) orelse continue;
-        if (got == 0) return buf[0..n];
-        n += got;
-    }
-    return error.Timeout;
-}
 
 /// The sign-ins of one computer whose engine closes no port, as one from before that does.
 const Unclosed = struct {
@@ -2388,11 +2390,11 @@ const Unclosed = struct {
         {
             defer sys.close(guest);
             var got: [512]u8 = undefined;
-            _ = try readRequest(guest, &got);
+            _ = try recvToEnd(guest, &got);
             try io.socket.sendAll(guest, "HTTP/1.1 200 OK\r\n\r\n");
         }
         var page: [2048]u8 = undefined;
-        const n = try io.socket.recvFull(browser, &page);
+        const n = try recvToEnd(browser, &page);
         try testing.expectEqualStrings(signin.answer.received_page, page[0..n]);
     }
 
@@ -2445,7 +2447,7 @@ test "a callback port closes at once while the computer has not answered" {
     e.ports.close(3);
     try testing.expect(elapsedMs(start) < 2000);
     var page: [2048]u8 = undefined;
-    const n = try io.socket.recvFull(e.browser, &page);
+    const n = try recvToEnd(e.browser, &page);
     try testing.expectEqualStrings(signin.answer.unclear_page, page[0..n]);
 }
 
@@ -2455,7 +2457,7 @@ test "a program that answers and keeps its connection is a sign-in that arrived"
     defer e.end();
     try io.socket.sendAll(e.guest, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n<script>");
     var page: [2048]u8 = undefined;
-    const n = try io.socket.recvFull(e.browser, &page);
+    const n = try recvToEnd(e.browser, &page);
     try testing.expectEqualStrings(signin.answer.received_page, page[0..n]);
     const start = try sys.tryAwakeNs();
     e.ports.close(3);
@@ -2481,7 +2483,7 @@ fn caseAuthorityServedOnCaSock(slot: usize) !void {
     const sock = try w.socketAt(&sb, .ca);
     var first_buf: [8192]u8 = undefined;
     const first_conn = try io.socket.connect(sock);
-    const n = try io.socket.recvFull(first_conn, &first_buf);
+    const n = try recvToEnd(first_conn, &first_buf);
     sys.close(first_conn);
     const pem = first_buf[0..n];
     try testing.expect(std.mem.startsWith(u8, pem, "-----BEGIN CERTIFICATE-----\n"));
@@ -2513,7 +2515,7 @@ fn caseAuthorityServedOnCaSock(slot: usize) !void {
         const conn = try io.socket.connect(sock);
         defer sys.close(conn);
         var got: [8192]u8 = undefined;
-        const m = try io.socket.recvFull(conn, &got);
+        const m = try recvToEnd(conn, &got);
         try testing.expectEqualStrings(pem, got[0..m]);
     }
     try run.stop();
@@ -2579,7 +2581,7 @@ fn caseCaDelayedReader(slot: usize) !void {
     defer sys.close(fd);
     sys.sleepMs(20);
     var got: [8192]u8 = undefined;
-    const n = try io.socket.recvFull(fd, &got);
+    const n = try recvToEnd(fd, &got);
     const pem = run.r.net.authority_pem orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(pem, got[0..n]);
     try run.stop();
@@ -2606,7 +2608,7 @@ fn caseSigninFrameTimeout(slot: usize) !void {
         sys.sleepMs(300);
         try io.socket.sendAll(fd, "I");
         var one: [1]u8 = undefined;
-        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &one));
+        try testing.expectEqual(@as(usize, 0), try recvToEnd(fd, &one));
         const took = (try sys.tryAwakeNs()) - start;
         try testing.expect(took < 750 * std.time.ns_per_ms);
         try testing.expectEqual(@as(u64, 1), run.r.links.timed_out);
@@ -2657,7 +2659,7 @@ fn caseCaSockHalfClose(slot: usize) !void {
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);
         var got: [8192]u8 = undefined;
-        const n = try io.socket.recvFull(fd, &got);
+        const n = try recvToEnd(fd, &got);
         try testing.expectEqualStrings(pem, got[0..n]);
         // libkrun reads a full close as a hang-up on its write filter and drops the proxy; a
         // reader that has the text and its end still sees no hang-up while it holds the socket.
@@ -2673,7 +2675,7 @@ fn caseCaSockHalfClose(slot: usize) !void {
     const fd = try io.socket.connect(sock);
     defer sys.close(fd);
     var got: [8192]u8 = undefined;
-    const n = try io.socket.recvFull(fd, &got);
+    const n = try recvToEnd(fd, &got);
     try testing.expectEqualStrings(pem, got[0..n]);
     try testing.expect((try sys.tryAwakeNs()) - start < 250 * std.time.ns_per_ms);
     try run.stop();
@@ -2694,7 +2696,7 @@ fn caseCaSockTimeout(slot: usize) !void {
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);
         var got: [8192]u8 = undefined;
-        _ = try io.socket.recvFull(fd, &got);
+        _ = try recvToEnd(fd, &got);
         try testing.expect(!try hungUp(fd, 50));
         // Bounded from the connection, then the helper closes it.
         try testing.expect(try hungUp(fd, 2000));
@@ -2706,7 +2708,7 @@ fn caseCaSockTimeout(slot: usize) !void {
     const fd = try io.socket.connect(sock);
     defer sys.close(fd);
     var got: [8192]u8 = undefined;
-    _ = try io.socket.recvFull(fd, &got);
+    _ = try recvToEnd(fd, &got);
     const start = try sys.tryAwakeNs();
     run.r.net.ca.stop();
     run.r.net.ca_running = false;
@@ -3230,7 +3232,7 @@ test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking se
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);
         var buf: [256]u8 = undefined;
-        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &buf));
+        try testing.expectEqual(@as(usize, 0), try recvToEnd(fd, &buf));
     }
 
     try expectOk(try ask(run.r, .{ .attach_secret = .{
@@ -3247,7 +3249,7 @@ test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking se
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);
         var buf: [512]u8 = undefined;
-        const n = try io.socket.recvFull(fd, &buf);
+        const n = try recvToEnd(fd, &buf);
         try testing.expectEqualStrings("ANTHROPIC_API_KEY=ravine-secret-0000000000000005\n", buf[0..n]);
         try testing.expect(std.mem.indexOf(u8, buf[0..n], "sk-ant-top-secret") == null);
     }
@@ -3260,7 +3262,7 @@ test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking se
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);
         var buf: [512]u8 = undefined;
-        const n = try io.socket.recvFull(fd, &buf);
+        const n = try recvToEnd(fd, &buf);
         try testing.expectEqualStrings("ANTHROPIC_KEY_V2=ravine-secret-0000000000000005\n", buf[0..n]);
     }
 
@@ -3270,7 +3272,7 @@ test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking se
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);
         var buf: [256]u8 = undefined;
-        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &buf));
+        try testing.expectEqual(@as(usize, 0), try recvToEnd(fd, &buf));
     }
     try run.stop();
 }
