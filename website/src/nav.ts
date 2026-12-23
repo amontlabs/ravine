@@ -349,8 +349,13 @@ export function installNavigation({
     const targetPage = routeForPath(url.pathname);
     // Whatever was still loading is no longer what the reader wants.
     navSeq++;
-    if (targetPage === current.page) remember();
-    if (!targetPage || targetPage === current.page) return;
+    if (targetPage === current.page) {
+      remember();
+      // Another entry of Home may name another walkthrough. The Workshop follows its addresses by itself.
+      if (targetPage === 'home') current.activate(url);
+      return;
+    }
+    if (!targetPage) return;
     void navigateTo(url, 'pop');
   };
 

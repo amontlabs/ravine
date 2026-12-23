@@ -513,6 +513,23 @@ describe('persistent shell router (nav.ts)', () => {
     expect(assign).toHaveBeenCalledTimes(1);
   });
 
+  it('tells Home the address of a back step between two of its own entries', async () => {
+    const dom = mountShell('home');
+    window.history.replaceState(null, '', '/?watch=architecture');
+    const home = makeController('home', dom.main);
+    const workshop = makeController('workshop');
+    activeNav = installNavigation({
+      initial: home.controller,
+      loaders: { home: async () => home.controller, workshop: async () => workshop.controller },
+      prewarmOnIdle: false,
+    });
+    window.history.pushState(null, '', '/');
+    window.history.back();
+    await vi.waitFor(() => expect(home.lastUrl()?.search).toBe('?watch=architecture'));
+    // The page never left the document.
+    expect(home.events).toEqual(['activate:home']);
+  });
+
   it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
     const dom = mountShell('home');
     const home = makeController('home', dom.main);
