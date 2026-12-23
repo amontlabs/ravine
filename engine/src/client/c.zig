@@ -1811,12 +1811,68 @@ pub export fn ravine_record_verify(h: RavineClient, computer: u64, out: ?*Ravine
     return readActionJson(h, out, .record, .verify, &.{ .computer = recordOf(computer) });
 }
 
+/// How often opinions are read again whose file was cut meanwhile, before what was read of it stands.
+const opinions_tries = 3;
+
 pub export fn ravine_record_opinions(h: RavineClient, computer: u64, limit: RavineOptU32, after_line: RavineOptU64, out: ?*RavineBuf) RavineStatus {
-    return readAllLines(h, out, client_mod.OpinionsPages, .{
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const call = Call.begin(h, &st) orelse return st;
+    defer call.end();
+    const query: api.OpinionsQuery = .{
         .computer = idOf(api.ComputerId, computer),
         .limit = if (limit.present) limit.value else null,
         .after_line = if (after_line.present) after_line.value else null,
-    });
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(g.gpa);
+    for (0..opinions_tries) |_| switch (readOpinions(&call.client.reads, &query, &text) catch |err| return fromError(err)) {
+        .ok => |of_one_file| if (of_one_file) break,
+        .refused => |code| return refused(code),
+    };
+    const owned = text.toOwnedSlice(g.gpa) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return handOutOwned(o, owned);
+}
+
+/// Reads the opinions `first` asks for into `text`, page after page. The helper takes back the end of
+/// their file when it could not write it whole, and may have written others there before the next page
+/// is asked for: each page begins with the last line of the one before. False when that line is there
+/// no more; `text` then holds what came before.
+fn readOpinions(reads: *ReadClient, first: *const api.OpinionsQuery, text: *std.ArrayList(u8)) client_mod.Error!client_mod.Result(bool) {
+    text.clearRetainingCapacity();
+    var query = first.*;
+    var lines: u32 = 0;
+    // The number of the last line read, and whether the next page begins with it.
+    var last: ?u64 = null;
+    var again = false;
+    for (0..client_mod.pages_max) |_| {
+        const page = switch (client_mod.replyAs(.record_opinions, try reads.readActionReplyBorrowed(.record, .opinions, &query))) {
+            .answer => |p| p,
+            .refused => |code| return .{ .refused = code },
+            .other => return error.ProtocolViolation,
+        };
+        var got = page.lines.slice();
+        if (again) {
+            const held = text.items[if (std.mem.findScalarLast(u8, text.items[0 .. text.items.len - 1], '\n')) |nl| nl + 1 else 0..];
+            if (!std.mem.startsWith(u8, got, held)) return .{ .ok = false };
+            got = got[held.len..];
+        }
+        try text.appendSlice(g.gpa, got);
+        lines +|= @intCast(std.mem.countScalar(u8, got, '\n'));
+        const next = page.next_seq orelse return .{ .ok = true };
+        if (first.limit) |max| if (lines >= max) return .{ .ok = true };
+        // A page with room for the line before alone: the next goes on past it.
+        const stays = again and got.len == 0 and next == last.?;
+        if (next <= (last orelse first.after_line orelse 0) and !stays) return error.ProtocolViolation;
+        last = next;
+        again = !stays and text.items.len > 0;
+        query.after_line = if (again) next - 1 else next;
+        if (first.limit) |max| query.limit = max - lines + @intFromBool(again);
+    }
+    return error.ProtocolViolation;
 }
 
 // receipts -------------------------------------------------------------------------------------

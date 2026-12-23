@@ -506,7 +506,8 @@ RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBu
 RavineStatus ravine_record_disk_gap_is_loss(RavineStr reason, bool *out_loss);
 RavineStatus ravine_record_verify(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Matcher opinions for one computer, stored apart from its record (opinions.jsonl), one JSON
- * object per line. An opinion is never a fact. after_line is 1-based. */
+ * object per line. An opinion is never a fact. after_line is 1-based. The end of the file can be taken
+ * back and written again while it is read: the lines handed out are of the file as it was at one time. */
 RavineStatus ravine_record_opinions(RavineClient client, uint64_t computer, RavineOptU32 limit, RavineOptU64 after_line, RavineBuf *out_jsonl);
 
 /* receipts. A receipt is named by the checkpoint that ends it.

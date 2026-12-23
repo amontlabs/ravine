@@ -1496,6 +1496,80 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     try r.stop(gpa);
 }
 
+/// A computer's opinions as an engine hands them out, three lines a page, whose file the helper cuts
+/// and writes again once a page was read: what its append could not write whole is taken off.
+const CutOpinions = struct {
+    const before = [_][]const u8{ "{\"n\":1}", "{\"n\":2}", "{\"n\":3}", "{\"n\":4}" };
+    const after = [_][]const u8{ "{\"n\":1}", "{\"n\":2}", "{\"new\":3}", "{\"new\":4}", "{\"new\":5}", "{\"new\":6}", "{\"new\":7}" };
+    var asks: std.atomic.Value(usize) = .init(0);
+    /// The file is another one each time it is asked for.
+    var restless: bool = false;
+    /// Said for the line the next page starts after, in place of the last one handed out.
+    var says_next: ?u64 = null;
+
+    fn answer(call: *const api.ReadCall, out: *api.ReplyBody) bool {
+        const q = switch (call.*) {
+            .record => |r| switch (r) {
+                .opinions => |q| q,
+                else => return false,
+            },
+            else => return false,
+        };
+        const n = asks.fetchAdd(1, .monotonic);
+        const file: []const []const u8 = if (n == 0 or (restless and n % 2 == 0)) &before else &after;
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const from: usize = @intCast(q.after_line orelse 0);
+        const upto = @min(file.len, from + @min(3, q.limit orelse 3));
+        for (file[from..upto]) |l| w.print("{s}\n", .{l}) catch return false;
+        out.* = .{ .read = .{ .record_opinions = .{ .lines = api.RecordText.init(w.buffered()) catch return false, .next_seq = if (upto < file.len) says_next orelse upto else null } } };
+        return true;
+    }
+};
+
+test "opinions whose file is cut and written again between two pages are read again, never half of each" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-cut-opinions");
+    defer tmp.remove();
+    const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
+    defer fake.stop();
+    fake.answer_read = CutOpinions.answer;
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    const whole = "{\"n\":1}\n{\"n\":2}\n{\"new\":3}\n{\"new\":4}\n{\"new\":5}\n{\"new\":6}\n{\"new\":7}\n";
+    for ([_]struct { limit: ?u32, want: []const u8 }{
+        .{ .limit = null, .want = whole },
+        .{ .limit = 5, .want = whole[0..std.mem.find(u8, whole, "{\"new\":6}").?] },
+        .{ .limit = 3, .want = "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n" },
+    }) |case| {
+        CutOpinions.asks.store(0, .monotonic);
+        var out: ravine.RavineBuf = undefined;
+        try expectOk(ravine.ravine_record_opinions(a, 1, .{ .present = case.limit != null, .value = case.limit orelse 0 }, .{ .present = false, .value = 0 }, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try testing.expectEqualStrings(case.want, bufText(&out));
+    }
+    // One that is never the same is read as far as it was, and no further.
+    CutOpinions.restless = true;
+    defer CutOpinions.restless = false;
+    CutOpinions.asks.store(0, .monotonic);
+    var out: ravine.RavineBuf = undefined;
+    try expectOk(ravine.ravine_record_opinions(a, 1, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    defer _ = ravine.ravine_buf_free(&out);
+    try testing.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n", bufText(&out));
+    try testing.expect(CutOpinions.asks.load(.monotonic) <= 16);
+    // An engine whose pages do not move on is not followed.
+    CutOpinions.restless = false;
+    defer CutOpinions.says_next = null;
+    for ([_]u64{ 0, 2 }) |next| {
+        CutOpinions.says_next = next;
+        CutOpinions.asks.store(1, .monotonic);
+        var none: ravine.RavineBuf = undefined;
+        try expectCode(h.RAVINE_PROTOCOL_VIOLATION, ravine.ravine_record_opinions(a, 1, .{ .present = false, .value = 0 }, .{ .present = true, .value = 2 }, &none));
+    }
+}
+
 test "a follow says which of the imports it tells copied a folder that Git ignores" {
     try begin();
     defer endChecked();
