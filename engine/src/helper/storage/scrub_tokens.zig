@@ -80,22 +80,30 @@ const wordy = [_][]const u8{ "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-", 
 
 /// Whether prefix `t` at `i` is a part of a word or a name, and starts no token. A letter or a digit
 /// before it makes it one, and small letters alone after `sk-admin-` and its like. Neither does when
-/// what follows is a key: programs put a text right behind another, and before a key's own length.
+/// what follows is a key, or when the run ends at a line end, escape, NUL or non-text byte where a
+/// key may have been cut.
 fn isWord(bytes: []const u8, i: usize, t: []const u8) bool {
     if (!isAny(t, &wordy)) return false;
-    const run = bytes[i + t.len .. runEnd(bytes, i + t.len, token_span_max)];
-    if (std.mem.eql(u8, t, "sk-ant-") and startsKind(run)) return false;
+    const end = runEnd(bytes, i + t.len, token_span_max);
+    const run = bytes[i + t.len .. end];
+    const cut = end == bytes.len or switch (bytes[end]) {
+        '\n', '\r', '\\', 0 => true,
+        else => bytes[end] < 0x20 or bytes[end] >= 0x7f,
+    };
+    if (std.mem.eql(u8, t, "sk-ant-") and startsKind(run, cut)) return false;
     if (i > 0 and std.ascii.isAlphanumeric(bytes[i - 1]) and !escapeEndsAt(bytes, i)) {
         return !hasForm(bytes, i, t) and !isRandom(denseStart(run));
     }
     if (!std.mem.startsWith(u8, t, "sk-")) return false;
+    if (cut) return false;
     return plain(run) >= 4 and std.mem.indexOfNone(u8, run, letters ++ "-_.") == null;
 }
 
 /// Whether `run`, after `sk-ant-`, says a kind of key and its version, or is cut within the kind.
-fn startsKind(run: []const u8) bool {
+fn startsKind(run: []const u8, cut: bool) bool {
     for ([_][]const u8{ "api", "oat", "ort", "sid", "admin" }) |kind| {
         if (std.mem.eql(u8, run, kind)) return true;
+        if (cut and run.len >= 3 and std.mem.startsWith(u8, kind, run)) return true;
         if (!std.mem.startsWith(u8, run, kind)) continue;
         const version = std.mem.indexOfNone(u8, run[kind.len..], digits) orelse return true;
         if (version == 2 and run[kind.len + 2] == '-') return true;
@@ -352,4 +360,20 @@ test "a name of words that starts like a key holds none, and a key in a name is 
             if (std.mem.indexOf(u8, k, prefix) != null) break;
         } else return error.TestUnexpectedResult;
     }
+}
+
+test "an OpenAI or Anthropic key cut right after a few lowercase letters is still scrubbed" {
+    const cut_cases = [_]struct { []const u8, []const u8 }{
+        .{ "sk-proj-abcd\n", "sk-proj-" },
+        .{ "sk-admin-wxyz\\", "sk-admin-" },
+        .{ "sk-svcacct-qrst\x00", "sk-svcacct-" },
+        .{ "sk-proj-abcd", "sk-proj-" },
+        .{ "sk-ant-admi\n", "sk-ant-" },
+    };
+    for (cut_cases) |cs| {
+        try testing.expect(tokenEnd(cs[0], 0, cs[1]) != null);
+    }
+    // Identifier words followed by a newline or quote stay untouched.
+    try testing.expect(tokenEnd("import \"./task-admin-list\n", 12, "sk-admin-") == null);
+    try testing.expect(tokenEnd("\"sk-admin-list\"", 1, "sk-admin-") == null);
 }
