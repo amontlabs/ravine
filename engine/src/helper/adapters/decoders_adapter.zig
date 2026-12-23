@@ -1308,3 +1308,58 @@ test "a model call is read as one however its path is written, where its host re
     const google = try callOnce("open", "generativelanguage.googleapis.com", "/v1beta//models/gemini-3-pro:generateContent/", "{\"contents\":[]}", &rb);
     try testing.expect(std.mem.find(u8, google.record, "\"model_asked\":\"gemini-3-pro\"") != null);
 }
+
+/// A program's WebSocket with OpenAI's Responses, open through the boundary of an open computer.
+const ModelSocket = struct {
+    adapter: Adapter,
+    h: *boundary.relay.Harness,
+    t: *boundary.relay.TestConn,
+    buf: [8192]u8 = undefined,
+
+    fn open(s: *ModelSocket) !void {
+        s.adapter = Adapter.init(testing.allocator);
+        s.h = try boundary.relay.Harness.create(modelPolicy("open", "api.openai.com"), s.adapter.decoders());
+        errdefer s.h.destroy();
+        s.t = try boundary.relay.TestConn.open(s.h, "api.openai.com");
+        errdefer s.t.close();
+        try s.t.program.write("GET /v1/responses HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        _ = try s.t.host.message(&s.buf);
+        try s.t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+        _ = try s.t.program.message(&s.buf);
+    }
+
+    /// One side sends `text` as one message, and the other gets it whole.
+    fn say(s: *ModelSocket, side: model.Side, text: []const u8) !void {
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(testing.allocator);
+        const mask: ?[4]u8 = if (side == .request) .{ 1, 2, 3, 4 } else null;
+        try boundary.ws.writeFrame(&frame, testing.allocator, .text, true, false, mask, text);
+        const from = if (side == .request) s.t.program else s.t.host;
+        const to = if (side == .request) s.t.host else s.t.program;
+        try from.write(frame.items);
+        var got: usize = 0;
+        while (got < frame.items.len) {
+            const n = try to.readSome(&s.buf);
+            if (n == 0) return error.Ended;
+            got += n;
+        }
+    }
+
+    /// Ends the connection and gives what the record holds.
+    fn end(s: *ModelSocket) ![]const u8 {
+        s.t.close();
+        return s.h.lines();
+    }
+};
+
+test "a message sent on a WebSocket that cannot be read is counted as sent and not read" {
+    var s: ModelSocket = undefined;
+    try s.open();
+    defer s.h.destroy();
+    try s.say(.request, "{\"type\":\"response.create\",\"temperature\":1.0123456789012345678901234567890123456789012345678901234567890123456789,\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    try s.say(.request, "{\"type\":\"response.create\",\"model\":\"gpt-6\",\"input\":\"hi\"}");
+    const lines = try s.end();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"websocket\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"sent_not_read\":1") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"received_not_read\":0") != null);
+}

@@ -4788,6 +4788,11 @@ const Exchange = struct {
         });
     }
 
+    /// Ends the reader of one direction's messages, and says how many it could not read.
+    fn finishMessages(body: *model.MaybeReader) u64 {
+        return if (body.reader) |reader| reader.finishReply().unread else 0;
+    }
+
     /// After `101 Switching Protocols`: the connection is a WebSocket. Every read host's frames
     /// are validated frame by frame, `permessage-deflate` is decoded in place, and when secrets
     /// are attached every payload is searched before forwarding (`ending-the-encrypted-connection-v2`).
@@ -4810,7 +4815,7 @@ const Exchange = struct {
                 self.request_body.reader = d.open(r, .request, .messages, self.sink.sink());
                 self.reply_body.reader = d.open(r, .reply, .messages, self.sink.sink());
             }
-            up_tap = .{ .body = &self.request_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.client_no_context_takeover, .scratch = self.dscratch };
+            up_tap = .{ .body = &self.request_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.client_no_context_takeover, .reader_counts = true, .scratch = self.dscratch };
             down_tap = .{ .body = &self.reply_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.server_no_context_takeover, .reader_counts = true, .scratch = self.dscratch };
         }
         // Every read host inspects host frames (validating framing/RSV bits/unmasked server frames
@@ -4852,8 +4857,10 @@ const Exchange = struct {
         if (frames.r) |r| self.noteRemovals(&r.removals, "websocket");
         self.noteRemovals(&frames.control_removals, "websocket-control");
         if (up_tap) |up| if (down_tap) |down| {
-            const replies: model.ReplyRead = if (self.reply_body.reader) |rd| rd.finishReply() else .{ .documents = 0, .unread = 0, .lone_halves = 0 };
-            self.note("\"websocket\",\"sent_not_read\":{d},\"received_not_read\":{d}", .{ up.unread, down.unread + replies.unread });
+            // A message a reader could not read was sent on all the same: each side counts its own.
+            const sent = finishMessages(&self.request_body);
+            const received = finishMessages(&self.reply_body);
+            self.note("\"websocket\",\"sent_not_read\":{d},\"received_not_read\":{d}", .{ up.unread + sent, down.unread + received });
         };
     }
 };
@@ -5107,13 +5114,13 @@ pub const Harness = struct {
 };
 
 /// One connection to `host`, decided by the policy in force and run on its own thread.
-const TestConn = struct {
+pub const TestConn = struct {
     conn: Connection,
     program: Peer,
     host: Peer,
     thread: std.Thread = undefined,
 
-    fn open(h: *Harness, host: []const u8) !*TestConn {
+    pub fn open(h: *Harness, host: []const u8) !*TestConn {
         const t = try make(h, host);
         t.thread = try std.Thread.spawn(.{}, run, .{t});
         return t;
@@ -5143,7 +5150,7 @@ const TestConn = struct {
         t.conn.leave();
     }
 
-    fn close(t: *TestConn) void {
+    pub fn close(t: *TestConn) void {
         _ = c.close(t.program.fd);
         _ = c.close(t.host.fd);
         t.thread.join();
