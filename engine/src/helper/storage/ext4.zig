@@ -72,6 +72,8 @@ pub const orphan_block_magic = 0x0b10ca04;
 pub const orphan_block_slots = (block_size - 8) / 4;
 pub const orphan_block_magic_at = orphan_block_slots * 4;
 pub const ro_sparse_super = 0x1;
+pub const ro_gdt_csum = 0x10;
+pub const ro_metadata_csum = 0x400;
 pub const incompat_flex_bg = 0x200;
 pub const incompat_csum_seed = 0x2000;
 
@@ -134,7 +136,8 @@ pub const FdBlockReader = struct {
     }
 };
 
-pub const Group = struct { bbitmap: u64, ibitmap: u64, itable: u64, flags: u16 };
+/// `unused` is how many inodes at the end of the group's table were never used, 0 when it does not say.
+pub const Group = struct { bbitmap: u64, ibitmap: u64, itable: u64, flags: u16, unused: u32 };
 
 /// Where everything of one filesystem lies.
 pub const Geo = struct {
@@ -222,6 +225,8 @@ pub const Geo = struct {
         errdefer gpa.free(geo.groups);
         var block: Block = undefined;
         var loaded: ?u64 = null;
+        // A group counts its inodes never used only when its descriptor carries a checksum.
+        const counts_unused = ro & (ro_gdt_csum | ro_metadata_csum) != 0;
         for (geo.groups, 0..) |*g, gi| {
             const off = @as(u64, gi) * desc_size;
             const at = first_data + 1 + off / block_size;
@@ -237,6 +242,7 @@ pub const Geo = struct {
                 .ibitmap = @as(u64, le32(d, 4)) | if (big) @as(u64, le32(d, 0x24)) << 32 else 0,
                 .itable = @as(u64, le32(d, 8)) | if (big) @as(u64, le32(d, 0x28)) << 32 else 0,
                 .flags = le16(d, 0x12),
+                .unused = if (!counts_unused) 0 else @as(u32, le16(d, 0x1C)) | if (big) @as(u32, le16(d, 0x32)) << 16 else 0,
             };
             if (!geo.within(g.bbitmap, 1) or !geo.within(g.ibitmap, 1) or !geo.within(g.itable, itable_blocks)) return error.Descriptor;
         }

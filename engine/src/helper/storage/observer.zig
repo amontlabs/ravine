@@ -22,6 +22,13 @@
 //! the cache cannot hold, is given up and the log followed again from the first descriptor of a
 //! later one.
 //!
+//! A fact names its file by the path the disk gives it when the fact is given. The names of a
+//! transaction are taken before any fact of it, so a file made and written in one is named in
+//! both. A name the observer did not see given, as every one the disk held before it started, is
+//! read from the disk: a directory's through its "..", any other file's through one walk of the
+//! directories, made as far as a name is missed. `<orphan INO>` is left for an inode no directory
+//! names, as a file still open after its last name went.
+//!
 //! What it cannot follow is an explicit gap, never a silence: a journal block of a transaction
 //! already applied, a metadata block written outside the journal that no commit accounts for, a
 //! transaction or a structure the readers refuse, a name longer than a fact holds, a table full,
@@ -49,8 +56,11 @@ pub const Limits = struct {
     dir_blocks: u32 = 2048,
     /// Extents of files known, with their file.
     owners: u32 = 4096,
-    /// Names known, for paths.
+    /// Names kept at hand, for paths. The one given longest ago makes room for a new one, and is
+    /// read from the disk again when it is needed.
     names: u32 = 4096,
+    /// The most inodes whose directory is remembered: at most one a slot, by the inode's number.
+    parents: u32 = 1 << 20,
 };
 
 pub const GapReason = enum {
@@ -106,6 +116,11 @@ const none = std.math.maxInt(u32);
 const resyncs_max = 4;
 /// The most blocks of an extent tree read for one inode.
 const tree_max = 64;
+/// The most blocks of one directory read for a name.
+const dir_read_max = 1024;
+/// The most blocks one missing name reads of the walk of the directories: the walk goes on from
+/// there at the next one.
+const walk_step_max = 32768;
 const root_ino = 2;
 
 /// A hash map whose capacity is fixed at the start: it never grows, and a new key past the
@@ -362,7 +377,10 @@ const Known = struct {
 /// A kept journal block, by position.
 const Slot = struct { pos: u32 = 0, live: bool = false, data: Block = undefined };
 const Shadow = struct { block: u64, data: Block };
-const NameRec = struct { parent: u32, len: u8, name: [255]u8 };
+const NameRec = struct { ino: u32, parent: u32, len: u8, name: [255]u8 };
+/// The directory an inode was last seen named in: where to look for its name, never the name's
+/// proof. `ino` is 0 in a slot that holds none.
+const Parent = struct { ino: u32 = 0, dir: u32 = 0 };
 /// A run of the journal inode: `len` filesystem blocks from `pblk` hold the positions from `pos`.
 const JRun = struct { pblk: u64, len: u64, pos: u32 };
 /// An inode table: the blocks from `start` hold the inodes of `group`.
@@ -463,6 +481,15 @@ pub const Observer = struct {
     names: []NameRec,
     name_free: std.ArrayList(u32) = .empty,
     name_at: Table(u32, u32),
+    /// The name to let go of next when a new one needs room.
+    name_oldest: u32 = 0,
+    /// By inode number modulo the length, a power of two.
+    parents: []Parent,
+    /// The next inode the walk of the directories reads; past the last, it is over.
+    walk_ino: u64 = 1,
+    /// Where a name's search reads extents: a fact is given while `exts` is in use.
+    find_exts: []ext4.Extent,
+    find_tree: []u64,
     /// The filesystem's own blocks, sorted and merged.
     meta: []ext4.Range,
     itables: []ITable,
@@ -507,6 +534,9 @@ pub const Observer = struct {
             .owners = .{ .runs = &.{}, .order = &.{}, .files = &.{}, .by_ino = .{} },
             .names = &.{},
             .name_at = .{},
+            .parents = &.{},
+            .find_exts = &.{},
+            .find_tree = &.{},
             .meta = &.{},
             .itables = &.{},
             .txn_at = .{},
@@ -540,6 +570,11 @@ pub const Observer = struct {
         try self.name_free.ensureTotalCapacityPrecise(gpa, limits.names);
         for (0..limits.names) |i| self.name_free.appendAssumeCapacity(@intCast(limits.names - 1 - i));
         self.name_at = try Table(u32, u32).init(gpa, limits.names);
+        const inodes: u64 = self.geo.inodes_count;
+        self.parents = try gpa.alloc(Parent, std.math.ceilPowerOfTwoAssert(usize, @intCast(@max(1, @min(limits.parents, inodes + 1)))));
+        @memset(self.parents, .{});
+        self.find_exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
+        self.find_tree = try gpa.alloc(u64, tree_max);
         self.txn_tags = try gpa.alloc(jbd2.Tag, limits.journal_blocks);
         self.txn_revoked = try gpa.alloc(u64, limits.journal_blocks);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
@@ -583,6 +618,9 @@ pub const Observer = struct {
         gpa.free(self.names);
         self.name_free.deinit(gpa);
         self.name_at.deinit(gpa);
+        gpa.free(self.parents);
+        gpa.free(self.find_exts);
+        gpa.free(self.find_tree);
         gpa.free(self.meta);
         gpa.free(self.itables);
         gpa.free(self.txn_tags);
@@ -1126,6 +1164,7 @@ pub const Observer = struct {
         self.txn_at.clear();
         defer self.txn_at.clear();
         for (t.tagSlice(), 0..) |tag, i| _ = self.txn_at.put(tag.fs_block, @intCast(i));
+        self.nameTxn(t);
         // Inodes first: a directory's inode names the blocks its entries are in.
         for ([_]bool{ true, false }) |inodes| {
             for (t.tagSlice()) |tag| self.applyTag(t.seq, tag, inodes);
@@ -1135,6 +1174,61 @@ pub const Observer = struct {
             const n = self.inode(ino) catch continue;
             self.fact(t.seq, .{ .op = .create, .file = .{ .dev = self.dev, .ino = ino, .gen = n.generation }, .mode = n.mode, .size = n.size, .metadata = true });
         }
+    }
+
+    /// Takes the names the transaction gives before any fact of it is given: a file's inode and its
+    /// data come before the directory block that names it, and a directory's block may come before
+    /// its parent's. A name it removes stays until the removal is said, for the inode's own change.
+    fn nameTxn(self: *Observer, t: *const jbd2.TxnView) void {
+        var data: Block = undefined;
+        var old: Block = undefined;
+        // The blocks of each directory the transaction changes.
+        for (t.tagSlice()) |tag| {
+            const first = self.firstInodeOf(tag.fs_block) orelse continue;
+            if (!self.txnBlock(tag, &data) or !self.previous(tag.fs_block, &old)) continue;
+            const size = self.geo.inode_size;
+            for (0..block_size / size) |i| {
+                const nb = data[i * size ..][0..size];
+                if (std.mem.eql(u8, old[i * size ..][0..size], nb)) continue;
+                const n = ext4.Inode.parse(nb) catch continue;
+                switch (n.kind()) {
+                    .dir => {},
+                    .file, .link, .other => continue,
+                }
+                if (!n.inUse()) continue;
+                const got = ext4.extents(&self.geo, &n, self.layered(), self.find_exts, self.find_tree) catch continue;
+                // Refused here, it is refused and said again when the inode's change is.
+                _ = self.dirs.add(self, t.seq, first + @as(u32, @intCast(i)), n.generation, self.find_exts[0..got.extents]);
+            }
+        }
+        var ob: [block_size / 8]Name = undefined;
+        var nb: [block_size / 8]Name = undefined;
+        // The names removed first: an inode's new name, in whatever block, is the one that stays.
+        for ([_]bool{ false, true }) |added| {
+            for (t.tagSlice()) |tag| {
+                if (self.firstInodeOf(tag.fs_block) != null) continue;
+                const dir = self.dirs.lookup(tag.fs_block) orelse continue;
+                if (!self.txnBlock(tag, &data) or !self.previous(tag.fs_block, &old)) continue;
+                const olds = ob[0 .. entries(&old, &ob) catch 0];
+                const news = nb[0 .. entries(&data, &nb) catch continue];
+                if (added) {
+                    for (news) |e| if (!has(olds, e)) self.setName(e.ino, dir.ino, e.name);
+                } else {
+                    for (olds) |o| {
+                        if (!has(news, o) and self.name_at.get(o.ino) == null) self.setName(o.ino, dir.ino, o.name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The block of `tag` as its transaction leaves it, in `out`; false when it lies outside the
+    /// filesystem or is not kept.
+    fn txnBlock(self: *Observer, tag: jbd2.Tag, out: *Block) bool {
+        if (!self.geo.within(tag.fs_block, 1)) return false;
+        const copy = get(self, tag.pos) orelse return false;
+        jbd2.Txn.dataOf(tag, copy, out);
+        return true;
     }
 
     fn applyTag(self: *Observer, seq: u32, tag: jbd2.Tag, inodes: bool) void {
@@ -1340,16 +1434,24 @@ pub const Observer = struct {
 
     // --- Names and paths.
 
-    /// Inode `ino` is named `name` in directory `dir`: the last name given wins. A full table
-    /// keeps what it holds, and a path through a name it lacks says `<orphan INO>`.
+    /// Inode `ino` is named `name` in directory `dir`: the last name given wins. With no room, the
+    /// name given longest ago goes.
     fn setName(self: *Observer, ino: u32, dir: u32, name: []const u8) void {
         if (name.len > 255) return;
+        self.setParent(ino, dir);
         const at = self.name_at.get(ino) orelse blk: {
-            const s = self.name_free.pop() orelse return;
+            const s = self.name_free.pop() orelse oldest: {
+                if (self.names.len == 0) return;
+                const o = self.name_oldest;
+                self.name_oldest = @intCast((@as(usize, o) + 1) % self.names.len);
+                self.name_at.remove(self.names[o].ino);
+                break :oldest o;
+            };
             _ = self.name_at.put(ino, s);
             break :blk s;
         };
         const r = &self.names[at];
+        r.ino = ino;
         r.parent = dir;
         r.len = @intCast(name.len);
         @memcpy(r.name[0..name.len], name);
@@ -1363,11 +1465,117 @@ pub const Observer = struct {
         self.name_free.appendAssumeCapacity(at);
     }
 
-    /// The path of inode `ino` from the names this observer saw given, built from its end in
-    /// `out` and never longer than it. A name missing on the way to the root gives
-    /// `<orphan INO>` in its place; a path that would not fit, as a loop of directories would
+    fn setParent(self: *Observer, ino: u32, dir: u32) void {
+        self.parents[ino & (self.parents.len - 1)] = .{ .ino = ino, .dir = dir };
+    }
+
+    /// The name of inode `ino`: the one kept, or the one the disk holds, kept from then on. Null
+    /// when no directory read names it. It is good until the next call.
+    fn nameOf(self: *Observer, ino: u32) ?*const NameRec {
+        if (self.name_at.get(ino)) |i| return &self.names[i];
+        var tried = self.parentSeen(ino);
+        if (tried) |dir| if (self.nameIn(dir, ino)) |r| return r;
+        if (self.parentOfDir(ino)) |dir| return self.nameIn(dir, ino);
+        // Any other file says nowhere which directory names it: the directories are walked, once.
+        var left: usize = walk_step_max;
+        while (self.walk_ino <= self.geo.inodes_count and left > 0) {
+            left -|= self.walkBlock();
+            const dir = self.parentSeen(ino) orelse continue;
+            if (tried == dir) continue;
+            if (self.nameIn(dir, ino)) |r| return r;
+            tried = dir;
+        }
+        return null;
+    }
+
+    /// The directory inode `ino` was last seen named in, if it is remembered.
+    fn parentSeen(self: *const Observer, ino: u32) ?u32 {
+        const p = self.parents[ino & (self.parents.len - 1)];
+        return if (p.ino == ino and ino != 0) p.dir else null;
+    }
+
+    /// The directory that holds directory `ino`, as its ".." says; null when it is no directory.
+    fn parentOfDir(self: *Observer, ino: u32) ?u32 {
+        const n = self.inode(ino) catch return null;
+        var b: Block = undefined;
+        const exts = self.dirExtents(&n) orelse return null;
+        if (exts.len == 0 or exts[0].lblk != 0) return null;
+        self.layered().get(exts[0].pblk, &b) catch return null;
+        // "." is the first entry, 12 bytes long, and ".." the second.
+        if (ext4.le16(&b, 4) != 12 or b[18] != 2 or !std.mem.eql(u8, b[20..22], "..")) return null;
+        return ext4.le32(&b, 12);
+    }
+
+    /// The extents of `n`, in `find_exts`, when it is a directory in use whose tree reads.
+    fn dirExtents(self: *Observer, n: *const ext4.Inode) ?[]const ext4.Extent {
+        switch (n.kind()) {
+            .dir => {},
+            .file, .link, .other => return null,
+        }
+        if (!n.inUse()) return null;
+        const got = ext4.extents(&self.geo, n, self.layered(), self.find_exts, self.find_tree) catch return null;
+        return self.find_exts[0..got.extents];
+    }
+
+    /// The name directory `dir` holds for inode `ino`, kept from then on.
+    fn nameIn(self: *Observer, dir: u32, ino: u32) ?*const NameRec {
+        const n = self.inode(dir) catch return null;
+        var b: Block = undefined;
+        var left: usize = dir_read_max;
+        for (self.dirExtents(&n) orelse return null) |e| {
+            for (0..@min(e.len, left)) |i| {
+                self.layered().get(e.pblk + i, &b) catch continue;
+                var it: ext4.Dirents = .{ .block = &b };
+                while (it.next() catch null) |d| {
+                    if (d.ino != ino) continue;
+                    self.setName(ino, dir, d.name);
+                    return &self.names[self.name_at.get(ino) orelse return null];
+                }
+            }
+            left -|= e.len;
+        }
+        return null;
+    }
+
+    /// Reads one block of the inode tables and remembers, for each entry of the directories in
+    /// it, which directory names it; returns the blocks read. The tables are read in order, so
+    /// the walk needs no list of the directories still to read.
+    fn walkBlock(self: *Observer) usize {
+        const per = block_size / self.geo.inode_size;
+        const first: u32 = @intCast(self.walk_ino);
+        const group = self.geo.groups[(first - 1) / self.geo.ipg];
+        const in_group = (first - 1) % self.geo.ipg;
+        // Inodes the group says were never used.
+        if (group.flags & ext4.bg_inode_uninit != 0 or in_group >= self.geo.ipg -| group.unused) {
+            self.walk_ino += self.geo.ipg - in_group;
+            return 1;
+        }
+        self.walk_ino += per;
+        var table: Block = undefined;
+        self.layered().get(group.itable + in_group / per, &table) catch return 1;
+        var read: usize = 1;
+        var b: Block = undefined;
+        for (0..per) |i| {
+            const dir = first + @as(u32, @intCast(i));
+            const n = ext4.Inode.parse(table[i * self.geo.inode_size ..][0..self.geo.inode_size]) catch continue;
+            var left: usize = dir_read_max;
+            for (self.dirExtents(&n) orelse continue) |e| {
+                for (0..@min(e.len, left)) |k| {
+                    read += 1;
+                    self.layered().get(e.pblk + k, &b) catch continue;
+                    var it: ext4.Dirents = .{ .block = &b };
+                    while (it.next() catch null) |d| self.setParent(d.ino, dir);
+                }
+                left -|= e.len;
+            }
+        }
+        return read;
+    }
+
+    /// The path of inode `ino`, built from its end in `out` and never longer than it. An inode no
+    /// directory names, on the way to the root, gives `<orphan INO>` in its place; a path that would not fit, as a loop of directories would
     /// not, starts again at the inode it could not name, as `<deep INO>/rest`.
-    pub fn path(self: *const Observer, ino: u32, out: *[path_max]u8) []const u8 {
+    pub fn path(self: *Observer, ino: u32, out: *[path_max]u8) []const u8 {
         // Room kept at the front for the longest mark, `<orphan 4294967295>`.
         const mark_max = 20;
         var at: usize = path_max;
@@ -1381,7 +1589,7 @@ pub const Observer = struct {
                 }
                 return out[at..];
             }
-            const r = if (self.name_at.get(cur)) |i| &self.names[i] else return mark(out, at, "orphan", cur);
+            const r = self.nameOf(cur) orelse return mark(out, at, "orphan", cur);
             if (at < mark_max + 1 + r.len) return mark(out, at, "deep", cur);
             at -= r.len;
             @memcpy(out[at..][0..r.len], r.name[0..r.len]);
@@ -1890,6 +2098,130 @@ test "a path past 4096 bytes starts again at the inode it cannot name, and a loo
     // A full table keeps what it holds.
     for (400..500) |i| obs.setName(@intCast(i), root_ino, "z");
     try testing.expect(obs.name_free.items.len == 0);
+}
+
+/// The path said of each fact, as the record says it while the fact is given.
+const PathSink = struct {
+    obs: ?*Observer = null,
+    text: std.ArrayList(u8) = .empty,
+
+    fn emit(ctx: *anyopaque, e: Event) void {
+        const self: *PathSink = @ptrCast(@alignCast(ctx));
+        const obs = self.obs orelse return;
+        switch (e) {
+            .fact => |f| {
+                const file = f.fact.file orelse return;
+                var buf: [path_max]u8 = undefined;
+                self.text.print(testing.allocator, "{s} ", .{@tagName(f.fact.op)}) catch return;
+                if (f.fact.entry) |entry| {
+                    const dir = obs.path(@intCast(entry.parent), &buf);
+                    self.text.print(testing.allocator, "{s}{s}{s}\n", .{ dir, if (std.mem.endsWith(u8, dir, "/")) "" else "/", entry.name.slice() }) catch return;
+                } else self.text.print(testing.allocator, "{s}\n", .{obs.path(@intCast(file.ino), &buf)}) catch return;
+            },
+            .gap, .commit => {},
+        }
+    }
+
+    fn sink(self: *PathSink) Sink {
+        return .{ .ctx = self, .emit = emit };
+    }
+};
+
+test "a file made and written in one transaction is named in every fact of it, whatever the order of its blocks" {
+    const gpa = testing.allocator;
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var said: PathSink = .{};
+    defer said.text.deinit(gpa);
+    var obs = try Observer.init(gpa, r.mr.reader(), said.sink(), 7, .{});
+    defer obs.deinit();
+    said.obs = &obs;
+    // /d/e/f: two directories and a file with its data, all made in one transaction whose
+    // directory blocks come deepest first.
+    try image.makeDir(r.logical, 11, 40, image.root_ino, image.root_block, "d");
+    try image.makeDir(r.logical, 12, 41, 11, 40, "e");
+    try image.makeFile(r.logical, 13, 30, 41, "f", "text");
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), 41, 40, image.root_block }, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "create /d/e/f\n") != null);
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "change /d/e/f\n") != null);
+    try testing.expectEqualStrings("", if (std.mem.indexOf(u8, said.text.items, "<orphan")) |i| said.text.items[i..] else "");
+}
+
+test "a directory and a file the disk held before the observer started are named from the disk" {
+    const gpa = testing.allocator;
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeDir(r.disk, 11, 40, image.root_ino, image.root_block, "etc");
+    try image.makeDir(r.disk, 12, 41, 11, 40, "app");
+    try image.makeFile(r.disk, 13, 30, 41, "conf", "one");
+    r.sync();
+    var said: PathSink = .{};
+    defer said.text.deinit(gpa);
+    var obs = try Observer.init(gpa, r.mr.reader(), said.sink(), 7, .{});
+    defer obs.deinit();
+    said.obs = &obs;
+    // The file already there changes, and a new one is made beside it.
+    image.writeInode(r.logical, 13, 0x8180, 9, 1, 30, 1, 1);
+    try image.makeFile(r.logical, 14, 31, 41, "new", "two");
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(13), 41 }, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "change /etc/app/conf\n") != null);
+    try testing.expect(std.mem.indexOf(u8, said.text.items, "create /etc/app/new\n") != null);
+    try testing.expectEqual(null, std.mem.indexOf(u8, said.text.items, "<orphan"));
+}
+
+test "a file past the names kept is still named, and one with no name left is an orphan" {
+    const gpa = testing.allocator;
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    var obs = try r.observer(.{ .names = 2 });
+    defer obs.deinit();
+    var j: image.Journal = .{};
+    var names: [5][2]u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        n.* = .{ 'f', '0' + @as(u8, @intCast(i)) };
+        try r.makeFile(@intCast(11 + i), n, 30 + i);
+    }
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    var buf: [path_max]u8 = undefined;
+    for (&names, 0..) |n, i| {
+        var want: [3]u8 = .{ '/', n[0], n[1] };
+        try testing.expectEqualStrings(&want, obs.path(@intCast(11 + i), &buf));
+    }
+    // An inode no directory names: open after its last name went.
+    image.writeInode(r.logical, 16, 0x8180, 3, 0, 35, 1, 1);
+    image.setInodeUsed(r.logical, 16, true);
+    try j.commit(r.logical, r.disk, &.{image.inodeBlock(16)}, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expectEqualStrings("<orphan 16>", obs.path(16, &buf));
+}
+
+test "a file's name is the one its directory holds now: a rename and a removal are never said by the name before" {
+    const gpa = testing.allocator;
+    const r = try Rig.init(64, true);
+    defer r.deinit();
+    try image.makeDir(r.disk, 11, 40, image.root_ino, image.root_block, "a");
+    try image.makeFile(r.disk, 13, 30, 40, "old", "x");
+    r.sync();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    var buf: [path_max]u8 = undefined;
+    try testing.expectEqualStrings("/a/old", obs.path(13, &buf));
+    var j: image.Journal = .{};
+    // Moved to the root under another name.
+    image.removeEntry(r.logical, 40, "old");
+    try image.addEntry(r.logical, image.root_block, 13, "moved", 1);
+    try j.commit(r.logical, r.disk, &.{ 40, image.root_block }, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expectEqualStrings("/moved", obs.path(13, &buf));
+    image.removeEntry(r.logical, image.root_block, "moved");
+    try j.commit(r.logical, r.disk, &.{image.root_block}, &r.touched, gpa);
+    r.feed(&obs, &.{});
+    try testing.expectEqualStrings("<orphan 13>", obs.path(13, &buf));
 }
 
 test "known runs never overlap, a newer claim takes the blocks, and the oldest file goes first" {

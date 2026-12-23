@@ -584,7 +584,7 @@ pub const Link = struct {
     }
 
     /// One event of the journal's observer; `obs` names a fact's paths.
-    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*const observer.Observer) void {
+    pub fn diskEvent(l: *Link, ev: observer.Event, obs: ?*observer.Observer) void {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
@@ -1131,7 +1131,7 @@ pub fn kindReads(kind: []const u8) bool {
 
 /// A path of the computer's disk, as the observer names it, in `buf`: the entry's directory and
 /// name when the fact names one, else the inode's own path.
-fn entryPath(buf: *[observer.path_max]u8, out: []u8, obs: ?*const observer.Observer, entry: ?types.Entry, ino: ?u64) ?[]const u8 {
+fn entryPath(buf: *[observer.path_max]u8, out: []u8, obs: ?*observer.Observer, entry: ?types.Entry, ino: ?u64) ?[]const u8 {
     const o = obs orelse return null;
     if (entry) |e| {
         const name = e.name.slice();
@@ -1148,7 +1148,7 @@ fn entryPath(buf: *[observer.path_max]u8, out: []u8, obs: ?*const observer.Obser
 }
 
 /// The fields of a `file_change` line for `fact` of commit `commit`, in `out`.
-pub fn fileChange(out: []u8, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, obs: ?*const observer.Observer) ?[]const u8 {
+pub fn fileChange(out: []u8, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, obs: ?*observer.Observer) ?[]const u8 {
     var path_buf: [observer.path_max]u8 = undefined;
     var path_out: [observer.path_max + 256]u8 = undefined;
     var old_buf: [observer.path_max]u8 = undefined;
