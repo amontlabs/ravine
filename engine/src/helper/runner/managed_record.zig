@@ -2088,9 +2088,11 @@ pub const Opinions = struct {
                 return opinionLine(buf, o.process, @truncate(f.index), if (link) |l| l.lineOf(s, f.line) else .{ .count = null, .n = f.line }, s, f.opinion);
             },
             .report => |r| {
-                // A helper with no record names the report by the matcher's count and number.
+                // A helper with no record names the report by the matcher's count and number, which
+                // name no line of the record.
                 const at: ?Numbered.Line = if (link) |l| l.lineOf(.kernel_ring, r.line) else .{ .count = r.count, .n = r.n };
-                return reportOpinionLine(buf, o.process, @truncate(r.index), at, r.opinion);
+                const recorded = link != null and if (at) |a| a.count != null else false;
+                return reportOpinionLine(buf, o.process, @truncate(r.index), at, recorded, r.opinion);
             },
         };
     }
@@ -2127,11 +2129,12 @@ pub fn opinionLine(buf: []u8, process: u64, index: u32, line: ?Numbered.Line, so
 }
 
 /// The opinion of report `index`: `report_n` is the number of its line in the record, in the count
-/// `report_count`, and both are 0 when the record has no number for it.
-pub fn reportOpinionLine(buf: []u8, process: u64, index: u32, line: ?Numbered.Line, opinion: types.ReportOpinion) ?[]const u8 {
+/// `report_count`, and both are 0 when the record has no number for it. `recorded`: they are the
+/// record's, and `report_source` says whose lines they number; without it they name no line.
+pub fn reportOpinionLine(buf: []u8, process: u64, index: u32, line: ?Numbered.Line, recorded: bool, opinion: types.ReportOpinion) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var jw: std.json.Stringify = .{ .writer = &w };
-    writeReportOpinion(&jw, process, index, line, opinion) catch return null;
+    writeReportOpinion(&jw, process, index, line, recorded, opinion) catch return null;
     w.writeByte('\n') catch return null;
     return w.buffered();
 }
@@ -2168,12 +2171,13 @@ fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Number
     try jw.endObject();
 }
 
-fn writeReportOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Numbered.Line, opinion: types.ReportOpinion) std.Io.Writer.Error!void {
+fn writeReportOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: ?Numbered.Line, recorded: bool, opinion: types.ReportOpinion) std.Io.Writer.Error!void {
     try beginOpinionHeader(jw, process);
     try jwField(jw, "target", "report");
     try jwField(jw, "report_index", index);
     try jwField(jw, "report_count", if (line) |l| l.count orelse 0 else 0);
     try jwField(jw, "report_n", if (line) |l| l.n else 0);
+    if (recorded) try jwField(jw, "report_source", @tagName(Stream.kernel_ring));
     try jw.objectField("opinion");
     switch (opinion) {
         .matched => try jw.write("matched"),
@@ -3100,6 +3104,66 @@ test "B20j: unowned file_change emits its block ranges" {
     const fields = fileChange(&out, 7, &fact, false, null) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, fields, "\"op\":\"unowned\"") != null);
     try testing.expect(std.mem.indexOf(u8, fields, "\"ranges\":[{\"start\":100,\"len\":4},{\"start\":205,\"len\":2}]") != null);
+}
+
+test "a report's opinion says whose line it names" {
+    var td = try daemon.lock.TestDir.make();
+    defer td.remove();
+    const l = try Link.create(testing.allocator, "/nowhere", 7, .{});
+    defer l.destroy();
+    const ring = &l.streams[indexOf(.kernel_ring)];
+    const m = try testing.allocator.create(matcher_mod.Matcher);
+    defer testing.allocator.destroy(m);
+    try m.init(1, 0, 7);
+    const c0 = m.count();
+    // The boundary's line of the same number is another line: the report's is the ring's.
+    l.put(.boundary, "request", "{}");
+    for (0..2) |i| {
+        const place = ring.nextPlace();
+        ring.put("exec", "{}");
+        try m.report(.{ .count = c0, .n = 1 + i, .line = ring.keptAt(place), .pser = 10, .body = .{ .name = .{ .op = .create, .file = .{ .dev = 1, .ino = 100 + i, .gen = 1 }, .tid = 1, .entry = .{ .parent = 2, .name = try .of("f") } } } });
+    }
+    try m.commit(c0, 1, 10, 50, &.{});
+    try m.delivered(c0, 1);
+    try m.drained(c0, 10);
+    _ = try m.decide();
+    try m.finish();
+    const Case = struct { said: []const u8, link: bool, count: ?u64 };
+    var op = try Opinions.open(td.path(), 77);
+    defer op.close();
+    var pb: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&pb, "{s}/opinions.jsonl", .{td.path()});
+    const report: matcher_mod.Said = said: {
+        var at = m.untaken();
+        while (m.next(&at)) |s| switch (s) {
+            .report => |r| if (r.n == 2) break :said s,
+            .fact => {},
+        };
+        return error.TestUnexpectedResult;
+    };
+    for ([_]Case{
+        // The recorder named the count: the number is the record's.
+        .{ .link = true, .count = 4, .said = "\"report_count\":4,\"report_n\":2,\"report_source\":\"kernel_ring\",\"opinion\"" },
+        // It named none yet, and with no record the numbers are the matcher's own: no line's name.
+        .{ .link = true, .count = null, .said = "\"report_count\":0,\"report_n\":2,\"opinion\"" },
+        .{ .link = false, .count = 4, .said = "\"report_count\":0,\"report_n\":2,\"opinion\"" },
+    }) |case| {
+        ring.count = case.count;
+        var buf: [512]u8 = undefined;
+        const text = op.line(&buf, report, if (case.link) l else null) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, text, case.said) != null);
+    }
+    ring.count = 4;
+    op.catchUp(m, l);
+    const file = try sys.readFileAlloc(testing.allocator, path, 16384);
+    defer testing.allocator.free(file);
+    try testing.expect(std.mem.indexOf(u8, file, "\"report_count\":4,\"report_n\":2,\"report_source\":\"kernel_ring\"") != null);
+    // A line of a count lost since has no number, and names no source.
+    ring.answer(.{ .stream = .kernel_ring, .what = .{ .ack = .{ .count = 4, .last = 2 } } }, l.process);
+    ring.answer(.{ .stream = .kernel_ring, .what = .{ .stale = .{ .count = 4 } } }, l.process);
+    var buf: [512]u8 = undefined;
+    const lost = op.line(&buf, report, l) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, lost, "\"report_count\":0,\"report_n\":0,\"opinion\"") != null);
 }
 
 test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines without mutating record" {
