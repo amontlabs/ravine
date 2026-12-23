@@ -60,6 +60,7 @@ const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const jbd2 = @import("jbd2.zig");
 const names_mod = @import("names.zig");
+const journal_place = @import("journal_place.zig");
 
 const Names = names_mod.Names;
 const types = matcher.types;
@@ -89,7 +90,7 @@ pub const Limits = struct {
     /// Blocks of extent trees read in one call of the write hook.
     tree_reads: u32 = 4096,
     /// Where the journal was at the disk's first start (`Observer.journalPlace`), or null when nobody knows.
-    journal_place: ?u64 = null,
+    journal_place: ?[]const u8 = null,
 };
 
 pub const GapReason = enum {
@@ -819,7 +820,7 @@ pub const Observer = struct {
         }
         self.learnRoot();
         // A log found where the journal was moved to was written as a file's data, and followed by nobody.
-        const looked_at = limits.journal_place == null or limits.journal_place == self.journalPlace();
+        const looked_at = if (limits.journal_place) |first| if (self.journalPlace()) |now| std.mem.eql(u8, first, now.slice()) else false else true;
         if (!followed) {
             self.gap(.{ .reason = .journal });
         } else if (self.tail.pos != 0 and !looked_at) self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
@@ -917,7 +918,7 @@ pub const Observer = struct {
     fn openJournal(self: *Observer) Error!void {
         if (self.geo.journal_ino == 0) return error.Inode;
         const ino = try self.inode(self.geo.journal_ino);
-        var exts: [64]ext4.Extent = undefined;
+        var exts: [journal_place.runs_max]ext4.Extent = undefined;
         var tree: [64]u64 = undefined;
         const got = try ext4.extents(&self.geo, &ino, self.reader, &exts, &tree);
         var total: u64 = 0;
@@ -932,7 +933,7 @@ pub const Observer = struct {
         if (sup.maxlen > total) return error.Superblock;
         // Only the superblock's length is the journal: root inside may say less than the inode
         // holds, and the blocks past it are blocks like any other.
-        var runs: [64]JRun = undefined;
+        var runs: [journal_place.runs_max]JRun = undefined;
         var nruns: usize = 0;
         var at: u32 = 0;
         for (exts[0..got.extents]) |e| {
@@ -960,14 +961,17 @@ pub const Observer = struct {
         self.sup_base = jsb;
     }
 
-    /// Which blocks the journal takes, in what order, as one number that stays the same from one version of
-    /// this file to the next. Null when it cannot be read.
-    pub fn journalPlace(self: *const Observer) ?u64 {
-        const sup = self.sup orelse return null;
-        var h = std.hash.Fnv1a_64.init();
-        for (self.jruns) |r| for ([_]u64{ r.pblk, r.len, r.pos }) |n| h.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, n)));
-        h.update(&std.mem.toBytes(std.mem.nativeToLittle(u32, sup.maxlen)));
-        return h.final();
+    /// Which blocks the journal takes, in what order. Null when it cannot be read.
+    pub fn journalPlace(self: *const Observer) ?journal_place.Text {
+        if (self.sup == null) return null;
+        var text: journal_place.Text = .{};
+        var pos: u32 = 0;
+        for (self.jruns) |_| for (self.jruns) |r| if (r.pos == pos) {
+            text.add(r.pblk, r.len);
+            pos += @intCast(r.len);
+            break;
+        };
+        return text;
     }
 
     /// A call of the write hook begins: all that is written until `endCall` has one budget.
@@ -7357,7 +7361,7 @@ test "a log found where the disk's journal was not at first is a gap at its star
         // The next start writes that log back and starts its own.
         r.rec.events.clearRetainingCapacity();
         const jb: u64 = if (m == .free_counts) image.journal_block else 40;
-        var next = try r.observer(.{ .journal_place = first });
+        var next = try r.observer(.{ .journal_place = first.slice() });
         defer next.deinit();
         try r.readNames(&next);
         r.write(&next, image.inodeBlock(11), &setuidTable(r));
@@ -7367,7 +7371,7 @@ test "a log found where the disk's journal was not at first is a gap at its star
         try testing.expectEqual(@as(usize, if (m.moves()) 1 else 0), r.gapsOf(.journal));
         try testing.expect(next.known());
         // It is followed where it is now.
-        try testing.expect((next.journalPlace().? == first) != m.moves());
+        try testing.expect(std.mem.eql(u8, next.journalPlace().?.slice(), first.slice()) != m.moves());
     }
 }
 

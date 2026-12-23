@@ -166,7 +166,7 @@ const World = struct {
     /// The blocks of a transaction the observer keeps.
     room: u32 = 5,
     /// Where the journal was at the disk's first start.
-    place: ?u64 = null,
+    place: ?@import("journal_place.zig").Text = null,
     /// The transactions the log keeps, and for each block the newest that gave it and was not
     /// written in place.
     txns: std.ArrayList(Txn) = .empty,
@@ -414,7 +414,7 @@ const World = struct {
             .shadows = @intCast(1 + w.rand.uintLessThan(usize, 6)),
             .names = .{ .names = 256, .bytes = 1 << 16, .dirs = 16, .blocks = 32, .key = w.rand.int(u64) },
             .logged = 32,
-            .journal_place = w.place,
+            .journal_place = if (w.place) |*p| p.slice() else null,
         });
         if (w.place == null) w.place = w.obs.journalPlace();
         w.reader = try observer.NameReader.init(gpa, &w.obs, .{ .ctx = w, .lock = lock, .unlock = unlock });

@@ -542,17 +542,18 @@ pub const Runner = struct {
         try sys.randomBytes(&key);
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
         var first_start = false;
-        const place = r.firstPlace() catch |err| blk: {
+        const place: ?[]const u8 = r.firstPlace() catch |err| blk: {
             switch (err) {
                 error.NotFound => first_start = true,
                 else => r.sayLine("where the disk's journal was at first is not known: {t}", .{err}),
             }
             break :blk null;
         };
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = place })) |o| {
+        defer if (place) |p| r.gpa.free(p);
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = if (place) |p| std.mem.trimEnd(u8, p, "\n") else null })) |o| {
             obs.* = o;
             r.obs = obs;
-            if (first_start) if (obs.journalPlace()) |now| r.keepPlace(now);
+            if (first_start) if (obs.journalPlace()) |now| r.keepPlace(&now);
         } else |err| {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
@@ -567,16 +568,14 @@ pub const Runner = struct {
 
     /// Where the disk's journal was at its first start, by the file that start wrote. A guest's root can
     /// move the journal: the log a later start finds elsewhere was followed by no run.
-    fn firstPlace(r: *Runner) !u64 {
+    fn firstPlace(r: *Runner) ![]u8 {
         var buf: sys.PathBuf = undefined;
-        const text = try sys.readFileAlloc(r.gpa, try r.pathIn(&buf, storage.chain.journal_place), 32);
-        defer r.gpa.free(text);
-        return std.fmt.parseInt(u64, std.mem.trimEnd(u8, text, "\n"), 16);
+        return sys.readFileAlloc(r.gpa, try r.pathIn(&buf, storage.chain.journal_place), storage.journal_place.text_max + 1);
     }
 
-    fn keepPlace(r: *Runner, place: u64) void {
-        var buf: [17]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{x:0>16}\n", .{place}) catch return;
+    fn keepPlace(r: *Runner, place: *const storage.journal_place.Text) void {
+        var buf: [storage.journal_place.text_max + 1]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{s}\n", .{place.slice()}) catch return;
         sys.writeFileAtomic(r.dir(), storage.chain.journal_place, text) catch |err|
             r.sayLine("where the disk's journal is could not be kept, for the starts after this one: {t}", .{err});
     }

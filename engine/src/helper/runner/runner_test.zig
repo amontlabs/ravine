@@ -3567,6 +3567,13 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
             defer run.end();
             try run.stop();
         }
+        var pb: sys.PathBuf = undefined;
+        {
+            // The blocks themselves, and no number made of them.
+            const kept = try sys.readFileAlloc(gpa, try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.journal_place }), 4096);
+            defer gpa.free(kept);
+            try testing.expectEqualStrings(std.fmt.comptimePrint("{d}+{d}\n", .{ image.journal_block, image.journal_blocks }), kept);
+        }
         const disk = try gpa.alloc(u8, disk_blocks * bs);
         defer gpa.free(disk);
         try image.format(disk, true);
@@ -3576,7 +3583,6 @@ fn caseJournalMovedBetweenStarts(slot: usize) !void {
         defer touched.deinit(gpa);
         var j: image.Journal = .{ .base = base };
         try j.commit(disk, disk, &.{image.inodeBlock(20)}, &touched, gpa);
-        var pb: sys.PathBuf = undefined;
         {
             const fd = try sys.open(try sys.pathZ(&pb, "{s}/{s}", .{ w.dir(), storage.chain.disk_name }), .write_existing);
             defer sys.close(fd);
