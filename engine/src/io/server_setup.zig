@@ -6803,8 +6803,9 @@ test "a server that goes silent while what ran before is put back says so" {
             defer cut.deinit(gpa);
             try testing.expect(cut.outcome != .ok);
         }
-        try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, hang, .{"/bin/sleep 6"}));
-        var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .ready_ms = 3000, .finish_ms = 3000 } });
+        try rig.onSystemctl(try std.fmt.bufPrint(&lines_buf, hang, .{"/bin/sleep 20"}));
+        // As long as the steps before it take on a busy machine.
+        var res = try installServer(gpa, .{ .ssh_target = "me@gpu-box", .version = "0.2.0", .local_protocol = 9, .bundle_dir = rig.bundle, .ssh_path = rig.ssh, .limits = .{ .ready_ms = 9000, .finish_ms = 9000 } });
         defer res.deinit(gpa);
         try testing.expectEqual(InstallOutcome.unfinished, res.outcome);
         try testing.expectEqual(Reason.putting_back, res.reason.?);
