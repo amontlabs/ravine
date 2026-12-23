@@ -271,3 +271,7 @@ test "a computer's share holds Local Model with Google, and a second computer ho
     if (!try b.installEach(second, &on_second, &installed)) return;
     try testing.expectEqual(@as(usize, 39), (try b.leaseOf(second)).policy.rules.len);
 }
+
+test "a manifest's rules may not have the names the engine keeps for the rules answers add" {
+    try std.testing.expectEqualStrings(engine.core.input.ask_rule_prefix, extensions.manifest.ask_rule_prefix);
+}

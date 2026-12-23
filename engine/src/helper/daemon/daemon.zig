@@ -17,6 +17,7 @@
 //! - `deadline`: what a passed deadline may end;
 //! - `ring_drain`: the reader of the kernel's report rings;
 //! - `console`: the reader of the console, escaped and budgeted;
+//! - `bounded_log`: a log held to a size, and gvproxy's, read from a pipe;
 //! - `signin`: a sign-in's one-shot callback port;
 //! - `secrets`: the secret values the helper holds;
 //! - `control`: the engine's line to the helper, and SSH's way in;
@@ -48,6 +49,7 @@ pub const gvproxy = @import("gvproxy.zig");
 pub const deadline = @import("deadline.zig");
 pub const ring_drain = @import("ring_drain.zig");
 pub const console = @import("console.zig");
+pub const bounded_log = @import("bounded_log.zig");
 pub const signin = @import("signin.zig");
 pub const secrets = @import("secrets.zig");
 pub const control = @import("control.zig");
@@ -231,6 +233,7 @@ test {
     _ = deadline;
     _ = ring_drain;
     _ = console;
+    _ = bounded_log;
     _ = signin;
     _ = secrets;
     _ = control;

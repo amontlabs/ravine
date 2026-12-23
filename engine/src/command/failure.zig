@@ -379,12 +379,12 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
     @setEvalBranchQuota(100_000);
     break :blk .initDefault(words(.{}), .{
         .network_answer_ask = words(.{
-            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks{server}, and answer it with the line and the revision printed there.",
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not answered. Look at it again with ravine network list-asks <computer>{server}, and answer it with the line and the revision printed there.",
             .invalid_input = "This answer adds a rule, and one of the computer's rules decides the request already: allow it once, or deny it.",
-            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks{server} shows which.",
+            .operation_under_way = "The request is answered already, or an operation is under way on the computer: ravine network list-asks <computer>{server} shows which.",
         }),
         .network_dismiss_ask = words(.{
-            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks{server}.",
+            .expired = "The request changed since it was shown to you, or it is held no more: it was not dismissed. Look again with ravine network list-asks <computer>{server}.",
             .operation_under_way = "The request still waits for your answer, or its computer is being dropped. One that waits is answered with ravine network answer-ask{server}.",
         }),
         .links_approve = words(.{
@@ -410,7 +410,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
             .invalid_input = "The engine does not take this secret as it is, and it was not kept. Check the name, the hosts and the value given: a value is one line of at least 8 bytes.",
         }),
         .network_add_rule = words(.{
-            .invalid_input = not_taken ++ "Check the id, the host and the values given.",
+            .invalid_input = not_taken ++ "Check the id, the host and the values given. A path is the part of an address before the ?, with no space and no accent, and a % in it is written %25.",
         }),
         .engine_stop = words(.{
             .operation_under_way = "An operation is under way: wait until it ends, or stop the engine anyway with --force.",
@@ -426,6 +426,7 @@ const own_words: std.EnumArray(table.Action, Words) = blk: {
             .extension_enabled = "The extension is already enabled on this computer.",
         }),
         .receipts_export = words(.{
+            .source_full = "The export is too large to print. Write it to a file with --dest-path <path>, on the machine that holds the computer.",
             .not_allowed = "The engine does not write this: the path is inside its own data, goes through a link or holds more than an earlier bundle, or the text might show a secret's value.",
         }),
         .network_list_hosts = words(.{ .not_allowed = might_show_a_secret }),
@@ -458,6 +459,14 @@ pub fn isInvalidInput(code: api.ErrorCode) bool {
     return switch (code) {
         .invalid_input => true,
         .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import, .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => false,
+    };
+}
+
+/// Whether the engine has no computer of the id given.
+pub fn isUnknownComputer(code: api.ErrorCode) bool {
+    return switch (code) {
+        .unknown_computer => true,
+        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small, .invalid_input, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import, .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => false,
     };
 }
 
@@ -516,7 +525,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .invalid_port => "A service is on a port from 1024 to 65535: below 1024 only a program with special rights listens, and no computer is given a channel to one.",
         .service_granted => "This computer already has a channel to that port: revoke it first to grant it again, under another label for instance.",
         .unknown_service => "This computer has no channel to that port.",
-        .once_only => "A call held for a service of your Mac is answered for that call alone: allow it once, or deny it. To allow or deny more, add a rule.",
+        .once_only => "This is answered for this one request alone: allow it once, or deny it. More calls to a service of your Mac take a rule you add; a host with a name such as my_app.example.com can be in no rule.",
         .port_grant_overlaps => "The ports overlap ports already pre-granted on the computer: revoke those first.",
         .unknown_port_grant => "No pre-grant of the computer is exactly these ports: name it as it was granted.",
     };
@@ -540,7 +549,7 @@ pub fn about(f: Failure) []const u8 {
         .usage => "The command line is wrong.",
         .secret_value_empty => "The secret's value is empty.",
         .secret_value_too_long => "The secret's value is longer than 4096 bytes.",
-        .secret_value_lines => "A value is one line: one of more lines is read with --value-stdin or --value-fd, not typed or pasted at the prompt.",
+        .secret_value_lines => "A secret's value is one line, and what you typed or pasted has more: nothing was kept.",
         .not_a_terminal => "Standard input is not a terminal to type the value at: give --value-stdin to read it from standard input, or --value-fd.",
         .read_failed => "The secret's value could not be read.",
         .output_failed => "The command's output could not be written.",
@@ -565,6 +574,12 @@ pub fn about(f: Failure) []const u8 {
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "a value of several lines is refused with no way named that refuses it too" {
+    const said = about(.secret_value_lines);
+    try std.testing.expect(std.mem.find(u8, said, "one line") != null);
+    try std.testing.expect(std.mem.find(u8, said, "--value") == null);
+}
 
 test "every refusal of the engine exits with 1, but those that never reached it or whose outcome is unknown" {
     for (std.enums.values(api.ErrorCode)) |code| {

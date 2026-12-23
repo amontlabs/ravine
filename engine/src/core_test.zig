@@ -1513,6 +1513,38 @@ test "an input whose last event fails leaves the client's view as it was" {
     try testing.expectEqual(@as(u16, 0), h.follower.view().secrets.len);
 }
 
+test "an event that adds a row under an id given before is not followed, whatever its table" {
+    const gpa = testing.allocator;
+    const state = try gpa.create(State);
+    defer gpa.destroy(state);
+    core.invariants.fixture(state);
+    const follower = try gpa.create(projection.Follower);
+    defer gpa.destroy(follower);
+    follower.reset(state);
+    const view = follower.view();
+    const before = projection.digest(view);
+    // The rows are in the order of their ids: under the last one, a row would be listed twice;
+    // under one before it that no row has now, a row would be where no search finds it.
+    const computer = view.computers.constSlice()[view.computers.len - 1];
+    const secret = view.secrets.constSlice()[view.secrets.len - 1];
+    const link = view.links.constSlice()[view.links.len - 1];
+    const port = view.ports.constSlice()[view.ports.len - 1];
+    const op = view.operations.constSlice()[view.operations.len - 1];
+    for ([_]api.Event{
+        .{ .computer_added = .{ .computer = computer.id, .name = try api.ComputerName.init("again"), .state = .stopped, .network_mode = .limited, .parent_computer = null, .parent_checkpoint = null, .op = null } },
+        .{ .computer_added = .{ .computer = ids.make(ids.ComputerId, 0), .name = try api.ComputerName.init("again"), .state = .stopped, .network_mode = .limited, .parent_computer = null, .parent_checkpoint = null, .op = null } },
+        .{ .secret_added = .{ .secret = secret.id, .name = try api.SecretName.init("again") } },
+        .{ .link_requested = link },
+        .{ .port_opening = port },
+        .{ .operation_started = .{ .op = op.id, .computer = op.computer, .kind = op.kind, .holds_computer = false } },
+    }) |event| {
+        const record: api.EventRecord = .{ .seq = ids.make(ids.EventSeq, ids.raw(view.seq) + 1), .ends_input = true, .event = event };
+        try testing.expectError(error.IdNotNew, follower.receive(state.history, &record));
+        try testing.expectEqualSlices(u8, &before, &projection.digest(follower.view()));
+        follower.reset(state);
+    }
+}
+
 test "a log slot of a newer save, or one that does not read, is damage" {
     var h = try Harness.init();
     defer h.deinit();
@@ -4329,6 +4361,31 @@ test "a held call to a service is answered Allow once or Deny: Allow & add and A
     try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next + 2, m.base, 3, .always_deny));
     try testing.expectEqual(rules, h.state.rules.len);
     _ = try acceptedOf(try answerLine(&h, m.session, m.next + 3, m.base, 3, .allow_once));
+    try testing.expectEqual(rules, h.state.rules.len);
+    try h.follow();
+}
+
+test "a held connection to a host no rule can name is answered Allow once or Deny" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    try h.run(.{ .observation = .{ .held = .{
+        .computer = m.base,
+        .helper_gen = genOf(&h, m.base),
+        .fingerprint = @splat(3),
+        .host = try api.Host.init("my_app.example.com"),
+        .port = 443,
+        .method = .{},
+        .path = .{},
+        .body_sha256 = null,
+        .rule_version = h.state.computers.items[state_index(&h, m.base)].policy_epoch,
+    } } });
+    try testing.expectEqualStrings("my_app.example.com", (lineAt(&h, m.base, 3) orelse return error.TestUnexpectedResult).host.slice());
+    const rules = h.state.rules.len;
+    try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next, m.base, 3, .allow_and_add));
+    try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next + 1, m.base, 3, .always_deny));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 2, m.base, 3, .allow_once));
     try testing.expectEqual(rules, h.state.rules.len);
     try h.follow();
 }

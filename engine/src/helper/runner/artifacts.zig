@@ -195,6 +195,13 @@ pub const registry = [_]Artifact{
         .purpose = "The token of a fork, or of a computer made from a recipe, which its kernel line carries",
     },
     .{
+        .pattern = "computers/<id>/machine.json",
+        .kind = .internal_state,
+        .writer = "src/recipes/claim.zig (a recipe's stamp, taken by a setup), src/drivers/helper.zig (a fork's, as its source's)",
+        .consumer = "src/drivers/helper.zig (launch)",
+        .purpose = "The CPUs and the memory of a computer made from a recipe, which every start of its helper is given",
+    },
+    .{
         .pattern = "computers/<id>/authority.seed",
         .kind = .internal_state,
         .writer = "src/helper/runner/managed_net.zig",
@@ -246,16 +253,16 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/gvproxy.log",
         .kind = .diagnostic_log,
-        .writer = "src/helper/runner/managed_net.zig (gvproxy -log-file)",
+        .writer = "src/helper/runner/managed_net.zig (gvproxy's standard error, through daemon/bounded_log.zig)",
         .consumer = "operator diagnostics; test/acceptance/acceptance_runner.zig dumps its tail",
         .purpose = "gvproxy's log",
     },
     .{
         .pattern = "computers/<id>/helper.log",
         .kind = .diagnostic_log,
-        .writer = "launchd (launchd.plist), or systemd-run and the helper in its scope, from src/drivers/helper.zig; src/helper/daemon/daemon.zig (logLine)",
+        .writer = "the helper, a child of the engine's, a launchd job (launchd.plist) or in a systemd scope with systemd-run, from src/drivers/helper.zig; src/helper/daemon/daemon.zig (logLine)",
         .consumer = "operator diagnostics",
-        .purpose = "The helper's standard output and error as a launchd job or in a systemd scope, why a fork of the computer was not made, and which file of one held a private key that is cut",
+        .purpose = "The helper's standard output and error, why a fork of the computer was not made, and which file of one held a private key that is cut",
     },
     .{
         .pattern = "computers/<id>/helper.plist",
@@ -286,63 +293,63 @@ pub const registry = [_]Artifact{
         .purpose = "The computer's pinned SSH host key",
     },
     .{
-        .pattern = "computers/<id>/ssh.sock",
+        .pattern = "h/<hex>-ssh",
         .kind = .guest_channel,
         .writer = "libkrun (vsock port 22, listening)",
         .consumer = "src/helper/runner/managed_ssh.zig -> ravine proxy",
         .purpose = "The guest's SSH over vsock",
     },
     .{
-        .pattern = "computers/<id>/signin.sock",
+        .pattern = "h/<hex>-sign",
         .kind = .guest_channel,
         .writer = "src/helper/runner/managed.zig",
         .consumer = "guest BROWSER helper over vsock -> HelperDriver link_requested",
         .purpose = "Sign-in URL channel from guest browser helper to host approval queue",
     },
     .{
-        .pattern = "computers/<id>/callback.sock",
+        .pattern = "h/<hex>-call",
         .kind = .guest_channel,
         .writer = "libkrun (vsock callback port, listening)",
         .consumer = "src/helper/runner/managed_signin.zig",
         .purpose = "A sign-in's callback forwarded into the guest",
     },
     .{
-        .pattern = "computers/<id>/ports.sock",
+        .pattern = "h/<hex>-port",
         .kind = .guest_channel,
         .writer = "libkrun (vsock port agent port, listening)",
         .consumer = "src/helper/runner/managed_ports.zig -> HelperDriver listeners, forwards and preview",
         .purpose = "The guest's listening ports read, and the Mac's connections bridged to them",
     },
     .{
-        .pattern = "computers/<id>/ca.sock",
+        .pattern = "h/<hex>-ca",
         .kind = .guest_channel,
         .writer = "src/helper/runner/managed_net.zig",
         .consumer = "guest over vsock (the boundary's authority as PEM)",
         .purpose = "The boundary's public certificate served to the guest, never written as a file",
     },
     .{
-        .pattern = "computers/<id>/env.sock",
+        .pattern = "h/<hex>-env",
         .kind = .guest_channel,
         .writer = "src/helper/runner/managed.zig (managed_net.EnvServer)",
         .consumer = "guest /usr/local/bin/ravine-env-sync over vsock port 2204",
         .purpose = "Read-only placeholder environment-variable channel (ENV_VAR=ravine-secret-<16hex>, never real values)",
     },
     .{
-        .pattern = "computers/<id>/services.sock",
+        .pattern = "h/<hex>-serv",
         .kind = .guest_channel,
         .writer = "src/helper/runner/managed_net.zig (boundary.service.listen)",
         .consumer = "guest ravine-mac-services over vsock port 2206 -> src/helper/boundary/service.zig -> the granted service on 127.0.0.1:<port>",
         .purpose = "The channel to the services of your Mac the computer is granted (host-service-channel): RVHS and a port, then HTTP/1.1 the boundary decides, records and forwards",
     },
     .{
-        .pattern = "computers/<id>/services-list.sock",
+        .pattern = "h/<hex>-list",
         .kind = .guest_channel,
         .writer = "src/helper/runner/managed_net.zig (boundary.service.listenList)",
         .consumer = "guest ravine-mac-services over vsock port 2207 (which ports to listen on inside)",
         .purpose = "The ports of the services of your Mac the computer is granted, one per line, read-only",
     },
     .{
-        .pattern = "computers/<id>/handoff.sock",
+        .pattern = "h/<hex>-hand",
         .kind = .internal_state,
         .writer = "src/helper/runner/managed_net.zig",
         .consumer = "gvproxy (-outbound-handoff)",
@@ -580,12 +587,13 @@ fn entryAt(full: [:0]const u8, name: []const u8) VerifyError!Entry {
     };
 }
 
-/// What a pattern names: a directory (ends in `/`), a socket (ends in `.sock`) or a file.
+/// What a pattern names: a directory (ends in `/`), a socket (ends in `.sock`, or is in `h/`, which
+/// holds nothing else) or a file.
 pub const Shape = enum { file, directory, socket };
 
 pub fn shapeOf(pattern: []const u8) Shape {
     if (std.mem.endsWith(u8, pattern, "/")) return .directory;
-    if (std.mem.endsWith(u8, pattern, ".sock")) return .socket;
+    if (std.mem.endsWith(u8, pattern, ".sock") or std.mem.startsWith(u8, pattern, "h/")) return .socket;
     return .file;
 }
 
@@ -751,6 +759,13 @@ test "registry patterns name the paths the helper writes, and nothing beside the
     try std.testing.expect(!pathMatches("computers/<id>/ckpt-<n>.idx", "computers/c-00000000C0FFEE01/ckpt-000000000001.idx"));
     try std.testing.expect(pathMatches("h/<hex>.sock", "h/00000000c0ffee01.sock"));
     try std.testing.expect(!pathMatches("h/<hex>.sock", "h/00000000c0ffee01.sock.old"));
+    try std.testing.expect(pathMatches("h/<hex>-ca", "h/00000000c0ffee01-ca"));
+    try std.testing.expect(!pathMatches("h/<hex>-ca", "h/00000000c0ffee01-cab"));
+    for (std.enums.values(daemon.control.Socket)) |which| {
+        var buf: [32]u8 = undefined;
+        const item = find(&registry, try std.fmt.bufPrint(&buf, "h/<hex>-{s}", .{which.name()})) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(Shape.socket, shapeOf(item.pattern));
+    }
     try std.testing.expect(!pathMatches("computers/<id>/lease", "computers/c-00000000c0ffee01/lease/x"));
     try std.testing.expect(dirAllowed(&registry, "computers"));
     try std.testing.expect(dirAllowed(&registry, "computers/c-00000000c0ffee01"));
@@ -823,8 +838,8 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
         // A checkpoint whose id is not twelve digits.
         .{ .plant = c ++ "ckpt-1.idx", .remove = c ++ "ckpt-1.idx" },
         // A socket's name, as a regular file.
-        .{ .plant = c ++ "env.sock", .remove = c ++ "env.sock" },
-        .{ .plant = c ++ "services.sock", .remove = c ++ "services.sock" },
+        .{ .plant = "h/00000000c0ffee01-env", .remove = "h/00000000c0ffee01-env" },
+        .{ .plant = "h/00000000c0ffee01-serv", .remove = "h/00000000c0ffee01-serv" },
         // A file under a directory no pattern names.
         .{ .plant = c ++ "deltas/0", .remove = c ++ "deltas" },
         // A folder that is no computer's.

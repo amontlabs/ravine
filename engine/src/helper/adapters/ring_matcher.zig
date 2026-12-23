@@ -743,6 +743,14 @@ pub const Bridge = struct {
         self.goal = null;
     }
 
+    /// The guest's kernel reports, and nothing can read it: whoever made what the disk or the boundary
+    /// saw since the last time may have been reported, so a report is lost among each.
+    pub fn ringsUnread(self: *Bridge) void {
+        self.ringsGone();
+        self.lose(.act, 1);
+        self.settle();
+    }
+
     // --- The rings.
 
     /// Drains both rings, at most `budget` slots of each, and settles. The process ring is read
@@ -788,9 +796,15 @@ pub const Bridge = struct {
     fn readProcesses(self: *Bridge) void {
         const rings = self.rings orelse return;
         const until = headOf(rings.reader, rings.region, .proc).at;
+        // Once for each record of the file ring, with no time for the guest to write in between.
+        const counted = rings.reader.counts_stalls;
+        rings.reader.counts_stalls = false;
+        defer rings.reader.counts_stalls = counted;
         while (rings.reader.cursor[0] < until) {
             const from = rings.reader.cursor[0];
-            _ = rings.reader.drain(rings.region, .proc, @intCast(until - from), self.sink());
+            // One slot more than there are to read: with a range pinned, the reader keeps one of its
+            // budget for the pins, or gives them every other drain of a single slot.
+            _ = rings.reader.drain(rings.region, .proc, @intCast(until - from + 1), self.sink());
             // A slot reserved and not written yet: the reader waits for it across drains.
             if (rings.reader.cursor[0] == from) return;
         }

@@ -58,6 +58,7 @@ pub fn signKey(world: *const World, data: []const u8) Writer.Error!u8 {
         error.OutOfMemory => return fail(world, "out of memory.", .failed),
         error.BadKey => return fail(world, "what standard input holds is not one ssh-ed25519 public key, as ssh-ed25519 AAAA...: nothing was signed.", .refused),
         error.Busy => return fail(world, "this server is preparing its base image: nothing was signed. Run this again once the image is ready.", .failed),
+        error.ImageTrustsNone => return fail(world, ssh.cert.image_trusts_none, .failed),
         error.Damaged, error.Untrusted => return fail(world, "base/user_ca in the data directory is damaged or untrusted: it is left as it is, and nothing was signed.", .failed),
         error.ReadFailed => return fail(world, "base/user_ca in the data directory could not be read.", .failed),
         error.EntropyFailed => return fail(world, "the system gave no randomness to sign the key.", .failed),

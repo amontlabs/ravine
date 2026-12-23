@@ -214,6 +214,7 @@ struct EngineLauncherTests {
         let env = EngineLauncher.childEnvironment(from: [
             "HOME": "/Users/test",
             "PATH": "/usr/bin:/bin",
+            "XDG_CONFIG_HOME": "/Users/test/.xdg",
             "RAVINE_DATA": "/tmp/other",
             "RAVINE_TRACE": "full",
             "RAVINE_TRACE_FILE": "/tmp/trace.jsonl",
@@ -223,6 +224,8 @@ struct EngineLauncherTests {
         ])
         #expect(env.contains("HOME=/Users/test"))
         #expect(env.contains("PATH=/usr/bin:/bin"))
+        // Where the person's own Git ignore file is, which an import reads.
+        #expect(env.contains("XDG_CONFIG_HOME=/Users/test/.xdg"))
         #expect(env.contains("RAVINE_KERNEL=/opt/Image"))
         #expect(env.contains("RAVINE_BASE_IMAGE_URL=https://example.test/ubuntu.img"))
         #expect(env.contains("RAVINE_BASE_IMAGE_SHA256=0123456789abcdef"))

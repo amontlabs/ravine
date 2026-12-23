@@ -72,6 +72,8 @@ const InOpts = struct {
     out: ?*std.Io.Writer = null,
     err: ?*std.Io.Writer = null,
     cwd: []const u8 = "/tmp",
+    /// How often the client tries again, 100 ms apart, an engine that is not there.
+    retries: ?u32 = null,
 };
 
 /// Runs the command in this process, with `args` as its command line.
@@ -92,6 +94,7 @@ fn runArgs(args: []const []const u8, opts: InOpts) !Ran {
         .follow_retries = 200,
     };
     if (opts.ssh) |path| world.client.ssh_path = path;
+    if (opts.retries) |n| world.client.retries = n;
     const code = command.run(&world, args);
     const o = try out.toOwnedSlice();
     errdefer gpa.free(o);
@@ -3447,7 +3450,7 @@ fn hostileText(comptime name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "extensions_list")) return "{\"extensions\":[{\"id\":\"" ++ w ++ "\",\"origin\":\"" ++ w ++ "\",\"name\":\"" ++ w ++ "\",\"" ++ w ++ "\":\"" ++ w ++ "\",\"installations\":[{\"computer\":7,\"enabled\":true}]}],\"store\":{\"refused\":\"" ++ w ++ "\"}}";
     if (std.mem.eql(u8, name, "extensions_inspect")) return "{\"id\":\"" ++ w ++ "\",\"grants_text\":\"" ++ w ++ "\\n" ++ w ++ "\\n\",\"files\":[{\"name\":\"" ++ w ++ "\"}],\"plan\":{\"computer\":7,\"hosts_to_allow\":[\"" ++ w ++ "\"],\"hosts_to_read\":[\"" ++ w ++ "\"],\"rules_to_add\":[{\"id\":\"" ++ w ++ "\"}]}}";
     if (std.mem.eql(u8, name, "panels_list")) return "{\"panels\":[{\"extension\":\"" ++ w ++ "\",\"panel\":\"" ++ w ++ "\",\"title\":\"" ++ w ++ "\",\"where\":\"traffic\",\"refused\":\"" ++ w ++ "\"}]}";
-    if (std.mem.eql(u8, name, "panels_show")) return "{\"id\":\"" ++ w ++ "\",\"title\":\"" ++ w ++ "\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":1,\"skipped\":0,\"counted\":1,\"calls_split\":0,\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"" ++ w ++ "\",\"value\":\"" ++ w ++ "\"}]},{\"kind\":\"table\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"groups\":1,\"truncated\":false},{\"kind\":\"list\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"seen\":1,\"truncated\":false}]}";
+    if (std.mem.eql(u8, name, "panels_show")) return "{\"id\":\"" ++ w ++ "\",\"title\":\"" ++ w ++ "\",\"where\":\"traffic\",\"rows\":\"" ++ w ++ "\",\"read\":1,\"skipped\":0,\"counted\":1,\"calls_split\":0,\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"" ++ w ++ "\",\"value\":\"" ++ w ++ "\"}]},{\"kind\":\"table\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"groups\":1,\"truncated\":false},{\"kind\":\"list\",\"columns\":[{\"label\":\"" ++ w ++ "\"}],\"rows\":[[\"" ++ w ++ "\"]],\"seen\":1,\"truncated\":false}]}";
     // Lines of a record: one whose strings are hostile, and one that is no line at all.
     if (std.mem.eql(u8, name, "record_query") or std.mem.eql(u8, name, "record_opinions")) return "{\"v\":1,\"seq\":1,\"time\":\"" ++ w ++ "\",\"computer\":\"" ++ w ++ "\",\"source\":{\"inside\":\"" ++ w ++ "\"},\"is\":\"report\",\"kind\":\"" ++ w ++ "\",\"" ++ w ++ "\":\"" ++ w ++ "\",\"classifier\":\"" ++ w ++ "\",\"opinion\":{\"" ++ w ++ "\":\"" ++ w ++ "\"}}\n" ++ hostile_word ++ "\n";
     // An export's text: Markdown.
@@ -3566,6 +3569,98 @@ test "no text of a hostile engine's answer reaches the terminal raw, whatever th
         try expectSafeRun(data, &.{ "computers", "stop", "7" }, "", false);
     }
     try testing.expectEqual(@as(usize, 0), raw);
+}
+
+/// A read answered with JSON whose lists nest as deep as one answer of the engine's can hold.
+fn answerNested(call: *const api.ReadCall, out: *api.ReplyBody) bool {
+    switch (call.*) {
+        .extensions, .panels => {
+            const begins = "{\"id\":\"p\",\"title\":\"p\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":1,\"skipped\":0,\"counted\":1,\"calls_split\":0,\"widgets\":[],\"extensions\":[{\"id\":";
+            const chunk: *api.Chunk = switch (call.*) {
+                .extensions => |*e| switch (e.*) {
+                    .list => blk: {
+                        out.* = .{ .read = .{ .extensions_list = undefined } };
+                        break :blk &out.read.extensions_list;
+                    },
+                    .inspect => blk: {
+                        out.* = .{ .read = .{ .extensions_inspect = undefined } };
+                        break :blk &out.read.extensions_inspect;
+                    },
+                    .import => return false,
+                },
+                .panels => |*e| switch (e.*) {
+                    .list => blk: {
+                        out.* = .{ .read = .{ .panels_list = undefined } };
+                        break :blk &out.read.panels_list;
+                    },
+                    .show => blk: {
+                        out.* = .{ .read = .{ .panels_show = undefined } };
+                        break :blk &out.read.panels_show;
+                    },
+                },
+                else => unreachable,
+            };
+            chunk.index = 0;
+            chunk.count = 1;
+            chunk.bytes.len = @intCast(nest(&chunk.bytes.bytes, begins, "}]}"));
+        },
+        .record => |*r| switch (r.*) {
+            .query => {
+                out.* = .{ .read = .{ .record_query = .{ .lines = .{}, .next_seq = null } } };
+                const lines = &out.read.record_query.lines;
+                const begins = "{\"v\":1,\"seq\":1,\"time\":\"2026-11-30T09:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":";
+                lines.len = @intCast(nest(&lines.bytes, begins, "}\n"));
+            },
+            .opinions => {
+                out.* = .{ .read = .{ .record_opinions = .{ .lines = .{}, .next_seq = null } } };
+                const lines = &out.read.record_opinions.lines;
+                lines.len = @intCast(nest(&lines.bytes, "{\"classifier\":\"c\",\"opinion\":{\"a\":", "}}\n"));
+            },
+            .head, .verify => return false,
+        },
+        .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .receipts => return false,
+    }
+    return true;
+}
+
+/// Fills `buf` with `begins`, as many lists one in the other as fit, and `ends`.
+fn nest(buf: []u8, begins: []const u8, ends: []const u8) usize {
+    const deep = (buf.len - begins.len - ends.len) / 2;
+    @memcpy(buf[0..begins.len], begins);
+    @memset(buf[begins.len..][0..deep], '[');
+    @memset(buf[begins.len + deep ..][0..deep], ']');
+    @memcpy(buf[begins.len + 2 * deep ..][0..ends.len], ends);
+    return begins.len + 2 * deep + ends.len;
+}
+
+test "an answer whose JSON nests too deep is no answer, and does not end the program" {
+    var tmp = try support.TmpDir.make("cmd-nested");
+    defer tmp.remove();
+    const data = tmp.path();
+    const fake = try support.FakeEngine.start(gpa, data, fake_history, &.{});
+    defer fake.stop();
+    fake.answer_read = answerNested;
+    // The program itself, which a stack that runs out ends with a signal.
+    for ([_]struct { args: []const []const u8, code: u8 = 2, says: []const u8 = "" }{
+        .{ .args = &.{ "extensions", "list" } },
+        .{ .args = &.{ "extensions", "list", "--json" } },
+        .{ .args = &.{ "extensions", "inspect", "p" } },
+        .{ .args = &.{ "extensions", "inspect", "p", "--json" } },
+        .{ .args = &.{ "panels", "list", "7" } },
+        .{ .args = &.{ "panels", "show", "7", "p", "p" } },
+        .{ .args = &.{ "record", "query", "7" }, .code = 0, .says = "report, unverified  a line that does not read: {" },
+        .{ .args = &.{ "record", "opinions", "7" }, .code = 0 },
+        // Handed on as it came, and never read.
+        .{ .args = &.{ "record", "query", "7", "--json" }, .code = 0, .says = "[[[[" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.args[0], case.args[1] });
+        const full = try std.mem.concat(gpa, []const u8, &.{ &.{ "--data", data }, case.args });
+        defer gpa.free(full);
+        const ran = try runProgram(full, null);
+        defer ran.deinit();
+        try testing.expectEqual(case.code, ran.code);
+        try expectHolds(ran.out, case.says);
+    }
 }
 
 test "no text a server says over ssh reaches the terminal raw, whatever command asked" {
@@ -6998,4 +7093,330 @@ test "checkpoints diff says what the record is missing of its files, in its text
     // A span with no gap says none.
     try testing.expectEqualStrings("No file differs.\n", try live.text("checkpoints", "diff", &.{ "1", "2", "3" }));
     try testing.expectEqual(@as(usize, 0), (try live.lines("checkpoints", "diff", &.{ "1", "2", "3" })).len);
+}
+
+/// An engine on a mock driver with one limited computer, `api`, running.
+const OneRunning = struct {
+    tmp: support.TmpDir,
+    mock: drivers.MockDriver = .{},
+    r: *support.Running = undefined,
+
+    fn start(self: *OneRunning, name: []const u8) !void {
+        self.* = .{ .tmp = try support.TmpDir.make(name) };
+        errdefer self.tmp.remove();
+        self.r = try self.run();
+        for ([_][]const []const u8{ &.{ "computers", "setup", "api", "limited" }, &.{ "computers", "start", "api" } }) |args| {
+            const ran = try runIn(self.tmp.path(), args, .{});
+            defer ran.deinit();
+            try ran.expectCode(0);
+            try support.waitIdle(self.tmp.path());
+        }
+    }
+
+    fn run(self: *OneRunning) !*support.Running {
+        return support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    }
+
+    /// Stops the engine, writes the lines `write` gives into the record of `api`, and starts it.
+    fn withRecord(self: *OneRunning, write: *const fn (*recorder.Scope, i64) anyerror!void) !void {
+        const history = h: {
+            const cl = try client_mod.Client.open(gpa, self.tmp.path(), .{});
+            defer cl.close();
+            break :h cl.history();
+        };
+        try self.r.stop(gpa);
+        {
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try sys.pathZ(&dir_buf, "{s}/record/h{x:0>32}/c1", .{ self.tmp.path(), @backingInt(history) });
+            var scope = try recorder.Scope.openWithSys(gpa, &support.no_flush_sys, dir, 1);
+            defer scope.close();
+            try write(&scope, scope.last_time_ns.?);
+            try scope.commit();
+        }
+        self.r = try self.run();
+    }
+
+    fn setMode(self: *OneRunning, mode: @FieldType(drivers.MockDriver, "mode")) void {
+        self.mock.mutex.lock();
+        defer self.mock.mutex.unlock();
+        self.mock.mode = mode;
+    }
+
+    fn stop(self: *OneRunning) void {
+        self.r.stop(gpa) catch {};
+        self.tmp.remove();
+    }
+};
+
+test "every held request is answered with the line and the revision list-asks prints, for one computer or for all" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-asks-of-all");
+    defer e.stop();
+    const data = e.tmp.path();
+    const helper_gen = gen: {
+        const cl = try client_mod.Client.open(gpa, data, .{});
+        defer cl.close();
+        const view = (try cl.snapshot()).ok;
+        defer gpa.destroy(view);
+        break :gen view.computers.items[0].helper_gen;
+    };
+    // As many as one computer shows at once, of three.
+    const held = @min(3, engine.core.limits.ask_lines_per_computer);
+    const bytes = [_]u8{ 0xab, 0xcd, 0xef };
+    const hosts = [_][]const u8{ "a.example", "b.example", "c.example" };
+    for (bytes[0..held], hosts[0..held]) |byte, host| {
+        const asked: [32]u8 = @splat(byte);
+        try e.mock.observe(.{ .held = .{
+            .computer = @fromBackingInt(1),
+            .helper_gen = helper_gen,
+            .fingerprint = asked,
+            .host = try api.Host.init(host),
+            .port = 0,
+            .method = try api.RuleMethod.init("GET"),
+            .path = try api.RulePath.init("/v1"),
+            .body_sha256 = asked,
+            .rule_version = 1,
+        } });
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t0 = try sys.tryAwakeNs();
+    while (true) {
+        const ran = try runIn(data, &.{ "network", "list-asks", "--json" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        if ((try jsonLines(arena, try arena.dupe(u8, ran.out)))[0].get("rows").?.array.items.len == held) break;
+        if ((try sys.tryAwakeNs()) - t0 > 10 * std.time.ns_per_s) return error.Timeout;
+        sys.sleepMs(5);
+    }
+    // The first line each time: the one whose own last change is the oldest.
+    for ([_][]const []const u8{ &.{ "network", "list-asks", "--json" }, &.{ "network", "list-asks", "1", "--json" } }) |list| {
+        const listed = try runIn(data, list, .{});
+        defer listed.deinit();
+        try listed.expectCode(0);
+        const row = for ((try jsonLines(arena, try arena.dupe(u8, listed.out)))[0].get("rows").?.array.items) |v| {
+            if (std.mem.eql(u8, str(v.object, "status"), "held")) break v.object;
+        } else return error.NoHeldLine;
+        var line_buf: [20]u8 = undefined;
+        var revision_buf: [20]u8 = undefined;
+        const ran = try runIn(data, &.{ "network", "answer-ask", "1", str(row, "fingerprint"), num(&line_buf, int(row, "line")), "allow_once", num(&revision_buf, int(row, "revision")) }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+}
+
+test "secrets attach with --allow and --read does both beside another change of secrets, once the engine takes the attach" {
+    for ([_][]const []const u8{ &.{ "secrets", "attach", "1", "api", "FIRST" }, &.{ "secrets", "delete", "1" } }) |before| {
+        var e: OneRunning = undefined;
+        try e.start("cmd-attach-beside");
+        defer e.stop();
+        const data = e.tmp.path();
+        for ([_][]const u8{ "first", "second" }) |name| {
+            var fds: [2]sys.Fd = undefined;
+            try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+            defer sys.close(fds[0]);
+            try sys.writeAll(fds[1], "tok_0123456789\n");
+            sys.close(fds[1]);
+            var host_buf: [32]u8 = undefined;
+            const added = try runIn(data, &.{ "secrets", "add", name, "--host", try std.fmt.bufPrint(&host_buf, "{s}.example", .{name}), "--value-stdin" }, .{ .stdin = fds[0] });
+            defer added.deinit();
+            try added.expectCode(0);
+        }
+        try support.waitIdle(data);
+        e.setMode(.hold);
+        const other = try runIn(data, before, .{});
+        defer other.deinit();
+        try other.expectCode(0);
+        // That change stays under way; the driver ends what comes after it.
+        e.setMode(.complete);
+        const ran = try runIn(data, &.{ "secrets", "attach", "2", "api", "SECOND", "--allow", "--read" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        const hosts = try runIn(data, &.{ "network", "list-hosts", "api", "--json" }, .{});
+        defer hosts.deinit();
+        try expectHolds(hosts.out, "\"allowed\":[\"second.example\"]");
+        try expectHolds(hosts.out, "\"read\":[\"second.example\"]");
+        // One the engine refuses changes no host.
+        const again = try runIn(data, &.{ "secrets", "attach", "2", "api", "THIRD", "--allow", "--read" }, .{});
+        defer again.deinit();
+        try again.expectCode(1);
+        _ = e.mock.release(.ok);
+        try support.waitIdle(data);
+    }
+}
+
+fn writeHosts65(scope: *recorder.Scope, t: i64) anyerror!void {
+    for (0..65) |i| {
+        var buf: [128]u8 = undefined;
+        const raw = if (i == 64) "{\"host\":\"drop.example\",\"way\":\"passed\"}" else try std.fmt.bufPrint(&buf, "{{\"host\":\"h{d}.example\",\"way\":\"passed\"}}", .{i});
+        try scope.append(t, "host_reached", .{ .outside_fact = .boundary }, RawFields{ .raw = raw });
+    }
+}
+
+test "list-hosts says when a list is full, and the command it gives names the host that is not in it" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-hosts-full");
+    defer e.stop();
+    const data = e.tmp.path();
+    {
+        const ran = try runIn(data, &.{ "network", "list-hosts", "api" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try testing.expectEqualStrings("", ran.err);
+    }
+    try e.withRecord(writeHosts65);
+    const text = try runIn(data, &.{ "network", "list-hosts", "api" }, .{});
+    defer text.deinit();
+    try text.expectCode(0);
+    try expectLacks(text.out, "drop.example");
+    try expectHolds(text.err, "ravine record query 1 --kind host-reached");
+    const json = try runIn(data, &.{ "network", "list-hosts", "api", "--json" }, .{});
+    defer json.deinit();
+    try json.expectCode(0);
+    try expectHolds(json.err, "\"warning\":\"hosts_left_out\"");
+    const record = try runIn(data, &.{ "record", "query", "1", "--kind", "host-reached" }, .{});
+    defer record.deinit();
+    try record.expectCode(0);
+    try expectHolds(record.out, "drop.example");
+}
+
+test "a wrong ravine recipe line is said as JSON wherever --json stands in it" {
+    for ([_][]const []const u8{
+        &.{ "recipe", "plan", "tools.toml", "--arch", "riscv", "--json" },
+        &.{ "recipe", "plan", "tools.toml", "--json", "--arch", "riscv" },
+        &.{ "recipe", "nonsense", "--json" },
+        &.{ "--json", "recipe", "nonsense" },
+    }) |args| {
+        const ran = try runArgs(args, .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        try testing.expectEqualStrings("", ran.out);
+        try testing.expect(std.mem.startsWith(u8, ran.err, "{"));
+    }
+    // A word after `--` or in a flag's value is no flag.
+    for ([_][]const []const u8{
+        &.{ "recipe", "nonsense", "--", "--json" },
+        &.{ "recipe", "nonsense", "--data", "--json" },
+    }) |args| {
+        const ran = try runArgs(args, .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        try testing.expect(!std.mem.startsWith(u8, ran.err, "{"));
+    }
+}
+
+test "a setup from a recipe stopped before the engine is asked makes no computer" {
+    var data = try RecipeData.make("cmd-recipe-stopped");
+    defer data.tmp.remove();
+    _ = try data.keep("tools", recipe_source);
+    var engine_at: StampingEngine = undefined;
+    try engine_at.start(&data);
+    defer engine_at.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    // As a signal leaves it when it comes while the disk just built is checked and flushed.
+    const stop: std.atomic.Value(bool) = .init(true);
+    const ran = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{ .stop = &stop });
+    defer ran.deinit();
+    try expectHolds(ran.err, "cancelled");
+    try testing.expect(ran.code != 0);
+    try support.waitIdle(data.path());
+    try testing.expectEqualStrings("", try computerNames(arena_state.allocator(), data.path()));
+    // The name is free, and the disk is kept for the next one.
+    const again = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{});
+    defer again.deinit();
+    try again.expectCode(0);
+    try expectHolds(again.out, "its disk is kept");
+}
+
+test "a setup from a recipe whose host cannot be allowed says so in JSON lines alone with --json" {
+    var data = try RecipeData.make("cmd-recipe-host");
+    defer data.tmp.remove();
+    // The recipe takes a last label that begins with a digit, and the engine does not.
+    const source = try std.mem.replaceOwned(u8, gpa, recipe_source, "\"github.com\"", "\"mirror.9z\"");
+    defer gpa.free(source);
+    _ = try data.keep("tools", source);
+    var engine_at: StampingEngine = undefined;
+    try engine_at.start(&data);
+    defer engine_at.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const ran = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools", "--json" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    const said = try jsonLines(arena_state.allocator(), ran.err);
+    try testing.expectEqual(@as(usize, 2), said.len);
+    try testing.expectEqualStrings("host_not_allowed", str(said[0], "warning"));
+    try testing.expectEqualStrings("mirror.9z", str(said[0], "host"));
+    try testing.expectEqualStrings("invalid_host", str(said[1], "error"));
+}
+
+/// `computers setup --recipe` run on a thread of its own, while its engine ends.
+const SetupAside = struct {
+    data: []const u8,
+    ran: anyerror!Ran = error.Timeout,
+
+    fn run(self: *SetupAside) void {
+        self.ran = runIn(self.data, &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{ .retries = 5 });
+    }
+};
+
+test "a setup from a recipe whose engine ended unanswered says that the computer may lack the recipe" {
+    var data = try RecipeData.make("cmd-recipe-died");
+    defer data.tmp.remove();
+    _ = try data.keep("tools", recipe_source);
+    var base_buf: sys.PathBuf = undefined;
+    const base = try data.base(&base_buf);
+    // The engine keeps the setup in its log, and ends before it answers.
+    const dying = try drivers.HelperDriver.init(gpa, .{ .data_dir = data.path(), .helper_bin = "/usr/bin/false", .base_disk_path = base, .start_timeout_ms = 2_000, .cmd_timeout_ms = 2_000, .poll_ms = 5, .workers = 2 });
+    defer dying.deinit();
+    const r = try support.Running.start(gpa, .{ .data = data.path(), .driver = dying.driver(), .clock_interval_ms = 3_600_000, .crash_after_flushes = 2, .ops = &support.no_flush_sys });
+    var setup: SetupAside = .{ .data = data.path() };
+    const t = try std.Thread.spawn(.{}, SetupAside.run, .{&setup});
+    const crashed = r.waitCrash(gpa);
+    t.join();
+    const ran = try setup.ran;
+    defer ran.deinit();
+    try crashed;
+    try ran.expectCode(2);
+    try expectHolds(ran.err, "may be made from the base system and not from recipe tools: ravine computers drop web removes it.");
+}
+
+fn writeFiles20000(scope: *recorder.Scope, t: i64) anyerror!void {
+    for (0..20_000) |i| {
+        var buf: [400]u8 = undefined;
+        const raw = try std.fmt.bufPrint(&buf, "{{\"op\":\"create\",\"path\":\"/home/dev/app/node_modules/{s}/f{d}.js\",\"size\":3}}", .{ repeat("package/", 16), i });
+        try scope.append(t, "file_change", .{ .outside_fact = .disk_tap }, RawFields{ .raw = raw });
+    }
+}
+
+test "an export too large to print is refused with the flag that writes it" {
+    var e: OneRunning = undefined;
+    try e.start("cmd-export-large");
+    defer e.stop();
+    const data = e.tmp.path();
+    try e.withRecord(writeFiles20000);
+    {
+        const ran = try runIn(data, &.{ "checkpoints", "create", "1" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(data);
+    }
+    const ran = try runIn(data, &.{ "receipts", "export", "1" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(1);
+    try expectHolds(ran.err, "source_full");
+    try expectHolds(ran.err, "--dest-path");
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}-export.md", .{data});
+    defer _ = std.c.unlink(dest.ptr);
+    const written = try runIn(data, &.{ "receipts", "export", "1", "--dest-path", dest }, .{});
+    defer written.deinit();
+    try written.expectCode(0);
+    // `--llms` lists the refusal among the action's.
+    for (table.specOf(.receipts_export).refusals) |code| {
+        if (std.meta.eql(code, .source_full)) break;
+    } else return error.RefusalNotListed;
 }

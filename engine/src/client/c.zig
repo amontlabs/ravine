@@ -1182,7 +1182,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
             if (ok_inc) {
                 for (f.applied.items) |*rec| {
                     shown.receive(h_cur, rec) catch |err| switch (err) {
-                        error.HistoryMismatch, error.Gap, error.UnknownRow, error.TableFull => {
+                        error.HistoryMismatch, error.Gap, error.UnknownRow, error.IdNotNew, error.TableFull => {
                             ok_inc = false;
                             break;
                         },
@@ -2278,7 +2278,8 @@ fn sshIncludeOp(op: IncludeOp, data_dir: RavineStr, user_ssh_config: RavineStr, 
         const changed: ssh.include.Error!bool = switch (op) {
             .state => false,
             .install => ssh.include.installRavine(gpa, cfg, data.path),
-            .uninstall => ssh.include.uninstallRavine(gpa, cfg, data.path),
+            // Under the path it was given, and the one that leads to.
+            .uninstall => ssh.include.uninstallRavine(gpa, cfg, data.trimmed),
         };
         if (changed) |did| {
             if (!looks) answer.changed = did;

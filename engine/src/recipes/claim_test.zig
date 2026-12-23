@@ -9,6 +9,7 @@ const helper_daemon = @import("helper_daemon");
 const claim = @import("claim.zig");
 const builder = @import("builder.zig");
 const store = @import("store.zig");
+const machine = @import("machine.zig");
 const nix = @import("nix.zig");
 const fixtures = @import("fixtures_test.zig");
 
@@ -19,6 +20,7 @@ const Claim = claim.Claim;
 
 const kept_disk = "a recipe's kept disk";
 const base_id = "the base";
+const asked: builder.Asked = .{ .disk_mib = 1, .machine = .{ .cpus = 6, .memory_mib = 10 * 1024 } };
 
 /// A data directory that holds one kept disk, and the folders of the computers of a test.
 const Data = struct {
@@ -67,7 +69,7 @@ const Data = struct {
 
     fn make(d: *const Data, name: []const u8) builder.Error!Claim {
         const c = d.cfg();
-        return Claim.make(gpa, &c, &d.key, name, 1, 0);
+        return Claim.make(gpa, &c, &d.key, name, asked, 0);
     }
 
     /// The folder of computer `id`, made as the driver's setup makes it.
@@ -125,6 +127,7 @@ fn expectStamped(dir: [:0]const u8, token: []const u8) !void {
     const held = try fixtures.readFile(try sys.pathZ(&buf, "{s}/{s}", .{ dir, builder.fork_token_file }));
     defer gpa.free(held);
     try testing.expectEqualStrings(token, held);
+    try testing.expectEqual(@as(?machine.Machine, asked.machine), try machine.read(&sys.real, dir));
 }
 
 fn expectNoDisk(dir: [:0]const u8) !void {
@@ -248,7 +251,7 @@ test "a name nobody claimed, and a name no computer has, leave nothing behind" {
 test "a setup stopped after it took a claim finishes when it is run again, whether or not the maker still waits" {
     const taken = claim.claims_dir ++ "/.taken-0000000000000007";
     // Stopped once the stamp's folder had the computer's number, at each step after.
-    inline for (.{ "renamed", "token-moved", "disk-moved" }) |stopped_at| {
+    inline for (.{ "renamed", "machine-moved", "token-moved", "disk-moved" }) |stopped_at| {
         for ([_]bool{ true, false }) |maker_waits| {
             var data = try Data.init();
             defer data.deinit();
@@ -260,6 +263,9 @@ test "a setup stopped after it took a claim finishes when it is run again, wheth
             var to_buf: sys.PathBuf = undefined;
             try sys.rename(try data.sub(&from_buf, claim.claims_dir ++ "/web", .{}), try data.sub(&to_buf, taken, .{}));
             if (comptime !std.mem.eql(u8, stopped_at, "renamed")) {
+                try sys.rename(try data.sub(&from_buf, taken ++ "/" ++ machine.file_name, .{}), try sys.pathZ(&to_buf, "{s}/{s}", .{ dir, machine.file_name }));
+            }
+            if (comptime std.mem.eql(u8, stopped_at, "token-moved") or std.mem.eql(u8, stopped_at, "disk-moved")) {
                 try sys.rename(try data.sub(&from_buf, taken ++ "/" ++ builder.fork_token_file, .{}), try sys.pathZ(&to_buf, "{s}/{s}", .{ dir, builder.fork_token_file }));
             }
             if (comptime std.mem.eql(u8, stopped_at, "disk-moved")) {
@@ -325,7 +331,7 @@ test "a claim of a recipe that has no kept disk is not laid, and leaves the name
     var names_buf: [256]u8 = undefined;
     const c = data.cfg();
     const unbuilt: store.CacheKey = .{ .arch = .native, .content_hash = fixtures.sha_b.* };
-    try testing.expectError(error.NotBuilt, Claim.make(gpa, &c, &unbuilt, "web", 1, 0));
+    try testing.expectError(error.NotBuilt, Claim.make(gpa, &c, &unbuilt, "web", asked, 0));
     try testing.expectEqualStrings("web.lock", try data.claims(&names_buf));
     var made = try data.make("web");
     made.release(gpa);

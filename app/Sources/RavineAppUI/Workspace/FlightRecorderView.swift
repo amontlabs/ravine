@@ -64,12 +64,12 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
             default:
                 return .control
             }
-        case .service, .serviceCall, .headerSet, .headerRemoved:
+        case .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected:
             return .network
         case .control, .gap, .diskGap, .silence, .report, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network:
             return .control
         }
     }
@@ -122,7 +122,7 @@ enum WorkspaceRecordText {
         case .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network, .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected:
             parts.append("\(line.kind.rawValue)")
         default: break
         }
@@ -221,7 +221,7 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved: return DesignCopy.KindLabel.control
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network, .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected: return DesignCopy.KindLabel.control
         }
     }
 
@@ -421,7 +421,7 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network, .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected:
             let text = controlText(line, on: host, port: port)
             return text == words.text ? words : "\(text)"
         case .report: return reportPhrase(line, on: host) + " unverified report"
@@ -571,7 +571,7 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .network, .service, .serviceCall, .headerSet, .headerRemoved:
+             .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut, .network, .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected:
             appendWords(controlText(line, on: host, port: port))
             if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
                 // The call's own words already say "by you".

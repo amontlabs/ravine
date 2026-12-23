@@ -1177,6 +1177,10 @@ pub fn writeNixInstall(w: *Writer, version: []const u8) Writer.Error!void {
         \\fi
         \\
         \\stage='nix-install'
+        \\# A server that goes silent is given up: every curl from here on reads this, and none of a
+        \\# computer made from this disk does.
+        \\printf 'connect-timeout = 20\nspeed-limit = 1\nspeed-time = 60\n' > "$dir/.curlrc"
+        \\export CURL_HOME="$dir"
         \\find_nix() {{
         \\  for candidate in /nix/store/*-nix-{[v]s}/bin/nix; do
         \\    if [ -x "$candidate" ]; then
@@ -1244,6 +1248,13 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, 
         \\mkdir -p "$dir/flake"
         \\cd "$dir"
         \\rm -f "$dir"/built-*
+        \\
+        \\stage='disk'
+        \\# The disk is as large as the recipe asks, and its file system as large as the base
+        \\# system's: it grows now, for the build, and at each start of a computer given a disk
+        \\# larger still.
+        \\systemctl start systemd-growfs-root.service
+        \\systemctl --no-reload add-wants local-fs.target systemd-growfs-root.service
         \\
         \\stage='flake'
         \\cat > "$dir/flake/flake.nix" <<'{[end]s}'

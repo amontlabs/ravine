@@ -173,8 +173,8 @@ const Fetch = struct {
     /// The connection under way.
     line: *Line = undefined,
 
-    /// Downloads from `url`, starting over once when the server says the partial file is past
-    /// the end of what it serves.
+    /// Downloads from `url`, starting over once when what was there from before is not the beginning
+    /// of what the server has.
     fn from(f: *Fetch, url: []const u8) Error!void {
         return f.fromEither(url) catch |err| switch (err) {
             // A connection shut because the call was cancelled fails wherever it was.
@@ -185,15 +185,15 @@ const Fetch = struct {
 
     fn fromEither(f: *Fetch, url: []const u8) Error!void {
         return f.attempt(url) catch |first| switch (first) {
-            error.PastEnd => f.attempt(url) catch |second| switch (second) {
-                error.PastEnd => error.HttpError,
+            error.StartOver => f.attempt(url) catch |second| switch (second) {
+                error.StartOver => error.HttpError,
                 else => |err| err,
             },
             else => |err| err,
         };
     }
 
-    fn attempt(f: *Fetch, url: []const u8) (Error || error{PastEnd})!void {
+    fn attempt(f: *Fetch, url: []const u8) (Error || error{StartOver})!void {
         const gpa = f.gpa;
         const opts = f.opts;
         if (opts.expected_size) |exp| {
@@ -264,7 +264,7 @@ const Fetch = struct {
 
     /// Takes the answer of the server that has the file: the rest of the partial file, or the
     /// whole one again.
-    fn receive(f: *Fetch, response: *std.http.Client.Response, status_code: u16) (Error || error{PastEnd})!void {
+    fn receive(f: *Fetch, response: *std.http.Client.Response, status_code: u16) (Error || error{StartOver})!void {
         const opts = f.opts;
         const content_length = response.head.content_length;
         var total_size: ?u64 = opts.expected_size;
@@ -297,7 +297,7 @@ const Fetch = struct {
                     return f.promote();
                 }
                 f.dropPart();
-                return error.PastEnd;
+                return error.StartOver;
             },
             else => return error.HttpError,
         }
@@ -324,7 +324,6 @@ const Fetch = struct {
                 flushQuiet(fd);
                 return error.Offline;
             };
-            f.line.heard();
             if (n == 0) break;
             // A server that sends on past the file would fill the disk before its checksum is read.
             if (n > (opts.expected_size orelse opts.size_max) -| f.part.len) {
@@ -346,7 +345,9 @@ const Fetch = struct {
         sys.flush(fd) catch return error.IoFailed;
         if (!f.part.matches(f.expected)) {
             f.dropPart();
-            return error.ChecksumMismatch;
+            // What was there from before may be the wrong part: of another image, or with an end
+            // that never reached the disk. The server's own bytes are judged by themselves.
+            return if (begun_at > 0) error.StartOver else error.ChecksumMismatch;
         }
         return f.promote();
     }
@@ -363,9 +364,11 @@ const Fetch = struct {
     }
 };
 
-/// The network of one attempt: Zig's own, but that a connection it made is known here, so that it
-/// can be shut from another thread. Zig's client waits for a server without end, in the TLS
-/// handshake and in every read.
+/// The network of one attempt: Zig's own, but that the connection it made is known here, so that it
+/// can be shut from another thread: Zig's client waits for a server without end, in the TLS
+/// handshake and in every read. There is one connection at a time: that client asks for one to each
+/// address of a name before it uses any, and once one is made the others are refused here. Each that
+/// drops what it is sent would be waited for, while the server gives up the one that stands idle.
 const Line = struct {
     threaded: std.Io.Threaded = .init_single_threaded,
     vtable: std.Io.VTable = undefined,
@@ -373,7 +376,7 @@ const Line = struct {
     stopping: ?*const std.atomic.Value(bool),
     stall_ms: u32,
     mutex: sys.Mutex = .{},
-    /// The connection open now; null before one is, and once it is being closed. Under the mutex.
+    /// The connection open now, from when it is made until it is being closed. Under the mutex.
     fd: ?sys.Fd = null,
     /// When the server was last heard, or its connection made.
     heard_ns: std.atomic.Value(u64) = .init(0),
@@ -393,6 +396,7 @@ const Line = struct {
         l.vtable = l.inner.*;
         l.vtable.netConnectIp = connect;
         l.vtable.netClose = close;
+        l.vtable.operate = operate;
         l.wake = sys.Wake.init() catch return error.SystemResources;
         errdefer l.wake.deinit();
         l.watcher = std.Thread.spawn(.{}, watch, .{l}) catch return error.SystemResources;
@@ -423,6 +427,7 @@ const Line = struct {
     /// cancelled.
     fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
         const l = of(userdata);
+        if (l.isOpen()) return error.NetworkUnreachable;
         // A TCP connection is all this client makes.
         switch (options.mode) {
             .stream => {},
@@ -475,13 +480,34 @@ const Line = struct {
         return .{ .handle = fd, .address = address.* };
     }
 
+    fn isOpen(l: *Line) bool {
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        return l.fd != null;
+    }
+
+    /// Does what Zig's client asks, and notes each read that brought bytes: a server is heard
+    /// however few it sends at a time.
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        const l = of(userdata);
+        const result = try l.inner.operate(userdata, operation);
+        switch (result) {
+            .net_read => |read| {
+                const got = read catch return result;
+                if (got.data_len > 0) l.heard();
+            },
+            else => {},
+        }
+        return result;
+    }
+
     fn close(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
         const l = of(userdata);
         {
             // Its number may be another file's once it is closed: the watcher lets go of it first.
             l.mutex.lock();
             defer l.mutex.unlock();
-            for (sockets) |s| if (l.fd == s.handle) {
+            for (sockets) |s| if (l.fd) |fd| if (s.handle == fd) {
                 l.fd = null;
             };
         }
@@ -665,6 +691,8 @@ const TestServerMode = enum {
     /// A 416 to any range, the whole image otherwise.
     past_end,
     drop_after_first_half_then_resume,
+    /// The part asked for, or the whole image.
+    ranges,
     drop_without_content_length,
     corrupt_bytes,
     /// Bytes for as long as they are taken, their count never given; 64 MiB at most, so that a
@@ -676,6 +704,8 @@ const TestServerMode = enum {
     silent,
     /// Half of the image, then nothing for `quiet_ms`.
     silent_after_half,
+    /// The whole image, 1 KiB every 20 ms.
+    slow,
     /// A page of its own in place of the image, as a server that lost it.
     page,
     /// More than the image, without saying how much.
@@ -713,6 +743,15 @@ const TestServer = struct {
         const head = std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch return;
         writeQuiet(fd, head);
         writeQuiet(fd, self.payload);
+    }
+
+    /// The payload from byte `from` on, as the answer to a range.
+    fn sendRest(self: *const TestServer, fd: sys.Fd, from: u64) void {
+        const rest = self.payload[@intCast(@min(from, self.payload.len))..];
+        var buf: [192]u8 = undefined;
+        const head = std.fmt.bufPrint(&buf, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ self.payload.len - rest.len, self.payload.len - 1, self.payload.len, rest.len }) catch return;
+        writeQuiet(fd, head);
+        writeQuiet(fd, rest);
     }
 
     fn start(payload: []const u8, mode: TestServerMode, redirect_target: []const u8) !*TestServer {
@@ -834,16 +873,9 @@ const TestServer = struct {
                         const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch continue;
                         writeQuiet(cfd, h);
                         writeQuiet(cfd, self.payload[0..half]);
-                    } else if (range_start) |rstart| {
-                        const s: usize = @intCast(@min(rstart, self.payload.len));
-                        const rem = self.payload[s..];
-                        const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ s, self.payload.len - 1, self.payload.len, rem.len }) catch continue;
-                        writeQuiet(cfd, h);
-                        writeQuiet(cfd, rem);
-                    } else {
-                        self.sendWhole(cfd);
-                    }
+                    } else if (range_start) |from| self.sendRest(cfd, from) else self.sendWhole(cfd);
                 },
+                .ranges => if (range_start) |from| self.sendRest(cfd, from) else self.sendWhole(cfd),
                 .drop_without_content_length => {
                     const half = self.payload.len / 2;
                     writeQuiet(cfd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
@@ -855,6 +887,16 @@ const TestServer = struct {
                     writeQuiet(cfd, h);
                     writeQuiet(cfd, self.payload[0 .. self.payload.len / 2]);
                     self.keepQuiet(cfd);
+                },
+                .slow => {
+                    io.socket.noSigpipe(cfd);
+                    const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.payload.len}) catch continue;
+                    writeQuiet(cfd, h);
+                    var pieces = std.mem.window(u8, self.payload, 1024, 1024);
+                    while (pieces.next()) |piece| {
+                        sys.writeAll(cfd, piece) catch break;
+                        sys.sleepMs(20);
+                    }
                 },
                 .page => {
                     const h = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{not_the_image.len}) catch continue;
@@ -1020,6 +1062,22 @@ test "fetchVerified resumes interrupted partial download, falls back on corrupti
         var dest_buf: sys.PathBuf = undefined;
         const dest_p = try sys.pathZ(&dest_buf, "{s}/ubuntu.img", .{dir});
         try testing.expect(fileMatchesSha256(dest_p, parseHexSha256(&hex).?));
+    }
+
+    // A partial file of another image, as before an update, or with an end that a power cut left
+    // empty: the one address there is gives the whole image again.
+    for ([_]u8{ 0, 'x' }) |other| {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try makeTestDir(&dir_buf);
+        defer cleanTestDir(dir);
+        const left = try gpa.dupe(u8, payload[0 .. payload.len / 2]);
+        defer gpa.free(left);
+        @memset(left[left.len / 2 ..], other);
+        try sys.writeFileAtomic(dir, "ubuntu.img.part", left);
+        const srv = try TestServer.start(payload, .ranges, "");
+        defer srv.deinit();
+        try testing.expectEqual(@as(?Error, null), (try fetchFrom(srv, payload, dir, 60_000, null)).err);
+        try testing.expect(srv.saw_range.load(.acquire));
     }
 
     // 3. Corrupt sole mirror deletes .part and returns error.ChecksumMismatch.
@@ -1397,4 +1455,102 @@ test "a server that sends without end is left once it sent more than the file ma
         opts.urls = &.{ url, good_url };
         try fetchVerified(gpa, opts);
     }
+}
+
+/// Takes every connection of two listeners and says nothing on any, until `done` or for `quiet_ms`.
+const QuietPair = struct {
+    listening: [2]sys.Fd,
+    done: std.atomic.Value(bool) = .init(false),
+    taken: std.atomic.Value(u32) = .init(0),
+
+    fn run(q: *QuietPair) void {
+        var held: [16]sys.Fd = undefined;
+        var n: usize = 0;
+        defer for (held[0..n]) |fd| sys.close(fd);
+        for (0..quiet_ms / 20) |_| {
+            if (q.done.load(.acquire)) return;
+            var pfd: [2]io.socket.PollFd = undefined;
+            for (&pfd, q.listening) |*p, fd| p.* = .{ .fd = fd, .events = io.socket.poll_in, .revents = 0 };
+            _ = io.socket.pollMany(&pfd, 20) catch return;
+            for (pfd) |p| if (p.revents & io.socket.poll_in != 0 and n < held.len) {
+                const fd = c.accept(p.fd, null, null);
+                if (fd < 0) continue;
+                held[n] = fd;
+                n += 1;
+                _ = q.taken.fetchAdd(1, .acq_rel);
+            };
+        }
+    }
+};
+
+/// How long one request to `host` at `port` lasts when nothing answers it, made as `Fetch.attempt`
+/// makes it, and called off after `cancel_ms` when it is given.
+fn quietRequest(host: []const u8, port: u16, stall_ms: u32, cancel_ms: ?u32) !u64 {
+    var stopping: std.atomic.Value(bool) = .init(false);
+    const Cancel = struct {
+        fn run(flag: *std.atomic.Value(bool), ms: u32) void {
+            sys.sleepMs(ms);
+            flag.store(true, .release);
+        }
+    };
+    const canceller = if (cancel_ms) |ms| try std.Thread.spawn(.{}, Cancel.run, .{ &stopping, ms }) else null;
+    defer if (canceller) |t| t.join();
+    var line: Line = .{ .stopping = &stopping, .stall_ms = stall_ms };
+    line.threaded.allocator = testing.allocator;
+    try line.start();
+    defer line.end();
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = line.io() };
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const uri = try std.Uri.parse(try std.fmt.bufPrint(&url_buf, "http://{s}:{d}/ubuntu.img", .{ host, port }));
+    const begun = try sys.tryAwakeNs();
+    var req = try client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .keep_alive = false });
+    defer req.deinit();
+    try req.sendBodiless();
+    try testing.expect(std.meta.isError(req.receiveHead(&.{})));
+    return (try sys.tryAwakeNs() - begun) / std.time.ns_per_ms;
+}
+
+test "a silent server whose name has two addresses holds neither a download that waited its time nor a cancelled one" {
+    // One port on both loopback addresses, which `localhost` names.
+    const four = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    try testing.expect(four >= 0);
+    defer sys.close(four);
+    const six = c.socket(c.AF.INET6, c.SOCK.STREAM, 0);
+    if (six < 0) return error.SkipZigTest;
+    defer sys.close(six);
+    var a4: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+    try testing.expectEqual(@as(c_int, 0), c.bind(four, @ptrCast(&a4), @sizeOf(c.sockaddr.in)));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(four, @ptrCast(&a4), &len));
+    const loopback: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    var a6: c.sockaddr.in6 = .{ .port = a4.port, .flowinfo = 0, .addr = loopback, .scope_id = 0 };
+    if (c.bind(six, @ptrCast(&a6), @sizeOf(c.sockaddr.in6)) != 0) return error.SkipZigTest;
+    for ([_]sys.Fd{ four, six }) |fd| try testing.expectEqual(@as(c_int, 0), c.listen(fd, 8));
+    const port = std.mem.bigToNative(u16, a4.port);
+
+    for ([_][]const u8{ "127.0.0.1", "localhost" }) |host| for ([_]?u32{ null, 100 }) |cancel_ms| {
+        var quiet: QuietPair = .{ .listening = .{ four, six } };
+        const server = try std.Thread.spawn(.{}, QuietPair.run, .{&quiet});
+        defer server.join();
+        defer quiet.done.store(true, .release);
+        const took = try quietRequest(host, port, if (cancel_ms == null) 200 else 60_000, cancel_ms);
+        try testing.expect(took < quiet_ms / 2);
+        // The other address is left alone once one answered: one that drops what it is sent would
+        // be waited for while the connection made stands idle, and its server gives that one up.
+        try testing.expectEqual(@as(u32, 1), quiet.taken.load(.acquire));
+    };
+}
+
+test "a server that sends little at a time is not taken for a silent one" {
+    const payload = try testing.allocator.alloc(u8, 96 * 1024);
+    defer testing.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = @intCast((i * 31 + 7) & 0xFF);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try makeTestDir(&dir_buf);
+    defer cleanTestDir(dir);
+    const srv = try TestServer.start(payload, .slow, "");
+    defer srv.deinit();
+    // The first 64 KiB take well over the wait for a silent server, and no gap comes near it.
+    try testing.expectEqual(@as(?Error, null), (try fetchFrom(srv, payload, dir, 600, null)).err);
 }

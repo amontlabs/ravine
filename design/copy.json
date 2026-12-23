@@ -140,7 +140,8 @@
     "rule": "held by rule",
     "ruleWhy": "A rule holds it, so Allow & add is not offered.",
     "serviceCall": "call",
-    "serviceOnceOnly": "A call to a service is answered once, Allow once or Deny. Add a rule to decide more than one."
+    "serviceOnceOnly": "A call to a service is answered once, Allow once or Deny. Add a rule to decide more than one.",
+    "hostOnceOnly": "No rule can hold a host with a name like this, so it is answered once, Allow once or Deny."
   },
   "presets": {
     "pick": "Presets",

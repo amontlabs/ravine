@@ -43,6 +43,82 @@ pub fn read(body: []const u8, keys: []const []const u8, out: []rules.FieldFact, 
     }
 }
 
+/// `read`, of a body whose head says it is `content_type`: null when it does not say. A service may
+/// go by that and read the same bytes in another way than as JSON, so a key is unclear when such a
+/// reader finds it in them too, and every key is when its text is in a charset that does not write
+/// ASCII as it is.
+pub fn readAs(content_type: ?[]const u8, body: []const u8, keys: []const []const u8, out: []rules.FieldFact, bufs: *Bufs) void {
+    read(body, keys, out, bufs);
+    const said = content_type orelse return;
+    if (!writesAscii(said)) {
+        for (out[0..keys.len]) |*o| o.read = .unclear;
+    } else if (std.ascii.findIgnoreCase(said, "x-www-form-urlencoded") != null) {
+        for (keys, out[0..keys.len]) |k, *o| if (inForm(body, k)) {
+            o.read = .unclear;
+        };
+    }
+}
+
+/// Whether every charset `content_type` names writes ASCII as it is. In UTF-7, `+ACI-` is a quote,
+/// and in UTF-16 no byte of a JSON text is what it seems.
+fn writesAscii(content_type: []const u8) bool {
+    const known = [_][]const u8{ "utf-8", "utf8", "us-ascii", "ascii", "iso-8859-1", "latin1", "windows-1252" };
+    const word = "charset";
+    var rest = content_type;
+    while (std.ascii.findIgnoreCase(rest, word)) |at| {
+        rest = std.mem.trimStart(u8, rest[at + word.len ..], " \t");
+        if (std.mem.startsWith(u8, rest, "*")) return false;
+        if (!std.mem.startsWith(u8, rest, "=")) continue;
+        rest = std.mem.trimStart(u8, rest[1..], " \t\"'");
+        const name = rest[0 .. std.mem.findAny(u8, rest, " \t\"';,") orelse rest.len];
+        for (known) |k| {
+            if (std.ascii.eqlIgnoreCase(name, k)) break;
+        } else return false;
+    }
+    return true;
+}
+
+/// Whether a reader of forms finds `key` in `body`. Pieces end at `&`, for some readers at `;` too,
+/// and the name of one at its `=`.
+fn inForm(body: []const u8, key: []const u8) bool {
+    var key_buf: [key_max]u8 = undefined;
+    const want = formName(key, false, &key_buf) orelse return false;
+    var pieces = std.mem.tokenizeAny(u8, body, "&;");
+    while (pieces.next()) |piece| {
+        var name_buf: [key_max]u8 = undefined;
+        const name = formName(piece[0 .. std.mem.findScalar(u8, piece, '=') orelse piece.len], true, &name_buf) orelse continue;
+        if (std.ascii.eqlIgnoreCase(name, want)) return true;
+    }
+    return false;
+}
+
+/// The field a form's `name` gives a value to, escapes undone when it is `coded`, as the most lenient
+/// of the readers tell it: `a[b]` and `[a]` are part of `a`, the space before a name is not in it, and
+/// PHP reads a dot or a space in one as `_`. Null when it is longer than any key.
+fn formName(name: []const u8, coded: bool, buf: *[key_max]u8) ?[]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < name.len) {
+        var b = name[i];
+        i += 1;
+        if (coded and b == '+') b = ' ';
+        if (coded and b == '%' and name.len - i >= 2) {
+            const high = std.fmt.charToDigit(name[i], 16) catch 16;
+            const low = std.fmt.charToDigit(name[i + 1], 16) catch 16;
+            if (high < 16 and low < 16) {
+                b = high * 16 + low;
+                i += 2;
+            }
+        }
+        if (n == 0 and (b == '[' or std.ascii.isWhitespace(b))) continue;
+        if (b == '[' or b == ']' or b == 0) break;
+        if (n == buf.len) return null;
+        buf[n] = if (b == '.' or b == ' ') '_' else b;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
 /// What the document held of one key.
 const Seen = struct {
     count: u32 = 0,
@@ -434,6 +510,46 @@ test "a field is unclear when absent, written twice in any case, not a string, t
     try expectOne("a", readOne("{\"\u{212A}ind\":\"a\"}", "kind"));
     // Exactly 64 visible bytes fit.
     try expectOne(&@as([64]u8, @splat('a')), readOne("{\"model\":\"" ++ &@as([64]u8, @splat('a')) ++ "\"}", "model"));
+}
+
+test "a key is unclear when a reader that goes by the body's content type finds it another way" {
+    const form = "application/x-www-form-urlencoded";
+    const cases = [_]struct { said: ?[]const u8, body: []const u8, one: bool }{
+        // JSON, and JSON that `curl -d` sends as a form without a word.
+        .{ .said = null, .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = true },
+        .{ .said = "application/json", .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = true },
+        .{ .said = form, .body = "{\"action\":\"status\"}", .one = true },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&reaction=1&actions=2;y&act=3\"}", .one = true },
+        // The same bytes hold it as a form, in each way a reader takes a name.
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&action=delete&y=\"}", .one = false },
+        .{ .said = "Application/X-WWW-Form-Urlencoded; charset=UTF-8", .body = "{\"action\":\"status\",\"x\":\"&action=delete\"}", .one = false },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\";action=delete;y=\"}", .one = false },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&%61ction=delete&y=\"}", .one = false },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&action[]=delete&y=\"}", .one = false },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&[action]=delete&y=\"}", .one = false },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&+action%00z=delete&y=\"}", .one = false },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&action\"}", .one = true },
+        .{ .said = form, .body = "{\"action\":\"status\",\"x\":\"&action&\"}", .one = false },
+        // A charset that writes ASCII as it is, and those that do not.
+        .{ .said = "application/json; charset=utf-8", .body = "{\"action\":\"status\"}", .one = true },
+        .{ .said = "application/json; charset=\"ISO-8859-1\"", .body = "{\"action\":\"status\"}", .one = true },
+        .{ .said = "application/json; charset=utf-7", .body = "{\"action\":\"status\",\"x\":\"+ACI-,+ACI-action+ACI-:+ACI-delete\"}", .one = false },
+        .{ .said = "application/json; charset=utf-8; Charset = utf-16", .body = "{\"action\":\"status\"}", .one = false },
+        .{ .said = "application/json; charset*=utf-8''utf-7", .body = "{\"action\":\"status\"}", .one = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case.said orelse "", case.body });
+        var out: [1]rules.FieldFact = undefined;
+        readAs(case.said, case.body, &.{"action"}, &out, &one_bufs);
+        if (case.one) try expectOne("status", out[0].read) else switch (out[0].read) {
+            .one => return error.TestUnexpectedResult,
+            .unclear => {},
+        }
+    }
+    // PHP reads a dot in a name as `_`.
+    var out: [1]rules.FieldFact = undefined;
+    readAs(form, "{\"run_mode\":\"dry\",\"x\":\"&run.mode=wet&\"}", &.{"run_mode"}, &out, &one_bufs);
+    try testing.expect(out[0].read == .unclear);
 }
 
 test "a body that is not one strict JSON object gives every key unclear" {

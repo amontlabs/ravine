@@ -72,6 +72,8 @@ pub const Failure = union(enum) {
     stdio_without_outer,
     /// The ssh that connects is not a file of the system or the user that no one else can change.
     binary_untrusted,
+    /// The ssh is a session of Ravine's own to a server, whose address is this computer's name.
+    server_session,
     out_of_memory,
 };
 
@@ -121,6 +123,7 @@ pub fn describe(w: *Writer, f: Failure) Writer.Error!void {
         .relay_failed => try w.writeAll("the connection to the computer broke."),
         .stdio_without_outer => try w.writeAll("this ssh only forwards its standard streams, as a jump does, and no ssh above it says what the outer connection forwards, so the connection is not allowed."),
         .binary_untrusted => try w.writeAll("the ssh that connects is not a file only the system or you can change, so its settings cannot be trusted and the connection is not allowed."),
+        .server_session => try w.writeAll("this is Ravine's own connection to a server, and the server's address is the name of a computer, which ssh would go into instead. Give the server another address, such as its full name."),
         .out_of_memory => try w.writeAll("out of memory."),
     }
 }
@@ -230,10 +233,24 @@ pub fn check(gpa: std.mem.Allocator, parent: Parent, policy: guard.Policy) Check
 /// The most `ssh -G` may print.
 pub const settings_max = 128 * 1024;
 
+/// Whether `parent` is a session Ravine opens to a server, which begins with every option of
+/// `remote.fixed_options`, about to be handed a computer in its place: what the computer answers would
+/// be taken for the server's engine, and what is sent to that, a secret included, would go into the
+/// computer. An ssh of the user's is none, nor one that carries such a session through the computer.
+fn isServerSession(parent: *const Parent) bool {
+    const options = remote.fixed_options;
+    if (parent.args.len <= options.len) return false;
+    for (options, parent.args[1..][0..options.len]) |option, given| {
+        if (!std.mem.eql(u8, option, given)) return false;
+    }
+    return true;
+}
+
 /// Checks `parent`, connects to `computer`, and hands the connection to ssh. Null when it did.
 /// The caller sets the process to ignore SIGPIPE before a relay, where a write to ssh's pipe that
 /// closed is an error to read; no signal state is changed here.
 pub fn serve(gpa: std.mem.Allocator, parent: Parent, computer: u64, reach: Reach, streams: Streams, policy: guard.Policy) ?Failure {
+    if (isServerSession(&parent)) return .server_session;
     var asked = policy;
     asked.computer = computer;
     const facts = switch (check(gpa, parent, asked)) {
@@ -314,6 +331,7 @@ pub const RemoteHop = struct {
 /// As `serve`, for the computer `computer` of the machine `hop` reaches. The check comes first,
 /// here: only a connection it allows starts the session to the other machine.
 pub fn serveRemote(gpa: std.mem.Allocator, parent: Parent, computer: u64, hop: *RemoteHop, streams: Streams, policy: guard.Policy) ?Failure {
+    if (isServerSession(&parent)) return .server_session;
     var asked = policy;
     asked.computer = computer;
     asked.host = hop.host;
@@ -1549,3 +1567,56 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
     try testing.expect(allowed > 5);
     try testing.expect(refused > 5);
 }
+
+test "a session Ravine opens to a server goes into no computer, and a jump through one still does" {
+    var td = try testdir.make();
+    defer td.remove();
+    // The arguments Ravine gives ssh for such a session.
+    var body_buf: [sys.path_max + 64]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_path = try remote.writeTestExecutable(td.path(), "ssh", try std.fmt.bufPrint(&body_buf, "#!/bin/sh\nfor a; do printf '%s\\n' \"$a\"; done > '{s}/args'\n", .{td.path()}), 0o755, &ssh_buf);
+    const said = (try remote.runBounded(testing.allocator, ssh_path, "me@mini", &.{ "ravine", "engine", "relay" }, .{})).?;
+    said.deinit(testing.allocator);
+    var args_buf: sys.PathBuf = undefined;
+    const text = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&args_buf, "{s}/args", .{td.path()}), 4096);
+    defer testing.allocator.free(text);
+    var storage: [64][]const u8 = undefined;
+    storage[0] = "ssh";
+    var n: usize = 1;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| : (n += 1) storage[n] = line;
+    const session: Parent = .{ .exe_path = "/usr/bin/ssh", .args = storage[0..n] };
+    try testing.expect(isServerSession(&session));
+    // It is refused before anything is asked of ssh or of the computer.
+    var give = FakeReach{};
+    try testing.expectEqual(Failure.server_session, serve(testing.allocator, session, 1, give.reach(), .{ .fdpass_wait_ms = 0 }, .{}).?);
+    try testing.expectEqual(@as(usize, 0), give.asked);
+    var hop: RemoteHop = .{ .host = "devbox", .target = "devbox" };
+    try testing.expectEqual(Failure.server_session, serveRemote(testing.allocator, session, 1, &hop, .{ .fdpass_wait_ms = 0 }, .{}).?);
+    try testing.expect(!hop.asked);
+
+    for ([_][]const []const u8{
+        // The user's own ways through a computer to a server.
+        &.{ "ssh", "-W", "[10.0.0.4]:22", "mini" },
+        &.{ "ssh", "mini", "nc", "10.0.0.4", "22" },
+        &.{ "ssh", "-T", "-o", "BatchMode=yes", "mini", "ravine", "engine", "relay" },
+        &.{"ssh"},
+    }) |args| {
+        const own: Parent = .{ .exe_path = "/usr/bin/ssh", .args = args, .outer = &session };
+        try testing.expect(!isServerSession(&own));
+    }
+}
+
+/// A way to a computer that counts how often it is asked, and reaches none.
+const FakeReach = struct {
+    asked: usize = 0,
+
+    fn reach(self: *FakeReach) Reach {
+        return .{ .ctx = self, .connect_fn = connect };
+    }
+    fn connect(ctx: *const anyopaque, _: u64) reach_mod.Error!Fd {
+        const self: *FakeReach = @ptrCast(@alignCast(@constCast(ctx)));
+        self.asked += 1;
+        return error.Unreachable;
+    }
+};

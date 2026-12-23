@@ -18,6 +18,7 @@ pub const match = @import("match.zig");
 pub const redact = @import("redact.zig");
 pub const http1 = @import("http1.zig");
 pub const swap = @import("swap.zig");
+pub const keys = @import("keys.zig");
 pub const ws = @import("ws.zig");
 pub const decode = @import("decode.zig");
 pub const stored = @import("stored.zig");
@@ -53,6 +54,7 @@ test {
     _ = redact;
     _ = http1;
     _ = swap;
+    _ = keys;
     _ = ws;
     _ = decode;
     _ = stored;

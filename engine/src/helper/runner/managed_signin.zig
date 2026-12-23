@@ -2,7 +2,7 @@
 //! sends, and the one-shot callback ports the engine opens on the Mac.
 //!
 //! - **Links.** The guest's `BROWSER` connects to the Mac's vsock port `browser_port`, which
-//!   libkrun connects to `{computer}/signin.sock`, and writes one `SILK` frame. The link is read
+//!   libkrun connects to `{data}/h/<hex16>-sign`, and writes one `SILK` frame. The link is read
 //!   again here (`signin.browser.decode`) and only a link that reads is sent to the monitors as
 //!   `link_requested`, and kept until an engine has it (`owed`). Nothing is opened here: the engine
 //!   asks the owner first.
@@ -41,7 +41,7 @@ const exchange_total_ms = 15_000;
 /// What a link's sender has to write its frame.
 pub const frame_timeout_ms = 2_000;
 
-/// The links sent by the guest's `BROWSER`, read off `{computer}/signin.sock`.
+/// The links sent by the guest's `BROWSER`, read off `{data}/h/<hex16>-sign`.
 pub const Links = struct {
     server: *serve.Server,
     /// The links the engine has not said it has.
@@ -207,9 +207,9 @@ pub const Ports = struct {
     /// `closeAll` began: no port opens any more, so none outlives the ports.
     closed: bool = false,
 
-    pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, dir: []const u8) error{NameTooLong}!void {
+    pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, callback: []const u8) error{NameTooLong}!void {
         p.* = .{ .gpa = gpa, .server = server };
-        const path = try sys.pathZ(&p.callback_buf, "{s}/callback.sock", .{dir});
+        const path = try sys.pathZ(&p.callback_buf, "{s}", .{callback});
         p.callback_len = path.len;
     }
 

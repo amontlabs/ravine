@@ -1067,6 +1067,8 @@ pub const StoredKind = enum {
     host_reconnected,
     /// A host the boundary could not reach for a request it let through, and why.
     host_not_reached,
+    /// A request whose body stopped on its way to its host, and why.
+    request_cut,
     /// A host the boundary reached, as records of the first version name it.
     network,
     /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
@@ -1079,6 +1081,8 @@ pub const StoredKind = enum {
     header_set,
     /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
     header_removed,
+    /// A service of your Mac the boundary connected to again for a call: it had closed its side.
+    service_reconnected,
     /// A `disk_gap` line whose reason is no loss (`diskGapIsLoss`): the log a kernel found at its start
     /// and wrote back.
     log_written_back,
@@ -1095,8 +1099,8 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => return k,
-            .service, .service_call, .header_set, .header_removed => return k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => return k,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => return k,
             // These name no stored kind: a line that writes them is read as any other name.
             .log_written_back, .event, .other => return .other,
         };
@@ -1123,8 +1127,8 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back, .event, .other => k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => k,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => k,
-            .service, .service_call, .header_set, .header_removed => k,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => k,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => k,
         };
     }
 
@@ -1149,8 +1153,8 @@ pub const StoredKind = enum {
             .log_written_back => .control,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .control,
-            .service, .service_call, .header_set, .header_removed => .control,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .control,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .control,
         };
     }
 
@@ -1165,8 +1169,8 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .log_written_back => .fact,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .fact,
-            .service, .service_call, .header_set, .header_removed => .fact,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .fact,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
         };
