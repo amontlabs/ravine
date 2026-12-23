@@ -986,7 +986,7 @@ fn holdsLogin(disk: []const u8) bool {
 
 /// A fork's disk as the scrub's rules make it from `source`, written apart from the scrub: its
 /// journal's committed transactions replayed in place and the journal emptied, every block of the
-/// journal past its superblock zeroed, every token overwritten, every free block zeroed, and the
+/// journal past its superblock zeroed, stars over every token, every free block zeroed, and the
 /// database and its log made again from their rows.
 fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
     const out = try a.dupe(u8, source);
@@ -1036,7 +1036,9 @@ fn expectedFork(a: std.mem.Allocator, source: []const u8) ![]u8 {
                     from = i + 1;
                     continue;
                 };
-                @memset(out[part.from..part.to][i..end], 0);
+                // Its public start stays, unless a text split it after a few characters.
+                const goes = if (end - i >= tok.len + 8) i + tok.len else i;
+                @memset(out[part.from..part.to][goes..end], '*');
                 from = end;
             }
         }
@@ -1073,7 +1075,8 @@ const Rows = struct {
         for (out, 0..) |*c, i| c.* = "the row says what was said "[(i + n + commit) % 27];
         var buf: [40]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "{s}v{d:0>4}-{x:0>8}", .{ token, commit % 10000, (commit *% 8 + n) *% 0x9E3779B1 }) catch unreachable;
-        if (clean) @memset(out[at..][0..text.len], 0) else @memcpy(out[at..][0..text.len], text);
+        @memcpy(out[at..][0..text.len], text);
+        if (clean) @memset(out[at + token.len ..][0 .. text.len - token.len], '*');
         out[at - 1] = ' ';
         out[at + text.len] = ' ';
     }

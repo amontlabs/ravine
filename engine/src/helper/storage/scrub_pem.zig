@@ -9,6 +9,10 @@
 //! end line back, each line goes that has like marks on both sides, close to its neighbour. Where a
 //! key is cut, as a page of a database or a title of its first characters cuts it, its last line
 //! has no such end and stays.
+//!
+//! Stars stand in the fork where a key's bytes stood, as many as they were, so the text around them
+//! reads as it did. Of the header and the end line the first five dashes stay: they are no secret, and
+//! a text that starts with them stays in its place in an index.
 
 const std = @import("std");
 const token_forms = @import("scrub_tokens.zig");
@@ -35,6 +39,11 @@ const part_min = 8;
 /// The most bytes of text between a key's header, its lines and its end line: as many as Docker's
 /// log puts there, or a password's two header lines.
 const mark_max = 160;
+/// The fewest stars in a row that are the scrub's. No text of a key goes on past them: a key on their
+/// other side was judged by itself, or is a part of the one that stood there.
+const stars_min = 8;
+/// What stays of a header and of an end line.
+const dashes = "-----";
 /// The most runs in the text of one key.
 const runs_max = look / line_min + 3;
 
@@ -124,25 +133,23 @@ pub fn erase(window: []u8, first: usize, starts: usize, dirty: []bool) Found {
             if (end.line) |line| at = line.to else at = header;
             floor = at;
             const text: Text = .{ .from = header, .to = end.text, .head = true, .tail = end.tail };
-            found = found.with(eraseLines(window, text, .{ .from = m, .to = header }, end.line, dirty));
-            // It held no zero before.
-            if (std.mem.lastIndexOfScalar(u8, window[header..end.text], 0)) |zero| gone = header + zero + 1;
+            found = found.with(eraseLines(window, text, .{ .from = m, .to = header }, end.line, &gone, dirty));
         } else if (markerEnd(window, m, end_marker)) |to| {
             var text = textBefore(window, @max(floor, (m + 1) -| span_max), m);
             floor = to;
             if (text) |*t| if (t.from == gone) {
                 t.goes_on = true;
             };
-            if (text) |t| found = found.with(eraseLines(window, t, null, .{ .from = m, .to = to }, dirty));
+            if (text) |t| found = found.with(eraseLines(window, t, null, .{ .from = m, .to = to }, null, dirty));
         } else floor = m;
     }
     return found;
 }
 
-/// Zeros `window[span.from..span.to]` and marks the 4 KiB blocks it touches in `dirty`.
+/// Puts stars over `window[span.from..span.to]` and marks the 4 KiB blocks it touches in `dirty`.
 pub fn wipe(window: []u8, span: Span, dirty: []bool) void {
     if (span.to == span.from) return;
-    @memset(window[span.from..span.to], 0);
+    @memset(window[span.from..span.to], '*');
     for (span.from / block_size..(span.to - 1) / block_size + 1) |b| {
         if (b < dirty.len) dirty[b] = true;
     }
@@ -171,8 +178,8 @@ const Text = struct {
 };
 
 /// Erases the lines of the key in `text` whose ends are shown, and with them the header or the end
-/// line they are found from.
-fn eraseLines(window: []u8, text: Text, header: ?Span, end_line: ?Span, dirty: []bool) Found {
+/// line they are found from. `gone` gets the end of the last line that goes, when one does.
+fn eraseLines(window: []u8, text: Text, header: ?Span, end_line: ?Span, gone: ?*?usize, dirty: []bool) Found {
     var key: Key = .{ .window = window, .text = text };
     key.find();
     const n = key.lines.len;
@@ -186,10 +193,12 @@ fn eraseLines(window: []u8, text: Text, header: ?Span, end_line: ?Span, dirty: [
     if (from_end + 1 == n and !key.part and key.lines[from_end].chars < line_min) from_end = n;
     // Judged whole before the first byte goes: the marks are read from the same text.
     for (key.lines, 0..) |line, i| {
-        if (i < from_header or i >= from_end) wipe(window, .{ .from = line.from, .to = line.to }, dirty);
+        if (i >= from_header and i < from_end) continue;
+        wipe(window, .{ .from = line.from, .to = line.to }, dirty);
+        if (gone) |g| g.* = line.to;
     }
-    if (from_header > 0) if (header) |h| wipe(window, h, dirty);
-    if (from_end < n) if (end_line) |e| wipe(window, e, dirty);
+    if (from_header > 0) if (header) |h| wipe(window, .{ .from = h.from + dashes.len, .to = h.to }, dirty);
+    if (from_end < n) if (end_line) |e| wipe(window, .{ .from = e.from + dashes.len, .to = e.to }, dirty);
     const changed = from_header > 0 or from_end < n;
     // A key for tests, whose lines all go, is no part of one.
     const whole = text.tail and (text.head or (text.other and from_end == 0));
@@ -378,7 +387,7 @@ fn endOf(window: []const u8, at: usize, header: usize) struct { text: usize, tai
     var i = header;
     while (i < limit) {
         const n = textAt(window[i..]);
-        if (n == 0) break;
+        if (n == 0 or starsAt(window[i..limit]) > 0) break;
         if (window[i] == '-' and isMarker(window[i..])) {
             if (i >= at + span_max or !std.mem.startsWith(u8, window[i..], end_marker)) break;
             const to = markerEnd(window, i, end_marker) orelse return .{ .text = i, .tail = true };
@@ -398,10 +407,13 @@ fn textBefore(window: []const u8, from: usize, end: usize) ?Text {
     var i = from;
     while (i < end) {
         const n = textAt(window[i..]);
-        if (n == 0) {
-            text.from = i + 1;
+        const stars = starsAt(window[i..end]);
+        if (n == 0 or stars > 0) {
+            i += @max(stars, 1);
+            text.from = i;
             text.other = false;
             text.goes_on = false;
+            continue;
         } else if (window[i] == '-' and isMarker(window[i..])) {
             text.from = i;
             text.other = std.mem.startsWith(u8, window[i..], begin_marker);
@@ -417,6 +429,13 @@ fn textBefore(window: []const u8, from: usize, end: usize) ?Text {
         text.goes_on = true;
     }
     return text;
+}
+
+/// How many stars `b` starts with, or 0 when they are too few to be the scrub's.
+fn starsAt(b: []const u8) usize {
+    if (b.len < stars_min or b[0] != '*') return 0;
+    const n = std.mem.indexOfNone(u8, b, "*") orelse b.len;
+    return if (n >= stars_min) n else 0;
 }
 
 /// The length of the character of text `b` starts with, or 0: what ASCII prints, white space, the

@@ -1,5 +1,9 @@
 //! What a login token is to a fork's scrub (`scrub.zig`): a known program's prefix, whatever
-//! follows it, unless packed bytes hold it by chance.
+//! follows it, unless packed bytes hold it by chance or it is a part of a word.
+//!
+//! In the fork, stars stand where a token stood, as many as it had bytes, behind its prefix, which is
+//! the same in everyone's. A text stays one, as JSON and a row of a database must, and one that
+//! started with a token stays in its place in an index.
 
 const std = @import("std");
 
@@ -14,6 +18,9 @@ pub const prefix_max = 64;
 /// The longest prefix that packed bytes hold by chance: four given bytes come once in 4 GiB, six
 /// once in 256 TiB.
 const chance_max = 5;
+/// From how many characters after its prefix a token keeps it. With fewer, a text split the token
+/// and holds the rest elsewhere: nothing but the loss of its prefix breaks that one.
+const stars_min = 8;
 /// The windows beside a prefix that say what holds it, and how many of their bytes are text where
 /// text does. By measure, of random bytes one place in 700 looks like text on a side, and of the
 /// Git packs, archives and videos of a Mac one in 350 to 700. A page of a database that a row runs
@@ -34,7 +41,11 @@ pub fn tokenChar(c: u8) bool {
 /// compressed or an encrypted file. Two zeros right after them are no chance. A text splits a token in more ways than can be told (an escape,
 /// a wrapped line, two joined texts, the end of a page of a database), and a program that reads it
 /// has the login back unless its prefix is gone.
+///
+/// Null too when the scrub was here before (`isStarred`), and when the prefix is a part of a word
+/// (`isWord`).
 pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
+    if (isStarred(bytes[i + t.len ..]) or isWord(bytes, i, t)) return null;
     const end = runEnd(bytes, i + t.len, token_span_max);
     if (t.len > chance_max or end - i >= token_min) return end;
     // The number of the next page, where a page of a database ends in the token: it starts with two
@@ -46,6 +57,85 @@ pub fn tokenEnd(bytes: []const u8, i: usize, t: []const u8) ?usize {
         if (textIn(bytes, end, end + seen) + w.len - seen >= w.text) return end;
     }
     return null;
+}
+
+/// Where the bytes start that go of the token of prefix `t` at `i` that ends at `end`: all of them after
+/// its prefix, or with it when few follow it. It depends on nothing but the token, so a text and its copy
+/// in an index stay the same.
+pub fn goesFrom(i: usize, end: usize, t: []const u8) usize {
+    return if (end - i >= t.len + stars_min) i + t.len else i;
+}
+
+/// Whether `rest`, what follows a prefix, is what the scrub leaves there. A block or a page may end
+/// within the stars, and what lies behind it is then no part of the text: a token character there says
+/// nothing. A few stars before one are a mark of the text's own, as Markdown writes `**ghp_**`.
+fn isStarred(rest: []const u8) bool {
+    const stars = std.mem.indexOfNone(u8, rest, "*") orelse rest.len;
+    return stars >= stars_min or (stars > 0 and (stars == rest.len or !tokenChar(rest[stars])));
+}
+
+/// The prefixes that words end in or run on from: `task-admin-list`, `disk-proj-dir`, `mask-ant-run`,
+/// `highs_and_lows`, `raghu_2`, `maya29.scene`.
+const wordy = [_][]const u8{ "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-", "ghs_", "ghu_", "ya29." };
+
+/// Whether prefix `t` at `i` is a part of a word or a name, and starts no token. A letter or a digit
+/// before it makes it one, and small letters alone after `sk-admin-` and its like. Neither does when
+/// what follows is a key: programs put a text right behind another, and before a key's own length.
+fn isWord(bytes: []const u8, i: usize, t: []const u8) bool {
+    if (!isAny(t, &wordy)) return false;
+    const run = bytes[i + t.len .. runEnd(bytes, i + t.len, token_span_max)];
+    if (std.mem.eql(u8, t, "sk-ant-") and startsKind(run)) return false;
+    if (i > 0 and std.ascii.isAlphanumeric(bytes[i - 1]) and !escapeEndsAt(bytes, i)) {
+        return !hasForm(bytes, i, t) and !isRandom(denseStart(run));
+    }
+    if (!std.mem.startsWith(u8, t, "sk-")) return false;
+    return plain(run) >= 4 and std.mem.indexOfNone(u8, run, letters ++ "-_.") == null;
+}
+
+/// Whether `run`, after `sk-ant-`, says a kind of key and its version, or is cut within the kind.
+fn startsKind(run: []const u8) bool {
+    for ([_][]const u8{ "api", "oat", "ort", "sid", "admin" }) |kind| {
+        if (std.mem.eql(u8, run, kind)) return true;
+        if (!std.mem.startsWith(u8, run, kind)) continue;
+        const version = std.mem.indexOfNone(u8, run[kind.len..], digits) orelse return true;
+        if (version == 2 and run[kind.len + 2] == '-') return true;
+    }
+    return false;
+}
+
+/// Whether `run` is random characters rather than words, of which most letters are small ones in rows
+/// of three or more. A hash has no capital. It takes enough of them to tell.
+fn isRandom(run: []const u8) bool {
+    if (run.len < 20 or std.mem.indexOfAny(u8, run, capitals) == null) return false;
+    var in_words: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfAnyPos(u8, run, at, letters)) |from| {
+        at = std.mem.indexOfNonePos(u8, run, from, letters) orelse run.len;
+        if (at - from >= 3) in_words += at - from;
+    }
+    return in_words * 3 <= run.len;
+}
+
+/// Whether the letter or digit before `i` ends an escape, as in `\nghs_`, `%3Dghs_`, `\u003dghs_` or a
+/// terminal's `[0mghs_`, and so is no part of a word.
+fn escapeEndsAt(bytes: []const u8, i: usize) bool {
+    const before = bytes[0..i];
+    const last = before[i - 1];
+    if (i >= 2 and before[i - 2] == '\\') return std.mem.indexOfScalar(u8, "nrtbfve0", last) != null;
+    if (codeBefore(before, "%", 2, 16) or codeBefore(before, "\\x", 2, 16) or codeBefore(before, "\\u", 4, 16) or codeBefore(before, "\\", 3, 8)) return true;
+    // Mail's quoted-printable, whose digits are capitals: `=dask-admin` is a word.
+    if (codeBefore(before, "=", 2, 16) and std.mem.indexOfAny(u8, before[i - 2 ..], letters) == null) return true;
+    if (last != 'm' and last != 'K') return false;
+    const numbers = std.mem.lastIndexOfNone(u8, before[0 .. i - 1], digits ++ ";") orelse return false;
+    return before[numbers] == '[';
+}
+
+/// Whether `text` ends in `mark` and `count` digits of `base`.
+fn codeBefore(text: []const u8, mark: []const u8, count: usize, base: u8) bool {
+    if (text.len < mark.len + count) return false;
+    const code = text[text.len - count ..];
+    for (code) |c| _ = std.fmt.charToDigit(c, base) catch return false;
+    return std.mem.endsWith(u8, text[0 .. text.len - count], mark);
 }
 
 /// Whether the rest of a token starts at `at`, where a page of a database goes on with one that was
@@ -130,20 +220,27 @@ pub fn holdsKey(text: []const u8, tokens: []const []const u8) bool {
     return false;
 }
 
-/// Whether what follows prefix `t` at `i` makes a whole key. No letter or digit stands before one:
-/// that is a word which ends like a prefix. Of a prefix that is none of the known programs', any
-/// long token is one.
+/// Whether a whole key of prefix `t` is at `i` of a name. No letter or digit stands before one: that is
+/// a word which ends like a prefix.
 fn isKey(text: []const u8, i: usize, t: []const u8) bool {
-    if (i > 0 and std.ascii.isAlphanumeric(text[i - 1])) return false;
-    const rest = text[i + t.len ..];
-    // The characters of base64 as an address writes it: no dot.
-    const dense = rest[0 .. std.mem.indexOfNone(u8, rest, letters ++ capitals ++ digits ++ "-_") orelse rest.len];
-    const is = struct {
-        fn any(prefix: []const u8, of: []const []const u8) bool {
-            for (of) |o| if (std.mem.eql(u8, prefix, o)) return true;
-            return false;
-        }
-    }.any;
+    return (i == 0 or !std.ascii.isAlphanumeric(text[i - 1])) and hasForm(text, i, t);
+}
+
+fn isAny(prefix: []const u8, of: []const []const u8) bool {
+    for (of) |o| if (std.mem.eql(u8, prefix, o)) return true;
+    return false;
+}
+
+/// What `text` starts with of the characters of base64 as an address writes it: no dot.
+fn denseStart(text: []const u8) []const u8 {
+    return text[0 .. std.mem.indexOfNone(u8, text, letters ++ capitals ++ digits ++ "-_") orelse text.len];
+}
+
+/// Whether what follows prefix `t` at `i` makes a whole key, by its program's form. Of a prefix that is
+/// none of the known programs', any long token is one.
+fn hasForm(text: []const u8, i: usize, t: []const u8) bool {
+    const dense = denseStart(text[i + t.len ..][0..@min(text.len - i - t.len, token_span_max)]);
+    const is = isAny;
     // Words and hashes lack one of the three. So does one GitHub key in 500, and one GitLab key in
     // 30, which are shorter.
     const mixed = std.mem.indexOfAny(u8, dense, letters) != null and std.mem.indexOfAny(u8, dense, capitals) != null and std.mem.indexOfAny(u8, dense, digits) != null;

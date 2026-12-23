@@ -10,7 +10,7 @@
 //!    files on the orphan list punched (`scrub_files.zig`);
 //! 4. every regular file is read in the order of its own blocks, and every copy of a known
 //!    program's token (its prefix and the token characters after it, `scrub_tokens.zig`) and
-//!    every PEM private key (`scrub_pem.zig`) is overwritten with zeros, also when it runs from one
+//!    every PEM private key (`scrub_pem.zig`) is overwritten with stars, also when it runs from one
 //!    block into another that is not next to it on the disk. What is found of a key that is cut
 //!    goes, and `Where` says so;
 //!    The names in folders, the targets of links and extended attributes are scrubbed by their own
@@ -484,6 +484,7 @@ test {
     _ = @import("scrub_names_test.zig");
     _ = @import("scrub_pem_test.zig");
     _ = @import("scrub_sqlite_test.zig");
+    _ = @import("scrub_stars_test.zig");
 }
 const image = @import("image.zig");
 
@@ -690,8 +691,8 @@ test "the scrub finds a token split across a file's blocks that are not next to 
     @memcpy(d[55 * block_size ..][0..15], "OK-v1fragsecret");
     @memset(d[54 * block_size ..][0..block_size], 'x');
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-    try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "RAVINET") == null);
+    try testing.expectEqualStrings("RAVINET", out[54 * block_size - 7 ..][0..7]);
+    try testing.expectEqualStrings("OK-" ++ "************", out[55 * block_size ..][0..15]);
 }
 
 test "the scrub empties the blocks of files on the orphan list" {
@@ -1203,8 +1204,8 @@ test "a token split between a direct block and the first indirect one is overwri
     @memcpy(d[46 * block_size - 7 ..][0..7], "RAVINET");
     @memcpy(d[47 * block_size ..][0..15], "OK-v1fragsecret");
     const out = try scrubbed(&sim, d, &.{"RAVINETOK-"});
-    try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "RAVINET") == null);
+    try testing.expectEqualStrings("RAVINET", out[46 * block_size - 7 ..][0..7]);
+    try testing.expectEqualStrings("OK-" ++ "************", out[47 * block_size ..][0..15]);
     // The indirect block keeps its pointer.
     try testing.expectEqual(@as(u32, 47), ext4.le32(out, 46 * block_size));
 }
@@ -1500,8 +1501,8 @@ test "a prefix that packed bytes hold by chance stays, on both sides of it packe
         try testing.expect(std.mem.indexOf(u8, out, "0123456789abcdef") == null);
         for (short, 1..) |t, k| kept += @intFromBool(std.mem.eql(u8, out[k * 256 ..][0..t.len], t));
         // Nothing but those and the token changes.
-        @memset(pack[3000..][0..key.len], 0);
-        for (short, 1..) |t, k| if (out[k * 256] == 0) @memset(pack[k * 256 ..][0..t.len], 0);
+        @memset(pack[3004..][0 .. key.len - 4], '*');
+        for (short, 1..) |t, k| if (out[k * 256] == '*') @memset(pack[k * 256 ..][0..t.len], '*');
         try testing.expectEqualSlices(u8, pack, out);
     }
     // One in seven hundred looks like text on a side.
@@ -1683,7 +1684,7 @@ test "a file in as many pieces as a disk can hold does not refuse the fork" {
         try scrub(testing.allocator, s, h, &.{"RAVINETOK-"});
         var out: [15]u8 = undefined;
         try s.preadExact(h, &out, last);
-        try testing.expect(std.mem.allEqual(u8, &out, 0));
+        try testing.expectEqualStrings("OK-" ++ "************", &out);
     }
 }
 

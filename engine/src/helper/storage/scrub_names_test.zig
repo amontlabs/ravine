@@ -104,6 +104,14 @@ fn shareAttributes(d: []u8, b: u32, inos: []const u32) void {
     for (inos) |ino| std.mem.writeInt(u32, image.inodeBytes(d, ino)[104..108], b, .little);
 }
 
+const starred = "ghp_" ++ @as([key.len - 4]u8, @splat('*'));
+
+/// That nothing of `key` past its public start is in `out`, and that a scrub finds no more there.
+fn expectStarred(out: []const u8) !void {
+    try testing.expect(std.mem.indexOf(u8, out, key[4..12]) == null);
+    try testing.expect(!scrub.holdsToken(out, &scrub.login_token_prefixes));
+}
+
 test "a disk whose names only start like keys is left as it is, byte for byte" {
     for ([_]bool{ true, false }) |by_extents| {
         const d = try testImage();
@@ -228,7 +236,8 @@ test "a token in an attribute's value goes, with its hashes made again, the orde
     image.sealAll(d);
     const out = try scrubbed(d);
     defer gpa.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "ghp_") == null and std.mem.indexOf(u8, out, "sk-ant-") == null);
+    try expectStarred(out);
+    try testing.expect(std.mem.indexOf(u8, out, "sk-ant-api03-") == null);
     try image.expectSealed(out);
     const after = blockOf(out, 45);
     // Each entry as before but for its hash, which is the kernel's over the value there now.
@@ -240,11 +249,11 @@ test "a token in an attribute's value goes, with its hashes made again, the orde
         at += std.mem.alignForward(usize, 16 + list[at], 4);
     }
     try testing.expectEqual(listHash(after), ext4.le32(after, 12));
-    try testing.expect(std.mem.indexOf(u8, after, "token \x00") != null and std.mem.indexOf(u8, after, "\x00!") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "token " ++ starred ++ "!") != null and std.mem.indexOf(u8, after, "sk-ant-****************") != null);
     // One with no hash keeps none.
     const own_after = image.inodeBytes(out, 14)[160..];
     try testing.expectEqual(@as(u32, 0), ext4.le32(own_after, 4 + 12));
-    try testing.expect(std.mem.indexOf(u8, own_after, "\x00??") != null);
+    try testing.expect(std.mem.indexOf(u8, own_after, starred ++ "??") != null);
 }
 
 test "a token in an inode no file uses goes, and in one that is no longer whole" {
@@ -256,7 +265,7 @@ test "a token in an inode no file uses goes, and in one that is no longer whole"
     image.sealAll(d);
     const out = try scrubbed(d);
     defer gpa.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "ghp_") == null);
+    try expectStarred(out);
     try image.expectSealed(out);
 }
 
@@ -300,7 +309,7 @@ test "a token or a key over what the kernel reads of the filesystem refuses the 
         }
         const out = try scrubbed(d);
         defer gpa.free(out);
-        try testing.expect(std.mem.indexOf(u8, out, "ghp_") == null);
+        try expectStarred(out);
         try image.expectSealed(out);
     }
 }
@@ -353,7 +362,7 @@ test "a private key that runs into a block of names is erased up to its last lin
     const out = try scrubbed(d);
     defer gpa.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "TUlJ") == null);
-    try testing.expect(std.mem.endsWith(u8, blockOf(out, 39), "\x00" ++ last));
+    try testing.expect(std.mem.endsWith(u8, blockOf(out, 39), "*" ++ last));
     try testing.expectEqualSlices(u8, blockOf(d, 40), blockOf(out, 40));
 }
 

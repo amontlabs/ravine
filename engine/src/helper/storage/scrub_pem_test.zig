@@ -77,7 +77,7 @@ test "a private key with its line ends escaped, turned to spaces or gone is eras
         defer gpa.free(out);
         errdefer std.debug.print("label '{s}', end '{s}', {d} lines\n", .{ label, end, size[0] });
         try expectGone(body, out);
-        try testing.expect(std.mem.indexOf(u8, out, "\"service_account\", \"private_key\": \"\x00") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "\"service_account\", \"private_key\": \"-----*") != null);
         try testing.expect(std.mem.endsWith(u8, out, "\", \"client_email\": \"keep@example.org\"}"));
     };
 }
@@ -119,7 +119,7 @@ test "a private key on one line with a password's lines, escaped slashes, or cut
     }
 }
 
-/// A text with a key in it, and the same text with zeros in place of the key.
+/// A text with a key in it, and the same text with stars in place of the key.
 const Text = struct {
     has: std.Io.Writer.Allocating = .init(gpa),
     want: std.Io.Writer.Allocating = .init(gpa),
@@ -134,16 +134,17 @@ const Text = struct {
         try t.want.writer.print(fmt, args);
     }
 
-    /// Puts what is the key's own. A plus that a line starts with may be a mark: it stays.
+    /// Puts what is the key's own. A plus that a line starts with may be a mark: it stays, and so do the
+    /// first dashes of a header and of an end line.
     fn putKey(t: *Text, bytes: []const u8) !void {
-        const from = std.mem.indexOfNone(u8, bytes, "+") orelse bytes.len;
+        const from = if (std.mem.startsWith(u8, bytes, "-----")) 5 else std.mem.indexOfNone(u8, bytes, "+") orelse bytes.len;
         try t.has.writer.writeAll(bytes);
         try t.want.writer.writeAll(bytes[0..from]);
-        try t.want.writer.splatByteAll(0, bytes.len - from);
+        try t.want.writer.splatByteAll('*', bytes.len - from);
     }
 };
 
-/// `bytes` as a JSON text holds them, its zeros as they are.
+/// `bytes` as a JSON text holds them.
 fn escaped(bytes: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
@@ -292,9 +293,9 @@ test "of a private key that a page of a database cuts, both ends go, and nothing
                     try testing.expectEqual(was, is);
                     continue;
                 };
-                if (was != is) try testing.expectEqual(@as(u8, 0), is);
+                if (was != is) try testing.expectEqual('*', is);
                 if (in_key < lines_from or in_key >= lines_to) continue;
-                if (!of_line[in_key]) try testing.expectEqual(was, is) else if (is != 0 and is != '+') left += 1;
+                if (!of_line[in_key]) try testing.expectEqual(was, is) else if (is != '*' and is != '+') left += 1;
             }
             // One line at the cut may stay, as nothing shows where it ends, and the last and shorter
             // one when what is left before it is a digit or two.
@@ -331,7 +332,7 @@ test "a text about private keys that holds none is left as it is" {
 }
 
 /// What `sqlite3` prints for `command` on the database `name` in `dir`, which the caller frees.
-fn sqlite(dir: std.Io.Dir, name: []const u8, command: []const u8) ![]u8 {
+pub fn sqlite(dir: std.Io.Dir, name: []const u8, command: []const u8) ![]u8 {
     const run = std.process.run(gpa, testing.io, .{ .argv = &.{ "sqlite3", name, command }, .cwd = .{ .dir = dir } }) catch |err| switch (err) {
         // Every Mac has it.
         error.FileNotFound => return if (builtin.os.tag.isDarwin()) err else error.SkipZigTest,
@@ -412,7 +413,7 @@ test "a title that holds the first characters of a key loses them only, and its 
         const digits = i - (std.mem.lastIndexOfScalar(u8, was[0..i], ' ').? + 1);
         const at = i - digits % 2;
         try testing.expect(std.fmt.charToDigit(was[at], 16) catch 0 >= 2);
-        try testing.expectEqualStrings("00", is[at..][0..2]);
+        try testing.expectEqualStrings("2A", is[at..][0..2]);
         i = at + 2;
     }
     // A key goes where a line of it is shown: from each body, and from the longer titles.
@@ -800,7 +801,9 @@ test "a private key whose signs JSON writes as escapes goes whole" {
                 '=' => try t.has.writer.print("{s}{s}", .{ code, if (capital) "3D" else "3d" }),
                 else => try t.has.writer.writeByte(c),
             };
-            try t.want.writer.splatByteAll(0, t.has.written().len - from);
+            const dashes: usize = if (line[0] == '-') 5 else 0;
+            try t.want.writer.writeAll(line[0..dashes]);
+            try t.want.writer.splatByteAll('*', t.has.written().len - from - dashes);
             try t.put("{s}n", .{code[0 .. code.len - 3]});
         }
         try t.put("\",\"next\":\"\\u002Bkept\\u003D\"}}", .{});

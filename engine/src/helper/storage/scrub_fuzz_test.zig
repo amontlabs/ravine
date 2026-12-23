@@ -334,7 +334,7 @@ fn scrubLaid(data: []const u8, knob: u64) !void {
     }
     for (laid, held, 0..) |was, is, i| {
         for (was, is.blocks[0..was.len], 0..) |x, y, k| {
-            if (x != y and y != 0 and !(i == 1 and sums.isSet(k))) return error.TestUnexpectedResult;
+            if (x != y and y != 0 and y != '*' and !(i == 1 and sums.isSet(k))) return error.TestUnexpectedResult;
         }
         try testing.expect(std.mem.allEqual(u8, is.blocks[was.len..], 0));
     }

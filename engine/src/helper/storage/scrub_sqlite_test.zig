@@ -832,7 +832,7 @@ fn expectLogFork(a: std.mem.Allocator, db: []const u8, wal: []const u8, commits:
 
 /// Forks a computer that holds the database `db`, and reads the fork's back in its place; how many
 /// blocks changed.
-fn fork(db: []u8) !usize {
+pub fn fork(db: []u8) !usize {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var disk = try Disk.make(arena.allocator(), db.len);
@@ -896,6 +896,60 @@ test "what stands beside a token in a row stays" {
     for (0..200) |_| try rows.append(a, try record(a, &.{ .nothing, .{ .text = try secrets.token("ghp_") }, .{ .text = try join(a, &.{ try words(a, r, 8), "@mail.example" }) } }));
     for (0..200) |i| try rows.append(a, try record(a, &.{ .nothing, .{ .text = try join(a, &.{ try words(a, r, 20 + i * 13), " ", try secrets.token("ghp_") }) }, .{ .number = @intCast(1797900000 + i) } }));
     try expectFork(a, .{}, rows.items, "", &secrets);
+}
+
+test "an index of titles is in order in the fork when one starts with a token, and says what its table says" {
+    for ([_]u32{ 512, 4096 }) |page| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(page);
+        const r = prng.random();
+        var secrets: Secrets = .{ .a = a, .r = r };
+        // One title starts with a token; those around it start with other words, and with less and
+        // more than a page of an index keeps.
+        const token = try secrets.token("ghp_");
+        var titles: std.ArrayList([]const u8) = .empty;
+        for (0..60) |i| try titles.append(a, try join(a, &.{ &.{@as(u8, @intCast('A' + i))}, try words(a, r, 5 + i * 11) }));
+        try titles.append(a, try join(a, &.{ token, " what is this ", try words(a, r, 700) }));
+        std.mem.sort([]const u8, titles.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        var rows: std.ArrayList([]const u8) = .empty;
+        var entries: std.ArrayList([]const u8) = .empty;
+        for (titles.items, 1..) |t, n| {
+            try rows.append(a, try record(a, &.{ .nothing, .{ .text = t } }));
+            try entries.append(a, try record(a, &.{ .{ .text = t }, .{ .number = @intCast(n) } }));
+        }
+        var in_table: std.ArrayList([]const u8) = .empty;
+        var in_index: std.ArrayList([]const u8) = .empty;
+        for ([_]*std.ArrayList([]const u8){ &in_table, &in_index }, [_][]const []const u8{ rows.items, entries.items }, [_]usize{ 1, 0 }, [_]bool{ false, true }) |out, of, column, index| {
+            const db = try (try Db.make(a, .{ .page = page, .index = index }, of, "")).bytes();
+            _ = try fork(db);
+            try secrets.expectGone(db);
+            for ((try Reader.read(a, db)).rows.items) |row| try out.append(a, (try split(a, row))[column].bytes);
+            // A second scrub finds nothing to do.
+            try testing.expectEqual(0, try fork(db));
+        }
+        // The reader goes over an index by its pages, and its inner entries come first or last.
+        try testing.expectEqual(titles.items.len, in_index.items.len);
+        const stars = "ghp_" ++ @as([36]u8, @splat('*')) ++ " what is this ";
+        var found: usize = 0;
+        for (in_table.items, titles.items) |is, was| {
+            if (std.mem.startsWith(u8, was, token)) {
+                try testing.expect(std.mem.startsWith(u8, is, stars));
+                try testing.expectEqualStrings(was[token.len..], is[token.len..]);
+                found += 1;
+            } else try testing.expectEqualStrings(was, is);
+        }
+        try testing.expectEqual(1, found);
+        for (in_index.items, 0..) |t, i| {
+            if (i > 0) try testing.expect(std.mem.lessThan(u8, in_index.items[i - 1], t));
+        }
+        for (in_table.items, in_index.items) |t, i| try testing.expectEqualStrings(t, i);
+    }
 }
 
 test "a text is one text wherever a page cuts it" {
@@ -1501,7 +1555,7 @@ test "a forged database ends the scrub and writes in its own blocks only" {
         _ = try disk.fork();
         const is = try a.dupe(u8, db);
         disk.get(at, is);
-        for (db, is) |x, y| try testing.expect(x == y or y == 0);
+        for (db, is) |x, y| try testing.expect(x == y or y == 0 or y == '*');
         disk.get(other_at, other);
         try testing.expect(std.mem.eql(u8, beside, other));
         // A text whose pages lead elsewhere is in pieces, and so is a token that lay over two of them.

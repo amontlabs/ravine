@@ -449,7 +449,7 @@ test "a database past the most that are put aside goes by the rule of every othe
     for (0..3) |k| {
         try fs.scrubFile(stream, &inode, &.{"ghp_"}, null, 11 + @as(u32, @intCast(k)));
         const text = (sim.contents("fork.tmp") orelse return error.TestUnexpectedResult)[30 * block_size ..][0..64];
-        try testing.expectEqual(k == 0, std.mem.find(u8, text, "ghp_") != null);
+        try testing.expectEqual(k == 0, std.mem.find(u8, text, "ghp_0123") != null);
         try testing.expectEqual(aside_max, fs.aside.items.len);
         try testing.expectEqual(@as(u32, if (k == 0) 0 else 12), where.past_aside);
     }

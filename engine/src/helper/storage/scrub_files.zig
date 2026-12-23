@@ -28,7 +28,7 @@ const meta_csum = @import("csum.zig");
 const names = @import("scrub_names.zig");
 const groups = @import("scrub_groups.zig");
 pub const pem = @import("scrub_pem.zig");
-const tokenEnd = @import("scrub_tokens.zig").tokenEnd;
+const token_forms = @import("scrub_tokens.zig");
 
 const StorageIo = io_mod.StorageIo;
 const block_size = ext4.block_size;
@@ -1424,11 +1424,11 @@ fn wipeTokensFrom(window: []u8, starts: usize, from: usize, tokens: []const []co
         while (at < starts) {
             const i = std.mem.indexOfPos(u8, window, at, t) orelse break;
             if (i >= starts) break;
-            const end = tokenEnd(window, i, t) orelse {
+            const end = token_forms.tokenEnd(window, i, t) orelse {
                 at = i + 1;
                 continue;
             };
-            pem.wipe(window, .{ .from = i, .to = end }, dirty);
+            pem.wipe(window, .{ .from = token_forms.goesFrom(i, end, t), .to = end }, dirty);
             any = true;
             at = end;
         }

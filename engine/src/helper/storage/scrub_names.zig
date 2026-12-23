@@ -44,7 +44,7 @@ pub fn erase(bytes: []u8, tokens: []const []const u8) bool {
 }
 
 /// Refuses a token or a private key that starts in `bytes[0..starts]`, which the kernel reads as
-/// numbers and pointers of the filesystem: with zeros in its place the fork would be damaged and
+/// numbers and pointers of the filesystem: with stars in its place the fork would be damaged and
 /// nothing would say so. In a superblock, a list of groups or a tree of extents, only root in the
 /// computer puts one there, writing on the disk past the filesystem. In an inode a user can, for
 /// their own file: its size and two of its times are what they say. A prefix alone is a number that
