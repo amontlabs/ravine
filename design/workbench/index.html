@@ -3724,7 +3724,7 @@ function secretsHTML(backTo) {
       <div class="fgrid">
         <label class="fl" for="secName">Name</label><label class="inp"><input id="secName" placeholder="github" autocomplete="off" spellcheck="false"></label>
         <label class="fl" for="secHostIn">Allowed hosts</label><label class="inp chipin">${chips}<input id="secHostIn" placeholder="${chips ? '' : 'api.github.com'}" autocomplete="off" spellcheck="false"></label>
-        ${t ? `<span class="fl"></span><div class="hint">${PRESETS.envVar} <b>${esc(t.envVar)}</b> · ${PRESETS.places} ${t.places.map(esc).join(', ')}${t.knownPrefix ? ` · ${PRESETS.prefix} <b>${esc(t.knownPrefix)}</b>` : ''}</div>` : ''}
+        ${t ? `<span class="fl"></span><div class="hint">${PRESETS.envVar} <b>${esc(t.envVar)}</b>${t.knownPrefix ? ` · ${PRESETS.prefix} <b>${esc(t.knownPrefix)}</b>` : ''}</div>` : ''}
         <label class="fl" for="secVal">Secret value</label><div class="vrow"><label class="inp"><input id="secVal" type="password" placeholder="${t && t.knownPrefix ? esc(t.knownPrefix) + '…' : 'Paste the value'}" autocomplete="off"></label><span class="nvs" title="Never shown again">Never shown</span></div>
       </div>
       <div class="fbar">${e ? `<span class="ferr" role="alert">${e}</span>` : ''}<button class="btn" data-act="sec-add" data-mut>${ic('plus')}Add secret</button></div></div></div>`;
@@ -5447,7 +5447,7 @@ const HOST_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const SSH_TARGET_RE = /^(?:[0-9A-Za-z_][0-9A-Za-z._-]*@)?[0-9A-Za-z_][0-9A-Za-z._-]*$/;
 const validSshTarget = s => s.length >= 1 && s.length <= 255 && SSH_TARGET_RE.test(s);
 const qualifiedName = (host, name) => host === 'local' ? name : name + '.' + host;
-const growCommand = h => 'ssh -t ' + h.sshTarget + ' ravine store grow';
+const growCommand = h => 'ssh -t ' + h.sshTarget + ` 'sudo "$HOME/.local/bin/ravine" store grow SIZE_IN_GIB --data "$HOME/.local/share/ravine"'`;
 const rootNoteText = host => 'Root on ' + host + ' can read these secrets.';
 const fmtOnb = (tpl, vars) => Object.entries(vars).reduce((s, [k, v]) => s.replaceAll('{' + k + '}', String(v)), tpl);
 function fleetInit(n) {

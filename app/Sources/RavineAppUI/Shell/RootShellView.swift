@@ -151,13 +151,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .onExitCommand { handleEscape() }
         .onAppear { KeyboardFocusTracker.shared.install() }
         .task(id: FleetPollKey(epoch: store.epoch, isLive: store.connectionState.isLive)) {
-            guard store.connectionState.isLive else { return }
-            while !Task.isCancelled && store.connectionState.isLive {
-                if FleetFollow.isVisible {
-                    await store.pollFleetRecords(activeOnly: true)
-                }
-                do { try await Task.sleep(for: .seconds(FleetFollow.pollSeconds)) } catch { return }
-            }
+            await FleetFollow.follow(store: store) { FleetFollow.isVisible }
         }
         .onChange(of: store.visibleDockHost, initial: true) { _, host in
             AppKitTracerBridge.shared.noteDockHostChanged(host)
@@ -246,15 +240,19 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         shell.unwindEscape(in: store)
     }
 
-    private struct FleetPollKey: Equatable {
-        let epoch: UInt64
-        let isLive: Bool
-    }
 }
 
-/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from
-/// `RootShellView.body` so decay ticks never rebuild the shell.
-private struct FleetApertureClockObserver: View {
+/// A connection: what reads on a timer starts again with each.
+struct FleetPollKey: Equatable {
+    let epoch: UInt64
+    let isLive: Bool
+    /// Whether what shows the reads is on screen.
+    var isShown = true
+}
+
+/// Keeps every computer's aperture decaying across Overview, Workspace and the menu bar panel,
+/// isolated from the view it is behind so decay ticks never rebuild it.
+struct FleetApertureClockObserver: View {
     let store: RavineStore
 
     var body: some View {
@@ -275,8 +273,17 @@ private struct FleetApertureClockObserver: View {
 }
 
 @MainActor
-private enum FleetFollow {
+enum FleetFollow {
     static let pollSeconds: Double = 4
+
+    /// Reads what is new in the records of the computers of `store` that run, at once and every few
+    /// seconds while `isShown`, until the task is cancelled or the engine is gone.
+    static func follow(store: RavineStore, while isShown: @MainActor () -> Bool) async {
+        while !Task.isCancelled && store.connectionState.isLive {
+            if isShown() { await store.pollFleetRecords(activeOnly: true) }
+            do { try await Task.sleep(for: .seconds(pollSeconds)) } catch { return }
+        }
+    }
 
     struct ClockEntry: Equatable {
         let id: UInt64
@@ -470,12 +477,14 @@ private struct TopBar: View {
     }
 
     private func sshCopyButton(computer: FleetComputerSummary, alias: String) -> some View {
-        // `ssh api` on this Mac, `ssh api.devbox` for a computer of a remote server.
-        // Enabled, a click copies the short command; until then, a click opens SSH details.
-        let shortCommand = "ssh \(fleetHost.host.qualifiedName(alias))"
+        // `ssh api` on this Mac, `ssh api.devbox` for a computer of a remote server, and a longer one for
+        // a computer whose name a host of the person's own SSH settings has.
+        // Enabled, a click copies the command; until then, a click opens SSH details.
+        let ref = FleetComputerRef(host: fleetHost.host, computer: computer.id)
+        let shortCommand = fleetStore?.sshCommandOnceEnabled(ref) ?? "ssh \(fleetHost.host.qualifiedName(alias))"
         let sshEnabled = fleetStore?.localSshInclude.isEnabled ?? true
         let showsPopoverMode = fleetStore != nil && !sshEnabled
-        let command = fleetStore?.sshCommandFor(host: fleetHost.host, bareAlias: alias) ?? shortCommand
+        let command = fleetStore?.sshCommand(ref) ?? shortCommand
         let copyDisabled = !showsPopoverMode && computer.state != .running
 
         return HStack(spacing: 0) {
@@ -505,11 +514,14 @@ private struct TopBar: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.ink2)
                         .accessibilityHidden(true)
-                    Text(verbatim: showsPopoverMode ? shortCommand : command)
+                    let shown = showsPopoverMode ? shortCommand : command
+                    Text(verbatim: shown)
                         .font(RavineFonts.monoFont(size: 12, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        // One that names a file is as long as its path: the bar has other things to show.
+                        .frame(maxWidth: shown.count > 44 ? 300 : nil)
                     Image(systemName: showsPopoverMode ? "chevron.down" : "doc.on.doc")
                         .font(.system(size: showsPopoverMode ? 9.5 : 10.5, weight: showsPopoverMode ? .semibold : .medium))
                         .foregroundStyle(palette.ink3)
@@ -1312,6 +1324,7 @@ private struct HeldRequestRow: View {
                 }
             }
             .fixedSize()
+            .clicksOnceStanding()
         }
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)
@@ -1381,6 +1394,10 @@ private struct WaitingAskRow: View {
     @Environment(\.palette) private var palette
     @Environment(\.fleetHost) private var fleetHost
 
+    /// The most of a link, or of its query, written whole that shows at once: a program may give one of
+    /// 3,072 characters, and the answers stay on screen under any.
+    private static let wholeTextHeight: CGFloat = 120
+
     private var computerName: String {
         store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
     }
@@ -1423,20 +1440,24 @@ private struct WaitingAskRow: View {
                 }
 
                 if let query, !query.decoded.isEmpty {
-                    Text(verbatim: query.decoded)
+                    let text = Text(verbatim: query.decoded)
                         .font(RavineFonts.monoFont(size: 11.5))
                         .foregroundStyle(palette.ink2)
-                        .lineLimit(expanded || host == nil ? nil : 2)
-                        .truncationMode(.tail)
                         .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if expanded || host == nil {
+                        CappedScroll(maxHeight: Self.wholeTextHeight) { text.fixedSize(horizontal: false, vertical: true) }
+                    } else {
+                        text.lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 HStack(alignment: .top, spacing: 4) {
                     Group {
                         if host == nil || expanded {
-                            Text(verbatim: link.url)
-                                .fixedSize(horizontal: false, vertical: true)
+                            CappedScroll(maxHeight: Self.wholeTextHeight) {
+                                Text(verbatim: link.url)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         } else {
                             Text(verbatim: link.url)
                                 .lineLimit(1)
@@ -1497,6 +1518,7 @@ private struct WaitingAskRow: View {
                 }
             }
             .frame(minWidth: 214, alignment: .trailing)
+            .clicksOnceStanding()
         }
         .modifier(WaitingRowChrome())
         .accessibilityElement(children: .contain)

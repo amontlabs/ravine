@@ -14,14 +14,20 @@
 //! puts in its place what the log does not, is said as it is told, as a fact of the block or a gap that
 //! names it, or as a gap of the log, unless what was said last of the block is what it holds now. A name believed is one that the log, the
 //! block's place or the kernel's memory has. And once root is done, every name is known again. A gap that
-//! says the journal was moved stands for all until the next start, which says one more before the log it
-//! finds elsewhere is said as written back.
+//! says the journal was moved stands for all until the next start.
+//!
+//! The helper is killed too, before or after any write of the guest's lands and at any call that reads or
+//! writes `journal.place`, and the disk is restored to what it was at a checkpoint. The test knows by the
+//! disk alone whether each log a start finds was followed (`World.followed`): one that was not is said by a
+//! `journal` gap at that start, and one that was by none, but after a kill or a restore across a move.
 
 const std = @import("std");
 const csum = @import("csum.zig");
 const ext4 = @import("ext4.zig");
 const image = @import("image.zig");
+const io = @import("io.zig");
 const jbd2 = @import("jbd2.zig");
+const journal_place = @import("journal_place.zig");
 const observer = @import("observer.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -145,6 +151,8 @@ const Write = struct { b: u64, data: Block, joined: bool = false, part: bool = f
 /// What landed and is not told yet: `n` blocks from `b` on.
 const Landed = struct { b: u64, n: u64 = 1, part: bool = false };
 const Txn = struct { start: u32, seq: u32 };
+/// The disk at a checkpoint, and `World.followed` then.
+const Checkpoint = struct { id: u64, img: []u8, followed: ?u64 };
 
 const World = struct {
     rand: std.Random,
@@ -165,8 +173,24 @@ const World = struct {
     len: u32 = journal_len,
     /// The blocks of a transaction the observer keeps.
     room: u32 = 5,
-    /// Where the journal was at the disk's first start.
-    place: ?u64 = null,
+    /// The computer's folder.
+    folder: io.SimStorageIo,
+    keeper: journal_place.Keeper = undefined,
+    newest: u64 = 0,
+    checkpoints: std.ArrayList(Checkpoint) = .empty,
+    /// The first block of the journal whose log is followed, by the run that is on or, until a start is done
+    /// with the log it found, by the run before; null once the disk names another.
+    followed: ?u64 = image.journal_block,
+    /// A kill or a move came since the last start that was done with the log it found, or a restore after
+    /// any (`troubled`): the next may say one gap too many.
+    excused: bool = false,
+    troubled: bool = false,
+    /// Whether the helper may be killed.
+    kills: bool = false,
+    /// The helper was killed: nothing lands, is told or counts until the next start.
+    dead: bool = false,
+    /// How many writes land until it is.
+    dies_in: ?u32 = null,
     /// The transactions the log keeps, and for each block the newest that gave it and was not
     /// written in place.
     txns: std.ArrayList(Txn) = .empty,
@@ -194,10 +218,8 @@ const World = struct {
     gap: bool = false,
     /// A transaction was applied in the write being told.
     commits: bool = false,
-    /// Since the start: a journal gap was said, and that the log it found was written back; whether the one
-    /// it found lay elsewhere than at first.
+    /// A journal gap was said since the start.
     journal_said: bool = false,
-    written_back: bool = false,
     /// The transaction applied last.
     applied_seq: ?u32 = null,
     /// The transactions a gap named.
@@ -210,6 +232,7 @@ const World = struct {
 
     fn emit(ctx: *anyopaque, e: observer.Event) void {
         const w: *World = @ptrCast(@alignCast(ctx));
+        if (w.dead) return;
         switch (e) {
             .gap => |g| switch (g.reason) {
                 // It names the block, and is of no other.
@@ -217,7 +240,7 @@ const World = struct {
                     w.said[@intCast(g.block)] = true;
                 },
                 // Nothing is missing, so it stands for no change.
-                .written_back => w.written_back = true,
+                .written_back => {},
                 else => {
                     w.gap = true;
                     switch (g.reason) {
@@ -301,8 +324,8 @@ const World = struct {
             defer w.held = false;
             // What landed may still wait to be told as the reader goes on.
             const all = w.rand.boolean();
-            while (w.queue.items.len > 0) w.move();
-            if (all) while (w.landed != null) w.move();
+            while (!w.dead and w.queue.items.len > 0) w.move();
+            if (all) while (!w.dead and w.landed != null) w.move();
             return;
         }
         if (w.rand.uintLessThan(u8, 3) > 0) return;
@@ -316,7 +339,15 @@ const World = struct {
     }
 
     fn settleAll(w: *World) void {
-        while (w.landed != null or w.queue.items.len > 0) w.move();
+        while (!w.dead and (w.landed != null or w.queue.items.len > 0)) w.move();
+    }
+
+    fn placeFailed(ctx: *anyopaque, _: []const u8, err: io.Error) void {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        switch (err) {
+            error.Crashed => w.dead = true,
+            else => w.failed = err,
+        }
     }
 
     /// Whether block `b` is of the log the kernel writes.
@@ -333,7 +364,13 @@ const World = struct {
     }
 
     fn land(w: *World) void {
-        if (w.queue.items.len == 0) return;
+        if (w.dead or w.queue.items.len == 0) return;
+        if (w.dies_in) |left| {
+            w.dies_in = if (left > 0) left - 1 else null;
+            w.dead = left == 0;
+            // It may have landed, and not be told.
+            if (w.dead and w.rand.boolean()) return;
+        }
         w.was = w.is;
         w.super_was = meaning(0, w.disk.of(0));
         var l: Landed = .{ .b = w.queue.items[0].b, .n = 0 };
@@ -353,10 +390,15 @@ const World = struct {
         }
         w.value();
         w.landed = l;
+        if (home(&w.disk, &w.made) != w.at) {
+            w.followed = null;
+            w.excused = true;
+        }
     }
 
     fn tell(w: *World) void {
         const x = w.landed orelse return;
+        if (w.dead) return;
         w.landed = null;
         w.gap = false;
         w.commits = false;
@@ -366,7 +408,7 @@ const World = struct {
         const left = w.obs.elsewhere != null;
         w.obs.written(x.b, w.disk.img[from..][0..if (x.part) 512 else @as(usize, @intCast(x.n * bs))]);
         // One gap said that the journal or the tables moved, and nothing is judged until the next start.
-        if (left) return;
+        if (left or w.dead) return;
         for (0..blocks) |b| {
             if (w.inLog(b)) continue;
             // A superblock written over itself puts nothing there.
@@ -410,14 +452,19 @@ const World = struct {
     fn start(w: *World) !void {
         w.held = true;
         errdefer w.held = false;
+        w.keeper = .{ .s = w.folder.storage(), .newest = &w.newest, .ctx = w, .failed = placeFailed };
+        if (w.kills and w.rand.uintLessThan(u8, 4) == 0) w.folder.fault = .{
+            .at = w.folder.calls + 1 + w.rand.uintLessThan(u64, 20),
+            .effect = .crash,
+            .crash = w.rand.enumValue(io.Crash),
+        };
         w.obs = try observer.Observer.init(gpa, .{ .ctx = w, .read = read }, .{ .ctx = w, .emit = emit }, 1, .{
             .journal_blocks = w.room,
             .shadows = @intCast(1 + w.rand.uintLessThan(usize, 6)),
             .names = .{ .names = 256, .bytes = 1 << 16, .dirs = 16, .blocks = 32, .key = w.rand.int(u64) },
             .logged = 32,
-            .journal_place = w.place,
+            .place = &w.keeper,
         });
-        if (w.place == null) w.place = w.obs.journalPlace();
         w.reader = try observer.NameReader.init(gpa, &w.obs, .{ .ctx = w, .lock = lock, .unlock = unlock });
         w.held = false;
         w.live = true;
@@ -431,7 +478,7 @@ const World = struct {
     }
 
     fn steps(w: *World, n: usize) void {
-        for (0..n) |_| if (!w.reader.step()) return;
+        for (0..n) |_| if (w.dead or !w.reader.step()) return;
     }
 
     // --- The kernel.
@@ -539,7 +586,15 @@ const World = struct {
     /// own. False when root left it a disk it cannot use.
     fn reset(w: *World) !bool {
         w.settleAll();
+        // Whatever moved the filesystem's tables has the log followed no more, wherever the journal is.
+        if (w.dead or (w.live and w.obs.elsewhere != null)) w.excused = true;
+        w.troubled = w.troubled or w.excused;
         w.stop();
+        w.queue.clearRetainingCapacity();
+        w.landed = null;
+        w.aim = null;
+        if (w.dead) w.folder.restart();
+        w.dead = false;
         const at = home(&w.disk, &w.made) orelse return false;
         w.disk.at = at;
         const end = w.disk.writeBack(&w.mem);
@@ -559,12 +614,16 @@ const World = struct {
         if (home(&w.mem, &w.made) == null) return false;
         w.at = at;
         w.journal_said = false;
-        w.written_back = false;
         w.start() catch |err| switch (err) {
             error.OutOfMemory => return err,
             // No filesystem any more, for the kernel either.
             else => return false,
         };
+        // The guest did not run.
+        if (w.dead) return true;
+        const unfollowed = sup.start != 0 and w.followed != at;
+        if (unfollowed and !w.journal_said) return error.Unsaid;
+        if (!unfollowed and w.journal_said and (sup.start == 0 or !w.excused)) return error.SaidAgain;
         if (w.rand.boolean()) w.steps(w.rand.uintLessThan(usize, 60));
         var found: [blocks]bool = @splat(false);
         if (sup.start != 0) {
@@ -600,9 +659,46 @@ const World = struct {
         if (w.busy) w.steps(40);
         w.busy = false;
         w.settleAll();
-        // The log of a journal that was moved was followed by nobody.
-        if (at != image.journal_block and w.written_back and !w.journal_said) return error.WrittenBackAlone;
+        // The kernel is done with the log it found, which may have moved the journal itself.
+        if (!w.dead and home(&w.disk, &w.made) == at) {
+            w.followed = at;
+            w.excused = false;
+        }
         return true;
+    }
+
+    /// A checkpoint of the disk as it is.
+    fn take(w: *World) !void {
+        w.newest += 1;
+        if (w.checkpoints.items.len == 3) gpa.free(w.checkpoints.orderedRemove(w.rand.uintLessThan(usize, 3)).img);
+        const img = try gpa.dupe(u8, w.disk.img);
+        errdefer gpa.free(img);
+        try w.checkpoints.append(gpa, .{ .id = w.newest, .img = img, .followed = w.followed });
+    }
+
+    /// The computer is stopped and saved, and starts on the disk of a checkpoint. False as `reset`.
+    fn restore(w: *World) !bool {
+        if (w.checkpoints.items.len == 0) return true;
+        w.settleAll();
+        if (w.dead) return w.reset();
+        const c = w.checkpoints.items[w.rand.uintLessThan(usize, w.checkpoints.items.len)];
+        w.excused = w.excused or w.obs.elsewhere != null;
+        w.stop();
+        w.newest += 1;
+        journal_place.restoring(w.folder.storage(), c.id) catch |err| switch (err) {
+            // The disk it brings back is not live yet.
+            error.Crashed => {
+                w.dead = true;
+                return w.reset();
+            },
+            else => return err,
+        };
+        @memcpy(w.disk.img, c.img);
+        w.value();
+        w.told = @splat(0);
+        w.followed = c.followed;
+        w.excused = w.excused or w.troubled;
+        return w.reset();
     }
 
     // --- Root.
@@ -927,6 +1023,9 @@ const World = struct {
     fn deinit(w: *World) void {
         w.stop();
         for ([_]*Disk{ &w.disk, &w.worth, &w.mem, &w.kept, &w.own, &w.spare, &w.made }) |d| gpa.free(d.img);
+        w.folder.deinit();
+        for (w.checkpoints.items) |c| gpa.free(c.img);
+        w.checkpoints.deinit(gpa);
         w.txns.deinit(gpa);
         w.named.deinit(gpa);
         w.past.deinit(gpa);
@@ -936,7 +1035,7 @@ const World = struct {
 
 /// A disk with an honest kernel's empty log on it, and root's file beside it.
 fn begin(w: *World, rand: std.Random, checksums: bool) !void {
-    w.* = .{ .rand = rand, .disk = undefined, .worth = undefined, .mem = undefined, .kept = undefined, .own = undefined, .spare = undefined, .made = undefined };
+    w.* = .{ .rand = rand, .disk = undefined, .worth = undefined, .mem = undefined, .kept = undefined, .own = undefined, .spare = undefined, .made = undefined, .folder = .init(gpa, 1) };
     const img = try gpa.alloc(u8, blocks * bs);
     errdefer gpa.free(img);
     try image.format(img, checksums);
@@ -960,9 +1059,18 @@ fn play(seed: u64) !void {
     try begin(&w, rand, seed % 4 != 0);
     defer w.deinit();
     w.tears = seed % 4 == 1;
+    w.kills = true;
     try w.start();
     for (0..60) |_| {
-        switch (rand.uintLessThan(u8, 20)) {
+        if (w.dead and !try w.reset()) return;
+        if (w.dead) continue;
+        if (w.dies_in == null and rand.uintLessThan(u8, 40) == 0) w.dies_in = rand.uintLessThan(u32, 12);
+        switch (rand.uintLessThan(u8, 21)) {
+            20 => switch (rand.uintLessThan(u8, 6)) {
+                0 => if (!try w.restore()) return,
+                1, 2 => try w.take(),
+                else => {},
+            },
             0...5 => try w.commit(),
             16 => try w.superInPlace(),
             17...19 => try w.writeData(image.first_ino + rand.uintLessThan(u32, 24)),
@@ -988,8 +1096,12 @@ fn play(seed: u64) !void {
         w.aim = null;
         w.settleAll();
         if (w.failed) |err| return err;
-        try w.namesTrue();
+        if (!w.dead) try w.namesTrue();
     }
+    w.kills = false;
+    w.dies_in = null;
+    if (w.dead and !try w.reset()) return;
+    w.folder.fault = null;
     // Root is done. One that moved the filesystem's tables has the log followed no more until the next start.
     // The log that one finds may move them too, and the kernel goes by neither then.
     if (w.obs.elsewhere != null) {

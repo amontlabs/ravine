@@ -60,6 +60,9 @@ struct PendingRecordNavigation: Equatable, Sendable {
 final class ShellState {
     private(set) var overlay: ShellOverlay = .none
     public var serversRoute: ServersPanelRoute = .list
+    /// What the last uninstall said, shown over the list of servers until it is closed. It is here and
+    /// not in the panel: taking off the server the window shows makes the window anew, panel and all.
+    var serversFeedback: String?
     private(set) var docks: [DockHost: DockContent] = [:]
     private(set) var pendingRecordNavigation: PendingRecordNavigation?
     /// Inline confirmation strip under the titlebar for Stop, Drop, or Restore.
@@ -107,6 +110,14 @@ final class ShellState {
     public func openServers(_ route: ServersPanelRoute = .list) {
         serversRoute = route
         open(.hosts)
+    }
+
+    /// Server `name` was taken off the list, with `feedback` to show there when it was uninstalled too.
+    /// Nothing to a panel closed since.
+    func serverRemoved(_ name: String, feedback: String?) {
+        guard panel == .hosts else { return }
+        serversFeedback = feedback
+        if serversRoute == .server(name) { serversRoute = .list }
     }
 
     /// Shows `panel`, or closes it when it is the one that shows.
@@ -343,6 +354,7 @@ final class ShellState {
         overlay = next
         if case .panel(.hosts) = before, next != .panel(.hosts) {
             serversRoute = .list
+            serversFeedback = nil
         }
         let openingPanel: Bool = if case .panel = next { next != before } else { false }
         let closingPanel: Bool = if case .panel(let was) = before { next != .panel(was) } else { false }

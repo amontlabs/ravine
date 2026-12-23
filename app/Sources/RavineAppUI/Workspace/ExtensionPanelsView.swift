@@ -78,7 +78,7 @@ struct ExtensionPanelView: View {
         let state = store.panelViews[key]
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text(state?.value?.title ?? title)
+                Text(ShownText.inRow(state?.value?.title ?? title))
                     .font(.ravine(.small, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
@@ -227,7 +227,7 @@ struct PanelSummaryStrip: View {
         FlowLayout(spacing: 18) {
             ForEach(Array(widget.items.enumerated()), id: \.offset) { _, item in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.label)
+                    Text(ShownText.inRow(item.label))
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
                         .lineLimit(1)
@@ -277,7 +277,7 @@ struct PanelGrid: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 0) {
                     GridRow {
                         ForEach(Array(columns.enumerated()), id: \.offset) { i, column in
-                            Text(column.label)
+                            Text(ShownText.inRow(column.label))
                                 .font(RavineFonts.font(size: 10.5, weight: .medium))
                                 .foregroundStyle(palette.ink3)
                                 .lineLimit(1)

@@ -206,12 +206,34 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
     private(set) var addresses: Set<PortPreview.Address>
     /// The content rules last asked for; a compile that ends after a newer one began is dropped.
     private var rulesAsked = 0
+    /// The last compile ended with no rules: none is under way, and the next load asks for one.
+    private var rulesFailed = false
+    private let compile: Compile
     private var closed = false
     /// What the window says after its address: that this WebKit has no switch for WebRTC or for DNS
     /// prefetching, and that its proxy asks for no key.
     private let notices: [String]
+    /// The address the window says it shows.
+    private var address = ""
+    /// Why nothing is loaded, said in place of the address.
+    private(set) var problem: String? { didSet { sayAddress() } }
+    /// What the window says under its title.
+    var subtitle: String { window.subtitle }
 
-    init(target: PortPreview.Target, key: PreviewKeyText?, title: String, onClose: @escaping () -> Void) {
+    /// Compiles the content rules `rules` under `id`; gives nil when they could not be.
+    typealias Compile = @MainActor (_ id: String, _ rules: String, _ done: @escaping @MainActor (WKContentRuleList?) -> Void) -> Void
+
+    static let webKitCompile: Compile = { id, rules, done in
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: id, encodedContentRuleList: rules) { list, _ in
+            MainActor.assumeIsolated { done(list) }
+        }
+    }
+
+    init(
+        target: PortPreview.Target, key: PreviewKeyText?, title: String, compile: @escaping Compile = PreviewWindowController.webKitCompile,
+        onClose: @escaping () -> Void
+    ) {
+        self.compile = compile
         computer = target.computer
         proxy = target.proxy
         addresses = target.addresses
@@ -255,26 +277,25 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
 
     private func compileRules() {
         rulesAsked += 1
+        rulesFailed = false
         let asked = rulesAsked
-        let rules = PortPreview.contentRules(computer: computer, addresses: addresses)
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: rulesID, encodedContentRuleList: rules) {
-            [weak self] list, _ in
-            MainActor.assumeIsolated {
-                guard let self, asked == self.rulesAsked, !self.closed else { return }
-                guard let list else {
-                    self.window.subtitle = "Not loaded: content rules failed"
-                    self.webView.stopLoading()
-                    return
-                }
-                // The old rules give way to the new ones in one step: no load sees neither.
-                let controller = self.webView.configuration.userContentController
-                controller.removeAllContentRuleLists()
-                controller.add(list)
-                self.ready = true
-                if let url = self.pending {
-                    self.pending = nil
-                    self.webView.load(URLRequest(url: url))
-                }
+        compile(rulesID, PortPreview.contentRules(computer: computer, addresses: addresses)) { [weak self] list in
+            guard let self, asked == self.rulesAsked, !self.closed else { return }
+            guard let list else {
+                self.rulesFailed = true
+                self.problem = DesignCopy.Ports.previewRulesFailed
+                self.webView.stopLoading()
+                return
+            }
+            // The old rules give way to the new ones in one step: no load sees neither.
+            let controller = self.webView.configuration.userContentController
+            controller.removeAllContentRuleLists()
+            controller.add(list)
+            self.ready = true
+            if self.problem == DesignCopy.Ports.previewRulesFailed { self.problem = nil }
+            if let url = self.pending {
+                self.pending = nil
+                self.webView.load(URLRequest(url: url))
             }
         }
     }
@@ -283,6 +304,7 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
         setTitle(title, url: url)
         guard ready else {
             pending = url
+            if rulesFailed { compileRules() }
             return
         }
         webView.load(URLRequest(url: url))
@@ -301,8 +323,12 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
 
     private func setTitle(_ name: String, url: URL) {
         window.title = "\(name) · \(DesignCopy.Ports.preview)"
-        let host = url.host(percentEncoded: false) ?? ""
-        window.subtitle = ([host] + notices).joined(separator: " · ")
+        address = url.host(percentEncoded: false) ?? ""
+        problem = nil
+    }
+
+    private func sayAddress() {
+        window.subtitle = ([problem ?? address] + notices).joined(separator: " · ")
     }
 
     static func notices(guarded: Bool, keyed: Bool) -> [String] {
@@ -347,6 +373,39 @@ final class PreviewWindowController: NSObject, PreviewWindow, NSWindowDelegate, 
     ) {
         // What the view cannot show would be downloaded.
         decisionHandler(response.canShowMIMEType ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        problem = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        noteFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        noteFailure(error)
+    }
+
+    private func noteFailure(_ error: any Error) {
+        if let text = Self.notLoaded(error as NSError) { problem = text }
+    }
+
+    /// Why a load of the main frame ended with nothing to show: WebKit shows no page of its own for
+    /// it. Nil for one that another load took the place of, or that the policy here stopped: what
+    /// was shown before stays.
+    static func notLoaded(_ error: NSError) -> String? {
+        switch (error.domain, error.code) {
+        case (NSURLErrorDomain, NSURLErrorCancelled), ("WebKitErrorDomain", 102):
+            return nil
+        case (NSURLErrorDomain, NSURLErrorNetworkConnectionLost), (NSURLErrorDomain, NSURLErrorCannotConnectToHost):
+            let url = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+            let port = url?.host(percentEncoded: false)?.split(separator: ".").first.flatMap { UInt16($0) }
+            return CopyTemplate.fill(
+                port == nil ? DesignCopy.Ports.previewNoAnswer : DesignCopy.Ports.previewNoListener, ["port": port.map(String.init) ?? ""])
+        default:
+            return "\(DesignCopy.Ports.previewNotLoaded): \(error.localizedDescription)"
+        }
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {

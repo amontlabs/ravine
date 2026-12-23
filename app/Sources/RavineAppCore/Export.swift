@@ -13,6 +13,8 @@ public enum ExportFailure: Error, Equatable, Sendable {
     case pathGoesUp
     case folderMissing
     case fileIsLink
+    /// The receipt is of a computer of a server, whose engine would write the file there.
+    case onServer
 
     public var userMessage: String {
         switch self {
@@ -23,6 +25,7 @@ public enum ExportFailure: Error, Equatable, Sendable {
         case .pathGoesUp: UserText.exportPathGoesUp
         case .folderMissing: UserText.exportFolderMissing
         case .fileIsLink: UserText.exportFileIsLink
+        case .onServer: UserText.exportOnServer
         }
     }
 }

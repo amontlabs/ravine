@@ -36,18 +36,24 @@ final class FakeRemoteTransport: RemoteHostTransport, @unchecked Sendable {
     let endpoint: SSHEndpoint
     let engine: FakeEngine
     let remotePlatform: RemotePlatform?
+    /// Holds each connect until it is signalled, as a server that does not answer does.
+    private let holding: DispatchSemaphore?
     private let lock = NSLock()
     private var shutDowns = 0
 
-    init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?) {
+    init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?, holding: DispatchSemaphore? = nil) {
         self.endpoint = endpoint
         self.engine = engine
         remotePlatform = platform
+        self.holding = holding
     }
 
     var shutDownCount: Int { lock.withLock { shutDowns } }
 
-    func open() throws(RavineError) -> any RavineClientProtocol { try engine.connect() }
+    func open() throws(RavineError) -> any RavineClientProtocol {
+        holding?.wait()
+        return try engine.connect()
+    }
     func shutDown() { lock.withLock { shutDowns += 1 } }
 }
 
@@ -94,7 +100,10 @@ final class FleetHarness {
     init(
         remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil,
         localFactory: EngineSessionController.ClientFactory? = nil, hostSshSyncer: FleetStore.HostSshSyncer? = nil,
-        hostSshDropper: FleetStore.HostSshDropper? = nil
+        hostSshDropper: FleetStore.HostSshDropper? = nil, holding: [String: DispatchSemaphore] = [:],
+        nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
+        awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
+        syncAgainAfter: [Duration] = []
     ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -118,14 +127,14 @@ final class FleetHarness {
             transportFactory: { entry in
                 let t = FakeRemoteTransport(
                     endpoint: entry.endpoint, engine: byName[entry.name] ?? FakeEngine(),
-                    platform: platforms[entry.name] ?? nil)
+                    platform: platforms[entry.name] ?? nil, holding: holding[entry.name])
                 box.lock.withLock { box.made[entry.name] = t }
                 return t
             },
             storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
             cliLinkReader: FleetHarness.noCliLink, hostSshSyncer: hostSshSyncer, hostSshDropper: hostSshDropper,
-            nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
+            syncAgainAfter: syncAgainAfter, nowNs: nowNs, awakeNs: awakeNs)
     }
 
     /// A store of `engine`, as the fleet's tests have it: following and reconnecting quickly.
@@ -435,6 +444,8 @@ final class FleetHarness {
         #expect(groups[0].computers.map(\.name) == ["api"] && groups[1].computers.map(\.name) == ["api"])
         #expect(groups[0].computers.map(\.qualifiedName) == ["api"])
         #expect(groups[1].computers.map(\.qualifiedName) == ["api.devbox"])
+        h.localEngine.locked { h.localEngine.sshInfoByComputer[localId] = Self.sshInfo("api") }
+        _ = await h.store(.local).loadSshInfo(computer: localId)
         #expect(h.fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == "ssh api")
         #expect(h.fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
 
@@ -462,9 +473,49 @@ final class FleetHarness {
         #expect(h.fleet.newComputerHosts == [.local, devbox])
         #expect(!h.fleet.secretsReadableByHostRoot(.local))
         #expect(h.fleet.secretsReadableByHostRoot(devbox))
-        #expect(h.fleet.storeGrowCommand(for: devbox) == "ssh -t me@devbox ravine store grow")
+        #expect(h.fleet.storeGrowCommand(for: devbox)
+            == #"ssh -t me@devbox 'sudo "$HOME/.local/bin/ravine" store grow SIZE_IN_GIB --data "$HOME/.local/share/ravine"'"#)
         #expect(h.fleet.storeGrowCommand(for: .local) == nil)
         await h.cleanUp()
+    }
+
+    /// The command that grows a server's store names the server's own `ravine`, which a command over ssh
+    /// has not in its path, and the folder the server keeps its data in: root's own is another one.
+    @Test func theCommandThatGrowsAStoreNamesTheServersRavineAndFolder() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "custom": .linux], registered: ["devbox"])
+        try await h.fleet.addHost(HostEntry(
+            name: "custom", sshTarget: "me@custom", remoteDataDir: "/srv/ravine", remoteRavinePath: "/opt/ravine/bin/ravine"))
+        #expect(h.fleet.storeGrowCommand(for: .remote("custom"))
+            == #"ssh -t me@custom 'sudo "/opt/ravine/bin/ravine" store grow SIZE_IN_GIB --data "/srv/ravine"'"#)
+        #expect(h.fleet.storeGrowCommand(for: .local) == nil)
+        await h.cleanUp()
+    }
+
+    /// A link to the `ravine` of another copy of the app, or of one that is gone, is not this app's: it is
+    /// offered to be made anew, which repairs it. A folder on the way that is itself a link is no other copy.
+    @Test func aLinkToAnotherCopyOfTheAppIsNotShownAsLinked() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-cli-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let helpers = folder.appendingPathComponent("Ravine.app/Contents/Helpers")
+        try FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
+        try Data().write(to: helpers.appendingPathComponent("ravine"))
+        try FileManager.default.createSymbolicLink(
+            at: folder.appendingPathComponent("Apps"), withDestinationURL: folder)
+        let mine = helpers.appendingPathComponent("ravine").path
+        func status(of target: String?) async -> CliLinkStatus {
+            let fleet = FleetStore(
+                local: FleetHarness.store(of: FakeEngine()), registry: nil,
+                transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
+                cliLinkReader: {
+                    LocalCliLinkState(status: .linked, linkPath: "/opt/homebrew/bin/ravine", targetPath: target, dirOnPath: true)
+                },
+                ravineProgramPath: mine)
+            await fleet.firstLocalSetupRead.value
+            return fleet.cliLinkState.status
+        }
+        #expect(await status(of: mine) == .linked)
+        #expect(await status(of: folder.appendingPathComponent("Apps/Ravine.app/Contents/Helpers/ravine").path) == .linked)
+        #expect(await status(of: "/Volumes/Ravine/Ravine.app/Contents/Helpers/ravine") != .linked)
     }
 
     @Test func oneQueueHoldsTheAsksOfEveryReachedHostTaggedWithItsHost() async throws {
@@ -682,6 +733,83 @@ final class FleetHarness {
         await h.cleanUp()
     }
 
+    /// A server that does not answer takes nothing from the others as the app quits: each was last seen
+    /// then, whatever the first one asked does until the quit's limit.
+    @Test func quittingWritesWhenAServerWasLastSeenWhileAnotherDoesNotAnswer() async throws {
+        let answer = DispatchSemaphore(value: 0)
+        let h = try FleetHarness(remotes: ["alpha": .linux, "beta": .linux], holding: ["alpha": answer])
+        let beta = HostID.remote("beta")
+        h.fleet.start()
+        try await h.settle(beta, h.remote("beta"), "beta live")
+        try await waitUntil("beta seen") { (try? h.registry.load())?.last?.lastSeenNs != nil }
+        let before = try #require(h.fleet.lastSeenNs[beta])
+        let stopping = Task { await h.fleet.stopRemoteHosts() }
+        try? await h.eventually("beta's connection ended", timeout: .seconds(2)) { h.transport("beta")?.shutDownCount == 1 }
+        #expect(h.transport("beta")?.shutDownCount == 1 && h.transport("alpha")?.shutDownCount == 0)
+        let seen = try #require(h.fleet.lastSeenNs[beta])
+        #expect(seen > before)
+        try? await h.eventually("it is written", timeout: .seconds(2)) { (try? h.registry.load())?.last?.lastSeenNs == seen }
+        #expect(try h.registry.load().last?.lastSeenNs == seen)
+        answer.signal()
+        await stopping.value
+        await h.cleanUp()
+    }
+
+    /// A server that went away while this Mac slept was last seen as it went to sleep, or as something came
+    /// from it after: not when the Mac, awake again, finds its connection gone.
+    @Test func aServerLostWhileThisMacSleptWasLastSeenBeforeIt() async throws {
+        let now = Mutex<Int64>(1_000), awake = Mutex<UInt64>(1)
+        let second: UInt64 = 1_000_000_000
+        let h = try FleetHarness(nowNs: { now.withLock { $0 } }, awakeNs: { awake.withLock { $0 } })
+        func lost() async throws {
+            h.remote().crash()
+            try await h.eventually("lost") { !h.fleet.canAct(on: devbox) }
+        }
+        func live() async throws {
+            h.remote().restart()
+            try await h.settle(devbox, h.remote(), "devbox live")
+        }
+        h.fleet.start()
+        try await live()
+
+        // Asleep at 2,000 and awake at 50,000. The connection is found gone 40 s later.
+        now.withLock { $0 = 2_000 }
+        h.fleet.macWillSleep()
+        now.withLock { $0 = 50_000 }
+        awake.withLock { $0 += 40 * second }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 2_000)
+        try await waitUntil("it is written") { (try? h.registry.load())?.first?.lastSeenNs == 2_000 }
+
+        // Something came from it after the Mac woke: it was there then.
+        now.withLock { $0 = 60_000 }
+        try await live()
+        h.fleet.macWillSleep()
+        now.withLock { $0 = 70_000 }
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, h.remote())
+        now.withLock { $0 = 90_000 }
+        awake.withLock { $0 += 40 * second }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 70_000)
+
+        // Still connected long after: it answered `ssh` all the while.
+        now.withLock { $0 = 100_000 }
+        try await live()
+        h.fleet.macWillSleep()
+        now.withLock { $0 = 200_000 }
+        awake.withLock { $0 += 3_600 * second }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 200_000)
+
+        // Without a sleep nothing changes.
+        now.withLock { $0 = 300_000 }
+        try await live()
+        now.withLock { $0 = 310_000 }
+        try await lost()
+        #expect(h.fleet.lastSeenNs[devbox] == 310_000)
+        await h.cleanUp()
+    }
+
     /// Quitting waits for the engine it stopped to exit even while `ravine` holds the lock of
     /// `hosts.json` and an add waits for it.
     @Test func aQuitWaitsForTheEngineToExitWhileAnAddWaitsForHostsJson() async throws {
@@ -859,7 +987,17 @@ final class FleetHarness {
         // 2026-12-10 14:32:05 UTC.
         let ns: Int64 = 1_796_913_125 * 1_000_000_000
         let utc = TimeZone(identifier: "UTC")!
-        #expect(HostReachability.offline(lastSeenNs: ns).badge(timeZone: utc) == "Offline · last seen 14:32")
+        func badge(daysAfter days: Double, in zone: TimeZone = utc) -> String {
+            HostReachability.offline(lastSeenNs: ns).badge(timeZone: zone, now: Date(timeIntervalSince1970: 1_796_913_125 + days * 86_400))
+        }
+        #expect(badge(daysAfter: 0) == "Offline · last seen 14:32")
+        // An hour alone would be read as one of today.
+        #expect(badge(daysAfter: 1) == "Offline · last seen 10 Dec")
+        #expect(badge(daysAfter: 7) == "Offline · last seen 10 Dec")
+        #expect(badge(daysAfter: 365) == "Offline · last seen Dec 2026")
+        // Ten hours later it is still that day in New York, and no longer in UTC.
+        #expect(badge(daysAfter: 10 / 24, in: TimeZone(identifier: "America/New_York")!) == "Offline · last seen 09:32")
+        #expect(badge(daysAfter: 10 / 24) == "Offline · last seen 10 Dec")
         #expect(HostReachability.offline(lastSeenNs: nil).badge() == "Offline")
         #expect(HostReachability.live.badge() == "Live")
         #expect(HostReachability.connecting.badge() == "Connecting")
@@ -883,7 +1021,8 @@ final class FleetHarness {
             case "connecting": .connecting
             default: .offline(lastSeenNs: r.lastSeenNs)
             }
-            #expect(reach.badge(timeZone: utc) == r.badge, "\(r.id)")
+            let sameDay = Date(timeIntervalSince1970: TimeInterval(r.lastSeenNs ?? 0) / 1_000_000_000)
+            #expect(reach.badge(timeZone: utc, now: sameDay) == r.badge, "\(r.id)")
         }
         let ssh = try #require(scenario.sshCopy)
         #expect("ssh \(host.qualifiedName(ssh.computer))" == ssh.command)
@@ -960,6 +1099,88 @@ final class FleetHarness {
         #expect(presented.user == "ravine")
         #expect(h.fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
         await h.cleanUp()
+    }
+
+    /// What an engine says of how its computer `name` is reached: by its short command, or by `command`.
+    static func sshInfo(_ name: String, by command: String? = nil) -> SshInfo {
+        Wire.decode(SshInfo.self, [
+            "ssh_alias": name, "user": "agent", "config_installed": command == nil, "ssh_command": command ?? "ssh \(name)",
+        ])
+    }
+
+    /// `ssh prod` is the person's own host when their SSH settings have one of that name. This Mac's engine
+    /// alone knows, so the command of a computer is the one it gives, and there is none before it answered.
+    @Test func aComputerNamedAsAHostOfThePersonsIsReachedByTheEnginesCommand() async throws {
+        let h = try FleetHarness()
+        let engine = h.localEngine, store = h.store(.local)
+        h.fleet.start()
+        try await h.settle(.local, engine, "this Mac live")
+        try await h.run(.setUpComputer(name: "prod", networkMode: .limited), on: .local, engine)
+        let c = try #require(engine.currentState.computers.first?.id)
+        let ref = FleetComputerRef(host: .local, computer: c)
+        #expect(h.fleet.localSshInclude.isEnabled)
+        func shown() throws -> SpineSshPresentation {
+            SpineSshPresentation.resolve(
+                store: store, computer: try #require(store.projection?.computer(c)), fleet: h.fleet, host: .local)
+        }
+
+        #expect(h.fleet.sshCommand(ref) == nil && h.fleet.sshCommandOnceEnabled(ref) == nil)
+        #expect(try shown().copyCommand == nil && shown().command == "reading…")
+
+        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod") }
+        _ = await store.loadSshInfo(computer: c)
+        #expect(h.fleet.sshCommand(ref) == "ssh prod")
+        #expect(try shown().copyCommand == "ssh prod" && shown().configText == "installed in ~/.ssh/config")
+
+        // The person gives a host that name. The engine finds it as it next writes the entries, for a change of
+        // any computer, and is asked again after each.
+        let aside = #"ssh -F "/Users/me/Library/Application Support/Ravine/ssh/aside.conf" prod"#
+        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod", by: aside) }
+        try await h.run(.setUpComputer(name: "other", networkMode: .limited), on: .local, engine)
+        try await h.eventually("the engine asked again") { h.fleet.sshCommand(ref) == aside }
+        #expect(h.fleet.sshCommandOnceEnabled(ref) == aside)
+        #expect(try shown().copyCommand == aside && shown().command == aside)
+        #expect(try shown().configText == "not installed", "its entry is not in what the settings include")
+
+        // Free again, while the app was away.
+        engine.crash()
+        try await h.eventually("lost") { !h.fleet.canAct(on: .local) }
+        engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("prod") }
+        engine.restart()
+        try await h.eventually("the engine asked again") { h.fleet.sshCommand(ref) == "ssh prod" }
+        await h.cleanUp()
+    }
+
+    /// What the engine says rests on what the settings include, so it is asked again once that changes here.
+    @Test func turningSshOnAsksAgainHowAComputerIsReached() async throws {
+        let engine = FakeEngine(), store = FleetHarness.store(of: engine)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-ssh-on-\(UUID().uuidString)").path
+        let on = Mutex(false)
+        let state: @Sendable () -> LocalSshIncludeState = {
+            on.withLock { $0 } ? .installed(dataDirectory: folder) : .absent(dataDirectory: folder)
+        }
+        let fleet = FleetStore(
+            local: store, registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: nil) },
+            sshIncludeReader: state, sshIncludeInstaller: { on.withLock { $0 = true }; return state() },
+            cliLinkReader: FleetHarness.noCliLink)
+        try await withFleet(fleet) {
+            await fleet.firstLocalSetupRead.value
+            store.start()
+            try await waitUntil("live") { store.connectionState == .live }
+            engine.autoFinish = true
+            await store.submitAnswered(.setUpComputer(name: "web", networkMode: .limited))
+            try await waitUntil("made") { store.projection?.computers.isEmpty == false && store.actions.isEmpty }
+            let c = try #require(store.projection?.computers.first?.id), ref = FleetComputerRef(host: .local, computer: c)
+            let long = #"ssh -F "/data/ssh/ravine.conf" web"#
+            engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("web", by: long) }
+            _ = await store.loadSshInfo(computer: c)
+            #expect(fleet.sshCommand(ref) == long)
+            #expect(fleet.sshCommandOnceEnabled(ref) == "ssh web")
+            engine.locked { engine.sshInfoByComputer[c] = Self.sshInfo("web") }
+            _ = await fleet.enableLocalSsh().value
+            try await waitUntil("asked again") { fleet.sshCommand(ref) == "ssh web" }
+        }
     }
 
     /// A server names its computers, and the command the app copies is pasted in a shell: only a name
@@ -1055,6 +1276,8 @@ final class FleetHarness {
             ])
             let remoteStore = try #require(fleet.store(for: devbox))
             _ = await remoteStore.loadSshInfo(computer: remoteId)
+            localEngine.locked { localEngine.sshInfoByComputer[localId] = Self.sshInfo("api") }
+            _ = await localStore.loadSshInfo(computer: localId)
             let remoteRow = try #require(remoteStore.projection?.computer(remoteId))
 
             await fleet.firstLocalSetupRead.value
@@ -1113,7 +1336,7 @@ final class FleetHarness {
                 store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
             #expect(misplacedPresented.configText == "misplaced in ~/.ssh/config")
             #expect(misplacedPresented.command == wantRemoteFallback)
-            let localMisplaced = fleet.sshDetails(FleetComputerRef(host: .local, computer: localId), computerName: "api", sshInfo: nil)
+            let localMisplaced = fleet.sshDetails(FleetComputerRef(host: .local, computer: localId), computerName: "api", sshInfo: Self.sshInfo("api"))
             #expect(!localMisplaced.installed)
             #expect(localMisplaced.configText == "misplaced in ~/.ssh/config")
             #expect(localMisplaced.command == wantLocalFallback)
@@ -1222,7 +1445,57 @@ final class FleetHarness {
             }
             #expect(counter.count > before)
             #expect(fleet.sshSyncErrors[devbox]?.contains("Host line") == true)
+
+            // The host the settings name may be this computer's: no command that reads them is offered.
+            let api = try #require(remoteEngine.currentState.computers.first?.id), ref = FleetComputerRef(host: devbox, computer: api)
+            let long = #"ssh -F "\#(folder.path)/ssh/remote.conf" api.devbox"#
+            #expect(fleet.localSshInclude.isEnabled)
+            #expect(fleet.sshCommand(ref) == long && fleet.sshCommandOnceEnabled(ref) == long)
+            counter.setResult(HostSshSyncResult(ok: true, computers: 1, pinned: 1, entries: 1))
+            fleet.scheduleSshSync(for: "devbox")
+            try await waitUntil("synced again") { fleet.sshSyncErrors[devbox] == nil }
+            #expect(fleet.sshCommand(ref) == "ssh api.devbox")
         }
+    }
+
+    /// A computer started for the first time has no host key yet as its server says that it runs, and nothing
+    /// tells when it has: its entry is asked for again a few times, and no longer than that.
+    @Test func aComputerWithoutItsHostKeyYetIsSyncedAgain() async throws {
+        let calls = Mutex(0), pinned = Mutex(0)
+        let h = try FleetHarness(
+            hostSshSyncer: { _ in
+                calls.withLock { $0 += 1 }
+                return HostSshSyncResult(ok: true, computers: 1, pinned: pinned.withLock { $0 }, entries: 0)
+            },
+            syncAgainAfter: [.milliseconds(20), .milliseconds(30), .milliseconds(40)])
+        func made() -> Int { calls.withLock { $0 } }
+        func quiet() async throws -> Int {
+            var last = -1
+            while last != made() {
+                last = made()
+                try await Task.sleep(for: .milliseconds(120))
+            }
+            return last
+        }
+        h.fleet.start()
+        try await h.settle(devbox, h.remote(), "devbox live")
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, h.remote())
+        let c = try #require(h.remote().currentState.computers.first?.id)
+        // One that does not run makes no key.
+        let stopped = try await quiet()
+        #expect(try await quiet() == stopped)
+
+        try await h.run(.start(computer: c), on: devbox, h.remote())
+        let running = try await quiet()
+        // Starting and running, one after the other or at once, then the three.
+        #expect((4...6).contains(running - stopped), "\(running - stopped)")
+        // The next change begins again, and ends with the key.
+        pinned.withLock { $0 = 1 }
+        try await h.run(.createCheckpoint(computer: c), on: devbox, h.remote())
+        try await h.run(.pause(computer: c), on: devbox, h.remote())
+        let last = try await quiet()
+        #expect((1...3).contains(last - running), "\(last - running)")
+        await h.cleanUp()
     }
 
     @Test func hostRegistryFileLockSerializesConcurrentWriters() async throws {
@@ -2846,7 +3119,8 @@ final class FleetHarness {
             cliLinkRemover: {
                 (try? removeCliLink(appRavinePath: appRavine.path, pathEnv: binDir.path, homeDir: homeDir.path, includeMacosStandardDirs: false))
                     ?? LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true)
-            })
+            },
+            ravineProgramPath: appRavine.path)
 
         await fleet.firstLocalSetupRead.value
         // Before enabling SSH, `ravine.conf` does not exist yet so local falls back to `ssh/config`

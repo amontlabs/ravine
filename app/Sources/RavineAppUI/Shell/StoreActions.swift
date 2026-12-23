@@ -89,6 +89,11 @@ extension RavineStore {
         case .running(_, let id)?:
             if case .underWay(let action)? = actions[id], action.isUnknown { return SentAction.unknownText }
             return nil
+        case .stopped(let step, .notStarted(.alreadyUnderWay))?:
+            // The form shows its own action as busy, never the action of another control that a step of
+            // it found under way: that one is said, as the engine would refuse the step.
+            guard let kind = sequence?.kinds[step] else { return nil }
+            return kind.words(for: .operationUnderWay) ?? RavineErrorCode.operationUnderWay.userMessage
         case .stopped(_, .notStarted(let why))?: return why.text
         case .stopped(_, .ended(let end))?: return end.text.map(host.placed)
         }

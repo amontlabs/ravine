@@ -229,6 +229,7 @@ pub const Runner = struct {
     // Storage.
     sio: ?storage.io.PosixStorageIo = null,
     store: ?storage.Store = null,
+    place: ?storage.journal_place.Keeper = null,
     disk_bytes: u64 = 0,
     disk: ext4.FdBlockReader = .{ .fd = -1, .size = 0 },
     obs: ?*observer.Observer = null,
@@ -577,22 +578,17 @@ pub const Runner = struct {
         var key: [8]u8 = undefined;
         try sys.randomBytes(&key);
         const names: storage.names.Limits = .{ .key = std.mem.readInt(u64, &key, .little) };
-        var first_start = false;
-        const place = r.firstPlace() catch |err| blk: {
-            switch (err) {
-                error.NotFound => first_start = true,
-                else => r.sayLine("where the disk's journal was at first is not known: {t}", .{err}),
-            }
-            break :blk null;
-        };
-        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .journal_place = place })) |o| {
+        r.place = .{ .s = s, .newest = &st.newest, .ctx = r, .failed = placeFailed };
+        const place = if (r.place) |*p| p else return error.NoStorage;
+        if (observer.Observer.init(r.gpa, r.disk.reader(), .{ .ctx = r, .emit = onDiskEvent }, root_devs[0], .{ .names = names, .place = place })) |o| {
             obs.* = o;
             r.obs = obs;
-            if (first_start) if (obs.journalPlace()) |now| r.keepPlace(now);
         } else |err| {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
             onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
+            // What cannot be kept is one with the gap just said.
+            _ = place.keep(null);
             if (r.link) |l| l.diskUnread();
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
@@ -601,20 +597,9 @@ pub const Runner = struct {
         if (r.obs != null) r.threads[4] = try std.Thread.spawn(.{}, namesLoop, .{r});
     }
 
-    /// Where the disk's journal was at its first start, by the file that start wrote. A guest's root can
-    /// move the journal: the log a later start finds elsewhere was followed by no run.
-    fn firstPlace(r: *Runner) !u64 {
-        var buf: sys.PathBuf = undefined;
-        const text = try sys.readFileAlloc(r.gpa, try r.pathIn(&buf, storage.chain.journal_place), 32);
-        defer r.gpa.free(text);
-        return std.fmt.parseInt(u64, std.mem.trimEnd(u8, text, "\n"), 16);
-    }
-
-    fn keepPlace(r: *Runner, place: u64) void {
-        var buf: [17]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{x:0>16}\n", .{place}) catch return;
-        sys.writeFileAtomic(r.dir(), storage.chain.journal_place, text) catch |err|
-            r.sayLine("where the disk's journal is could not be kept, for the starts after this one: {t}", .{err});
+    fn placeFailed(ctx: *anyopaque, what: []const u8, err: storage.io.Error) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        r.sayLine("whether the log of the disk is followed could not be {s}: {t}", .{ what, err });
     }
 
     /// Waits for the names of the disk, at most `names_wait_ms`, before the guest runs.
@@ -1923,6 +1908,7 @@ pub const Runner = struct {
         errdefer if (made_dir) sys.rmdir(dest) catch |err| switch (err) {
             error.WriteFailed => {},
         };
+        var doubted = false;
         {
             // The store is the write hook's: no change lands while the fork reads it.
             r.hook.enter();
@@ -1938,6 +1924,7 @@ pub const Runner = struct {
             const result = storage.fork.make(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said);
             daemon.logLine(r.dir(), said.buffered());
             result catch return error.Failed;
+            doubted = storage.journal_place.doubted(st.s, target_id);
         }
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
@@ -1954,6 +1941,12 @@ pub const Runner = struct {
         token[16] = '\n';
         sys.writeFileAtomic(dest, "fork.token", &token) catch return error.Failed;
         errdefer sys.unlink(dest_token) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        var pb: sys.PathBuf = undefined;
+        const dest_place = sys.pathZ(&pb, "{s}/{s}", .{ dest_dir, storage.chain.journal_place }) catch return error.Refused;
+        if (doubted) sys.writeFileAtomic(dest, storage.chain.journal_place, storage.journal_place.forked_unfollowed) catch return error.Failed;
+        errdefer if (doubted) sys.unlink(dest_place) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         sys.rename(made, dest_disk) catch return error.Failed;

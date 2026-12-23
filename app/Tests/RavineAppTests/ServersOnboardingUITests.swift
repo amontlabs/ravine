@@ -91,6 +91,7 @@ import Testing
                 }
                 return box.cli
             },
+            ravineProgramPath: "/Applications/Ravine.app/Contents/Helpers/ravine",
             localVersion: localVersion)
         await fleet.firstLocalSetupRead.value
         return (fleet, { try? FileManager.default.removeItem(at: root) })
@@ -101,6 +102,43 @@ import Testing
             rootView: view.frame(width: width, height: height))
         host.layoutSubtreeIfNeeded()
         #expect(host.fittingSize.width > 0)
+    }
+
+    /// The server the window shows is uninstalled from the Servers panel: the window goes to another
+    /// host and makes its panel anew, so what was said is kept by the shell, for the panel that shows.
+    @Test func whatAnUninstallSaidOutlivesTheWindowOfItsServer() async throws {
+        let setup = try await makeFleet(hosts: [HostEntry(name: "devbox", sshTarget: "me@devbox")])
+        defer { setup.cleanup() }
+        let fleet = setup.fleet
+        fleet.select(host: .remote("devbox"))
+        let shell = ShellState()
+        shell.openServers(.server("devbox"))
+        /// The panel as the window makes it now.
+        func picture() async -> Data? {
+            let hosted = HostedView(HostsPanel(fleet: fleet, shell: shell) {}.id(fleet.selectedHost), width: 640, height: 480)
+            defer { hosted.close() }
+            await hosted.settle()
+            guard let view = hosted.window.contentView, let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+            view.cacheDisplay(in: view.bounds, to: image)
+            return image.tiffRepresentation
+        }
+        try await fleet.removeHost("devbox")
+        #expect(fleet.selectedHost == .local, "another window, with a panel of its own")
+        shell.serverRemoved("devbox", feedback: nil)
+        let without = await picture()
+        let again = await picture()
+        #expect(without != nil && without == again, "the same panel, drawn twice")
+        shell.openServers(.server("devbox"))
+        shell.serverRemoved("devbox", feedback: "Uninstalled Ravine on devbox. Data folder left untouched: /home/me/.local/share/ravine")
+        let with = await picture()
+        #expect(shell.serversRoute == .list && with != without, "the note shows")
+
+        // The panel closed since says nothing of it, now or when it opens again.
+        shell.close(.hosts)
+        #expect(shell.serversFeedback == nil)
+        shell.serverRemoved("devbox", feedback: "late")
+        shell.openServers(.list)
+        #expect(shell.serversFeedback == nil)
     }
 
     @Test func shellStateRoutesAndResetsServersPanel() {
