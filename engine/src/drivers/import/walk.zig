@@ -447,6 +447,10 @@ fn sameName(a: []const u8, b: []const u8, fold: bool) bool {
     return if (fold) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
+/// The most bytes of a name that a computer's disk takes: Linux's `NAME_MAX`. A Mac counts
+/// characters, and takes names that are longer.
+const guest_name_max = 255;
+
 const apple_double_magic = [4]u8{ 0x00, 0x05, 0x16, 0x07 };
 
 /// The most folders looked at above the root: more than a path the system takes can name.
@@ -2331,13 +2335,17 @@ const Walker = struct {
                 defer sys.close(sub);
                 const now = statAt(sub, null) catch return error.SourceUnreadable;
                 if (!now.sameFile(meta)) return error.SourceChanged;
+                try w.fits(dir, name);
                 try w.count(0);
                 w.summary.dirs += 1;
                 if (!place.dot_git and sameName(name, ".git", fold)) w.summary.repositories +|= 1;
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
                 try w.walkDir(sub, depth + 1, place.child(name, fold));
             },
-            .file => try w.sendFile(dir, meta, z, name, place),
+            .file => {
+                try w.fits(dir, name);
+                try w.sendFile(dir, meta, z, name, place);
+            },
             .symlink => {
                 var lb: [4096]u8 = undefined;
                 const cap = @min(lb.len, @as(usize, w.opts.limits.path) + 1);
@@ -2357,12 +2365,21 @@ const Walker = struct {
                     w.summary.skipped_links_outside += 1;
                     return;
                 }
+                try w.fits(dir, name);
                 try w.count(0);
                 w.summary.links += 1;
                 try w.header(.{ .path = w.path.items, .kind = .symlink, .mode = 0o777, .mtime = mtimeOf(meta), .link = text });
             },
             .other => w.summary.skipped_special += 1,
         }
+    }
+
+    /// Ends the walk over an entry of `dir` whose name the computer's disk does not take: its
+    /// archive would fail there only once all of it was sent.
+    fn fits(w: *Walker, dir: Fd, name: []const u8) Error!void {
+        if (name.len <= guest_name_max) return;
+        var dir_buf: [sys.path_max]u8 = undefined;
+        return stop(w.opts, "{s}/{s} has a name of {d} bytes, and a computer's disk takes at most {d}: give it a shorter one, then import again.", .{ realPathOf(dir, &dir_buf) orelse "", name, name.len, guest_name_max });
     }
 
     /// Whether a link in the folder being walked, with text `text`, reaches outside the root once

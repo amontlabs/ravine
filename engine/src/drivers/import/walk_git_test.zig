@@ -2457,3 +2457,23 @@ test "files imported: no file the real Git ignores is sent, over hand-made and r
         }
     }.run);
 }
+
+test "files imported: a name no computer takes ends the walk before anything is sent" {
+    // Linux makes no such file.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("root");
+    // 90 characters of three bytes each: a Mac counts the characters, Linux the bytes.
+    var name: [270]u8 = undefined;
+    for (0..90) |i| @memcpy(name[3 * i ..][0..3], "\u{65E5}");
+    _ = try tmp.writeFile("root/kept.txt", "kept");
+    _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "root/{s}", .{&name}), "page");
+    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("root"), &.{}));
+    // At what Linux takes, it goes.
+    _ = try tmp.mkdir("fits");
+    _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "fits/{s}", .{name[0..255]}), "page");
+    var walked = try walkTo(try tmp.path("fits"), &.{});
+    defer walked.deinit();
+    try testing.expectEqual(@as(u32, 1), walked.summary.files);
+}
