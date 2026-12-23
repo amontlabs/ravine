@@ -339,6 +339,8 @@ pub const ProbeError = error{
     Unsupported,
     /// The probe could not run: the folder is not there, or cannot be written.
     Failed,
+    /// The probe could not run: the volume has no room for its one block.
+    NoSpace,
 };
 
 const probe_names = [2][*:0]const u8{ ".ravine-reflink-probe.src", ".ravine-reflink-probe.dst" };
@@ -358,16 +360,24 @@ pub fn probeReflink(dir_path: []const u8) ProbeError!void {
         _ = c.unlinkat(dir, name, 0);
     };
     {
-        const src = openAgain(dir, probe_names[0], .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }) catch return error.Failed;
+        const src = openAgain(dir, probe_names[0], .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }) catch |err| return notProbed(err);
         defer _ = c.close(src);
         // One whole block: a file system that keeps a few bytes inside the inode has no block
         // of them to share.
         const block: [4096]u8 = @splat(0x5A);
-        pwriteFd(src, &block, 0) catch return error.Failed;
+        pwriteFd(src, &block, 0) catch |err| return notProbed(err);
     }
     shareAt(dir, probe_names[0], probe_names[1]) catch |err| switch (err) {
         error.Unsupported => return error.Unsupported,
-        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return error.Failed,
+        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => |e| return notProbed(e),
+    };
+}
+
+/// What a probe that could not make its file says of the folder.
+fn notProbed(err: (Error || ShareError)) ProbeError {
+    return switch (err) {
+        error.NoSpace => error.NoSpace,
+        error.NotFound, error.AlreadyExists, error.Failed, error.Crashed, error.Unsupported => error.Failed,
     };
 }
 
@@ -1374,7 +1384,7 @@ test "a folder is asked whether it shares blocks, and nothing of the question is
     s.close(try s.create(std.mem.span(probe_names[1]), true));
     const shares = if (probeReflink(dir.path())) |_| true else |err| switch (err) {
         error.Unsupported => false,
-        error.Failed => return err,
+        error.Failed, error.NoSpace => return err,
     };
     // A Mac keeps its temporary files on APFS, which shares blocks.
     if (is_darwin) try std.testing.expect(shares);
@@ -1401,7 +1411,7 @@ test "a clone shares its source's blocks or is not made: no copy, and no file le
     s.close(h);
     const shares = if (probeReflink(dir.path())) |_| true else |err| switch (err) {
         error.Unsupported => false,
-        error.Failed => return err,
+        error.Failed, error.NoSpace => return err,
     };
     if (shares) {
         // What the helper runs: the clone holds its source's bytes, and a name taken is refused.

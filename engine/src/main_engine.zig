@@ -233,6 +233,7 @@ fn refusedHost(dir: []const u8) bool {
             say("ravine-engine: {s}: the data directory {s} is on {s}, which shares no blocks between a computer's disk and its forks", .{ problem.name(), dir, fs });
         },
         .store_not_checked => say("ravine-engine: {s}: the data directory {s} could not be asked whether it shares blocks", .{ problem.name(), dir }),
+        .store_full => say("ravine-engine: {s}: the volume of the data directory {s} is full", .{ problem.name(), dir }),
     }
     say("ravine-engine: {s}", .{problem.remedy()});
     return true;
