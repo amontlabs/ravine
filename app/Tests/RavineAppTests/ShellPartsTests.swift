@@ -48,6 +48,40 @@ import Testing
         await h.stop()
     }
 
+    /// What Jump to lists and picks for what is typed in the live workspace of `web`.
+    @Test func jumpToPicksWhatIsTyped() {
+        func row(_ title: String, _ section: JumpItem.Section, _ detail: String? = nil) -> JumpItem {
+            JumpItem(id: title, title: title, section: section, detail: detail) {}
+        }
+        let names = ["web", "api", "test", "cli", "repo", "ci", "dev", "server", "new-box"]
+        let rows = ["Overview", "Diff", "Network", "Traffic", "Receipt of the latest checkpoint", "Servers", "Add server"].map { row($0, .goTo) }
+            + names.map { row($0, .computers, "running · limited") }
+            + [("#12", "web · 14:02"), ("#7 · test suite green", "web · 13:40"), ("#3 · init", "web · 12:00")].map { row($0.0, .checkpoints, $0.1) }
+            + ["Take checkpoint", "Pause", "New computer"].map { row($0, .actions) }
+        func listed(_ query: String, receipt: JumpItem? = nil) -> [String] {
+            JumpToPalette.matching(JumpToPalette.needle(query), in: rows, receipt: receipt).map(\.id)
+        }
+        func opens(_ query: String, among rows: [JumpItem]) -> String? {
+            JumpToPalette.picked(
+                in: JumpToPalette.matching(JumpToPalette.needle(query), in: rows, receipt: nil), id: nil, query: query)
+        }
+        for name in names { #expect(opens(name, among: rows) == name) }
+        #expect(opens("API ", among: rows) == "api")
+        // Checkpoints are listed beside what else matches, and one named so is opened.
+        #expect(listed("web") == ["web", "#12", "#7 · test suite green", "#3 · init"])
+        #expect(opens("init", among: rows) == "#3 · init")
+        #expect(opens("test", among: rows.filter { $0.id != "test" }) == "#7 · test suite green")
+        // Letters in order find a row when no row has the words.
+        #expect(listed("chkpt").contains("Receipt of the latest checkpoint"))
+        #expect(listed("new") == ["new-box", "New computer"])
+        // Return does nothing by itself while a place matches.
+        #expect(opens("check", among: rows) == "Receipt of the latest checkpoint")
+        #expect(opens("pause", among: rows) == "Pause")
+        // Two checkpoints named are one receipt, and stand in for the list of them.
+        let receipt = row("#3 → #12", .receipt)
+        #expect(listed("#3 #12", receipt: receipt) == ["#3 → #12"])
+    }
+
     /// `#1 #7` in Jump to: `last` was forked from `mid`, which took no checkpoint of its own, at the one
     /// `mid` was forked at. Only `first` lists that one.
     @Test func jumpToOpensAReceiptThroughAForkOfAFork() async throws {
