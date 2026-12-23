@@ -79,15 +79,15 @@ pub fn stripKeys(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const 
 /// Prefixes whose real tokens are strictly alphanumeric (no `-` or `_`), so repository or branch
 /// names such as `npm_package_builder_v2_tools` and `hf_transformers_upgrade_4_40` stay untouched.
 const alnum_key_starts = [_][]const u8{
-    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_", "hf_", "AKIA", "ASIA", "ATATT", "ATCTT", "shpat_",
+    "ghp_", "gho_", "ghu_", "ghr_", "npm_", "hf_", "AKIA", "ASIA", "shpat_",
 };
 
 /// Prefixes whose real tokens may carry `-`, `_` or `.` inside them.
 const key_starts = [_][]const u8{
-    "github_pat_", "glpat-",   "gldt-",     "glrt-",     "glptt-",  "gloas-",   "xoxb-",     "xoxp-",
-    "xoxa-",       "xapp-",    "dckr_pat_", "dckr_oat_", "ya29.",   "AIza",     "sk_live_",  "rk_live_",
-    "sk_test_",    "rk_test_", "dop_v1_",   "lin_api_",  "GOCSPX-", "atlasv1.", "sk-or-v1-", "sk-lf-",
-    "sk-None-",
+    "ghs_",     "github_pat_", "glpat-",   "gldt-",     "glrt-",     "glptt-",  "gloas-", "xoxb-",
+    "xoxp-",    "xoxa-",       "xapp-",    "dckr_pat_", "dckr_oat_", "ya29.",   "AIza",   "sk_live_",
+    "rk_live_", "sk_test_",    "rk_test_", "dop_v1_",   "lin_api_",  "GOCSPX-", "ATATT",  "ATCTT",
+    "atlasv1.", "sk-or-v1-",   "sk-lf-",   "sk-None-",
 };
 
 /// Prefixes under `sk-` whose real keys carry mixed case (or an Anthropic version tag such as
@@ -113,7 +113,7 @@ fn keyEnd(text: []const u8, i: usize) ?usize {
         var end = from;
         while (end < text.len and (isNameChar(text[end]) or text[end] == '.')) end += 1;
         const body = text[from..end];
-        if (body.len >= key_min and (std.mem.startsWith(u8, body, "AgEI") or std.mem.indexOfScalar(u8, body, '-') == null) and
+        if (body.len >= key_min and (std.mem.startsWith(u8, body, "AgE") or std.mem.indexOfScalar(u8, body, '-') == null) and
             std.mem.indexOfAny(u8, body, "0123456789") != null) return end;
     }
     for (sk_sub_starts) |start| {
@@ -132,14 +132,17 @@ fn keyEnd(text: []const u8, i: usize) ?usize {
         while (end < text.len and (isNameChar(text[end]) or text[end] == '.')) end += 1;
         if (end - from >= key_min and std.mem.indexOfAny(u8, text[from..end], "0123456789") != null) return end;
     }
-    // Legacy OpenAI keys (`sk-<alphanumeric>`) carry mixed case and at least 20 alphanumeric bytes
-    // before any punctuation, so branch names such as `sk-refactor-2024-auth-module` stay untouched.
+    // Legacy OpenAI (`sk-<mixed alnum>`) and lowercase-hex (`sk-<32 hex>`, e.g. DeepSeek/DashScope)
+    // keys carry at least 20 alphanumeric bytes before any punctuation, so branch names such as
+    // `sk-refactor-2024-auth-module` stay untouched.
     if (std.mem.startsWith(u8, text[i..], "sk-")) {
         const from = i + 3;
         var end = from;
         while (end < text.len and std.ascii.isAlphanumeric(text[end])) end += 1;
         const body = text[from..end];
-        if (body.len >= 20 and hasUpper(body) and std.mem.indexOfAny(u8, body, "0123456789") != null) return end;
+        const word_end = end == text.len or !isNameChar(text[end]);
+        if (body.len >= 20 and (hasUpper(body) or word_end) and
+            std.mem.indexOfAny(u8, body, "0123456789") != null) return end;
     }
     return null;
 }
@@ -269,10 +272,15 @@ test "a branch name starting with sk- stays in a reflog while real sk- keys are 
     for ([_]struct { []const u8, []const u8 }{
         .{ "commit: key sk-AbCdEf0123456789GhIjKlMnOp done\n", "commit: key  done\n" },
         .{ "commit: key sk-AbCdEf0123456789GhIjKl_suffix done\n", "commit: key _suffix done\n" },
+        .{ "commit: key sk-0123456789abcdef0123456789abcdef done\n", "commit: key  done\n" },
         .{ "commit: key sk-ant-api03-0123456789abcdefghij done\n", "commit: key  done\n" },
         .{ "commit: key sk-or-v1-0123456789abcdef0123456789abcdef done\n", "commit: key  done\n" },
         .{ "commit: key sk-lf-12345678-1234-1234-1234-123456789abc done\n", "commit: key  done\n" },
         .{ "commit: key sk-None-AbCdEf0123456789GhIj done\n", "commit: key  done\n" },
+        .{ "commit: key ATATT3xFfGF0abcd-1234_efgh5678 done\n", "commit: key  done\n" },
+        .{ "commit: key ATCTT3xFfGF0abcd-1234_efgh5678 done\n", "commit: key  done\n" },
+        .{ "commit: key pypi-AgENdGVzdC5weXBpLm9yZw-0123456789 done\n", "commit: key  done\n" },
+        .{ "commit: key ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM0NTY3In0.sig done\n", "commit: key  done\n" },
     }) |cs| {
         const got = try stripAll(gpa, cs[0], .log);
         defer gpa.free(got.text);
