@@ -245,8 +245,8 @@ pub const Options = struct {
     max_spawns: u32 = max_spawns,
     /// The disk source says how many names an inode has.
     links_said: bool = true,
-    /// What the guest does more often than the rest: write past the end of one file, all of it decided
-    /// late, or write the disk raw.
+    /// What the guest does more often than the rest, all of it decided late: write past the end of one
+    /// file, or write the disk raw.
     often: enum { nothing, grow, raw } = .nothing,
     /// The directories names are made in: files', and links'.
     dirs: [2]u64 = .{ 900_002, 900_003 },
@@ -1903,6 +1903,17 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             return 0;
         }
 
+        /// A raw write over a file whose facts all landed, looked for from act `from` on, or the step that
+        /// is missing for one.
+        fn towardsRaw(self: *const Self, from: u8) Action {
+            for (0..self.act_len) |k| {
+                const i: u8 = @intCast((from + k) % self.act_len);
+                if (self.isFile(i, false) and self.allLanded(self.acts[i].key)) return .{ .raw = i };
+            }
+            if (self.ring_len > 0) return .drain;
+            return if (self.inflight_len > 0) .emit_fact else .{ .write = .{ .run = run_a, .hidden = false, .net = false } };
+        }
+
         /// One random step the guards allow, or null when none is.
         fn randomAction(self: *const Self, r: std.Random) ?Action {
             var tries: u32 = 0;
@@ -1914,7 +1925,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 const a: Action = if (often) switch (self.opts.often) {
                     .nothing => unreachable,
                     .grow => .{ .dirty = .{ .run = self.ownerOf(self.firstFile()), .target = self.firstFile(), .grows = true } },
-                    .raw => .{ .raw = target },
+                    .raw => self.towardsRaw(target),
                 } else switch (r.uintLessThan(u8, 58)) {
                     0, 1 => .{ .write = .{ .run = run_a, .hidden = false, .net = false } },
                     2 => .{ .write = .{ .run = run_a, .hidden = false, .net = true } },
@@ -1944,7 +1955,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     12, 48, 49 => .emit_fact,
                     13, 50 => .emit_net,
                     14, 51 => .reconcile,
-                    15, 16, 52 => if (self.opts.often == .grow and r.uintLessThan(u8, 6) != 0) continue else .decide,
+                    15, 16, 52 => if (self.opts.often != .nothing and r.uintLessThan(u8, 6) != 0) continue else .decide,
                     17, 53 => .cp_moment,
                     18, 54, 55 => .cp_line,
                     19 => .{ .restore_begin = r.uintLessThan(u8, @max(self.cp_len, 1)) },
@@ -1986,7 +1997,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
 /// The options of a seed: one seed in four has no fault; one has every fault but a ring that
 /// rarely fills, so what reports say is seldom hidden by a gap; the others a ring of one to three.
 /// One in three has commits so far apart that a write's window holds two, and more syncs; one in five
-/// has directories the disk source forgets; and in two of seven the guest does one thing more often.
+/// has directories the disk source forgets; of the others, in three of seven the guest does one thing
+/// more often.
 pub fn optionsOf(seed: u64) Options {
     var o: Options = switch (seed % 4) {
         0 => .{ .ring = max_ring, .no_fault = true },
@@ -1998,15 +2010,15 @@ pub fn optionsOf(seed: u64) Options {
         o.max_syncs = 8;
     }
     o.links_said = seed % 3 != 0;
-    if (seed % 7 == 3) o.often = .grow;
-    if (seed % 7 == 5 and !o.no_fault) o.often = .raw;
     // What is decided after a directory was forgotten knows less than what was decided before it, so the
     // law that it is the same is looser there: one history in five has it.
     if (seed % 5 == 1 and !o.no_fault) {
         o.max_forgets = 2;
         // Inodes past those that have a bit of their own.
-        if (seed % 10 == 1) o.dirs = .{ (1 << 22) + 2, (1 << 22) + 3 };
-    }
+        if (seed % 20 == 1) o.dirs = .{ (1 << 22) + 2, (1 << 22) + 3 };
+    } else if (seed % 7 == 3) {
+        o.often = .grow;
+    } else if (seed % 7 >= 5 and !o.no_fault) o.often = .raw;
     return o;
 }
 
