@@ -380,6 +380,11 @@ public final class FleetStore {
     /// The syncs `stopRemoteHosts` let go of: cancelled, yet still writing until their `ssh` ends.
     @ObservationIgnored private var abandonedSyncs: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var syncDirty: Set<String> = []
+    /// How long after a sync that found less than it looked for the next one of the server is made, each time
+    /// until a change of the server begins the count again.
+    @ObservationIgnored private let syncAgainAfter: [Duration]
+    /// How many of them were made since the server's last change, and the one that waits.
+    @ObservationIgnored private var syncsAgain: [String: (made: Int, next: Task<Void, Never>)] = [:]
     @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
     /// The installs of each remote host in a row that were cut while its files were sent, or whose end
@@ -542,6 +547,7 @@ public final class FleetStore {
         ravineProgramPath: String? = nil,
         localVersion: String? = nil,
         recheckAfter: Duration = .seconds(60),
+        syncAgainAfter: [Duration] = [.seconds(5), .seconds(10), .seconds(20), .seconds(40)],
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
         awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
     ) {
@@ -622,6 +628,7 @@ public final class FleetStore {
         self.nowNs = nowNs
         self.awakeNs = awakeNs
         self.recheckAfter = recheckAfter
+        self.syncAgainAfter = syncAgainAfter
         seenWriter = SeenWriter(writing: hostChanges)
         // `~/.ssh/config` can be a link to a slow disk, and the CLI link is looked for along `PATH`.
         let sshRead = refreshLocalSshInclude(), cliRead = refreshCliLinkState()
@@ -814,6 +821,7 @@ public final class FleetStore {
         let inflightSyncs = [syncTasks.removeValue(forKey: name), abandonedSyncs.removeValue(forKey: name)]
         for sync in inflightSyncs { sync?.cancel() }
         syncDirty.remove(name)
+        syncsAgain.removeValue(forKey: name)?.next.cancel()
         updateTasks.removeValue(forKey: name)?.cancel()
         attemptedAutoUpdateVersions.removeValue(forKey: name)
         timesReached.removeValue(forKey: name)
@@ -967,6 +975,30 @@ public final class FleetStore {
     /// Runs a coalesced, off-MainActor SSH sync for `hostName` so `remote.conf` and pinned keys
     /// stay up to date as computers start, fork or are dropped.
     public func scheduleSshSync(for hostName: String) {
+        syncsAgain.removeValue(forKey: hostName)?.next.cancel()
+        syncSsh(for: hostName)
+    }
+
+    /// A computer that starts for the first time makes its host key as it boots, after its server said that it
+    /// runs: until then the server has no entry to give of it, and no change tells that it has one. Nor does
+    /// a change come after a sync that did not reach the server.
+    private func syncSshLater(_ hostName: String, after result: HostSshSyncResult) {
+        guard result.ok ? result.pinned < result.computers : result.error == "unreachable",
+              canAct(on: .remote(hostName)),
+              remoteStores[hostName]?.projection?.computers.contains(where: { $0.state == .starting || $0.state == .running }) == true
+        else { return }
+        let made = syncsAgain[hostName]?.made ?? 0
+        guard made < syncAgainAfter.count else { return }
+        let wait = syncAgainAfter[made]
+        syncsAgain[hostName]?.next.cancel()
+        syncsAgain[hostName] = (made + 1, Task { [weak self] in
+            do { try await Task.sleep(for: wait) } catch { return }
+            guard let self, canAct(on: .remote(hostName)) else { return }
+            syncSsh(for: hostName)
+        })
+    }
+
+    private func syncSsh(for hostName: String) {
         guard let syncer = hostSshSyncer, remoteStores[hostName] != nil else { return }
         if syncTasks[hostName] != nil {
             syncDirty.insert(hostName)
@@ -994,6 +1026,8 @@ public final class FleetStore {
             }
             if self.syncDirty.remove(hostName) != nil, self.canAct(on: host) {
                 self.scheduleSshSync(for: hostName)
+            } else {
+                self.syncSshLater(hostName, after: result)
             }
         }
     }
@@ -1819,6 +1853,8 @@ public final class FleetStore {
         }
         syncTasks.removeAll()
         syncDirty.removeAll()
+        for again in syncsAgain.values { again.next.cancel() }
+        syncsAgain.removeAll()
         for (_, task) in updateTasks { task.cancel() }
         updateTasks.removeAll()
         for (_, task) in updateFollowUps { task.cancel() }

@@ -102,7 +102,8 @@ final class FleetHarness {
         localFactory: EngineSessionController.ClientFactory? = nil, hostSshSyncer: FleetStore.HostSshSyncer? = nil,
         hostSshDropper: FleetStore.HostSshDropper? = nil, holding: [String: DispatchSemaphore] = [:],
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) },
-        awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+        awakeNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
+        syncAgainAfter: [Duration] = []
     ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -133,7 +134,7 @@ final class FleetHarness {
             storeFactory: { _, transport in FleetHarness.store(over: transport) },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
             cliLinkReader: FleetHarness.noCliLink, hostSshSyncer: hostSshSyncer, hostSshDropper: hostSshDropper,
-            nowNs: nowNs, awakeNs: awakeNs)
+            syncAgainAfter: syncAgainAfter, nowNs: nowNs, awakeNs: awakeNs)
     }
 
     /// A store of `engine`, as the fleet's tests have it: following and reconnecting quickly.
@@ -1455,6 +1456,46 @@ final class FleetHarness {
             try await waitUntil("synced again") { fleet.sshSyncErrors[devbox] == nil }
             #expect(fleet.sshCommand(ref) == "ssh api.devbox")
         }
+    }
+
+    /// A computer started for the first time has no host key yet as its server says that it runs, and nothing
+    /// tells when it has: its entry is asked for again a few times, and no longer than that.
+    @Test func aComputerWithoutItsHostKeyYetIsSyncedAgain() async throws {
+        let calls = Mutex(0), pinned = Mutex(0)
+        let h = try FleetHarness(
+            hostSshSyncer: { _ in
+                calls.withLock { $0 += 1 }
+                return HostSshSyncResult(ok: true, computers: 1, pinned: pinned.withLock { $0 }, entries: 0)
+            },
+            syncAgainAfter: [.milliseconds(20), .milliseconds(30), .milliseconds(40)])
+        func made() -> Int { calls.withLock { $0 } }
+        func quiet() async throws -> Int {
+            var last = -1
+            while last != made() {
+                last = made()
+                try await Task.sleep(for: .milliseconds(120))
+            }
+            return last
+        }
+        h.fleet.start()
+        try await h.settle(devbox, h.remote(), "devbox live")
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, h.remote())
+        let c = try #require(h.remote().currentState.computers.first?.id)
+        // One that does not run makes no key.
+        let stopped = try await quiet()
+        #expect(try await quiet() == stopped)
+
+        try await h.run(.start(computer: c), on: devbox, h.remote())
+        let running = try await quiet()
+        // Starting and running, one after the other or at once, then the three.
+        #expect((4...6).contains(running - stopped), "\(running - stopped)")
+        // The next change begins again, and ends with the key.
+        pinned.withLock { $0 = 1 }
+        try await h.run(.createCheckpoint(computer: c), on: devbox, h.remote())
+        try await h.run(.pause(computer: c), on: devbox, h.remote())
+        let last = try await quiet()
+        #expect((1...3).contains(last - running), "\(last - running)")
+        await h.cleanUp()
     }
 
     @Test func hostRegistryFileLockSerializesConcurrentWriters() async throws {
