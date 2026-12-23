@@ -37,13 +37,14 @@ public enum ServiceName {
             let digit = ascii >= 0x30 && ascii <= 0x39
             if letter || digit {
                 if out.isEmpty && digit { continue }
-                if pendingDash && !out.isEmpty { out.append("-") }
+                let dash = pendingDash && !out.isEmpty
+                if out.utf8.count + (dash ? 2 : 1) > maxLength { break }
+                if dash { out.append("-") }
                 pendingDash = false
                 out.unicodeScalars.append(scalar)
             } else {
                 pendingDash = true
             }
-            if out.utf8.count >= maxLength { break }
         }
         return out
     }

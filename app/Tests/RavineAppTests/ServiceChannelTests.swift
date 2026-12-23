@@ -35,7 +35,9 @@ import Testing
         #expect(ServiceName.suggested(from: "LM Studio") == "lm-studio")
         #expect(ServiceName.suggested(from: "  9lives ") == "lives")
         #expect(ServiceName.suggested(from: "123") == "")
-        for text in ["Ollama!", "a--b", String(repeating: "x", count: 80), "über", "", "---"] {
+        for text in ["Ollama!", "a--b", String(repeating: "x", count: 80), "über", "", "---",
+            // The mark before the next word is where the length ends.
+            String(repeating: "x", count: 31) + " y", String(repeating: "x", count: 30) + " y"] {
             let s = ServiceName.suggested(from: text)
             #expect(s.isEmpty || ServiceName.isValid(s), "\(text) -> \(s)")
         }
