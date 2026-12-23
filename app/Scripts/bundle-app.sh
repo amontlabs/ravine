@@ -10,7 +10,8 @@
 # timestamp (`--timestamp`). Developer ID builds embed a matching provisioning profile for
 # `com.amontlabs.ravine.engine` inside `Contents/Helpers/RavineEngine.app` so `ravine-engine` can
 # access the macOS Data Protection Keychain (`secret-values-v2`). Set RAVINE_VERSION /
-# RAVINE_BUILD_NUMBER to stamp Info.plist before signing without modifying tracked files.
+# RAVINE_BUILD_NUMBER to stamp Info.plist before signing without modifying tracked files; the
+# version of a release must be the one in engine/build.zig.zon.
 set -euo pipefail
 
 config="${1:-debug}"
@@ -38,6 +39,26 @@ fi
 if [[ -n "${RAVINE_BUILD_NUMBER:-}" && ! "$RAVINE_BUILD_NUMBER" =~ $version_pat ]]; then
   echo "bundle-app.sh: invalid RAVINE_BUILD_NUMBER: $RAVINE_BUILD_NUMBER" >&2
   exit 2
+fi
+
+# A release has one version, and its programs say it: they are built with `.version` of
+# engine/build.zig.zon, and by what they say a Mac finds that a server holds an older release and
+# updates it. Two releases that say the same are one release to it.
+if [[ "$config" == "release" ]]; then
+  programs_version="$(sed -n 's/^[[:space:]]*\.version = "\(.*\)",.*$/\1/p' "$engine/build.zig.zon" | sed -n 1p)"
+  asked_version="${RAVINE_VERSION:-}"
+  if [[ -z "$asked_version" ]]; then
+    asked_version="$(sed -n '/<key>CFBundleShortVersionString<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}' "$app/Resources/Info.plist")"
+  fi
+  if [[ -z "$programs_version" || "$asked_version" != "$programs_version" ]]; then
+    echo "bundle-app.sh: this release is version ${asked_version:-unknown} and its programs would say ${programs_version:-unknown}: raise .version in engine/build.zig.zon, or ask for that version" >&2
+    exit 1
+  fi
+  if released="$(git -C "$app" rev-parse -q --verify "refs/tags/v$asked_version^{commit}" 2>/dev/null)" &&
+    [[ "$released" != "$(git -C "$app" rev-parse HEAD)" ]]; then
+    echo "bundle-app.sh: version $asked_version was released from another commit (tag v$asked_version): raise .version in engine/build.zig.zon" >&2
+    exit 1
+  fi
 fi
 
 resolve_sign_identity "${RAVINE_SIGN_IDENTITY:--}" "bundle-app.sh"

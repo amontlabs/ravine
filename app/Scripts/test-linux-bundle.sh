@@ -165,11 +165,13 @@ printf 'x' >"$fake_vm/Image"
 
 # refused_for MESSAGE FAULT VAR=VALUE... CONFIG: bundle-app.sh must fail, and for the guard that
 # says MESSAGE: it also fails at later steps, which would hide a guard that no longer holds.
+# The version asked for is the programs' own unless the case gives another.
+engine_version="$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' "$here/../../engine/build.zig.zon")"
 refused_for() {
   local message="$1" fault="$2" config
   shift 2
   config="${!#}"
-  if env "${@:1:$#-1}" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
+  if env RAVINE_VERSION="$engine_version" "${@:1:$#-1}" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
     ! grep -q "$message" "$tmp/bundle.log"; then
     echo "test-linux-bundle.sh: bundle-app.sh $config $fault" >&2
     tail -n 5 "$tmp/bundle.log" >&2
@@ -195,7 +197,8 @@ refused_for 'disallowed dynamic dependencies' 'accepted a Linux bundle with disa
 tree="$tmp/tree"
 mkdir -p "$tree/app/Scripts" "$tree/app/Resources" "$tree/app/.vm-out" "$tree/engine" "$tree/extensions" "$tree/vm"
 cp "$here/bundle-app.sh" "$here/stage-linux-server.sh" "$here/signing-common.sh" "$tree/app/Scripts/"
-cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$tree/app/Resources/"
+cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$here/../Resources/Info.plist" "$tree/app/Resources/"
+cp "$here/../../engine/build.zig.zon" "$tree/engine/"
 cp "$here/../../vm/stage.sh" "$tree/vm/"
 cp -R "$here/../../vm/kernel" "$here/../../vm/libkrun" "$here/../../vm/gvproxy" "$tree/vm/"
 printf 'engine one\n' >"$tree/engine/source.zig"
@@ -218,8 +221,9 @@ refused_for 'was not staged from this source tree' 'took a Linux server payload 
 stamped="$tmp/stamped"
 cp -R "$valid" "$stamped"
 "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
-if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" RAVINE_LINUX_BUNDLE_DIR="$stamped" RAVINE_SKIP_ENGINE_LIB=1 \
+if RAVINE_VERSION="$engine_version" RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$stamped" RAVINE_SKIP_ENGINE_LIB=1 \
   "$bundle" release >"$tmp/bundle.log" 2>&1 || grep -q 'was not staged' "$tmp/bundle.log" ||
   ! grep -q 'run Scripts/build-engine-lib.sh' "$tmp/bundle.log"; then
   echo "test-linux-bundle.sh: bundle-app.sh release refused a payload staged from this source" >&2
@@ -233,6 +237,35 @@ refused_for 'was not staged from this source tree' 'took a payload staged before
   RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
   RAVINE_LINUX_BUNDLE_DIR="$stamped" release
 
+# The programs say the version of engine/build.zig.zon, by which a server is found to be older than
+# this Mac: a release of any other version, asked for or in Info.plist, is refused before it is
+# built, and so is one that a tag gives to another commit.
+sed -i.bak 's/^ *\.version = .*/    .version = "3.1.0",/' "$tree/engine/build.zig.zon"
+refused_for 'raise .version' 'took programs of another version than --version' RAVINE_VERSION=3.2.0 release
+refused_for 'raise .version' 'took programs of another version than Info.plist' RAVINE_VERSION= release
+sed -i.bak 's/<string>0\.1\.0</<string>3.1.0</' "$tree/app/Resources/Info.plist"
+rm "$tree/engine/build.zig.zon.bak" "$tree/app/Resources/Info.plist.bak"
+for asked in '' 3.1.0; do
+  refused_for 'missing Linux x86_64 server bundle directory' "refused its programs' own version" \
+    RAVINE_VERSION="$asked" \
+    RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+    RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+    RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+    RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" release
+done
+tree_commit() { git -C "$tree" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m "$1"; }
+tree_commit one
+git -C "$tree" -c tag.gpgsign=false tag v3.1.0
+refused_for 'missing Linux x86_64 server bundle directory' 'refused the commit its version is tagged at' \
+  RAVINE_VERSION=3.1.0 \
+  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+  RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" release
+tree_commit two
+refused_for 'was released from another commit' 'took the version of an earlier release' \
+  RAVINE_VERSION=3.1.0 release
+
 # release-dmg.sh --skip-build packages the bundle as it is: a version or build number asked for
 # that is not the bundle's is refused. Signing and the disk image are faked, so nothing is signed;
 # reading Info.plist takes a Mac.
@@ -244,7 +277,12 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   chmod 0644 "$app_bundle/Contents/Resources/linux_x86_64/"*
   printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string></dict></plist>\n' \
     >"$app_bundle/Contents/Info.plist"
-  printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/codesign"
+  mkdir -p "$app_bundle/Contents/Helpers"
+  programs_of() { printf '#!/bin/sh\necho "ravine %s, protocol 10"\n' "$1" >"$app_bundle/Contents/Helpers/ravine"; }
+  programs_of 0.1.0
+  chmod +x "$app_bundle/Contents/Helpers/ravine"
+  # Asked about a program, it says what the hardened runtime and a timestamp say.
+  printf '#!/bin/sh\n[ "$1" != -dvv ] || printf "flags=0x10000(runtime)\\nTimestamp=now\\n"\n' >"$tmp/signers/codesign"
   printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/security"
   printf '#!/bin/sh\nfor last; do :; done\nprintf dmg >"$last"\n' >"$tmp/signers/hdiutil"
   chmod +x "$tmp/signers/"*
@@ -264,6 +302,16 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
     fi
     rm "$app_bundle/Contents/Resources/$extra"
   done
+  # Its programs must say its version: a server is updated by what they say. 0.1.0-rc.1 begins alike.
+  for programs in 0.0.0 0.1.0-rc.1; do
+    rm -f "$tmp/release.dmg"
+    programs_of "$programs"
+    if release || [[ -e "$tmp/release.dmg" ]] || ! grep -q 'raise .version' "$tmp/release.log"; then
+      echo "test-linux-bundle.sh: release-dmg.sh packaged version 0.1.0 with programs that say $programs" >&2
+      exit 1
+    fi
+  done
+  programs_of 0.1.0
   for asked in '--version 0.2.0' '--build-number 8'; do
     rm -f "$tmp/release.dmg"
     # shellcheck disable=SC2086
