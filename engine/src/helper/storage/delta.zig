@@ -3,8 +3,9 @@
 //!
 //! A checkpoint's moment swaps the open delta between two hook calls. After it, the first change
 //! to each block copies the bytes the block held at the moment into the open delta, data then
-//! index entry. Copies gather in a batch of at most 16 blocks; the guest's write waits until one
-//! `F_FULLFSYNC` of the delta's data and one of its index put the batch on the drive (`HFenceAny`).
+//! index entry. Copies gather in a batch of at most `batch_max` blocks, so that a write of up to
+//! 4 MiB is copied in one; the guest's write waits until one `F_FULLFSYNC` of the delta's data and
+//! one of its index put the batch on the drive (`HFenceAny`).
 //! A write to a block whose copy is in the batch and not yet flushed waits for that batch too
 //! (`BatchWait`), and so does a write the moment found in flight, whose old bytes the moment
 //! copies into the new delta. A checkpoint counts as taken only once an `F_FULLFSYNC` of `disk.raw`
@@ -48,8 +49,12 @@ pub const Planted = struct {
     skip_crc: bool = false,
 };
 
-/// The most blocks one batch copies before its flush.
-pub const batch_max = 16;
+/// The most blocks one batch copies before its flush. The flushes are most of what a copy costs,
+/// and a change waits for the copies of all its blocks in any case: a change of up to 4 MiB is
+/// copied in one batch, and a wider one takes a batch for each 4 MiB.
+pub const batch_max = 1024;
+/// The most blocks read and written at once while a batch is copied.
+const run_max = 16;
 /// The most requests in flight at once.
 pub const inflight_max = 8;
 /// The space a delta sets aside for its copies when it is made.
@@ -135,6 +140,8 @@ pub const Store = struct {
     /// The batch copies go into now, and the last one flushed.
     batch: u64 = 1,
     flushed: u64 = 0,
+    /// The most blocks this store's batches hold: `batch_max`, or fewer in a test that fills them.
+    batch_cap: u32 = batch_max,
     reqs: [inflight_max]?Req = @splat(null),
     /// Moments made and not yet taken, oldest first.
     moments: [moments_max]u64 = undefined,
@@ -373,7 +380,7 @@ pub const Store = struct {
     fn copyUntilFull(self: *Store, first: u64, last: u64) Error!struct { next: u64, needs: u64 } {
         var needs: u64 = 0;
         var b = first;
-        // Each step copies a run of up to a batch, or skips a block already copied.
+        // Each step copies a run of up to `run_max` blocks, or skips a block already copied.
         while (b <= last) {
             const o = if (self.open) |*open| open else return .{ .next = last + 1, .needs = 0 };
             if (o.copied.isSet(@intCast(b))) {
@@ -381,9 +388,10 @@ pub const Store = struct {
                 b += 1;
                 continue;
             }
-            if (o.batch_blocks == batch_max) break;
+            if (o.batch_blocks >= self.batch_cap) break;
+            const room = @min(run_max, self.batch_cap - o.batch_blocks);
             var e = b;
-            while (e < last and e + 1 - b < batch_max - o.batch_blocks and !o.copied.isSet(@intCast(e + 1))) e += 1;
+            while (e < last and e + 1 - b < room and !o.copied.isSet(@intCast(e + 1))) e += 1;
             self.copyRun(b, e) catch |err| {
                 self.failBatch();
                 return err;
@@ -399,10 +407,10 @@ pub const Store = struct {
     fn copyRun(self: *Store, first: u64, last: u64) Error!void {
         const o = if (self.open) |*open| open else return;
         const n: usize = @intCast(last - first + 1);
-        if (n > batch_max - o.batch_blocks) return error.OutOfRange;
+        if (n > run_max or n > batch_max - o.batch_blocks) return error.OutOfRange;
         try self.eraseFailed();
-        var raw: [batch_max * block_size]u8 = undefined;
-        var entries: [batch_max * index.entry_size]u8 = undefined;
+        var raw: [run_max * block_size]u8 = undefined;
+        var entries: [run_max * index.entry_size]u8 = undefined;
         const total_bytes = n * block_size;
         const got = try self.s.pread(self.disk, raw[0..total_bytes], first * block_size);
         @memset(raw[got..total_bytes], 0);
@@ -657,14 +665,14 @@ pub const Store = struct {
 
 const testing = std.testing;
 
-/// A folder with a disk of `blocks` blocks, each filled with its number, on the drive.
+/// A folder with a disk of `blocks` blocks, each filled with its number from 1 to 255, on the drive.
 pub fn testDisk(sim: *io_mod.SimStorageIo, blocks: u64) !void {
     const s = sim.storage();
     const h = try s.create(chain_mod.disk_name, true);
     defer s.close(h);
     var block: [block_size]u8 = undefined;
     for (0..blocks) |b| {
-        @memset(&block, @intCast(b + 1));
+        @memset(&block, @intCast(b % 255 + 1));
         try s.pwrite(h, &block, b * block_size);
     }
     try s.fullsync(h);
@@ -1111,4 +1119,318 @@ test "erasing a failed batch goes on past a page that cannot be written, and nev
     sim.fault2 = null;
     try testing.expectError(error.NoSpace, store.submit(4, .discard, 121 * block_size, 16 * block_size));
     try testing.expectEqual(len, sim.contents(idx).?.len);
+}
+
+test "a write of any size up to a batch waits for one flush of each file" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const blocks = 2 * batch_max + 1;
+    try testDisk(&sim, blocks);
+    var store = try Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    const flushes = &sim.op_calls[@backingInt(io_mod.Op.fullsync)];
+    for ([_]u64{ 1, 16, 17, 256, batch_max, batch_max + 1 }, 1..) |n, id| {
+        try store.moment(id);
+        _ = try store.flushDisk();
+        const before = flushes.*;
+        try testing.expectEqual(State.waiting, try store.submit(id, .discard, block_size, n * block_size));
+        try store.flushBatch();
+        try testing.expectEqual(State.released, try store.state(id));
+        store.forget(id);
+        try testing.expectEqual(@as(u64, if (n > batch_max) 4 else 2), flushes.* - before);
+    }
+}
+
+/// The store under a random history: changes of 1 to 12 blocks, two in flight at most, over batches
+/// of 1 to 16 blocks, moments, flushes, pages written out on their own, failures, the helper
+/// started again and power cuts.
+const Model = struct {
+    const blocks = 24;
+    const Ckpt = struct { id: u64, image: []u8 };
+
+    a: std.mem.Allocator,
+    r: std.Random,
+    sim: *io_mod.SimStorageIo,
+    store: Store,
+    cap: u32,
+    pending: ?Ckpt = null,
+    taken: std.ArrayList(Ckpt) = .empty,
+    kept: std.ArrayList(u64) = .empty,
+    next: u64 = 1,
+
+    /// The helper starts again on what the folder holds.
+    fn start(m: *Model) !void {
+        m.sim.restart();
+        m.pending = null;
+        m.store = try Store.init(m.a, m.sim.storage(), .{}, .{ .kept = m.kept.items });
+        m.store.batch_cap = m.cap;
+    }
+
+    fn submit(m: *Model) !void {
+        if (m.store.inFlight() == 2) return;
+        const n = 1 + m.r.uintLessThan(u64, 12);
+        m.next += 1;
+        _ = try m.store.submit(m.next, m.r.enumValue(Kind), m.r.uintAtMost(u64, blocks - n) * block_size, n * block_size);
+    }
+
+    fn land(m: *Model) !void {
+        for (m.store.reqs) |maybe| {
+            const req = maybe orelse continue;
+            switch (req.state) {
+                .waiting => {},
+                .failed => m.store.forget(req.id),
+                .released => {
+                    const bytes = try m.a.alloc(u8, @intCast(req.len));
+                    @memset(bytes, switch (req.kind) {
+                        .write => m.r.int(u8),
+                        .write_zeroes, .discard => 0,
+                    });
+                    try m.store.land(req.id, bytes);
+                },
+            }
+        }
+    }
+
+    fn moment(m: *Model) !void {
+        if (m.pending != null) return;
+        const image = try m.a.dupe(u8, m.sim.contents(chain_mod.disk_name) orelse return error.TestUnexpectedResult);
+        m.next += 1;
+        try m.store.moment(m.next);
+        m.pending = .{ .id = m.next, .image = image };
+    }
+
+    fn flushDisk(m: *Model) !void {
+        const ids = m.store.flushDisk() catch |err| {
+            m.pending = null;
+            return err;
+        };
+        const p = m.pending orelse return;
+        try testing.expectEqualSlices(u64, &.{p.id}, ids);
+        try m.taken.append(m.a, p);
+        try m.kept.append(m.a, p.id);
+        m.pending = null;
+    }
+
+    fn step(m: *Model) !void {
+        switch (m.r.uintLessThan(u8, 10)) {
+            0, 1, 2 => try m.submit(),
+            3 => try m.store.flushBatch(),
+            4 => try m.land(),
+            5 => try m.moment(),
+            6 => try m.flushDisk(),
+            7 => {
+                const names = m.sim.entries.items;
+                m.sim.writeback(names[m.r.uintLessThan(usize, names.len)].name.slice());
+            },
+            8 => m.store.unpause(),
+            else => {
+                // The machine stops with the helper when a flush of the disk failed, or a failed
+                // batch's entries are still there: what reads see may then never reach the drive.
+                const left = if (m.store.open) |o| o.idx_end > o.idx_off else false;
+                if (m.store.disk_unsure or left or m.r.boolean()) m.sim.crashAs(m.r.enumValue(io_mod.Crash));
+                try m.start();
+            },
+        }
+    }
+
+    /// Every checkpoint taken reads as the disk did at its moment.
+    fn check(m: *Model) !void {
+        m.sim.quiet = true;
+        defer m.sim.quiet = false;
+        for (m.taken.items) |c| {
+            const got = try chain_mod.readImage(m.a, m.sim.storage(), c.id, blocks, false);
+            defer m.a.free(got);
+            try testing.expectEqualSlices(u8, c.image, got);
+        }
+    }
+
+    fn run(gpa: std.mem.Allocator, seed: u64) !void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var sim = io_mod.SimStorageIo.init(a, seed);
+        const disk = try a.alloc(u8, blocks * block_size);
+        for (0..blocks) |b| @memset(disk[b * block_size ..][0..block_size], if (r.boolean()) 0 else @intCast(b + 1));
+        try sim.writeDurable(chain_mod.disk_name, disk);
+        var m: Model = .{ .a = a, .r = r, .sim = &sim, .store = undefined, .cap = ([_]u32{ 1, 3, 4, 16 })[r.uintLessThan(usize, 4)] };
+        try m.start();
+        for (0..80) |_| {
+            if (sim.fault == null and r.uintLessThan(u8, 8) == 0) sim.fault = .{
+                .at = sim.calls + 1 + r.uintLessThan(u64, 12),
+                .effect = r.enumValue(io_mod.Effect),
+                .crash = r.enumValue(io_mod.Crash),
+            };
+            if (sim.fault) |f| switch (f.effect) {
+                // The write of zeros after a flush that failed fails too, in one history of two.
+                .fail_dropping => if (sim.fault2 == null and seed % 2 == 0) {
+                    sim.fault2 = .{ .at = f.at + 2, .effect = .no_space };
+                },
+                .no_space, .short_write, .crash => {},
+            };
+            m.step() catch |err| switch (err) {
+                error.Crashed, error.NoSpace, error.Paused, error.DiskUnsure => {},
+                else => return err,
+            };
+            // Also a power cut that struck in a cleanup, which tells its caller nothing.
+            if (sim.crashed) try m.start();
+            if (sim.fault) |f| {
+                if (sim.calls >= f.at) sim.fault = null;
+            }
+            if (sim.fault2) |f| {
+                if (sim.calls >= f.at) sim.fault2 = null;
+            }
+            try m.check();
+        }
+        sim.crashAs(r.enumValue(io_mod.Crash));
+        sim.restart();
+        try m.check();
+    }
+};
+
+test "every checkpoint reads as taken, through changes wider than a batch, failures, restarts and power cuts" {
+    for (0..300) |seed| Model.run(testing.allocator, seed) catch |err| {
+        std.debug.print("seed {d}\n", .{seed});
+        return err;
+    };
+}
+
+/// A change of 1000 to 1300 blocks, at any 512-byte offset, over blocks of zeros and of bytes, some
+/// copied before. A failure or a power cut strikes it at a random call, and it is made again.
+const Wide = struct {
+    const blocks = 1400;
+
+    /// Histories in which the change failed, was cut short, and left more entries than one page of
+    /// zeros covers.
+    const Met = struct { failed: u64 = 0, cut: u64 = 0, erased: u64 = 0 };
+
+    a: std.mem.Allocator,
+    r: std.Random,
+    sim: *io_mod.SimStorageIo,
+    /// The disk at checkpoint 1's moment.
+    image: []const u8,
+    store: Store,
+    next: u64 = 1,
+
+    fn onDrive(w: *Wide, name: []const u8) []const u8 {
+        for (w.sim.durable.items) |e| {
+            if (std.mem.eql(u8, e.name.slice(), name)) return w.sim.files.items[e.file].dur.items;
+        }
+        return &.{};
+    }
+
+    /// On the drive itself, the first entry that reads whole for each block of `first..=last` holds
+    /// the block's bytes at the moment, and each has one.
+    fn expectKept(w: *Wide, first: u64, last: u64) !void {
+        var nb: [io_mod.name_max]u8 = undefined;
+        const idx = w.onDrive(chain_mod.idx_name(&nb, 1));
+        const data = w.onDrive(chain_mod.data_name(&nb, 1));
+        var found = try std.DynamicBitSetUnmanaged.initEmpty(w.a, blocks);
+        for (0..idx.len / index.entry_size) |i| {
+            const e = index.Entry.decode(idx[i * index.entry_size ..][0..index.entry_size], false) orelse continue;
+            if (e.block < first or e.block > last or found.isSet(@intCast(e.block)) or !e.offsetFits(data.len)) continue;
+            const bytes: []const u8 = if (e.off == index.zero) &index.zero_block else data[@intCast(e.off)..][0..block_size];
+            if (e.data_crc != crc.of(bytes)) continue;
+            try testing.expectEqualSlices(u8, w.image[@intCast(e.block * block_size)..][0..block_size], bytes);
+            found.set(@intCast(e.block));
+        }
+        try testing.expectEqual(@as(usize, @intCast(last - first + 1)), found.count());
+    }
+
+    /// Makes one change as the hook does, and looks at the drive before it lands.
+    fn change(w: *Wide, kind: Kind, offset: u64, len: u64) !void {
+        w.next += 1;
+        errdefer w.store.forget(w.next);
+        switch (try w.store.submit(w.next, kind, offset, len)) {
+            .waiting => try w.store.flushBatch(),
+            .released, .failed => {},
+        }
+        try testing.expectEqual(State.released, try w.store.state(w.next));
+        try w.expectKept(offset / block_size, (offset + len - 1) / block_size);
+        const bytes = try w.a.alloc(u8, @intCast(len));
+        switch (kind) {
+            .write => w.r.bytes(bytes),
+            .write_zeroes, .discard => @memset(bytes, 0),
+        }
+        try w.store.land(w.next, bytes);
+    }
+
+    /// Where the next entry goes.
+    fn idxEnd(w: *Wide) !usize {
+        const o = w.store.open orelse return error.TestUnexpectedResult;
+        return @intCast(o.idx_off);
+    }
+
+    fn start(w: *Wide) !void {
+        w.sim.restart();
+        w.store = try Store.init(w.a, w.sim.storage(), .{}, .{ .kept = &.{1} });
+    }
+
+    fn run(gpa: std.mem.Allocator, seed: u64, met: *Met) !void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var sim = io_mod.SimStorageIo.init(a, seed);
+        const disk = try a.alloc(u8, blocks * block_size);
+        for (0..blocks) |b| @memset(disk[b * block_size ..][0..block_size], if (r.uintLessThan(u8, 3) == 0) 0 else r.int(u8));
+        try sim.writeDurable(chain_mod.disk_name, disk);
+        var w: Wide = .{ .a = a, .r = r, .sim = &sim, .image = disk, .store = undefined };
+        w.store = try Store.init(a, sim.storage(), .{}, .{});
+        try w.store.moment(1);
+        _ = try w.store.flushDisk();
+        for (0..r.uintLessThan(usize, 5)) |_| {
+            const n = 1 + r.uintLessThan(u64, 60);
+            try w.change(r.enumValue(Kind), r.uintAtMost(u64, blocks - n) * block_size, n * block_size);
+        }
+
+        const kind = r.enumValue(Kind);
+        const len = (1000 * block_size) + 512 * r.uintAtMost(u64, 300 * block_size / 512);
+        const offset = 512 * r.uintAtMost(u64, (blocks * block_size - len) / 512);
+        const from = try w.idxEnd();
+        sim.fault = .{
+            // A change of this size makes about 250 calls, the flushes last.
+            .at = sim.calls + 1 + if (r.boolean()) r.uintLessThan(u64, 270) else 180 + r.uintLessThan(u64, 90),
+            .effect = r.enumValue(io_mod.Effect),
+            .crash = r.enumValue(io_mod.Crash),
+        };
+        w.change(kind, offset, len) catch |err| switch (err) {
+            error.Crashed => {
+                met.cut += 1;
+                try w.start();
+                try w.change(kind, offset, len);
+            },
+            error.NoSpace => {
+                met.failed += 1;
+                var nb: [io_mod.name_max]u8 = undefined;
+                const idx = sim.contents(chain_mod.idx_name(&nb, 1)) orelse return error.TestUnexpectedResult;
+                const at = try w.idxEnd();
+                try testing.expect(std.mem.allEqual(u8, idx[at..], 0));
+                if (at == from and idx.len - at > index.zero_block.len) met.erased += 1;
+                sim.fault = null;
+                w.store.unpause();
+                if (r.boolean()) try w.start();
+                try w.change(kind, offset, len);
+            },
+            else => return err,
+        };
+        sim.fault = null;
+        _ = try w.store.flushDisk();
+        sim.crashAs(r.enumValue(io_mod.Crash));
+        sim.restart();
+        const got = try chain_mod.readImage(a, sim.storage(), 1, blocks, false);
+        try testing.expectEqualSlices(u8, disk, got);
+    }
+};
+
+test "a change of 1000 to 1300 blocks is let through only when the drive holds its old bytes" {
+    var met: Wide.Met = .{};
+    for (0..60) |seed| Wide.run(testing.allocator, seed, &met) catch |err| {
+        std.debug.print("seed {d}\n", .{seed});
+        return err;
+    };
+    // Each way to stop was met, and entries past the first page of zeros were erased.
+    try testing.expect(met.failed > 3 and met.cut > 3 and met.erased > 3);
 }

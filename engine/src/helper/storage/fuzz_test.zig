@@ -6,8 +6,8 @@
 //!
 //! The hook's rule that a guest change lands only after the copies it needs are on the drive must
 //! hold on every path, so it has a model-based test: random writes, write-zeroes and discards of
-//! up to 16 blocks, repeated blocks, moments and batch flushes, checked against a reference model
-//! after every step (`DiscardSafe`, `BatchWait`, `HFenceAny`).
+//! up to 16 blocks over batches of 16, repeated blocks, moments and batch flushes, checked against
+//! a reference model after every step (`DiscardSafe`, `BatchWait`, `HFenceAny`).
 //!
 //! An input is two slices: the bytes under test, and eight bytes that pick the variant.
 
@@ -247,7 +247,8 @@ test "fuzz the observer" {
 
 // --- The hook, against a model.
 
-fn runDeltaModelSeed(alloc: std.mem.Allocator, seed: usize) !void {
+/// Returns the flushes a change made because its blocks filled the batch.
+fn runDeltaModelSeed(alloc: std.mem.Allocator, seed: usize) !u64 {
     const blocks = 40;
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
@@ -256,6 +257,9 @@ fn runDeltaModelSeed(alloc: std.mem.Allocator, seed: usize) !void {
     try delta.testDisk(&sim, blocks);
     var store = try delta.Store.init(alloc, sim.storage(), .{}, .{});
     defer store.deinit();
+    // Two changes in flight fill a batch of 16 and never one of `batch_max`.
+    store.batch_cap = 16;
+    var forced: u64 = 0;
     // The model: the disk the guest sees, and each taken checkpoint's image.
     var model: [blocks * bs]u8 = undefined;
     @memcpy(&model, sim.contents(chain.disk_name) orelse return error.TestUnexpectedResult);
@@ -289,7 +293,9 @@ fn runDeltaModelSeed(alloc: std.mem.Allocator, seed: usize) !void {
                     .write => r.bytes(bytes),
                     .write_zeroes, .discard => @memset(bytes, 0),
                 }
+                const flushed = store.flushed;
                 _ = try store.submit(next_req, kind, first * bs, len_blocks * bs);
+                forced += @intFromBool(store.flushed != flushed);
                 try inflight.append(alloc, .{ .id = next_req, .off = first * bs, .len = len_blocks * bs, .bytes = bytes });
                 next_req += 1;
             },
@@ -334,6 +340,7 @@ fn runDeltaModelSeed(alloc: std.mem.Allocator, seed: usize) !void {
             try testing.expectEqualSlices(u8, t.img, &got);
         }
     }
+    return forced;
 }
 
 test "every change lands only after its copies, across batches, discards and moments" {
@@ -346,12 +353,13 @@ test "every change lands only after its copies, across batches, discards and mom
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
         err: ?anyerror = null,
+        forced: u64 = 0,
         fn run(self: *@This(), next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
             const alloc = self.dbg.allocator();
             while (!fail_flag.load(.acquire)) {
                 const seed = next.fetchAdd(1, .monotonic);
                 if (seed >= seeds_end) return;
-                runDeltaModelSeed(alloc, seed) catch |err| {
+                self.forced += runDeltaModelSeed(alloc, seed) catch |err| {
                     self.err = err;
                     fail_flag.store(true, .release);
                     return;
@@ -372,8 +380,13 @@ test "every change lands only after its copies, across batches, discards and mom
     for (states[0..n_workers]) |*s| {
         if (s.dbg.deinit() == .leak) leaked = true;
     }
+    var forced: u64 = 0;
     for (states[0..n_workers]) |*s| {
         if (s.err) |err| return err;
+        forced += s.forced;
     }
     if (leaked) return error.MemoryLeak;
+    // Full batches were met, one a history or so: with none, nothing here checks a change copied
+    // over more than one batch.
+    try testing.expect(forced > seeds_end / 2);
 }

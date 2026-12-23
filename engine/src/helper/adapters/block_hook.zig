@@ -230,7 +230,7 @@ pub const Hook = struct {
     /// and the change goes through.
     fn copyInSteps(self: *Hook, offset: u64, len: u64) delta.Error!void {
         const blocks = try self.store.blocksOf(offset, len);
-        if (blocks.last - blocks.first < delta.batch_max) return;
+        if (blocks.last - blocks.first < self.store.batch_cap) return;
         var open = self.store.openId();
         var next = blocks.first;
         while (next <= blocks.last) {

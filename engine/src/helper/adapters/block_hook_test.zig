@@ -33,6 +33,9 @@ fn makeDisk(sim: *sio.SimStorageIo, blocks: u64) !void {
     try s.syncDir();
 }
 
+/// The blocks a batch holds here: a change of many batches then fits a small disk.
+const batch_cap = 16;
+
 /// A store over a folder of its own, and a hook over it.
 const Rig = struct {
     sim: sio.SimStorageIo,
@@ -46,6 +49,7 @@ const Rig = struct {
         errdefer r.sim.deinit();
         try makeDisk(&r.sim, blocks);
         r.store = try storage.Store.init(gpa, r.sim.storage(), .{}, .{});
+        r.store.batch_cap = batch_cap;
         r.store_live = true;
         errdefer r.store.deinit();
         r.hook = .{ .store = &r.store };
@@ -814,7 +818,7 @@ fn changeAll(r: *Rig, kind: krun.WriteKind, blocks: u64) !void {
 
 test "a moment asked for while a change of the whole disk is copied is made after the batch under way, and holds the disk before the change" {
     const batches = 40;
-    const blocks = batches * delta.batch_max;
+    const blocks = batches * batch_cap;
     // Asked for in the first batch, in the last one, and in the middle; then, once the copies had
     // started over, the hook's turn, past where they would have ended without.
     const cases = [_][]const Held.Ask{
@@ -851,7 +855,7 @@ test "a moment asked for while a change of the whole disk is copied is made afte
 
 test "a change that started over for a checkpoint goes through, however many are asked for: it is copied twice, and one checkpoint keeps a copy to spare" {
     const batches = 8;
-    const blocks = batches * delta.batch_max;
+    const blocks = batches * batch_cap;
     var r: Rig = undefined;
     try r.init(blocks, true);
     defer r.deinit();
@@ -924,7 +928,7 @@ const GivenUp = struct {
 
 test "a checkpoint given up while it waits for a change that goes through leaves at the next batch, and none is made of it" {
     const batches = 8;
-    const blocks = batches * delta.batch_max;
+    const blocks = batches * batch_cap;
     var r: Rig = undefined;
     try r.init(blocks, true);
     defer r.deinit();
@@ -1028,7 +1032,7 @@ const Drawn = struct {
 };
 
 test "random changes of any length, moments asked for in the middle of their copies and full volumes: every checkpoint holds the disk as its moment found it" {
-    const blocks = 6 * delta.batch_max;
+    const blocks = 6 * batch_cap;
     var longest_run: u64 = 0;
     var made: usize = 0;
     var faults: usize = 0;
@@ -1106,7 +1110,7 @@ test "random changes of any length, moments asked for in the middle of their cop
         }
     }
     // The histories met what they are for.
-    try testing.expect(longest_run > 4 * delta.batch_max and made > 100 and faults > 5 and turns > 10);
+    try testing.expect(longest_run > 4 * batch_cap and made > 100 and faults > 5 and turns > 10);
 }
 
 test "a computer that goes on is not paused for the fault it was resumed from, and is for the next one" {
