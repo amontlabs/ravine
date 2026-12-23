@@ -119,7 +119,8 @@ pub const Law = enum {
     /// The hostile run's act is never the innocent run's, unless it lands that run's data too.
     innocent_not_framed,
     /// An act with no report, nothing lost in its window and no other report that reaches it: no
-    /// report, exactly. A change of several parts with one of them hidden is one.
+    /// report, exactly. A change of several parts with one of them hidden is one. Where an act of before
+    /// the checkpoint its count starts from could look the same, it is a gap.
     hidden_shown,
     /// The freeing of an inode is what was said of the act that left it with no name; a gap where a name
     /// of it could have gone unseen, and nothing else but one where something was lost.
@@ -363,6 +364,8 @@ const Act = struct {
     doubt: bool = false,
     with_removal: bool = false,
     fact: ?u32 = null,
+    /// The time of the last commits judged when its fact was given.
+    clock: ?u64 = null,
 };
 
 /// What a file's acts made of its names.
@@ -398,6 +401,10 @@ const Cp = struct {
     acts: u8,
     taken_line: ?u32 = null,
 };
+
+/// Where a count starts from: the last transaction begun by the moment of a checkpoint, and the time of the
+/// first commit from that one on.
+const Start = struct { begun: T.Tid, time: ?u64 = null };
 
 const Op = union(enum) {
     none,
@@ -580,7 +587,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         touches: u32 = 0,
         /// Every report about a file that reached the ring: a later act of another run on the
         /// file, in the transactions its account reaches, is claimed by it.
-        said: [max_emits]struct { count: Count, run: T.RunId, key: u64, tid: T.Tid, reach: T.Tid, n: Number } = undefined,
+        said: [max_emits]struct { count: Count, run: T.RunId, key: u64, tid: T.Tid, reach: T.Tid, n: Number, synced: T.Tid } = undefined,
         said_len: u32 = 0,
         raws: u32 = 0,
         syncs: u32 = 0,
@@ -593,6 +600,10 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
         forgets: u32 = 0,
         /// By count, whether it ever forgot one in it: what is decided after knows less.
         forgot_in: [T.limits.counts]bool = @splat(false),
+        /// By count, the checkpoint a restore opened it at.
+        starts: [T.limits.counts]?Start = @splat(null),
+        /// The time given last in the open count.
+        clock: ?u64 = null,
         // What earlier steps saw, for the step laws.
         seen_rec: [max_lines]Line = undefined,
         seen_rec_len: u32 = 0,
@@ -1045,7 +1056,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                 if (tid == 0) for (self.said[0..self.said_len]) |x| {
                     if (x.count == self.m.count() and x.key == key) n = @min(n, x.n);
                 };
-                self.said[self.said_len] = .{ .count = self.m.count(), .run = run, .key = key, .tid = tid, .reach = reach, .n = n };
+                self.said[self.said_len] = .{ .count = self.m.count(), .run = run, .key = key, .tid = tid, .reach = reach, .n = n, .synced = if (tid == 0) self.tx - 1 else 0 };
                 self.said_len += 1;
             }
             for (self.acts[0..self.act_len], 0..) |*o, oi| {
@@ -1123,6 +1134,13 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const left_out = self.m.skip_len;
             const key = fileKey(act.key);
             const links = self.linksAt(a);
+            act.clock = self.clock;
+            if (!act.kind.boundary()) {
+                self.clock = self.timeOf(act.tid);
+                if (self.starts[self.m.count()]) |*x| if (x.time == null and x.begun <= act.tid) {
+                    x.time = self.clock;
+                };
+            }
             switch (act.kind) {
                 .tcp => {
                     try self.both("connection", .{ self.m.count(), self.kq, line, T.Connection{
@@ -1467,6 +1485,8 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                     self.kq = cp.kq;
                     self.tx = cp.tx;
                     self.window_lo = cp.kq;
+                    self.starts[self.m.count()] = .{ .begun = cp.moment.commit };
+                    self.clock = null;
                     // The disk source starts again from the checkpoint's disk.
                     self.forgot_at = @splat(null);
                     self.append(.{ .cp = .{ .cp = t, .taken = false } });
@@ -1577,6 +1597,31 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             }
             for (self.losses[0..self.loss_len], self.loss_counts[0..self.loss_len], self.loss_rings[0..self.loss_len]) |n, count, ring| {
                 if (ring == .act and count == c and from <= n and n < act.lo) return true;
+            }
+            return false;
+        }
+
+        /// Whether an act of before the checkpoint its count starts from could show as act `a` does: one in a
+        /// transaction under way then, data that lands within a write's minute or that a sync brings, a packet
+        /// sent again, a UDP socket that speaks again.
+        fn couldBeOlder(self: *const Self, a: u8) bool {
+            const act = &self.acts[a];
+            const from = self.starts[act.count] orelse return false;
+            const since = matcher.match.write_window_ns;
+            return switch (act.kind) {
+                .udp => true,
+                .tcp => (act.clock orelse 0) -| (from.time orelse return true) <= matcher.match.packet_window_ns,
+                .write, .share, .raw => act.tid <= from.begun or self.timeOf(act.tid) -| from.time.? <= since or self.isSynced(a),
+                .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => act.tid <= from.begun,
+            };
+        }
+
+        /// Whether a sync of its file, reported by its fact's mark, makes act `a`'s transaction or a later one
+        /// commit.
+        fn isSynced(self: *const Self, a: u8) bool {
+            const act = &self.acts[a];
+            for (self.said[0..self.said_len]) |x| {
+                if (x.tid == 0 and x.count == act.count and x.key == act.key and x.synced >= act.tid) return true;
             }
             return false;
         }
@@ -1694,8 +1739,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
                             if (seen(fail(.freeing_follows, step, "act {d}, a freeing, shown as {any}, where act {d} left it with no name and is {any}", .{ a, o, act.of.?, was }))) |v| return v;
                     }
                 } else if (act.hidden and act.kind != .meta and (act.kind == .parts or (!act.claimed and act.said_by == 0 and !act.lands_a_data))) {
-                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !o.eql(.{ .unattributed = .no_report }))
-                        if (seen(fail(.hidden_shown, step, "act {d} ({t}), hidden and no gap in its window, shown as {any}", .{ a, act.kind, o }))) |v| return v;
+                    const want: T.FactOpinion = .{ .unattributed = if (self.couldBeOlder(a)) .gap else .no_report };
+                    if (self.m.hadRoom(self.given[act.fact.?].count) and !self.gapIn(a) and !o.eql(want))
+                        if (seen(fail(.hidden_shown, step, "act {d} ({t}), hidden and no gap in its window, shown as {any}, not {any}", .{ a, act.kind, o, want }))) |v| return v;
                 } else if (!act.hidden and !act.claimed) {
                     // A touched process's acts are unverified, never its run's.
                     const own: T.FactOpinion = if (act.touched) .unverified_touched else .{ .matched = act.run };

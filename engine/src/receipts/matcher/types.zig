@@ -389,7 +389,8 @@ pub const Moment = struct {
 
 /// Why a fact is not attributed to a run.
 pub const Reason = enum {
-    /// A kernel gap in the fact's window could have held its report.
+    /// A kernel gap in the fact's window could have held its report, or the report was made before the
+    /// checkpoint the fact's count starts from.
     gap,
     /// No report accounts for it, and the kernel count had no gap in its window: the sign of a
     /// hidden act.
@@ -442,7 +443,8 @@ pub const Silence = enum {
     not_read_from_outside,
     /// Its transaction did not commit before the computer stopped.
     not_committed,
-    /// A kernel gap may have cut the reports of its transaction.
+    /// A kernel gap may have cut the reports of its transaction, or some were made before the checkpoint
+    /// its count starts from.
     kernel_gap,
     /// Created and removed, or never named, within one transaction.
     cancelled_out,

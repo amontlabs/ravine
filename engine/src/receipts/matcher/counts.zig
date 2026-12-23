@@ -29,6 +29,9 @@ pub const Parent = struct {
     /// the two commit in the count that starts from it.
     commit: Tid,
     held: Tid,
+    /// The time of the first commits of the count from `commit` on: no act from before the moment is of a
+    /// later one. Null until they come.
+    time: ?u64 = null,
 };
 /// A checkpoint taken before any commit was seen says no transaction it knows of.
 const unknown = std.math.maxInt(Tid);
@@ -114,6 +117,15 @@ pub fn CountsSized(comptime size: types.Size) type {
             // next under way.
             if (i.parent) |*p| if (p.commit == unknown) {
                 p.commit = tid +| 1;
+            };
+        }
+
+        /// The commits of count `c` up to `through` have the time `time`, if they had none.
+        pub fn timed(self: *Self, c: Count, through: Tid, time: u64) Error!void {
+            const i = try self.info(c);
+            const last = @min(through, i.commit);
+            if (i.parent) |*p| if (p.time == null and p.commit <= last) {
+                p.time = time;
             };
         }
 

@@ -476,6 +476,138 @@ test "after a restore, what a program does in a transaction under way at the che
     }
 }
 
+const gap_said: FactOpinion = .{ .unattributed = .gap };
+const hidden_said: FactOpinion = .{ .unattributed = .no_report };
+
+fn unowned(block: u64) FileFact {
+    var f: FileFact = .{ .op = .unowned };
+    f.ranges[0] = .{ .start = block, .len = 1 };
+    f.range_count = 1;
+    return f;
+}
+
+test "after a restore, what was reported just before its checkpoint is a gap when it lands, never a hidden act" {
+    // The opinions taken as they are written or not; the checkpoint the last or not.
+    for ([_]bool{ false, true }) |taken| for ([_]bool{ false, true }) |older| {
+        errdefer std.debug.print("taken {any}, a later checkpoint {any}\n", .{ taken, older });
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        const made: FileKey = .{ .dev = root_dev, .ino = 2900, .gen = 1 };
+        const cut: FileKey = .{ .dev = root_dev, .ino = 2901, .gen = 1 };
+        const linked: FileKey = .{ .dev = root_dev, .ino = 2902, .gen = 1 };
+        const a = try entry(500, "a");
+        const web = ip4(1, 1, 1, 1);
+        const tcp: types.Connection = .{ .proto = .tcp, .flow = .{ .dst = web, .dport = 443 }, .isn = 77, .boundary_n = 1 };
+        const udp: types.Connection = .{ .proto = .udp, .flow = .{ .sport = 4000, .dst = web, .dport = 53 }, .boundary_n = 2 };
+        // Written, and its data waits in memory; then, in the transactions under way, a file made, one cut
+        // and written, one made that is linked after the restore. A block written raw, and two packets.
+        try w.rep(100, write(notes, 20));
+        try w.expect(try w.commitAt(20, 100 * second, &.{inodeChange(notes, .{ .mtime = true }, 9000)}), .{ .matched = run_a });
+        try w.rep(100, .{ .name = .{ .op = .create, .file = made, .tid = 21, .entry = a } });
+        try w.rep(100, write(made, 21));
+        try w.rep(100, .{ .setattr = .{ .file = cut, .tid = 22, .size = 0 } });
+        try w.rep(100, write(cut, 22));
+        try w.rep(100, .{ .name = .{ .op = .create, .file = linked, .tid = 22, .entry = a } });
+        try w.rep(200, raw(8000));
+        try w.rep(100, .{ .tcp_syn = .{ .flow = tcp.flow, .isn = 77 } });
+        try w.rep(100, .{ .udp_send = .{ .flow = udp.flow } });
+        const moment = try checkpointNow(&w, 20, 22);
+        if (older) {
+            _ = try w.commitAt(21, 105 * second, &.{});
+            if (taken) try w.take(&tally);
+            _ = try checkpointNow(&w, 21, 23);
+        }
+        if (taken) try w.take(&tally);
+        try restoreTo(&w, moment, if (older) 21 else 20);
+
+        // A writes the file it made once more, and links the other: the makings stay without a report.
+        try w.rep(100, write(made, 21));
+        try w.rep(100, .{ .name = .{ .op = .link, .file = linked, .tid = 22, .entry = try entry(500, "b") } });
+        const link = w.m.nextReport() - 1;
+        const making = try w.commitAt(21, 1 * second, &.{.{ .op = .create, .file = made, .mode = 0o644, .entry = a, .links = 1 }});
+        try w.expect(making, gap_said);
+        if (taken) try w.take(&tally);
+        const under_way = try w.commitAt(22, 6 * second, &.{
+            inodeChange(cut, .{ .size = true, .mtime = true }, 0),
+            .{ .op = .create, .file = linked, .mode = 0o644, .entry = a, .links = 2 },
+            .{ .op = .link, .file = linked, .mode = 0o644, .entry = try entry(500, "b"), .links = 2 },
+        });
+        try w.expect(under_way, gap_said);
+        try w.expect(under_way + 1, gap_said);
+        try w.expect(under_way + 2, .{ .matched = run_a });
+        try testing.expectEqual(ReportOpinion{ .none = .kernel_gap }, w.m.ofReport(link).?);
+        if (taken) try w.take(&tally);
+        // The data, with the inode's change beside it; the block; the packets, sent again.
+        const landed = try w.commitAt(24, 20 * second, &.{
+            inodeChange(notes, .{}, 9000), blocksFact(notes, 9000, 6200, 3), wfact(cut, 7000), wfact(.{ .dev = root_dev, .ino = 2903, .gen = 1 }, 8000), unowned(8001),
+        });
+        for (0..5) |k| try w.expect(landed + k, gap_said);
+        try w.expect(try w.conn(tcp), gap_said);
+        try w.expect(try w.conn(udp), gap_said);
+        if (taken) try w.take(&tally);
+
+        // What a transaction begun since shows was done since, and so was a mode set beside data that lands.
+        const other: FileKey = .{ .dev = root_dev, .ino = 2904, .gen = 1 };
+        const since = try w.commitAt(25, 30 * second, &.{
+            .{ .op = .create, .file = other, .mode = 0o644, .entry = try entry(500, "h") },
+            inodeChange(notes, .{ .mode = true }, 9000),
+            inodeChange(cut, .{ .size = true }, 0),
+            wfact(cut, 7000),
+        });
+        for (0..3) |k| try w.expect(since + k, hidden_said);
+        try w.expect(since + 3, gap_said);
+        if (taken) try w.take(&tally);
+        // Past the minute of the last transaction under way, all that lands was written since.
+        const late = try w.commitAt(40, 67 * second, &.{ wfact(other, 7100), wfact(notes, 6200), unowned(8001) });
+        for (0..3) |k| try w.expect(late + k, hidden_said);
+        // A packet goes out again for a little longer; a UDP socket can speak again for good.
+        var again = tcp;
+        again.isn = 78;
+        again.boundary_n = 3;
+        try w.expect(try w.conn(again), gap_said);
+        _ = try w.commitAt(41, 80 * second, &.{});
+        try w.expect(try w.conn(again), hidden_said);
+        try w.expect(try w.conn(udp), gap_said);
+    };
+}
+
+test "after a restore, a sync brings data written before its checkpoint past its minute, once" {
+    for ([_]bool{ false, true }) |taken| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        try w.rep(100, write(notes, 20));
+        _ = try w.commitAt(20, 100 * second, &.{inodeChange(notes, .{ .mtime = true }, 9000)});
+        try restoreTo(&w, try checkpointNow(&w, 20, 22), 20);
+        _ = try w.commitAt(22, 1 * second, &.{});
+        _ = try w.commitAt(40, 100 * second, &.{});
+        if (taken) try w.take(&tally);
+        try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 41, .head = w.n } });
+        try w.expect(try w.commitAt(41, 105 * second, &.{wfact(notes, 5000)}), gap_said);
+        if (taken) try w.take(&tally);
+        try w.rep(200, .{ .sync = .{ .file = notes, .next_tid = 43, .head = w.n } });
+        try w.expect(try w.commitAt(43, 110 * second, &.{wfact(notes, 5000)}), hidden_said);
+    }
+}
+
+test "after a restore, a report in a transaction under way at its checkpoint is no lie for what was made before" {
+    var w = try W.init();
+    defer w.deinit();
+    const key: FileKey = .{ .dev = root_dev, .ino = 2905, .gen = 1 };
+    const b = try entry(600, "b");
+    try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 19, .entry = try entry(500, "a") } });
+    _ = try w.commit(19, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = try entry(500, "a") }});
+    // B links the file just before the checkpoint; A links it just after the restore, in the same transaction.
+    try w.rep(200, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = b } });
+    try restoreTo(&w, try checkpointNow(&w, 20, 22), 19);
+    try w.rep(100, .{ .name = .{ .op = .link, .file = key, .tid = 21, .entry = try entry(500, "c") } });
+    const said = w.m.nextReport() - 1;
+    const f = try w.commit(21, &.{ .{ .op = .link, .file = key, .mode = 0o644, .entry = b }, .{ .op = .link, .file = key, .mode = 0o644, .entry = try entry(500, "c") } });
+    for (0..2) |k| try w.expect(f + k, gap_said);
+    try testing.expectEqual(ReportOpinion{ .none = .kernel_gap }, w.m.ofReport(said).?);
+}
+
 test "one count across a restore frames the innocent run (planted)" {
     var w = try World(.one_count_across_restore).init();
     defer w.deinit();
