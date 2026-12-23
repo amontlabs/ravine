@@ -103,6 +103,8 @@ export function acquireOpticsSync(
 /**
  * Claims the shared WebGL2 chamber, lazily loading the shader chunk on first use. On subsequent route
  * switches the already-compiled chamber attaches immediately without recreating the WebGL context.
+ *
+ * `wanted` is asked when the chamber arrives: a page left meanwhile must not take the one canvas from the page shown.
  */
 export async function acquireOptics(
   host: HTMLElement,
@@ -110,6 +112,7 @@ export async function acquireOptics(
   className: string,
   view: OpticsView,
   onLost: () => void,
+  wanted: () => boolean,
 ): Promise<OpticsLease | null> {
   if (shared) return mountShared(shared, host, before, className, true, onLost);
   const gen = generation;
@@ -139,7 +142,7 @@ export async function acquireOptics(
     inflight = p;
   }
   const created = await inflight;
-  if (gen !== generation) return null;
+  if (gen !== generation || !wanted()) return null;
   const entry = shared as SharedOptics | null;
   if (!created || !entry || entry.optics !== created) return null;
   return mountShared(entry, host, before, className, false, onLost);
