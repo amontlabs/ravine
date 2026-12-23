@@ -589,6 +589,56 @@ describe('persistent shell router (nav.ts)', () => {
     expect(asked).toEqual([`assign ${window.location.origin}/workshop#built at /`]);
   });
 
+  it('drops a page whose view transition had not drawn it yet when Forward, Back or a link asks for another', async () => {
+    window.history.replaceState(null, '', '/');
+    const dom = mountShell('home');
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const home = makeController('home', dom.main).controller;
+    const workshop = makeController('workshop').controller;
+    // A browser asks for the new page a frame or more later, also when the transition was skipped meanwhile.
+    const asked: Array<() => void> = [];
+    Object.defineProperty(document, 'startViewTransition', {
+      configurable: true,
+      value: (update: () => void) => {
+        asked.push(update);
+        return { finished: new Promise(() => {}), skipTransition: () => {} };
+      },
+    });
+    const draw = () => { for (const update of asked.splice(0)) update(); };
+    const step = async (by: -1 | 1) => {
+      const arrived = new Promise((done) => { window.addEventListener('popstate', done, { once: true }); });
+      window.history.go(by);
+      await arrived;
+      await new Promise((done) => setTimeout(done, 0));
+    };
+    try {
+      activeNav = installNavigation({
+        initial: home,
+        loaders: { home: async () => home, workshop: async () => workshop },
+        prewarmOnIdle: false,
+      });
+      const shown = () => [window.location.pathname, document.querySelector('main')?.dataset.page, activeNav!.current()];
+      await activeNav.navigate('/workshop');
+      draw();
+      expect(shown()).toEqual(['/workshop', 'workshop', 'workshop']);
+
+      // Back, and Forward before Home was drawn.
+      await step(-1);
+      await step(1);
+      draw();
+      expect(shown()).toEqual(['/workshop', 'workshop', 'workshop']);
+
+      // The brand link, then the Workshop's before Home was drawn.
+      await activeNav.navigate('/');
+      await activeNav.navigate('/workshop');
+      draw();
+      expect(shown()).toEqual(['/workshop', 'workshop', 'workshop']);
+      expect(document.documentElement.classList.contains('is-navigating')).toBe(false);
+    } finally {
+      Reflect.deleteProperty(document, 'startViewTransition');
+    }
+  });
+
   it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
     const dom = mountShell('home');
     const home = makeController('home', dom.main);
