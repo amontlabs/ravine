@@ -1364,12 +1364,18 @@ test "files imported: a chosen folder is said to be ignored only when Git itself
     try expectSaid(try tmp.path("top/inner/chosen"), home, false);
 }
 
-/// The folder `chosen` is sent, and said to be one Git ignores as `said` has it.
-fn expectSaid(chosen: []const u8, home: []const u8, said: bool) !void {
+/// The plan of the folder `chosen` says that Git ignores it as `said` has it.
+fn expectSaidOf(chosen: []const u8, home: []const u8, said: bool) !void {
     const opts: walk.Options = .{ .home = home };
     var root = try walk.Root.open(testing.allocator, chosen, &opts);
     defer root.close();
     try testing.expectEqual(said, (try walk.plan(testing.allocator, &root, &opts)).ignored);
+}
+
+/// The folder `chosen` is sent, and said to be one Git ignores as `said` has it.
+fn expectSaid(chosen: []const u8, home: []const u8, said: bool) !void {
+    const opts: walk.Options = .{ .home = home };
+    try expectSaidOf(chosen, home, said);
     var walked = try walkTo(chosen, &opts);
     defer walked.deinit();
     try testing.expect(walked.holds("ID-1."));
@@ -1703,6 +1709,42 @@ test "files imported: a pattern's case counts as the repository's config says, w
         const by_disk = disk_folds and std.mem.eql(u8, case.patterns, "KEY.txt\n");
         if (case.setting != null) try testing.expectEqual(!case.ignored and !by_disk, walked.holds("ID-1."));
     }
+}
+
+test "files imported: what a Git before 2.52 ignores by stars after a name's start stays, and what a later one does" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const home = try tmp.mkdir("home");
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    for ([_][]const u8{ "keys", "keys/prod", "chosen-1", "chosen-1/in", "logs", "logs/a", "logs/a/b" }) |dir| _ = try tmp.mkdir(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{dir}));
+    for ([_][2][]const u8{
+        .{ "keys/prod/key.pem", "ID-1." },
+        .{ "keyskey.pem", "ID-2." },
+        .{ "keys/readme", "ID-3." },
+        // Taken back in by the older Gits alone.
+        .{ "logs/a/kept", "ID-4." },
+        .{ "chosen-1/in/f", "ID-5." },
+    }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{file[0]}), file[1]);
+    // In each of the places Git reads patterns from.
+    for ([_][]const u8{ "repo/.gitignore", "repo/.git/info/exclude", "home/rules" }, 0..) |rel, i| {
+        errdefer std.debug.print("in {s}\n", .{rel});
+        _ = try tmp.writeFile("home/.gitconfig", if (i == 2) "[core]\n\texcludesFile = ~/rules\n" else "");
+        _ = try tmp.writeFile(rel, "/keys**/key.pem\nkept\n!logs**/kept\n/chosen**/in\n");
+        try expectNoneIgnoredSent(&tmp, "repo", home);
+        var walked = try walkTo(repo, &.{ .home = home });
+        defer walked.deinit();
+        for ([_][]const u8{ "ID-1.", "ID-2.", "ID-3.", "ID-4.", "ID-5." }, [_]bool{ false, false, true, false, false }) |id, sent| {
+            errdefer std.debug.print("{s}\n", .{id});
+            try testing.expectEqual(sent, walked.holds(id));
+        }
+        _ = try tmp.writeFile(rel, "");
+    }
+    // Said to be ignored only when every Git ignores it.
+    _ = try tmp.writeFile("repo/.gitignore", "/logs**/b\n");
+    try expectSaidOf(try tmp.path("repo/logs/a/b"), home, false);
+    _ = try tmp.writeFile("repo/.gitignore", "/chosen**/in\n");
+    try expectSaidOf(try tmp.path("repo/chosen-1/in"), home, true);
 }
 
 test "files imported: no config that came with a folder makes a pattern's case count for more than the disk does" {
@@ -2208,6 +2250,7 @@ const hand_made = [_]struct { patterns: []const u8, names: []const []const u8 }{
     .{ .patterns = "*.txt\n!KEY.txt\n", .names = &.{ "key.txt", "a.txt" } },
     .{ .patterns = "KEY.txt\nBuild/\n", .names = &.{ "key.txt", "build/x" } },
     .{ .patterns = "/**\n!/a/\n!/a/k*\n/a/key\n", .names = &.{ "a/key", "a/kept", "b/kept" } },
+    .{ .patterns = "x**/key\na/x**\n!a/x**/kept\n", .names = &.{ "x/key", "x/a/key", "xkey", "a/kept", "a/x1/kept", "a/x1/b/kept" } },
     .{ .patterns = "a\\\n\\!x\n\\#y\nz\\ \nw  \n", .names = &.{ "a", "!x", "#y", "z ", "w" } },
 };
 

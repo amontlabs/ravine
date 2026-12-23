@@ -976,12 +976,15 @@ const Settings = struct {
     const Patterns = struct {
         bytes: []u8,
         list: std.ArrayList(ignore.Pattern) = .empty,
+        /// Whether one of them is read otherwise by some Gits (`ignore.Git`).
+        cuts: bool = false,
 
         /// Those of `bytes`, which it owns from here on.
         fn of(gpa: std.mem.Allocator, bytes: []u8) ignore.ParseError!Patterns {
             var p: Patterns = .{ .bytes = bytes };
             errdefer p.deinit(gpa);
             try ignore.parse(gpa, &p.list, .top, bytes);
+            p.cuts = ignore.cutsIn(p.list.items) > 0;
             return p;
         }
 
@@ -2171,13 +2174,16 @@ const Walker = struct {
 
     /// Whether Git ignores the folder `full` is at by what it goes by at `scope`, where `ignored`
     /// asks all that it may go by. Both spellings of the name have to be ignored: which one Git reads
-    /// is a setting of its own.
+    /// is a setting of its own. So has it to be for the Gits before 2.52 and since.
     fn gitIgnores(w: *Walker, scope: *const Scope) Error!bool {
         const by = scope.settings.git;
         const excludes = if (by.excludes) |i| scope.settings.excludes.items[i..][0..1] else &.{};
         for ([_]compose.Spelling{ .written, .composed }) |spelling| {
             for ([_]bool{ by.exact, by.folded }, [_]bool{ false, true }) |asked, fold| {
-                if (asked and !try w.ignoredAs(scope, excludes, spelling, true, fold)) return false;
+                if (!asked) continue;
+                for ([_]ignore.Git{ .since_2_52, .before_2_52 }) |git| {
+                    if (!try w.ignoredAs(scope, excludes, spelling, true, fold, git)) return false;
+                }
             }
         }
         return true;
@@ -2185,19 +2191,32 @@ const Walker = struct {
 
     fn ignoredSpelled(w: *Walker, scope: *const Scope, spelling: compose.Spelling, is_dir: bool) Error!bool {
         const excludes = scope.settings.excludes.items;
-        if (scope.settings.exact and try w.ignoredAs(scope, excludes, spelling, is_dir, false)) return true;
-        return scope.settings.folded and try w.ignoredAs(scope, excludes, spelling, is_dir, true);
+        // Which Git the repository is for is not known: what one of them ignores stays behind.
+        const gits: []const ignore.Git = if (w.gitsDiffer(scope)) &.{ .since_2_52, .before_2_52 } else &.{.since_2_52};
+        for ([_]bool{ scope.settings.exact, scope.settings.folded }, [_]bool{ false, true }) |asked, fold| {
+            if (!asked) continue;
+            for (gits) |git| if (try w.ignoredAs(scope, excludes, spelling, is_dir, fold, git)) return true;
+        }
+        return false;
     }
 
-    fn ignoredAs(w: *Walker, scope: *const Scope, excludes: []const Settings.Patterns, spelling: compose.Spelling, is_dir: bool, fold: bool) Error!bool {
+    /// Whether some Gits read a pattern in force otherwise than others.
+    fn gitsDiffer(w: *const Walker, scope: *const Scope) bool {
+        if (w.set.cuts > 0) return true;
+        if (scope.settings.info) |*info| if (info.cuts) return true;
+        for (scope.settings.excludes.items) |*e| if (e.cuts) return true;
+        return false;
+    }
+
+    fn ignoredAs(w: *Walker, scope: *const Scope, excludes: []const Settings.Patterns, spelling: compose.Spelling, is_dir: bool, fold: bool, git: ignore.Git) Error!bool {
         const stopping = w.opts.stopping;
-        if (try w.set.decide(scope.first, w.full.below(.{}), spelling, is_dir, fold, stopping)) |says| return says;
+        if (try w.set.decide(scope.first, w.full.below(.{}), spelling, is_dir, fold, git, stopping)) |says| return says;
         const rel = w.full.below(scope.top);
         if (scope.settings.info) |*info| {
-            if (try ignore.decideIn(info.list.items, rel, spelling, is_dir, fold, stopping)) |says| return says;
+            if (try ignore.decideIn(info.list.items, rel, spelling, is_dir, fold, git, stopping)) |says| return says;
         }
         for (excludes) |*e| {
-            if (try ignore.decideIn(e.list.items, rel, spelling, is_dir, fold, stopping) orelse false) return true;
+            if (try ignore.decideIn(e.list.items, rel, spelling, is_dir, fold, git, stopping) orelse false) return true;
         }
         return false;
     }
