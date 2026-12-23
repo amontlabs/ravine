@@ -8,7 +8,7 @@
 //! same way. So the search also runs over a view of the text where each escape is replaced by the
 //! byte it stands for:
 //!
-//! - `%XX` in either case, and `%25XX` (a URL encoded twice);
+//! - `%XX` in either case;
 //! - JSON's `\/`, `\\`, `\"`, `\'`, `\b`, `\f`, `\t`, `\uXXXX`, and `\xXX`;
 //! - HTML's `&amp;`, `&quot;`, `&apos;`, `&lt;`, `&gt;`, `&#NN;` and `&#xHH;`;
 //! - with `lines`: line breaks, as they are or as `\n` and `\r`, and the `data:` that starts an
@@ -17,7 +17,8 @@
 //! A program often reads twice: JSON in a URL's query (an OAuth `state`), a JSON document held in
 //! a string of another, a percent-encoded URL in JSON or HTML. So a second view is searched too,
 //! with `nest`: an escape whose byte starts another escape (`%`, `\`, `&`) is read again with the
-//! bytes of the first view after it. It is a second view and not the only one: a value with
+//! bytes of the first view after it, and `%25XX`, a URL encoded twice, in one go. It is a second
+//! view and not the only one: a value with
 //! `\n` or `%2F` in it, written once, reads back whole in the first view only. HTML references
 //! are read as the HTML standard reads them: any number of digits, `;` optional after a number,
 //! and the standard's names for ASCII punctuation (`&sol;`, `&plus;`, `&equals;` and others).

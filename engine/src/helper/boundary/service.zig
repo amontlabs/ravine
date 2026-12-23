@@ -22,7 +22,8 @@
 //! What goes on is written down first: a call's fact (`service-call`) and its header edits are in
 //! the record before any byte of it reaches the service, and before the yes that let a held call
 //! go is spent; a call whose fact cannot be written is refused, its yes kept. The boundary dials
-//! `127.0.0.1:<port>` itself, once per guest connection, and checks the call's grant and rules
+//! `127.0.0.1:<port>` itself, one connection for each of the guest's, opened again for a call that
+//! finds it closed, and checks the call's grant and rules
 //! once more just before it dials and just before it forwards. Calls on one connection are
 //! served one after another: the next is read only once the reply to the one before ended, and
 //! a reply is read as strictly as a call; one whose framing breaks cuts both sides. A program
@@ -153,9 +154,7 @@ const Channel = struct {
     cancel: net.Fd,
     port: u16,
     entry: policy.Entry = .{},
-    /// Whether the service was dialed, and reached, once on this connection: one upstream per
-    /// connection.
-    dialed: bool = false,
+    /// Whether the service was reached once on this connection.
     reached: bool = false,
     calls: u64 = 0,
     /// Bytes read from the program and not used yet.
@@ -391,7 +390,7 @@ const Channel = struct {
 
         var read_fields: ReadFields = undefined;
         const json: ?[]const u8 = if (!whole or request.fields.content_encoding != null) null else if (self.chunked) self.content.items else self.wire.items;
-        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = read_fields.of(self.registry(), self.port, json), .overridden = overridden };
+        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = read_fields.of(self.registry(), self.port, if (request.fields.content_type) |t| t.of(head) else null, json), .overridden = overridden };
 
         const got = self.registry().serviceVerdict(self.port, call, &text);
         var f: Fact = factOf(call, &text, got.version, got.rule);
@@ -453,7 +452,7 @@ const Channel = struct {
             return self.cutCall(method, path);
         }
 
-        // The service, reached once per connection at the literal `127.0.0.1:<port>`.
+        // The service, reached at the literal `127.0.0.1:<port>`.
         if (!self.reachService()) {
             // A yes that let nothing through is kept for the next exact copy (`YesNeverLost`).
             self.keepYes(yes, &held);
@@ -504,10 +503,16 @@ const Channel = struct {
         self.registry().callOff(&self.entry);
         // Nothing tells where the next call starts when the rest of the body was not read.
         if (!passed.whole) return false;
-        // What the program sent past this call is the start of its next.
+        self.startNext();
+        return passed.keep and !request.fields.connection_close;
+    }
+
+    /// What the program sent past this call is the start of its next. One read brought it, with the
+    /// call's head or with the last of its body, so `cbuf` has room for it.
+    fn startNext(self: *Channel) void {
+        std.debug.assert(self.left.items.len <= self.cbuf.len);
         @memcpy(self.cbuf[0..self.left.items.len], self.left.items);
         self.clen = self.left.items.len;
-        return passed.keep and !request.fields.connection_close;
     }
 
     /// Records each edit made to the call's head. Returns whether they are all in the record.
@@ -611,8 +616,9 @@ const Channel = struct {
                 switch (why) {
                     // Nobody listens, or a newer policy cut the connection.
                     .closed => {
+                        if (self.entry.isCut()) return self.cutCall(call.method orelse "", call.path orelse "");
                         self.told(f);
-                        return if (self.entry.isCut()) error.Cut else error.Closed;
+                        return error.Closed;
                     },
                     .rule => {
                         var text: policy.RuleText = undefined;
@@ -629,19 +635,33 @@ const Channel = struct {
         }
     }
 
-    /// Whether the service's side is open: reached now on a first call, or still open and quiet.
-    /// A connection the service closed is not opened again: one upstream per guest connection.
+    /// Whether the service's side is open: still open and quiet since the call before, or reached
+    /// now. Many servers close a connection that says nothing for a few seconds, which a program
+    /// of this channel does not see: the service is then reached again, since nothing of this call
+    /// was sent. What it said as it left answers no call, and goes nowhere.
     fn reachService(self: *Channel) bool {
-        if (self.upstream.fd >= 0) return self.ulen == 0 and !relay.peerGone(self.upstream.fd, true);
-        if (self.dialed) return false;
-        self.dialed = true;
-        const fd = net.connectLoopback(self.port, self.shared.timeouts.connect_ms, self.cancel) catch return false;
+        if (self.upstream.fd >= 0) {
+            if (self.ulen == 0) switch (receive(&self.upstream, self.ubuf)) {
+                .again => return true,
+                .bytes, .end, .broken => {},
+            };
+            self.ulen = 0;
+            self.endUpstream();
+        }
+        const again = self.reached;
+        const fd = fd: {
+            // A revoke, or a deny of the call, ends the dial at once.
+            var wake = policy.Wake.start(self.registry(), &self.entry, upstream_slot) orelse return false;
+            defer wake.end();
+            break :fd net.connectLoopbackOr(self.port, self.shared.timeouts.connect_ms, self.cancel, wake.fd()) catch return false;
+        };
         self.upstream = .{ .fd = fd, .cancel = self.cancel };
         if (!self.registry().attach(&self.entry, upstream_slot, fd)) {
             self.endUpstream();
             return false;
         }
         self.reached = true;
+        if (again) self.shared.record.write("\"kind\":\"service-reconnected\",\"id\":{d},\"call\":{d},\"port\":{d}", .{ self.id, self.calls, self.port });
         return true;
     }
 
@@ -853,7 +873,7 @@ const Channel = struct {
             const until = if (looks) @min(deadline, net.deadlineIn(look_ms)) else deadline;
             const ready = self.waitBoth(.{ .read = reads_body, .write = reply.out.len > 0 }, .{ .read = reply.out.len == 0 and !ended, .write = writes_body }, until) catch |err| switch (err) {
                 error.TimedOut => {
-                    if (!looks or net.monotonicMs() >= deadline) return error.TimedOut;
+                    if (!looks or net.monotonicMs() >= deadline) return self.tooLate(&reply, all_sent or stopped);
                     if (relay.peerGone(self.client.fd, true)) {
                         try self.takeLast(&last);
                         last_waits = last.items.len > 0;
@@ -936,16 +956,27 @@ const Channel = struct {
         }
     }
 
+    /// Ends a call past its limit, `sent` when the service has all it takes of it. The program is
+    /// told when nothing of a reply came: past that, only the cut tells it.
+    fn tooLate(self: *Channel, reply: *const Reply, sent: bool) OneError {
+        if (reply.status != null or reply.out.len > 0 or !sent) return self.cut("nothing-moved-in-time");
+        var words: [160]u8 = undefined;
+        const seconds = @divTrunc(self.shared.timeouts.response_header_ms, 1000);
+        self.answer("504 Gateway Timeout", std.fmt.bufPrint(&words, "Ravine forwarded this call, and the service on this Mac did not begin to reply within {d} seconds.", .{seconds}) catch "the service did not reply in time");
+        return self.cut("no-reply-in-time");
+    }
+
     /// Takes the last of the call's body, once its program ended its side: what came with the head
     /// and was not looked at yet, then what is left in the socket. Ends the call when that is not
-    /// the whole of it: it never can be.
+    /// the whole of it: it never can be. No read is made past the body's end: a socket may hold
+    /// more than the next call is read with (`startNext`).
     fn takeLast(self: *Channel, last: *std.ArrayList(u8)) OneError!void {
         const unfed = self.unfed;
         self.unfed = &.{};
         last.appendSlice(self.gpa(), try self.bodyOf(unfed)) catch return error.Closed;
         // Not `bbuf`, whose bytes are still on their way to the service.
         var buf: [16 * 1024]u8 = undefined;
-        while (true) switch (receive(&self.client, &buf)) {
+        while (!self.body.done()) switch (receive(&self.client, &buf)) {
             .bytes => |n| last.appendSlice(self.gpa(), try self.bodyOf(buf[0..n])) catch return error.Closed,
             .again, .end, .broken => break,
         };
@@ -1098,15 +1129,15 @@ const ReadFields = struct {
     values: fields.Bufs,
     facts: [rules.rules_max]rules.FieldFact,
 
-    /// Reads the fields the rules in force on `port` name from the body `json`. A null `json`,
-    /// a body not read whole or not as it is, gives none of them.
-    fn of(r: *ReadFields, registry: *policy.Registry, port: u16, json: ?[]const u8) []const rules.FieldFact {
+    /// Reads the fields the rules in force on `port` name from the body `json`, whose head says it
+    /// is `content_type`. A null `json`, a body not read whole or not as it is, gives none of them.
+    fn of(r: *ReadFields, registry: *policy.Registry, port: u16, content_type: ?[]const u8, json: ?[]const u8) []const rules.FieldFact {
         var lens: [rules.rules_max]usize = undefined;
         const n = registry.serviceKeys(port, &r.key_store, &lens);
         var keys: [rules.rules_max][]const u8 = undefined;
         for (keys[0..n], r.key_store[0..n], lens[0..n]) |*k, *stored, len| k.* = stored[0..len];
         const facts = r.facts[0..n];
-        if (json) |body| fields.read(body, keys[0..n], facts, &r.values) else for (keys[0..n], facts) |k, *f| f.* = .{ .key = k, .read = .unclear };
+        if (json) |body| fields.readAs(content_type, body, keys[0..n], facts, &r.values) else for (keys[0..n], facts) |k, *f| f.* = .{ .key = k, .read = .unclear };
         return facts;
     }
 };
@@ -2059,6 +2090,185 @@ test "a call to a granted service nothing listens on is refused and recorded" {
     try testing.expect(std.mem.find(u8, try b.lines(), "\"verdict\":\"refused\",\"why\":\"service-down\",\"rule\":\"all\"") != null);
 }
 
+test "a revoke ends the dial of a call to a service that does not answer, and is acknowledged at once" {
+    // A Mac answers every connection to its own loopback at once, if only with a refusal.
+    if (builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    var silent = try relay.SilentPort.open();
+    defer silent.close();
+    var rules_buf: [256]u8 = undefined;
+    const all = try withPort(&rules_buf, all_rule, silent.address.port);
+    var cfg_buf: [1024]u8 = undefined;
+    var b: Bench = .{ .h = undefined };
+    try b.open(try policyText(&cfg_buf, 1, "limited", silent.address.port, 1, all));
+    defer b.close();
+    const p = try b.connect(silent.address.port);
+    defer net.close(p.fd);
+    try p.write(tags_call);
+    // The call is decided and about to be dialed, or is being.
+    try relay.waitLive(b.h);
+    var after_buf: [1024]u8 = undefined;
+    try b.h.apply(try policyText(&after_buf, 2, "limited", silent.address.port, 0, ""), 3000);
+    try testing.expectEqual(@as(usize, 0), b.h.shared.policies.registry.counts().live);
+}
+
+/// A service that answers each call `200 ok` and closes a connection quiet for 100 ms, as Node's and
+/// Python's servers do after a few seconds; with `says`, it says so first.
+const IdleService = struct {
+    fd: net.Fd = -1,
+    port: u16 = 0,
+    says: []const u8 = "",
+    connects: std.atomic.Value(u32) = .init(0),
+    closed: std.atomic.Value(u32) = .init(0),
+    calls: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(s: *IdleService) !void {
+        s.fd = try net.listenTcp(net.Address.loopback(0));
+        s.port = net.boundPort(s.fd);
+        s.thread = try std.Thread.spawn(.{}, loop, .{s});
+    }
+
+    fn stop(s: *IdleService) void {
+        s.stopping.store(true, .release);
+        if (s.thread) |t| t.join();
+        net.close(s.fd);
+    }
+
+    fn loop(s: *IdleService) void {
+        while (!s.stopping.load(.acquire)) {
+            net.wait(s.fd, true, 20) catch continue;
+            const fd = net.accept(s.fd) orelse continue;
+            _ = s.connects.fetchAdd(1, .acq_rel);
+            var one: net.Stream = .{ .fd = fd };
+            var buf: [4096]u8 = undefined;
+            var have: usize = 0;
+            while (true) {
+                const n = one.read(buf[have..], 100) catch break;
+                if (n == 0) break;
+                have += n;
+                const e = std.mem.find(u8, buf[0..have], "\r\n\r\n") orelse continue;
+                if (have < e + 4 + (FakeService.lengthOf(buf[0 .. e + 4]) orelse 0)) continue;
+                have = 0;
+                _ = s.calls.fetchAdd(1, .acq_rel);
+                one.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 3000) catch break;
+            }
+            one.writeAll(s.says, 3000) catch |err| switch (err) {
+                error.Closed, error.TimedOut => {},
+            };
+            one.end(false);
+            _ = s.closed.fetchAdd(1, .acq_rel);
+        }
+    }
+};
+
+test "a call on a kept connection reaches a service that closed its idle side meanwhile, held or not" {
+    const show = "POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}";
+    for ([_][]const u8{ "", "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }) |says| {
+        for ([_]bool{ false, true }) |held| {
+            errdefer std.debug.print("held {}, says {s}\n", .{ held, says });
+            var service: IdleService = .{ .says = says };
+            try service.start();
+            defer service.stop();
+            var rules_buf: [2048]u8 = undefined;
+            var cfg_buf: [4096]u8 = undefined;
+            var b: Bench = .{ .h = undefined };
+            try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try withPort(&rules_buf, local_rules, service.port)));
+            defer b.close();
+            const p = try b.connect(service.port);
+            defer net.close(p.fd);
+            var buf: [4096]u8 = undefined;
+            try p.write(tags_call);
+            try testing.expect(std.mem.endsWith(u8, try p.message(&buf), "\r\n\r\nok"));
+            // The service leaves between two calls, or while the second waits for your answer.
+            if (held) {
+                try p.write(show);
+                try waitParked(b.h, 1);
+            }
+            try waitFor(&service.closed, 1);
+            if (held) {
+                const key = b.h.shared.holds.seen.items[b.h.shared.holds.seen.items.len - 1].key;
+                _ = try b.h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+            } else try p.write(tags_call);
+            const second = try p.message(&buf);
+            try testing.expect(std.mem.endsWith(u8, second, "\r\n\r\nok"));
+            try testing.expectEqual(@as(u32, 2), service.connects.load(.acquire));
+            try testing.expectEqual(@as(u32, 2), service.calls.load(.acquire));
+            try testing.expect(std.mem.find(u8, try b.lines(), "\"kind\":\"service-reconnected\"") != null);
+        }
+    }
+}
+
+test "a rule on a field is not passed by a form that reads as JSON" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", "{\"id\":\"status\",\"action\":\"allow\",\"host\":\"\",\"service\":PORT,\"method\":\"POST\",\"path_prefix\":\"/run\",\"field\":{\"key\":\"action\",\"op\":\"equals\",\"values\":[\"status\"]}}");
+    defer b.close();
+    const Call = struct {
+        fn of(comptime body: []const u8) []const u8 {
+            return std.fmt.comptimePrint("POST /run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, Call.of("{\"action\":\"status\",\"x\":\"&action=delete&y=\"}"), &buf)));
+    try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
+    // JSON sent as a form without meaning it, as `curl -d` does, goes on.
+    try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, Call.of("{\"action\":\"status\"}"), &buf)));
+}
+
+test "a service that does not begin its reply in time is told to the program and to the record" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    service.stall.store(true, .release);
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    b.h.shared.timeouts.response_header_ms = 200;
+    var buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings("HTTP/1.1 504", statusOf(try b.call(service.port, tags_call, &buf)));
+    try testing.expect(std.mem.find(u8, try b.lines(), "\"kind\":\"reply-cut\",\"id\":1,\"call\":1,") != null);
+    try testing.expect(std.mem.find(u8, try b.lines(), "\"why\":\"no-reply-in-time\"") != null);
+}
+
+test "a call or a reply that stops half way is told to the record" {
+    var service: FakeService = .{ .early = .echoes };
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", all_rule);
+    defer b.close();
+    b.h.shared.timeouts.idle_ms = 200;
+    const p = try b.connect(service.port);
+    defer net.close(p.fd);
+    try p.write("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n01234");
+    var buf: [4096]u8 = undefined;
+    while (try p.readSome(&buf) != 0) {}
+    try testing.expect(std.mem.find(u8, try b.lines(), "\"why\":\"nothing-moved-in-time\"") != null);
+}
+
+test "a held call that a revoke ended is recorded as cut by it, not as closed by its program" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var b: Bench = .{ .h = undefined };
+    try b.openFor(&service, "limited", local_rules);
+    defer b.close();
+    const p = try b.connect(service.port);
+    defer net.close(p.fd);
+    try p.write("POST /api/show HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}");
+    try waitParked(b.h, 1);
+    // The port is taken away, and the rules that hold the call stay.
+    var rules_buf: [2048]u8 = undefined;
+    var cfg_buf: [4096]u8 = undefined;
+    try b.h.apply(try policyText(&cfg_buf, 2, "limited", service.port, 0, try withPort(&rules_buf, local_rules, service.port)), 3000);
+    const lines = try b.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"verdict\":\"cut\",\"why\":\"grant-revoked\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"closed\"") == null);
+}
+
 test "a call whose fact cannot be written is refused and never reaches the service" {
     var service: FakeService = .{};
     try service.start();
@@ -2984,6 +3194,39 @@ test "a call whose body has not begun to come takes no room, so none is refused 
     try testing.expect(b.ch.reserve(0));
     try testing.expect(!b.ch.reserve(1));
     try testing.expectEqual(over, h.shared.service_bodies.load(.acquire));
+}
+
+test "what a program that left sent past its call stays in its socket, for the next call to be read from" {
+    const h = try relay.Harness.create("{\"computer\":\"c1\",\"mode\":\"open\",\"roots\":\"r\"}", null);
+    defer h.destroy();
+    var b = try BodyBench.open(h.shared);
+    defer b.close();
+    // As much as a Unix socket of Linux holds: one of a Mac holds 8 KiB unless it is told.
+    const size: c_int = 212_992;
+    for ([_]net.Fd{ b.program, b.ch.client.fd }) |fd| {
+        for ([_]c_int{ c.SO.SNDBUF, c.SO.RCVBUF }) |which| {
+            if (c.setsockopt(fd, c.SOL.SOCKET, @intCast(which), &size, @sizeOf(c_int)) != 0) return error.NoBuffer;
+        }
+    }
+    b.ch.cbuf = try testing.allocator.alloc(u8, http1.head_max + read_max);
+    const head = "POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n";
+    var request: http1.Request = undefined;
+    try request.parseAnyHost(head);
+    try testing.expect(!try b.ch.readBody(&request, 0, 0));
+    // The last of the body and far more than the start of a next call, then it leaves.
+    const sent = try testing.allocator.alloc(u8, 10 + 140_000);
+    defer testing.allocator.free(sent);
+    @memset(sent, 'x');
+    try (relay.Peer{ .fd = b.program }).write(sent);
+    b.endProgram();
+    var last: std.ArrayList(u8) = .empty;
+    defer last.deinit(testing.allocator);
+    try b.ch.takeLast(&last);
+    try testing.expectEqual(@as(usize, 10), last.items.len);
+    // What came past it is copied to where the next call's head is read.
+    try testing.expect(b.ch.left.items.len <= b.ch.cbuf.len);
+    b.ch.startNext();
+    try testing.expectEqual(b.ch.left.items.len, b.ch.clen);
 }
 
 test "a call whose body came with its head reaches a service slow to take it, though its program left meanwhile" {

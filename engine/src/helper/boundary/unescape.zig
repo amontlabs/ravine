@@ -479,7 +479,7 @@ pub const Unescaper = struct {
             }
             u.line_start = false;
         }
-        const first = escape1(b, u.opts.lines, u.final);
+        const first = escape1(b, u.opts.lines, u.final, u.opts.nest);
         return if (u.opts.nest) readAgain(b, first, u.opts.left, u.final) else first;
     }
 
@@ -508,7 +508,7 @@ pub const Unescaper = struct {
                 short = !final;
                 break;
             }
-            switch (escape1(b[pos..], false, final)) {
+            switch (escape1(b[pos..], false, final, true)) {
                 .more => {
                     short = true;
                     break;
@@ -532,14 +532,14 @@ pub const Unescaper = struct {
                 .drop => break,
             }
             // Enough is gathered once the second escape no longer waits for more.
-            switch (escape1(tmp[0..n], false, false)) {
+            switch (escape1(tmp[0..n], false, false, true)) {
                 .more => {},
                 .raw, .drop, .decoded => break,
             }
         }
         // As many bytes as one escape is read from, and not the end of it.
         if (n == tmp.len) short = true;
-        const inner = escape1(tmp[0..n], false, !short);
+        const inner = escape1(tmp[0..n], false, !short, true);
         switch (inner) {
             .decoded => |e| {
                 if (e.used < 2) return first;
@@ -646,8 +646,10 @@ pub const Unescaper = struct {
         return false;
     }
 
-    /// One escape at the start of `b`, as a single reader reads it.
-    fn escape1(b: []const u8, lines: bool, final: bool) Step {
+    /// One escape at the start of `b`, as a single reader reads it. With `twice`, for the view of a
+    /// second reader, `%25XX` is read in one go. A single reader makes `%XX` of it: a value with a
+    /// `%` and two digits in it is whole there and in no other view.
+    fn escape1(b: []const u8, lines: bool, final: bool, twice: bool) Step {
         switch (b[0]) {
             // Text in UTF-16 or UTF-32 holds ASCII as its byte and zeros: dropped, the view reads
             // it as a reader told its charset does. No text a person writes holds a zero byte.
@@ -656,7 +658,7 @@ pub const Unescaper = struct {
             '%' => {
                 if (b.len < 3) return .more;
                 const v = hexByte(b[1], b[2]) orelse return .raw;
-                if (v == 0x25) {
+                if (twice and v == 0x25) {
                     if (b.len < 5) return .more;
                     if (hexByte(b[3], b[4])) |w| return decoded1(w, 5);
                 }
