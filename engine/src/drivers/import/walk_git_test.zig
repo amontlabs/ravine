@@ -2514,3 +2514,26 @@ test "files imported: a linked worktree below .git keeps what it ignores on the 
         try testing.expect(walked.holds("WT-KEPT"));
     }
 }
+
+test "files imported: with ignored files asked for, no file of patterns refuses the import" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("repo");
+    try makeGitDir(&tmp, "repo/.git");
+    _ = try tmp.mkdir("shared");
+    _ = try tmp.writeFile("shared/ignore", "*.tmp\n");
+    _ = try tmp.writeFile("repo/.git/config", "[core]\n\trepositoryformatversion = 0\n\texcludesFile = ../shared/ignore\n");
+    _ = try tmp.writeFile("repo/a.tmp", "SENT-ANYWAY");
+    _ = try tmp.mkdir("repo/sub");
+    _ = try tmp.writeFile("repo/sub/b.tmp", "SENT-BELOW");
+    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo"), &.{}));
+    {
+        var walked = try walkTo(try tmp.path("repo"), &.{ .include_ignored = true });
+        defer walked.deinit();
+        try testing.expect(walked.holds("SENT-ANYWAY") and walked.holds("SENT-BELOW"));
+        try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
+    }
+    var below = try walkTo(try tmp.path("repo/sub"), &.{ .include_ignored = true });
+    defer below.deinit();
+    try testing.expect(below.holds("SENT-BELOW"));
+}

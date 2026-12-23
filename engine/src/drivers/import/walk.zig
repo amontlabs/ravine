@@ -531,11 +531,14 @@ pub const Root = struct {
             root.place = placeOf(fd, meta, opts.limits.depth);
             if (root.isDotGit()) root.place = .{ .dot_git = true, .gitdir = true };
             root.place.git_named = sameName(name, "git", fold) or sameName(real_name, "git", fold);
-            if (root.place.dot_git and !root.isDotGit() and try inWorktree(gpa, fd, meta, opts)) root.place.dot_git = false;
+            if (root.place.dot_git and !root.isDotGit() and !opts.include_ignored and try inWorktree(gpa, fd, meta, opts)) root.place.dot_git = false;
             // Inside a `.git` folder no pattern applies: none is read from above. The top of a
-            // repository reads its own when it is walked.
-            const plain = !root.place.dot_git and (try topOf(gpa, fd, opts) orelse false);
-            if (!root.place.dot_git and !plain) try root.findRepository(opts);
+            // repository reads its own when it is walked. With what Git ignores asked for no pattern
+            // is asked: one that cannot be read keeps nothing from being sent.
+            if (!root.place.dot_git and !opts.include_ignored) {
+                const plain = try topOf(gpa, fd, opts) orelse false;
+                if (!plain) try root.findRepository(opts);
+            }
         } else {
             root.git_config = sameName(name, ".gitconfig", fold) or isGitConfigFile(real, fold, opts.limits) or isGitConfigFile(trimmed, fold, opts.limits);
         }
@@ -2277,8 +2280,8 @@ const Walker = struct {
             if (isGitDir(fd)) dir_place.gitdir = true;
         }
         // A worktree that stands below a `.git` folder is one like any other.
-        if (dir_place.dot_git and listed.has.dot_git and try topOf(w.gpa, fd, w.opts) != null) dir_place.dot_git = false;
-        if (!dir_place.dot_git) {
+        if (dir_place.dot_git and listed.has.dot_git and !w.opts.include_ignored and try topOf(w.gpa, fd, w.opts) != null) dir_place.dot_git = false;
+        if (!dir_place.dot_git and !w.opts.include_ignored) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
             if (listed.has.dot_git) if (try Repository.open(w.gpa, fd, w.opts)) |repository| {
                 defer repository.close();
