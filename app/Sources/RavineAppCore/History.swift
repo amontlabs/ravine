@@ -216,6 +216,9 @@ public enum HistoryBuilder {
         var states: [UInt64: ComputerState] = [:]
         var ports: [UInt64: Port] = [:]
 
+        /// The lines of asks told held: no other line gets the number of one, on any computer.
+        var heldLines: Set<UInt32> = []
+
         /// A port asked for. `isOpen` is nil when events are missing since.
         struct Port {
             let computer: UInt64
@@ -382,7 +385,7 @@ public enum HistoryBuilder {
                 return make(.boundary, c, on ? "Turned asking on unlisted hosts on for \(name(c))" : "Turned asking on unlisted hosts off for \(name(c))")
             case .askLine(let row) where row.isServiceCall:
                 switch row.status {
-                case .held where row.copies == 1:
+                case .held where heldLines.insert(row.line).inserted:
                     return make(.boundary, row.computer, "Held a call to port \(row.service) on \(host.placed("this Mac")) for \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
@@ -391,10 +394,10 @@ public enum HistoryBuilder {
                     return nil
                 }
             case .askLine(let row):
-                // A line is told once when it is first held and once when it is answered; the
-                // copies a burst adds and the steps between are not.
+                // A line is told once when it is first held, with all the copies that came by then, and
+                // once when it is answered; the copies that come later and the steps between are not.
                 switch row.status {
-                case .held where row.copies == 1:
+                case .held where heldLines.insert(row.line).inserted:
                     return make(.boundary, row.computer, "Held a request to \(row.destination) on \(name(row.computer)) for your answer")
                 case .answered:
                     guard let answer = row.answer else { return nil }
@@ -440,7 +443,7 @@ extension RavineEvent {
         case .portState(_, let state, _):
             state == .open
         case .askLine(let row):
-            (row.status == .held && row.copies == 1) || (row.status == .answered && row.answer != nil)
+            row.status == .held || (row.status == .answered && row.answer != nil)
         case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested,
              .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
              .listenersChanged:

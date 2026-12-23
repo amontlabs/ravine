@@ -168,6 +168,29 @@ import Testing
         #expect(entries.isEmpty)
     }
 
+    static func ask(_ line: Int, _ status: String, answer: String? = nil, copies: Int = 1, service: Int = 0) -> (RavineEventKind, [String: Any]) {
+        (.askLine, [
+            "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": line, "host": service == 0 ? "api.example.com" : "",
+            "port": 0, "method": "POST", "path": "/v1", "rule_version": 0, "status": status, "answer": answer ?? NSNull(),
+            "copies": copies, "revision": 1, "rule": "", "tool": "", "service": service,
+        ])
+    }
+
+    /// Copies of a request that come together are told first with their count: it was held all the same,
+    /// and is told held once.
+    @Test func aBurstOfOneRequestIsToldHeldOnce() {
+        for service in [0, 11434] {
+            let entries = Self.build([
+                Self.added(1, "web", state: "running"), Self.ask(1, "held", copies: 4, service: service),
+                Self.ask(1, "held", copies: 5, service: service), Self.ask(1, "not_answered", copies: 5, service: service),
+                Self.ask(2, "held", service: service), Self.ask(2, "held", copies: 2, service: service),
+            ])
+            #expect(entries.dropFirst().map(\.eventSeq) == [2, 5], "\(service)")
+            #expect(entries.dropFirst().allSatisfy { $0.title.hasPrefix("Held a ") })
+        }
+        #expect(Wire.event(.askLine, Self.ask(1, "held", copies: 4).1).affectsHistory)
+    }
+
     /// A port is said open once it is: one another program holds never was.
     @Test func aPortThatNeverOpenedIsNotSaidOpened() {
         func opening(_ id: Int, _ port: Int, kind: String = "forward") -> (RavineEventKind, [String: Any]) {
