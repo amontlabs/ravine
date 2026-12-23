@@ -52,6 +52,21 @@ import Testing
         #expect(RecorderModel.wanted(8, of: nil, own: 1, in: lines) == RecordLineID(scope: .computer(1), seq: 8))
     }
 
+    /// A line older than those the app holds is not in the list: the jump goes to the oldest there is, and
+    /// only when lines were let go.
+    @Test func aJumpToALineLetGoGoesToTheOldestHeld() {
+        let lines = [Self.line(5, computer: 9), Self.line(500), Self.line(501)]
+        func held(_ seq: UInt64, of computer: UInt64 = 1, isCut: Bool = true, unreadable: [PresentedUnreadableLine] = []) -> UInt64 {
+            RecorderModel.oldestHeld(
+                RecordLineID(scope: .computer(computer), seq: seq), in: lines, unreadable: unreadable, isCut: isCut).seq
+        }
+        #expect(held(412) == 500 && held(501) == 501 && held(900) == 900)
+        #expect(held(2, of: 9) == 5 && held(2, of: 7) == 2, "each computer numbers its own")
+        #expect(held(412, isCut: false) == 412)
+        let bad = PresentedUnreadableLine(UnreadableRecordLine(seq: 499, after: nil, raw: "{", reason: "cut"), scope: .computer(1))
+        #expect(held(499, unreadable: [bad]) == 499, "held, and shown apart")
+    }
+
     // MARK: Steps
 
     /// Return in the filter field goes to the list: its newest line when none is selected.

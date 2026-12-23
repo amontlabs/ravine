@@ -1086,7 +1086,9 @@ struct FlightRecorderView: View {
     private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan) {
         switch request.action {
         case .jump(let seq, let computer):
-            let wanted = RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines)
+            let wanted = RecorderModel.oldestHeld(
+                RecorderModel.wanted(seq, of: computer, own: computerId, in: span.receiptLines),
+                in: span.receiptLines, unreadable: span.unreadable, isCut: span.isCut)
             if let entry = model.entry(for: wanted) {
                 if case .folded(let run) = entry {
                     unfoldedKeys.insert(run.foldKey)
@@ -1554,6 +1556,17 @@ struct RecorderModel: Sendable {
               let other = lines.last(where: { $0.seq == seq })
         else { return mine }
         return RecordLineID(scope: other.computer, seq: seq)
+    }
+
+    /// `wanted`, or the oldest line held of its computer when it is older than that and `lines` are what is
+    /// left of a longer record: the list then stands at its end, beside the notice that says so.
+    static func oldestHeld(
+        _ wanted: RecordLineID, in lines: [RecordLine], unreadable: [PresentedUnreadableLine], isCut: Bool
+    ) -> RecordLineID {
+        guard isCut, let oldest = lines.first(where: { $0.computer == wanted.scope }), wanted.seq < oldest.seq,
+              !unreadable.contains(where: { $0.scope == wanted.scope && $0.line.seq == wanted.seq })
+        else { return wanted }
+        return oldest.lineID
     }
 
     /// The line `step` rows down from `id`, or up from it, past the headers.
