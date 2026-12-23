@@ -620,6 +620,13 @@ pub const Observer = struct {
     sup_base: Block = undefined,
     /// The journal's runs, sorted by filesystem block.
     jruns: []JRun,
+    /// The journal's inode, and the blocks that list its own.
+    jinode: ?ext4.Inode = null,
+    jtree: []u64 = &.{},
+    /// The journal or the filesystem's own tables are not where they were at the start any more, by the
+    /// block noted first: a later start goes by where they are now, and nothing of the log is followed until
+    /// then.
+    elsewhere: ?u64 = null,
     /// Kept journal blocks, by position: an index into `jcache`, or `none` (`maxInt(u32)`).
     jslot: []u32,
     jcache: []Slot,
@@ -829,6 +836,7 @@ pub const Observer = struct {
     fn deinitTables(self: *Observer) void {
         const gpa = self.gpa;
         gpa.free(self.jruns);
+        gpa.free(self.jtree);
         gpa.free(self.jslot);
         gpa.free(self.starts);
         gpa.free(self.links);
@@ -900,6 +908,8 @@ pub const Observer = struct {
         for (1..nruns) |i| {
             if (runs[i - 1].pblk + runs[i - 1].len > runs[i].pblk) return error.Extent;
         }
+        self.jinode = ino;
+        self.jtree = try self.gpa.dupe(u64, tree[0..got.tree]);
         self.jruns = try self.gpa.dupe(JRun, runs[0..nruns]);
         self.jslot = try self.gpa.alloc(u32, sup.maxlen);
         @memset(self.jslot, none);
@@ -1030,6 +1040,10 @@ pub const Observer = struct {
                 continue;
             }
             self.inPlace(b, data, &pending);
+            if (self.goesBy(b) and self.moves(b, data)) {
+                self.say(&pending);
+                self.leave(b);
+            }
         }
         self.say(&pending);
         self.ended.len = 0;
@@ -1054,6 +1068,7 @@ pub const Observer = struct {
         }
         self.owners.forgetListed(range);
         if (within(range, 0)) self.recovers = null;
+        self.lookAtLayout(range);
         for (self.jruns) |r| {
             if (!overlap(range, r.pblk, r.len)) continue;
             switch (self.following) {
@@ -1075,6 +1090,69 @@ pub const Observer = struct {
 
     fn overlap(r: ext4.Range, start: u64, len: u64) bool {
         return r.start < start +| len and start < r.start +| r.len;
+    }
+
+    // --- Where the journal and the filesystem's tables are.
+
+    /// Whether block `b` says where the journal is, or the filesystem's tables: the superblock, a block of
+    /// the group descriptors, or of the journal's inode and of what lists its blocks.
+    fn goesBy(self: *const Observer, b: u64) bool {
+        if (self.jinode == null) return false;
+        if (b == 0 or self.geo.describes(b)) return true;
+        if (self.geo.inodeLoc(self.geo.journal_ino)) |at| {
+            if (at.block == b) return true;
+        } else |_| {}
+        return std.mem.indexOfScalar(u64, self.jtree, b) != null;
+    }
+
+    /// Whether `data`, as block `b`, says that they are elsewhere than at the start. A running kernel does
+    /// not move them, and writes nothing in the blocks that list the journal's.
+    fn moves(self: *const Observer, b: u64, data: *const Block) bool {
+        const was = self.jinode orelse return false;
+        if (b == 0 and !self.geo.laidOutBy(data[1024..2048])) return true;
+        if (self.geo.describes(b) and !self.geo.describedBy(b, data)) return true;
+        const at = self.geo.inodeLoc(self.geo.journal_ino) catch return true;
+        if (at.block == b) {
+            const now = ext4.Inode.parse(data[at.off..][0..self.geo.inode_size]) catch return true;
+            if (now.mode != was.mode or now.size != was.size or now.flags != was.flags or !std.mem.eql(u8, &now.iblock, &was.iblock)) return true;
+        }
+        return std.mem.indexOfScalar(u64, self.jtree, b) != null;
+    }
+
+    /// The first block a transaction gives that moves them, its copies read from `src`, or null. One whose
+    /// copy cannot be read may.
+    fn movedBy(self: *const Observer, tags: []const jbd2.Tag, src: jbd2.Source) ?u64 {
+        for (tags) |tag| {
+            if (!self.goesBy(tag.fs_block)) continue;
+            var data: Block = undefined;
+            jbd2.Txn.dataOf(tag, src.get(src.ctx, tag.pos) orelse return tag.fs_block, &data);
+            if (self.moves(tag.fs_block, &data)) return tag.fs_block;
+        }
+        return null;
+    }
+
+    /// Looks at what the disk says of them in `range`, whose blocks were written and not read.
+    fn lookAtLayout(self: *Observer, range: ext4.Range) void {
+        const at: u64 = if (self.geo.inodeLoc(self.geo.journal_ino)) |l| l.block else |_| 0;
+        for ([_]u64{ 0, at }) |b| self.lookAtBlock(range, b);
+        for (0..@intCast(self.geo.gdt_blocks)) |i| self.lookAtBlock(range, self.geo.first_data + 1 + i);
+        for (self.jtree) |b| self.lookAtBlock(range, b);
+    }
+
+    fn lookAtBlock(self: *Observer, range: ext4.Range, b: u64) void {
+        if (!within(range, b) or !self.goesBy(b)) return;
+        var data: Block = undefined;
+        self.reader.get(b, &data) catch return self.leave(b);
+        if (self.moves(b, &data)) self.leave(b);
+    }
+
+    /// Block `b` moved them: a gap says so once for the run. What the log gives from then on is not what the
+    /// next start writes back, and a block may be another file's.
+    fn leave(self: *Observer, b: u64) void {
+        if (self.elsewhere != null) return;
+        self.elsewhere = b;
+        self.gap(.{ .reason = .journal, .block = b });
+        self.lose();
     }
 
     // --- The log.
@@ -1314,9 +1392,11 @@ pub const Observer = struct {
         self.starts[self.next.pos] = self.next.seq;
         const bare = self.bare;
         const gave = self.apply(sup);
+        const by = self.movedBy(self.txn.tagSlice(), self.source());
         self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
         self.dropKept();
         self.begin(self.head);
+        if (by) |b| return self.leave(b);
         if (!gave) self.bare = bare;
         self.lookAhead();
     }
@@ -1343,6 +1423,7 @@ pub const Observer = struct {
         self.begin(self.head);
         self.dropKept();
         if (!self.lookUp(sup, first)) return if (self.log_left == 0) self.again(self.tail) else self.lose();
+        if (self.elsewhere != null) return;
         self.version +%= 1;
         self.epoch +%= 1;
         self.forgetNames();
@@ -1365,6 +1446,12 @@ pub const Observer = struct {
             if (!self.geo.within(tag.fs_block, 1)) continue;
             self.dropShadow(tag.fs_block);
             if (!self.noted(tag.fs_block, .of(tag, at.seq))) return false;
+        }
+        // A block of them it gives is read once more.
+        self.log_left = none;
+        if (self.movedBy(t.tagSlice(), disk)) |b| {
+            self.leave(b);
+            return true;
         }
         // Its revoke blocks are read once more.
         self.log_left = @intCast(t.revoke_blocks);
@@ -1430,6 +1517,7 @@ pub const Observer = struct {
     /// that was not seen is a gap, and the log is then followed from there.
     fn superWritten(self: *Observer, data: *const Block) void {
         const cur = self.sup orelse return;
+        if (self.elsewhere != null) return self.astray(0);
         // The kernel that starts goes by whatever is written, or does not start on it, so after one that is
         // not the running kernel's own nothing is known of the log until the next.
         const s = (if (self.isSuper(data)) jbd2.Super.parse(data) else null) orelse {
@@ -2908,11 +2996,14 @@ pub const NameReader = struct {
             .bad => return self.logEnds(at, false),
         }
         if (!self.takeTags(&t)) return;
+        const by = self.obs.movedBy(t.tagSlice(), src);
+        if (self.failed) return self.logEnds(at, false);
         if (!self.takeRevokes(&sup, src, &t)) return self.logEnds(at, false);
         self.hold();
         defer self.letGo();
         const obs = self.obs;
         if (!self.logHolds()) return;
+        if (by) |b| return obs.leave(b);
         obs.starts[at.pos] = at.seq;
         const next: Place = .{ .pos = t.end, .seq = at.seq +% 1 };
         switch (obs.following) {
@@ -6866,4 +6957,126 @@ test "the log's copy of block 0 is taken back by no superblock unsaid, whatever 
         try testing.expect(logGives(r.disk, 0) == null);
         try testing.expectEqual(@as(usize, if (logged) 0 else 1), r.rec.gaps());
     }
+}
+
+/// What the observer goes by, changed in `img` as somebody else than a running kernel does, or not:
+/// the block it is in.
+const Moved = enum {
+    journal_inode_number,
+    blocks_count,
+    inode_size,
+    unread_feature,
+    inode_table,
+    block_bitmap,
+    journal_blocks,
+    journal_size,
+    /// What a kernel changes in the same blocks.
+    free_counts,
+    large_file,
+    another_inode,
+
+    fn in(m: Moved, img: []u8) u64 {
+        const sb = img[1024..2048];
+        const gd = img[image.gdt_block * block_size ..][0..32];
+        const journal = img[image.itable_block * block_size + (image.journal_ino - 1) * image.inode_size ..][0..image.inode_size];
+        switch (m) {
+            .journal_inode_number => sb[0xE0] = 12,
+            .blocks_count => sb[4] -= 1,
+            .inode_size => sb[88] = 128,
+            .unread_feature => sb[0x65] |= 0x02,
+            .large_file => sb[0x64] |= 0x02,
+            .inode_table => gd[8] += 1,
+            .block_bitmap => gd[0] += 1,
+            .free_counts => gd[0x0C] += 1,
+            .journal_blocks => journal[60] = 40,
+            .journal_size => journal[6] = 2,
+            .another_inode => img[image.itable_block * block_size + 10 * image.inode_size] += 1,
+        }
+        return switch (m) {
+            .journal_inode_number, .blocks_count, .inode_size, .unread_feature, .large_file => 0,
+            .inode_table, .block_bitmap, .free_counts => image.gdt_block,
+            .journal_blocks, .journal_size, .another_inode => image.itable_block,
+        };
+    }
+
+    fn moves(m: Moved) bool {
+        return switch (m) {
+            .free_counts, .large_file, .another_inode => false,
+            else => true,
+        };
+    }
+};
+
+test "what moves the journal or the filesystem's tables is one gap, and the log is followed no more until the next start" {
+    // By a transaction, by one that is more than is kept, by one the log is looked up for, by one found at
+    // the start, in place, and in place with the bytes not read.
+    const By = enum { transaction, large, looked_up, found, place, unread };
+    for (std.enums.values(Moved)) |m| for (std.enums.values(By)) |by| {
+        errdefer std.debug.print("{t} by {t}\n", .{ m, by });
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        try image.makeFile(r.disk, 11, 40, image.root_block, "a", "one");
+        r.sync();
+        var j: image.Journal = .{};
+        const b = m.in(r.logical);
+        if (by == .found) {
+            try j.commit(r.logical, r.disk, &.{ b, 46 }, &r.touched, testing.allocator);
+            r.sync();
+            r.touched.clearRetainingCapacity();
+        }
+        var obs = try r.observer(.{ .journal_blocks = 8 });
+        defer obs.deinit();
+        errdefer rigSaid(r);
+        try r.readNames(&obs);
+        switch (by) {
+            .transaction => {
+                try j.commit(r.logical, r.disk, &.{ b, 46 }, &r.touched, testing.allocator);
+                r.feed(&obs, &.{});
+            },
+            .large => {
+                try j.commit(r.logical, r.disk, &.{ b, 41, 42, 43, 44, 45, 46, 47 }, &r.touched, testing.allocator);
+                r.feed(&obs, &.{});
+            },
+            .looked_up => {
+                try j.commit(r.logical, r.disk, &.{46}, &r.touched, testing.allocator);
+                r.feed(&obs, &.{});
+                r.write(&obs, image.journal_block, &logFrom(r, image.journal_block, 50, 1));
+                r.write(&obs, image.journal_block, &logFrom(r, image.journal_block, 1, 1));
+                try j.commit(r.logical, r.disk, &.{b}, &r.touched, testing.allocator);
+                r.feed(&obs, &.{});
+                r.rec.events.clearRetainingCapacity();
+                try r.readNames(&obs);
+            },
+            .found => {},
+            .place => r.write(&obs, b, r.logical[@intCast(b * block_size)..][0..block_size]),
+            .unread => {
+                const at: usize = @intCast(b * block_size);
+                @memcpy(r.seen[at..][0..block_size], r.logical[at..][0..block_size]);
+                obs.unread(.zeroes_unread, b, 1);
+            },
+        }
+        try testing.expectEqual(@as(usize, if (m.moves()) 1 else 0), r.gapsOf(.journal));
+        try r.readNames(&obs);
+        if (!m.moves()) {
+            try testing.expect(obs.known());
+            continue;
+        }
+        // The kernel goes on, writes all in place and starts its log again: each commit is named, no write in
+        // place is a file's, and no superblock has the log followed again.
+        for (0..2) |i| {
+            r.rec.events.clearRetainingCapacity();
+            try j.commit(r.logical, r.disk, &.{ image.inodeBlock(17), 46 }, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+            for (r.rec.events.items) |e| switch (e) {
+                .gap => |g| if (g.commit != 0) break,
+                .fact, .commit => return error.Followed,
+            } else return error.NotNamed;
+            r.write(&obs, 40, &@as(Block, @splat(@intCast(i))));
+            try testing.expectEqual(@as(usize, 1), r.facts(.unowned));
+            try j.checkpoint(r.logical, r.disk, &.{ image.inodeBlock(17), 46 }, &r.touched, testing.allocator);
+            r.feed(&obs, &.{});
+            try r.readNames(&obs);
+            try testing.expect(!obs.known());
+        }
+    };
 }

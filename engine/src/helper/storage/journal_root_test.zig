@@ -694,7 +694,12 @@ fn play(seed: u64) !void {
         if (w.failed) |err| return err;
         try w.namesTrue();
     }
-    // Root is done. The kernel writes every block it has once more, and all of it in place.
+    // Root is done. One that moved the filesystem's tables has the log followed no more until the next start.
+    // The log that one finds may move them too, and the kernel goes by neither then.
+    if (w.obs.elsewhere != null) {
+        if (!try w.reset() or w.obs.elsewhere != null) return;
+    }
+    // The kernel writes every block it has once more, and all of it in place.
     for (0..2) |_| {
         try w.log(&.{ 4, 5, 6 });
         try w.log(&.{ 7, image.root_block });

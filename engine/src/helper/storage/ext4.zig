@@ -182,6 +182,68 @@ pub const Geo = struct {
 
     /// `sb` is the 1024 bytes at byte 1024 of the filesystem.
     pub fn parse(gpa: std.mem.Allocator, sb: []const u8, reader: Reader) (Error || error{OutOfMemory})!Geo {
+        var geo = try ofSuper(sb);
+        geo.groups = try gpa.alloc(Group, geo.ngroups);
+        errdefer gpa.free(geo.groups);
+        var block: Block = undefined;
+        var loaded: ?u64 = null;
+        for (geo.groups, 0..) |*g, gi| {
+            const off = @as(u64, gi) * geo.desc_size;
+            const at = geo.first_data + 1 + off / block_size;
+            if (at >= geo.blocks_count) return error.Descriptor;
+            if (loaded != at) {
+                try reader.get(at, &block);
+                loaded = at;
+            }
+            g.* = geo.group(&block, @intCast(gi));
+            if (!geo.within(g.bbitmap, 1) or !geo.within(g.ibitmap, 1) or !geo.within(g.itable, geo.itable_blocks)) return error.Descriptor;
+        }
+        return geo;
+    }
+
+    /// Group `gi` as `block`, the block of the descriptors that holds it, says it is.
+    fn group(self: *const Geo, block: *const Block, gi: u32) Group {
+        const d = block[@intCast(@as(u64, gi) * self.desc_size % block_size)..][0..self.desc_size];
+        const big = self.desc_size >= 64;
+        return .{
+            .bbitmap = @as(u64, le32(d, 0)) | if (big) @as(u64, le32(d, 0x20)) << 32 else 0,
+            .ibitmap = @as(u64, le32(d, 4)) | if (big) @as(u64, le32(d, 0x24)) << 32 else 0,
+            .itable = @as(u64, le32(d, 8)) | if (big) @as(u64, le32(d, 0x28)) << 32 else 0,
+            .flags = le16(d, 0x12),
+        };
+    }
+
+    /// Whether the superblock `sb` lays the filesystem out as this one: how large it, its groups, its
+    /// descriptors and its inodes are, and which inode is the journal's. One this file does not read does
+    /// not.
+    pub fn laidOutBy(self: *const Geo, sb: []const u8) bool {
+        const o = ofSuper(sb) catch return false;
+        inline for (.{ "blocks_count", "inodes_count", "ipg", "bpg", "inode_size", "desc_size", "first_data", "reserved_gdt", "sparse_super", "journal_ino" }) |f| {
+            if (@field(self, f) != @field(o, f)) return false;
+        }
+        return true;
+    }
+
+    /// Whether block `at` holds group descriptors.
+    pub fn describes(self: *const Geo, at: u64) bool {
+        return at > self.first_data and at - self.first_data <= self.gdt_blocks;
+    }
+
+    /// Whether `block`, the block of descriptors at `at`, has the bitmaps and the inode table of each group
+    /// where they are.
+    pub fn describedBy(self: *const Geo, at: u64, block: *const Block) bool {
+        const per = block_size / self.desc_size;
+        const first: usize = @intCast((at - self.first_data - 1) * per);
+        for (first..@min(first + per, self.groups.len)) |gi| {
+            const was = self.groups[gi];
+            const now = self.group(block, @intCast(gi));
+            if (now.bbitmap != was.bbitmap or now.ibitmap != was.ibitmap or now.itable != was.itable) return false;
+        }
+        return true;
+    }
+
+    /// What the superblock says, with no group read.
+    fn ofSuper(sb: []const u8) Error!Geo {
         if (sb.len < 1024) return error.Superblock;
         if (le16(sb, 56) != 0xEF53) return error.NotExt4;
         // Compared before any shift: a forged log never shifts out of range.
@@ -214,7 +276,7 @@ pub const Geo = struct {
         const itable_blocks = std.math.divCeil(u64, @as(u64, ipg) * inode_size, block_size) catch return error.Superblock;
         const orphan_ino: u32 = if (compat & compat_orphan_file != 0) le32(sb, 0x280) else 0;
         if (compat & compat_orphan_file != 0 and (orphan_ino == 0 or orphan_ino > inodes_count)) return error.Superblock;
-        var geo: Geo = .{
+        return .{
             .blocks_count = blocks_count,
             .inodes_count = inodes_count,
             .ipg = ipg,
@@ -233,30 +295,8 @@ pub const Geo = struct {
             .reserved_gdt = le16(sb, 0xCE),
             .sparse_super = ro & ro_sparse_super != 0,
             .itable_blocks = itable_blocks,
-            .groups = try gpa.alloc(Group, ngroups),
+            .groups = &.{},
         };
-        errdefer gpa.free(geo.groups);
-        var block: Block = undefined;
-        var loaded: ?u64 = null;
-        for (geo.groups, 0..) |*g, gi| {
-            const off = @as(u64, gi) * desc_size;
-            const at = first_data + 1 + off / block_size;
-            if (at >= blocks_count) return error.Descriptor;
-            if (loaded != at) {
-                try reader.get(at, &block);
-                loaded = at;
-            }
-            const d = block[@intCast(off % block_size)..][0..desc_size];
-            const big = desc_size >= 64;
-            g.* = .{
-                .bbitmap = @as(u64, le32(d, 0)) | if (big) @as(u64, le32(d, 0x20)) << 32 else 0,
-                .ibitmap = @as(u64, le32(d, 4)) | if (big) @as(u64, le32(d, 0x24)) << 32 else 0,
-                .itable = @as(u64, le32(d, 8)) | if (big) @as(u64, le32(d, 0x28)) << 32 else 0,
-                .flags = le16(d, 0x12),
-            };
-            if (!geo.within(g.bbitmap, 1) or !geo.within(g.ibitmap, 1) or !geo.within(g.itable, itable_blocks)) return error.Descriptor;
-        }
-        return geo;
     }
 
     /// Whether blocks `start..start+n` lie in the filesystem's data area.
