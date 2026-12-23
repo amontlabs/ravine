@@ -363,6 +363,24 @@ import Testing
     }
 
     // -----------------------------------------------------------------------------------------
+    // What no event says
+    // -----------------------------------------------------------------------------------------
+
+    /// The engine can fall behind with the record, and catch up, while the app follows it.
+    @Test func aRecorderThatFallsBehindIsSaidWhileItIs() async throws {
+        let (h, _) = try await running()
+        #expect(h.store.fleetSummary.recorderState == .running)
+        h.engine.locked { h.engine.recorderBehind = 3 }
+        await h.store.pollFleetRecords()
+        try await h.eventually("behind", timeout: .seconds(1)) { h.store.fleetSummary.recorderState == .behind }
+        #expect(h.store.fleetSummary.recorderLag == 3)
+        h.engine.locked { h.engine.recorderBehind = 0 }
+        await h.store.pollFleetRecords()
+        try await h.eventually("caught up", timeout: .seconds(1)) { h.store.fleetSummary.recorderState == .running }
+        await h.stop()
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Exports
     // -----------------------------------------------------------------------------------------
 

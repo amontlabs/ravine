@@ -226,6 +226,8 @@ final class FakeEngine: @unchecked Sendable {
     var inputsPerFollow = Int.max
     /// The last event of this history the store showed, as `Harness` tells it.
     private var shownSeq: UInt64 = 0
+    /// How many of the newest events are not in the record yet.
+    var recorderBehind: UInt64 = 0
     /// Whether this fake engine was launched with `--managed-by-app`.
     var managedByApp = true
     /// Set to `true` once `stopEngine` accepts a stop request.
@@ -1693,8 +1695,9 @@ final class FakeEngine: @unchecked Sendable {
 
     func engineStatusRow() -> EngineStatus {
         Wire.decode(EngineStatus.self, [
-            "v": 7, "version": 4, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
-            "recorder_state": "running", "computers_count": state.computers.count,
+            "v": 7, "version": 4, "history": state.history, "event_seq": state.seq,
+            "recorder_acked_seq": state.seq - min(state.seq, recorderBehind),
+            "recorder_state": recorderBehind > 0 ? "behind" : "running", "computers_count": state.computers.count,
         ] as [String: Any])
     }
 

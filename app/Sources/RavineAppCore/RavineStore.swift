@@ -1355,6 +1355,8 @@ public final class RavineStore {
     /// One cancellable pass over the fleet. A visible Overview or switcher may ask again.
     public func pollFleetRecords(activeOnly: Bool = true) async {
         guard case .live(let connection) = phase, fleetRecordFollower.begin() else { return }
+        // Whether the recorder is behind is in no event.
+        refresh(.engineStatus)
         let computers = fleetSummary.computers.filter { !activeOnly || $0.state == .running }.map(\.id)
         deferringHistoryRebuild = true
         await FleetRecordFollower.poll(computers) { id in
