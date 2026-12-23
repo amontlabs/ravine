@@ -644,15 +644,14 @@ pub const Client = struct {
 
     pub const Error = error{ Unreachable, WrongPeer, SendFailed, TooLong, BadText, Closed, RecvFailed, BadReply };
 
-    /// Connects to the helper at `path`, whose peer must be `uid`. Each read or write waits at
-    /// most `timeout_ms`.
+    /// Connects to the helper at `path`, whose peer must be `uid`. Connecting and each read or
+    /// write wait at most `timeout_ms`.
     pub fn open(cl: *Client, path: []const u8, uid: sys.Uid, timeout_ms: u32) Error!void {
-        const fd = socket.connect(path) catch return error.Unreachable;
+        const fd = socket.connectTimeout(path, timeout_ms) catch return error.Unreachable;
         if (!socket.peerIs(fd, uid)) {
             sys.close(fd);
             return error.WrongPeer;
         }
-        socket.setTimeouts(fd, timeout_ms);
         cl.len = 0;
         cl.used = .{};
         cl.fd = fd;
@@ -862,10 +861,9 @@ pub fn recvFd(sock: Fd) error{ RecvFailed, Refused }!Fd {
 pub const take_lifeline = "{\"lifeline\":{}}\n";
 
 fn askDescriptor(path: []const u8, uid: sys.Uid, timeout_ms: u32, req: []const u8) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
-    const fd = socket.connect(path) catch return error.Unreachable;
+    const fd = socket.connectTimeout(path, timeout_ms) catch return error.Unreachable;
     defer sys.close(fd);
     if (!socket.peerIs(fd, uid)) return error.WrongPeer;
-    socket.setTimeouts(fd, timeout_ms);
     socket.sendAll(fd, req) catch return error.Unreachable;
     return recvFd(fd);
 }
