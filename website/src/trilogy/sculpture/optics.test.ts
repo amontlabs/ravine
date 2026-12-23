@@ -43,7 +43,7 @@ describe('shared WebGL2 optics pool', () => {
 
     expect(acquireOpticsSync(homeHost, home2d, 'stage-optics', () => {})).toBeNull();
 
-    const first = await acquireOptics(homeHost, home2d, 'stage-optics', VIEW, () => {});
+    const first = await acquireOptics(homeHost, home2d, 'stage-optics', VIEW, () => {}, () => true);
     expect(first).not.toBeNull();
     expect(first!.warm).toBe(false);
     expect(created).toHaveLength(1);
@@ -80,7 +80,7 @@ describe('shared WebGL2 optics pool', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const onLost = vi.fn();
-    const lease = await acquireOptics(host, null, 'stage-optics', VIEW, onLost);
+    const lease = await acquireOptics(host, null, 'stage-optics', VIEW, onLost, () => true);
     expect(lease).not.toBeNull();
 
     created[0].triggerLost();
@@ -92,12 +92,28 @@ describe('shared WebGL2 optics pool', () => {
   it('disposes an in-flight optics creation immediately if disposeSharedOptics ran while loading', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
-    const pending = acquireOptics(host, null, 'stage-optics', VIEW, () => {});
+    const pending = acquireOptics(host, null, 'stage-optics', VIEW, () => {}, () => true);
     disposeSharedOptics();
     const lease = await pending;
     expect(lease).toBeNull();
     expect(created).toHaveLength(1);
     expect(created[0].dispose).toHaveBeenCalledTimes(1);
     expect(acquireOpticsSync(host, null, 'stage-optics', () => {})).toBeNull();
+  });
+
+  it('leaves the chamber with the page shown when another page asked for it and was left before it came', async () => {
+    const home = document.body.appendChild(document.createElement('div'));
+    const map = document.body.appendChild(document.createElement('div'));
+    let shown: 'home' | 'map' = 'home';
+    const atHome = acquireOptics(home, null, 'st-optics', VIEW, () => {}, () => shown === 'home');
+    shown = 'map';
+    const onMap = acquireOptics(map, null, 'ws-map-optics', VIEW, () => {}, () => shown === 'map');
+    shown = 'home';
+    const [homeLease, mapLease] = await Promise.all([atHome, onMap]);
+    mapLease?.release();
+    expect(mapLease).toBeNull();
+    expect(created).toHaveLength(1);
+    expect(homeLease!.optics.canvas.parentElement).toBe(home);
+    expect(homeLease!.optics.canvas.className).toBe('st-optics');
   });
 });

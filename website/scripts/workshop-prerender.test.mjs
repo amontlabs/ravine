@@ -42,7 +42,7 @@ test('the built page holds the Workshop header, the propose link to GitHub, and 
   assert.match(root, /^<div class="ws">/);
   assert.match(root, /<h1 class="ws-h1">Workshop<\/h1>/);
   assert.doesNotMatch(root, /role="tablist"/);
-  assert.match(root, /<a class="ws-btn-soft ws-propose-trigger" href="https:\/\/github\.com\/amontlabs\/ravine\/issues\/new\?labels=workshop%3Asuggestion"[^>]*>\+ Propose</);
+  assert.match(root, /<a class="ws-btn-soft ws-propose-trigger" href="https:\/\/github\.com\/amontlabs\/ravine\/issues\/new\?template=feature-proposal\.md"[^>]*>\+ Propose</);
   assert.ok(root.includes('href="https://github.com/amontlabs/ravine/issues?q=is%3Aissue+is%3Aopen+label%3Aworkshop%3Asuggestion"'), 'link to the open proposals');
   assert.doesNotMatch(root, /<button[^>]*>\+ Propose/);
   // The sample plan lacks Ravine's 13 parts, so it skips the Ravine sculpture canvas and renders fallback cells.
