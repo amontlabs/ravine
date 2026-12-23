@@ -76,6 +76,9 @@ public final class EngineSessionController: Sendable {
     private let clientFactory: ClientFactory
     private let followTimeoutMs: Int32
     private let reconnectBackoff: ReconnectPolicy
+    /// How long a connection may be silent before the engine is asked whether it is still there; nil for one
+    /// whose end is always told.
+    private let silenceLimit: Duration?
 
     private struct State: ~Copyable {
         /// Goes up with each `start` and `stop`: a loop whose run is not the current one ends
@@ -99,9 +102,10 @@ public final class EngineSessionController: Sendable {
 
     public init(
         clientFactory: @escaping ClientFactory, followTimeoutMs: Int32 = 1000,
-        reconnectBackoff: ReconnectPolicy = .standard
+        reconnectBackoff: ReconnectPolicy = .standard, silenceLimit: Duration? = nil
     ) {
         self.clientFactory = clientFactory
+        self.silenceLimit = silenceLimit
         self.followTimeoutMs = followTimeoutMs
         self.reconnectBackoff = reconnectBackoff
     }
@@ -395,6 +399,8 @@ public final class EngineSessionController: Sendable {
         await deliver(run, box) { $0.sessionLive(connection, snapshot: snapshot, status: status) }
 
         let timeout = followTimeoutMs
+        /// When something last came from the engine.
+        var heardAt = ContinuousClock.now
         while true {
             guard isCurrent(run) else { return .stopped }
             let followed = await worker.run { () throws(RavineError) -> FollowResult in try client.follow(timeoutMs: timeout) }
@@ -410,10 +416,17 @@ public final class EngineSessionController: Sendable {
             let delivered: EventBatch?
             switch result {
             case .none:
+                if let silenceLimit, ContinuousClock.now - heardAt >= silenceLimit {
+                    let asked = await worker.run { () throws(RavineError) -> EngineStatus in try client.engineStatus() }
+                    guard isCurrent(run) else { return .stopped }
+                    if case .failure(let error) = asked { return ending(error) }
+                    heardAt = .now
+                }
                 continue
             case .events(_, let batch): delivered = batch
             case .resync: delivered = nil
             }
+            heardAt = .now
             let read = await worker.run { () throws(RavineError) -> RavineProjection in try client.snapshot() }
             guard isCurrent(run) else { return .stopped }
             let state: RavineProjection
