@@ -1526,7 +1526,12 @@ const Connection = struct {
         const limit = self.registry().limits().resolve_ms;
         if (held) return cfg.addressOf(self.host) orelse self.lookUp(hello, limit);
         switch (cfg.mode) {
-            .open => return self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(hello, null),
+            .open => {
+                // One given before you opened the computer, which it still holds, is no address.
+                const kept = if (self.asked) |a| placeholders.isPlaceholder(a) and self.shared.placeholders.standsFor(a, self.host) else false;
+                if (!kept) if (self.asked) |a| return a;
+                return cfg.addressOf(self.host) orelse self.lookUp(hello, if (kept) limit else null);
+            },
             .limited, .closed => {
                 if (cfg.addressOf(self.host)) |a| return a;
                 const asked = self.asked orelse return self.lookUp(hello, null);
@@ -6305,6 +6310,34 @@ test "a request let go is decided again on its path once its host is reached aga
     if (c.poll(&dfd, 1, 200) == 1) try testing.expect(c.read(fresh, &got, got.len) <= 0);
     try testing.expect(h.shared.holds.spentYes(key, 1));
     try meanwhile.join();
+}
+
+test "a computer opened after it asked on unlisted hosts reaches a host whose placeholder it still holds" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "opened");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    // The computer keeps it for a minute (`dns.placeholder_ttl_s`), whatever you set meanwhile.
+    const at = placeholders.address(h.shared.placeholders.give("new.example") orelse return error.NoPlaceholder, 443);
+    var open_buf: [256]u8 = undefined;
+    const open = try std.fmt.bufPrint(&open_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"open\",\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    try h.apply(open, 2000);
+    var buf: [4096]u8 = undefined;
+    try testing.expect(std.mem.endsWith(u8, try handOff(path, at, "new.example", &buf), "\r\n\r\nok"));
+    // It is the address of no other host.
+    h.shared.dial = .{};
+    _ = try handOff(path, at, "other.example", &buf);
+    try waitRecorded(h, "\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"");
+    try testing.expectEqual(@as(u32, 1), host.connects.load(.acquire));
 }
 
 test "an Allow & add on a held unlisted host keeps its connection: the rule that lists it lets it go on" {
