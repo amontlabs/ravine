@@ -412,6 +412,8 @@ window.RAVINE_COPY = Object.freeze({
     "installAndAdd": "Install and add",
     "rootStepTitle": "Root needed on {host}",
     "rootStepWhy": "Run as root on {host}, then check again.",
+    "changeStepTitle": "{host} needs a change first",
+    "changeStepThen": "Then check again.",
     "planInstalledTitle": "Ravine {version} is on {host}",
     "planInstalledDetail": "Signs this Mac's key so ssh reaches existing computers.",
     "addHostOnly": "Add server",
