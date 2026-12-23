@@ -252,6 +252,15 @@ import Testing
         #expect(seen.allSatisfy { !$0.summary.contains("refused") && !$0.summary.contains("reached") })
     }
 
+    /// A host reached and then refused is said to have been both.
+    @Test func aHostReachedAndRefusedSaysBoth() {
+        let reached = (1...12).map { Self.line(UInt64($0), ["id": $0, "host": "paste.example", "way": "ended"]) }
+        let refused = Self.line(13, ["id": 13, "host": "paste.example", "way": "refused", "why": "outbound-denied", "denied": true])
+        func summary(_ lines: [RecordLine]) -> [String] { BoundarySeenHost.build(lists: nil, lines: lines, allowed: []).map(\.summary) }
+        #expect(summary(reached + [refused]) == ["reached 12× · refused 1×"])
+        #expect(summary(reached) == ["reached 12×"] && summary([refused]) == ["refused 1×"])
+    }
+
     /// A connection Ravine reads has two lines, which do not both say that a host was reached.
     @Test func theTwoLinesOfAConnectionAreToldApart() {
         func line(_ fields: [String: Any]) -> String { NetworkHostTally.word(Self.line(1, fields.merging(["host": "a.example", "id": 1]) { a, _ in a })) }

@@ -210,10 +210,11 @@ struct BoundarySeenHost: Equatable, Identifiable {
 
     var isRefused: Bool { refused > 0 || listedRefused }
 
-    /// `refused 3×`, `reached 2×`, or `refused` or `seen` when the record held has no line of it.
+    /// `refused 3×`, `reached 2×`, both when it was both, or `refused` or `seen` when the record held has no
+    /// line that says either.
     var summary: String {
-        if refused > 0 { return "refused \(refused)×" }
-        if reached > 0 { return "reached \(reached)×" }
+        let counted = [reached > 0 ? "reached \(reached)×" : nil, refused > 0 ? "refused \(refused)×" : nil].compactMap { $0 }
+        if !counted.isEmpty { return counted.joined(separator: " · ") }
         return listedRefused ? "refused" : "seen"
     }
 
