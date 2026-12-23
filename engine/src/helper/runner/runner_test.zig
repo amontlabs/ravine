@@ -2946,6 +2946,60 @@ fn caseLossBeforeCheckpoint(slot: usize) !void {
     try run.stop();
 }
 
+/// A vCPU stopped by a pause in the middle of a report writes the rest once the computer runs again:
+/// the report is waited for, however long the pause.
+fn caseReportHalfWrittenAtPause(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    fake.ring = rings.buf;
+    defer fake.ring = null;
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    try expectOk(try ask(run.r, .pause));
+    // Reserved, and its commit word not written: the loop of the rings finds it so again and again.
+    const word: *u64 = @ptrCast(@alignCast(rings.buf[daemon.ring_drain.data_off_min + 64 * daemon.ring_drain.rec_size ..].ptr));
+    {
+        run.r.bridge_mutex.lock();
+        defer run.r.bridge_mutex.unlock();
+        rings.write(70, managed.root_devs[0], 1);
+        @atomicStore(u64, word, 0, .release);
+    }
+    const Seen = struct {
+        fn probes(r: *managed.Runner) u64 {
+            r.bridge_mutex.lock();
+            defer r.bridge_mutex.unlock();
+            return if (r.reader) |*x| x.stats.probes else 0;
+        }
+
+        fn reports(r: *managed.Runner) u64 {
+            r.bridge_mutex.lock();
+            defer r.bridge_mutex.unlock();
+            return if (r.matcher) |m| m.nextReport() else 0;
+        }
+    };
+    // Each pass looks at one slot of each ring.
+    const from = Seen.probes(run.r);
+    for (0..2000) |_| {
+        if (Seen.probes(run.r) >= from + 2 * 2 * daemon.ring_drain.stall_drains_max) break;
+        sys.sleepMs(5);
+    } else return error.TestUnexpectedResult;
+    try expectOk(try ask(run.r, .@"resume"));
+    @atomicStore(u64, word, 1, .release);
+    for (0..2000) |_| {
+        if (Seen.reports(run.r) == 1) break;
+        sys.sleepMs(5);
+    } else return error.TestUnexpectedResult;
+    run.r.bridge_mutex.lock();
+    const passed_over = if (run.r.reader) |*x| x.stats.evicted else null;
+    run.r.bridge_mutex.unlock();
+    try testing.expectEqual(@as(?u64, 0), passed_over);
+    try run.stop();
+}
+
 fn caseBurstOfRingRecords(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
@@ -3667,6 +3721,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseConnectSshAndRefusesOthers,
         caseSecretAttachDetachWipe,
         caseBurstOfRingRecords,
+        caseReportHalfWrittenAtPause,
         caseOpinionsNameTheirLines,
         caseConnectionReadsItsReport,
         caseLastWriteInPlace,

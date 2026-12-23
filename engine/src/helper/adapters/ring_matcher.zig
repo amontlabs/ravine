@@ -794,6 +794,10 @@ pub const Bridge = struct {
     fn readProcesses(self: *Bridge) void {
         const rings = self.rings orelse return;
         const until = headOf(rings.reader, rings.region, .proc).at;
+        // Once for each record of the file ring, with no time for the guest to write in between.
+        const counted = rings.reader.counts_stalls;
+        rings.reader.counts_stalls = false;
+        defer rings.reader.counts_stalls = counted;
         while (rings.reader.cursor[0] < until) {
             const from = rings.reader.cursor[0];
             _ = rings.reader.drain(rings.region, .proc, @intCast(until - from), self.sink());

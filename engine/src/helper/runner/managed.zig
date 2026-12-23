@@ -286,6 +286,9 @@ pub const Runner = struct {
     /// `bridge_mutex` only.
     reader: ?ring_drain.Reader = null,
     region: ?ring_drain.Region = null,
+    /// The guest's vCPUs are asked to stop, or stopped: a report one of them was writing stays half
+    /// written, for as long as the pause lasts.
+    vcpus_held: std.atomic.Value(bool) = .init(false),
     /// The machine has rings, and nothing can read them. Set before the machine runs.
     rings_unread: bool = false,
     /// The helper's own mapping of the rings, which `region` is in: unmapped at its end. Null where
@@ -1088,7 +1091,9 @@ pub const Runner = struct {
             .booted => {
                 const h = r.handle orelse return;
                 r.reached.setPaused(true);
+                r.vcpus_held.store(true, .release);
                 h.pauseWait(pause_timeout_ms, null) catch {
+                    r.vcpus_held.store(false, .release);
                     r.reached.setPaused(false);
                     return;
                 };
@@ -1122,7 +1127,10 @@ pub const Runner = struct {
         while (!r.stopping.load(.acquire)) {
             r.sleepOrWake(20);
             if (r.stopping.load(.acquire)) break;
-            r.drain();
+            r.bridge_mutex.lock();
+            defer r.letBridgeGo();
+            r.drainRingsAs(if (r.vcpus_held.load(.acquire)) .again else .timed);
+            r.settleLocked();
         }
         // Once more as the machine stops: the guest's last reports, from the helper's own
         // mapping of the rings where there is one.
@@ -1156,20 +1164,38 @@ pub const Runner = struct {
 
     fn drainLocked(r: *Runner) void {
         r.drainRingsLocked();
+        r.settleLocked();
+    }
+
+    /// The facts the rings were read for are given, and what the matcher decides is written.
+    fn settleLocked(r: *Runner) void {
         r.bridge.flushFacts();
         r.noteOpinions();
     }
 
+    fn drainRingsLocked(r: *Runner) void {
+        r.drainRingsAs(.again);
+    }
+
+    /// Whether the guest had time to write what it reserved since the last drain that was `timed`:
+    /// only then is a report still unwritten held against it (`Reader.counts_stalls`). A drain a
+    /// commit, a connection or a checkpoint asks for may follow another at once.
+    const Drained = enum { timed, again };
+
     /// Drains the rings while a drain fills its budget, `drain_slots` slots of each ring a
     /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
     /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
-    fn drainRingsLocked(r: *Runner) void {
+    fn drainRingsAs(r: *Runner, how: Drained) void {
         // However it ends: a mark waits for what is read here, and for a time.
         defer if (r.link) |l| l.ringsRead(if (r.reader) |*reader| .of(reader) else null);
         const region = r.region orelse return if (r.rings_unread) r.bridge.ringsUnread() else r.bridge.ringsGone();
         if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
         const reader = if (r.reader) |*x| x else return;
-        for (0..drain_batches) |_| {
+        for (0..drain_batches) |i| {
+            reader.counts_stalls = switch (how) {
+                .timed => i == 0,
+                .again => false,
+            };
             const stops = r.bridge.drainRings(reader, region, drain_slots);
             const more = for (stops) |st| switch (st) {
                 .budget => break true,
@@ -1708,7 +1734,9 @@ pub const Runner = struct {
         // Connections through the computer's ports end before it is paused, and none is taken
         // while it is.
         r.reached.setPaused(true);
+        r.vcpus_held.store(true, .release);
         h.pauseWait(pause_timeout_ms, null) catch {
+            r.vcpus_held.store(false, .release);
             r.reached.setPaused(false);
             return failed;
         };
@@ -1752,6 +1780,7 @@ pub const Runner = struct {
                 if (r.hook_ready) r.hook.stayPaused();
                 r.phase = .paused;
                 r.unsure = false;
+                r.vcpus_held.store(true, .release);
                 r.reached.setPaused(true);
                 return failed;
             },
@@ -1765,6 +1794,7 @@ pub const Runner = struct {
             .unknown => true,
             .done, .late, .refused => false,
         };
+        r.vcpus_held.store(false, .release);
         r.reached.setPaused(false);
         return if (r.unsure) failed else .ok;
     }

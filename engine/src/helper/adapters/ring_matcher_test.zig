@@ -1421,3 +1421,43 @@ test "a file made in a directory the disk source forgot is a gap, not a hidden a
     try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(0).?);
     try testing.expectEqual(types.FactOpinion{ .unattributed = .gap }, r.m.ofFact(1).?);
 }
+
+/// What came of one pass over both rings while the process ring holds a fork whose slot is reserved
+/// and not written yet, and `writes` file reports wait behind it; the fork is written after that pass,
+/// as its vCPU goes on.
+fn stalledFork(writes: usize) !struct { evicted: u64, fork_heard: bool, lost: usize, author_unknown: bool } {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    const at: usize = @intCast(rd(u64, r.k.buf, 56) + (r.k.seq[proc] % Kernel.n0) * ring_drain.rec_size);
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 300, .tid = 100 });
+    const commit = rd(u64, r.k.buf, at);
+    wr(u64, r.k.buf, at, 0);
+    for (0..writes) |i| r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 10 + i, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    wr(u64, r.k.buf, at, commit);
+    r.drain();
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 301, .tid = 100 });
+    r.drain();
+    var heard = false;
+    for (r.reports()) |*rep| switch (rep.body) {
+        .fork => |f| if (f.child == 300) {
+            heard = true;
+        },
+        else => {},
+    };
+    const info = try r.m.counts.infoConst(r.b.count);
+    return .{ .evicted = r.reader.stats.evicted, .fork_heard = heard, .lost = r.gaps().len, .author_unknown = info.lifecycle_gap != null };
+}
+
+test "a process report still being written during one pass is read by the next, however many file reports wait behind it" {
+    for ([_]usize{ 0, 6, 7, 60 }) |writes| {
+        const got = try stalledFork(writes);
+        errdefer std.debug.print("{d} file reports: {any}\n", .{ writes, got });
+        try testing.expect(got.fork_heard);
+        try testing.expectEqual(@as(u64, 0), got.evicted);
+        try testing.expectEqual(@as(usize, 0), got.lost);
+        try testing.expect(!got.author_unknown);
+    }
+}
