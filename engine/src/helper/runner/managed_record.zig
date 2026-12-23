@@ -2021,6 +2021,20 @@ fn kernelKind(r: *const ring_drain.Record) ?[]const u8 {
     };
 }
 
+/// `text`, cut at some byte, without the start of a character the cut left at its end.
+fn wholeChars(text: []const u8) []const u8 {
+    var back: usize = 1;
+    while (back <= @min(text.len, 3)) : (back += 1) {
+        const b = text[text.len - back];
+        if (b & 0xc0 == 0x80) continue;
+        const len = std.unicode.utf8ByteSequenceLength(b) catch |err| switch (err) {
+            error.Utf8InvalidStartByte => return text,
+        };
+        return if (len > back) text[0 .. text.len - back] else text;
+    }
+    return text;
+}
+
 fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.Record) std.Io.Writer.Error!void {
     try jw.beginObject();
     try jwField(jw, "op", @tagName(r.kind));
@@ -2032,12 +2046,16 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
             // The kernel writes the parent's serial in `tid` and the child's in `pser`.
             .fork => try jwField(jw, "parent", r.tid),
             .exec => {
+                // The kernel keeps the first bytes of a long list, and none it could not read, and says
+                // how long the whole was. A piece out of place ends the text there.
+                const cut = r.flags & (ring_drain.f_trunc | ring_drain.f_fault) != 0 or !r.text_whole;
+                const text = if (cut) wholeChars(r.text) else r.text;
                 try jw.objectField("argv");
                 try jw.beginArray();
-                var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, r.text, "\x00"), 0);
+                var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\x00"), 0);
                 var room: usize = 2 * name_json_max;
                 var wrote: Wrote = .{};
-                while (parts.next()) |a| {
+                if (!cut or text.len > 0) while (parts.next()) |a| {
                     // The quotes and the comma of each count too: a program may have thousands.
                     wrote.cut = room < 3;
                     if (wrote.cut) break;
@@ -2046,13 +2064,21 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                     wrote.escaped = wrote.escaped or one.escaped;
                     wrote.cut = one.cut;
                     if (wrote.cut) break;
-                }
+                };
                 try jw.endArray();
-                try jwHow(jw, "argv", wrote, r.text);
-                // Nothing says which of them was escaped: the digest tells two such lists apart.
-                if (wrote.escaped and !wrote.cut) {
-                    var hex: [16]u8 = undefined;
-                    try jwField(jw, "argv_digest", digestOf(r.text, &hex));
+                if (cut) {
+                    if (wrote.escaped) try jwField(jw, "argv_escaped", true);
+                    try jwField(jw, "argv_cut", true);
+                    // With no digest: two commands that start the same would have the same one.
+                    const all = r.aux >> 32;
+                    if (all > text.len) try jwField(jw, "argv_bytes", all);
+                } else {
+                    try jwHow(jw, "argv", wrote, r.text);
+                    // Nothing says which of them was escaped: the digest tells two such lists apart.
+                    if (wrote.escaped and !wrote.cut) {
+                        var hex: [16]u8 = undefined;
+                        try jwField(jw, "argv_digest", digestOf(r.text, &hex));
+                    }
                 }
             },
             .exit => try jwField(jw, "exit_code", r.aux32),
@@ -2071,7 +2097,10 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 try jwName(jw, "old_name", parts.old.slice());
                 try jwField(jw, "old_dir", parts.old_dir);
             },
-            else => if (r.text.len > 0) try jwName(jw, "name", r.text),
+            else => if (r.text.len > 0) {
+                try jwName(jw, "name", if (r.text_whole) r.text else wholeChars(r.text));
+                if (!r.text_whole) try jwField(jw, "name_cut", true);
+            },
         }
     } else {
         var b: [64]u8 = undefined;
@@ -3021,6 +3050,49 @@ test "what the rings still hold as nothing reads them any more is one gap up to 
     // The four places, and the mark that waited.
     try testing.expectEqualStrings("m0, gap 5, m2 late, ", try kernelSays(link, &out));
     try testing.expectEqual(@as(usize, 0), link.moments_len);
+}
+
+test "a command the kernel cut says so, and how long it was" {
+    const out = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(out);
+    // What `__ravine_exec` sends of `sh -c '<5,000 bytes>'`: the first 1,024 bytes, `f_trunc`, and the
+    // whole length in the high half of `aux`.
+    const args = "sh\x00-c\x00" ++ @as([1018]u8, @splat('x'));
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = ring_drain.f_trunc, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 3, .dev = 0, .aux32 = 0, .aux = args.len | (5007 << 32), .text = args, .text_whole = true, .passed_over_before = 0 };
+    const cut = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, cut, "xxx\"],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // Bytes that are no text are said escaped, with no digest of a part.
+    r.text = "sh\x00\xff";
+    const escaped = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, escaped, "],\"argv_escaped\":true,\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // The start of a character the cut left is no byte of a name.
+    r.text = "sh\x00caf\xc3";
+    const halved = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, halved, "\"argv\":[\"sh\",\"caf\"],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // The kernel could not read them: all it says is how many they were.
+    r.flags = ring_drain.f_fault;
+    r.text = "";
+    const unread = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, unread, "\"argv\":[],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    // A piece out of place, of a command and of a name.
+    r.flags = 0;
+    r.text = "sh\x00-c";
+    r.text_whole = false;
+    const torn = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, torn, "\"argv\":[\"sh\",\"-c\"],\"argv_cut\":true,\"argv_bytes\":5007}"));
+    r.kind = .create;
+    r.ring = .file;
+    const name = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, name, ",\"name_cut\":true}"));
+    r.kind = .exec;
+    r.ring = .proc;
+    r.text_whole = true;
+    // Whole, it says nothing.
+    r.flags = 0;
+    r.text = "sh\x00-c\x00true\x00";
+    r.aux = r.text.len | (@as(u64, r.text.len) << 32);
+    const whole = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+    try testing.expect(std.mem.endsWith(u8, whole, "\"argv\":[\"sh\",\"-c\",\"true\"]}"));
 }
 
 test "rings unmapped while they were read are not looked at again, and a report is said missing" {
