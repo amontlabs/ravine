@@ -698,3 +698,26 @@ test "a filesystem with a feature the reader does not follow is refused" {
     std.mem.writeInt(u32, sb[0x280..0x284], 0, .little);
     try testing.expectError(error.Superblock, Geo.parse(gpa, sb, reader));
 }
+
+test "a walk of a file's extents tells the blocks it wrote from those it was only given" {
+    const image = @import("image.zig");
+    const img = try testing.allocator.alloc(u8, 64 * block_size);
+    defer testing.allocator.free(img);
+    try image.format(img, true);
+    image.writeInodeExtents(img, 13, 0x8180, 9 * block_size, 1, &.{ .{ 40, 1 }, .{ 41, 32768 + 8 } }, 1);
+    const Disk = struct {
+        fn read(ctx: *anyopaque, b: u64, out: *Block) Error!void {
+            const bytes: *const []u8 = @ptrCast(@alignCast(ctx));
+            out.* = bytes.*[@intCast(b * block_size)..][0..block_size].*;
+        }
+    };
+    var disk = img;
+    const reader: Reader = .{ .ctx = @ptrCast(&disk), .read = Disk.read };
+    var geo = try Geo.parse(testing.allocator, img[1024..2048], reader);
+    defer geo.deinit(testing.allocator);
+    const inode = try Inode.parse(image.inodeBytes(img, 13));
+    var out: [4]Extent = undefined;
+    var tree: [4]u64 = undefined;
+    const got = try extents(&geo, &inode, reader, &out, &tree);
+    try testing.expectEqualSlices(Extent, &.{ .{ .lblk = 0, .pblk = 40, .len = 1 }, .{ .lblk = 1, .pblk = 41, .len = 8, .written = false } }, out[0..got.extents]);
+}
