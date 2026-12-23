@@ -14,7 +14,8 @@ const c = std.c;
 
 /// The state of the `ravine` command link.
 pub const Status = enum {
-    /// No `ravine` entry exists at the chosen target path.
+    /// No `ravine` entry exists at the chosen target path, or it is a link of Ravine's to an app that
+    /// is gone.
     absent,
     /// A symlink pointing into a Ravine app bundle exists at `link_path`.
     linked,
@@ -101,8 +102,32 @@ pub fn isRavineTarget(target: []const u8, app_ravine_path: []const u8) bool {
 }
 
 /// Inspects candidate directories and reports whether `ravine` is already linked, absent, or
-/// blocked by a file in the way. Makes no changes on disk.
+/// blocked by a file in the way. Makes no changes on disk. A link of Ravine's to an app that is gone,
+/// as one opened from its disk image or moved since, runs nothing: it is said to be absent, and
+/// `install` moves it to the app that asks.
 pub fn state(gpa: std.mem.Allocator, opts: Options) Error!State {
+    var found = try find(gpa, opts);
+    if (found.status == .linked and !std.mem.eql(u8, found.target_path.?, opts.app_ravine_path) and isGone(found.target_path.?)) {
+        found.become(gpa, .absent, null);
+    }
+    return found;
+}
+
+/// Whether nothing is at `path`, every link of it followed.
+fn isGone(path: []const u8) bool {
+    var path_buf: sys.PathBuf = undefined;
+    const path_z = sys.pathZ(&path_buf, "{s}", .{path}) catch return false;
+    var real_buf: [sys.path_max]u8 = undefined;
+    _ = sys.realpath(path_z, &real_buf) catch |err| return switch (err) {
+        error.NotFound => true,
+        // It is there, or it cannot be told.
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => false,
+    };
+    return false;
+}
+
+/// `state`, a link of Ravine's said to be linked whether its app is there or not.
+fn find(gpa: std.mem.Allocator, opts: Options) Error!State {
     if (!validHomeDir(opts.home_dir)) return error.InvalidHomeDir;
     const path_env = opts.path_env orelse (sys.getenv("PATH") orelse "");
 
@@ -156,7 +181,7 @@ pub fn install(gpa: std.mem.Allocator, opts: Options) Error!State {
     if (!validHomeDir(opts.home_dir)) return error.InvalidHomeDir;
     try validateAppRavinePath(opts.app_ravine_path);
 
-    var cur = try state(gpa, opts);
+    var cur = try find(gpa, opts);
     errdefer cur.deinit(gpa);
     switch (cur.status) {
         .file_in_way => return cur,
@@ -176,7 +201,7 @@ pub fn install(gpa: std.mem.Allocator, opts: Options) Error!State {
             if (c.symlink(app_z.ptr, link_z.ptr) != 0) switch (c.errno(@as(c_int, -1))) {
                 // Another file appeared meanwhile: it is looked at again, and left as it is.
                 .EXIST => {
-                    const found = try state(gpa, opts);
+                    const found = try find(gpa, opts);
                     cur.deinit(gpa);
                     return found;
                 },
@@ -195,7 +220,7 @@ pub fn install(gpa: std.mem.Allocator, opts: Options) Error!State {
 pub fn remove(gpa: std.mem.Allocator, opts: Options) Error!State {
     if (!validHomeDir(opts.home_dir)) return error.InvalidHomeDir;
 
-    var cur = try state(gpa, opts);
+    var cur = try find(gpa, opts);
     switch (cur.status) {
         .absent, .file_in_way => return cur,
         .linked => {},
@@ -817,6 +842,50 @@ test "install atomically relinks when an existing symlink points to a moved Ravi
     const on_disk = try readlinkAlloc(gpa, link);
     defer gpa.free(on_disk);
     try testing.expectEqualStrings(new_ravine, on_disk);
+}
+
+test "a link to an app that is gone is said to be no command, is moved by an install, and is removed" {
+    const gpa = testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    const root = td.path();
+    var buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ "home", "bin", "Applications", "Applications/Ravine.app", "Applications/Ravine.app/Contents", "Applications/Ravine.app/Contents/Helpers" }) |sub| {
+        try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/{s}", .{ root, sub }));
+    }
+    var app_buf: sys.PathBuf = undefined;
+    const app = try sys.pathZ(&app_buf, "{s}/Applications/Ravine.app/Contents/Helpers/ravine", .{root});
+    try testdir.writeFile(root, "Applications/Ravine.app/Contents/Helpers/ravine", "x");
+    var home_buf: sys.PathBuf = undefined;
+    var bin_buf: sys.PathBuf = undefined;
+    const opts: Options = .{
+        .app_ravine_path = app,
+        .path_env = try sys.pathZ(&bin_buf, "{s}/bin", .{root}),
+        .home_dir = try sys.pathZ(&home_buf, "{s}/home", .{root}),
+        .include_macos_standard_dirs = false,
+    };
+    var link_buf: sys.PathBuf = undefined;
+    const link = try sys.pathZ(&link_buf, "{s}/bin/ravine", .{root});
+    // As the app opened from its disk image made it, before the image was ejected.
+    try testing.expectEqual(@as(c_int, 0), c.symlink("/Volumes/Ravine gone/Ravine.app/Contents/Helpers/ravine", link.ptr));
+    var before = try state(gpa, opts);
+    defer before.deinit(gpa);
+    try testing.expectEqual(Status.absent, before.status);
+    try testing.expectEqualStrings(link, before.link_path);
+    var installed = try install(gpa, opts);
+    defer installed.deinit(gpa);
+    var after = try state(gpa, opts);
+    defer after.deinit(gpa);
+    for ([_]*const State{ &installed, &after }) |now| {
+        try testing.expectEqual(Status.linked, now.status);
+        try testing.expectEqualStrings(app, now.target_path.?);
+    }
+    // One whose app is gone is still Ravine's own to remove.
+    try sys.unlink(link);
+    try testing.expectEqual(@as(c_int, 0), c.symlink("/Volumes/Ravine gone/Ravine.app/Contents/Helpers/ravine", link.ptr));
+    var removed = try remove(gpa, opts);
+    defer removed.deinit(gpa);
+    try testing.expectError(error.NotFound, sys.stat(link));
 }
 
 test "remove unlinks a Ravine symlink and refuses to remove a foreign file or symlink" {
