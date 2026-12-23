@@ -1,11 +1,105 @@
 import AppKit
 import Foundation
+import Observation
 import RavineClient
 import SwiftUI
 import Testing
 
 @testable import RavineAppCore
 @testable import RavineAppUI
+
+/// The lists of the other lenses go where a key or another lens takes the selection.
+@MainActor
+@Suite struct LensListTests {
+    private static func scrolls(under view: NSView?) -> [NSScrollView] {
+        guard let view else { return [] }
+        return [view as? NSScrollView].compactMap { $0 } + view.subviews.flatMap(scrolls)
+    }
+
+    /// A list of `rows` rows in a window that shows fourteen: how far down it is.
+    private static func place(_ hosted: HostedView, rows: Int) -> CGFloat? {
+        scrolls(under: hosted.window.contentView)
+            .first { ($0.documentView?.frame.height ?? 0) >= CGFloat(rows) * DesignTokens.Layout.rowHeight }?.contentView.bounds.minY
+    }
+
+    private func open(_ lines: [(String, [String: Any])]) async throws -> (h: Harness, computer: UInt64) {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = lines.enumerated().map { at, line in
+                Wire.recordLine(
+                    seq: UInt64(1001 + at), history: Wire.historyHex(1), eventSeq: 1, computer: c,
+                    timeNs: 1_764_000_000_000_000_000 + Int64(at) * 1_000_000, kind: line.0, fields: line.1, outside: "boundary")
+            }
+        }
+        #expect(await h.store.loadRecords(computer: c, full: true))
+        return (h, c)
+    }
+
+    @Test func theNetworkListFollowsItsSelection() async throws {
+        let (h, c) = try await open((100..<200).map { ("host_reached", ["host": "h\($0).example", "id": $0, "way": "ended"]) })
+        // Asked for by another lens before the list is there.
+        let asked = HostedView(
+            NetworkLensView(store: h.store, computerId: c, scope: .live, showsInspector: false, selectedHostRequest: "h190.example"),
+            width: 600, height: 400)
+        await asked.settle { (Self.place(asked, rows: 100) ?? 0) > 1_000 }
+        #expect(try #require(Self.place(asked, rows: 100)) > 1_000)
+        asked.close()
+        await h.stop()
+    }
+
+    @Test func theTrafficListFollowsItsSelection() async throws {
+        let (h, c) = try await open((100..<200).map {
+            ("model_call", ["id": $0, "request": 1, "side": "request", "fact": "model_asked=gpt-6"])
+        })
+        let asked = HostedView(
+            TrafficLensView(
+                store: h.store, computerId: c, scope: .live, showsInspector: false,
+                selectedLineRequest: RecordLineID(scope: .computer(c), seq: 1005)),
+            width: 600, height: 400)
+        await asked.settle { (Self.place(asked, rows: 100) ?? 0) > 1_000 }
+        #expect(try #require(Self.place(asked, rows: 100)) > 1_000)
+        asked.close()
+        await h.stop()
+    }
+
+    /// Down goes to the next row and brings the list along; Up at the top of it brings the row above
+    /// out from under the header.
+    @Test func theDiffListFollowsTheKeys() async throws {
+        let (h, c) = try await open([])
+        h.engine.locked {
+            h.engine.diff = CheckpointDiff(
+                rows: (100..<200).map { Wire.decode(DiffRow.self, ["path": "/f\($0)", "kind": "added", "size_after": 1]) }, gaps: [])
+            h.engine.checkpoints[c] = [(1, nil), (2, 1)].map { .init(id: $0.0, parent: $0.1, createdAtNs: 1_764_000_000_000_000_000 + Int64($0.0)) }
+        }
+        _ = await h.store.loadCheckpoints(computer: c)
+        let keys = Keys()
+        let hosted = HostedView(Lens(store: h.store, computer: c, keys: keys), width: 600, height: 400)
+        await hosted.settle { Self.place(hosted, rows: 100) != nil }
+        #expect(Self.place(hosted, rows: 100) == 0)
+        for _ in 0..<40 {
+            keys.event = LensStepEvent(lens: .diff, action: .step(1))
+            await hosted.settle(for: 2)
+        }
+        await hosted.settle { (Self.place(hosted, rows: 100) ?? 0) > 500 }
+        #expect(try #require(Self.place(hosted, rows: 100)) > 500)
+        hosted.close()
+        await h.stop()
+    }
+
+    @Observable @MainActor final class Keys { var event: LensStepEvent? }
+
+    private struct Lens: View {
+        let store: RavineStore
+        let computer: UInt64
+        let keys: Keys
+
+        var body: some View {
+            DiffPaneView(store: store, computerId: computer, scope: .live, showsInspector: false, stepEvent: keys.event)
+        }
+    }
+}
 
 /// The Record's list as it stands in its window: it stays where the reader put it while lines come,
 /// runs grow and connections drop.

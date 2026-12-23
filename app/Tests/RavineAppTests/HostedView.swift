@@ -41,6 +41,14 @@ final class HostedView {
         return field.currentEditor() as? NSTextView
     }
 
+    /// Lets SwiftUI take in what changed, `turns` times over.
+    func settle(for turns: Int) async {
+        for _ in 0..<turns {
+            host.layoutSubtreeIfNeeded()
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     /// Lets SwiftUI take in what changed, until `done` holds or half a second went by.
     @discardableResult
     func settle(until done: () -> Bool = { false }) async -> Bool {

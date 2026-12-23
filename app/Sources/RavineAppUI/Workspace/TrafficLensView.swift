@@ -24,6 +24,7 @@ struct TrafficLensView: View {
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectionId: String?
+    @State private var reveal: RowReveal<String>?
     @State private var cache = LastValueCache<SpanLinesKey, TrafficCalls>()
     @Environment(\.palette) private var palette
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
@@ -87,6 +88,7 @@ struct TrafficLensView: View {
                             store: store,
                             conversations: filteredConversations,
                             selectionId: selectedRequest?.id,
+                            reveal: reveal,
                             whole: whole,
                             onSelect: { selectionId = $0 },
                             onDoubleClick: { id in
@@ -125,7 +127,7 @@ struct TrafficLensView: View {
         }
         .onChange(of: selectedLineRequest, initial: true) { _, line in
             guard let line, let request = TrafficConversation.request(holding: line, in: allConversations) else { return }
-            selectionId = request.id
+            show(request.id, among: filteredConversations)
         }
         .onChange(of: stepEvent) { _, event in
             guard let event else { return }
@@ -133,16 +135,22 @@ struct TrafficLensView: View {
             guard !flat.isEmpty else { return }
             switch event.action {
             case .newest:
-                selectionId = flat[0].id
+                show(flat[0].id, among: filteredConversations)
             case .step(let delta):
                 let cur = selectedRequest.flatMap { sel in flat.firstIndex { $0.id == sel.id } } ?? 0
                 let next = min(max(cur + delta, 0), flat.count - 1)
-                selectionId = flat[next].id
+                show(flat[next].id, among: filteredConversations)
             }
         }
         .onChange(of: selectionSpan, initial: true) { _, nextSpan in
             onSelectionSpanChange?(nextSpan)
         }
+    }
+
+    /// Selects a request and brings its row into view.
+    private func show(_ id: String, among conversations: [TrafficConversation]) {
+        selectionId = id
+        reveal = RowReveal(id, among: conversations.flatMap { [$0.id] + $0.requests.map(\.id) })
     }
 
     private func resolveSelected(in conversations: [TrafficConversation]) -> TrafficRequestEntry? {
@@ -684,6 +692,7 @@ private struct TrafficConversationList: View {
     let store: RavineStore
     let conversations: [TrafficConversation]
     let selectionId: String?
+    let reveal: RowReveal<String>?
     let whole: SpanWholeness
     let onSelect: (String) -> Void
     let onDoubleClick: (String) -> Void
@@ -691,7 +700,7 @@ private struct TrafficConversationList: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        ScrollView {
+        RevealingList(reveal: reveal) { ScrollView {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 ForEach(conversations) { conv in
                     Section {
@@ -710,7 +719,7 @@ private struct TrafficConversationList: View {
             }
         }
         .defaultScrollAnchor(.top)
-        .workspaceHardScrollTop()
+        .workspaceHardScrollTop() }
     }
 
     private func conversationHeader(_ conv: TrafficConversation) -> some View {

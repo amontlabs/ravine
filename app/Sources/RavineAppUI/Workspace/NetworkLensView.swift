@@ -23,6 +23,7 @@ struct NetworkLensView: View {
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectedHost: String?
+    @State private var reveal: RowReveal<String>?
     @State private var cache = LastValueCache<SpanLinesKey, [NetworkHostTally.Entry]>()
     @Environment(\.palette) private var palette
     @Environment(\.shellState) private var shell
@@ -65,6 +66,7 @@ struct NetworkLensView: View {
                                 entries: shown,
                                 whole: whole,
                                 selection: selected?.host,
+                                reveal: reveal,
                                 hasFilter: !effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                                 onSelect: select,
                                 onDoubleClick: { host in
@@ -112,17 +114,21 @@ struct NetworkLensView: View {
             onCountChange?(count)
         }
         .onChange(of: selectedHostRequest, initial: true) { _, requested in
-            if let requested { select(requested) }
+            guard let requested else { return }
+            select(requested)
+            reveal = RowReveal(requested)
         }
         .onChange(of: stepEvent) { _, event in
             guard let event, !shown.isEmpty else { return }
             switch event.action {
             case .newest:
                 select(shown[0].host)
+                reveal = RowReveal(shown[0].host)
             case .step(let delta):
                 let cur = selected.flatMap { sel in shown.firstIndex { $0.host == sel.host } } ?? 0
                 let next = min(max(cur + delta, 0), shown.count - 1)
                 select(shown[next].host)
+                reveal = RowReveal(shown[next].host)
             }
         }
         .onChange(of: selectionSpan, initial: true) { _, nextSpan in
@@ -276,6 +282,7 @@ private struct NetworkHostTable: View {
     let entries: [NetworkHostTally.Entry]
     let whole: SpanWholeness
     let selection: String?
+    let reveal: RowReveal<String>?
     let hasFilter: Bool
     let onSelect: (String) -> Void
     let onDoubleClick: (String) -> Void
@@ -298,7 +305,7 @@ private struct NetworkHostTable: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
+                RevealingList(reveal: reveal) { ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(entries) { entry in
                             NetworkHostRowView(
@@ -310,7 +317,7 @@ private struct NetworkHostTable: View {
                         }
                     }
                 }
-                .workspaceHardScrollTop()
+                .workspaceHardScrollTop() }
             }
         }
     }

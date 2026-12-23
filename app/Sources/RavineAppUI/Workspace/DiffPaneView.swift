@@ -30,6 +30,7 @@ struct DiffPaneView: View {
     }
 
     @State private var selection: Selection?
+    @State private var reveal: RowReveal<Selection>?
     @State private var factsCache = LastValueCache<DiffFactsKey, RecordedFacts>()
     @Environment(\.palette) private var palette
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
@@ -102,7 +103,9 @@ struct DiffPaneView: View {
             onCountChange?(count)
         }
         .onChange(of: selectedPathRequest, initial: true) { _, requested in
-            if let requested { selection = .path(FilePath(requested)) }
+            guard let requested else { return }
+            selection = .path(FilePath(requested))
+            reveal = RowReveal(.path(FilePath(requested)))
         }
         .onChange(of: stepEvent) { _, event in
             guard let event else { return }
@@ -115,6 +118,7 @@ struct DiffPaneView: View {
                 let cur = resolvedSelection.flatMap { items.firstIndex(of: $0) }
                 selection = cur.map { items[min(max($0 + delta, 0), items.count - 1)] } ?? items.first
             }
+            reveal = selection.map { RowReveal($0) }
         }
         .onChange(of: selectionSpan, initial: true) { _, span in
             onSelectionSpanChange?(span)
@@ -303,6 +307,7 @@ struct DiffPaneView: View {
                         rows: shownRows,
                         gaps: facts.gaps,
                         selection: resolvedSelection,
+                        reveal: reveal,
                         query: effectiveQuery,
                         onSelect: { selection = $0 },
                         onDoubleClick: { next in
@@ -652,10 +657,20 @@ struct DiffGapItem: Identifiable, Equatable {
 
 // MARK: - File list
 
+/// The rows of the list go by what selects them.
+private extension DiffRow {
+    var listID: DiffPaneView.Selection { .path(file) }
+}
+
+private extension DiffGapItem {
+    var listID: DiffPaneView.Selection { .gap(id) }
+}
+
 private struct DiffFileList: View {
     let rows: [DiffRow]
     let gaps: [DiffGapItem]
     let selection: DiffPaneView.Selection?
+    let reveal: RowReveal<DiffPaneView.Selection>?
     let query: String
     let onSelect: (DiffPaneView.Selection) -> Void
     let onDoubleClick: (DiffPaneView.Selection) -> Void
@@ -675,14 +690,14 @@ private struct DiffFileList: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView {
+            RevealingList(reveal: reveal) { ScrollView {
                 LazyVStack(spacing: 0) {
                     DiffGapRows(gaps: gaps, selection: selection) { id in
                         onSelect(.gap(id))
                     } onDoubleClick: { id in
                         onDoubleClick(.gap(id))
                     }
-                    ForEach(rows, id: \.file) { row in
+                    ForEach(rows, id: \.listID) { row in
                         let selected = selection == .path(row.file)
                         DiffFileRow(row: row, isSelected: selected) {
                             onSelect(.path(row.file))
@@ -702,7 +717,7 @@ private struct DiffFileList: View {
                     }
                 }
             }
-            .workspaceHardScrollTop()
+            .workspaceHardScrollTop() }
         }
     }
 }
@@ -716,7 +731,7 @@ private struct DiffGapRows: View {
     var onDoubleClick: ((String) -> Void)? = nil
 
     var body: some View {
-        ForEach(gaps) { gap in
+        ForEach(gaps, id: \.listID) { gap in
             DiffGapRowView(
                 gap: gap,
                 isSelected: selection == .gap(gap.id),

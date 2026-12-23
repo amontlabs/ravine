@@ -377,6 +377,40 @@ struct SpanLinesKey: Equatable {
     }
 }
 
+// MARK: - A list that follows its selection
+
+/// A row a list brings into view: the one a key moved to, or that another lens asked for. A click asks for
+/// none, since its row is in view. Each has its own `id`, so the same row can be asked for again.
+struct RowReveal<Row: Hashable>: Equatable {
+    let id = UUID()
+    let row: Row
+    /// The row above, brought into view first: a header that stays at the top of the list covers the row under it.
+    var above: Row?
+
+    /// The reveal of `row` among `rows`, in the order they are shown.
+    init(_ row: Row, among rows: [Row] = []) {
+        self.row = row
+        above = rows.firstIndex(of: row).flatMap { $0 > 0 ? rows[$0 - 1] : nil }
+    }
+}
+
+/// Scrolls the list in `content` as little as it takes to show the row asked for, at once when the list
+/// comes after the request.
+struct RevealingList<Row: Hashable, Content: View>: View {
+    let reveal: RowReveal<Row>?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            content.onChange(of: reveal, initial: true) { _, reveal in
+                guard let reveal else { return }
+                if let above = reveal.above { proxy.scrollTo(above) }
+                proxy.scrollTo(reveal.row)
+            }
+        }
+    }
+}
+
 // MARK: - Shared Workbench Inspector Primitives
 
 /// Shared 340pt sliding Inspector shell (`e1` surface, 36pt header with bottom hairline and close
