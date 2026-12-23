@@ -414,6 +414,13 @@ pub const Hook = struct {
         self.mutex.lock();
     }
 
+    /// As `enter`, when nobody has the lock. False when somebody has: nothing is taken then.
+    pub fn tryEnter(self: *Hook) bool {
+        if (!self.mutex.tryLock()) return false;
+        _ = self.callers.fetchAdd(1, .acq_rel);
+        return true;
+    }
+
     pub fn leave(self: *Hook) void {
         _ = self.callers.fetchSub(1, .acq_rel);
         self.cleared.broadcast();

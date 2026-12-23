@@ -1023,14 +1023,38 @@ pub const Runner = struct {
     /// gvproxy started again when it ended by itself, and the computer paused when the store
     /// failed a copy or a flush.
     fn tickLoop(r: *Runner) void {
+        var aged_at: ?u64 = null;
         while (!r.stopping.load(.acquire)) {
             r.sleepOrWake(r.opts.tick_ms);
             if (r.stopping.load(.acquire)) return;
-            if (r.hook_ready) r.hook.nudge();
+            if (r.hook_ready) {
+                r.hook.nudge();
+                r.ageBlocks(&aged_at);
+            }
             r.tick();
             // With no lock of the runner's: a monitor that does not read is waited for, briefly.
             r.sayOwed();
         }
+    }
+
+    /// Tells the observer how long the computer ran since `last`, for the blocks that wait for a commit.
+    /// Not while the guest has the hook's lock, which it may keep for as long as a copy takes: the next
+    /// tick tells it then.
+    fn ageBlocks(r: *Runner, last: *?u64) void {
+        const obs = r.obs orelse return;
+        const now = sys.tryAwakeNs() catch return;
+        r.mutex.lock();
+        const runs = switch (r.phase) {
+            .booted => true,
+            .waiting, .holding, .paused, .exited => false,
+        };
+        r.mutex.unlock();
+        if (runs) {
+            if (!r.hook.tryEnter()) return;
+            defer r.hook.leave();
+            obs.ageLoose(now -| (last.* orelse now));
+        }
+        last.* = now;
     }
 
     fn tick(r: *Runner) void {
@@ -1125,6 +1149,7 @@ pub const Runner = struct {
     /// settled without them, and every opinion that leaves written.
     fn lastOpinions(r: *Runner) void {
         if (!r.bridge_ready) return;
+        if (r.obs) |obs| obs.finishLoose();
         r.bridge_mutex.lock();
         defer r.letBridgeGo();
         // The rings are read from the helper's own mapping, which stays until the end; with none,

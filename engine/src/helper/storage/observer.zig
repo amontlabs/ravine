@@ -14,9 +14,12 @@
 //! - any other block of the filesystem's own is `unowned`.
 //!
 //! Every fact of a journal block has `metadata = true`. A data block written in place gives a
-//! `write` of the file whose extents hold it, or `unowned`; a block written in place with the
-//! bytes of its last commit is the checkpoint, and lets that copy go. A fact read from a journal
-//! without checksums says `checksum_unchecked`.
+//! `write` of the file whose extents hold it. One that no file is known to hold waits for the transactions
+//! under way (`loose.zig`), which may give it to a file: a `write` of that file then, but when the
+//! transaction names the block already, in a change of the file's blocks; nothing when the transaction can
+//! have given it and taken it back; else `unowned`. A block written in place with the bytes of its last
+//! commit is the checkpoint, and lets that copy go. A fact read from a journal without checksums says
+//! `checksum_unchecked`.
 //!
 //! The log is followed from the journal's superblock: a rewrite of it says where the kernel goes
 //! on, and a clean mount starts one sequence past it. A transaction that cannot be read, or that
@@ -60,6 +63,7 @@ const ext4 = @import("ext4.zig");
 const meta_csum = @import("csum.zig");
 const jbd2 = @import("jbd2.zig");
 const names_mod = @import("names.zig");
+const loose_mod = @import("loose.zig");
 
 const Names = names_mod.Names;
 const types = matcher.types;
@@ -88,6 +92,9 @@ pub const Limits = struct {
     said: u32 = 1 << 17,
     /// Blocks of extent trees read in one call of the write hook.
     tree_reads: u32 = 4096,
+    /// Runs of blocks written in place that wait for the transaction that says whose they are, of those that
+    /// landed since the last one and of those before it.
+    loose: u32 = 4096,
     /// Where the journal was at the disk's first start (`Observer.journalPlace`), or null when nobody knows.
     journal_place: ?u64 = null,
 };
@@ -294,6 +301,18 @@ const Known = struct {
         return if (after == 0) null else after - 1;
     }
 
+    /// The file that holds block `b`, if one does, and the first block past it that is not so.
+    fn upTo(self: *const Known, b: u64) struct { file: ?Hit, end: u64 } {
+        const i = self.floor(b);
+        if (i) |x| {
+            const r = self.runs[self.order[x]];
+            const f = self.files[r.file];
+            if (b - r.start < r.len) return .{ .file = .{ .ino = f.ino, .gen = f.gen, .lists = r.lists }, .end = r.start + r.len };
+        }
+        const next = if (i) |x| x + 1 else 0;
+        return .{ .file = null, .end = if (next < self.count) self.runs[self.order[next]].start else std.math.maxInt(u64) };
+    }
+
     /// The file whose run holds block `b`; it becomes the newest.
     fn lookup(self: *Known, b: u64) ?Hit {
         const i = self.floor(b) orelse return null;
@@ -497,6 +516,8 @@ const Marks = struct {
     made: u32 = 0,
     replaced: u32 = 0,
     named: u32 = 0,
+    /// The blocks it holds were said.
+    blocks_said: u32 = 0,
     /// Is a directory or was one, and of those: one that is gone, and one whose names were all
     /// known before.
     dirs: u32 = 0,
@@ -710,6 +731,9 @@ pub const Observer = struct {
     shadow_at: Table(u64, u32),
     dirs: Known,
     owners: Known,
+    loose: loose_mod.Loose = .{},
+    /// How long the computer ran since the last commit, or since the first of them landed when that is less.
+    loose_age: u64 = 0,
     names: Names = .{},
     /// Changes with whatever may change what is known of a block.
     version: u64 = 0,
@@ -833,6 +857,7 @@ pub const Observer = struct {
         self.shadow_at = try Table(u64, u32).init(gpa, limits.shadows);
         self.dirs = try Known.init(gpa, limits.dir_blocks);
         self.owners = try Known.init(gpa, limits.owners);
+        self.loose = try loose_mod.Loose.init(gpa, limits.loose);
         self.names = try Names.init(gpa, limits.names, self.geo.inodes_count);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
         self.rewritten = try gpa.alloc(?bool, limits.journal_blocks);
@@ -879,6 +904,7 @@ pub const Observer = struct {
         self.shadow_at.deinit(gpa);
         self.dirs.deinit(gpa);
         self.owners.deinit(gpa);
+        self.loose.deinit(gpa);
         self.names.deinit(gpa);
         self.logged.deinit(gpa);
         gpa.free(self.meta);
@@ -1591,6 +1617,9 @@ pub const Observer = struct {
             return self.again(x);
         }
         if (self.tail.pos == 0 or x.pos == 0) {
+            // The kernel empties its log once every transaction is committed and none runs, and it does so
+            // before it powers off: none will say whose a block is that still waits.
+            if (x.pos == 0) self.settleLoose(0, false);
             self.begin(x);
             self.head = x;
             self.head_known = x.pos != 0;
@@ -1681,6 +1710,7 @@ pub const Observer = struct {
 
     /// Nothing is known any more of the log, nor of what it gives, until a superblock says where it is.
     fn lose(self: *Observer) void {
+        self.finishLoose();
         self.following = .lost;
         self.version +%= 1;
         self.epoch +%= 1;
@@ -1896,13 +1926,143 @@ pub const Observer = struct {
         };
         const owner: ?types.FileKey = if (file) |o| .{ .dev = self.dev, .ino = o.ino, .gen = o.gen } else null;
         const op: types.FileOp = if (owner != null) .write else .unowned;
+        var unsure = false;
+        if (owner == null and self.geo.within(b, 1)) switch (self.following) {
+            .whole, .found, .again => {
+                if (self.loose.keep(b)) return;
+                unsure = true;
+            },
+            // No transaction will say whose it is.
+            .off, .lost => {},
+        };
         if (pending.*) |*p| {
             // A fact held has an owner or is of none, and its operation says no more than that.
-            const same = if (p.file) |f| (if (owner) |o| f.eql(o) else false) else owner == null;
+            const same = if (p.file) |f| (if (owner) |o| f.eql(o) else false) else owner == null and p.beside.unsure == unsure;
             if (same and joins(p, b)) return;
             self.say(pending);
         }
-        pending.* = ofBlock(b, .{ .op = op, .file = owner });
+        pending.* = ofBlock(b, .{ .op = op, .file = owner, .beside = .{ .unsure = unsure } });
+    }
+
+    /// Says the blocks that still wait for a transaction that will not come, or be read: whose they are is
+    /// not known.
+    pub fn finishLoose(self: *Observer) void {
+        var pending: ?FileFact = null;
+        for (self.loose.older.slice()) |r| self.sayOlder(0, r, true, &pending);
+        for (self.loose.fresh.slice()) |r| self.sayPart(0, .{ .op = .unowned, .beside = .{ .unsure = true } }, r.start, r.len, &pending);
+        self.loose.older.clear();
+        self.loose.fresh.clear();
+        self.loose_age = 0;
+        self.sayFact(0, &pending);
+    }
+
+    /// The computer ran for `ns` more. Says the blocks that wait once no transaction committed for a minute:
+    /// the guest's kernel commits every half minute, unless it was told otherwise.
+    pub fn ageLoose(self: *Observer, ns: u64) void {
+        if (self.loose.isEmpty()) return;
+        self.loose_age +|= ns;
+        if (self.loose_age >= 60 * std.time.ns_per_s) self.finishLoose();
+    }
+
+    /// Whether block `block` waits for the transaction that says whose it is.
+    pub fn waitsForOwner(self: *const Observer, block: u64) bool {
+        return self.loose.meets(block, 1);
+    }
+
+    /// Says whose the blocks are that waited, now that transaction `seq` was told (0 for none). Those that
+    /// landed since the one before can wait for one more, when `one_more` can come.
+    fn settleLoose(self: *Observer, seq: u32, one_more: bool) void {
+        var pending: ?FileFact = null;
+        self.loose_age = 0;
+        for (self.loose.older.slice()) |r| self.sayOlder(seq, r, false, &pending);
+        self.loose.older.clear();
+        // One can have been on its way to the log when they landed, and the one that ran then is the next.
+        for (self.loose.fresh.slice()) |r| self.sayRun(seq, r, one_more, &pending);
+        self.loose.fresh.clear();
+        self.sayFact(seq, &pending);
+    }
+
+    /// The earlier write of a block written again may have been replaced by another file's data.
+    fn sayOlder(self: *Observer, seq: u32, r: loose_mod.Run, stopped: bool, pending: *?FileFact) void {
+        var b = r.start;
+        const fresh = self.loose.fresh.slice();
+        var at = self.loose.fresh.from(b);
+        while (b < r.end()) {
+            const to = if (at < fresh.len) @min(r.end(), fresh[at].start) else r.end();
+            if (to > b) {
+                if (stopped) {
+                    if (!r.given) self.sayPart(seq, .{ .op = .unowned, .beside = .{ .unsure = true } }, b, to - b, pending);
+                } else self.sayRun(seq, .{ .start = b, .len = to - b, .given = r.given }, false, pending);
+            }
+            if (to == r.end()) break;
+            b = fresh[at].end();
+            at += 1;
+        }
+    }
+
+    /// The blocks of `r`, by the file that holds them. Those that none holds can wait one more transaction.
+    fn sayRun(self: *Observer, seq: u32, r: loose_mod.Run, may_wait: bool, pending: *?FileFact) void {
+        var b = r.start;
+        while (b < r.end()) {
+            const held = self.owners.upTo(b);
+            var to = @min(r.end(), held.end);
+            defer b = to;
+            if (held.file) |f| {
+                if (f.lists or self.isMarked(f.ino, "blocks_said")) continue;
+                self.sayPart(seq, .{ .op = .write, .file = .{ .dev = self.dev, .ino = f.ino, .gen = f.gen } }, b, to - b, pending);
+                continue;
+            }
+            to = @min(to, self.groupEnd(b));
+            const given = r.given or self.changesFree(b);
+            if (may_wait and self.loose.older.append(.{ .start = b, .len = to - b, .given = given })) continue;
+            if (may_wait or !given) self.sayPart(seq, .{ .op = .unowned, .beside = .{ .unsure = may_wait } }, b, to - b, pending);
+        }
+    }
+
+    /// Adds blocks to the fact held, when it is of the same; else says that one and holds another.
+    fn sayPart(self: *Observer, seq: u32, f: FileFact, start: u64, len: u64, pending: *?FileFact) void {
+        if (pending.*) |*p| {
+            const same = p.op == f.op and p.beside.unsure == f.beside.unsure and if (p.file) |x| (if (f.file) |y| x.eql(y) else false) else f.file == null;
+            const last = &p.ranges[p.range_count - 1];
+            if (same and last.start + last.len == start) {
+                last.len += len;
+                return;
+            }
+            if (same and p.range_count < p.ranges.len) {
+                p.ranges[p.range_count] = .{ .start = start, .len = len };
+                p.range_count += 1;
+                return;
+            }
+            self.sayFact(seq, pending);
+        }
+        var one = f;
+        one.ranges[0] = .{ .start = start, .len = len };
+        one.range_count = 1;
+        pending.* = one;
+    }
+
+    /// Says the fact held of transaction `seq`, with the state it leaves the file in.
+    fn sayFact(self: *Observer, seq: u32, pending: *?FileFact) void {
+        var f = pending.* orelse return;
+        pending.* = null;
+        if (f.file) |k| if (self.inode(@intCast(k.ino))) |n| {
+            f.mode = n.mode;
+            f.size = n.size;
+            f.links = namesOf(&n);
+        } else |_| self.gap(.{ .reason = .structure, .commit = seq, .ino = @intCast(k.ino) });
+        self.fact(seq, f);
+    }
+
+    /// The first block past the group block `b` is in.
+    fn groupEnd(self: *const Observer, b: u64) u64 {
+        if (b < self.geo.first_data) return self.geo.first_data;
+        return self.geo.first_data + ((b - self.geo.first_data) / self.geo.bpg + 1) * self.geo.bpg;
+    }
+
+    /// Whether the transaction being applied gives the bitmap that says whether block `b` is free.
+    fn changesFree(self: *const Observer, b: u64) bool {
+        if (!self.geo.within(b, 1) or b < self.geo.first_data) return false;
+        return self.txn_at.get(self.geo.groups[@intCast((b - self.geo.first_data) / self.geo.bpg)].bbitmap) != null;
     }
 
     /// Block `b`, of the filesystem's own, was written in place with bytes no commit accounts for.
@@ -2054,6 +2214,7 @@ pub const Observer = struct {
         @memset(self.rewritten[0..tags.len], null);
         self.left_out = 0;
         self.tell(seq, tags, self.txn_inodes[0..tags.len]);
+        self.settleLoose(seq, true);
         const took = self.takeBack(sup, freed_own);
         self.applying = false;
         if (self.left_out > 0) self.gap(.{ .reason = .left_out, .commit = seq, .events = self.left_out });
@@ -2197,6 +2358,7 @@ pub const Observer = struct {
                     continue;
                 };
                 if (got.extents > 0) self.blocksChanged(seq, key, &n, self.exts[0..got.extents], .{});
+                if (self.markOf(ino)) |x| x.of.blocks_said |= x.bit;
             }
         }
     }
@@ -2447,7 +2609,10 @@ pub const Observer = struct {
         };
         self.fact(seq, ofBlock(b, .{ .op = .change, .file = key, .what = what, .beside = beside, .mode = n.mode, .size = n.size, .links = namesOf(n), .metadata = true }));
         if (blocks_moved) {
-            if (exts) |e| self.blocksChanged(seq, key, n, e, .{ .freed = beside.freed });
+            if (exts) |e| {
+                self.blocksChanged(seq, key, n, e, .{ .freed = beside.freed });
+                if (self.markOf(ino)) |x| x.of.blocks_said |= x.bit;
+            }
         }
     }
 
@@ -4638,6 +4803,7 @@ test "a copy the log holds past the last commit seen, written over once it was l
         r.write(&obs, image.journal_block + 4, &desc);
         try testing.expectEqual(@as(usize, 2), r.rec.gaps());
         r.write(&obs, image.root_block, &forged);
+        obs.finishLoose();
         try testing.expectEqual(@as(usize, 3), r.rec.events.items.len);
         try testing.expect(std.mem.eql(u8, &logGives(r.disk, image.root_block).?, &forged));
         try testing.expect(obs.names.of(12) == null);
@@ -5312,6 +5478,7 @@ test "a copy in the journal written over, then its block in place: each is said"
         }
         r.write(&obs, image.root_block, &forged);
         // While the log is looked up, whose the block is is not known.
+        obs.finishLoose();
         try testing.expectEqual(@as(usize, @intFromBool(!over)), r.gapsOf(.metadata_outside_journal));
         try testing.expectEqual(@as(usize, @intFromBool(over)), r.facts(.unowned));
     }
@@ -5709,6 +5876,7 @@ test "a kernel's write over what root wrote in a block's place is said" {
         // Root's bytes, then the kernel's own over them: the disk changes back. Then the same again.
         for ([_]*const Block{ &forged, own, own }, 1..) |data, said| {
             r.write(&obs, 45, data);
+            obs.finishLoose();
             try testing.expectEqual(said, r.rec.events.items.len);
         }
         try testing.expectEqual(@as(usize, if (torn) 0 else 2), r.rec.gaps());
@@ -7234,11 +7402,15 @@ test "once the block of a file's inode is written in place, no block is told as 
         try testing.expectEqual(@as(usize, 1), r.rec.gaps());
         r.rec.events.clearRetainingCapacity();
         for ([_]u64{ 30, 31, 33 }) |x| r.write(&obs, x, &@as(Block, @splat(1)));
-        // File 27, whose inode lies in another block, is told as before.
-        for (r.rec.events.items, [_]?u64{ null, null, 27 }) |e, want| switch (e) {
-            .fact => |f| try testing.expectEqual(want, if (f.fact.file) |k| k.ino else null),
-            .gap, .commit => return error.TestUnexpectedResult,
-        };
+        // File 27, whose inode lies in another block, is told as before. The other blocks have
+        // to wait, and at shutdown there is still no inode that can account for them.
+        try testing.expectEqual(@as(usize, 1), r.rec.events.items.len);
+        try testing.expectEqual(@as(u64, 27), r.rec.find(.write).?.file.?.ino);
+        try testing.expect(obs.waitsForOwner(30) and obs.waitsForOwner(31));
+        obs.finishLoose();
+        const left = r.rec.find(.unowned).?;
+        try testing.expect(left.beside.unsure and left.file == null);
+        try testing.expectEqualSlices(types.Blocks, &.{.{ .start = 30, .len = 2 }}, left.blocks());
         // The next change of its inode says which it holds.
         image.writeInode(r.logical, 11, 0x81A4, 11, 1, 31, 1, 11);
         try j.commit(r.logical, r.disk, &.{b}, &r.touched, testing.allocator);

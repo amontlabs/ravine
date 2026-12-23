@@ -353,6 +353,12 @@ const Watch = struct {
         }
     }
 
+    /// The blocks the facts name, in order: those that wait for a commit are said now.
+    fn told(w: *Watch, out: *std.ArrayList(u64)) !void {
+        w.obs.finishLoose();
+        try w.heard.blocks(out);
+    }
+
     fn deinit(w: *Watch) void {
         w.obs.deinit();
         w.heard.deinit();
@@ -378,7 +384,7 @@ test "a write of more than a MiB reaches the observer in its pieces, each at its
     try testing.expectEqual(@as(u64, 2), r.hook.stats.written_calls);
     var got: std.ArrayList(u64) = .empty;
     defer got.deinit(gpa);
-    try w.heard.blocks(&got);
+    try w.told(&got);
     try testing.expectEqual(@as(usize, 384), got.items.len);
     for (got.items, 0..) |b, i| try testing.expectEqual(first + i, b);
     try testing.expectEqual(@as(usize, 0), w.heard.gaps(.partial_block));
@@ -398,7 +404,7 @@ test "a write that does not start or end on a block says each part as a gap, nev
     try r.land(at, &@as([2 * bs]u8, @splat(0x62)), true);
     var got: std.ArrayList(u64) = .empty;
     defer got.deinit(gpa);
-    try w.heard.blocks(&got);
+    try w.told(&got);
     // The head of block 25 and the tail in block 27 are gaps; block 26 is read whole.
     try testing.expectEqualSlices(u64, &.{image.first_data + 1}, got.items);
     try testing.expectEqual(@as(usize, 2), w.heard.gaps(.partial_block));
@@ -431,7 +437,7 @@ test "the filesystem starts where it starts on the disk: bytes before it are not
     try r.land((16 + 30) * bs, &@as([bs]u8, @splat(3)), true);
     var got: std.ArrayList(u64) = .empty;
     defer got.deinit(gpa);
-    try w.heard.blocks(&got);
+    try w.told(&got);
     try testing.expectEqualSlices(u64, &.{30}, got.items);
 }
 
@@ -502,7 +508,7 @@ test "zeros reach the observer only once they landed, and never from a change th
     try r.done(.write_zeroes, 30 * bs, 2 * bs, true);
     var got: std.ArrayList(u64) = .empty;
     defer got.deinit(gpa);
-    try w.heard.blocks(&got);
+    try w.told(&got);
     try testing.expectEqualSlices(u64, &.{ 30, 31 }, got.items);
     try testing.expectEqual(krun.HookVerdict.proceed, r.before(.discard, 33 * bs + 7, bs));
     try r.done(.discard, 33 * bs + 7, bs, true);
@@ -512,6 +518,19 @@ test "zeros reach the observer only once they landed, and never from a change th
     try testing.expectEqual(@as(usize, 1), w.heard.gaps(.zeroes_unread));
     try testing.expectEqual(@as(u64, 2), r.hook.stats.zeroes);
     try testing.expectEqual(@as(u64, 3), r.hook.stats.discards);
+}
+
+test "who tries the hook's lock has it only when nobody does, and gives it back as any other" {
+    var r: Rig = undefined;
+    try r.init(32, true);
+    defer r.deinit();
+    r.hook.enter();
+    try testing.expect(!r.hook.tryEnter());
+    r.hook.leave();
+    try testing.expect(r.hook.tryEnter());
+    try testing.expect(!r.hook.tryEnter());
+    r.hook.leave();
+    try testing.expectEqual(@as(u32, 0), r.hook.callers.load(.acquire));
 }
 
 /// A control thread asking for a moment while the disk's worker has a change in flight.

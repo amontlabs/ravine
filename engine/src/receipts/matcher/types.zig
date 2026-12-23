@@ -259,7 +259,10 @@ pub const Beside = packed struct(u8) {
     /// The inode is free and was not this file's before the transaction either: a file made and freed
     /// within it.
     unused: bool = false,
-    _pad: u2 = 0,
+    /// Blocks said to be no file's that may be one's: the disk source could not wait for the transaction
+    /// that would say so.
+    unsure: bool = false,
+    _pad: u1 = 0,
 };
 
 /// A range of 4 KiB blocks of the partition.

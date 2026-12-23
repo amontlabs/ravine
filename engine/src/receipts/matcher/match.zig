@@ -364,7 +364,9 @@ const HeldFile = struct {
         accessed: bool,
         /// Its inode was freed, and was not this file's before the transaction either.
         unused: bool,
-        _pad: u7 = 0,
+        /// Its blocks may be a file's.
+        unsure: bool,
+        _pad: u6 = 0,
     },
     range_count: u8,
     ranges: [limits.ranges_per_fact]types.Blocks,
@@ -405,6 +407,7 @@ const HeldFile = struct {
                 .freed = f.op == .change and f.beside.freed,
                 .accessed = f.op == .change and f.beside.accessed,
                 .unused = f.op == .change and f.beside.unused,
+                .unsure = f.op == .unowned and f.beside.unsure,
             },
             .range_count = f.range_count,
             .ranges = f.ranges,
@@ -2170,6 +2173,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 if (h.is.own and !sum.any) sum.reason = .no_key;
                 // It may be a file's whose blocks the disk source forgot.
                 if (!h.is.own and !sum.any and self.forgotten[f.count].blocks and (f.count != self.current or self.blind.any(c))) sum.gap = true;
+                if (h.is.unsure and !sum.any) sum.gap = true;
                 return;
             };
             const here = self.lists.inCommit(self.listOf(f.count, key), c).?;
