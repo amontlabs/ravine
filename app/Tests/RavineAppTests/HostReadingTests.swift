@@ -1,5 +1,6 @@
 import Foundation
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -544,7 +545,7 @@ import Testing
             let row = h.store.projection?.computer(c)
             let allowed = Set(row?.hosts ?? []), listed = allowed.union(row?.readHosts ?? [])
             return BoundaryGhosts(actions: h.store.actions.underWay, computer: c, ports: [])
-                .pendingHostRows(listed: listed, allowed: allowed)
+                .pendingHostRows(listed: listed)
         }
         #expect(rows() == [.init(progress: DesignCopy.Progress.unread, host: "api.stripe.com")])
 
@@ -558,8 +559,161 @@ import Testing
     @Test func anAllowedHostBeingUnreadKeepsItsRow() {
         var ghosts = BoundaryGhosts()
         ghosts.unreading = ["a.example", "b.example"]
-        let rows = ghosts.pendingHostRows(listed: ["a.example"], allowed: ["a.example"])
+        let rows = ghosts.pendingHostRows(listed: ["a.example"])
         #expect(rows == [.init(progress: DesignCopy.Progress.unread, host: "b.example")])
+    }
+
+    /// The engine says a narrower boundary at the call, before the helper cut a connection: a host revoked,
+    /// a mode narrowed and a secret detached stay on their way until it confirms.
+    @Test func aNarrowingStaysPendingUntilConfirmed() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .open)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.allowHost(computer: c, host: "api.stripe.com"))
+        try await h.converge("allowed")
+        h.engine.autoFinish = false
+        func ghosts() -> BoundaryGhosts { BoundaryGhosts(actions: h.store.actions.underWay, computer: c, ports: []) }
+        func pending() -> [BoundaryGhosts.PendingHost] { ghosts().pendingHostRows(listed: Set(h.store.projection?.computer(c)?.hosts ?? [])) }
+        #expect(pending().isEmpty)
+        let revoked = try #require(await h.store.submitAnswered(.revokeHost(computer: c, host: "api.stripe.com")))
+        try await h.converge("revoke called")
+        #expect(h.store.projection?.computer(c)?.hosts.isEmpty == true, "off the list at call time")
+        #expect(pending() == [.init(progress: DesignCopy.Progress.revoke, host: "api.stripe.com")])
+        let closed = try #require(await h.store.submitAnswered(.setNetworkMode(computer: c, mode: .closed)))
+        try await h.converge("closed called")
+        let mode = try #require(h.store.projection?.computer(c)?.networkMode)
+        #expect(mode == .closed)
+        func places() -> (Int?, Int?) {
+            SegmentedGhostControl(options: [NetworkMode.closed, .limited, .open], active: mode, pending: ghosts().mode, title: \.rawValue) { _ in }.places
+        }
+        #expect(places() == (0, 0), "on Closed, and on its way")
+        h.engine.finishAll()
+        try await h.eventually("done") { endOf(h, revoked)?.isDone == true && endOf(h, closed)?.isDone == true }
+        #expect(pending().isEmpty && places() == (0, nil))
+        var detaching = BoundaryGhosts()
+        detaching.detaching = [3, 4]
+        #expect(detaching.pendingDetaches(attached: [4]) == [3])
+        await h.stop()
+    }
+
+    /// The last host taken off the list is still reached until the helper confirms: the list does not say
+    /// that the computer reaches none, and the button of the spine does not say its mode alone.
+    @Test func aNarrowingAskedHereIsNotSaidToBeInForce() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .limited)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.allowHost(computer: c, host: "api.stripe.com"))
+        try await h.converge("allowed")
+        h.engine.autoFinish = false
+        let (dock, spine) = try views(h, c)
+        defer { dock.close(); spine.close() }
+        await h.store.submitAnswered(.revokeHost(computer: c, host: "api.stripe.com"))
+        try await h.converge("revoke called")
+        #expect(await dock.settle { dock.reads(DesignCopy.Progress.revoke) })
+        #expect(!dock.reads(DesignCopy.Hosts.emptyLimited))
+        #expect(!spine.reads(DesignCopy.Progress.mode))
+        await h.store.submitAnswered(.setNetworkMode(computer: c, mode: .closed))
+        try await h.converge("closed called")
+        #expect(await spine.settle { spine.reads(DesignCopy.Progress.mode) })
+        h.engine.finishAll()
+        try await h.converge("done")
+        #expect(await dock.settle { !dock.reads(DesignCopy.Progress.revoke) })
+        #expect(await spine.settle { !spine.reads(DesignCopy.Progress.mode) })
+        await h.stop()
+    }
+
+    /// A host let in by Allow & add is revoked by taking its rule back, and the engine drops the rule at the
+    /// call: the host shows as being revoked until the helper confirms. So does one whose row stays because
+    /// it is read.
+    @Test func aHostRevokedByItsRuleOrStillReadShowsItsRevoke() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .limited)
+        h.engine.autoFinish = true
+        let rule = Rule(
+            id: "ask-1", action: .allow, host: "api.stripe.com", method: "", path: "", reason: "", tool: .none, extension: "", service: 0, field: nil)
+        await h.store.submitAnswered(.addServiceRule(computer: c, rule: rule))
+        try await h.converge("let in")
+        let (dock, spine) = try views(h, c)
+        defer { dock.close(); spine.close() }
+        for read in [false, true] {
+            if read {
+                h.engine.autoFinish = true
+                for ask in [UserAction.allowHost(computer: c, host: "b.example"), .readHost(computer: c, host: "b.example")] {
+                    await h.store.submitAnswered(ask)
+                    try await h.converge("listed")
+                }
+            }
+            let host = read ? "b.example" : "api.stripe.com"
+            #expect(await dock.settle { dock.reads(host) })
+            #expect(!dock.reads(DesignCopy.Progress.revoke))
+            h.engine.autoFinish = false
+            #expect(dock.press("Revoke \(host)"))
+            try await h.eventually("revoke called") { !h.engine.runningOps.isEmpty }
+            try await h.converge("revoke called")
+            #expect(await dock.settle { dock.reads(DesignCopy.Progress.revoke) }, "\(host)")
+            #expect(dock.reads(host) && !dock.reads(DesignCopy.Hosts.emptyLimited))
+            h.engine.finishAll()
+            try await h.converge("revoked")
+            #expect(await dock.settle { !dock.reads(DesignCopy.Progress.revoke) })
+        }
+        await h.stop()
+    }
+
+    /// The same narrowings made by another client, such as the command: they show as under way until they end.
+    /// The engine does not say of an operation which host or secret it is about.
+    @Test func aNarrowingAskedElsewhereShowsUntilItEnds() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .open), other = try await h.setUpComputer("other", mode: .open)
+        let command = try h.engine.connect()
+        h.engine.autoFinish = true
+        for host in ["a.example", "b.example"] { _ = try command.networkAllowHost(computer: c, host: host) }
+        _ = try command.networkReadHost(computer: c, host: "b.example")
+        h.engine.autoFinish = false
+        try await h.converge("two hosts")
+        let (dock, spine) = try views(h, c)
+        let (otherDock, otherSpine) = try views(h, other)
+        defer { for v in [dock, spine, otherDock, otherSpine] { v.close() } }
+        _ = try command.networkRevokeHost(computer: c, host: "a.example")
+        _ = try command.networkUnreadHost(computer: c, host: "b.example")
+        _ = try command.networkSetMode(computer: c, mode: .closed)
+        try await h.converge("called")
+        #expect(h.store.projection?.computer(c)?.networkMode == .closed)
+        #expect(await dock.settle {
+            dock.reads(DesignCopy.Progress.revoke) && dock.reads(DesignCopy.Progress.unread) && dock.reads(DesignCopy.Progress.mode)
+        })
+        #expect(await spine.settle { spine.reads(DesignCopy.Progress.mode) })
+        #expect(!otherDock.reads(DesignCopy.Progress.revoke) && !otherDock.reads(DesignCopy.Progress.mode))
+        #expect(!otherSpine.reads(DesignCopy.Progress.mode))
+        h.engine.finishAll()
+        try await h.converge("done")
+        #expect(await dock.settle {
+            !dock.reads(DesignCopy.Progress.revoke) && !dock.reads(DesignCopy.Progress.unread) && !dock.reads(DesignCopy.Progress.mode)
+        })
+        #expect(await spine.settle { !spine.reads(DesignCopy.Progress.mode) })
+        command.close()
+        await h.stop()
+    }
+
+    /// The Boundary dock and the spine of `computer`, as a window shows them.
+    private func views(_ h: Harness, _ computer: UInt64) throws -> (dock: HostedView, spine: HostedView) {
+        let row = try #require(h.store.projection?.computer(computer))
+        return (
+            HostedView(BoundaryDockContent(store: h.store, shell: ShellState(), computer: row), width: 360, height: 900),
+            HostedView(SpineOf(store: h.store, computer: computer), width: 1_100, height: 80)
+        )
+    }
+
+    /// The spine with the row the engine has now, as the workspace gives it.
+    private struct SpineOf: View {
+        let store: RavineStore
+        let computer: UInt64
+        var body: some View {
+            if let row = store.projection?.computer(computer) { CheckpointSpineView(store: store, computer: row, scope: .live) }
+        }
     }
 
     struct Scenarios: Decodable {

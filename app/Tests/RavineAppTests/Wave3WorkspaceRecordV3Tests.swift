@@ -85,7 +85,7 @@ import Testing
         }
         let key = RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
-            versions: [1], epoch: 1, window: .live, pill: .all, search: "")
+            versions: [1], window: .live, pill: .all, search: "")
         let clock = ContinuousClock()
         let buildStarted = clock.now
         let model = try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
@@ -249,7 +249,7 @@ import Testing
 
         let unfoldKey = RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
-            versions: [1], epoch: 1, window: .live, pill: .all, search: "", unfoldedKeys: [run.foldKey])
+            versions: [1], window: .live, pill: .all, search: "", unfoldedKeys: [run.foldKey])
         let unfolded = try #require(await RecorderModel.build(lines: lines, key: unfoldKey, version: 2, reusing: folded))
         #expect(unfolded.entries.count == 6)
         let brackets: [(UInt64, RecorderModel.FoldBracket?, String?, Int?)] = unfolded.entries[1...3].compactMap { entry in
@@ -279,7 +279,7 @@ import Testing
         ]
         let key = RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
-            versions: [1], epoch: 1, window: .live, pill: .all, search: "", segments: segments)
+            versions: [1], window: .live, pill: .all, search: "", segments: segments)
         let model = try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
         #expect(model.entries.count == 6)
         guard case .segment(_, let childName, let childDetail) = model.entries[0],

@@ -628,6 +628,89 @@ import Testing
         #expect(origin(with(["parent_computer": 1, "parent_checkpoint": 11])) == .fork(computer: 1, checkpoint: 11))
     }
 
+    /// The line of a receipt's start is older than those held: the lines held say how far back each
+    /// stretch goes, and what a restore left is in none. What is missing before them is a stretch of
+    /// its own, with no line.
+    @Test func aRecordCutShortIsCutAtTheRestoresItHolds() {
+        var a = Builder(1)
+        a.added()
+        a.taken(1)
+        a.taken(2)
+        while a.lines.count < RecordLog.capacity { a.work() }
+        a.taken(3)
+        a.wentBack(2)
+        let restored = a.lastSeq
+        a.work()
+        a.taken(4)
+        let to = a.lastSeq
+        a.work()
+        a.taken(5)
+        let log = a.log, first = log.lines[0].seq
+        #expect(log.isTruncated && first > 3)
+        func cut(_ span: ReceiptSpan) -> ReceiptCut.Outcome { Self.cut(span, of: 1, logs: [1: log], origins: [1: .setUp]) }
+        let own = ReceiptCut.Segment(computer: 1, afterSeq: restored - 1, throughSeq: to)
+        let next = ReceiptCut.Segment(computer: 1, afterSeq: to, throughSeq: a.lastSeq)
+        let older = ReceiptCut.Segment(computer: 1, afterSeq: nil, throughSeq: first - 1)
+        #expect(log.lines(in: older).isEmpty)
+        #expect(cut(ReceiptSpan(from: 2, to: 4)) == .cut(ReceiptCut(segments: [own])))
+        #expect(cut(ReceiptSpan(endingAt: 4)) == .cut(ReceiptCut(segments: [own])))
+        #expect(cut(ReceiptSpan(from: 2, to: 5)) == .cut(ReceiptCut(segments: [own, next])))
+        #expect(cut(ReceiptSpan(from: 1, to: 4)) == .cut(ReceiptCut(segments: [older, own])))
+        // No restore on the way: the lines after #2, whose own is told by the lines read before.
+        #expect(cut(ReceiptSpan(from: 2, to: 3)) == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 3, throughSeq: restored - 1)])))
+        // A line the app cannot read may be another restore.
+        let unread = RecordLog(entries: a.lines.map { line in
+            line.seq == restored + 1
+                ? .unreadable(UnreadableRecordLine(seq: line.seq, after: nil, raw: "{}", reason: "RecordLine: no prev")) : .line(line)
+        })
+        #expect(Self.cut(ReceiptSpan(from: 2, to: 4), of: 1, logs: [1: unread], origins: [1: .setUp]) == .unknown)
+        #expect(Self.cut(ReceiptSpan(from: 2, to: 3), of: 1, logs: [1: unread], origins: [1: .setUp]) != .unknown)
+    }
+
+    /// The same across a fork: neither the lines held of the computer above nor those that are not are
+    /// left out in silence.
+    @Test func aReceiptAcrossAForkOfALongRecordHoldsWhatIsHeldOfIt() {
+        var base = Builder(1)
+        base.added()
+        base.taken(1)
+        base.taken(2)
+        while base.lines.count < RecordLog.capacity { base.work() }
+        base.taken(3)
+        base.wentBack(2)
+        let restored = base.lastSeq
+        base.work()
+        base.taken(4)
+        var fork = Builder(2)
+        fork.added(parentComputer: 1, parentCheckpoint: 4)
+        fork.work()
+        fork.taken(20)
+        let origins: [UInt64: ReceiptCut.Origin] = [1: .setUp, 2: .fork(computer: 1, checkpoint: 4)]
+        let logs: [UInt64: RecordLog] = [1: base.log, 2: fork.log]
+        let first = base.log.lines[0].seq
+        let own = ReceiptCut.Segment(computer: 2, afterSeq: nil, throughSeq: fork.lastSeq)
+        let above = ReceiptCut.Segment(computer: 1, afterSeq: restored - 1, throughSeq: base.lastSeq)
+        let older = ReceiptCut.Segment(computer: 1, afterSeq: nil, throughSeq: first - 1)
+        #expect(Self.cut(ReceiptSpan(from: 2, to: 20), of: 2, logs: logs, origins: origins) == .cut(ReceiptCut(segments: [above, own])))
+        #expect(Self.cut(ReceiptSpan(from: 1, to: 20), of: 2, logs: logs, origins: origins) == .cut(ReceiptCut(segments: [older, above, own])))
+        // The fork's own record is the long one.
+        var long = Builder(3)
+        long.added(parentComputer: 1, parentCheckpoint: 4)
+        while long.lines.count < RecordLog.capacity { long.work() }
+        long.taken(30)
+        #expect(long.log.isTruncated)
+        let longOwn = ReceiptCut.Segment(computer: 3, afterSeq: nil, throughSeq: long.lastSeq)
+        let both: [UInt64: RecordLog] = [1: base.log, 3: long.log]
+        let of3: [UInt64: ReceiptCut.Origin] = [1: .setUp, 3: .fork(computer: 1, checkpoint: 4)]
+        #expect(Self.cut(ReceiptSpan(from: 2, to: 30), of: 3, logs: both, origins: of3) == .cut(ReceiptCut(segments: [above, longOwn])))
+        #expect(Self.cut(ReceiptSpan(from: 4, to: 30), of: 3, logs: both, origins: of3) == .cut(ReceiptCut(segments: [longOwn])))
+        #expect(Self.cut(ReceiptSpan(from: 2, to: 30), of: 3, logs: [3: long.log], origins: of3) == .needsRecord(1))
+        // The line of the checkpoint it was forked at is older than those held.
+        for _ in 0..<RecordLog.capacity { base.work() }
+        let later = base.log
+        #expect(Self.cut(ReceiptSpan(from: 2, to: 20), of: 2, logs: [1: later, 2: fork.log], origins: origins)
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: nil, throughSeq: later.lines[0].seq - 1), own])))
+    }
+
     @Test func b17c_receiptCutFollowsParentAndExcludesRolledBackStretchesAfterRestore() {
         var a = Builder(1)
         a.added() // seq 1

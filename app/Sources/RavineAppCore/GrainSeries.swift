@@ -52,6 +52,8 @@ public struct GrainSeries: Equatable, Sendable {
     public private(set) var binWidthNs: Int64 = 1_000_000
     public private(set) var gapTimes: [Int64] = []
     public var binCount: Int { bins.count }
+    /// The first moment of every read kept, of lines let go since too.
+    public var firstNs: Int64? { bins.values.lazy.map(\.first).min() }
 
     public init() {}
 

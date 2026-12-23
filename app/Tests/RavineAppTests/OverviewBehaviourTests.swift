@@ -1,5 +1,6 @@
 import Foundation
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -279,6 +280,76 @@ import Testing
         #expect(OverviewInlineRestore.answer(nil, in: all, shown: all, seen: nil) == .nothing)
     }
 
+    /// The bar of History is as wide as its pane, however many filters are picked.
+    @MainActor
+    @Test func theHistoryBarIsNoWiderThanItsPane() async throws {
+        let h = Harness()
+        try await h.start()
+        struct Bar: View {
+            let store: RavineStore
+            let chips: [HistoryFilterChip]
+            @State private var query = ""
+            @FocusState private var focused: Bool
+
+            var body: some View {
+                OverviewHistoryHeaderBar(
+                    store: store, totalCount: 1_204, shownCount: 87, latestEntry: nil, collapsed: .constant(false), chips: chips,
+                    searchQuery: $query, searchFocused: $focused, onRemoveChip: { _ in }, onBackspaceEmpty: {}, onSubmitSearch: {},
+                    onEscapeSearch: {}, computerName: { "a-computer-with-a-long-name-\($0)" })
+            }
+        }
+        let many = HistoryDisplayKind.allCases.map(HistoryFilterChip.kind) + (1...4).map(HistoryFilterChip.computer)
+        for chips in [[], [.kind(.network)], many] as [[HistoryFilterChip]] {
+            let host = NSHostingController(rootView: Bar(store: h.store, chips: chips))
+            for width in [691.0, 440, 1_260] {
+                #expect(host.sizeThatFits(in: CGSize(width: width, height: 32)).width <= width, "\(chips.count) filters in \(width)")
+            }
+        }
+        await h.stop()
+    }
+
+    /// The question a row asked before a restore is answered once the restore is done: it does not come back
+    /// when the row can offer the restore again.
+    @MainActor
+    @Test func aRestoreThatIsDoneIsNotAskedAgain() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("web")
+        h.engine.autoFinish = true
+        for _ in 0..<2 {
+            // The second is refused while the first is under way.
+            await h.store.submitAnswered(.createCheckpoint(computer: c))
+            try await h.converge("a checkpoint")
+            try await h.eventually("the computer is free") { h.store.actions.underWay.isEmpty }
+        }
+        _ = await h.store.loadCheckpoints(computer: c)
+        let taken = try #require(h.store.checkpointsByComputer[c]?.value?.map(\.id))
+        try #require(taken.count == 2)
+        let first = try #require(taken.min())
+        let hosted = HostedView(OverviewContainerView(store: h.store, onOpenNewComputer: {}), width: 1_100, height: 760)
+        await hosted.settle { hosted.reads("Restore #\(first)…") }
+        let question = "Restore web to #\(first)?"
+        #expect(hosted.press("Restore #\(first)…"))
+        await hosted.settle { hosted.reads(question) }
+        #expect(hosted.reads(question))
+        h.engine.autoFinish = false
+        #expect(hosted.press("Restore"))
+        try await h.eventually("the restore runs") { h.store.projection?.computer(c)?.op != nil }
+        await hosted.settle { !hosted.reads(question) }
+        #expect(!hosted.reads(question), "the row offers none while it runs")
+        h.engine.finishAll()
+        try await h.converge("restored")
+        await hosted.settle(for: 6)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.createCheckpoint(computer: c))
+        try await h.converge("another checkpoint")
+        await hosted.settle { hosted.reads("Restore #\(first)…") }
+        #expect(hosted.reads("Restore #\(first)…"), "the row can offer it again")
+        #expect(!hosted.reads(question))
+        hosted.close()
+        await h.stop()
+    }
+
     // MARK: Opening
 
     /// Each record numbers its lines apart: an entry whose line is held of the engine's own record alone opens
@@ -323,5 +394,36 @@ import Testing
         let span = TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 2))
         #expect(model.causalSpan(between: a, and: b) == span)
         #expect(model.causalSpan(between: b, and: a) == span)
+    }
+
+    /// `last` was forked at #3 of `mid`, forked at #2 of `main` and dropped since: whether #1 is on the way
+    /// to #4 is not the app's to deny. Between checkpoints of computers that are all there, it is.
+    @Test func theWayThroughADroppedComputerIsTheEnginesToSay() {
+        func checkpoint(_ id: UInt64, parent: UInt64?) -> CheckpointRow {
+            Wire.decode(CheckpointRow.self, [
+                "id": id, "created_at_ns": Int64(id) * 1_000, "trigger": "asked", "label": NSNull(), "parent": Wire.null(parent),
+            ])
+        }
+        func lane(_ id: UInt64, from parent: (UInt64, UInt64)?, _ checkpoints: [CheckpointRow]) -> OverviewWorkbenchModel.Lane {
+            OverviewWorkbenchModel.Lane(
+                id: "c-\(id)", computerId: id, name: "c\(id)", state: .running, isGhost: false, ghostSubtitle: nil,
+                startNs: 0, endNs: 10_000, parentComputerId: parent?.0, parentCheckpointId: parent?.1, waitingLinkCount: 0,
+                checkpoints: checkpoints, restoreArcs: [], grainVersion: 0)
+        }
+        let model = OverviewWorkbenchModel(
+            lanes: [lane(1, from: nil, [checkpoint(1, parent: nil), checkpoint(2, parent: 1)]), lane(3, from: (2, 3), [checkpoint(4, parent: 3)]),
+                    lane(5, from: nil, [checkpoint(6, parent: nil)])],
+            range: OverviewTimeRange(t0Ns: 0, t1Ns: 10_000))
+        func span(_ a: (UInt64, UInt64), _ b: (UInt64, UInt64)) -> TimelineSpan? {
+            model.causalSpan(between: TimelineNodeKey(lane: a.0, checkpoint: a.1), and: TimelineNodeKey(lane: b.0, checkpoint: b.1))
+        }
+        let asked = TimelineSpan(computer: 3, span: ReceiptSpan(from: 1, to: 4))
+        #expect(span((1, 1), (3, 4)) == asked && span((3, 4), (1, 1)) == asked)
+        #expect(span((1, 2), (5, 6)) == nil, "both were set up from nothing")
+
+        let way = ReceiptWay(.init(id: 3, forkedAt: 3, checkpoints: [checkpoint(4, parent: 3)]), ancestors: [])
+        #expect(way.isOnTheWay(1, to: 4) == nil && way.isOnTheWay(3, to: 4) == true)
+        let known = ReceiptWay(.init(id: 5, forkedAt: nil, checkpoints: [checkpoint(6, parent: nil)]), ancestors: [])
+        #expect(known.isOnTheWay(1, to: 6) == false)
     }
 }

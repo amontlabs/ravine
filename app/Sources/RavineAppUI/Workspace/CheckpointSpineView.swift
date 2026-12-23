@@ -277,6 +277,10 @@ struct CheckpointSpineView: View {
 
         if !scope.isLive {
             let span = WorkspaceScoping.span(store: store, computer: computer.id, scope: scope)
+            if let oldest = SpineBench.oldestHeld(after: timeNs, in: span.receiptLines, isCut: span.isCut) {
+                if case .computer(let id) = oldest.computer { onJumpToLine(oldest.seq, id) }
+                return
+            }
             for line in span.receiptLines where SpineBench.stratum(of: line) == stratum {
                 let d = abs(TimelineAxis.span(line.timeNs, timeNs))
                 if best == nil || d < best!.dist {
@@ -285,7 +289,12 @@ struct CheckpointSpineView: View {
                 }
             }
         } else {
-            for seg in model.lineage {
+            for seg in model.lineage where timeNs >= seg.startNs && seg.endNs.map({ timeNs <= $0 }) ?? true {
+                let log = store.feed(seg.computerId).log
+                guard let oldest = SpineBench.oldestHeld(after: timeNs, in: log.lines, isCut: log.isTruncated) else { continue }
+                best = (seg.computerId, oldest, 0)
+            }
+            for seg in model.lineage where best == nil || best!.dist > 0 {
                 let lines = store.feed(seg.computerId).log.lines
                 for line in lines where SpineBench.stratum(of: line) == stratum {
                     if let endNs = seg.endNs, line.timeNs > endNs { continue }
@@ -403,6 +412,7 @@ struct CheckpointSpineView: View {
             livePauseButton(history: pinnedHistory, narrow: narrow, offline: offline, held: held)
         }
 
+        let modeChanges = store.projection?.operations.contains { $0.computer == computer.id && $0.kind == .setMode } ?? false
         SpineMachinedButton(
             isPressed: boundaryOpen,
             minWidth: narrow ? 74 : 86,
@@ -411,13 +421,18 @@ struct CheckpointSpineView: View {
             onToggleBoundary?()
         } content: {
             HStack(spacing: 6) {
-                BoundaryGateIcon()
-                    .frame(width: 13, height: 13)
+                // The engine says a narrower mode before it is in force.
+                if modeChanges {
+                    BusySpinner(size: 13, color: palette.ink2)
+                } else {
+                    BoundaryGateIcon()
+                        .frame(width: 13, height: 13)
+                }
                 Text(computer.networkMode.rawValue)
             }
         }
         .accessibilityLabel("Boundary")
-        .accessibilityValue(computer.networkMode.rawValue)
+        .accessibilityValue(modeChanges ? "\(computer.networkMode.rawValue), \(DesignCopy.Progress.mode)" : computer.networkMode.rawValue)
         .accessibilityAddTraits(boundaryOpen ? .isSelected : [])
     }
 
@@ -595,34 +610,37 @@ struct CheckpointSpineView: View {
             }
             .padding(.horizontal, 2)
         } else {
-            if activeFork != nil || forkedRow != nil {
-                forkStatusView(activeFork: activeFork, forkedRow: forkedRow, narrow: narrow)
-            } else {
-                SpineMachinedButton(
-                    isPressed: forkRequest != nil,
-                    disabled: offline,
-                    help: "Fork a new computer from #\(span.to)"
-                ) {
-                    forkRequest = forkRequest == nil ? SpineForkRequest(checkpoint: span.to, history: pinnedHistory) : nil
-                } content: {
-                    HStack(spacing: 5) {
-                        if !narrow {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 11, weight: .regular))
+            // The form hangs on a view that stays while the fork is under way: it is the form that says how it ended.
+            HStack(spacing: 0) {
+                if activeFork != nil || forkedRow != nil {
+                    forkStatusView(activeFork: activeFork, forkedRow: forkedRow, narrow: narrow)
+                } else {
+                    SpineMachinedButton(
+                        isPressed: forkRequest != nil,
+                        disabled: offline,
+                        help: "Fork a new computer from #\(span.to)"
+                    ) {
+                        forkRequest = forkRequest == nil ? SpineForkRequest(checkpoint: span.to, history: pinnedHistory) : nil
+                    } content: {
+                        HStack(spacing: 5) {
+                            if !narrow {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 11, weight: .regular))
+                            }
+                            Text(verbatim: "Fork #\(span.to)")
                         }
-                        Text(verbatim: "Fork #\(span.to)")
                     }
                 }
-                .popover(item: $forkRequest, arrowEdge: .bottom) { req in
-                    SpineInlineForkPopover(
-                        store: store, computer: computer, checkpoint: req.checkpoint, history: req.history,
-                        onForked: { name in
-                            recentlyForkedName = name
-                            forkRequest = nil
-                        },
-                        onClose: { forkRequest = nil })
-                        .presentationBackground(palette.e3)
-                }
+            }
+            .popover(item: $forkRequest, arrowEdge: .bottom) { req in
+                SpineInlineForkPopover(
+                    store: store, computer: computer, checkpoint: req.checkpoint, history: req.history,
+                    onForked: { name in
+                        recentlyForkedName = name
+                        forkRequest = nil
+                    },
+                    onClose: { forkRequest = nil })
+                    .presentationBackground(palette.e3)
             }
 
             SpineMachinedButton(
@@ -771,7 +789,7 @@ private enum SpineModelBuilder {
                 nil
             }
 
-            let earliestHere = [feed.log.lines.first?.timeNs, cps.first?.createdAtNs].compactMap { $0 }.min()
+            let earliestHere = [feed.grain.firstNs, feed.log.lines.first?.timeNs, cps.first?.createdAtNs].compactMap { $0 }.min()
             let startNs: Int64
             if idx == 0 {
                 startNs = earliestHere ?? endNs ?? (emptyFallbackNowNs &- 60_000_000_000)
@@ -1179,14 +1197,14 @@ private struct SpineNowCell: View {
 
 // MARK: - More Menu, Inline SSH & Fork Popovers
 
-private enum SpineMorePage: Equatable {
+enum SpineMorePage: Equatable {
     case menu
     case ssh
     case fork(checkpoint: UInt64, history: String?)
     case importFiles(history: String?)
 }
 
-private struct SpineMorePopover: View {
+struct SpineMorePopover: View {
     let store: RavineStore
     let computer: ComputerRow
     let scope: ComputerScope
@@ -1299,6 +1317,11 @@ private struct SpineMorePopover: View {
         }
     }
 
+    /// The check reads the whole record, not the lines held: a record numbers its lines from one.
+    static func verifying(_ log: RecordLog) -> String {
+        log.lastSeq.map { "Verifying \(WorkbenchFormat.number($0)) \($0 == 1 ? "line" : "lines")…" } ?? "Verifying…"
+    }
+
     @ViewBuilder
     private var verifyRow: some View {
         let verify = store.recordVerifyByComputer[computer.id]
@@ -1310,7 +1333,7 @@ private struct SpineMorePopover: View {
             HStack(spacing: 9) {
                 BusySpinner(size: 11, color: palette.ink2)
                     .frame(width: 14)
-                Text(verbatim: "Verifying \(WorkbenchFormat.number(feed.log.lines.count)) lines…")
+                Text(verbatim: Self.verifying(feed.log))
                     .font(.ravine(.small))
                     .foregroundStyle(palette.ink2)
                 Spacer(minLength: 8)
@@ -1710,6 +1733,7 @@ private struct SpineApertureCapView: View {
         let versions: [UInt64]
         let checkpoints: [[CheckpointRow]]
         let receipt: ReceiptDetail?
+        let isRead: Bool
     }
 
     private struct ClockKey: Equatable {
@@ -1746,7 +1770,8 @@ private struct SpineApertureCapView: View {
         return ReceiptApertureKey(
             computerId: computer.id, computerName: computer.name, state: computer.state,
             networkMode: computer.networkMode, span: span, epoch: store.epoch,
-            versions: versions, checkpoints: checkpoints, receipt: receipt)
+            versions: versions, checkpoints: checkpoints, receipt: receipt,
+            isRead: store.recordsByComputer[computer.id]?.value != nil)
     }
 
     private func currentModel(receiptKey: ReceiptApertureKey?) -> ApertureModel {
@@ -1774,17 +1799,30 @@ enum SpineAperture {
                 computer: computer, profile: store.feed(computer.id).aperture,
                 waiting: store.waitingByComputer[computer.id, default: 0], connected: store.connectionState.isConnected)
         case .receipt(let span):
-            let segments: [ReceiptCut.Segment]
+            let shown = WorkspaceScoping.span(store: store, computer: computer.id, scope: scope)
+            let slots: ReceiptApertureSlots
             if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer.id, store: store) {
-                segments = cut.segments
+                slots = ReceiptApertureSlots.compute(
+                    segments: cut.segments, computerId: computer.id, toCheckpoint: span.to,
+                    log: { store.recordsByComputer[$0]?.value })
             } else {
-                segments = []
+                // Not cut by line, the receipt is the lines the lenses take by their time.
+                let log = RecordLog(entries: shown.receiptLines.map(RecordEntry.line) + shown.unreadable.map { .unreadable($0.line) })
+                slots = ReceiptApertureSlots.compute(
+                    segments: [(ReceiptCut.Segment(computer: computer.id, afterSeq: nil, throughSeq: .max), log)],
+                    computerId: computer.id, toCheckpoint: span.to)
             }
-            let slots = ReceiptApertureSlots.compute(
-                segments: segments, computerId: computer.id, toCheckpoint: span.to,
-                log: { store.recordsByComputer[$0]?.value })
-            return ApertureModel(computer: computer, receipt: slots, spanText: span.spanText)
+            return ApertureModel(computer: computer, receipt: slots, spanText: span.spanText + wholenessText(of: shown))
         }
+    }
+}
+
+extension SpineAperture {
+    /// ` · partial` or ` · gap` after the ends of a receipt whose counts may be short: a count of none is
+    /// then no word that nothing happened.
+    static func wholenessText(of span: WorkspaceSpan) -> String {
+        guard span.isRead, span.window.isResolved else { return " · \(SpanWholenessBadge.partial.text)" }
+        return SpanWholenessBadge.of(SpanWholeness(span)).map { " · \($0.text)" } ?? ""
     }
 }
 
@@ -1803,6 +1841,13 @@ enum SpineBench {
         if low < lines.count, lines[low].seq == seq { return lines[low].timeNs }
         if low > 0 { return lines[low - 1].timeNs }
         return lines.first?.timeNs
+    }
+
+    /// The oldest of `lines` when they are what is left of a longer record and `timeNs` is before them all:
+    /// the spine draws what every line read counted, and a click there is on lines that were let go.
+    nonisolated static func oldestHeld(after timeNs: Int64, in lines: [RecordLine], isCut: Bool) -> RecordLine? {
+        guard isCut, let first = lines.first, timeNs < first.timeNs else { return nil }
+        return first
     }
 
     /// The stratum of a line, as the bench draws it: models, tools, files, hosts, reports.
