@@ -345,6 +345,7 @@ fn openThrough(path: []const u8) OpenError!Fd {
     return openPassing(c.AT.FDCWD, sys.pathZ(&buf, "{s}", .{path}) catch return error.Failed);
 }
 
+/// Fails with `AccessDenied` for a folder one may not pass through.
 fn openPassing(dir: Fd, name: [*:0]const u8) OpenError!Fd {
     const flags: c.O = if (is_darwin)
         // `O_SEARCH`, which is `O_EXEC` for a folder.
@@ -353,7 +354,18 @@ fn openPassing(dir: Fd, name: [*:0]const u8) OpenError!Fd {
         .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true };
     while (true) {
         const fd = c.openat(dir, name, flags);
-        if (fd >= 0) return fd;
+        if (fd >= 0) {
+            // Linux opens any folder so, and refuses only what is then looked for in it.
+            if (is_darwin) return fd;
+            _ = statAt(fd, ".") catch |err| switch (err) {
+                error.AccessDenied => {
+                    sys.close(fd);
+                    return error.AccessDenied;
+                },
+                error.NotFound, error.Failed => {},
+            };
+            return fd;
+        }
         switch (c.errno(fd)) {
             .INTR => continue,
             .ACCES, .PERM => return error.AccessDenied,
