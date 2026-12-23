@@ -50,8 +50,18 @@ pub const Line = struct {
         other,
         section: Header,
         /// A key, with the section in force, and its value decoded (null for a key alone).
-        entry: struct { header: Header, key: []const u8, key_start: usize, value: ?[]const u8 },
+        entry: Entry,
     },
+};
+
+pub const Entry = struct {
+    header: Header,
+    key: []const u8,
+    key_start: usize,
+    value: ?[]const u8,
+    /// The value as Git reads it up to 2.44, when that is another: with a space for each tab that
+    /// stands inside it in no quotes.
+    value_before_2_45: ?[]const u8,
 };
 
 pub const Header = struct {
@@ -71,6 +81,8 @@ pub const Reader = struct {
     /// `Line.odd` of the line being read.
     odd: ?usize = null,
     value_buf: std.ArrayList(u8) = .empty,
+    /// `Entry.value_before_2_45`, as long as `value_buf` all along.
+    spaced_buf: std.ArrayList(u8) = .empty,
     sub_buf: std.ArrayList(u8) = .empty,
     spare_buf: std.ArrayList(u8) = .empty,
     gpa: std.mem.Allocator,
@@ -82,6 +94,7 @@ pub const Reader = struct {
 
     pub fn deinit(r: *Reader) void {
         r.value_buf.deinit(r.gpa);
+        r.spaced_buf.deinit(r.gpa);
         r.sub_buf.deinit(r.gpa);
         r.spare_buf.deinit(r.gpa);
     }
@@ -104,7 +117,7 @@ pub const Reader = struct {
         // A key may follow the header on the same line.
         if (i < t.len and std.ascii.isAlphabetic(t[i])) {
             // The header and the key, as one line whose key starts after the header.
-            if (try r.parseEntry(i)) |entry| return .{ .start = start, .end = entry.end, .odd = r.odd, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = i, .value = entry.value } } };
+            if (try r.parseEntry(i)) |entry| return .{ .start = start, .end = entry.end, .odd = r.odd, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = i, .value = entry.value, .value_before_2_45 = entry.spaced } } };
         }
         if (!r.endsAt(i) and t[i] != '#' and t[i] != ';') r.oddAt(i);
         return r.skipLine(start, if (headed) .{ .section = r.header } else .other);
@@ -164,7 +177,7 @@ pub const Reader = struct {
         return .{ .header = .{ .name = name, .sub = r.sub_buf.items, .sub_span = .{ quote_start, quote_end } }, .after = quote_end + 1 };
     }
 
-    const ParsedEntry = struct { key: []const u8, value: ?[]const u8, end: usize };
+    const ParsedEntry = struct { key: []const u8, value: ?[]const u8, spaced: ?[]const u8 = null, end: usize };
 
     fn parseEntry(r: *Reader, key_start: usize) error{OutOfMemory}!?ParsedEntry {
         const t = r.text;
@@ -182,6 +195,7 @@ pub const Reader = struct {
         i += 1;
         // The value, as Git's `parse_value` reads it.
         r.value_buf.clearRetainingCapacity();
+        r.spaced_buf.clearRetainingCapacity();
         var quote = false;
         var comment = false;
         // How much of it counts: all but the white space it ends with.
@@ -197,7 +211,10 @@ pub const Reader = struct {
             if (comment) continue;
             if (ch == 0 or (ch == '\r' and !quote)) r.oddAt(at);
             if ((ch == ' ' or ch == '\t' or ch == '\r') and !quote) {
-                if (r.value_buf.items.len > 0) try r.value_buf.append(r.gpa, ch);
+                if (r.value_buf.items.len > 0) {
+                    try r.value_buf.append(r.gpa, ch);
+                    try r.spaced_buf.append(r.gpa, ' ');
+                }
                 continue;
             }
             if (!quote and (ch == ';' or ch == '#')) {
@@ -223,7 +240,10 @@ pub const Reader = struct {
                 },
                 else => ch,
             };
-            if (kept) |byte| try r.value_buf.append(r.gpa, byte);
+            if (kept) |byte| {
+                try r.value_buf.append(r.gpa, byte);
+                try r.spaced_buf.append(r.gpa, byte);
+            }
             len = r.value_buf.items.len;
         }
         if (quote) {
@@ -231,7 +251,9 @@ pub const Reader = struct {
             return null;
         }
         r.pos = i;
-        return .{ .key = key, .value = r.value_buf.items[0..len], .end = i };
+        const value = r.value_buf.items[0..len];
+        const spaced = r.spaced_buf.items[0..len];
+        return .{ .key = key, .value = value, .spaced = if (std.mem.eql(u8, value, spaced)) null else spaced, .end = i };
     }
 
     /// The byte at `i`, which goes past it; a carriage return and its newline are one newline.

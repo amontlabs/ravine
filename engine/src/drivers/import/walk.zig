@@ -1267,7 +1267,8 @@ const Config = struct {
     /// The files being read, outermost first, by device and inode: one named again is a cycle.
     open: [include_depth_max + 1][2]u64 = undefined,
     depth: usize = 0,
-    /// Below an include whose condition Ravine cannot tell: what is read there may hold for Git.
+    /// Below an include whose condition Ravine cannot tell, or at a value that some Gits read
+    /// otherwise: what is read there may hold for Git.
     doubted: bool = false,
     /// What `core.excludesFile` names. Git reads the last one set, and in the person's own configs
     /// each takes the place of those before it, but where `doubted`. A config that came with the
@@ -1393,23 +1394,23 @@ const Config = struct {
                         defer g.gpa.free(named);
                         try g.know(named, .config);
                     },
-                    .yes => try g.include(e.value orelse continue, by),
+                    .yes => try g.takeBoth(include, e, by),
                     .unknown => {
                         const before = g.doubted;
                         g.doubted = true;
                         defer g.doubted = before;
-                        try g.include(e.value orelse continue, by);
+                        try g.takeBoth(include, e, by);
                     },
                 }
                 since = g.excludes.items.len;
             } else if (is(section, "include") and is(e.key, "path")) {
-                try g.include(e.value orelse continue, by);
+                try g.takeBoth(include, e, by);
             } else if (is(section, "core") and is(e.key, "excludesfile")) {
-                const value = e.value orelse continue;
+                if (e.value == null) continue;
                 if (g.reach != null) for (g.excludes.items[since..]) |*before| {
                     before.replaced = true;
                 };
-                try g.setExcludes(value, by);
+                try g.takeBoth(setExcludes, e, by);
             } else if (is(section, "core") and is(e.key, "ignorecase")) {
                 const says = boolean(e.value);
                 if (g.doubted or says != true) g.exact = true;
@@ -1467,6 +1468,15 @@ const Config = struct {
         for ([_][]const u8{ "true", "yes", "on" }) |word| if (is(v, word)) return true;
         for ([_][]const u8{ "false", "no", "off" }) |word| if (is(v, word)) return false;
         return if (std.fmt.parseInt(i64, v, 10)) |n| n != 0 else |_| null;
+    }
+
+    /// Has `take` read the path the entry `e` gives, and the one a Git before 2.45 has for it: which
+    /// Git the config is for is not known.
+    fn takeBoth(g: *Config, comptime take: fn (*Config, []const u8, Asked) Error!void, e: remotes.Entry, by: Asked) Error!void {
+        const before = g.doubted;
+        defer g.doubted = before;
+        if (e.value_before_2_45 != null) g.doubted = true;
+        for ([_]?[]const u8{ e.value, e.value_before_2_45 }) |value| if (value) |path| try take(g, path, by);
     }
 
     fn include(g: *Config, value: []const u8, by: Asked) Error!void {

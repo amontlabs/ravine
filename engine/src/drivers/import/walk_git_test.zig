@@ -1547,8 +1547,10 @@ test "files imported: a config that came with the folder is read whole, or the i
         /// The lines after what `git init` wrote, and which of them the import ends at.
         config: []const u8,
         line: ?usize,
-        /// What it names as an excludes file, for Git.
+        /// What it names as an excludes file, for Git, and for one before 2.45, which makes a space
+        /// of each white space inside a value.
         names: []const u8 = "hidden",
+        before: ?[]const u8 = null,
         /// Git takes the config for none.
         refused: bool = false,
     };
@@ -1557,14 +1559,16 @@ test "files imported: a config that came with the folder is read whole, or the i
         .{ .config = "[core]\n\rexcludesFile = hidden\n", .line = 2 },
         .{ .config = "[core]\rexcludesFile = hidden\n", .line = 1 },
         .{ .config = "[core]\n\texcludesFile = hidden\r\r\n", .line = 2 },
-        .{ .config = "[core]\n\texcludesFile = hid\rden\n", .line = 2, .names = "hid\rden" },
+        .{ .config = "[core]\n\texcludesFile = hid\rden\n", .line = 2, .names = "hid\rden", .before = "hid den" },
         .{ .config = "[core]\n\texcludesFile = hidden\n[foo\r\"x\"]\n\texcludesFile = decoy\n", .line = 3 },
         .{ .config = "[core]\n\texcludesFile = hidden\n[core][x]\n\texcludesFile = decoy\n", .line = 3 },
         .{ .config = "[core]\n\texcludesFile = hidden\n[]\n\texcludesFile = decoy\n", .line = 3, .refused = true },
         .{ .config = "[core] excludesFile = hidden\n[x] # [core]\n", .line = null },
-        .{ .config = "[core]\n\texcludesFile = ign\tore\n", .line = null, .names = "ign\tore" },
-        .{ .config = "[core]\n\texcludesFile = ign \t ore\t \n", .line = null, .names = "ign \t ore" },
+        .{ .config = "[core]\n\texcludesFile = ign\tore\n", .line = null, .names = "ign\tore", .before = "ign ore" },
+        .{ .config = "[core]\n\texcludesFile = ign \t ore\t \n", .line = null, .names = "ign \t ore", .before = "ign   ore" },
         .{ .config = "[core]\n\texcludesFile = \"hid\rden\"\n", .line = null, .names = "hid\rden" },
+        .{ .config = "[core]\n\texcludesFile = \"hid\tde\"n\n", .line = null, .names = "hid\tden" },
+        .{ .config = "[include]\n\tpath = m\tore\n", .line = null, .names = "included", .before = "included-before" },
         .{ .config = "[core]\r\n\texcludesFile = hidden\r\n\r\n[x \"y\"]\r\n\tkey\r\n", .line = null },
         .{ .config = "# a\rb\n; c\r\n[core] ; d\n\texcludesFile = hid\\\n\\\r\nden # e\n", .line = null },
         // What Git itself does not read.
@@ -1582,7 +1586,7 @@ test "files imported: a config that came with the folder is read whole, or the i
         .{ .config = "[core]\n\texcludesFile = hid\\\r\nd\\\nen\\q\n", .line = 4, .refused = true },
         .{ .config = "[core]\n\texcludesFile = \"hid\\\nden\n[x]\n\ty = z\n", .line = 3, .refused = true },
         .{ .config = "[core]\n\texcludesFile = \"hid\\\n", .line = 3, .refused = true },
-        .{ .config = "[core]\n\texcludesFile = hid\\\nd\ren\n", .line = 3, .names = "hidd\ren" },
+        .{ .config = "[core]\n\texcludesFile = hid\\\nd\ren\n", .line = 3, .names = "hidd\ren", .before = "hidd en" },
         .{ .config = "[core]\n\texcludesFile = hidden ; a\\\n\tb c\n", .line = 3, .refused = true },
     };
     for (cases, 0..) |case, i| {
@@ -1593,9 +1597,14 @@ test "files imported: a config that came with the folder is read whole, or the i
         const had = try tmp.readFile(a, rel, ".git/config");
         const config = try std.fmt.allocPrint(a, "{s}/.git/config", .{rel});
         _ = try tmp.writeFile(config, try std.mem.concat(a, u8, &.{ had, case.config }));
-        for ([_][2][]const u8{ .{ case.names, "secret.txt\n" }, .{ "decoy", "" }, .{ "secret.txt", "ID-1." }, .{ "keep.txt", "ID-2." } }) |file| {
-            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
-        }
+        for ([_][2][]const u8{
+            .{ case.names, "secret.txt\n" },
+            .{ "decoy", "" },
+            .{ "secret.txt", "ID-1." },
+            .{ "keep.txt", "ID-2." },
+            .{ ".git/m\tore", "[core]\n\texcludesFile = included\n" },
+            .{ ".git/m ore", "[core]\n\texcludesFile = included-before\n" },
+        }) |file| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, file[0] }), file[1]);
         if (case.refused) {
             const said = try fixture.run(a, &.{ "/bin/sh", "-c", "exec git -C \"$1\" config --list 2>&1", "sh", repo }, "", home);
             try testing.expect(said.code != 0);
@@ -1605,15 +1614,22 @@ test "files imported: a config that came with the folder is read whole, or the i
                 std.debug.print("\"{s}\" is not in: {s}\n", .{ named, said.out });
                 return error.TestUnexpectedResult;
             }
-        } else try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
+        } else if (case.before == null or try fixture.gitSince(2, 45)) try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
         if (case.line) |line| {
             const at = std.mem.count(u8, had, "\n") + line;
             try expectStopped(repo, home, &.{ try std.fmt.allocPrint(a, "Line {d} of ", .{at}), config });
-        } else {
-            try expectNoneIgnoredSent(&tmp, rel, home);
+            continue;
+        }
+        try expectNoneIgnoredSent(&tmp, rel, home);
+        for ([_]?[]const u8{ case.names, case.before }) |named| {
+            const rules = named orelse continue;
+            if (case.before) |before| for ([_][]const u8{ case.names, before }) |name| {
+                _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name }), if (std.mem.eql(u8, name, rules)) "secret.txt\n" else "");
+            };
+            if (case.before == null or try fixture.gitSince(2, 45) == std.mem.eql(u8, rules, case.names)) try testing.expect(try gitIgnoresFor(home, repo, "secret.txt"));
             var walked = try walkTo(repo, &.{ .home = home });
             defer walked.deinit();
-            try testing.expect(walked.holds("ID-2."));
+            try testing.expect(!walked.holds("ID-1.") and walked.holds("ID-2."));
         }
     }
     // A person's own config is read as far as it can be: Git says what is wrong with it.
