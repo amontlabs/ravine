@@ -1223,6 +1223,58 @@ test "a process that starts and writes while the rings are read is known by its 
     try testing.expectEqual(types.FactOpinion{ .matched = 1 }, r.m.ofFact(0).?);
 }
 
+/// Has the guest start a process and write from it while a file report is read, `left` times over.
+const Starter = struct {
+    k: *Kernel,
+    left: u32,
+
+    fn sink(s: *Starter) ring_drain.Sink {
+        return .{ .ctx = s, .record = record_ };
+    }
+
+    fn record_(ctx: *anyopaque, rec: *const ring_drain.Record) void {
+        const s: *Starter = @ptrCast(@alignCast(ctx));
+        switch (rec.ring) {
+            .file => if (s.left == 0) return,
+            .proc => return,
+        }
+        s.left -= 1;
+        s.k.emit(proc, .{ .kind = kind(.fork), .pser = 300 + s.left, .tid = 100 });
+        s.k.emit(file, .{ .kind = kind(.write), .pser = 300 + s.left, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    }
+};
+
+test "a process is known by its fork before its first write, also while a slot passed over is awaited" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    try launchA(&r);
+    // A process report reserved and never written is passed over, and its slot awaited from then on.
+    const at: usize = @intCast(rd(u64, r.k.buf, 56) + (r.k.seq[proc] % Kernel.n0) * ring_drain.rec_size);
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 200, .tid = 100 });
+    wr(u64, r.k.buf, at, 0);
+    for (0..ring_drain.stall_drains_max) |_| r.drain();
+    try testing.expectEqual(@as(u64, 1), r.reader.stats.evicted);
+    var starter: Starter = .{ .k = &r.k, .left = 4 };
+    r.b.tap = starter.sink();
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 10, .gen = 1, .dev = 7, .tid = 5 });
+    r.drain();
+    r.drain();
+    var forked: [4]bool = @splat(false);
+    var writes: u32 = 0;
+    for (r.reports()) |*rep| switch (rep.body) {
+        .fork => |f| if (f.child >= 300) {
+            forked[f.child - 300] = true;
+        },
+        .write => if (rep.pser >= 300) {
+            writes += 1;
+            try testing.expect(forked[rep.pser - 300]);
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(u32, 4), writes);
+}
+
 test "reports the full ring dropped are a gap before any later record says so, and are counted once" {
     var r: Rig = undefined;
     try r.init();

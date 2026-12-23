@@ -800,7 +800,9 @@ pub const Bridge = struct {
         defer rings.reader.counts_stalls = counted;
         while (rings.reader.cursor[0] < until) {
             const from = rings.reader.cursor[0];
-            _ = rings.reader.drain(rings.region, .proc, @intCast(until - from), self.sink());
+            // One slot more than there are to read: with a range pinned, the reader keeps one of its
+            // budget for the pins, or gives them every other drain of a single slot.
+            _ = rings.reader.drain(rings.region, .proc, @intCast(until - from + 1), self.sink());
             // A slot reserved and not written yet: the reader waits for it across drains.
             if (rings.reader.cursor[0] == from) return;
         }
