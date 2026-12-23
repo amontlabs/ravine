@@ -596,6 +596,8 @@ pub const Link = struct {
     marks: [stream_count]enum { in, owed, late } = @splat(.in),
     /// Nothing reads the disk's changes: said after each mark, so in the span of each checkpoint.
     disk_unread: bool = false,
+    /// Nothing reads the kernel's reports: the same.
+    kernel_unread: bool = false,
     /// The kernel's report rings, while something reads them; and whether the guest's kernel laid
     /// them out.
     rings: ?ring_drain.Region = null,
@@ -854,10 +856,20 @@ pub const Link = struct {
     /// The rings `region` hold what the guest's kernel reports from now on, and something reads them
     /// (`ringsRead`); null once nothing does. `region` stays until then.
     pub fn readsRings(l: *Link, region: ?ring_drain.Region) void {
+        l.setRings(region, false);
+    }
+
+    /// The rings were unmapped while they were read, and nothing looks at them again: how many reports
+    /// were left in them is not known, and one is said missing.
+    pub fn ringsUnmapped(l: *Link) void {
+        l.setRings(null, true);
+    }
+
+    fn setRings(l: *Link, region: ?ring_drain.Region, unmapped: bool) void {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
-            if (region == null) l.sayUnread();
+            if (region == null) l.sayUnread(unmapped);
             l.rings = region;
             l.rings_laid_out = false;
             l.rings_read = null;
@@ -880,16 +892,20 @@ pub const Link = struct {
     /// Nothing reads the rings again: a gap for what lies in them unread, for what was passed over
     /// since the last record handed on, and for what the kernel dropped since its last report, which
     /// only a next one would have said. A place unread may be a piece of a report: the gap may be wider
-    /// than what was lost, never narrower. Under the lock.
-    fn sayUnread(l: *Link) void {
+    /// than what was lost, never narrower, but for rings `unmapped`, which are not looked at. Under the
+    /// lock.
+    fn sayUnread(l: *Link, unmapped: bool) void {
         const region = l.rings orelse return;
+        if (unmapped) l.streams[indexOf(.kernel_ring)].skip(1);
         const read = l.rings_read orelse return;
         for ([_]ring_drain.Ring{ .proc, .file }) |ring| {
             const i = @backingInt(ring);
-            const head = ring_drain.headWord(region, ring);
-            const ahead: u32 = @as(u32, @truncate(head)) -% @as(u32, @truncate(read.cursor[i]));
-            // Further on than the ring holds, it is the guest's own making.
-            const theirs = if (ahead <= read.nslots[i]) ahead + ((head >> 32) & ring_drain.drops_max) else 0;
+            const theirs = if (unmapped) 0 else blk: {
+                const head = ring_drain.headWord(region, ring);
+                const ahead: u32 = @as(u32, @truncate(head)) -% @as(u32, @truncate(read.cursor[i]));
+                // Further on than the ring holds, it is the guest's own making.
+                break :blk if (ahead <= read.nslots[i]) ahead + ((head >> 32) & ring_drain.drops_max) else 0;
+            };
             l.streams[indexOf(.kernel_ring)].skip((read.unsaid[i] + theirs) -| l.kernel_told[i]);
             l.kernel_told[i] = 0;
         }
@@ -1033,7 +1049,12 @@ pub const Link = struct {
     }
 
     fn putOwed(l: *Link, m: *Moment) void {
-        if (l.putMark(.kernel_ring, m.id, m.late, !m.passed)) m.in = true else m.late = true;
+        if (!l.putMark(.kernel_ring, m.id, m.late, !m.passed)) {
+            m.late = true;
+            return;
+        }
+        m.in = true;
+        if (l.kernel_unread) l.streams[indexOf(.kernel_ring)].skip(1);
     }
 
     /// Puts in the mark there was no room for, and lets go of the moments that are over: under the
@@ -1062,6 +1083,19 @@ pub const Link = struct {
         l.mutex.lock();
         defer l.mutex.unlock();
         l.disk_unread = true;
+    }
+
+    /// Nothing reads the kernel's reports in this run: one is said missing now, and again after each
+    /// mark.
+    pub fn kernelUnread(l: *Link) void {
+        {
+            l.mutex.lock();
+            defer l.mutex.unlock();
+            l.kernel_unread = true;
+            l.mark(.kernel_ring);
+            l.streams[indexOf(.kernel_ring)].skip(1);
+        }
+        l.notify();
     }
 
     /// A gap of the disk tap's that the helper found itself: under the lock.
@@ -2987,6 +3021,34 @@ test "what the rings still hold as nothing reads them any more is one gap up to 
     // The four places, and the mark that waited.
     try testing.expectEqualStrings("m0, gap 5, m2 late, ", try kernelSays(link, &out));
     try testing.expectEqual(@as(usize, 0), link.moments_len);
+}
+
+test "rings unmapped while they were read are not looked at again, and a report is said missing" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true });
+    defer link.destroy();
+    var t = try TestRings.make();
+    link.diskAt(0);
+    // The rings on pages of their own, as libkrun maps the guest's memory.
+    const len = std.mem.alignForward(usize, t.region.len, std.heap.pageSize());
+    const raw = c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    try testing.expect(raw != c.MAP_FAILED);
+    const pages: [*]align(8) u8 = @ptrCast(@alignCast(raw));
+    @memcpy(pages[0..t.region.len], t.region);
+    const on_heap = t.region;
+    t.region = pages[0..on_heap.len];
+    testing.allocator.free(on_heap);
+    link.readsRings(t.region);
+    var reader = try ring_drain.Reader.init(t.region);
+    t.write(0, t.reserve(0), 10);
+    t.read(&reader, link);
+    // Written, and not read before the pages go.
+    t.write(0, t.reserve(0), 11);
+    try testing.expectEqual(@as(c_int, 0), c.munmap(@alignCast(raw), len));
+    link.ringsUnmapped();
+    link.diskAt(2);
+    try testing.expectEqualStrings("m0, 10@0, gap 1, m2, ", try kernelSays(link, &out));
 }
 
 test "a guest that never writes a report it reserved, says its ring is further on than it can be, or whose rings do not read holds up no mark past its time" {

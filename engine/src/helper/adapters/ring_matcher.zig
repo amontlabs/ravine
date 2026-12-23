@@ -741,6 +741,14 @@ pub const Bridge = struct {
         self.goal = null;
     }
 
+    /// The guest's kernel reports, and nothing can read it: whoever made what the disk or the boundary
+    /// saw since the last time may have been reported, so a report is lost among each.
+    pub fn ringsUnread(self: *Bridge) void {
+        self.ringsGone();
+        self.lose(.act, 1);
+        self.settle();
+    }
+
     // --- The rings.
 
     /// Drains both rings, at most `budget` slots of each, and settles. The process ring is read

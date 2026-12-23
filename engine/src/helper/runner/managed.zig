@@ -286,7 +286,10 @@ pub const Runner = struct {
     /// `bridge_mutex` only.
     reader: ?ring_drain.Reader = null,
     region: ?ring_drain.Region = null,
-    /// The helper's own mapping of the rings, which `region` is in: unmapped at its end.
+    /// The machine has rings, and nothing can read them. Set before the machine runs.
+    rings_unread: bool = false,
+    /// The helper's own mapping of the rings, which `region` is in: unmapped at its end. Null where
+    /// `region` is libkrun's.
     ring_alias: ?ring_map.Alias = null,
 
     // Threads and sockets.
@@ -771,21 +774,27 @@ pub const Runner = struct {
         r.vm = try krun.Vm.build(r.lib, &cfg, null);
         const vm = if (r.vm) |*v| v else return error.NoMachine;
         r.handle = try vm.handle(null);
-        if (vm.ringSlice()) |region| {
-            if (ring_map.owned) {
-                // The helper's own mapping of the rings, or none: never libkrun's, which goes
-                // when its loop ends while the helper's loops may still read it.
-                if (ring_map.alias(region)) |a| {
-                    r.ring_alias = a;
-                    r.region = a.region;
-                }
-            } else {
-                r.region = region;
-            }
-        } else |err| switch (err) {
+        const region = vm.ringSlice() catch |err| switch (err) {
             // A machine with no ring reports nothing: the matcher hears only the disk.
-            error.NoRing, error.Unaligned, error.TooSmall, error.TooLarge => {},
-        }
+            error.NoRing => return,
+            error.Unaligned, error.TooSmall, error.TooLarge => return r.ringsUnread(@errorName(err)),
+        };
+        if (ring_map.alias(region)) |a| {
+            r.ring_alias = a;
+            r.region = a.region;
+        } else if (ring_map.owned) {
+            // Never libkrun's mapping where the helper can have its own: libkrun's goes when its loop
+            // ends, while the helper's loops may still read it.
+            r.ringsUnread("they could not be mapped");
+        } else r.region = region;
+    }
+
+    /// Nothing reads the reports of the guest's kernel in this run: the log says why, and the record
+    /// that they are missing, in the span of each checkpoint.
+    fn ringsUnread(r: *Runner, why: []const u8) void {
+        r.sayLine("the reports of the computer's kernel are not read in this run: {s}", .{why});
+        r.rings_unread = true;
+        if (r.link) |l| l.kernelUnread();
     }
 
     fn startControl(r: *Runner) !void {
@@ -866,7 +875,7 @@ pub const Runner = struct {
         // stays until its end; with none, nothing reads the rings again.
         if (r.ring_alias == null) {
             r.bridge_mutex.lock();
-            if (r.link) |l| l.readsRings(null);
+            if (r.link) |l| l.ringsUnmapped();
             r.region = null;
             r.reader = null;
             r.letBridgeGo();
@@ -1157,7 +1166,7 @@ pub const Runner = struct {
     fn drainRingsLocked(r: *Runner) void {
         // However it ends: a mark waits for what is read here, and for a time.
         defer if (r.link) |l| l.ringsRead(if (r.reader) |*reader| .of(reader) else null);
-        const region = r.region orelse return r.bridge.ringsGone();
+        const region = r.region orelse return if (r.rings_unread) r.bridge.ringsUnread() else r.bridge.ringsGone();
         if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
         const reader = if (r.reader) |*x| x else return;
         for (0..drain_batches) |_| {

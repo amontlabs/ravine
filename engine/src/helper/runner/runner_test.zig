@@ -71,6 +71,8 @@ const FakeState = struct {
     /// The report rings the machine gives, laid out as the guest's kernel lays them out, or none.
     /// `reset` leaves it: a test that sets it clears it.
     ring: ?[]align(8) u8 = null,
+    /// How many bytes past `ring` the machine says it is. `reset` leaves it.
+    ring_off: u64 = 0,
     /// Rings whose pages the machine's loop unmaps as it ends, as libkrun's does, after it writes
     /// `last_reports` records in them: the guest's last. `reset` leaves them.
     unmap_on_run: ?*Rings = null,
@@ -357,7 +359,7 @@ fn fakeTableFor(comptime slot: usize) krun.Syms {
             return st().new();
         }
         fn ring_addr(_: krun.KrunVmm) callconv(.c) u64 {
-            return if (st().ring) |b| @intFromPtr(b.ptr) else 0;
+            return if (st().ring) |b| @intFromPtr(b.ptr) + st().ring_off else 0;
         }
         fn ring_len(_: krun.KrunVmm) callconv(.c) u64 {
             return if (st().ring) |b| b.len else 0;
@@ -1035,6 +1037,45 @@ fn caseUnreadDiskIsSaid(slot: usize) !void {
     for ([_][]const u8{ "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":0}", "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":1}" }) |want| {
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, kept, want));
     }
+}
+
+/// A machine whose rings cannot be read: the record says in the span of each checkpoint that the
+/// kernel's reports are missing, and a change nobody reported is not told as a hidden one.
+fn caseUnreadRingsAreSaid(slot: usize) !void {
+    const fake = fakeOf(slot);
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    fake.ring = rings.buf;
+    fake.ring_off = 4;
+    defer {
+        fake.ring = null;
+        fake.ring_off = 0;
+    }
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    try testing.expect(run.r.region == null);
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        // Lines 2 and 4 are said missing.
+        try testing.expectEqualStrings("1 control {\"control\":\"checkpoint_moment\",\"since\":0}\n3 control {\"control\":\"checkpoint_moment\",\"since\":1}\n", try linesOf(link, .kernel_ring, &out));
+        try testing.expectEqual(@as(u64, 5), link.snapshot(.kernel_ring).next_n);
+    }
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    for ([_]u32{ 7, 8 }) |tid| {
+        obs.sink.emit(obs.sink.ctx, changed(60 + tid, tid));
+        obs.sink.emit(obs.sink.ctx, .{ .commit = tid });
+    }
+    try run.stop();
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, said, "{\"unattributed\":\"gap\"}"));
+    try testing.expect(std.mem.indexOf(u8, said, "no_report") == null);
 }
 
 fn caseCheckpointAndFork(slot: usize) !void {
@@ -2556,7 +2597,8 @@ const Rings = struct {
     seq: [2]u32 = .{ 0, 0 },
     /// The records the next one says the kernel dropped before it.
     drops: u32 = 0,
-    /// The pages mapped for it, as libkrun maps the guest's memory: whole pages of their own.
+    /// The pages mapped for it, as libkrun maps the guest's memory: private, and whole pages of their
+    /// own.
     mapped: []align(std.heap.page_size_min) u8,
     unmapped: bool = false,
 
@@ -2564,7 +2606,7 @@ const Rings = struct {
         const ring_drain = daemon.ring_drain;
         const len = ring_drain.data_off_min + 2 * @as(usize, n) * ring_drain.rec_size;
         const mapped_len = std.mem.alignForward(usize, len, std.heap.pageSize());
-        const raw = c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+        const raw = c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         if (raw == c.MAP_FAILED) return error.OutOfMemory;
         const mapped: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(raw));
         const buf: []align(8) u8 = mapped[0..len];
@@ -3613,6 +3655,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseCheckpointAndFork,
         caseMomentOfEverySource,
         caseUnreadDiskIsSaid,
+        caseUnreadRingsAreSaid,
         caseLinkDelayedSender,
         caseCaDelayedReader,
         caseB10ForkUsesForkId,
