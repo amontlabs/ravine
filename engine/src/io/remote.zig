@@ -52,6 +52,10 @@ pub const fixed_options = [_][]const u8{
     // end with it. One the user has already is still gone through.
     "-o",
     "ControlMaster=no",
+    // What a command of the user's prints on this machine once a session is open goes to ssh's own
+    // standard output, ahead of the first word of the host's.
+    "-o",
+    "PermitLocalCommand=no",
 };
 
 /// The options of a session that came with OpenSSH 8.7, all three. An older ssh refuses them, and
@@ -501,6 +505,8 @@ test "a session forwards nothing, asks nothing, and runs the command's words aft
         "-o",
         "ControlMaster=no",
         "-o",
+        "PermitLocalCommand=no",
+        "-o",
         "SessionType=default",
         "-o",
         "StdinNull=no",
@@ -551,7 +557,7 @@ test "the user's own settings for a host change nothing of what a session needs"
     defer td.remove();
     // What the system's ssh, with these settings of the user, would do with a session's arguments.
     try testdir.writeFile(td.path(), "config", "Host *\n  RemoteCommand tmux attach\n  ControlMaster auto\n  ControlPath /tmp/ravine-none-%C\n  ForwardAgent yes\n  LocalForward 9999 localhost:80\n" ++
-        "  SessionType none\n  StdinNull yes\n  ForkAfterAuthentication yes\n" ++
+        "  SessionType none\n  StdinNull yes\n  ForkAfterAuthentication yes\n  PermitLocalCommand yes\n" ++
         // One option this ssh does not know, which the user has it pass over: it still does.
         "  IgnoreUnknown NoSuchOption\n  NoSuchOption yes\n");
     var body_buf: [sys.path_max + 64]u8 = undefined;
@@ -561,6 +567,7 @@ test "the user's own settings for a host change nothing of what a session needs"
     defer said.deinit(testing.allocator);
     try testing.expectEqual(Ended{ .exited = 0 }, said.ended);
     for ([_][]const u8{ "\ncontrolmaster false\n", "\nforwardagent no\n", "\nsessiontype default\n", "\nstdinnull no\n", "\nforkafterauthentication no\n" }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) != null);
+    try testing.expect(std.mem.indexOf(u8, said.stdout, "\npermitlocalcommand no\n") != null);
     for ([_][]const u8{ "\nremotecommand ", "\nlocalforward " }) |line| try testing.expect(std.mem.indexOf(u8, said.stdout, line) == null);
 }
 

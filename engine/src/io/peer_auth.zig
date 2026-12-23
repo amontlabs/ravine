@@ -17,7 +17,9 @@
 //! program: a peer's signing is `unknown` there, and its path is the one the kernel names for
 //! its process id, when the kernel lets the engine read it. It does not for a program that made
 //! itself not dumpable, as `ravine` does before it reads a secret: that peer has no path, and
-//! its token cannot tell an `exec`.
+//! its token cannot tell an `exec`. Nor can that of a peer `/proc` does not show at all, as one
+//! mounted with `hidepid` hides such a program even from its own user: the kernel is then asked for
+//! the process that connected itself (`hiddenToken`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -181,23 +183,20 @@ const Ucred = extern struct { pid: c.pid_t, uid: c.uid_t, gid: c.gid_t };
 /// |---|---|
 /// | 0 | the device of the file its process runs, 0 when the kernel does not say |
 /// | 1, 2 | the user and the group that connected the socket |
-/// | 3, 4 | when the process of its id started, in the kernel's ticks since boot |
+/// | 3, 4 | when the process of its id started, in the kernel's ticks since boot, 0 when `/proc` hides it |
 /// | 5 | its process id |
 /// | 6, 7 | the inode of the file its process runs, 0 when the kernel does not say |
 ///
 /// Null when the process of that id is gone, or ended and only waits to be reaped: a message
 /// on the socket then comes from another process.
 fn linuxToken(fd: sys.Fd) ?AuditToken {
-    var cred: Ucred = undefined;
-    var len: c.socklen_t = @sizeOf(Ucred);
-    if (c.getsockopt(fd, c.SOL.SOCKET, std.os.linux.SO.PEERCRED, &cred, &len) != 0) return null;
-    if (len != @sizeOf(Ucred) or cred.pid <= 0) return null;
+    const cred = credOf(fd) orelse return null;
     const pid: u32 = @intCast(cred.pid);
     var path_buf: [40]u8 = undefined;
     const stat_path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/stat", .{pid}, 0) catch return null;
     var text_buf: [1024]u8 = undefined;
     const stat_fd = c.open(stat_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
-    if (stat_fd < 0) return null;
+    if (stat_fd < 0) return hiddenToken(fd, cred);
     const n = sys.readFull(stat_fd, &text_buf) catch {
         sys.close(stat_fd);
         return null;
@@ -215,6 +214,30 @@ fn linuxToken(fd: sys.Fd) ?AuditToken {
         @truncate(program.ino),
         @truncate(program.ino >> 32),
     };
+}
+
+fn credOf(fd: sys.Fd) ?Ucred {
+    var cred: Ucred = undefined;
+    var len: c.socklen_t = @sizeOf(Ucred);
+    if (c.getsockopt(fd, c.SOL.SOCKET, std.os.linux.SO.PEERCRED, &cred, &len) != 0) return null;
+    return if (len == @sizeOf(Ucred) and cred.pid > 0) cred else null;
+}
+
+/// `SO_PEERPIDFD`, since Linux 6.5.
+const so_peerpidfd = 77;
+
+/// The token of the peer of `fd` when `/proc` shows no process of its id: it ended, or it is hidden.
+/// The kernel gives a descriptor of the very process that connected, which is never another's that
+/// took its id since, and which reads as ready once that process ended. Null then, and on a kernel
+/// that gives none: the id alone could be another process's by now.
+fn hiddenToken(fd: sys.Fd, cred: Ucred) ?AuditToken {
+    var held: c_int = -1;
+    var len: c.socklen_t = @sizeOf(c_int);
+    if (c.getsockopt(fd, c.SOL.SOCKET, so_peerpidfd, &held, &len) != 0 or held < 0) return null;
+    defer sys.close(held);
+    var fds = [_]c.pollfd{.{ .fd = held, .events = c.POLL.IN, .revents = 0 }};
+    if (c.poll(&fds, 1, 0) != 0) return null;
+    return .{ 0, cred.uid, cred.gid, 0, 0, @intCast(cred.pid), 0, 0 };
 }
 
 /// When the process a `/proc/<pid>/stat` line is of started, in ticks since boot: its 22nd
@@ -632,6 +655,30 @@ test "on Linux a peer that made itself not dumpable is known by its user and pro
     try testing.expectEqual(@as(u32, 0), id.token[7]);
     // It is still told from a process that ended.
     try testing.expectEqual(id.token, peerToken(child.connected).?);
+}
+
+test "on Linux a peer /proc does not show is known by its user and process while it runs, and is nobody once it ended" {
+    if (!is_linux) return error.SkipZigTest;
+    const child = try PeerChild.start(.wait);
+    defer child.end();
+    const cred = credOf(child.connected) orelse return error.TestUnexpectedResult;
+    // A kernel before 6.5 names no such process.
+    var held: c_int = -1;
+    var len: c.socklen_t = @sizeOf(c_int);
+    if (c.getsockopt(child.connected, c.SOL.SOCKET, so_peerpidfd, &held, &len) != 0) return error.SkipZigTest;
+    sys.close(held);
+    const token = hiddenToken(child.connected, cred) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(AuditToken{ 0, sys.geteuid(), std.os.linux.getegid(), 0, 0, @intCast(child.pid), 0, 0 }, token);
+    try testing.expectEqual(token, hiddenToken(child.connected, cred).?);
+    try testing.expectEqual(@as(c_int, 0), c.kill(child.pid, .KILL));
+    // Ended and not reaped, then reaped: the socket still names its id.
+    for (0..2_000) |_| {
+        if (hiddenToken(child.connected, cred) == null) break;
+        sys.sleepMs(1);
+    }
+    try testing.expect(hiddenToken(child.connected, cred) == null);
+    child.reap();
+    try testing.expect(hiddenToken(child.connected, cred) == null);
 }
 
 test "the peer of a socket pair of this process is this process, with its path, and its signing is said as read" {
