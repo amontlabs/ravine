@@ -4280,6 +4280,9 @@ const Exchange = struct {
                 limit.moved();
                 return;
             }
+            // The host takes no more of it, and may have ended its own side: there may be nothing left
+            // to wait for, which the caller tells.
+            if (u.refused) return;
         }
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
@@ -11911,6 +11914,31 @@ test "a host that ends its sending side without a goodbye in TLS, and reads on, 
         got += n;
     }
     try testing.expectEqual(size, got);
+}
+
+test "what is left of a body ends at once when its host refuses it, and does not hold up a rule" {
+    const h = try Harness.create(reads_without_secret, null);
+    defer h.destroy();
+    h.shared.timeouts.idle_ms = 4000;
+    const t = try TestConn.make(h, "api.example.com");
+    // Run by hand below, in place of its thread.
+    t.thread = try std.Thread.spawn(.{}, struct {
+        fn none() void {}
+    }.none, .{});
+    defer t.close();
+    defer t.conn.leave();
+    const ex = try Exchange.create(&t.conn, t.conn.applied.?);
+    defer ex.destroy();
+    // The host answered before it was sent the body, and the reply ended as a rule cut the
+    // connection: neither side takes or gives anything any more.
+    const piece = "body";
+    @memcpy(ex.cbuf[0..piece.len], piece);
+    ex.upload = .of(.init(.{ .length = 1000 }), ex.cbuf[0..piece.len], .identity);
+    ex.program_lost = true;
+    for ([_]net.Fd{ t.conn.client.fd, t.conn.upstream.fd }) |fd| try testing.expectEqual(@as(c_int, 0), c.shutdown(fd, c.SHUT.RDWR));
+    try ex.sendRest(false);
+    try testing.expect(ex.upload.?.refused);
+    ex.dropUpload();
 }
 
 test "a reply to a request that waits to send its body ends the connection, and no request is taken for the body" {
