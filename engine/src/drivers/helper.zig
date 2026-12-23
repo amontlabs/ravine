@@ -3043,10 +3043,14 @@ pub const HelperDriver = struct {
     fn forkDisk(self: *HelperDriver, client: *control.Client, src: [:0]const u8, dst: [:0]const u8, e: *const core.effects.ForkComputer) Stopping!Outcome {
         const source: u64 = @backingInt(e.source);
         const fork: u64 = @backingInt(e.fork);
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         for (0..fork_tries) |_| {
             switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
                 .ok => return .ok,
-                .err => |code| return self.helperFailed(source, code),
+                // The disk is put there last, by this fork's own request alone: one there by now is that
+                // of an ask from before the engine started again, which the helper was still at.
+                .err => |code| return if (exists(disk)) .ok else self.helperFailed(source, code),
                 .status, .keyed => return failed,
                 .absent, .lost => {},
             }

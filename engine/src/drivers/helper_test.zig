@@ -4983,6 +4983,32 @@ test "a checkpoint is waited for longer than another command, and holds up no na
     try testing.expectEqual(ok, try outcomeOf(b.sink, &checkpoint, &b.seen));
 }
 
+test "a fork asked again while its helper was still making it is made, once its disk is there" {
+    for ([_]bool{ true, false }) |landed| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        var f: Fake = undefined;
+        try runFake(&b, &f, 1, "main");
+        defer f.stop();
+        // An engine asked for the fork and stopped; the helper went on, and ends it while this one asks.
+        // It puts no fork over a disk that is there.
+        f.keep(.fork);
+        f.fork_reply = .{ .err = .{ .code = .refused } };
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+        if (landed) {
+            var buf: sys.PathBuf = undefined;
+            var name: [18]u8 = undefined;
+            const fd = try sys.open(try sys.pathZ(&buf, "{s}/computers/{s}/{s}", .{ b.tmp.path(), lease_mod.folderName(&name, 20), storage.chain.disk_name }), .create_exclusive);
+            sys.close(fd);
+        }
+        f.letGo(.fork);
+        try testing.expectEqual(if (landed) ok else failed, try outcomeOf(b.sink, &fork, &b.seen));
+    }
+}
+
 test "an engine that stops waits for no helper that is at a checkpoint or a fork" {
     const long_ms = 8_000;
     var b: Bench = undefined;
