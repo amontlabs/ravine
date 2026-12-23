@@ -412,6 +412,7 @@ struct CheckpointSpineView: View {
             livePauseButton(history: pinnedHistory, narrow: narrow, offline: offline, held: held)
         }
 
+        let modeChanges = store.projection?.operations.contains { $0.computer == computer.id && $0.kind == .setMode } ?? false
         SpineMachinedButton(
             isPressed: boundaryOpen,
             minWidth: narrow ? 74 : 86,
@@ -420,13 +421,18 @@ struct CheckpointSpineView: View {
             onToggleBoundary?()
         } content: {
             HStack(spacing: 6) {
-                BoundaryGateIcon()
-                    .frame(width: 13, height: 13)
+                // The engine says a narrower mode before it is in force.
+                if modeChanges {
+                    BusySpinner(size: 13, color: palette.ink2)
+                } else {
+                    BoundaryGateIcon()
+                        .frame(width: 13, height: 13)
+                }
                 Text(computer.networkMode.rawValue)
             }
         }
         .accessibilityLabel("Boundary")
-        .accessibilityValue(computer.networkMode.rawValue)
+        .accessibilityValue(modeChanges ? "\(computer.networkMode.rawValue), \(DesignCopy.Progress.mode)" : computer.networkMode.rawValue)
         .accessibilityAddTraits(boundaryOpen ? .isSelected : [])
     }
 

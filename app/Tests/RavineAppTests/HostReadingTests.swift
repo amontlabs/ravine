@@ -1,5 +1,6 @@
 import Foundation
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -594,6 +595,87 @@ import Testing
         detaching.detaching = [3, 4]
         #expect(detaching.pendingDetaches(attached: [4]) == [3])
         await h.stop()
+    }
+
+    /// The last host taken off the list is still reached until the helper confirms: the list does not say
+    /// that the computer reaches none, and the button of the spine does not say its mode alone.
+    @Test func aNarrowingAskedHereIsNotSaidToBeInForce() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .limited)
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.allowHost(computer: c, host: "api.stripe.com"))
+        try await h.converge("allowed")
+        h.engine.autoFinish = false
+        let (dock, spine) = try views(h, c)
+        defer { dock.close(); spine.close() }
+        await h.store.submitAnswered(.revokeHost(computer: c, host: "api.stripe.com"))
+        try await h.converge("revoke called")
+        #expect(await dock.settle { dock.reads(DesignCopy.Progress.revoke) })
+        #expect(!dock.reads(DesignCopy.Hosts.emptyLimited))
+        #expect(!spine.reads(DesignCopy.Progress.mode))
+        await h.store.submitAnswered(.setNetworkMode(computer: c, mode: .closed))
+        try await h.converge("closed called")
+        #expect(await spine.settle { spine.reads(DesignCopy.Progress.mode) })
+        h.engine.finishAll()
+        try await h.converge("done")
+        #expect(await dock.settle { !dock.reads(DesignCopy.Progress.revoke) })
+        #expect(await spine.settle { !spine.reads(DesignCopy.Progress.mode) })
+        await h.stop()
+    }
+
+    /// The same narrowings made by another client, such as the command: they show as under way until they end.
+    /// The engine does not say of an operation which host or secret it is about.
+    @Test func aNarrowingAskedElsewhereShowsUntilItEnds() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .open), other = try await h.setUpComputer("other", mode: .open)
+        let command = try h.engine.connect()
+        h.engine.autoFinish = true
+        for host in ["a.example", "b.example"] { _ = try command.networkAllowHost(computer: c, host: host) }
+        _ = try command.networkReadHost(computer: c, host: "b.example")
+        h.engine.autoFinish = false
+        try await h.converge("two hosts")
+        let (dock, spine) = try views(h, c)
+        let (otherDock, otherSpine) = try views(h, other)
+        defer { for v in [dock, spine, otherDock, otherSpine] { v.close() } }
+        _ = try command.networkRevokeHost(computer: c, host: "a.example")
+        _ = try command.networkUnreadHost(computer: c, host: "b.example")
+        _ = try command.networkSetMode(computer: c, mode: .closed)
+        try await h.converge("called")
+        #expect(h.store.projection?.computer(c)?.networkMode == .closed)
+        #expect(await dock.settle {
+            dock.reads(DesignCopy.Progress.revoke) && dock.reads(DesignCopy.Progress.unread) && dock.reads(DesignCopy.Progress.mode)
+        })
+        #expect(await spine.settle { spine.reads(DesignCopy.Progress.mode) })
+        #expect(!otherDock.reads(DesignCopy.Progress.revoke) && !otherDock.reads(DesignCopy.Progress.mode))
+        #expect(!otherSpine.reads(DesignCopy.Progress.mode))
+        h.engine.finishAll()
+        try await h.converge("done")
+        #expect(await dock.settle {
+            !dock.reads(DesignCopy.Progress.revoke) && !dock.reads(DesignCopy.Progress.unread) && !dock.reads(DesignCopy.Progress.mode)
+        })
+        #expect(await spine.settle { !spine.reads(DesignCopy.Progress.mode) })
+        command.close()
+        await h.stop()
+    }
+
+    /// The Boundary dock and the spine of `computer`, as a window shows them.
+    private func views(_ h: Harness, _ computer: UInt64) throws -> (dock: HostedView, spine: HostedView) {
+        let row = try #require(h.store.projection?.computer(computer))
+        return (
+            HostedView(BoundaryDockContent(store: h.store, shell: ShellState(), computer: row), width: 360, height: 900),
+            HostedView(SpineOf(store: h.store, computer: computer), width: 1_100, height: 80)
+        )
+    }
+
+    /// The spine with the row the engine has now, as the workspace gives it.
+    private struct SpineOf: View {
+        let store: RavineStore
+        let computer: UInt64
+        var body: some View {
+            if let row = store.projection?.computer(computer) { CheckpointSpineView(store: store, computer: row, scope: .live) }
+        }
     }
 
     struct Scenarios: Decodable {

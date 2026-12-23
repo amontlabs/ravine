@@ -30,10 +30,11 @@ struct BoundaryServicesSection: View {
         // A grant not in the row yet, and a revoke whose grant already left it: dashed rows.
         let granting = ghosts.granting.filter { !granted.contains($0.port) }
         let revokedAway = ghosts.revokingServices.filter { !granted.contains($0) }
+        let revokedElsewhere = ghosts.elsewhere.contains(.revokeService)
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle(ServiceCopy.on(fleetHost.host, DesignCopy.Hosts.serviceTitle), count: views.count)
             VStack(alignment: .leading, spacing: 0) {
-                if views.isEmpty && granting.isEmpty && revokedAway.isEmpty {
+                if views.isEmpty && granting.isEmpty && revokedAway.isEmpty && !revokedElsewhere {
                     Text(ServiceCopy.on(fleetHost.host, DesignCopy.Hosts.serviceNone))
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
@@ -54,6 +55,10 @@ struct BoundaryServicesSection: View {
                 }
                 ForEach(revokedAway, id: \.self) { port in
                     GhostPendingRow(progress: DesignCopy.Progress.revokeService, subject: "127.0.0.1:\(port)")
+                        .padding(.top, 2)
+                }
+                if revokedElsewhere {
+                    GhostPendingRow(progress: DesignCopy.Progress.revokeService)
                         .padding(.top, 2)
                 }
             }
