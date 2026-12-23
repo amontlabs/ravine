@@ -1489,7 +1489,8 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
         try closeLine(ctx, at);
     }
     // A computer holding its share makes room with its oldest line not answered; one whose lines
-    // all wait shows no new line, and the request ends at Ravine's limit.
+    // all wait shows no new line. A helper that is told `taken` says the request again until there
+    // is room (`fateOf`); one of an older helper ends at Ravine's limit.
     if (askLinesOf(state, h.computer) >= limits.ask_lines_per_computer) {
         if (oldestNotAnswered(state, h.computer)) |oldest| {
             try closeLine(ctx, oldest);
@@ -1497,7 +1498,7 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
             return;
         }
     }
-    // A full table shows no new line: the request still waits, and ends at Ravine's limit.
+    // A full table shows no new line either.
     if (state.ask_lines.isFull()) return;
     const line_no = state.next_ask_line;
     state.next_ask_line = checked.add(u32, line_no, 1) catch |err| switch (err) {
@@ -1548,9 +1549,14 @@ fn holdEnded(ctx: *Ctx, at: usize, e: *const input.HoldEnded) Error!void {
     if (!helperIs(state, e.computer, e.helper_gen)) return;
     switch (e.how) {
         .limit, .closed, .stopped => {},
-        // A rule or your deny ends it: the yes it used up closes the line. Another copy went
-        // on with the yes.
-        .rule, .you, .other_copy => return,
+        // A rule decides the request, now and the next time it is sent: there is nothing left to ask
+        // about. Of a line you answered, the yes it used up closes it.
+        .rule => switch (state.ask_lines.items[at].status) {
+            .held => return closeLine(ctx, at),
+            .not_answered, .answered => return,
+        },
+        // The yes your deny used up closes the line. Another copy went on with the yes.
+        .you, .other_copy => return,
     }
     const line = &state.ask_lines.items[at];
     switch (line.status) {
@@ -2427,31 +2433,31 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const c = rowOf(&state.computers, link.computer);
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (expired(state, link)) return refuse(.expired);
-    // A link whose callback port is being bound is answered already.
-    if (bindingOf(state, id) != null) return refuse(.operation_under_way);
+    // A link whose callback port is being bound, or waits for the port before it to close, is answered
+    // already.
+    if (answered(state, id)) return refuse(.operation_under_way);
     // A pending link belongs to a computer that listens and is not closed: one that stops, is
     // restored or closed cancels its links.
     std.debug.assert(moves.listens(c.state));
     // The browser on your Mac is sent back to `localhost` at the port of the `redirect_uri`, so
     // the callback port is that same port on your Mac, held by one computer at a time.
     if (link.callback_port) |port| {
+        if (openCallback(state, link.computer, port)) |given_up| {
+            // Only one program of a computer waits on a port at a time: a new link for it says that the
+            // sign-in before is over. Its port closes first, whatever becomes of the new link.
+            if (!roomForOperation(ctx)) return refuse(.table_full);
+            const op = try startClose(ctx, given_up, .{ .must = true, .then = id });
+            return accept(.{ .link = .{ .op = op, .link = id } });
+        }
         if (portBusy(state, link.computer, port) or hostPortTaken(state, port) or servicePortTaken(state, port)) return refuse(.port_busy);
         if (state.ports.isFull() or countOf(&state.ports, link.computer) >= limits.ports_per_computer) return refuse(.table_full);
     }
     if (!roomForOperation(ctx)) return refuse(.table_full);
     const open: effects.OpenLink = .{ .link = id, .computer = link.computer, .url = link.url };
     if (link.callback_port) |callback| {
-        // The port is bound first; the link stays pending, and is approved and opened only once
-        // the port is (`BindFirst`). The port's time is the link's.
-        const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
-        const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due, .link);
-        const op = try startOperation(ctx, &.{ .bind_callback = .{
-            .link = open,
-            .port = port,
-            .requested_awake_ns = link.requested_awake_ns,
-            .port_finished = false,
-            .helper_gen = c.helper_gen,
-        } });
+        const bind = try bindOf(ctx, link, callback);
+        const port = &bind.port;
+        const op = try startOperation(ctx, &.{ .bind_callback = bind });
         return accept(.{ .link_callback = .{ .op = op, .link = id, .port = port.port, .host_port = port.host_port } });
     }
     state.links.orderedRemove(i);
@@ -2460,13 +2466,64 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     return accept(.{ .link = .{ .op = op, .link = id } });
 }
 
-/// The operation binding the callback port of link `link`, when one is under way.
-fn bindingOf(state: *const State, link: ids.LinkId) ?usize {
-    for (state.operations.constSlice(), 0..) |*op, i| switch (op.work) {
-        .bind_callback => |*w| if (w.link.link == link) return i,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => {},
-        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .import_files => {},
+/// The bind of the callback port `callback` of `link`, whose port row it adds. The caller checked there
+/// is room for both. The port is bound first; the link stays pending, and is approved and opened only
+/// once the port is (`BindFirst`). The port's time counts from its bind: what the link had left to wait
+/// for your yes says nothing of the time a sign-in takes in the browser.
+fn bindOf(ctx: *Ctx, link: *const api.LinkRow, callback: u16) Error!state_mod.Binding {
+    const due = checked.addClamped(ctx.state.awake_ns, limits.link_ttl_ns);
+    const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due, .link);
+    return .{
+        .link = .{ .link = link.id, .computer = link.computer, .url = link.url },
+        .port = port,
+        .requested_awake_ns = link.requested_awake_ns,
+        .port_finished = false,
+        .helper_gen = port.helper_gen,
     };
+}
+
+/// What follows the close `w`, its port's row gone: the bind of the link it made room for, while that
+/// link waits, its time has not passed, and the run that asked goes on, not closed. Null for a close
+/// that made room for none, and for a link that ended meanwhile.
+fn bindAfter(ctx: *Ctx, w: *const state_mod.ClosingPort) Error!?Work {
+    const state = ctx.state;
+    const i = state_mod.indexOf(&state.links, w.then orelse return null) orelse return null;
+    const link = &state.links.items[i];
+    const c = rowOf(&state.computers, link.computer);
+    if (expired(state, link) or c.helper_gen != w.helper_gen or !moves.listens(c.state)) return null;
+    switch (c.network_mode) {
+        .closed => return null,
+        .open, .limited => {},
+    }
+    return .{ .bind_callback = try bindOf(ctx, link, link.callback_port orelse return null) };
+}
+
+/// Whether you said yes to link `link`: its callback port is being bound, or the port of the sign-in
+/// before it closes first.
+fn answered(state: *const State, link: ids.LinkId) bool {
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .bind_callback => |*w| if (w.link.link == link) return true,
+        .close_port => |*w| if (w.then == link) return true,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension, .grant_service, .revoke_service => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => {},
+    };
+    return false;
+}
+
+/// The open callback port of a sign-in of `computer` at `port`: its browser was sent, and has not come
+/// back.
+fn openCallback(state: *const State, computer: ids.ComputerId, port: u16) ?ids.PortId {
+    for (state.ports.constSlice()) |*p| {
+        if (p.computer != computer or p.guest_port != port) continue;
+        switch (p.kind) {
+            .oneshot_callback => {},
+            .forward, .preview => continue,
+        }
+        switch (p.state) {
+            .open => return p.id,
+            .opening, .closing => {},
+        }
+    }
     return null;
 }
 
@@ -2519,23 +2576,30 @@ fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
         .forward => try passListener(ctx, p.computer, p.guest_port),
         .oneshot_callback, .preview => {},
     }
-    try startClose(ctx, id, false);
-    return accept(.{ .op = state.operations.items[state.operations.len - 1].id });
+    return accept(.{ .op = try startClose(ctx, id, .{ .must = false }) });
 }
 
-/// Turns the open port `id` closing, with the operation that closes it. `must`: a close you did
-/// not ask for, which holds (`MustClose`). The caller checked there is room.
-fn startClose(ctx: *Ctx, id: ids.PortId, must: bool) Error!void {
+const Close = struct {
+    /// A close you did not ask for, which holds (`MustClose`).
+    must: bool,
+    /// The link whose port is bound once this one is closed.
+    then: ?ids.LinkId = null,
+};
+
+/// Turns the open port `id` closing, with the operation that closes it. The caller checked there is
+/// room.
+fn startClose(ctx: *Ctx, id: ids.PortId, close: Close) Error!ids.OperationId {
     const state = ctx.state;
     const row = rowOf(&state.ports, id);
     const computer = row.computer;
     try setPortState(ctx, id, .closing);
-    _ = try startOperation(ctx, &.{ .close_port = .{
+    return try startOperation(ctx, &.{ .close_port = .{
         .port = id,
         .computer = computer,
         .port_finished = false,
         .helper_gen = rowOf(&state.computers, computer).helper_gen,
-        .must = must,
+        .must = close.must,
+        .then = close.then,
     } });
 }
 
@@ -2562,7 +2626,7 @@ fn closeRunPorts(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         const p = &state.ports.items[i];
         if (p.computer != computer) continue;
         switch (p.state) {
-            .open => try startClose(ctx, p.id, true),
+            .open => _ = try startClose(ctx, p.id, .{ .must = true }),
             .opening, .closing => {},
         }
     }
@@ -2619,7 +2683,7 @@ fn revokePorts(ctx: *Ctx, a: api.PortRange) Error!api.Reply {
     if (!roomForOperations(ctx, n)) return refuse(.table_full);
     state.port_grants.orderedRemove(at);
     try emit(ctx, .port_revoked, a);
-    for (marked[0..n]) |id| try startClose(ctx, id, true);
+    for (marked[0..n]) |id| _ = try startClose(ctx, id, .{ .must = true });
     return accept(.{ .ports_revoked = a });
 }
 
@@ -2732,8 +2796,8 @@ fn eventsSoFar(ctx: *const Ctx) u64 {
     return range.last - range.first + 1;
 }
 
-/// Opens every pre-granted listener of a computer that listens that is not passed over and
-/// whose port has no row, lowest port first, while the tables have room (`Realise`): the only
+/// Opens every pre-granted listener of a computer that listens that is not passed over, for which no
+/// sign-in waits and whose port has no row, lowest port first, while the tables have room (`Realise`): the only
 /// way a report opens a port, and only through a pre-grant of yours
 /// (`grant-needs-a-fact-or-you`). What one input's events and effects cannot hold is opened by
 /// the next, at once (`State.realise_due`).
@@ -2759,6 +2823,7 @@ fn realise(comptime p: Planted, ctx: *Ctx) Error!void {
             if (!last_comp_listens) continue;
             const grants = !need_grant or state_mod.coveredBy(state.port_grants.constSlice(), l.computer, l.port);
             if (!grants or portBusy(state, l.computer, l.port)) continue;
+            if (state_mod.signInWaits(state.links.constSlice(), l.computer, l.port)) continue;
             if (countOf(&state.ports, l.computer) >= limits.ports_per_computer) continue;
             if (ctx.out.effects.isFull() or eventsSoFar(ctx) + limits.realised_events > limits.events_per_input_max) {
                 due = true;
@@ -3583,18 +3648,23 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             }
             return try portUnwanted(ctx, w.port.port, w.helper_gen, w.port_finished, outcome);
         },
-        .close_port => |w| switch (outcome) {
-            .done => try removePort(ctx, w.port),
+        .close_port => |*w| switch (outcome) {
+            .done => {
+                try removePort(ctx, w.port);
+                return try bindAfter(ctx, w);
+            },
             // A port that already forwarded its one response closes all the same, and so does
             // one whose helper is gone or no longer listens; one that still listens stays open.
             // While a stop or a restore holds the computer and its helper may outlive it, the
             // close is asked again (`retried`) rather than ending here.
             .failed, .gave_up => {
                 const c = rowOf(&state.computers, w.computer);
-                if (w.port_finished or c.helper_gen != w.helper_gen or !moves.listens(c.state))
-                    try removePort(ctx, w.port)
-                else
+                if (w.port_finished or c.helper_gen != w.helper_gen or !moves.listens(c.state)) {
+                    try removePort(ctx, w.port);
+                    return try bindAfter(ctx, w);
+                } else {
                     try setPortState(ctx, w.port, .open);
+                }
             },
         },
     }
@@ -3605,7 +3675,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
 /// generation `helper_gen`, while that helper still is, or may be, the computer's, is closed by
 /// an operation of its own, even while a stop or a restore holds the computer, since its helper
 /// may outlive them; the row of any other goes. A one-shot port that already forwarded its
-/// response is closed by the helper that forwarded it.
+/// response needs no operation: its driver has it closed once that is in the log.
 fn portUnwanted(ctx: *Ctx, port: ids.PortId, helper_gen: u32, port_finished: bool, outcome: moves.Outcome) Error!?Work {
     const state = ctx.state;
     const row = rowOf(&state.ports, port);
@@ -3677,8 +3747,8 @@ pub const Fate = enum {
     settled,
 };
 
-/// The fate of a link or of the end of a hold, in `state` as it is between two inputs. Anything else
-/// a helper says is `now`.
+/// The fate of a link, of a held request, of its yes spent and of its end, in `state` as it is
+/// between two inputs. Anything else a helper says is `now`.
 pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
     switch (o.*) {
         .link_requested => |*l| {
@@ -3687,25 +3757,30 @@ pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
                 .closed => return .settled,
                 .open, .limited => {},
             }
-            // The helper a restore launches speaks before the restore is done.
-            if (l.helper_gen != c.helper_gen) return if (l.helper_gen > c.helper_gen) .later else .settled;
-            switch (c.state) {
-                .running, .pausing, .paused, .resuming => {},
-                // An operation that fails leaves the computer to the run it had.
-                .setting_up, .starting, .stopping, .restoring, .not_observed => return .later,
-                .stopped, .dropping => return .settled,
+            switch (fateInRun(c, l.helper_gen)) {
+                .now => {},
+                .later, .settled => |fate| return fate,
             }
             for (state.links.constSlice()) |*row| {
                 if (row.computer == l.computer and std.mem.eql(u8, row.url.slice(), l.url.slice())) return .settled;
             }
             return if (takesOnlyLink(state, l.computer)) .later else .now;
         },
-        .hold_ended => |*e| {
+        .held => |*h| {
+            const c = &state.computers.items[state_mod.indexOf(&state.computers, h.computer) orelse return .settled];
+            switch (fateInRun(c, h.helper_gen)) {
+                .now => {},
+                .later, .settled => |fate| return fate,
+            }
+            if (state_mod.askLineIndex(state.ask_lines.constSlice(), h.computer, &h.fingerprint) != null) return .now;
+            return if (roomForLine(state, h.computer)) .now else .later;
+        },
+        inline .yes_spent, .hold_ended => |*e| {
             const c = &state.computers.items[state_mod.indexOf(&state.computers, e.computer) orelse return .settled];
             if (e.helper_gen != c.helper_gen) return if (e.helper_gen > c.helper_gen) .later else .settled;
             return .now;
         },
-        .port_finished, .computer_exited, .held, .yes_spent, .helper_listening, .listeners_seen, .computer_paused => return .now,
+        .port_finished, .computer_exited, .helper_listening, .listeners_seen, .computer_paused => return .now,
     }
 }
 
@@ -3720,6 +3795,25 @@ fn takesOnlyLink(state: *const State, computer: ids.ComputerId) bool {
     const own = countOf(&state.links, computer);
     // At its share, its own oldest makes room.
     return own > 0 and own < limits.links_per_computer;
+}
+
+/// The fate of what a program of `c`, in the run of its helper of generation `gen`, asks of you.
+fn fateInRun(c: *const api.ComputerRow, gen: u32) Fate {
+    // The helper a restore launches speaks before the restore is done.
+    if (gen != c.helper_gen) return if (gen > c.helper_gen) .later else .settled;
+    return switch (c.state) {
+        .running, .pausing, .paused, .resuming => .now,
+        // An operation that fails leaves the computer to the run it had.
+        .setting_up, .starting, .stopping, .restoring, .not_observed => .later,
+        .stopped, .dropping => .settled,
+    };
+}
+
+/// Whether a held request of `computer` can have a line of its own (`heldSeen`): one is left of its
+/// share and of the table, or its oldest line not answered makes room.
+fn roomForLine(state: *const State, computer: ids.ComputerId) bool {
+    if (askLinesOf(state, computer) >= limits.ask_lines_per_computer) return oldestNotAnswered(state, computer) != null;
+    return !state.ask_lines.isFull();
 }
 
 fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
@@ -3989,7 +4083,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         const port = &state.ports.items[p];
         if (!portExpires(port) or port.expires_awake_ns > state.awake_ns) continue;
         // Its time passed: nobody asked for this close, and it holds.
-        try startClose(ctx, port.id, true);
+        _ = try startClose(ctx, port.id, .{ .must = true });
     }
 }
 

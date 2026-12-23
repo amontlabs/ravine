@@ -56,6 +56,9 @@ comptime {
 const Scratch = [scratch_size]u8;
 /// The longest path of a helper's socket: what a Unix socket takes on macOS.
 pub const socket_path_max = socket.helper_path_max;
+/// The callback ports of sign-ins a helper holds at once: as many as the engine opens of one computer
+/// (`drivers/helper.zig` holds the two together).
+pub const sign_in_ports_max = 8;
 /// The longest link a `open_port` names, and the longest directory a `fork` names.
 pub const text_max = 4096;
 
@@ -469,8 +472,8 @@ pub const Reply = union(enum) {
     /// reconnects.
     held: Held,
     /// The yes of ask line `line` was spent: written durably before its request went on, or
-    /// used up by a deny.
-    yes_spent: struct { fingerprint: []const u8, line: u32 },
+    /// used up by a deny. `n` is as `link_requested`'s.
+    yes_spent: struct { fingerprint: []const u8, line: u32, n: u64 = 0 },
     /// A held request ended without going on: `how` says why (`limit`, `closed`, `stopped`,
     /// `rule`, `you`, `other_copy`). Its ask line stays open. `n` is as `link_requested`'s.
     hold_ended: struct { fingerprint: []const u8, how: []const u8, n: u64 = 0 },
@@ -487,8 +490,8 @@ pub const Reply = union(enum) {
     pub fn numbered(r: Reply, n: u64) Reply {
         var out = r;
         switch (out) {
-            inline .link_requested, .hold_ended => |*e| e.n = n,
-            .ok, .err, .status, .port_finished, .paused_by_fault, .held, .yes_spent, .listeners, .preview_opened => {},
+            inline .link_requested, .held, .yes_spent, .hold_ended => |*e| e.n = n,
+            .ok, .err, .status, .port_finished, .paused_by_fault, .listeners, .preview_opened => {},
         }
         return out;
     }
@@ -515,6 +518,8 @@ pub const Held = struct {
     /// The port of the service of your Mac a held call goes to; 0 for a request on the network.
     /// A held call to a service names no host.
     service: u16 = 0,
+    /// As `link_requested`'s.
+    n: u64 = 0,
 };
 
 /// What serves a helper's commands.

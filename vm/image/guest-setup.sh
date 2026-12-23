@@ -461,7 +461,7 @@ U
 # byte that is 1 when it listens on loopback only; ports 1024 and up, at most 64. Or the Mac
 # writes SILT and a port in two bytes: the agent connects 127.0.0.1, then ::1, then an address
 # the listener bound, answers one byte (0 connected, 1 refused), then passes bytes both ways
-# until both sides end, or until neither says anything for 10 minutes. At most 64 bridges at
+# until both sides end, or until nothing moves for 10 minutes. At most 64 bridges at
 # once; a connection still sending its first bytes holds one of 8 other slots, so bridges never
 # keep the Mac from reading the listeners. What it lists is a report: nothing is opened because
 # of it.
@@ -573,32 +573,51 @@ def read_exact(conn, n):
     return buf
 
 
-def pump(a, b, idle=IDLE_TIMEOUT):
-    # Bytes both ways until both sides ended, or until neither said anything for `idle`
-    # seconds; a side that ends its writing is told by a half-close, so a request/reply
-    # protocol sees its end.
-    open_in = {a: True, b: True}
-    peer = {a: b, b: a}
-    while open_in[a] or open_in[b]:
-        readable, _, _ = select.select([s for s in (a, b) if open_in[s]], [], [], idle)
-        if not readable:
+def pump(conn, up, idle=IDLE_TIMEOUT):
+    # Bytes both ways between the Mac (`conn`) and the program (`up`), until both sides ended or
+    # nothing moved for `idle` seconds. Neither way waits for the other, so what a program says to
+    # an upload it does not take, then or as it closes, is passed on. A side that ends its writing
+    # is told by a half-close, so a request/reply protocol sees its end.
+    peer = {conn: up, up: conn}
+    waiting = {conn: b"", up: b""}
+    hears = {conn: True, up: True}
+    for s in (conn, up):
+        s.setblocking(False)
+    while hears[conn] or hears[up] or waiting[conn] or waiting[up]:
+        # A side is read once the other took all it said before.
+        reads = [s for s in (conn, up) if hears[s] and not waiting[peer[s]]]
+        writes = [s for s in (conn, up) if waiting[s]]
+        readable, writable, _ = select.select(reads, writes, [], idle)
+        if not readable and not writable:
             return
+        for s in writable:
+            try:
+                waiting[s] = waiting[s][s.send(waiting[s]):]
+            except BlockingIOError:
+                continue
+            except OSError:
+                if s is conn:
+                    return
+                # The program takes no more: only what it said is still passed on.
+                waiting[up] = b""
+                hears[conn] = False
         for s in readable:
+            if not hears[s]:
+                continue
             try:
                 data = s.recv(CHUNK)
+            except BlockingIOError:
+                continue
             except OSError:
                 data = b""
             if data:
-                try:
-                    peer[s].sendall(data)
-                except OSError:
-                    return
-            else:
-                open_in[s] = False
-                try:
-                    peer[s].shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
+                waiting[peer[s]] = data
+                continue
+            hears[s] = False
+            try:
+                peer[s].shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
 
 
 def handle(conn, heads, bridges):
@@ -1034,12 +1053,23 @@ def end_both(ends):
 
 
 def pump(src, dst, ends, half_close):
+    taken = True
     try:
         while True:
             chunk = src.recv(CHUNK)
             if not chunk:
                 break
-            dst.sendall(chunk)
+            if not taken:
+                continue
+            try:
+                dst.sendall(chunk)
+            except OSError:
+                if not half_close:
+                    raise
+                # The Mac takes no more of the request. The other way passes its answer on, and
+                # ends both; until then the rest is read and dropped, so that a guest that sends
+                # all before it reads comes to the answer.
+                taken = False
     except OSError:
         # A failed side ends both ways.
         end_both(ends)

@@ -612,9 +612,9 @@ const forwarder_cases_py =
     \\    ls.close()
     \\    return a, b
     \\
-    \\def start():
+    \\def start(mac_pair=pair):
     \\    app, conn = pair()
-    \\    mac, up = pair()
+    \\    mac, up = mac_pair()
     \\    ns["dial_mac"] = lambda port: up
     \\    slots = threading.BoundedSemaphore(1)
     \\    slots.acquire()
@@ -664,19 +664,147 @@ const forwarder_cases_py =
     \\assert ended(slots, t), "the forwarder slot was held after both sides ended"
     \\print("guest-half-close-reads-reply")
     \\app.close()
+    \\
+    \\# The Mac takes no more of a request, and answers it: a guest that sends all before it reads comes
+    \\# to the answer.
+    \\class TakesNoMore(socket.socket):
+    \\    def sendall(self, data):
+    \\        raise BrokenPipeError
+    \\def refusing():
+    \\    mac, up = pair()
+    \\    return mac, TakesNoMore(fileno=up.detach())
+    \\app, mac, slots, t = start(refusing)
+    \\app.sendall(big)
+    \\mac.sendall(b"413 too big")
+    \\mac.close()
+    \\assert read_all(app) == b"413 too big", "the guest did not read why its request was refused"
+    \\assert ended(slots, t), "a refused request left the forwarder slot held"
+    \\print("refused-upload-reads-answer")
+    \\app.close()
 ;
 
-test "the forwarder frees its slot once the Mac closes, though the guest holds its socket open, and a guest's half-close still reads the whole reply" {
+/// The script `path` that `vm/image/guest-setup.sh` writes in the computer.
+fn guestScript(comptime path: []const u8) []const u8 {
+    const start = "cat > " ++ path ++ " <<'S'\n";
+    const at = std.mem.indexOf(u8, guest_setup_sh, start).? + start.len;
+    return guest_setup_sh[at .. std.mem.indexOfPos(u8, guest_setup_sh, at, "\nS\n").? + 1];
+}
+
+/// Runs `cases` with python3, given the guest's `script` on its standard input: each of `lines` is
+/// printed by a case that holds.
+fn expectCases(script: []const u8, cases: []const u8, lines: []const []const u8) !void {
     const fixture = @import("import/fixture_test.zig");
-    const script_at = std.mem.indexOf(u8, guest_setup_sh, "cat > /usr/local/sbin/ravine-mac-services <<'S'\n").?;
-    const body_at = script_at + "cat > /usr/local/sbin/ravine-mac-services <<'S'\n".len;
-    const script = guest_setup_sh[body_at .. std.mem.indexOfPos(u8, guest_setup_sh, body_at, "\nS\n").? + 1];
-    const r = try fixture.run(testing.allocator, &.{ "python3", "-I", "-c", forwarder_cases_py }, script, null);
+    const r = try fixture.run(testing.allocator, &.{ "python3", "-I", "-c", cases }, script, null);
     defer testing.allocator.free(r.out);
-    if (r.code != 0) std.debug.print("forwarder cases exited {d}:\n{s}\n", .{ r.code, r.out });
+    errdefer std.debug.print("the cases exited {d}:\n{s}\n", .{ r.code, r.out });
     try testing.expectEqual(@as(u8, 0), r.code);
-    try testing.expect(std.mem.indexOf(u8, r.out, "mac-close-frees-slot\n") != null);
-    try testing.expect(std.mem.indexOf(u8, r.out, "guest-half-close-reads-reply\n") != null);
+    for (lines) |line| try testing.expect(std.mem.indexOf(u8, r.out, line) != null);
+}
+
+test "the forwarder frees its slot once the Mac closes, though the guest holds its socket open, and a guest's half-close still reads the whole reply" {
+    try expectCases(guestScript("/usr/local/sbin/ravine-mac-services"), forwarder_cases_py, &.{ "mac-close-frees-slot\n", "guest-half-close-reads-reply\n", "refused-upload-reads-answer\n" });
+}
+
+/// Runs the port agent's own `pump`, as `vm/image/guest-setup.sh` writes it, between a socket pair that
+/// stands for the Mac's connection and a program on loopback TCP. Prints one line per case that holds.
+const port_agent_cases_py =
+    \\import socket, sys, threading, time
+    \\ns = {"__name__": "ravine_ports"}
+    \\exec(compile(sys.stdin.read(), "ravine-ports", "exec"), ns)
+    \\
+    \\def start(*idle):
+    \\    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    \\    ls.bind(("127.0.0.1", 0))
+    \\    ls.listen(1)
+    \\    up = socket.create_connection(ls.getsockname())
+    \\    program, _ = ls.accept()
+    \\    ls.close()
+    \\    mac, conn = socket.socketpair()
+    \\    def run():
+    \\        ns["pump"](conn, up, *idle)
+    \\        up.close()
+    \\        conn.close()
+    \\    t = threading.Thread(target=run, daemon=True)
+    \\    t.start()
+    \\    for s in (mac, program):
+    \\        s.settimeout(5)
+    \\    return mac, program, t
+    \\
+    \\def send(s, data):
+    \\    def run():
+    \\        try:
+    \\            s.sendall(data)
+    \\            s.shutdown(socket.SHUT_WR)
+    \\        except OSError:
+    \\            pass
+    \\    threading.Thread(target=run, daemon=True).start()
+    \\
+    \\def read(s, n=None):
+    \\    out = b""
+    \\    while n is None or len(out) < n:
+    \\        chunk = s.recv(65536)
+    \\        if not chunk:
+    \\            break
+    \\        out += chunk
+    \\    return out
+    \\
+    \\big = bytes(range(256)) * 32768
+    \\
+    \\def upload(mac, program):
+    \\    # Until every buffer on the way is full, the program having read a first part.
+    \\    send(mac, big)
+    \\    program.recv(1024)
+    \\    time.sleep(0.5)
+    \\
+    \\# A program answers an upload from its head, and reads no more of it.
+    \\mac, program, t = start()
+    \\upload(mac, program)
+    \\program.sendall(b"413 too big")
+    \\assert read(mac, 11) == b"413 too big", "the answer was not passed on"
+    \\program.close()
+    \\try:
+    \\    assert read(mac) == b"", "the program's end was not passed on"
+    \\except ConnectionResetError:
+    \\    pass  # Linux says so of an end that left some of the upload unread.
+    \\t.join(5)
+    \\assert not t.is_alive(), "the bridge outlived the program"
+    \\print("refused-upload-answered")
+    \\
+    \\# A program reads no more of an upload, and says much before it closes.
+    \\mac, program, t = start()
+    \\upload(mac, program)
+    \\send(program, big)
+    \\assert read(mac, len(big)) == big, "the answer did not come whole"
+    \\program.close()
+    \\print("answer-outlives-upload")
+    \\
+    \\# A program sends back what it reads, before it read all.
+    \\mac, program, t = start()
+    \\def echo():
+    \\    while True:
+    \\        data = program.recv(65536)
+    \\        if not data:
+    \\            break
+    \\        program.sendall(data)
+    \\    program.close()
+    \\threading.Thread(target=echo, daemon=True).start()
+    \\send(mac, big)
+    \\assert read(mac) == big, "both ways at once did not come whole"
+    \\t.join(5)
+    \\assert not t.is_alive(), "the bridge outlived both its sides"
+    \\print("both-ways-whole")
+    \\
+    \\# The Mac left, and the program neither reads nor writes nor ends.
+    \\mac, program, t = start(0.5)
+    \\upload(mac, program)
+    \\mac.close()
+    \\t.join(5)
+    \\assert not t.is_alive(), "the bridge is held for as long as the program likes"
+    \\print("stuck-program-let-go")
+;
+
+test "the port agent passes on what a program says to an upload it does not take, and holds no bridge for one that takes nothing" {
+    try expectCases(guestScript("/usr/local/sbin/ravine-ports"), port_agent_cases_py, &.{ "refused-upload-answered\n", "answer-outlives-upload\n", "both-ways-whole\n", "stuck-program-let-go\n" });
 }
 
 test "a fork's own host key is on its disk before the token that says it was made, and both before SSH answers" {

@@ -341,8 +341,9 @@ fn waitSeen(sink: *Sink, seen: *Seen, comptime want: fn (*const Seen) bool) !voi
     var step_us: u64 = 250;
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
-            .driver, .said => {},
+            .driver => {},
             .observation => |o| seen.add(o),
+            .said => |s| seen.add(s.observation),
         };
         if (want(seen)) return;
         waited_us += backoffUs(&step_us, 2_000);
@@ -2116,6 +2117,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(2) } }));
             try testing.expect(!exists(fork_dir));
             try testing.expect(!exists(left));
+            b.world.state.computers.orderedRemove(1);
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));
@@ -4879,17 +4881,21 @@ test "an answer for a computer two of whose changes are under way is handed over
     try testing.expect(try msSince(begun) < 700);
 }
 
-test "what three computers wait for holds up neither a narrowing, a stop nor an answer of the others" {
+test "what computers wait for holds up neither a narrowing, a stop nor an answer of the others" {
+    // The tiny limits hold fewer computers than wait here.
+    if (core.limits.computers < 8) return error.SkipZigTest;
     const Case = enum {
         /// Two start, and one forks.
         starts_and_fork,
         /// Two have two answers each under way.
         answers,
+        /// Two have a checkpoint under way on a slow disk, and three start: as many as may at once.
+        checkpoints,
     };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("case: {t}\n", .{case});
         var b: Bench = undefined;
-        try b.make(.{ .cmd_timeout_ms = kept_ms, .start_timeout_ms = kept_ms, .workers = engine_workers });
+        try b.make(.{ .cmd_timeout_ms = kept_ms, .checkpoint_timeout_ms = kept_ms, .start_timeout_ms = kept_ms, .workers = engine_workers });
         defer b.deinit();
         var one: Fake = undefined;
         try runFake(&b, &one, 1, "main");
@@ -4906,7 +4912,10 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
         var eleven: Fake = undefined;
         const start_eleven = try keptStart(&b, &eleven, 11, "eleven");
         defer eleven.stop();
-        b.sink.setLive(&.{ cid(1), cid(2), cid(65), cid(10), cid(11), cid(20) });
+        var twelve: Fake = undefined;
+        const start_twelve = try keptStart(&b, &twelve, 12, "twelve");
+        defer twelve.stop();
+        b.sink.setLive(&.{ cid(1), cid(2), cid(65), cid(10), cid(11), cid(12), cid(20) });
         switch (case) {
             .starts_and_fork => {
                 one.keep(.fork);
@@ -4917,6 +4926,18 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
                 try eleven.waitSent(.status, 1);
                 try one.waitSent(.fork, 1);
             },
+            .checkpoints => {
+                for ([_]*Fake{ &one, &two }) |f| {
+                    f.keep(.checkpoint);
+                    issue(&b, .{ .create_checkpoint = .{ .computer = cid(f.id), .checkpoint = @fromBackingInt(f.id), .label = null, .trigger = .asked } });
+                    try f.waitSent(.checkpoint, 1);
+                }
+                issue(&b, start_ten);
+                issue(&b, start_eleven);
+                issue(&b, start_twelve);
+                try ten.waitSent(.status, 1);
+                try eleven.waitSent(.status, 1);
+            },
             .answers => for ([_]*Fake{ &one, &two }) |f| {
                 f.keep(.answer);
                 for (0..2) |_| issue(&b, answerOf(f.id));
@@ -4925,9 +4946,128 @@ test "what three computers wait for holds up neither a narrowing, a stop nor an 
         }
         // Each ends while those still wait.
         try testing.expectEqual(ok, try b.run(answerOf(65)));
+        switch (case) {
+            .starts_and_fork, .answers => {},
+            // The one worker left is for what takes no lock.
+            .checkpoints => continue,
+        }
         try testing.expectEqual(ok, try b.run(narrowingOf(65, 2)));
         try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(65) } }));
     }
+}
+
+test "a checkpoint is waited for longer than another command, and holds up no narrowing of its computer meanwhile" {
+    const command_ms = 300;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = command_ms, .workers = engine_workers });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    // The disk is slow: two flushes, the guest's own and the checkpoint's, take longer than a command may.
+    f.keep(.checkpoint);
+    const begun = try sys.tryAwakeNs();
+    const checkpoint = rowOf(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } });
+    b.driver.driver().issue(&checkpoint, b.sink);
+    try f.waitSent(.checkpoint, 1);
+    try testing.expectEqual(ok, try b.run(narrowingOf(1, 2)));
+    while (try msSince(begun) < 3 * command_ms) {
+        while (b.sink.take()) |p| switch (p) {
+            .driver => |d| {
+                std.debug.print("the checkpoint ended {t} before its helper answered\n", .{d.outcome});
+                return error.TestUnexpectedResult;
+            },
+            .observation, .said => {},
+        };
+        sleepUs(2_000);
+    }
+    f.letGo(.checkpoint);
+    try testing.expectEqual(ok, try outcomeOf(b.sink, &checkpoint, &b.seen));
+}
+
+test "a fork asked again while its helper was still making it is made, once its disk is there" {
+    for ([_]bool{ true, false }) |landed| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        var f: Fake = undefined;
+        try runFake(&b, &f, 1, "main");
+        defer f.stop();
+        // An engine asked for the fork and stopped; the helper went on, and ends it while this one asks.
+        // It puts no fork over a disk that is there.
+        f.keep(.fork);
+        f.fork_reply = .{ .err = .{ .code = .refused } };
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+        if (landed) {
+            var buf: sys.PathBuf = undefined;
+            var name: [18]u8 = undefined;
+            const fd = try sys.open(try sys.pathZ(&buf, "{s}/computers/{s}/{s}", .{ b.tmp.path(), lease_mod.folderName(&name, 20), storage.chain.disk_name }), .create_exclusive);
+            sys.close(fd);
+        }
+        f.letGo(.fork);
+        try testing.expectEqual(if (landed) ok else failed, try outcomeOf(b.sink, &fork, &b.seen));
+    }
+}
+
+test "an engine that stops waits for no helper that is at a checkpoint or a fork" {
+    const long_ms = 8_000;
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = long_ms, .checkpoint_timeout_ms = long_ms, .fork_timeout_ms = long_ms, .workers = engine_workers });
+    defer b.deinit();
+    var one: Fake = undefined;
+    try runFake(&b, &one, 1, "main");
+    defer one.stop();
+    var two: Fake = undefined;
+    try runFake(&b, &two, 2, "second");
+    defer two.stop();
+    b.sink.setLive(&.{ cid(1), cid(2), cid(20) });
+    one.keep(.checkpoint);
+    issue(&b, .{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } });
+    try one.waitSent(.checkpoint, 1);
+    two.keep(.fork);
+    issue(&b, try forkOf(&b, 2, 20));
+    try two.waitSent(.fork, 1);
+    const begun = try sys.tryAwakeNs();
+    b.driver.driver().setView(null);
+    b.driver.driver().attach(null);
+    const took = try msSince(begun);
+    if (took >= long_ms / 2) {
+        std.debug.print("the stop took {d} ms\n", .{took});
+        return error.TestUnexpectedResult;
+    }
+    // Neither has an answer: the next engine asks again.
+    while (b.sink.take()) |p| switch (p) {
+        .driver => return error.TestUnexpectedResult,
+        .observation, .said => {},
+    };
+}
+
+test "an engine that stops waits for a narrowing under way, and cuts the network of a computer that did not take it" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 300, .workers = engine_workers });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    const lineHeld = struct {
+        fn of(d: *HelperDriver) bool {
+            d.watch_mutex.lock();
+            defer d.watch_mutex.unlock();
+            for (&d.watched) |*w| if (w.used and w.computer == 1) return w.lifeline != null;
+            return false;
+        }
+    }.of;
+    try testing.expect(lineHeld(b.driver));
+    f.keep(.apply_policy);
+    issue(&b, narrowingOf(1, 2));
+    try f.waitSent(.apply_policy, 1);
+    b.driver.driver().setView(null);
+    b.driver.driver().attach(null);
+    try testing.expect(!lineHeld(b.driver));
 }
 
 test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
@@ -5637,9 +5777,9 @@ test "a helper slow over one answer after another is not said to be back after e
     try b.make(.{ .cmd_timeout_ms = 500 });
     defer b.deinit();
     var f: Fake = undefined;
+    b.sink.setLive(&.{cid(1)});
     try runFake(&b, &f, 1, "main");
     defer f.stop();
-    b.sink.setLive(&.{cid(1)});
     f.delay_answer_ms = 800;
     for (0..3) |_| {
         try testing.expectEqual(.gave_up, try b.run(answerOf(1)));

@@ -4941,6 +4941,16 @@ test "what a helper says until it is told is taken now, later or never, as the c
         const ended = try input.validate(&.{ .observation = .{ .hold_ended = .{ .computer = b.computer, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
         const end_want: core.Fate = if (newer < 0) .settled else if (newer > 0) .later else .now;
         try testing.expectEqual(end_want, core.fateOf(b.h.state, &ended.body.observation));
+        const spent = try input.validate(&.{ .observation = .{ .yes_spent = .{ .computer = b.computer, .helper_gen = gen, .fingerprint = @splat(1), .line = 1 } } });
+        try testing.expectEqual(end_want, core.fateOf(b.h.state, &spent.body.observation));
+        // A request held for you is taken as a link is, and joins its line when it comes again.
+        const held = try heldOf(b.computer, gen, 1, "api.example.com", 1, 1);
+        const held_in = try input.validate(&held);
+        try testing.expectEqual(want, core.fateOf(b.h.state, &held_in.body.observation));
+        const lines = linesOf(&b.h, b.computer);
+        try b.h.run(held);
+        try testing.expectEqual(lines + @intFromBool(want == .now), linesOf(&b.h, b.computer));
+        try testing.expectEqual(want, core.fateOf(b.h.state, &held_in.body.observation));
         const gone = try input.validate(&try askedGen(@fromBackingInt(999), gen, "https://example.com/login"));
         try testing.expectEqual(core.Fate.settled, core.fateOf(b.h.state, &gone.body.observation));
     };
@@ -5000,6 +5010,51 @@ test "the one sign-in link of a computer is never pushed out by a computer that 
 fn linkIndex(h: *const Harness, link: ids.LinkId) ?usize {
     for (h.state.links.constSlice(), 0..) |*row, i| if (row.id == link) return i;
     return null;
+}
+
+test "a request a rule decided is asked about no more, unless you answered it or its hold ended before" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    h.state.ask_gather_ns = 0;
+    const gen = genOf(&h, m.base);
+    const ruled = struct {
+        fn of(computer: ids.ComputerId, g: u32, fp: u8, how: input.HoldEnd) input.Raw {
+            return .{ .observation = .{ .hold_ended = .{ .computer = computer, .helper_gen = g, .fingerprint = @splat(fp), .how = how } } };
+        }
+    }.of;
+    for (1..3) |fp| try h.run(try heldOf(m.base, gen, @intCast(fp), "api.example.com", 0, 1));
+    try h.run(ruled(m.base, gen, 1, .rule));
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    // Its yes, used up, closes a line you answered; one that waits for the next copy is yours to set aside.
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 2, .allow_once));
+    try h.run(ruled(m.base, gen, 2, .rule));
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 2).?.status);
+    try h.run(try heldOf(m.base, gen, 3, "api.example.com", 0, 1));
+    try h.run(ruled(m.base, gen, 3, .limit));
+    try h.run(ruled(m.base, gen, 3, .rule));
+    try testing.expectEqual(api.AskLineStatus.not_answered, lineAt(&h, m.base, 3).?.status);
+}
+
+test "a held request there is no line for is told again until there is one, and never counts twice" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    const share = limits.ask_lines_per_computer;
+    for (0..share) |i| try h.run(try heldOf(m.base, gen, @intCast(i + 1), "api.example.com", 0, 1));
+    const late = try input.validate(&try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1));
+    const known = try input.validate(&try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try testing.expectEqual(core.Fate.later, core.fateOf(h.state, &late.body.observation));
+    // One that has its line is taken, and changes nothing you see.
+    try testing.expectEqual(core.Fate.now, core.fateOf(h.state, &known.body.observation));
+    // One of them ends unanswered: its line makes room.
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(2), .how = .limit } } });
+    try testing.expectEqual(core.Fate.now, core.fateOf(h.state, &late.body.observation));
+    try h.run(try heldOf(m.base, gen, share + 1, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, share + 1) != null);
+    try testing.expect(lineAt(&h, m.base, 2) == null);
+    try testing.expectEqual(@as(usize, share), linesOf(&h, m.base));
 }
 
 test "a running computer its helper holds paused is shown paused, once, and a resume takes it on" {
@@ -5453,3 +5508,157 @@ test "whatever calls, answers and words of computers overlap, each state between
 
 /// How many runs of `Mixed` the test makes.
 const mixed_seeds = 200;
+
+const signin_link = "https://auth.example.com/oauth/authorize?redirect_uri=http://localhost:1455/auth/callback&state=";
+
+/// You say yes to the first link that waits.
+fn approveFirst(h: *Harness, session: ids.SessionId, number: u64) !api.Reply {
+    return h.call(session, number, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } });
+}
+
+test "a sign-in has its whole time from your yes, however late you gave it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(try asked(m.base, signin_link ++ "first"));
+    // The link has a tenth of its time left as you say yes.
+    const yes = limits.link_ttl_ns / 10 * 9;
+    try h.run(.{ .clock = .{ .awake_ns = yes } });
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+    try h.driverOk();
+    try h.driverOk();
+    // The password and the second factor take longer than that.
+    try h.run(.{ .clock = .{ .awake_ns = yes + limits.link_ttl_ns - 1 } });
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 1455).?.state);
+    try h.run(.{ .clock = .{ .awake_ns = yes + limits.link_ttl_ns } });
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+}
+
+/// A computer whose first sign-in you said yes to: its port is bound and its browser was sent, and the
+/// program was then started again and asks once more, for the same port.
+fn withSignInAgain(h: *Harness) !struct { session: ids.SessionId, base: ids.ComputerId, next: u64, first: ids.PortId, again: ids.LinkId } {
+    const m = try withRunning(h);
+    try h.run(try asked(m.base, signin_link ++ "first"));
+    _ = try acceptedOf(try approveFirst(h, m.session, m.next));
+    try h.driverOk();
+    try h.driverOk();
+    try h.run(try asked(m.base, signin_link ++ "second"));
+    return .{ .session = m.session, .base = m.base, .next = m.next + 1, .first = portOf(h, m.base, 1455).?.id, .again = h.state.links.items[0].id };
+}
+
+test "a yes to a sign-in started again closes the port of the one given up, and then binds its own" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withSignInAgain(&h);
+    const said = (try acceptedOf(try approveFirst(&h, m.session, m.next))).link;
+    try testing.expectEqual(m.again, said.link);
+    try testing.expectEqual(m.first, h.lastEffect().effect.close_port.port);
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 1455).?.state);
+    try expectReadAtNextStart(&h);
+    // It is answered: a second yes changes nothing.
+    try testing.expectEqual(refused(.operation_under_way), try approveFirst(&h, m.session, m.next + 1));
+    try h.run(.{ .clock = .{ .awake_ns = 1 } });
+    // A close whose answer was lost is asked again; no port is bound before it is answered.
+    const close = core.EffectRow{ .id = h.state.operations.items[0].effect, .op = said.op, .effect = .{ .close_port = .{ .port = m.first } } };
+    try h.finish(close, .gave_up);
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+    try tickToDeadline(&h);
+    try testing.expectEqual(m.first, h.lastEffect().effect.close_port.port);
+    try h.driverOk();
+    const bind = h.lastEffect().effect.open_port;
+    try testing.expect(bind.port != m.first);
+    try testing.expectEqual(@as(u16, 1455), bind.host_port);
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+    try h.driverOk();
+    try testing.expect(std.mem.endsWith(u8, h.lastEffect().effect.open_link.url.slice(), "state=second"));
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 1455).?.state);
+    try testing.expectEqual(@as(usize, 0), h.state.links.len);
+    try h.follow();
+}
+
+test "the port of a sign-in given up closes for the next one's yes, and nothing is bound for a link that ended meanwhile" {
+    const Ends = enum { denied, expired, computer_stopped, network_closed };
+    for (std.enums.values(Ends)) |ends| {
+        errdefer std.debug.print("case {s}\n", .{@tagName(ends)});
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withSignInAgain(&h);
+        _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+        const close = h.lastEffect();
+        switch (ends) {
+            .denied => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .links = .{ .deny = .{ .link = m.again } } })),
+            .expired => try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns } }),
+            .computer_stopped => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } })),
+            .network_closed => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } })),
+        }
+        try testing.expectEqual(@as(usize, 0), h.state.links.len);
+        try h.finish(close, .ok);
+        try testing.expectEqual(@as(usize, 0), h.state.ports.len);
+        for (h.out.effects.constSlice()) |*row| try testing.expect(std.meta.activeTag(row.effect) != .open_port);
+    }
+}
+
+test "a sign-in that is done as you say yes to the next one makes room for it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withSignInAgain(&h);
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next));
+    const close = h.lastEffect();
+    try h.run(.{ .observation = .{ .port_finished = .{ .port = m.first } } });
+    try h.finish(close, .{ .failed = .failed });
+    try testing.expectEqual(@as(u16, 1455), h.lastEffect().effect.open_port.host_port);
+    try testing.expect(portOf(&h, m.base, 1455).?.id != m.first);
+}
+
+test "a yes to a sign-in leaves the port of another computer's, of one being bound, and of one that closes" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withSignInAgain(&h);
+    const other = (try acceptedOf(try h.call(m.session, m.next, try setupCall("other")))).computer.computer;
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = other } } }));
+    try h.driverOk();
+    try h.run(try asked(other, signin_link ++ "other"));
+    const theirs = h.state.links.items[1].id;
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 2, .{ .links = .{ .approve = .{ .link = theirs } } }));
+    _ = try acceptedOf(try approveFirst(&h, m.session, m.next + 3));
+    const close = h.lastEffect();
+    // While the first port closes, and while the second is bound.
+    try h.run(try asked(m.base, signin_link ++ "third"));
+    const third = h.state.links.items[2].id;
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 4, .{ .links = .{ .approve = .{ .link = third } } }));
+    try h.finish(close, .ok);
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 5, .{ .links = .{ .approve = .{ .link = third } } }));
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+}
+
+test "a pre-grant opens no port a sign-in waits for, before your yes and after it, and opens it once the link is gone" {
+    const Then = enum { approved, denied, expired };
+    for (std.enums.values(Then)) |then| {
+        errdefer std.debug.print("case {s}\n", .{@tagName(then)});
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 65535)));
+        // The program asks for its link, and the helper sees it listen within a second.
+        try h.run(try asked(m.base, signin_link ++ "first"));
+        try h.run(listening(m.base, 1, &.{ 1455, 3000 }));
+        try testing.expect(portOf(&h, m.base, 1455) == null);
+        try testing.expect(portOf(&h, m.base, 3000) != null);
+        try expectReadAtNextStart(&h);
+        // A build that opens every pre-granted listener does not read this state as its own.
+        try testing.expectEqual(core.codec.state_format_version, core.codec.formatOf(h.state));
+        try finishAll(&h, .ok);
+        switch (then) {
+            .approved => {
+                _ = (try acceptedOf(try approveFirst(&h, m.session, m.next + 1))).link_callback;
+                try testing.expectEqual(api.PortKind.oneshot_callback, portOf(&h, m.base, 1455).?.kind);
+                continue;
+            },
+            .denied => _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .links = .{ .deny = .{ .link = h.state.links.items[0].id } } })),
+            .expired => try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns } }),
+        }
+        try testing.expectEqual(api.PortKind.forward, portOf(&h, m.base, 1455).?.kind);
+        try testing.expectEqual(core.codec.state_format_uncaused, core.codec.formatOf(h.state));
+    }
+}

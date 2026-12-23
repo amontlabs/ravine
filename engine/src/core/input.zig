@@ -138,7 +138,8 @@ pub const YesSpent = struct { computer: ids.ComputerId, helper_gen: u32, fingerp
 /// How a held request ended without going on.
 pub const HoldEnd = enum(u8) { limit = 1, closed = 2, stopped = 3, rule = 4, you = 5, other_copy = 6 };
 
-/// A held request ended without going on: its line stays open.
+/// A held request ended without going on: its line stays open. Or a rule decided it, whichever way, and
+/// its line closes.
 pub const HoldEnded = struct { computer: ids.ComputerId, helper_gen: u32, fingerprint: [32]u8, how: HoldEnd };
 
 /// The engine's connection to the helper of generation `helper_gen` of `computer` was opened,
@@ -159,9 +160,9 @@ pub const ListenersSeen = struct {
 pub const ComputerPaused = struct { computer: ids.ComputerId, helper_gen: u32, cause: ?api.PauseCause };
 
 /// Names what a helper says until it is told that the engine has it: the computer and the generation
-/// of the helper, and the number the helper gave it. It goes beside the observation, never into the
-/// log.
-pub const Said = struct { computer: ids.ComputerId, helper_gen: u32, n: u64 };
+/// of the helper, and the number the helper gave it, or the port whose sign-in is done. It goes
+/// beside the observation, never into the log.
+pub const Said = struct { computer: ids.ComputerId, helper_gen: u32, n: u64 = 0, port: ?ids.PortId = null };
 
 /// What a driver saw without being asked, as it reports it.
 pub const RawObservation = union(enum(u8)) {

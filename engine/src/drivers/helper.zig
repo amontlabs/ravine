@@ -29,9 +29,14 @@
 //!   whichever connection it comes on. The monitor keeps one connection to each running helper,
 //!   opened with `ping`, and probes each helper's lock: once it is free, the helper's exit reaches
 //!   the sink as `computer_exited`. A helper the driver stops itself is no longer watched first:
-//!   its end is the stop's result. What a helper says once, a link or the end of a hold, it says with
-//!   a number and again until it is told `taken` (`helper_runner.owed`), which it is once the engine
-//!   has it in its log: a full sink, a start not done yet or a crash loses none.
+//!   its end is the stop's result. What a helper says once, a link, a request held for you, a yes
+//!   spent or the end of a hold, it says with a number and again until it is told `taken`
+//!   (`helper_runner.owed`), which it is once the engine has it in its log: a full sink, a start not
+//!   done yet or a crash loses none.
+//! - **A port whose sign-in is done is let go.** Its helper holds it until it is closed. The monitor
+//!   has it closed once the engine has the sign-in's end in its log, and asks again on the next
+//!   connection for a close that was not answered (`Watched.finished`). The next sign-in finds the
+//!   port free.
 //! - **An import has a thread of its own.** Copying a folder from the Mac into a computer can take
 //!   minutes: imports run on the import threads, never on the workers that carry every
 //!   computer's stops, revokes and detaches. There is one import thread for each computer the
@@ -148,6 +153,9 @@ pub const Config = struct {
     /// How long a fork made by a running source's helper may take: a clone, its deltas laid
     /// over it and the login scrub of the whole disk.
     fork_timeout_ms: u32 = 120_000,
+    /// How long a checkpoint made by a running computer's helper may take: on a slow disk it waits for
+    /// a flush of the computer's own, then for its own flush of the whole disk.
+    checkpoint_timeout_ms: u32 = 120_000,
     /// How often a helper whose lifeline the engine does not hold is asked for one.
     lifeline_retry_ms: u32 = 500,
     /// How long `launchctl` or `systemctl` may take before it is ended: longer than systemd gives
@@ -160,8 +168,9 @@ pub const Config = struct {
     /// The bytes free on the volume of a folder, or null when the system does not say.
     free_bytes: *const fn (dir: [:0]const u8) ?u64 = freeBytes,
     /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
-    /// computer's lock (`mayTake`), and four take those, so that three computers that start, fork or
-    /// hang, for up to minutes, leave one to the stop or the narrowing of another.
+    /// computer's lock and of the checkpoints (`mayTake`), and four take those, so that three computers
+    /// that start, fork, flush a slow disk or hang, for up to minutes, leave one to the stop or the
+    /// narrowing of another.
     workers: u8 = 5,
     /// Import worker threads, from 1 to `import_threads`.
     import_workers: usize = import_threads,
@@ -192,6 +201,8 @@ comptime {
     if (lease_mod.hosts_max < core.limits.read_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may read");
     if (lease_mod.secrets_max < core.limits.secrets_per_computer) @compileError("the lease holds fewer secrets than may be attached to a computer");
     if (lease_mod.services_max < api.services_max or lease_mod.service_name_max < api.ServiceName.capacity) @compileError("the lease holds fewer services than a computer may be granted");
+    // A yes to a sign-in is never given to a helper that has no port left for it.
+    if (control.sign_in_ports_max < core.limits.ports_per_computer) @compileError("a helper holds fewer sign-in ports than the engine opens of a computer");
     if (lease_mod.rule_field_values_max < api.field_values_max or lease_mod.rule_field_max < api.FieldKey.capacity or lease_mod.rule_field_max < api.FieldValue.capacity) @compileError("the lease holds less of a field match than a rule may name");
 }
 /// Helpers the monitor watches at once: during a restore's swap, two of one computer.
@@ -452,14 +463,17 @@ const Holds = struct {
     /// The computers whose locks it takes, and may wait for their helpers with.
     locks: [2]?u64 = @splat(null),
     /// The computer whose helper it asks one thing without its lock: an answer to a request held, a
-    /// pause, a resume, a port, a fork of it.
+    /// pause, a resume, a port, a checkpoint, a fork of it.
     asks: ?u64 = null,
+    /// What it asks may take minutes: it counts among the jobs one worker is kept free of, as one that
+    /// takes a lock does.
+    long: bool = false,
     /// The computer whose disk it reads whole or changes. One such job of a computer is out at a time, and
     /// they go in the order they were asked: a drop never takes the disk from under a fork.
     disk: ?u64 = null,
 
-    fn locking(h: *const Holds) bool {
-        return h.locks[0] != null;
+    fn slow(h: *const Holds) bool {
+        return h.long or h.locks[0] != null;
     }
 
     fn locksOf(h: *const Holds, id: u64) bool {
@@ -531,10 +545,25 @@ const Watched = struct {
     /// The lease format version of the running helper (below `lease_mod.version` when an older
     /// helper is adopted across an in-place upgrade).
     helper_lease_version: u16 = lease_mod.version,
+    /// The ports to close because their sign-in is done, until the helper answered. One a crash of
+    /// the engine loses is said again to the next engine by any helper but an older one, which says
+    /// each once.
+    finished: [finished_max]Finished = @splat(.{}),
     /// The preview this helper has open. Its key is kept here and nowhere else: an engine that
     /// started again no longer has it, and says so (`previewKey`).
     preview: ?struct { port: u64, key: ?PreviewKeyText } = null,
 };
+
+/// A port whose sign-in is done, to be closed.
+const Finished = struct {
+    /// 0 is a free place.
+    port: u64 = 0,
+    /// How many answers on the connection that stands until the one to its close; 0 when the close
+    /// was not sent on it.
+    left: u32 = 0,
+};
+/// More than the ports a helper holds for sign-ins at once.
+const finished_max = 8;
 
 /// The key a helper asks for on its preview proxy, as it said it: 64 lowercase hex digits.
 const PreviewKeyText = [64]u8;
@@ -616,6 +645,9 @@ pub const HelperDriver = struct {
     /// Computers whose helper let something asked of it time out, and has answered nothing since; 0
     /// is a free place. Unlike `Watched.silent`, it stays while a stop has the helper unwatched.
     doubted: [core.limits.computers]u64 = @splat(0),
+    /// Connections waiting for a checkpoint or a fork, which can take minutes. Stopping interrupts
+    /// these waits. A narrowing still needs its reply or timeout so it can cut the network on failure.
+    asking: [workers_max]?sys.Fd = @splat(null),
     /// The last checkpoint this driver took of each computer. A restore of a computer that runs is
     /// gone on with only from a save it took itself (`tookSave`).
     saves: [core.limits.computers]Save = @splat(.{}),
@@ -890,6 +922,9 @@ pub const HelperDriver = struct {
         _ = c.pthread_cond_broadcast(&self.imports.cond);
         const n_imp = self.importers_spawned;
         self.importers_max = 0;
+        for (self.asking) |one| if (one) |fd| {
+            _ = c.shutdown(fd, c.SHUT.RDWR);
+        };
         self.mutex.unlock();
         self.wakeMonitor();
         for (&self.workers) |*t| if (t.*) |th| {
@@ -1321,12 +1356,15 @@ pub const HelperDriver = struct {
     fn holdsOf(job: *const Job) Holds {
         return switch (job.row.effect) {
             inline .setup_computer, .start_computer, .stop_computer => |*e| .{ .locks = .{ @backingInt(e.computer), null } },
-            inline .drop_computer, .create_checkpoint, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null }, .disk = @backingInt(e.computer) },
+            inline .drop_computer, .restore_checkpoint => |*e| .{ .locks = .{ @backingInt(e.computer), null }, .disk = @backingInt(e.computer) },
             inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret => |*e| .{ .locks = .{ @backingInt(e.change.computer), null } },
             // The source's lock is taken only to make the disk of a stopped source (`forkDisk`): a
             // narrowing or a stop of the source never waits for its fork, which may take minutes.
             .fork_computer => |*e| .{ .locks = .{ @backingInt(e.fork), null }, .asks = @backingInt(e.source), .disk = @backingInt(e.source) },
             inline .pause_computer, .resume_computer, .answer_ask, .open_port => |*e| .{ .asks = @backingInt(e.computer) },
+            // The core holds the computer meanwhile, but takes a narrowing of its policy: a checkpoint
+            // takes no lock, so that a narrowing never waits for the disk.
+            .create_checkpoint => |*e| .{ .asks = @backingInt(e.computer), .long = true, .disk = @backingInt(e.computer) },
             .close_port => .{ .asks = job.snap.port_computer },
             // A deletion holds up one holder a turn (`turnOf`). An import takes no lock, asks no helper,
             // and has its own threads.
@@ -1362,12 +1400,12 @@ pub const HelperDriver = struct {
     ///   start or end its helper.
     fn mayTake(self: *const HelperDriver, holds: *const Holds) bool {
         const workers: usize = @min(self.config.workers, workers_max);
-        if (holds.locking()) {
-            var locking: usize = 0;
+        if (holds.slow()) {
+            var slow: usize = 0;
             for (&self.serving) |*one| if (one.*) |*h| {
-                locking += @intFromBool(h.locking());
+                slow += @intFromBool(h.slow());
             };
-            if (locking >= @max(1, workers -| 1)) return false;
+            if (slow >= @max(1, workers -| 1)) return false;
         }
         for (holds.locks) |one| if (one) |id| {
             if (!self.mayLock(id)) return false;
@@ -2702,9 +2740,7 @@ pub const HelperDriver = struct {
                 }
             } else if (held.delta_count >= storage.chain.deltas_max) return .{ .failed = .checkpoints_full };
         }
-        const m = self.lockComputer(id);
-        defer self.unlockComputer(m);
-        switch (try self.ask(client, id, .{ .checkpoint = .{ .id = checkpoint_id } })) {
+        switch (try self.askWithin(client, id, .{ .checkpoint = .{ .id = checkpoint_id } }, self.config.checkpoint_timeout_ms)) {
             .ok => return .ok,
             .err => |code| return self.helperFailed(id, code),
             .status, .keyed => return failed,
@@ -2714,6 +2750,8 @@ pub const HelperDriver = struct {
             },
         }
         // The computer is stopped: its store is the driver's to open.
+        const m = self.lockComputer(id);
+        defer self.unlockComputer(m);
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         return self.takeStopped(dir, checkpoint_id);
@@ -3007,10 +3045,14 @@ pub const HelperDriver = struct {
     fn forkDisk(self: *HelperDriver, client: *control.Client, src: [:0]const u8, dst: [:0]const u8, e: *const core.effects.ForkComputer) Stopping!Outcome {
         const source: u64 = @backingInt(e.source);
         const fork: u64 = @backingInt(e.fork);
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         for (0..fork_tries) |_| {
             switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
                 .ok => return .ok,
-                .err => |code| return self.helperFailed(source, code),
+                // The disk is put there last, by this fork's own request alone: one there by now is that
+                // of an ask from before the engine started again, which the helper was still at.
+                .err => |code| return if (exists(disk)) .ok else self.helperFailed(source, code),
                 .status, .keyed => return failed,
                 .absent, .lost => {},
             }
@@ -3244,7 +3286,13 @@ pub const HelperDriver = struct {
         client.in.len = 0;
         client.used = .{};
         defer client.close();
+        const place: ?*?sys.Fd = switch (cmd) {
+            .checkpoint, .fork => self.beginAsking(conn) orelse return error.Stopping,
+            else => null,
+        };
+        defer if (place) |p| self.endAsking(p);
         client.send(cmd) catch |err| {
+            if (place != null and self.stopped()) return error.Stopping;
             switch (err) {
                 error.SendFailed => self.markSilent(id),
                 // No frame holds it: nothing was sent.
@@ -3254,9 +3302,10 @@ pub const HelperDriver = struct {
             return .lost;
         };
         while (true) {
-            if (self.stopped()) return error.Stopping;
+            if (place != null and self.stopped()) return error.Stopping;
             if (passed(deadline)) return .lost;
             const r = client.next() catch |err| {
+                if (place != null and self.stopped()) return error.Stopping;
                 switch (err) {
                     // It left what was asked unanswered for all of its time.
                     error.RecvFailed => self.markSilent(id),
@@ -3279,6 +3328,25 @@ pub const HelperDriver = struct {
                 },
             }
         }
+    }
+
+    /// Notes that a helper is asked for a checkpoint or a fork on `fd`; null once the driver stops. Only
+    /// the workers ask for these, each for one at a time.
+    fn beginAsking(self: *HelperDriver, fd: sys.Fd) ?*?sys.Fd {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.stopped()) return null;
+        for (&self.asking) |*place| if (place.* == null) {
+            place.* = fd;
+            return place;
+        };
+        unreachable;
+    }
+
+    fn endAsking(self: *HelperDriver, place: *?sys.Fd) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        place.* = null;
     }
 
     const Connected = union(enum) { made: sys.Fd, absent, lost };
@@ -3371,10 +3439,14 @@ pub const HelperDriver = struct {
             .ok, .err, .status, .preview_opened => return,
         };
         // One with a number comes on the monitor's connection alone, and is said again when the sink
-        // has no room for it.
+        // has no room for it. A finished port is known by its own.
         const n = numberOf(r);
-        (if (locked_w != null and n != 0)
-            sink.observeSaid(observation, .{ .computer = @fromBackingInt(id), .helper_gen = locked_w.?.generation, .n = n })
+        const port: ?core.ids.PortId = switch (observation) {
+            .port_finished => |p| p.port,
+            .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => null,
+        };
+        (if (locked_w != null and (n != 0 or port != null))
+            sink.observeSaid(observation, .{ .computer = @fromBackingInt(id), .helper_gen = locked_w.?.generation, .n = n, .port = port })
         else
             sink.observe(observation)) catch |err| switch (err) {
             error.Full => self.dropEvent(),
@@ -3384,8 +3456,8 @@ pub const HelperDriver = struct {
     /// The number of what the helper says until it is told `taken`; 0 of anything else.
     fn numberOf(r: control.Reply) u64 {
         return switch (r) {
-            inline .link_requested, .hold_ended => |e| e.n,
-            .ok, .err, .status, .port_finished, .paused_by_fault, .held, .yes_spent, .listeners, .preview_opened => 0,
+            inline .link_requested, .held, .yes_spent, .hold_ended => |e| e.n,
+            .ok, .err, .status, .port_finished, .paused_by_fault, .listeners, .preview_opened => 0,
         };
     }
 
@@ -3397,13 +3469,40 @@ pub const HelperDriver = struct {
     }
 
     /// The engine has what a helper said, or will never take it: the helper that said it is told, on
-    /// the monitor's connection. With none open, it says it again once one is, and is told then.
+    /// the monitor's connection. With none open, it says it again once one is, and is told then. A
+    /// port whose sign-in is done is closed instead.
     fn engineHas(ctx: *anyopaque, said: driver_mod.Said) void {
         const self = of(ctx);
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
         const w = self.watchedOf(@backingInt(said.computer)) orelse return;
-        if (w.generation == said.helper_gen) self.tellTaken(w, said.n);
+        if (w.generation != said.helper_gen) return;
+        const port = @backingInt(said.port orelse return self.tellTaken(w, said.n));
+        const at = for (&w.finished) |*f| {
+            if (f.port == port) return;
+        } else for (&w.finished) |*f| {
+            if (f.port == 0) break f;
+        } else return;
+        at.* = .{ .port = port };
+        self.closeFinished(w);
+    }
+
+    /// Asks the helper of `w` to close each port in `finished` it was not asked to close on the
+    /// connection that stands. The caller holds `watch_mutex`. The socket never waits.
+    fn closeFinished(self: *HelperDriver, w: *Watched) void {
+        for (&w.finished) |*f| {
+            if (f.port == 0 or f.left > 0) continue;
+            const fd = w.fd orelse return;
+            var buf: [64]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{{\"close_port\":{{\"port_id\":{d}}}}}\n", .{f.port}) catch return;
+            const sent = socket.sendSome(fd, line) catch 0;
+            if (sent != line.len) {
+                self.closeWatched(w);
+                return self.wakeMonitor();
+            }
+            w.unanswered += 1;
+            f.left = w.unanswered;
+        }
     }
 
     /// The caller holds `watch_mutex`. The socket never waits.
@@ -3973,6 +4072,7 @@ pub const HelperDriver = struct {
             w.cuts = old.cuts;
             w.cuts_done = old.cuts_done;
             w.preview = old.preview;
+            for (&w.finished, &old.finished) |*now, *was| now.port = was.port;
             if (w.process == null) {
                 w.process = old.process;
                 return;
@@ -4114,6 +4214,7 @@ pub const HelperDriver = struct {
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
                 self.askStatus(w);
+                self.closeFinished(w);
                 if (w.fd) |fd| {
                     fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
                     at[n] = i;
@@ -4359,6 +4460,11 @@ pub const HelperDriver = struct {
     /// is answered: it is there.
     fn answered(self: *HelperDriver, w: *Watched) void {
         w.unanswered -|= 1;
+        for (&w.finished) |*f| {
+            if (f.left == 0) continue;
+            f.left -= 1;
+            if (f.left == 0) f.port = 0;
+        }
         if (w.unanswered == 0 and w.silent) self.speaksAgain(w);
     }
 
@@ -4371,6 +4477,7 @@ pub const HelperDriver = struct {
         w.next_life_ns = 0;
         w.unanswered = 0;
         w.asked = false;
+        for (&w.finished) |*f| f.left = 0;
     }
 
     /// Lets go of the claim under way of a helper no longer watched.
