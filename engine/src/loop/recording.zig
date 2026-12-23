@@ -276,7 +276,11 @@ pub const Recording = struct {
             var kept: usize = 0;
             var offset: u64 = 0;
             while (true) {
-                const got = try ops.preadFull(fd, buf[kept..][0..chunk], offset);
+                // One set aside for a part its disk does not give is searched in all the others.
+                const got = switch (which) {
+                    .every_file => try ops.preadFull(fd, buf[kept..][0..chunk], offset),
+                    .set_aside => (try recorder.readAround(ops, fd, buf[kept..][0..chunk], offset, recorder.sector_size_default)).len,
+                };
                 if (got == 0) break;
                 const part = buf[0 .. kept + got];
                 if (storedHolds(part, forms, escaped, list_buf)) return true;

@@ -745,6 +745,17 @@ const Caller = struct {
         c.kc.deinit();
     }
 
+    /// Starts the engine again after a stop. When it does not start, `running` is cleared and what
+    /// `close` gives back is given back here: there is no engine to close.
+    fn startAgain(c: *Caller, running: *bool) !void {
+        c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface }) catch |err| {
+            running.* = false;
+            c.sim.deinit();
+            c.kc.deinit();
+            return err;
+        };
+    }
+
     fn sink(c: *Caller) Sink {
         return .{ .c = c };
     }
@@ -1271,6 +1282,122 @@ test "a start goes on without the lines a power cut took from a record, for the 
             c.rt.close(.crash);
         }
         try c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface });
+    }
+}
+
+/// A machine with a part of one file its disk does not give, by whatever name the file has then.
+/// Every other call is the simulated machine's.
+const BadSector = struct {
+    var under: sys.Sys = undefined;
+    var vtable: sys.Sys.VTable = undefined;
+    var ino: u64 = 0;
+    var from: u64 = 0;
+    /// Where the next `readFull` of each file reads.
+    var places: std.AutoArrayHashMapUnmanaged(sys.Fd, u64) = .empty;
+
+    const size = 4096;
+
+    /// The sector `at` is in, of the file at `path`, is not given by the machine returned.
+    fn over(machine: sys.Sys, path: [:0]const u8, at: u64) !sys.Sys {
+        under = machine;
+        vtable = machine.vtable.*;
+        vtable.close = close;
+        vtable.readFull = readFull;
+        vtable.preadFull = preadFull;
+        ino = (try machine.stat(path)).ino;
+        from = at - at % size;
+        return .{ .ctx = machine.ctx, .vtable = &vtable };
+    }
+
+    fn deinit() void {
+        places.deinit(testing.allocator);
+        places = .empty;
+    }
+
+    fn hits(fd: sys.Fd, at: u64, len: usize) bool {
+        if (at >= from + size or at + len <= from) return false;
+        return (under.fstat(fd) catch return false).ino == ino;
+    }
+
+    fn close(ctx: *anyopaque, fd: sys.Fd) void {
+        _ = places.swapRemove(fd);
+        under.vtable.close(ctx, fd);
+    }
+
+    fn readFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8) sys.ReadError!usize {
+        const got = try under.vtable.readFull(ctx, fd, buf);
+        const place = places.getOrPutValue(testing.allocator, fd, 0) catch return error.ReadFailed;
+        const at = place.value_ptr.*;
+        place.value_ptr.* += got;
+        return if (hits(fd, at, got)) error.ReadFailed else got;
+    }
+
+    fn preadFull(ctx: *anyopaque, fd: sys.Fd, buf: []u8, offset: u64) sys.ReadError!usize {
+        const got = try under.vtable.preadFull(ctx, fd, buf, offset);
+        return if (hits(fd, offset, got)) error.ReadFailed else got;
+    }
+};
+
+test "a start goes on though the disk does not give a part of one computer's record, there or removed, and the record says so" {
+    defer BadSector.deinit();
+    for ([_]bool{ false, true }) |removed| {
+        const c = try testing.allocator.create(Caller);
+        defer testing.allocator.destroy(c);
+        try c.open();
+        var running = true;
+        defer if (running) c.close();
+        const main = try setupMain(c);
+        const Text = struct {
+            n: usize,
+            pub fn writeFields(t: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("path");
+                try jw.print("\"/work/file-{d:0>3}\"", .{t.n});
+            }
+        };
+        {
+            const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+            for (0..200) |n| try scope.append(1_800_000_000_000_000_000, "file_change", .{ .outside_fact = .disk_tap }, Text{ .n = n });
+            try scope.commit();
+        }
+        _ = try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } });
+        try c.drive();
+        if (removed) {
+            _ = try c.accepted(.{ .computers = .{ .drop = .{ .computer = main } } });
+            while (c.rt.state().operations.len > 0) try c.drive();
+        }
+        var buf: sys.PathBuf = undefined;
+        const path = try sys.pathZ(&buf, "{s}/c{d}/000001.ravinerec", .{ c.rt.recording.rootZ(), @backingInt(main) });
+        c.rt.close(.clean);
+        const whole = try testing.allocator.dupe(u8, c.sim.contents(path).?);
+        defer testing.allocator.free(whole);
+        c.ops = try BadSector.over(c.sim.ops(), path, whole.len / 2);
+
+        for (0..2) |_| {
+            try c.startAgain(&running);
+            const scope = c.rt.recording.existingScope(@backingInt(main)).?;
+            try testing.expectEqual(recorder.Outcome.intact, (try scope.verify()).outcome);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            _ = try recorder.queryWithSys(testing.allocator, &c.ops, scope.dirZ(), scope.computer, .{}, &out);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\"cause\":\"unreadable\""));
+            // The lines before that part are there, and those after it are set aside with it.
+            try testing.expect(std.mem.indexOf(u8, out.items, "/work/file-050") != null);
+            try testing.expect(std.mem.indexOf(u8, out.items, "/work/file-150") == null);
+            var kept_buf: sys.PathBuf = undefined;
+            const at = std.mem.indexOf(u8, out.items, "\"kept\":\"").? + "\"kept\":\"".len;
+            const name = out.items[at..][0..std.mem.indexOfScalar(u8, out.items[at..], '"').?];
+            try testing.expectEqualStrings(whole, c.sim.contents(try sys.pathZ(&kept_buf, "{s}/{s}", .{ scope.dirZ(), name })).?);
+            // Secrets are added as ever, but for one whose value is in what is read of that file.
+            try c.rt.call(.host, Caller.header(.register, 0, 0, ""), "", c.sink());
+            c.session = @backingInt(c.answered.?.registered);
+            c.number = 1;
+            try c.expectRefused(try addSecret("late", &.{"api.example.com"}, "/work/file-199"));
+            const added = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "of-no-record-9"))).secret.secret;
+            _ = try c.accepted(.{ .secrets = .{ .delete = .{ .secret = added } } });
+            try c.drive();
+            c.rt.close(.crash);
+        }
+        try c.startAgain(&running);
     }
 }
 
@@ -1866,12 +1993,7 @@ fn startsAfterRenewals(times: usize) !void {
     c.sim.crash();
     c.rt.close(.crash);
     c.sim.restart();
-    c.rt.open(testing.allocator, &c.ops, .{ .data = "/data", .keychain = &c.kc_iface }) catch |err| {
-        running = false;
-        c.sim.deinit();
-        c.kc.deinit();
-        return err;
-    };
+    try c.startAgain(&running);
     try testing.expectEqualStrings("the-token-of-today", c.rt.vault.value(live).?);
     // Every value deleted is still searched for.
     try testing.expectEqual(times + 1, c.rt.vault.searched());
