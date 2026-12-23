@@ -44,8 +44,9 @@ Linux is a registered trademark of Linus Torvalds.
 --------------------------------------------------------------------------------
 License: Apache License, Version 2.0 (Apache-2.0)
 Upstream repository: https://github.com/libkrun/libkrun
-Pinned upstream base commit: 715c1c9857576c7a1e2057abcaf4a782ba527f97
-Ravine patch stack: https://github.com/amontlabs/ravine (vm/libkrun/patches/)
+Pinned upstream libkrun release: v2.0.0
+Ravine fork: https://github.com/amontlabs/libkrun
+Pinned Ravine fork tag: ravine-v2.0.0-r3 (commit 92c07474f940c601d78f5461a72358905cba5cdb)
 
 Copyright (c) libkrun contributors.
 Licensed under the Apache License, Version 2.0. You may obtain a copy of the

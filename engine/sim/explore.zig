@@ -383,8 +383,8 @@ pub const Root = enum {
     /// Nothing is set up, and the table of sessions is full. One session was pushed out of it
     /// already, and the search's own was used last: a register pushes another out.
     sessions_full,
-    /// A computer is stopped, and a fork made from its checkpoint ran and is stopped: a drop of
-    /// the fork is one move away.
+    /// A computer is open and stopped, and a fork made from its checkpoint ran and is stopped: a
+    /// drop of the fork is one move away, and so is another fork of the open computer.
     fork_stopped,
     /// A computer runs and asks on unlisted hosts. A rule denies a host, and its helper holds a
     /// request for your answer: each answer is one move away, and its end two.
@@ -502,6 +502,8 @@ fn build(root: Root, b: *Bench) BuildError!void {
         },
         .fork_stopped => {
             const base = try setUp(b);
+            _ = try accepted(try b.call(.{ .network_set_mode = .{ .computer = base, .mode = .open } }));
+            try b.drive(.ok);
             _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = base, .label = null } }));
             try b.drive(.ok);
             _ = try accepted(try b.call(.{ .checkpoints_fork = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = text(api.ComputerName, "fork") } }));
@@ -577,6 +579,8 @@ pub const Race = enum {
     checkpoint_being_made_refused,
     /// A fork's first checkpoint names the one the fork was made from as its parent.
     fork_first_checkpoint_names_its_origin,
+    /// An open computer was forked, and the fork is not open.
+    fork_of_an_open_computer_is_not,
     /// A computer went back to an older checkpoint, which names the one it left as its parent.
     restore_names_the_checkpoint_left,
     /// A restore failed: the computer is in the state it was in, at the checkpoint it was at.
@@ -620,7 +624,7 @@ pub fn raceIsMet(race: Race) bool {
         },
         .failed_setup_leaves_nothing, .failed_fork_leaves_nothing, .drop_takes_its_secrets => true,
         .drop_refused_while_forked_from, .drop_refused_while_importing, .port_finished_before_it_opened, .port_finished_while_its_closing_failed => true,
-        .failed_checkpoint_refused, .checkpoint_being_made_refused, .fork_first_checkpoint_names_its_origin => true,
+        .failed_checkpoint_refused, .checkpoint_being_made_refused, .fork_first_checkpoint_names_its_origin, .fork_of_an_open_computer_is_not => true,
         .restore_names_the_checkpoint_left, .failed_restore_changes_nothing, .deleted_secret_takes_its_attachments => true,
         .callback_port_busy, .register_pushed_a_session_out, .evicted_session_refused => true,
         .second_computer_set_up, .source_dropped_while_its_fork_stays => true,
@@ -696,7 +700,13 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
         if (laws.refusedWith(reply, &.{.table_full}) and before.operations.len == limits.operations) met(races, .no_room_for_an_operation);
         const asked: ?ids.CheckpointId = switch (r.call) {
             .checkpoints_restore => |a| a.checkpoint,
-            .checkpoints_fork => |*a| a.checkpoint,
+            .checkpoints_fork => |*a| blk: {
+                if (reply.* == .accepted) if (laws.rowOf(&before.computers, a.computer)) |source| {
+                    const made = &t.after.computers.items[t.after.computers.len - 1];
+                    if (source.network_mode == .open and made.network_mode != .open) met(races, .fork_of_an_open_computer_is_not);
+                };
+                break :blk a.checkpoint;
+            },
             .computers_drop => |a| blk: {
                 if (laws.refusedWith(reply, &.{.operation_under_way})) {
                     for (before.operations.constSlice()) |*op| {

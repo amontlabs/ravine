@@ -154,8 +154,8 @@ pub fn run(gpa: std.mem.Allocator, lib: *krun.Lib, cfg: Config, log_fd: c_int, d
         watcher.join();
     }
 
-    // Once the guest powers off, libkrun ends the process here; a return is its loop failing,
-    // or, with a stand-in for libkrun, the machine stopping.
+    // Once the guest powers off, libkrun ends the process here; a return is the machine failing
+    // to start, or, with a stand-in for libkrun, the machine stopping.
     vm.run() catch |err| switch (err) {
         error.EventLoopExited, error.AlreadyRun => {},
     };

@@ -64,8 +64,18 @@ pub fn apply(state: *State, in: *const Input, out: *Outputs) Error!void {
 }
 
 pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *Outputs) Error!void {
+    return applyAs(p, .never_open, state, in, out);
+}
+
+/// Carries out an input of the log as the engine that wrote it did (`codec.replay`): the inputs
+/// after it in the log, and the record, follow from what that engine made of it.
+pub fn applyLogged(forks: ForkMode, state: *State, in: *const Input, out: *Outputs) Error!void {
+    return applyAs(.none, forks, state, in, out);
+}
+
+fn applyAs(comptime p: Planted, forks: ForkMode, state: *State, in: *const Input, out: *Outputs) Error!void {
     comptime if (@typeInfo(Outputs).@"struct".field_names.len != 5) {
-        @compileError("update applyPlanted header reset for Outputs fields");
+        @compileError("update applyAs header reset for Outputs fields");
     };
     out.changed = false;
     out.events = null;
@@ -76,6 +86,7 @@ pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *
         .state = state,
         .out = out,
         .input_seq = try count(state.last_input),
+        .forks = forks,
     };
     const realises = switch (in.body) {
         .register => |r| blk: {
@@ -158,6 +169,8 @@ const Ctx = struct {
     state: *State,
     out: *Outputs,
     input_seq: u64,
+    /// The mode a fork made by this input starts in.
+    forks: ForkMode,
     /// While an operation's end is carried out: whether the helper of the computer it held
     /// exited meanwhile.
     exited: bool = false,
@@ -2158,12 +2171,10 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
     return accept(.{ .op = op });
 }
 
-/// What a fork takes from the computer it is made from.
+/// How each field of a fork's row starts. None is copied from its source: a fork has only what it
+/// is given.
 const ForkPolicy = enum {
-    /// The fork has what its source has.
-    inherit,
-    /// The fork starts with none: no checkpoint, no allowed host. It never has more access than
-    /// it is given.
+    /// The fork starts with none: no checkpoint, no allowed host.
     reset,
     /// The fork's own, given when it is made.
     fresh,
@@ -2171,11 +2182,12 @@ const ForkPolicy = enum {
 
 /// The policy of every field of a computer's row. A field added to the row does not compile
 /// until it has its line here.
-const fork_inherits: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRow), ForkPolicy, null) = .{
+const fork_policy: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRow), ForkPolicy, null) = .{
     .id = .fresh,
     .name = .fresh,
     .state = .fresh,
-    .network_mode = .inherit,
+    // Read from the source's by `forkNetworkMode`, and never wider.
+    .network_mode = .fresh,
     .last_checkpoint = .reset,
     .parent_computer = .fresh,
     .parent_checkpoint = .fresh,
@@ -2196,11 +2208,12 @@ const fork_inherits: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRo
     .pause_cause = .reset,
 };
 
-/// What a fork does not take from its source: every field whose policy is `fresh`.
+/// What a fork is given when it is made: every field whose policy is `fresh`.
 const ForkFresh = struct {
     id: ids.ComputerId,
     name: api.ComputerName,
     state: api.ComputerState,
+    network_mode: api.NetworkMode,
     parent_computer: ?ids.ComputerId,
     parent_checkpoint: ?ids.CheckpointId,
 };
@@ -2208,18 +2221,39 @@ const ForkFresh = struct {
 comptime {
     for (@typeInfo(api.ComputerRow).@"struct".field_names) |name| {
         const in_event = @hasField(api.ComputerAdded, name) or std.mem.eql(u8, name, "id");
-        switch (@field(fork_inherits, name)) {
+        switch (@field(fork_policy, name)) {
             .fresh => if (!@hasField(ForkFresh, name)) @compileError("a fork is not given its own " ++ name),
-            .inherit => if (@hasField(ForkFresh, name)) @compileError("a fork both inherits and is given " ++ name),
             .reset => if (@hasField(ForkFresh, name)) @compileError("a fork both resets and is given " ++ name),
         }
         // A client learns of a new computer from `computer_added`: what the event does not
         // carry, the client takes as empty, so the fork starts with it empty.
-        if (!in_event) switch (@field(fork_inherits, name)) {
+        if (!in_event) switch (@field(fork_policy, name)) {
             .reset => {},
-            .inherit, .fresh => @compileError("`computer_added` does not carry " ++ name ++ ", which a fork does not start empty"),
+            .fresh => @compileError("`computer_added` does not carry " ++ name ++ ", which a fork does not start empty"),
         };
     }
+}
+
+/// The network mode a fork starts in, given its source's.
+pub const ForkMode = enum {
+    /// Every fork made now. The rules that deny or hold what an open computer reaches stay with
+    /// it, so an open fork would reach what its source does not: it starts limited, with no host,
+    /// and reaches nothing until you allow it. A closed computer's fork is closed.
+    never_open,
+    /// The source's own mode: a fork in a slot of the log before format 8
+    /// (`codec.slot_format_version`).
+    as_source,
+};
+
+fn forkNetworkMode(forks: ForkMode, source: api.NetworkMode) api.NetworkMode {
+    return switch (source) {
+        .open => switch (forks) {
+            .never_open => .limited,
+            .as_source => .open,
+        },
+        .limited => .limited,
+        .closed => .closed,
+    };
 }
 
 /// Resets a field a fork starts without, in place.
@@ -2239,11 +2273,10 @@ fn resetField(comptime F: type, dst: *F) void {
     }
 }
 
-/// Writes the row of a fork of `source` in place, field by field as `fork_inherits` says.
-fn initForkRow(dst: *api.ComputerRow, source: *const api.ComputerRow, fresh: ForkFresh) void {
+/// Writes the row of a fork in place, field by field as `fork_policy` says.
+fn initForkRow(dst: *api.ComputerRow, fresh: ForkFresh) void {
     inline for (@typeInfo(api.ComputerRow).@"struct".field_names, @typeInfo(api.ComputerRow).@"struct".field_types) |name, F| {
-        switch (comptime @field(fork_inherits, name)) {
-            .inherit => @field(dst, name) = @field(source, name),
+        switch (comptime @field(fork_policy, name)) {
             .reset => resetField(F, &@field(dst, name)),
             .fresh => @field(dst, name) = @field(fresh, name),
         }
@@ -2270,10 +2303,11 @@ fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
     }
     if (state.computers.isFull() or !roomForOperation(ctx)) return refuse(.table_full);
     const id = try nextId(ids.ComputerId, &state.next.computer);
-    initForkRow(&state.computers.items[state.computers.len], &state.computers.items[i], .{
+    initForkRow(&state.computers.items[state.computers.len], .{
         .id = id,
         .name = a.name,
         .state = .setting_up,
+        .network_mode = forkNetworkMode(ctx.forks, state.computers.items[i].network_mode),
         .parent_computer = a.computer,
         .parent_checkpoint = a.checkpoint,
     });

@@ -133,7 +133,7 @@ pub const Options = struct {
     /// How long the start waits for them, from the moment it needs them.
     shipped_roots_wait_ms: u32 = 2000,
     /// Whether a resume that failed with no word on how far it got is one no vCPU was asked for. On
-    /// macOS libkrun says so when some were (patch 0023); on Linux it says the same of both.
+    /// macOS libkrun says so when some were; on Linux it says the same of both.
     resume_failure_is_refusal: bool = sys.is_darwin,
     /// Writes one line to the helper's log.
     say: ?*const fn (line: []const u8) void = null,

@@ -111,6 +111,9 @@ pub const Stress = enum {
     checkpoint_after_restore,
     /// A fork's first checkpoint: its parent is the one the fork was made from.
     fork_first_checkpoint,
+    /// A fork was made of an open computer that a rule denies or holds something: the fork takes
+    /// none of its rules.
+    open_computer_with_a_rule_forked,
     /// A setup's copy-in went on, through its start, to its import.
     copy_in_imported,
     /// A setup's copy-in ended failed before its import: its setup or its start failed, or the
@@ -270,6 +273,16 @@ pub const Coverage = struct {
         return false;
     }
 
+    /// Whether `computer` is open and a rule of it denies or holds something.
+    fn openedAndNarrowed(before: *const laws.Before, computer: ids.ComputerId) bool {
+        const c = laws.rowOf(&before.computers, computer) orelse return false;
+        if (c.network_mode != .open) return false;
+        for (before.rules.constSlice()) |*r| {
+            if (r.computer == computer and r.rule.action != .allow) return true;
+        }
+        return false;
+    }
+
     /// Counts what one transition of the core met.
     pub fn record(cov: *Coverage, t: *const laws.Transition) void {
         cov.inputs += 1;
@@ -388,7 +401,10 @@ pub const Coverage = struct {
                             .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                         }
                     },
-                    .session_registered, .call_refused, .computer_added, .computer_state, .network_mode => {},
+                    .computer_added => |*e| if (e.parent_computer) |source| {
+                        if (openedAndNarrowed(t.before, source)) cov.met(.open_computer_with_a_rule_forked);
+                    },
+                    .session_registered, .call_refused, .computer_state, .network_mode => {},
                     .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .operation_started => |e| switch (e.kind) {
                         .import_files => switch (t.input.*) {

@@ -1218,17 +1218,17 @@ test "a slot or a state of another format is refused by name, and damage is neve
         try testing.expectError(error.VersionUnsupported, codec.decodeSlot(old_slot[0..slot.len], &body));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{old_slot[0..slot.len]}));
     }
-    // Format 6 is read and replays cleanly, and is written no more (migrated == true). Format 7 is
-    // the one an input that needs nothing newer is written in, and format 8 reads the same.
-    for ([_]u16{ 6, 7, 8 }) |older| {
+    // Formats 6 and 7 are read and replay cleanly, and are written no more (migrated == true). Format
+    // 8 is the one an input that needs nothing newer is written in, and format 9 reads the same.
+    for ([_]u16{ 6, 7, 8, 9 }) |older| {
         var old_slot = log.slots[0];
         std.mem.writeInt(u16, old_slot[32..34], older, .little);
         codec.resealSlot(old_slot[0..slot.len]);
         const decoded_slot = try codec.decodeSlot(old_slot[0..slot.len], &body);
         try testing.expectEqual(older, decoded_slot.format_version);
         const rep = try codec.replay(.none, back, saved, &.{old_slot[0..slot.len]});
-        try testing.expectEqual(older == 6, rep.migrated);
-        try testing.expectEqual(older == 8, rep.newest_slots);
+        try testing.expectEqual(older < 8, rep.migrated);
+        try testing.expectEqual(older == 9, rep.newest_slots);
         try testing.expectEqual(@as(usize, 1), rep.applied);
     }
     // Reserved bytes set, with the checksum made: damage.
@@ -1244,10 +1244,10 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 12, and a slot as format 7, for nothing here needs a newer one: each
+    // A state is saved as format 12, and a slot as format 8, for nothing here needs a newer one: each
     // has its own version.
     try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, log.slots[0][32..34], .little));
     // Format 14, without and then with its checksum made.
     std.mem.writeInt(u16, state_copy[8..10], 14, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1285,6 +1285,64 @@ test "a slot or a state of another format is refused by name, and damage is neve
     state_copy[12] = 0;
     state_copy[200] ^= 1;
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
+}
+
+test "a fork in the log starts in the mode the engine that wrote its slot gave it" {
+    const Case = struct { source: api.NetworkMode, format: u16, fork: api.NetworkMode };
+    const cases = [_]Case{
+        .{ .source = .open, .format = 6, .fork = .open },
+        .{ .source = .open, .format = 7, .fork = .open },
+        .{ .source = .open, .format = 8, .fork = .limited },
+        .{ .source = .limited, .format = 7, .fork = .limited },
+        .{ .source = .limited, .format = 8, .fork = .limited },
+        .{ .source = .closed, .format = 7, .fork = .closed },
+        .{ .source = .closed, .format = 8, .fork = .closed },
+    };
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    for (cases) |case| {
+        errdefer std.debug.print("a fork of a computer {t}, in a slot of format {d}\n", .{ case.source, case.format });
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        const calls = [_]api.MutationCall{
+            .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = case.source } } },
+            .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } },
+        };
+        for (calls, m.next..) |c, n| {
+            _ = try acceptedOf(try h.call(m.session, n, c));
+            try h.driverOk();
+        }
+        const saved = try codec.encodeState(h.state, 1, saved_buf);
+
+        const request: api.Request = .{ .history = h.state.history, .call = .{ .checkpoints = .{ .fork = .{
+            .computer = m.base,
+            .checkpoint = ids.make(ids.CheckpointId, 1),
+            .name = try api.ComputerName.init("fork"),
+        } } } };
+        const body = try api.encodeToBuffer(api.Request, &request, &h.buf);
+        const head = header(.request, ids.raw(m.session), m.next + calls.len, body);
+        const scratch = try testing.allocator.create(api.Request);
+        defer testing.allocator.destroy(scratch);
+        const sealed = try api.seal(&secret_key, head, body, &h.sealed_buf, scratch, 0);
+        var log: Log = .{};
+        try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = head, .sealed = sealed.body } });
+        std.mem.writeInt(u16, log.used[0][32..34], case.format, .little);
+        codec.resealSlot(log.used[0]);
+
+        const r = try codec.replay(.none, back, saved, log.view());
+        try testing.expectEqual(@as(usize, 1), r.applied);
+        try testing.expectEqual(case.format < 8, r.migrated);
+        try back.check();
+        const fork = back.computers.constSlice()[back.computers.len - 1];
+        try testing.expectEqual(m.base, fork.parent_computer.?);
+        try testing.expectEqual(case.fork, fork.network_mode);
+        // The event that tells a client of the fork names the same mode.
+        const added = back.ring.get(h.out.events.?.first).?.event.computer_added;
+        try testing.expectEqual(case.fork, added.network_mode);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1823,7 +1881,81 @@ test "every control, for a computer set up and one forked, in every state, with 
 // Forks and checkpoints
 // ---------------------------------------------------------------------------------------------
 
-test "a fork takes its source's network mode, and none of its hosts, checkpoints or operations" {
+/// Whether `computer` reaches nothing until you allow it something: it is not open, and has no
+/// host, no service and no rule.
+fn reachesNothing(h: *const Harness, computer: ids.ComputerId) bool {
+    const c = &h.state.computers.items[state_index(h, computer)];
+    for (h.state.rules.constSlice()) |*r| {
+        if (r.computer == computer) return false;
+    }
+    const by_mode = switch (c.network_mode) {
+        .open => false,
+        .limited, .closed => true,
+    };
+    return by_mode and c.hosts.len == 0 and c.read_hosts.len == 0 and c.services.len == 0 and !c.ask_unlisted;
+}
+
+test "a fork never reaches more than its source: one of an open computer starts limited, with no host" {
+    const Case = struct { source: api.NetworkMode, fork: api.NetworkMode };
+    const cases = [_]Case{
+        .{ .source = .open, .fork = .limited },
+        .{ .source = .limited, .fork = .limited },
+        .{ .source = .closed, .fork = .closed },
+    };
+    // What the rules deny or hold is what the source does not reach on its own.
+    const deny = try userRule("no-pastebin", .deny, "pastebin.com", .none);
+    var hold = try userRule("hold-delete", .hold, "api.github.com", .none);
+    hold.method = try api.RuleMethod.init("DELETE");
+    for (cases) |case| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        var n = m.next;
+        const calls = [_]api.MutationCall{
+            .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = case.source } } },
+            try hostCall(.allow, m.base, "pypi.org"),
+            try hostCall(.read, m.base, "api.github.com"),
+            .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = deny } } },
+            .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = hold } } },
+            .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } },
+        };
+        for (calls) |c| {
+            _ = try acceptedOf(try h.call(m.session, n, c));
+            n += 1;
+            try h.driverOk();
+        }
+        try testing.expectEqual(case.source, h.state.computers.items[0].network_mode);
+        try testing.expectEqual(@as(u16, 2), h.state.rules.len);
+
+        // A fork, and a fork of that fork.
+        var source = m.base;
+        for ([_][]const u8{ "fork", "grandchild" }) |name| {
+            source = (try acceptedOf(try h.call(m.session, n, .{ .checkpoints = .{ .fork = .{
+                .computer = source,
+                .checkpoint = ids.make(ids.CheckpointId, 1),
+                .name = try api.ComputerName.init(name),
+            } } }))).computer.computer;
+            n += 1;
+            try testing.expectEqual(case.fork, h.state.computers.items[state_index(&h, source)].network_mode);
+            try testing.expect(reachesNothing(&h, source));
+            try h.driverOk();
+            try testing.expectEqual(case.fork, h.state.computers.items[state_index(&h, source)].network_mode);
+            try testing.expect(reachesNothing(&h, source));
+        }
+        // The source keeps what it had.
+        try testing.expectEqual(case.source, h.state.computers.items[0].network_mode);
+        try testing.expectEqual(@as(u16, 2), h.state.rules.len);
+
+        // Only you open the fork, as any computer.
+        _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .set_mode = .{ .computer = source, .mode = .open } } }));
+        try testing.expectEqual(case.fork, h.state.computers.items[state_index(&h, source)].network_mode);
+        try h.driverOk();
+        try testing.expectEqual(api.NetworkMode.open, h.state.computers.items[state_index(&h, source)].network_mode);
+        try h.follow();
+    }
+}
+
+test "a fork takes none of its source's hosts, checkpoints or operations" {
     var h = try Harness.init();
     defer h.deinit();
     const m = try withComputer(&h);

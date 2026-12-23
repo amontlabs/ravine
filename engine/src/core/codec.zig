@@ -42,10 +42,12 @@ pub const state_format_version: u16 = 13;
 pub const state_format_uncaused: u16 = 12;
 pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// The newest format of a slot of the log this build writes, and the ones it reads. An input that
-/// needs nothing of version 8 is written in version 7.
-/// Version 8: the observation of a computer its helper holds paused. Version 7: calls that open a
-/// forward or a preview and pre-grant or revoke ports, and the observation of a computer's
-/// listeners. Version 6: calls that grant and revoke a service, rules
+/// needs nothing of version 9 is written in version 8.
+/// Version 9: the observation of a computer its helper holds paused. Version 8 has the layout of
+/// version 7: a fork of an open computer starts limited, and in a slot before it starts open, as its
+/// source (`forksOf`).
+/// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
+/// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
 /// that name a service or a field of a body, and the service an observation of a held call names.
 /// Version 5: `computers.import`, a setup's copy-in, the failures of an import and the summary a
 /// driver's result carries.
@@ -54,9 +56,9 @@ pub const state_formats_read = [_]u16{ 11, 12, 13 };
 /// calls on rules and asks, and the observations of held requests. Version 2: an observation
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
-pub const slot_format_version: u16 = 8;
-pub const slot_format_plain: u16 = 7;
-pub const slot_formats_read = [_]u16{ 6, 7, 8 };
+pub const slot_format_version: u16 = 9;
+pub const slot_format_plain: u16 = 8;
+pub const slot_formats_read = [_]u16{ 6, 7, 8, 9 };
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
@@ -598,7 +600,14 @@ fn decodeSlotBody(bytes: []const u8, slot: Slot, body: *input.Body) SlotError!vo
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.LogDamaged,
     };
     if (slot.format_version == 6 and !slotBodyIsV6(body)) return error.LogDamaged;
+    // A paused computer in version 8 is read too: a build that had no version 9 wrote it so.
     if (slot.format_version == 7 and !slotBodyIsV7(body)) return error.LogDamaged;
+}
+
+/// Whether the build before does not read `slot`, which holds `body`: for its format, or for a paused
+/// computer in version 8.
+fn needsNewest(slot: Slot, body: *const input.Body) bool {
+    return slot.format_version == slot_format_version or !slotBodyIsV7(body);
 }
 
 /// Reads a slot of the log; its input goes into `body`.
@@ -623,8 +632,8 @@ pub const Replayed = struct {
     /// Whether an older state or slot format was decoded during replay and migrated in memory: one
     /// this build writes no more.
     migrated: bool = false,
-    /// Whether a slot of the log, one left from an older save among them, is of a format the build
-    /// before does not read.
+    /// Whether a slot of the log, one left from an older save among them, holds what the build before
+    /// does not read (`needsNewest`).
     newest_slots: bool = false,
 };
 
@@ -680,22 +689,23 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
             error.VersionUnsupported => return error.VersionUnsupported,
         };
         if (slot.format_version < slot_format_plain) result.migrated = true;
-        if (slot.format_version == slot_format_version) result.newest_slots = true;
+        if (needsNewest(slot, &body)) result.newest_slots = true;
         if (skip_at) |at| {
             if (at == i) break;
         }
         const in = input.fromLog(&body) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return error.LogDamaged,
         };
+        const forks = forksOf(slot.format_version);
         switch (body) {
             .clock => |c| {
                 var asked: AskedAgain = .{};
                 askedAgain(out, saved.save, c.awake_ns, slots[i + 1 ..], &asked);
                 for (asked.constSlice()) |op| setPortFinished(out, op, false);
-                try core.apply(out, &in, &outputs);
+                try core.applyLogged(forks, out, &in, &outputs);
                 for (asked.constSlice()) |op| setPortFinished(out, op, true);
             },
-            .register, .request, .driver, .observation, .extension_part => try core.apply(out, &in, &outputs),
+            .register, .request, .driver, .observation, .extension_part => try core.applyLogged(forks, out, &in, &outputs),
         }
         // A slot holds only an input that changed the state. A report may have changed no more than
         // its own number for the build that wrote it, and nothing for this one; any other input
@@ -708,8 +718,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
         result.applied += 1;
     }
     for (slots[stop..]) |later| {
-        const format = try checkLeftOver(later, out.history, saved.save) orelse continue;
-        if (format == slot_format_version) result.newest_slots = true;
+        if (try checkLeftOver(later, out.history, saved.save)) result.newest_slots = true;
     }
     if (!invariants.stateHolds(out)) return error.StateDamaged;
     return result;
@@ -813,18 +822,25 @@ fn setPortFinished(state: *State, op: ids.OperationId, finished: bool) void {
     }
 }
 
+/// The mode a fork in a slot of `format` starts in. Formats 6 and 7 are read as the log of an
+/// engine whose fork of an open computer is open. The slots after it rest on that: whether a
+/// change of the fork's mode narrows or widens decides its events, and what is refused meanwhile.
+fn forksOf(format: u16) core.ForkMode {
+    return if (format < 8) .as_source else .never_open;
+}
+
 /// A slot past where replay stopped is either torn or of an older save, and reads whole: a slot
 /// of this save would be one after a hole, and a slot of a newer save means the saved state is
-/// older than its log. Returns its format, null of one that is torn.
-fn checkLeftOver(bytes: []const u8, history: ids.HistoryId, save: u64) ReplayError!?u16 {
+/// older than its log. Returns whether the build before does not read it (`needsNewest`).
+fn checkLeftOver(bytes: []const u8, history: ids.HistoryId, save: u64) ReplayError!bool {
     var body: input.Body = undefined;
     const slot = decodeSlot(bytes, &body) catch |err| switch (err) {
-        error.Torn => return null,
+        error.Torn => return false,
         error.LogDamaged => return error.LogDamaged,
         error.VersionUnsupported => return error.VersionUnsupported,
     };
     if (slot.history == history and slot.save >= save) return error.LogDamaged;
-    return slot.format_version;
+    return needsNewest(slot, &body);
 }
 
 /// The fault `replay_drops_last_slot`: the position of the last slot of this save.
@@ -1027,9 +1043,9 @@ test "a state of format 12 is read, and a computer it holds paused does not say 
     }
 }
 
-/// The sum of what the build before why a computer is paused (0df8edb4d) wrote for the state and the
+/// The sum of what the build before why a computer is paused (4a713b6c1) writes for the state and the
 /// inputs of the test below, which was run in it.
-const uncaused_sum = "ee765375f509e4c774cfdfbd4c88156954adad5920d63a9056fd6349cb9e2313";
+const uncaused_sum = "cedc9ffc9795eb684785ee853d33ee29e0c8395288bdd1b4b88cb2a1f4f007c6";
 
 test "a state and a slot that say nothing of why a computer is paused are what the build before wrote, byte for byte" {
     const st = try testing.allocator.create(State);
@@ -1068,6 +1084,10 @@ test "a slot of an older format is read, and never with an observation that form
     try testing.expectEqual(@as(u16, 7), (try decodeSlot(try encodeSlotVersion(slot, &listeners, &buf, 7), &body)).format_version);
     try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 7), &body));
     try testing.expectError(error.LogDamaged, decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 6), &body));
+    try testing.expectEqual(@as(u16, 8), (try decodeSlot(try encodeSlot(slot, &listeners, &buf), &body)).format_version);
+    try testing.expect(!needsNewest(try decodeSlot(try encodeSlot(slot, &listeners, &buf), &body), &body));
+    try testing.expect(needsNewest(try decodeSlot(try encodeSlotVersion(slot, &paused, &buf, 8), &body), &body));
+    try testing.expect(needsNewest(try decodeSlot(try encodeSlot(slot, &paused, &buf), &body), &body));
     try testing.expectEqual(slot_format_version, (try decodeSlot(try encodeSlot(slot, &paused, &buf), &body)).format_version);
     try testing.expectEqual(input.ComputerPaused{ .computer = computer, .helper_gen = 2, .cause = .disk_full }, body.observation.computer_paused);
 }

@@ -1,9 +1,13 @@
 # Linux VM stack
 
-Ravine ships three patched VM runtime components inside `Ravine.app`: the [arm64 kernel](kernel/README.md)
+Ravine ships three VM runtime components inside `Ravine.app`: the [arm64 kernel](kernel/README.md)
 (`Image`), [libkrun](libkrun/README.md) (`libkrun.dylib`) and [gvproxy](gvproxy/README.md)
 (`gvproxy`). The same three are built for an x86_64 Linux host as `vmlinux`, `libkrun.so` and
 `gvproxy`.
+
+The kernel and gvproxy are upstream sources with the patches in `kernel/` and `gvproxy/`. libkrun is
+Ravine's fork, [`amontlabs/libkrun`](https://github.com/amontlabs/libkrun), at the commit in
+[`libkrun/PIN`](libkrun/PIN). `libkrun/bump.sh <tag>` moves the pin.
 
 ## Staging the VM runtime
 
@@ -20,14 +24,22 @@ publishes a release prints the lines to commit there. A `file://`
 `RAVINE_VM_RUNTIME_BASE_URL`, for an archive made with `vm/stage.sh --package`, is held to the
 `.sha256` beside it.
 
-Or build all three components from their pinned upstream sources and patch stacks locally:
+Or build all three components from their pinned sources locally:
 
 ```sh
 vm/stage.sh --from-source
 ```
 
+To try a change to libkrun, build it from your checkout of the fork into the runtime already staged.
+gvproxy and the kernel stay as they are:
+
+```sh
+vm/stage.sh --local-libkrun ../libkrun
+```
+
 `vm/stage.sh --check` checks that `app/.vm-out/` matches the current `vm/` tree hash and every entry
-in `SHA256SUMS`. `app/Scripts/bundle-app.sh` copies those assets into `Ravine.app` (release builds
+in `SHA256SUMS`, and that its libkrun is the pinned one. Add `--allow-local` to check a runtime that
+holds your own build. `app/Scripts/bundle-app.sh` copies those assets into `Ravine.app` (release builds
 require them).
 
 Each command takes `--target darwin-arm64` or `--target linux-x86_64`. Without it the target is
@@ -35,6 +47,17 @@ linux-x86_64 on x86_64 Linux and darwin-arm64 on any other machine. The linux-x8
 staged into `vm/.out/linux-x86_64/`, and its archive is named
 `ravine-vm-runtime-linux-x86_64-<hash>.tar.xz`. Both targets are published under the same
 `vm-runtime-<hash>` release, or can be built locally with `vm/stage.sh --from-source`.
+
+## What CI builds
+
+The `vm-runtime` workflow publishes a new runtime when the `vm/` tree hash changes on `main`. It
+builds gvproxy each time and reuses the other two when it can:
+
+- **libkrun** comes from the fork's release when `libkrun/PIN` has its SHA-256. Otherwise the
+  workflow builds the pinned commit.
+- **The two kernels** come from the release `vm-kernel-<hash>`, where the hash covers `vm/kernel/`
+  alone (`vm/stage.sh --print-kernel-hash`). The workflow builds them, and publishes that release,
+  only when `vm/kernel/` has changed.
 
 ## Base Ubuntu image
 

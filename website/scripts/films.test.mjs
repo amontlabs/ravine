@@ -32,7 +32,7 @@ test('writes each film\'s page, its explainer and the clips its voice names, and
     assert.equal(meta('meta[property="og:url"]'), 'https://ravine.sh/films/tiny/');
     assert.equal(head.querySelector('link[rel="canonical"]').getAttribute('href'), 'https://ravine.sh/films/tiny/');
     assert.equal(meta('meta[property="og:site_name"]'), 'Ravine');
-    assert.deepEqual(['og:image', 'og:image:width', 'og:image:height', 'og:image:alt'].map((name) => meta(`meta[property="${name}"]`)), ['https://ravine.sh/og.png', '1200', '630', 'Ravine: Computers for agents, built on deterministic primitives.']);
+    assert.deepEqual(['og:image', 'og:image:width', 'og:image:height', 'og:image:alt'].map((name) => meta(`meta[property="${name}"]`)), ['https://ravine.sh/og.png', '1200', '630', 'Ravine: Isolated computers for agents, built on deterministic primitives.']);
     assert.equal(meta('meta[name="twitter:card"]'), 'summary_large_image');
     assert.equal(meta('meta[name="theme-color"]'), '#f5f5f3');
     assert.deepEqual([...head.querySelectorAll('link[rel~="icon"], link[rel="apple-touch-icon"]')].map((link) => link.getAttribute('href')), ['/favicon.ico', '/favicon.svg', '/apple-touch-icon.png']);

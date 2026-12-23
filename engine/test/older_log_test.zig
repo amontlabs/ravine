@@ -221,7 +221,7 @@ const Caller = struct {
 };
 
 /// Whether the build before this one, which reads states of format 11 and 12 and slots of format 6
-/// and 7, opens the directory: it refuses one where either saved file or any slot whose checksum
+/// to 8, opens the directory: it refuses one where either saved file or any slot whose checksum
 /// holds is of another, whichever save the slot is of.
 fn buildBeforeOpens(sim: *SimSys) !bool {
     for ([_][]const u8{ "/data/engine/state.a", "/data/engine/state.b" }) |path| {
@@ -235,7 +235,7 @@ fn buildBeforeOpens(sim: *SimSys) !bool {
             error.Torn => continue,
             error.LogDamaged, error.VersionUnsupported => return err,
         };
-        if (slot.format_version != 6 and slot.format_version != 7) return false;
+        if (slot.format_version < 6 or slot.format_version > 8) return false;
     }
     return true;
 }
