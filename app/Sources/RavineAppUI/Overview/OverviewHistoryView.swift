@@ -40,13 +40,11 @@ enum HistoryDisplayKind: String, CaseIterable, Hashable, Identifiable, Sendable 
 /// One active filter chip in History's 32pt bar.
 enum HistoryFilterChip: Hashable, Identifiable, Sendable {
     case kind(HistoryDisplayKind)
-    case category(HistoryCategory)
     case computer(UInt64)
 
     var id: String {
         switch self {
         case .kind(let k): "kind-\(k.rawValue)"
-        case .category(let cat): "cat-\(cat.rawValue)"
         case .computer(let c): "comp-\(c)"
         }
     }
@@ -57,7 +55,6 @@ enum HistoryQueryFilter {
     static func filter(
         entries: [HistoryEntry],
         displayKinds: Set<HistoryDisplayKind>,
-        categories: Set<HistoryCategory>,
         computers: Set<UInt64>,
         query: String,
         computerName: (UInt64) -> String
@@ -65,9 +62,6 @@ enum HistoryQueryFilter {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return entries.filter { entry in
             if !displayKinds.isEmpty, !displayKinds.contains(HistoryDisplayKind.of(entry)) {
-                return false
-            }
-            if !categories.isEmpty, !categories.contains(entry.category) {
                 return false
             }
             if !computers.isEmpty, !(entry.computer.map(computers.contains) ?? false) {

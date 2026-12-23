@@ -232,9 +232,11 @@ public final class RavineStore {
     }
     /// History shows only this computer's entries when set.
     public var historyFilter: UInt64?
-    /// History shows only entries of these kinds when any is picked. Kept here, not by a view,
-    /// so the filters stay while the person opens a computer and comes back.
-    public var historyCategories: Set<HistoryCategory> = []
+    /// History shows only entries of these kinds when any is picked, each by the name its rows show.
+    /// Kept here, not by a view, so the filters stay while the person opens a computer and comes back.
+    public var historyKinds: Set<String> = []
+    /// History shows only entries that hold this text. Kept here as the kinds are.
+    public var historySearch = ""
     /// History shows only entries of these computers when any is picked. Ids belong to one
     /// history of the engine, so they are dropped when it has another.
     public var historyComputers: Set<UInt64> = []
