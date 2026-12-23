@@ -368,7 +368,8 @@ enum WorkbenchRecordFormatter {
                 return "Dropped"
             case .linkResolved:
                 switch f["outcome"]?.stringValue {
-                case "approved": return "Opened link in browser"
+                // Whether the browser then opened is not in the line.
+                case "approved": return "Approved link"
                 case "denied": return "Denied link"
                 // It was not answered, or its port could not be opened.
                 case "expired": return "Link closed without being opened"

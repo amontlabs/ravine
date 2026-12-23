@@ -676,11 +676,18 @@ public final class RavineStore {
 
     /// Takes how operations ended from `events` of the history shown.
     private func noteOperations(_ events: [EventRecord]) {
+        var openings: Set<UInt64> = []
         for record in events {
             switch record.event {
-            case .operationFinished(let op, let outcome, _):
+            case .operationFinished(let op, let outcome, let computer):
                 completedOpsInHistory.record(op, outcome)
+                // One whose end is not known may have opened it.
+                if case .failed(let why) = outcome, why != .outcomeUnknown,
+                   openings.contains(op) || projection?.operation(op)?.kind == .openLink {
+                    noteLinkNotOpened(op, computer: computer)
+                }
             case .operationStarted(let started):
+                if started.kind == .openLink { openings.insert(started.op) }
                 if started.kind == .importFiles, let c = started.computer { importsByComputer[c] = .copying(op: started.op) }
             case .filesImported(let e):
                 importsByComputer[e.computer] = .ended(e)
@@ -688,6 +695,17 @@ public final class RavineStore {
                 break
             }
         }
+    }
+
+    /// Says that the browser did not open an approved link. Where the link comes back to a port, the
+    /// approval ends once the port is open, and the browser is asked only then: no action waits for it.
+    /// An action that does tells its own end.
+    private func noteLinkNotOpened(_ op: UInt64, computer: UInt64?) {
+        let isWaitedFor = actions.underWay.contains { action in
+            if case .waitingOp(let waited, _, _) = action.phase { return waited == op }
+            return false
+        }
+        if !isWaitedFor { toasts.push(.error, UserText.linkNotOpened(in: computer.flatMap { projection?.computer($0)?.name })) }
     }
 
     /// What depends on the projection: names, tabs, navigation, caches, History.

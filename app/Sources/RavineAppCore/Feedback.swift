@@ -67,6 +67,10 @@ public enum UserText {
     public static let connectionReplacedForAction = "The connection changed before this action was sent. Nothing was changed."
     /// An action ended without the app knowing whether the engine carried it out.
     public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
+    /// The link is gone once approved, and the program that asked still waits.
+    public static func linkNotOpened(in computer: String?) -> String {
+        "The sign-in page did not open in your browser. Start the sign-in again in \(computer ?? "the computer")."
+    }
     /// An answer given on an ask that changed since it was read.
     public static let askChanged = "The ask changed since you read it: read it again and answer."
     public static let askAnsweredOrBusy = "This request is already answered, or its computer is busy."
