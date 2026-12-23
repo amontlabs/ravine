@@ -5694,6 +5694,38 @@ test "a registered lock that builds with a Nix that trusts its checksum is not b
     try expectHolds(show.out, "2.24.9");
 }
 
+test "ravine recipe list names a recipe it cannot read, and lists the others" {
+    var tmp = try support.TmpDir.make("cmd-recipe-damaged");
+    defer tmp.remove();
+    try knowTestCommits(tmp.path());
+    try sys.writeFileAtomic(tmp.path(), "tools.toml", recipe_source);
+    const lock = try makeTestLockText(recipe_source);
+    defer gpa.free(lock);
+    try sys.writeFileAtomic(tmp.path(), "tools.lock.json", lock);
+    var file_buf: sys.PathBuf = undefined;
+    var lock_buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ "alpha", "middle", "zeta" }) |name| {
+        const added = try runIn(tmp.path(), &.{ "recipe", "add", name, try tmp.sub(&file_buf, "tools.toml"), "--lock", try tmp.sub(&lock_buf, "tools.lock.json"), "--yes" }, .{});
+        defer added.deinit();
+        try added.expectCode(0);
+    }
+    var damaged_buf: sys.PathBuf = undefined;
+    try sys.writeFileAtomic(try tmp.sub(&damaged_buf, "recipes/definitions/middle"), "lock.json", "{}");
+    const listed = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
+    defer listed.deinit();
+    try listed.expectCode(1);
+    try expectHolds(listed.out, "\nalpha  ");
+    try expectHolds(listed.out, "\nzeta  ");
+    try expectLacks(listed.out, "middle");
+    try expectHolds(listed.err, "Recipe middle cannot be read, and is not listed. ravine recipe remove middle takes it out.\n");
+    const removed = try runIn(tmp.path(), &.{ "recipe", "remove", "middle" }, .{});
+    defer removed.deinit();
+    try removed.expectCode(0);
+    const again = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
+    defer again.deinit();
+    try again.expectCode(0);
+}
+
 test "ravine recipe preflight refuses unknown keys, modules, [agents], [tools], bad URLs and private hosts" {
     var tmp = try support.TmpDir.make("cmd-recipe-refusals");
     defer tmp.remove();
