@@ -232,6 +232,7 @@ function verifyBuildZigSimulatorClosure({
   const ALLOWED_LOOP_SIM_REFS = new Set([
     'loop.bundle_marker',
     'loop.bundle_marker_text',
+    'loop.datadir',
     'loop.recording',
     'loop.runtime',
     'loop.secret_vault',
@@ -252,6 +253,7 @@ function verifyBuildZigSimulatorClosure({
   // referenced by `loop_sim.zig` (`runtime`, `recording`, `secret_vault`, `store_mod`) so adding
   // `@import("panels_read.zig")` or `@import("server.zig")` cannot bypass the server-only check.
   const loopRoots = [
+    'engine/src/loop/datadir.zig',
     'engine/src/loop/runtime.zig',
     'engine/src/loop/recording.zig',
     'engine/src/loop/secret_vault.zig',
