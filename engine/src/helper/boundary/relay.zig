@@ -3561,6 +3561,7 @@ const Exchange = struct {
                 if (s.header) |h| self.conn.shared.record.shown(&name_buf, h.of(head), name_buf.len) orelse "" else "", s.why,
             });
         }
+        if (swapped.seen_more > 0) self.note("\"placeholder-seen\",\"where\":\"head\",\"more\":{d}", .{swapped.seen_more});
     }
 
     /// Registers a request about to be sent, so that a newer policy whose rules refuse it cuts it
@@ -7114,6 +7115,26 @@ test "two requests with the same amz-sdk-invocation-id and other bodies are two 
     _ = try h.shared.holds.answer(.{ .key = key_b, .gen = 1, .answer = .deny, .version = 1 });
     const refused = try b.program.message(&pb);
     try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 403 "));
+}
+
+test "placeholders past those listed are counted in the record" {
+    const secret_b =
+        \\{"name":"b","computer":"c1","placeholder":"PH-b-0123456789abcdef","value":"VAL-b-0123456789abcdef","hosts":["api.example.com"],"places":["header:x-api-key"]}
+    ;
+    const h = try Harness.create("{\"computer\":\"c1\",\"epoch\":1," ++ two_hosts ++ ",\"secrets\":[" ++ secret_k ++ "," ++ secret_b ++ "]}", null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "other.example.com");
+    defer t.close();
+    const many = comptime many: {
+        var text: []const u8 = "";
+        for (0..swap.seen_max) |_| text = text ++ "PH-k-0123456789abcdef ";
+        break :many text;
+    };
+    const got = try t.once("GET /a HTTP/1.1\r\nHost: other.example.com\r\nx-a: " ++ many ++ "\r\nx-b: PH-b-0123456789abcdef\r\n\r\n", &hb, &pb);
+    try testing.expect(std.mem.find(u8, got.host, "PH-b-0123456789abcdef") != null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"kind\":\"placeholder-seen\",\"where\":\"head\",\"more\":1,") != null);
 }
 
 test "a lookup of a host a deny rule names is recorded with that rule and its words" {
