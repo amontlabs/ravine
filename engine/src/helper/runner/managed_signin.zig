@@ -15,7 +15,8 @@
 //!   forward is done, `port_finished` goes to the monitors, or as the port closes when none came,
 //!   and again each time an engine asks again while the port is still open here. The engine closes
 //!   the port once it has that; until then it answers that the sign-in ended, and gives its place to
-//!   the next sign-in that needs it.
+//!   the next sign-in that needs it. A port once closed is never bound again: an open read after its
+//!   close would bind one that nobody closes (`BindOnce`).
 
 const std = @import("std");
 const io = @import("io");
@@ -206,6 +207,10 @@ pub const Ports = struct {
     callback_len: usize = 0,
     mutex: sys.Mutex = .{},
     slots: [ports_max]?*Port = @splat(null),
+    /// The ids closed, each never bound from then on.
+    ended: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// An id closed could not be kept for want of memory: nothing opens any more.
+    forgot: bool = false,
     /// `closeAll` began: no port opens any more, so none outlives the ports.
     closed: bool = false,
 
@@ -231,7 +236,7 @@ pub const Ports = struct {
         defer if (ended) |e| p.server.push(.{ .port_finished = .{ .port_id = e } });
         p.mutex.lock();
         defer p.mutex.unlock();
-        if (p.closed) return error.Closed;
+        if (p.closed or p.forgot or p.ended.contains(id)) return error.Closed;
         var free: ?usize = null;
         var done: ?usize = null;
         var holds_port = false;
@@ -250,6 +255,7 @@ pub const Ports = struct {
         if (p.slots[at]) |old| {
             ended = old.id;
             p.slots[at] = null;
+            p.remember(old.id);
             p.end(old);
         }
         const port = try p.gpa.create(Port);
@@ -262,12 +268,21 @@ pub const Ports = struct {
         p.slots[at] = port;
     }
 
+    /// The mutex is held.
+    fn remember(p: *Ports, id: u64) void {
+        if (p.closed) return;
+        p.ended.put(p.gpa, id, {}) catch |err| switch (err) {
+            error.OutOfMemory => p.forgot = true,
+        };
+    }
+
     /// Closes port `id`: its thread ends and its sockets close. A port that never forwarded is
-    /// finished now. A port not open is closed already.
+    /// finished now. A port not open is closed already, and is not opened any more.
     pub fn close(p: *Ports, id: u64) void {
         const port = blk: {
             p.mutex.lock();
             defer p.mutex.unlock();
+            p.remember(id);
             for (&p.slots) |*slot| {
                 const s = slot.* orelse continue;
                 if (s.id != id) continue;
@@ -320,6 +335,8 @@ pub const Ports = struct {
     pub fn closeAll(p: *Ports) void {
         p.mutex.lock();
         p.closed = true;
+        p.ended.deinit(p.gpa);
+        p.ended = .empty;
         p.mutex.unlock();
         for (0..ports_max) |i| {
             const port = blk: {

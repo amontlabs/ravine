@@ -2308,6 +2308,25 @@ fn caseMonitorStalledOrBusy(_: usize) !void {
     try testing.expect(elapsedMs(t2) < 2000);
 }
 
+test "a callback port whose open is read after its close is not bound" {
+    var u: Unclosed = undefined;
+    try u.start();
+    defer u.end();
+    const port = try freeLoopbackPort();
+    // The engine gave the open up and closed the port; its first word was still on the way.
+    u.ports.close(7);
+    try testing.expectError(error.Closed, u.open(7, port));
+    try testing.expect(!u.ports.isOpen(7));
+    // Nor is one that was bound and closed, however many came since.
+    try u.open(8, port);
+    u.ports.close(8);
+    for (100..400) |id| u.ports.close(id);
+    try testing.expectError(error.Closed, u.open(8, port));
+    // The next sign-in has a number of its own.
+    try u.open(9, port);
+    try u.signIn(9, port);
+}
+
 test "a callback port opened after the ports closed is refused, and holds nothing" {
     const dir = try daemon.lock.TestDir.make();
     defer removeTree(dir.path());
