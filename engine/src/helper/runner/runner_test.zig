@@ -2333,6 +2333,110 @@ const Exchange = struct {
     }
 };
 
+/// Reads what the helper sends the guest on `fd` to its end. macOS gives an accepted socket the
+/// listener's O_NONBLOCK, so each read waits for the bytes first.
+fn readRequest(fd: sys.Fd, buf: []u8) ![]u8 {
+    var n: usize = 0;
+    while (try io.socket.pollReadable(fd, 5000)) {
+        const got = (try io.socket.recvSome(fd, buf[n..])) orelse continue;
+        if (got == 0) return buf[0..n];
+        n += got;
+    }
+    return error.Timeout;
+}
+
+/// The sign-ins of one computer whose engine closes no port, as one from before that does.
+const Unclosed = struct {
+    dir: daemon.lock.TestDir,
+    server: serve.Server,
+    ports: signin_mod.Ports,
+    listen: sys.Fd,
+
+    fn start(u: *Unclosed) !void {
+        u.dir = try daemon.lock.TestDir.make();
+        errdefer removeTree(u.dir.path());
+        u.server = .{ .gpa = gpa, .listener = undefined, .target = undefined, .uid = sys.geteuid() };
+        var b: sys.PathBuf = undefined;
+        const callback = try sys.pathZ(&b, "{s}/callback.sock", .{u.dir.path()});
+        u.listen = try io.socket.listen(callback);
+        errdefer sys.close(u.listen);
+        try u.ports.init(gpa, &u.server, callback);
+    }
+
+    fn end(u: *Unclosed) void {
+        u.ports.closeAll();
+        sys.close(u.listen);
+        removeTree(u.dir.path());
+    }
+
+    fn open(u: *Unclosed, id: u64, port: u16) !void {
+        var link: [256]u8 = undefined;
+        try u.ports.open(id, try std.fmt.bufPrint(&link, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=s{d}", .{ port, id }));
+    }
+
+    /// The browser comes back for sign-in `id` on `port`, the program answers, and the page is read.
+    fn signIn(u: *Unclosed, id: u64, port: u16) !void {
+        const browser = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        defer sys.close(browser);
+        io.socket.setTimeouts(browser, 5000);
+        var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+        try testing.expectEqual(@as(c_int, 0), c.connect(browser, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+        var request: [256]u8 = undefined;
+        try io.socket.sendAll(browser, try std.fmt.bufPrint(&request, "GET /callback?code=1&state=s{d} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ id, port }));
+        try testing.expect(try io.socket.pollReadable(u.listen, 5000));
+        const guest = (try io.socket.acceptNext(u.listen)) orelse return error.TestUnexpectedResult;
+        {
+            defer sys.close(guest);
+            var got: [512]u8 = undefined;
+            _ = try readRequest(guest, &got);
+            try io.socket.sendAll(guest, "HTTP/1.1 200 OK\r\n\r\n");
+        }
+        var page: [2048]u8 = undefined;
+        const n = try io.socket.recvFull(browser, &page);
+        try testing.expectEqualStrings(signin.answer.received_page, page[0..n]);
+    }
+
+    fn done(u: *Unclosed, id: u64) !void {
+        const start_ns = try sys.tryAwakeNs();
+        while (elapsedMs(start_ns) < 5000) {
+            u.ports.mutex.lock();
+            const is_done = for (u.ports.slots) |slot| {
+                if (slot) |s| if (s.id == id) break s.finished.load(.acquire);
+            } else false;
+            u.ports.mutex.unlock();
+            if (is_done) return;
+            sleepUs(500);
+        }
+        return error.Timeout;
+    }
+};
+
+test "a sign-in takes the place of one that is done and not closed, and never of one that waits for its browser" {
+    var u: Unclosed = undefined;
+    try u.start();
+    defer u.end();
+    // On one port of the Mac, again and again.
+    const port = try freeLoopbackPort();
+    for (1..signin_mod.ports_max + 3) |id| {
+        try u.open(id, port);
+        // Another sign-in on it while this one waits is refused, and takes nothing from it.
+        try testing.expectError(error.OpenFailed, u.open(100, port));
+        try u.signIn(id, port);
+        try u.done(id);
+    }
+    // On a port each, one done among those that wait: the next one takes that one's place, and the
+    // one after it finds none.
+    const last = signin_mod.ports_max + 2;
+    var waiting: [signin_mod.ports_max]u16 = undefined;
+    for (&waiting, 0..) |*w, i| {
+        w.* = try freeLoopbackPort();
+        try u.open(200 + i, w.*);
+        try testing.expectEqual(i + 1 < signin_mod.ports_max, u.ports.isOpen(last));
+    }
+    try testing.expectError(error.Full, u.open(300, try freeLoopbackPort()));
+    for (waiting, 0..) |w, i| try u.signIn(200 + i, w);
+}
+
 test "a callback port closes at once while the computer has not answered" {
     var e: Exchange = undefined;
     try e.start();

@@ -32,6 +32,10 @@
 //!   its end is the stop's result. What a helper says once, a link or the end of a hold, it says with
 //!   a number and again until it is told `taken` (`helper_runner.owed`), which it is once the engine
 //!   has it in its log: a full sink, a start not done yet or a crash loses none.
+//! - **A port whose sign-in is done is let go.** Its helper holds it until it is closed. The monitor
+//!   has it closed once the engine has the sign-in's end in its log, and asks again on the next
+//!   connection for a close that was not answered (`Watched.finished`). The next sign-in finds the
+//!   port free.
 //! - **An import has a thread of its own.** Copying a folder from the Mac into a computer can take
 //!   minutes: imports run on the import threads, never on the workers that carry every
 //!   computer's stops, revokes and detaches. There is one import thread for each computer the
@@ -531,10 +535,25 @@ const Watched = struct {
     /// The lease format version of the running helper (below `lease_mod.version` when an older
     /// helper is adopted across an in-place upgrade).
     helper_lease_version: u16 = lease_mod.version,
+    /// The ports to close because their sign-in is done, until the helper answered. One a crash of
+    /// the engine loses is said again to the next engine by any helper but an older one, which says
+    /// each once.
+    finished: [finished_max]Finished = @splat(.{}),
     /// The preview this helper has open. Its key is kept here and nowhere else: an engine that
     /// started again no longer has it, and says so (`previewKey`).
     preview: ?struct { port: u64, key: ?PreviewKeyText } = null,
 };
+
+/// A port whose sign-in is done, to be closed.
+const Finished = struct {
+    /// 0 is a free place.
+    port: u64 = 0,
+    /// How many answers on the connection that stands until the one to its close; 0 when the close
+    /// was not sent on it.
+    left: u32 = 0,
+};
+/// More than the ports a helper holds for sign-ins at once.
+const finished_max = 8;
 
 /// The key a helper asks for on its preview proxy, as it said it: 64 lowercase hex digits.
 const PreviewKeyText = [64]u8;
@@ -3371,10 +3390,14 @@ pub const HelperDriver = struct {
             .ok, .err, .status, .preview_opened => return,
         };
         // One with a number comes on the monitor's connection alone, and is said again when the sink
-        // has no room for it.
+        // has no room for it. A finished port is known by its own.
         const n = numberOf(r);
-        (if (locked_w != null and n != 0)
-            sink.observeSaid(observation, .{ .computer = @fromBackingInt(id), .helper_gen = locked_w.?.generation, .n = n })
+        const port: ?core.ids.PortId = switch (observation) {
+            .port_finished => |p| p.port,
+            .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => null,
+        };
+        (if (locked_w != null and (n != 0 or port != null))
+            sink.observeSaid(observation, .{ .computer = @fromBackingInt(id), .helper_gen = locked_w.?.generation, .n = n, .port = port })
         else
             sink.observe(observation)) catch |err| switch (err) {
             error.Full => self.dropEvent(),
@@ -3397,13 +3420,40 @@ pub const HelperDriver = struct {
     }
 
     /// The engine has what a helper said, or will never take it: the helper that said it is told, on
-    /// the monitor's connection. With none open, it says it again once one is, and is told then.
+    /// the monitor's connection. With none open, it says it again once one is, and is told then. A
+    /// port whose sign-in is done is closed instead.
     fn engineHas(ctx: *anyopaque, said: driver_mod.Said) void {
         const self = of(ctx);
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
         const w = self.watchedOf(@backingInt(said.computer)) orelse return;
-        if (w.generation == said.helper_gen) self.tellTaken(w, said.n);
+        if (w.generation != said.helper_gen) return;
+        const port = @backingInt(said.port orelse return self.tellTaken(w, said.n));
+        const at = for (&w.finished) |*f| {
+            if (f.port == port) return;
+        } else for (&w.finished) |*f| {
+            if (f.port == 0) break f;
+        } else return;
+        at.* = .{ .port = port };
+        self.closeFinished(w);
+    }
+
+    /// Asks the helper of `w` to close each port in `finished` it was not asked to close on the
+    /// connection that stands. The caller holds `watch_mutex`. The socket never waits.
+    fn closeFinished(self: *HelperDriver, w: *Watched) void {
+        for (&w.finished) |*f| {
+            if (f.port == 0 or f.left > 0) continue;
+            const fd = w.fd orelse return;
+            var buf: [64]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "{{\"close_port\":{{\"port_id\":{d}}}}}\n", .{f.port}) catch return;
+            const sent = socket.sendSome(fd, line) catch 0;
+            if (sent != line.len) {
+                self.closeWatched(w);
+                return self.wakeMonitor();
+            }
+            w.unanswered += 1;
+            f.left = w.unanswered;
+        }
     }
 
     /// The caller holds `watch_mutex`. The socket never waits.
@@ -3973,6 +4023,7 @@ pub const HelperDriver = struct {
             w.cuts = old.cuts;
             w.cuts_done = old.cuts_done;
             w.preview = old.preview;
+            for (&w.finished, &old.finished) |*now, *was| now.port = was.port;
             if (w.process == null) {
                 w.process = old.process;
                 return;
@@ -4114,6 +4165,7 @@ pub const HelperDriver = struct {
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
                 self.askStatus(w);
+                self.closeFinished(w);
                 if (w.fd) |fd| {
                     fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
                     at[n] = i;
@@ -4359,6 +4411,11 @@ pub const HelperDriver = struct {
     /// is answered: it is there.
     fn answered(self: *HelperDriver, w: *Watched) void {
         w.unanswered -|= 1;
+        for (&w.finished) |*f| {
+            if (f.left == 0) continue;
+            f.left -= 1;
+            if (f.left == 0) f.port = 0;
+        }
         if (w.unanswered == 0 and w.silent) self.speaksAgain(w);
     }
 
@@ -4371,6 +4428,7 @@ pub const HelperDriver = struct {
         w.next_life_ns = 0;
         w.unanswered = 0;
         w.asked = false;
+        for (&w.finished) |*f| f.left = 0;
     }
 
     /// Lets go of the claim under way of a helper no longer watched.

@@ -21,8 +21,9 @@
 //!   a redirect leads: the browser gets a page of Ravine's, or a redirect to a public `https` address,
 //!   and no byte of the reply besides (`answer`).
 //! - **`Linger`:** after the forward the sockets stay bound and answer every request with a
-//!   static 410, forwarding nothing, until `close`. A browser's retry with the same code reaches
-//!   no other program, and no other program binds the port before the sign-in's time is up.
+//!   static 410, forwarding nothing, until `close`, which the engine asks for once it has it that the
+//!   sign-in is done. Until then a browser's retry with the same code reaches no other program, and
+//!   from then on the next sign-in finds the port free.
 //! - **`NoCodeInRecord`:** nothing of a request is kept, logged or returned but the request
 //!   passed to the forwarder, which is the forward itself. What the listener reports is
 //!   `PortFinished`: the port's id and nothing else; its counters are numbers. Buffers are

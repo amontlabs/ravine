@@ -159,9 +159,9 @@ pub const ListenersSeen = struct {
 pub const ComputerPaused = struct { computer: ids.ComputerId, helper_gen: u32, cause: ?api.PauseCause };
 
 /// Names what a helper says until it is told that the engine has it: the computer and the generation
-/// of the helper, and the number the helper gave it. It goes beside the observation, never into the
-/// log.
-pub const Said = struct { computer: ids.ComputerId, helper_gen: u32, n: u64 };
+/// of the helper, and the number the helper gave it, or the port whose sign-in is done. It goes
+/// beside the observation, never into the log.
+pub const Said = struct { computer: ids.ComputerId, helper_gen: u32, n: u64 = 0, port: ?ids.PortId = null };
 
 /// What a driver saw without being asked, as it reports it.
 pub const RawObservation = union(enum(u8)) {

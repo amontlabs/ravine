@@ -341,8 +341,9 @@ fn waitSeen(sink: *Sink, seen: *Seen, comptime want: fn (*const Seen) bool) !voi
     var step_us: u64 = 250;
     while (waited_us < patience_ms * 1000) {
         while (sink.take()) |p| switch (p) {
-            .driver, .said => {},
+            .driver => {},
             .observation => |o| seen.add(o),
+            .said => |s| seen.add(s.observation),
         };
         if (want(seen)) return;
         waited_us += backoffUs(&step_us, 2_000);

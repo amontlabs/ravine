@@ -3605,7 +3605,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
 /// generation `helper_gen`, while that helper still is, or may be, the computer's, is closed by
 /// an operation of its own, even while a stop or a restore holds the computer, since its helper
 /// may outlive them; the row of any other goes. A one-shot port that already forwarded its
-/// response is closed by the helper that forwarded it.
+/// response needs no operation: its driver has it closed once that is in the log.
 fn portUnwanted(ctx: *Ctx, port: ids.PortId, helper_gen: u32, port_finished: bool, outcome: moves.Outcome) Error!?Work {
     const state = ctx.state;
     const row = rowOf(&state.ports, port);

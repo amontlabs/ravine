@@ -13,7 +13,9 @@
 //!   bytes, most significant first, then the browser's request, ends its side, and reads the reply
 //!   to its end. No byte of it reaches the browser, which `signin.listener` answers. When the
 //!   forward is done, `port_finished` goes to the monitors, or as the port closes when none came,
-//!   and again each time an engine asks again while the port is still open here.
+//!   and again each time an engine asks again while the port is still open here. The engine closes
+//!   the port once it has that; until then it answers that the sign-in ended, and gives its place to
+//!   the next sign-in that needs it.
 
 const std = @import("std");
 const io = @import("io");
@@ -219,22 +221,37 @@ pub const Ports = struct {
 
     pub const OpenError = error{ BadLink, BadId, InUse, Full, OpenFailed, OutOfMemory, ThreadFailed, Closed };
 
-    /// Opens the callback port `link_text`'s `redirect_uri` names, as port `id`.
+    /// Opens the callback port `link_text`'s `redirect_uri` names, as port `id`. One not closed yet
+    /// whose sign-in is done goes for it, when it holds that port of the Mac or the last place.
     pub fn open(p: *Ports, id: u64, link_text: []const u8) OpenError!void {
         const link = signin.url.parse(link_text) catch return error.BadLink;
         const id32 = std.math.cast(u32, id) orelse return error.BadId;
+        var ended: ?u64 = null;
+        // Said again once the lock is let go: the engine may not have heard it.
+        defer if (ended) |e| p.server.push(.{ .port_finished = .{ .port_id = e } });
         p.mutex.lock();
         defer p.mutex.unlock();
         if (p.closed) return error.Closed;
         var free: ?usize = null;
+        var done: ?usize = null;
+        var holds_port = false;
         for (p.slots, 0..) |slot, i| {
             const s = slot orelse {
                 if (free == null) free = i;
                 continue;
             };
             if (s.id == id) return error.InUse;
+            if (!s.finished.load(.acquire)) continue;
+            const same = s.port.port == link.port;
+            if (done == null or same) done = i;
+            holds_port = holds_port or same;
         }
-        const at = free orelse return error.Full;
+        const at = (if (holds_port) done else free orelse done) orelse return error.Full;
+        if (p.slots[at]) |old| {
+            ended = old.id;
+            p.slots[at] = null;
+            p.end(old);
+        }
         const port = try p.gpa.create(Port);
         errdefer p.gpa.destroy(port);
         port.* = .{ .ports = p, .id = id, .wake = sys.Wake.init() catch return error.OpenFailed };

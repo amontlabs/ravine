@@ -2,6 +2,8 @@
 //! whatever stood in its way: a queue that was full, a start under way, a vault that waits for a
 //! value, a log that could not be written. The helper's socket is served by the real server
 //! (`helper_runner.serve`) over its real lists (`helper_runner.owed`), and read by the real driver.
+//! And a sign-in's callback port, a real one (`helper_runner.signin`), is let go of once its sign-in
+//! is done.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -12,6 +14,7 @@ const client_mod = @import("client");
 const support = @import("support");
 const helper_daemon = @import("helper_daemon");
 const helper_runner = @import("helper_runner");
+const signin = @import("signin");
 
 const api = engine.api;
 const core = engine.core;
@@ -47,6 +50,14 @@ const Helper = struct {
     gives_line: std.atomic.Value(bool) = .init(true),
     asked_again: std.atomic.Value(u32) = .init(0),
     line: ?[2]sys.Fd = null,
+    ports: helper_runner.signin.Ports = undefined,
+    guest: Guest = .{},
+    /// One from before `numbered`: it refuses that, and says once that a port is finished.
+    older: bool = false,
+    /// The closes of a port it still loses, with the connection each came on: done or not, as
+    /// `loses_done` says, and never answered.
+    loses: std.atomic.Value(u32) = .init(0),
+    loses_done: bool = false,
 
     fn start(h: *Helper, data: []const u8) !void {
         h.links = .{ .numbers = &h.numbers };
@@ -65,23 +76,43 @@ const Helper = struct {
             .target = .{ .ctx = h, .command_fn = command, .connect_fn = connect, .lifeline_fn = lifeline },
             .uid = sys.geteuid(),
         };
+        const callback = try (control.Sockets{ .data_dir = data, .computer = h.computer }).path(&sb, .callback);
+        try h.ports.init(gpa, &h.server, callback);
+        try h.guest.start(callback);
         try h.server.start();
     }
 
     fn stop(h: *Helper) void {
+        h.ports.closeAll();
+        h.guest.stop();
         h.server.stop();
         h.links.end();
         if (h.lock) |*l| l.release();
         if (h.line) |fds| sys.close(fds[0]);
     }
 
-    fn command(ctx: *anyopaque, _: *serve.Conn, cmd: *const control.Command) control.Reply {
+    fn command(ctx: *anyopaque, conn: *serve.Conn, cmd: *const control.Command) control.Reply {
         const h: *Helper = @ptrCast(@alignCast(ctx));
         switch (cmd.*) {
+            .numbered => return if (h.older) .{ .err = .{ .code = .bad_command } } else .ok,
+            .open_port => |o| {
+                h.ports.open(o.port_id, o.link_url) catch return .{ .err = .{ .code = .refused } };
+                return .ok;
+            },
+            .close_port => |k| {
+                const lost = h.loses.load(.acquire) > 0;
+                if (!lost or h.loses_done) h.ports.close(k.port_id);
+                if (lost) {
+                    _ = h.loses.fetchSub(1, .acq_rel);
+                    _ = std.c.shutdown(conn.fd, 2);
+                }
+                return .ok;
+            },
             .status => return .{ .status = .{ .generation = h.generation, .phase = .booted, .policy_epoch = 1 } },
             .ask_again => {
                 h.links.again(&h.server, now());
                 h.ends.again(&h.server, now());
+                if (!h.older) h.ports.finishedAgain();
                 _ = h.asked_again.fetchAdd(1, .release);
                 return .ok;
             },
@@ -127,7 +158,11 @@ const Helper = struct {
     }
 
     fn sayLink(h: *Helper) void {
-        var l = owed.Link.init(url, now()).?;
+        h.sayLinkOf(url);
+    }
+
+    fn sayLinkOf(h: *Helper, text: []const u8) void {
+        var l = owed.Link.init(text, now()).?;
         defer l.forget();
         h.links.say(&h.server, &l, now());
     }
@@ -137,9 +172,61 @@ const Helper = struct {
     }
 };
 
+/// The program in the computer that waits for a sign-in's callback: it takes each one libkrun would
+/// connect, and answers that the sign-in arrived.
+const Guest = struct {
+    listen: sys.Fd = undefined,
+    thread: ?std.Thread = null,
+    stopping: std.atomic.Value(bool) = .init(false),
+    got: std.atomic.Value(u32) = .init(0),
+
+    fn start(g: *Guest, callback: []const u8) !void {
+        g.listen = try socket.listen(callback);
+        g.thread = try std.Thread.spawn(.{}, run, .{g});
+    }
+
+    fn stop(g: *Guest) void {
+        const t = g.thread orelse return;
+        g.stopping.store(true, .release);
+        t.join();
+        sys.close(g.listen);
+    }
+
+    fn run(g: *Guest) void {
+        while (!g.stopping.load(.acquire)) {
+            if (!(socket.pollReadable(g.listen, 10) catch false)) continue;
+            const fd = (socket.acceptNext(g.listen) catch null) orelse continue;
+            defer sys.close(fd);
+            if (!whole(fd)) continue;
+            socket.sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch continue;
+            _ = g.got.fetchAdd(1, .release);
+        }
+    }
+
+    /// Reads a request to its end. macOS gives an accepted socket the listener's O_NONBLOCK.
+    fn whole(fd: sys.Fd) bool {
+        var buf: [2048]u8 = undefined;
+        while (socket.pollReadable(fd, 5_000) catch false) {
+            const n = (socket.recvSome(fd, &buf) catch return false) orelse continue;
+            if (n == 0) return true;
+        }
+        return false;
+    }
+};
+
+/// The browser: how many links it was sent to.
+const Browser = struct {
+    var sent: std.atomic.Value(u32) = .init(0);
+
+    fn open(_: *anyopaque, _: []const u8, _: []const []const u8) error{ Failed, TimedOut }!void {
+        _ = sent.fetchAdd(1, .release);
+    }
+};
+
 fn driverOf(data: []const u8) !*drivers.HelperDriver {
     return drivers.HelperDriver.init(gpa, .{
         .data_dir = data,
+        .opener_runner = .{ .ctx = &Browser.sent, .run = Browser.open },
         .helper_bin = "/usr/bin/false",
         .base_disk_path = "/nonexistent/base.raw",
         .start_timeout_ms = patience_ms,
@@ -391,4 +478,206 @@ test "a link and the end of a hold said into a full queue come once it has room"
     var seen: Seen = .{ .sink = sink, .d = d };
     try until(&h, &seen, Seen.both);
     try until(&h, &h, Helper.quit);
+}
+
+const c = std.c;
+
+fn loopbackOf(port: u16) c.sockaddr.in {
+    return .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+}
+
+/// Whether another program can take `port` now.
+fn isFree(port: u16) bool {
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return false;
+    defer sys.close(fd);
+    const one: c_int = 1;
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    var addr = loopbackOf(port);
+    return c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) == 0;
+}
+
+fn freePort() !u16 {
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.TestUnexpectedResult;
+    defer sys.close(fd);
+    var addr = loopbackOf(0);
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.TestUnexpectedResult;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.TestUnexpectedResult;
+    return std.mem.bigToNative(u16, addr.port);
+}
+
+/// The sign-ins a program in the computer starts, one after the other, on the one port it always
+/// takes, as `codex login` does.
+const SignIns = struct {
+    h: *Helper,
+    data: []const u8,
+    port: u16,
+    n: u32 = 0,
+
+    /// A program asks for its sign-in, you say yes, and the browser is sent to its link once the port
+    /// is held.
+    fn begin(s: *SignIns) !void {
+        s.n += 1;
+        const sent = Browser.sent.load(.acquire);
+        var buf: [256]u8 = undefined;
+        s.h.sayLinkOf(try std.fmt.bufPrint(&buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=s{d}", .{ s.port, s.n }));
+        const reader = try client_mod.ReadClient.open(gpa, s.data, .{});
+        defer reader.close();
+        try until(s.h, Links{ .cl = reader, .want = 1 }, Links.there);
+        const link = link: {
+            const p = (try reader.snapshot()).ok;
+            defer gpa.destroy(p);
+            break :link p.links.items[0].id;
+        };
+        const cl = try client_mod.Client.open(gpa, s.data, .{ .retries = 0 });
+        defer cl.close();
+        _ = try accepted(try cl.call(&.{ .links = .{ .approve = .{ .link = link } } }));
+        try until(s.h, sent, struct {
+            fn f(before: u32) anyerror!bool {
+                return Browser.sent.load(.acquire) > before;
+            }
+        }.f);
+    }
+
+    /// The provider sends the browser back: its connection, with the request on it and nothing read.
+    fn callback(s: *SignIns) !sys.Fd {
+        const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        if (fd < 0) return error.TestUnexpectedResult;
+        errdefer sys.close(fd);
+        socket.setTimeouts(fd, 5_000);
+        var addr = loopbackOf(s.port);
+        try testing.expectEqual(@as(c_int, 0), c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+        var buf: [256]u8 = undefined;
+        try socket.sendAll(fd, try std.fmt.bufPrint(&buf, "GET /callback?code=1&state=s{d} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ s.n, s.port }));
+        return fd;
+    }
+
+    fn arrived(s: *SignIns) !void {
+        try until(s.h, s, struct {
+            fn f(x: *SignIns) anyerror!bool {
+                return x.h.guest.got.load(.acquire) == x.n;
+            }
+        }.f);
+    }
+
+    fn page(fd: sys.Fd) !void {
+        var buf: [4096]u8 = undefined;
+        const n = try socket.recvFull(fd, &buf);
+        try testing.expectEqualStrings(signin.answer.received_page, buf[0..n]);
+    }
+
+    /// The port is nobody's, and the engine shows none open.
+    fn letGo(s: *SignIns) !void {
+        try until(s.h, s, struct {
+            fn f(x: *SignIns) anyerror!bool {
+                return isFree(x.port);
+            }
+        }.f);
+        const reader = try client_mod.ReadClient.open(gpa, s.data, .{});
+        defer reader.close();
+        const p = (try reader.snapshot()).ok;
+        defer gpa.destroy(p);
+        try testing.expectEqual(@as(usize, 0), p.ports.len);
+    }
+};
+
+const SignedIn = struct {
+    tmp: support.TmpDir,
+    h: Helper,
+    s: SignIns,
+
+    fn start(x: *SignedIn, name: []const u8, older: bool) !void {
+        x.tmp = try support.TmpDir.make(name);
+        errdefer x.tmp.remove();
+        const made = try running(x.tmp.path(), false);
+        x.h = .{ .computer = made.computer, .generation = 1, .older = older };
+        try x.h.start(x.tmp.path());
+        x.s = .{ .h = &x.h, .data = x.tmp.path(), .port = try freePort() };
+    }
+
+    fn end(x: *SignedIn) void {
+        x.h.stop();
+        x.tmp.remove();
+    }
+
+    fn engineOf(x: *SignedIn, d: *drivers.HelperDriver) !*support.Running {
+        return support.Running.start(gpa, .{ .data = x.tmp.path(), .driver = d.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
+    }
+};
+
+fn stopEngine(r: *support.Running) void {
+    r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
+}
+
+fn signInsOnOnePort(name: []const u8, older: bool) !void {
+    var x: SignedIn = undefined;
+    try x.start(name, older);
+    defer x.end();
+    const d = try driverOf(x.tmp.path());
+    defer d.deinit();
+    const r = try x.engineOf(d);
+    defer stopEngine(r);
+    // One more than the ports a helper opens at once.
+    for (0..helper_runner.signin.ports_max + 1) |_| {
+        try x.s.begin();
+        const fd = try x.s.callback();
+        defer sys.close(fd);
+        try x.s.arrived();
+        try SignIns.page(fd);
+    }
+    try x.s.letGo();
+}
+
+test "a sign-in on the port of the ones before it, in the same run, goes through" {
+    try signInsOnOnePort("so-ports", false);
+}
+
+test "a sign-in on the port of the ones before it goes through with an older helper" {
+    try signInsOnOnePort("so-ports-old", true);
+}
+
+test "a port whose sign-in ended while no engine ran is let go once one does" {
+    var x: SignedIn = undefined;
+    try x.start("so-ports-away", false);
+    defer x.end();
+    {
+        const d = try driverOf(x.tmp.path());
+        defer d.deinit();
+        const r = try x.engineOf(d);
+        defer stopEngine(r);
+        try x.s.begin();
+    }
+    const fd = try x.s.callback();
+    defer sys.close(fd);
+    try x.s.arrived();
+    try SignIns.page(fd);
+    const d = try driverOf(x.tmp.path());
+    defer d.deinit();
+    const r = try x.engineOf(d);
+    defer stopEngine(r);
+    try x.s.letGo();
+}
+
+test "a port whose close was lost with its connection is closed on the next one" {
+    for ([_]bool{ false, true }) |older| for ([_]bool{ false, true }) |done| {
+        var x: SignedIn = undefined;
+        try x.start("so-ports-lost", older);
+        defer x.end();
+        x.h.loses_done = done;
+        x.h.loses.store(1, .release);
+        const d = try driverOf(x.tmp.path());
+        defer d.deinit();
+        const r = try x.engineOf(d);
+        defer stopEngine(r);
+        try x.s.begin();
+        const fd = try x.s.callback();
+        defer sys.close(fd);
+        try x.s.arrived();
+        try x.s.letGo();
+        try testing.expectEqual(@as(u32, 0), x.h.loses.load(.acquire));
+        // The browser reads its page only now that the port is gone: it gets it whole.
+        try SignIns.page(fd);
+    };
 }

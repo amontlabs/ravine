@@ -64,7 +64,7 @@ pub const Sink = struct {
     mutex: sys.Mutex = .{},
     results: Queue(Numbered(DriverResult), results_capacity) = .{},
     observations: Queue(Numbered(Heard), observations_capacity) = .{},
-    endings: Queue(Numbered(Observation), endings_capacity) = .{},
+    endings: Queue(Numbered(Heard), endings_capacity) = .{},
     /// One place per computer: the last exit seen of each, a later generation in place of an
     /// earlier one, since only the current helper's exit means anything to the engine.
     exits: [exits_capacity]?Numbered(core.input.ComputerExited) = @splat(null),
@@ -110,6 +110,10 @@ pub const Sink = struct {
     /// What waits among the observations, with what its helper calls it when it is to be told.
     const Heard = struct { observation: Observation, said: ?Said = null };
 
+    fn pendingOf(heard: Heard) Pending {
+        return if (heard.said) |said| .{ .said = .{ .observation = heard.observation, .said = said } } else .{ .observation = heard.observation };
+    }
+
     pub fn complete(self: *Sink, row: *const EffectRow, outcome: core.effects.DriverOutcome) error{Full}!void {
         return self.completeWith(row, outcome, null);
     }
@@ -132,10 +136,7 @@ pub const Sink = struct {
             // What a helper says of a held request goes as a link does: in order, and dropped,
             // not waited for, when the queue is full; the helper tells it again (`ask_again`).
             .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => try self.observations.push(.{ .seq = self.next_seq, .item = .{ .observation = observation } }),
-            .port_finished => {
-                if (self.waiting(observation)) return;
-                try self.endings.push(.{ .seq = self.next_seq, .item = observation });
-            },
+            .port_finished => if (!try self.ends(.{ .observation = observation })) return,
             .computer_exited => |e| self.exited(e),
             .listeners_seen => |*l| self.listened(l),
             .computer_paused => |p| self.paused(p),
@@ -149,13 +150,31 @@ pub const Sink = struct {
     pub fn observeSaid(self: *Sink, observation: Observation, said: Said) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        for (0..self.observations.len) |i| {
-            const queued = &self.observations.items[(self.observations.head + i) % observations_capacity].item;
-            if (std.meta.eql(queued.said, said)) return;
+        switch (observation) {
+            .port_finished => if (!try self.ends(.{ .observation = observation, .said = said })) return,
+            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .computer_exited, .listeners_seen, .computer_paused => {
+                for (0..self.observations.len) |i| {
+                    const queued = &self.observations.items[(self.observations.head + i) % observations_capacity].item;
+                    if (std.meta.eql(queued.said, said)) return;
+                }
+                try self.observations.push(.{ .seq = self.next_seq, .item = .{ .observation = observation, .said = said } });
+            },
         }
-        try self.observations.push(.{ .seq = self.next_seq, .item = .{ .observation = observation, .said = said } });
         self.next_seq += 1;
         if (self.wake) |w| w.signal();
+    }
+
+    /// Takes in the end of a port, in the place kept for it; false when it waits there already, and
+    /// then its helper is told of it all the same when `heard` says so.
+    fn ends(self: *Sink, heard: Heard) error{Full}!bool {
+        for (0..self.endings.len) |i| {
+            const queued = &self.endings.items[(self.endings.head + i) % endings_capacity].item;
+            if (!std.meta.eql(queued.observation, heard.observation)) continue;
+            if (queued.said == null) queued.said = heard.said;
+            return false;
+        }
+        try self.endings.push(.{ .seq = self.next_seq, .item = heard });
+        return true;
     }
 
     /// Keeps `e` in one of its computer's two places: the exits of its two latest generations, a
@@ -262,23 +281,6 @@ pub const Sink = struct {
         return std.mem.indexOfScalar(core.ids.ComputerId, self.live[0..self.live_len], computer) != null;
     }
 
-    /// Whether the same port's ending already waits in the sink.
-    fn waiting(self: *const Sink, ending: Observation) bool {
-        var i: usize = 0;
-        while (i < self.endings.len) : (i += 1) {
-            const queued = &self.endings.items[(self.endings.head + i) % endings_capacity].item;
-            const same = switch (ending) {
-                .port_finished => |p| switch (queued.*) {
-                    .port_finished => |q| p.port == q.port,
-                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => false,
-                },
-                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen, .computer_paused => false,
-            };
-            if (same) return true;
-        }
-        return false;
-    }
-
     /// Takes the oldest result or observation, whichever came first.
     pub fn take(self: *Sink) ?Pending {
         self.mutex.lock();
@@ -312,11 +314,8 @@ pub const Sink = struct {
         };
         return switch (from orelse return null) {
             .results => .{ .driver = self.results.pop().?.item },
-            .observations => blk: {
-                const heard = self.observations.pop().?.item;
-                break :blk if (heard.said) |said| .{ .said = .{ .observation = heard.observation, .said = said } } else .{ .observation = heard.observation };
-            },
-            .endings => .{ .observation = self.endings.pop().?.item },
+            .observations => pendingOf(self.observations.pop().?.item),
+            .endings => pendingOf(self.endings.pop().?.item),
             .exit => |i| blk: {
                 const e = self.exits[i].?.item;
                 self.exits[i] = null;
@@ -725,6 +724,22 @@ test "the local driver completes metadata and fails what needs a helper" {
     try std.testing.expectEqual(core.effects.DriverOutcome{ .failed = .failed }, sink.take().?.driver.outcome);
     try std.testing.expect(sink.take() == null);
     try std.testing.expectEqual(@as(u64, 1), local.unavailable);
+}
+
+test "the end of a port waits once, and whose helper is to be told of it is kept with it" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    const ended: Observation = .{ .port_finished = .{ .port = @fromBackingInt(5) } };
+    const said: Said = .{ .computer = @fromBackingInt(1), .helper_gen = 2, .port = @fromBackingInt(5) };
+    try sink.observe(ended);
+    for (0..3) |_| try sink.observeSaid(ended, said);
+    try sink.observe(ended);
+    try std.testing.expectEqual(said, sink.take().?.said.said);
+    try std.testing.expect(sink.take() == null);
+    // It has its place whatever the programs ask to open.
+    for (0..Sink.observations_capacity) |_| try sink.observe(.{ .link_requested = .{ .computer = @fromBackingInt(1), .helper_gen = 2, .url = try api.Url.init("https://example.com/") } });
+    try sink.observeSaid(ended, said);
 }
 
 test "what a helper says again while it waits takes one place, and leaves with its name" {
