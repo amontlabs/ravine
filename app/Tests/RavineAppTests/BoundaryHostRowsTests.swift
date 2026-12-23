@@ -1,0 +1,107 @@
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+@testable import RavineClient
+
+// What Boundary's host list shows and takes back when a rule decides a host, not only the list:
+// the answers Allow & add and Always deny each add such a rule.
+
+@Suite(.serialized) @MainActor struct BoundaryHostRowsTests {
+    private func rows(_ h: Harness, _ c: UInt64) throws -> [BoundaryHostRow] {
+        let p = try #require(h.store.projection)
+        return BoundaryHostRow.rows(of: try #require(p.computer(c)), rules: p.rules)
+    }
+
+    /// The hosts Boundary offers to allow, of the computer's lists as the engine reads them.
+    private func seen(_ h: Harness, _ c: UInt64, _ hosts: [String]) throws -> [String] {
+        BoundarySeenHost.build(
+            lists: HostLists(allowed: [], read: [], seen: hosts, denied: []), lines: [],
+            allowed: try rows(h, c).map(\.host)).map(\.host)
+    }
+
+    private func answer(_ h: Harness, _ c: UInt64, host: String, tool: String = "", _ action: AskAction) async throws {
+        let line = try #require(h.engine.holdRequest(c, host: host, rule: tool.isEmpty ? "" : "hold-tools", tool: tool))
+        try await h.converge("held")
+        let row = try #require(h.store.projection?.askLines.first { $0.line == line })
+        await h.store.submitAnswered(
+            .answerAsk(
+                computer: c, fingerprint: row.fingerprint, line: line, action: action,
+                revision: try #require(h.store.projection?.computer(c)).askRevision))
+        try await h.converge("answered")
+    }
+
+    /// A request let in with Allow & add: its host is in the list, is not offered again, and its x
+    /// leaves nothing that lets it through.
+    @Test func aHostLetInByAllowAndAddIsListedAndTakenBack() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        h.engine.autoFinish = true
+        try await answer(h, c, host: "registry.npmjs.org", .allowAndAdd)
+
+        #expect(try rows(h, c).map(\.host) == ["registry.npmjs.org"])
+        #expect(try rows(h, c).allSatisfy(\.isAllowed))
+        #expect(try seen(h, c, ["registry.npmjs.org", "pypi.org"]) == ["pypi.org"])
+
+        // Allowed once more in Boundary, it is let through twice: one x takes both back.
+        await h.store.submitAnswered(.allowHost(computer: c, host: "registry.npmjs.org"))
+        try await h.converge("allowed")
+        let row = try #require(try rows(h, c).first)
+        #expect(row.onList && row.allowRules.count == 1)
+        let revoke = h.store.submitInOrder(row.revoke(computer: c))
+        try await h.eventually("revoked") { h.store.sequences[revoke]?.isDone == true }
+        try await h.converge("revoked")
+        #expect(try rows(h, c).isEmpty)
+        let p = try #require(h.store.projection)
+        #expect(p.rules.isEmpty && p.computer(c)?.hosts.isEmpty == true, "\(p.rules)")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// The x of a host shows its work from the click until the last step ended, and a step refused
+    /// says why beside the row, which stays: the host is still let through.
+    @Test func aRevokeInTwoStepsStaysBusyAndSaysWhatStoppedIt() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        h.engine.autoFinish = true
+        try await answer(h, c, host: "registry.npmjs.org", .allowAndAdd)
+        await h.store.submitAnswered(.allowHost(computer: c, host: "registry.npmjs.org"))
+        try await h.converge("allowed")
+        h.engine.autoFinish = false
+
+        let steps = try #require(try rows(h, c).first).revoke(computer: c)
+        try #require(steps.count == 2)
+        #expect(!h.store.isUnderWay(anyOf: steps) && h.store.lastProblem(of: steps) == nil)
+        let sent = h.store.submitInOrder(steps)
+        #expect(h.store.isUnderWay(anyOf: [steps[1]]), "the second step waits for the first")
+        try await h.eventually("first step taken") { !h.engine.runningOps.isEmpty }
+        h.engine.finishAll(outcome: .failed(.driverFailed))
+        try await h.eventually("stopped") { h.store.sequences[sent]?.isBusy == false }
+        #expect(!h.store.isUnderWay(anyOf: steps) && h.store.lastProblem(of: steps) != nil)
+        #expect(try rows(h, c).map(\.host) == ["registry.npmjs.org"])
+        await h.stop()
+    }
+
+    /// A rule that decides less than its whole host does not make the host allowed.
+    @Test func aRuleOfAServiceAToolOrAPathListsNoHost() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer(mode: .limited)
+        h.engine.autoFinish = true
+        for rule in [
+            Rule(id: "path", action: .allow, host: "api.example.com", path: "/v1"),
+            Rule(id: "method", action: .allow, host: "api.example.com", method: "GET"),
+            Rule(id: "tool", action: .allow, host: "api.example.com", tool: .any),
+            Rule(id: "hold", action: .hold, host: "api.example.com"),
+            Rule(id: "service", action: .allow, host: "", service: 11434),
+        ] {
+            await h.store.submitAnswered(.addServiceRule(computer: c, rule: rule))
+            try await h.converge(rule.id)
+        }
+        #expect(h.store.projection?.rules.count == 5)
+        #expect(try rows(h, c).isEmpty)
+        await h.stop()
+    }
+}
