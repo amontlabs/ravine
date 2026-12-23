@@ -1093,7 +1093,11 @@ pub const Table = struct {
 
     /// Returns whether it was not remembered yet.
     fn remember(t: *Table, fp: *const Fingerprint) bool {
-        for (t.seen.items) |*f| if (std.mem.eql(u8, &f.key, &fp.key)) return false;
+        for (t.seen.items, 0..) |*f, i| if (std.mem.eql(u8, &f.key, &fp.key)) {
+            // The one held last is the last to be forgotten.
+            std.mem.rotate(Fingerprint, t.seen.items[i..], 1);
+            return false;
+        };
         if (t.seen.items.len == seen_max) _ = t.seen.orderedRemove(0);
         // Not remembered when memory is short: an answer after the hold is then decided when
         // the next copy comes.

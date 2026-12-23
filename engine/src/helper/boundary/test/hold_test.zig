@@ -2327,3 +2327,29 @@ test "requests held without end leave a bounded log, and the last of them known 
     t.applyVersion(2);
     try testing.expect(t.spentYes(last.key, 1));
 }
+
+test "a request held again and again stays known, however many others were held since its first time" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const holdOnce = struct {
+        fn holdOnce(table: *Table, fp: Fingerprint) !void {
+            var w: Waiter = .{ .fp = fp };
+            try testing.expectEqual(hold.Admitted.parked, try table.admit(&w, .hold));
+            _ = table.wait(&w, 0, {}, never, 1);
+        }
+    }.holdOnce;
+    const fp = request("h1.example", "again");
+    try holdOnce(&t, fp);
+    // One place is left to it: then it is held once more, and one other after it.
+    for (0..64) |i| {
+        var body: [16]u8 = undefined;
+        if (i == 63) try holdOnce(&t, fp);
+        try holdOnce(&t, request("h1.example", try std.fmt.bufPrint(&body, "b{d}", .{i})));
+    }
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    rules.denied[0] = "h1.example";
+    t.applyVersion(2);
+    try testing.expect(t.spentYes(fp.key, 1));
+}
