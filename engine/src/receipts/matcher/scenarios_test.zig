@@ -561,14 +561,23 @@ test "after a restore, what was reported just before its checkpoint is a gap whe
         // Past the minute of the last transaction under way, all that lands was written since.
         const late = try w.commitAt(40, 67 * second, &.{ wfact(other, 7100), wfact(notes, 6200), unowned(8001) });
         for (0..3) |k| try w.expect(late + k, hidden_said);
-        // A packet goes out again for a little longer; a UDP socket can speak again for good.
+        // A packet goes out again for a little longer, and the boundary says a connection when it ends: one
+        // it had begun by then can be of such a packet however late its line. A UDP socket can speak again
+        // for good.
         var again = tcp;
         again.isn = 78;
-        again.boundary_n = 3;
+        for ([_]u64{ 10, 11, 12 }) |n| {
+            again.boundary_n = n;
+            if (n == 11) try w.m.mark(.{ .count = 1, .drained = w.n, .boundary = 11 });
+            _ = try w.commitAt(@intCast(31 + n), (59 + 10 * (n - 9)) * second, &.{});
+            if (n == 12) try w.m.mark(.{ .count = 1, .drained = w.n, .boundary = 11 });
+            try w.expect(try w.conn(again), if (n == 12) hidden_said else gap_said);
+        }
+        again.boundary_n = 11;
         try w.expect(try w.conn(again), gap_said);
-        _ = try w.commitAt(41, 80 * second, &.{});
-        try w.expect(try w.conn(again), hidden_said);
-        try w.expect(try w.conn(udp), gap_said);
+        var speaks = udp;
+        speaks.boundary_n = 13;
+        try w.expect(try w.conn(speaks), gap_said);
     };
 }
 

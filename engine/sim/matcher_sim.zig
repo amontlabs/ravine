@@ -365,8 +365,6 @@ const Act = struct {
     doubt: bool = false,
     with_removal: bool = false,
     fact: ?u32 = null,
-    /// The time of the last commits judged when its fact was given.
-    clock: ?u64 = null,
 };
 
 /// What a file's acts made of its names.
@@ -405,8 +403,9 @@ const Cp = struct {
 };
 
 /// A moment past which an act of before it can still show: the last transaction begun by then, the time of
-/// the first commit from that one on, and the kernel's number.
-const Start = struct { begun: T.Tid, kq: Number, time: ?u64 = null };
+/// the first commit from that one on, and the kernel's number; and of one a restore went back to, the last
+/// connection begun by when no packet from before it was sent again.
+const Start = struct { begun: T.Tid, kq: Number, time: ?u64 = null, packets_to: ?u64 = null };
 
 const Op = union(enum) {
     none,
@@ -957,6 +956,9 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             try self.both("drained", .{ self.m.count(), through });
             if (self.m.mark_len == size.marks) self.met.full_marks = true;
             try self.both("mark", .{matcher.Mark{ .count = self.m.count(), .drained = through, .boundary = self.boundary }});
+            if (self.starts[self.m.count()]) |*x| if (x.packets_to == null and x.time != null and self.clock.? -| x.time.? > matcher.match.packet_window_ns) {
+                x.packets_to = self.boundary;
+            };
             // The disk source and the comparer have delivered every commit below the oldest one
             // still in flight or lost.
             var next = self.tx;
@@ -1137,7 +1139,6 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             const left_out = self.m.skip_len;
             const key = fileKey(act.key);
             const links = self.linksAt(a);
-            act.clock = self.clock;
             if (!act.kind.boundary()) {
                 self.clock = self.timeOf(act.tid);
                 self.applied = @max(self.applied, act.tid);
@@ -1643,7 +1644,7 @@ pub fn World(comptime planted: Planted, comptime size: matcher.Size) type {
             if (!act.kind.boundary() and act.tid <= x.begun) return true;
             return switch (act.kind) {
                 .udp => true,
-                .tcp => restored and (act.clock orelse return true) -| (x.time orelse return true) <= matcher.match.packet_window_ns,
+                .tcp => restored and act.boundary_n <= (x.packets_to orelse return true),
                 .write, .share, .raw => self.timeOf(act.tid) -| (x.time orelse return true) <= matcher.match.write_window_ns or
                     (self.isSynced(a) and !self.landedSince(a, x.begun)),
                 .create, .chmod, .link, .dirty, .meta, .unlink, .slot, .unnamed, .free, .parts => false,

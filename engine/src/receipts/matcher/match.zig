@@ -436,14 +436,11 @@ pub const KeptFact = struct {
     ends_below: Number = std.math.maxInt(Number),
     body: union(enum) {
         file: HeldFile,
-        connection: Line,
+        connection: types.Connection,
         /// Facts there was no room for.
         left_out: Row,
     },
 };
-
-/// A line of the boundary, and the time of the last commits judged before it.
-const Line = struct { of: types.Connection, time: ?u64 };
 
 /// Facts there was no room for, the disk source's or the boundary's: which places from the first on
 /// have a line of one. A line the record dropped has none.
@@ -1318,6 +1315,11 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// A mark. With the table full the oldest goes: a packet drained before it is never called
         /// a mismatch.
         pub fn mark(self: *Self, m: Mark) Error!void {
+            // A connection begun after it is of no packet from before the checkpoint its count starts from.
+            const info = try self.counts.info(m.count);
+            if (info.parent) |*p| if (p.packets_to == null) if (p.time) |from| if (self.clock) |now| {
+                if (m.count == self.current and now -| from > packet_window_ns) p.packets_to = m.boundary;
+            };
             if (self.mark_len == size.marks) {
                 std.mem.copyForwards(Mark, self.marks[0 .. size.marks - 1], self.marks[1..]);
                 self.mark_len -= 1;
@@ -1508,8 +1510,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         fn factBucket(self: *const Self, f: *const KeptFact) ?usize {
             return switch (f.body) {
                 .file => |*h| if (h.file) |key| @as(usize, @intCast((self.hasher.file(f.count, key) >> 40) & (fact_buckets - 1))) else null,
-                .connection => |*k| self.connectionBucket(fact_buckets, k.of.proto, k.of.flow.dst, k.of.flow.dport, switch (k.of.proto) {
-                    .tcp => k.of.isn orelse 0,
+                .connection => |*k| self.connectionBucket(fact_buckets, k.proto, k.flow.dst, k.flow.dport, switch (k.proto) {
+                    .tcp => k.isn orelse 0,
                     .udp => 0,
                 }),
                 .left_out => null,
@@ -1583,7 +1585,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 self.leaveOut(c, line, 0, false);
                 return;
             }
-            self.facts[self.fact_len] = .{ .line = line, .count = c, .body = .{ .connection = .{ .of = conn, .time = self.clock } } };
+            self.facts[self.fact_len] = .{ .line = line, .count = c, .body = .{ .connection = conn } };
             if (line > 0) self.last_line[0] = line;
             self.join(mark_n);
             // The device's reports of its packets are matched as soon as the boundary saw it.
@@ -1608,7 +1610,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const f = &self.facts[i];
                 if (f.count != r.count) continue;
                 switch (f.body) {
-                    .connection => |*c| if (self.isPacketOf(j, &c.of)) {
+                    .connection => |*c| if (self.isPacketOf(j, c)) {
                         self.flags[j].accounted = true;
                         return;
                     },
@@ -1778,9 +1780,9 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                     if (self.couldMiss(f)) sum.gap = true;
                 },
                 .connection => |*c| {
-                    if (!c.of.hasKey()) return .{ .unattributed = .no_key };
-                    place = .{ .boundary = c.of.boundary_n };
-                    self.accountsConnection(f, &c.of, &sum);
+                    if (!c.hasKey()) return .{ .unattributed = .no_key };
+                    place = .{ .boundary = c.boundary_n };
+                    self.accountsConnection(f, c, &sum);
                 },
                 .left_out => sum.gap = true,
             }
@@ -1832,8 +1834,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             const f = &self.facts[i];
             const h = switch (f.body) {
                 .file => |*x| x,
-                .connection => |*k| return switch (k.of.proto) {
-                    .tcp => restored and (k.time orelse return true) -| (time orelse return true) <= packet_window_ns,
+                .connection => |*k| return switch (k.proto) {
+                    .tcp => restored and k.boundary_n <= (self.counts.infos[f.count].parent.?.packets_to orelse return true),
                     // A UDP socket reports its first send alone, and can speak again however long after.
                     .udp => true,
                 },
@@ -2771,7 +2773,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// socket reports its first send alone, and the boundary can say its port again however long after:
         /// no checkpoint between the two ends that doubt.
         fn lostSocket(self: *const Self, f: *const KeptFact, lo: Number) bool {
-            const proto = f.body.connection.of.proto;
+            const proto = f.body.connection.proto;
             const x = self.forgotten[f.count].sockets[@backingInt(proto)] orelse return false;
             return x.lo < f.mark and switch (proto) {
                 .tcp => x.hi >= lo,
@@ -3214,7 +3216,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             // Connections stay a while: the device may report a packet of one again.
             var connections: u32 = 0;
             for (self.facts[0..self.taken_facts]) |*f| switch (f.body) {
-                .connection => |*k| connections += @intFromBool(f.count == self.current and k.of.hasKey()),
+                .connection => |*k| connections += @intFromBool(f.count == self.current and k.hasKey()),
                 .file, .left_out => {},
             };
             const spare = connections -| size.facts / 16;
@@ -3225,7 +3227,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 const stays = i >= self.taken_facts or (f.count == self.current and switch (f.body) {
                     .file => f.commit > self.settled[f.count],
                     .connection => |*k| blk: {
-                        if (!k.of.hasKey()) break :blk false;
+                        if (!k.hasKey()) break :blk false;
                         if (dropped == spare) break :blk true;
                         dropped += 1;
                         break :blk false;

@@ -33,6 +33,10 @@ pub const Parent = struct {
     /// The time of the first commits of the count from `commit` on: no act from before the moment is of a
     /// later one. Null until they come.
     time: ?u64 = null,
+    /// The last connection the boundary had begun once no packet from before the moment was sent again. The
+    /// boundary says a connection when it ends, so its line's own time says nothing of that. Null until a
+    /// mark says it.
+    packets_to: ?u64 = null,
 };
 /// A checkpoint taken before any commit was seen says no transaction it knows of.
 const unknown = std.math.maxInt(Tid);
