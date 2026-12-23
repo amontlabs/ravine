@@ -75,12 +75,16 @@ pub const RenderError = error{
 /// What every file of entries begins with, and all a file with no entry holds.
 pub const header = include.managed_header;
 
-/// The options each block sets, after `IgnoreUnknown`, which lets an ssh that has not got
-/// `EnableEscapeCommandline` (before 9.2) read the block: the proxy then refuses what such an ssh
-/// does, since it has the command line on. Each is one an agent in the computer, or a command line, could
+/// The options each block sets. Each is one an agent in the computer, or a command line, could
 /// otherwise use to reach back into the Mac or to sign in by another way than the key.
+///
+/// ssh reads every block of its settings for every host, and stops at a name it does not know: an
+/// option here that some ssh has not got would end `ssh` and `git push` to each of the user's other
+/// hosts. So only those OpenSSH 8.2 knows are here. `IgnoreUnknown` cannot let a newer one pass: it
+/// counts only in a block that applies, and there it takes the place of the user's own. The two
+/// newer ones that matter, `EnableEscapeCommandline` (9.2) and `KnownHostsCommand` (8.5), are off
+/// unless the user's settings or a command line turn them on, which `guard.zig` refuses.
 pub const fixed_options = [_][]const u8{
-    "IgnoreUnknown EnableEscapeCommandline",
     "IdentitiesOnly yes",
     "StrictHostKeyChecking yes",
     "PreferredAuthentications publickey",
@@ -95,10 +99,8 @@ pub const fixed_options = [_][]const u8{
     "IdentityAgent none",
     "AddKeysToAgent no",
     "UpdateHostKeys no",
-    "KnownHostsCommand none",
     "GSSAPIDelegateCredentials no",
     "Tunnel no",
-    "EnableEscapeCommandline no",
 };
 
 /// What every block is written with.
@@ -208,17 +210,41 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
         "  ProxyUseFdpass yes\n",
         "  IdentityFile \"/Users/me/Library/Application Support/Ravine/computers/1/ssh/id_ed25519\"\n",
     }) |line| try testing.expect(std.mem.indexOf(u8, text, line) != null);
-    // The escape command line, through which a forward could be added in a session, is off; an
-    // ssh that has no such option ignores it, and the proxy refuses it for that.
-    const ignore = std.mem.indexOf(u8, text, "  IgnoreUnknown EnableEscapeCommandline\n").?;
-    const escape = std.mem.indexOf(u8, text, "  EnableEscapeCommandline no\n").?;
-    try testing.expect(ignore < escape);
     // `-L` must keep working: nothing clears every forward.
     try testing.expect(std.mem.indexOf(u8, text, "ClearAllForwardings") == null);
     // Every line is a comment, blank, `Host`, or indented two spaces.
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |l| {
         try testing.expect(l.len == 0 or l[0] == '#' or l[0] == ' ' or std.mem.startsWith(u8, l, "Host "));
+    }
+}
+
+/// The options of a block that OpenSSH 8.2 knows, the oldest ssh the entries are read by.
+const known_to_old_ssh = [_][]const u8{
+    "User",                "HostKeyAlias",              "IdentityFile",                 "CertificateFile",
+    "UserKnownHostsFile",  "IdentitiesOnly",            "StrictHostKeyChecking",        "PreferredAuthentications",
+    "ProxyCommand",        "PasswordAuthentication",    "KbdInteractiveAuthentication", "ForwardAgent",
+    "ForwardX11",          "ForwardX11Trusted",         "ControlMaster",                "ControlPath",
+    "ControlPersist",      "IdentityAgent",             "AddKeysToAgent",               "UpdateHostKeys",
+    "ProxyUseFdpass",      "GSSAPIDelegateCredentials", "Tunnel",                       "ServerAliveInterval",
+    "ServerAliveCountMax",
+};
+
+test "a block holds no option an older ssh stops at, for whatever host it is asked" {
+    var buf: [8192]u8 = undefined;
+    var remote = remoteSample("api.devbox", "devbox", 3);
+    remote.certificate_file = "/Users/me/id_ed25519-cert.pub";
+    const text = try render(&buf, sample_ravine, &.{ sample("main", 1), remote });
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "  ")) continue;
+        const name = line[2..std.mem.indexOfScalarPos(u8, line, 2, ' ').?];
+        for (known_to_old_ssh) |known| {
+            if (std.mem.eql(u8, known, name)) break;
+        } else {
+            std.debug.print("not of every ssh: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
     }
 }
 

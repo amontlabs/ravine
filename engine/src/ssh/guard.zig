@@ -16,9 +16,10 @@
 //! - the escape command line (`~C`), through which a forward is added in a running session, unless
 //!   it is off or the escape character is none;
 //! - a way to sign in other than the key (a password, a keyboard prompt the computer writes), a
-//!   host key check weaker than `yes`, an agent, delegated credentials, and a proxy command that
-//!   is not `ravine proxy` of the computer asked for (S2): the entry sets them, and an option on
-//!   the command line could turn them back on;
+//!   host key check weaker than `yes`, a command that gives other host keys, an agent, delegated
+//!   credentials, and a proxy command that is not `ravine proxy` of the computer asked for (S2):
+//!   an option on the command line, or a setting of the user's the entry does not hold, could turn
+//!   them on;
 //!
 //! A local forward (`-L`) and a dynamic one (`-D`) listen on the Mac and carry nothing of it into
 //! the computer, so they pass: an editor and T3 Code need them. The output is read in whole, and
@@ -211,6 +212,8 @@ const settings = [_]Setting{
     .{ .key = "kbdinteractiveauthentication", .reason = .keyboard_login, .values = &no },
     .{ .key = "preferredauthentications", .reason = .login_methods, .values = &.{"publickey"} },
     .{ .key = "stricthostkeychecking", .reason = .host_key_checking, .values = &yes },
+    // A command that gives host keys besides those Ravine wrote. Printed only when there is one.
+    .{ .key = "knownhostscommand", .reason = .host_key_checking, .values = &.{"none"}, .always_printed = false },
     .{ .key = "gssapidelegatecredentials", .reason = .delegated_credentials, .values = &no },
     .{ .key = "identityagent", .reason = .identity_agent, .values = &.{"none"} },
 };
@@ -284,7 +287,7 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
     if (!escape_char_none and !escape_cmd_off) {
         if (escape_cmd) |r| return .{ .refused = r };
         if (!escape_char_seen) return refuse(.missing_setting, "enableescapecommandline", "");
-        return refuse(.escape_commandline, "enableescapecommandline", escape_char_line);
+        return refuse(.escape_commandline, "escapechar", escape_char_line);
     }
     if (policy.computer) |computer| {
         const command = proxy_command orelse return refuse(.other_computer, "proxycommand", "");
@@ -307,9 +310,10 @@ pub fn describe(w: *std.Io.Writer, r: Refusal) std.Io.Writer.Error!void {
         .control_master, .control_path => try w.print("the connection is shared with others ({s} {s}). Run it with ControlMaster no and ControlPath none, without -M and -S.", .{ r.key, r.value }),
         .send_env => try w.print("the connection sends the variable {s} to the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are sent, and what you allow with --allow-env. Remove it from SendEnv.", .{ r.value, r.key }),
         .set_env => try w.print("the connection sets the variable {s} in the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are set, and what you allow with --allow-env. Remove it from SetEnv.", .{ r.value, r.key }),
-        .escape_commandline => try w.print("the connection allows the escape command line ({s} {s}), through which a forward can be added later. Run it with EnableEscapeCommandline no.", .{ r.key, r.value }),
+        // An ssh before 9.2 has the command line on and stops at the option that turns it off.
+        .escape_commandline => try w.print("the connection allows the escape command line ({s} {s}), through which a forward can be added later. Run it with {s}.", .{ r.key, r.value, if (same(r.key, "escapechar")) "EscapeChar none" else "EnableEscapeCommandline no" }),
         .password_login, .keyboard_login, .login_methods => try w.print("the connection may sign in with a password or a keyboard prompt the computer writes ({s} {s}). Only the key is used: run it without that option.", .{ r.key, r.value }),
-        .host_key_checking => try w.print("the connection does not hold the computer to the host key Ravine wrote ({s} {s}). Run it with StrictHostKeyChecking yes.", .{ r.key, r.value }),
+        .host_key_checking => try w.print("the connection does not hold the computer to the host key Ravine wrote ({s} {s}). Run it with {s}.", .{ r.key, r.value, if (same(r.key, "knownhostscommand")) "KnownHostsCommand none" else "StrictHostKeyChecking yes" }),
         .delegated_credentials, .identity_agent => try w.print("the connection reaches for credentials of the Mac ({s} {s}). Run it with GSSAPIDelegateCredentials no and IdentityAgent none.", .{ r.key, r.value }),
         .other_computer => try w.print("the connection runs the proxy of another computer ({s} {s}).", .{ r.key, r.value }),
         .missing_setting => try w.print("ssh did not print its setting {s} as expected, so the connection is not allowed.", .{r.key}),
@@ -1138,6 +1142,47 @@ test "the proxy command must run the proxy of the machine the computer is on" {
             .allowed => return error.TestUnexpectedResult,
         }
     }
+}
+
+test "live: an entry keeps the options the user told ssh to pass over" {
+    var td = try testdir.make();
+    defer td.remove();
+    var path_buf: sys.PathBuf = undefined;
+    // As with `UseKeychain` in settings shared by a Mac and a Linux machine.
+    const cfg = try testconf.write(&td, &path_buf, 1, "Host *\n  IgnoreUnknown OptionOfAnotherSsh\n  OptionOfAnotherSsh yes\n");
+    for ([_][]const u8{ "github.com", "main" }) |host| {
+        _ = effective.run(testing.allocator, &live_out, "/usr/bin/ssh", &.{ "-F", cfg, host }) catch |err| {
+            std.debug.print("ssh {s}: {t}\n", .{ host, err });
+            return err;
+        };
+    }
+}
+
+test "a command of the user's that names host keys is refused, and the way to run without it is said" {
+    try expectRefused(.host_key_checking, with("knownhostscommand /usr/local/bin/keys %H\n"));
+    switch (judge(with("knownhostscommand none\n"), .{ .computer = 1 })) {
+        .allowed => {},
+        .refused => return error.TestUnexpectedResult,
+    }
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try describe(&w, judge(with("knownhostscommand /k\n"), .{}).refused);
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "Run it with KnownHostsCommand none."));
+    try expectLiveParallel(&.{
+        .{ .want = .host_key_checking, .args = &.{ "-o", "KnownHostsCommand=/bin/echo %H" } },
+        .{ .want = .host_key_checking, .after = "Host *\n  KnownHostsCommand /bin/echo %H\n", .args = &.{} },
+        .{ .want = null, .after = "Host *\n  KnownHostsCommand /bin/echo %H\n", .args = &.{ "-o", "KnownHostsCommand=none" } },
+    });
+}
+
+test "an ssh with an escape command line it cannot turn off is told the option it knows" {
+    // OpenSSH before 9.2 prints no such setting, and stops at the option that turns it off.
+    const old = swap("enableescapecommandline no\n", "");
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try describe(&w, judge(old, .{ .computer = 1 }).refused);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "EnableEscapeCommandline") == null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "EscapeChar none") != null);
 }
 
 test "live: sign-in options of the command line, and another computer's entry, are refused" {
