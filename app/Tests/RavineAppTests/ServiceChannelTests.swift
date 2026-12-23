@@ -448,6 +448,8 @@ import Testing
         let set = try stored(#""kind":"header_set","id":3,"call":1,"port":11434,"name":"host","was":"localhost:11434""#)
         #expect(set.kind == .headerSet && EpistemicClassifier.classify(recordLine: set) == .fact)
         #expect(WorkbenchRecordFormatter.controlText(set) == "Host set on call 1 to port 11434 (was localhost:11434)")
+        let again = try stored(#""kind":"service_reconnected","id":3,"call":2,"port":11434"#)
+        #expect(WorkbenchRecordFormatter.controlText(again) == "Connected to port 11434 again")
         let removed = try stored(#""kind":"header_removed","id":3,"call":1,"port":11434,"name":"origin","count":2"#)
         #expect(removed.kind == .headerRemoved && EpistemicClassifier.classify(recordLine: removed) == .fact)
         #expect(WorkbenchRecordFormatter.controlText(removed) == "Origin removed from call 1 to port 11434 (2)")

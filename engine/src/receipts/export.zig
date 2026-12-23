@@ -509,8 +509,8 @@ pub fn sectionOf(l: *const Line) Section {
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
-            .service, .service_call, .header_set, .header_removed => .boundary,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .boundary,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .boundary,
         },
     };
 }
@@ -2699,7 +2699,7 @@ const SectionModel = struct {
             "placeholder_seen", "request",          "reply_refused",    "request_body_not_read", "reply_cut",          "secret_removed",
             "reply",            "reply_rewritten",  "websocket",        "network",               "held",               "hold_ended",
             "yes_spent",        "host_reconnected", "service",          "service_call",          "header_set",         "header_removed",
-            "yes_not_kept",     "host_not_reached",
+            "yes_not_kept",     "host_not_reached", "request_cut",      "service_reconnected",
         };
         for (names) |n| if (std.mem.eql(u8, @tagName(k), n)) return true;
         return false;
@@ -2777,8 +2777,8 @@ test "planted: a receipt that sorts a line by its kind alone is caught" {
                 .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
                 .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
                 .reply, .reply_rewritten, .websocket, .network => .boundary,
-                .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
-                .service, .service_call, .header_set, .header_removed => .boundary,
+                .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .boundary,
+                .service, .service_call, .header_set, .header_removed, .service_reconnected => .boundary,
                 .control, .event, .mark, .caller, .keychain_store, .log_written_back, .report, .other => .engine,
             };
         }

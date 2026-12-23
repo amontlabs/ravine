@@ -103,10 +103,10 @@ enum RecordLineWords {
             let old = line.fields["old_path"]?.stringValue
             return "\(plain(line.fields["op"]?.stringValue ?? "change"))\(cuts): \(old.map { "\(name: $0) → " } ?? "")\(name: path)"
         case .hostReached, .control, .report, .other, .network: return nil
-        case .service, .serviceCall, .headerSet, .headerRemoved: return service(line)
+        case .service, .serviceCall, .headerSet, .headerRemoved, .serviceReconnected: return service(line)
         case .firstSeenHost, .lookup, .handshakeFailed, .requestRefused, .foreignCredential, .secretSwapped,
              .placeholderSeen, .request, .replyRefused, .requestBodyNotRead, .replyCut, .secretRemoved, .reply,
-             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached:
+             .replyRewritten, .websocket, .held, .holdEnded, .yesSpent, .yesNotKept, .hostReconnected, .hostNotReached, .requestCut:
             return boundary(line, on: host)
         }
     }
@@ -404,6 +404,7 @@ enum RecordLineWords {
         case .yesNotKept: return "Your yes was not used: it stays for the same request"
         case .hostReconnected: return host.map { "Connected to \($0) again" }
         case .hostNotReached: return host.map { "Did not reach \($0)\(reason)" }
+        case .requestCut: return host.map { "Cut a request to \($0)\(reason)" }
         default: return nil
         }
     }
@@ -454,6 +455,7 @@ enum RecordLineWords {
             let what = [text("method"), text("path")].compactMap { $0 }.joined(separator: " ")
             out = out + asking(f) + pathCut(f, text("path") ?? "")
             return what.isEmpty ? out : out + ": \(name: what)"
+        case .serviceReconnected: return "Connected to \(port) again"
         case .headerSet:
             guard let call = f["call"]?.whole else { return nil }
             return "\((text("name") ?? "header").capitalized) set on call \(call) to \(port)" + (text("was").map { " (was \(name: $0))" } ?? "")
