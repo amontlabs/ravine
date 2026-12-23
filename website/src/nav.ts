@@ -48,7 +48,8 @@ type NetworkInfo = { saveData?: boolean };
 
 export function routeForPath(pathname: string): SitePage | null {
   if (pathname === '/' || pathname === '/index.html') return 'home';
-  if (pathname === '/workshop' || pathname === '/workshop/' || pathname === '/workshop/index.html') return 'workshop';
+  // The site's route to the Workshop takes any case (scripts/prepare-vercel.mjs); a file only its own name.
+  if (/^\/workshop\/?$/i.test(pathname) || pathname === '/workshop/index.html') return 'workshop';
   return null;
 }
 
@@ -241,6 +242,14 @@ export function installNavigation({
     syncChrome(doc);
   };
 
+  /** Ends the transition under way: what the reader asks for now is shown at once. */
+  const endTransition = () => {
+    if (!activeTransition) return;
+    try { activeTransition.skipTransition?.(); } catch { /* Optional in older implementations. */ }
+    activeTransition = null;
+    doc.documentElement.classList.remove('is-navigating');
+  };
+
   const navigateTo = async (targetUrl: URL, mode: 'push' | 'replace' | 'pop'): Promise<void> => {
     const targetPage = routeForPath(targetUrl.pathname);
     if (!targetPage) {
@@ -254,11 +263,14 @@ export function installNavigation({
       next = await loadRoute(targetPage);
     } catch {
       if (seq !== navSeq) return;
-      // Stale deployment chunk or transient load failure: fall back to a real browser navigation.
-      win.location.assign(targetUrl.href);
+      // Stale deployment chunk or transient load failure: fall back to a real browser navigation. A back or forward
+      // step has already changed the address, and assigning it again would only move to its fragment.
+      if (mode === 'pop') win.location.reload();
+      else win.location.assign(targetUrl.href);
       return;
     }
     if (seq !== navSeq) return;
+    endTransition();
 
     const switchingPage = next !== current;
     if (!switchingPage) {
@@ -271,16 +283,12 @@ export function installNavigation({
       return;
     }
 
-    if (activeTransition) {
-      try { activeTransition.skipTransition?.(); } catch { /* Optional in older implementations. */ }
-      activeTransition = null;
-      doc.documentElement.classList.remove('is-navigating');
-    }
-
     if (canUseViewTransition(doc, win)) {
       doc.documentElement.classList.add('is-navigating');
       try {
         const vt = (doc as ViewTransitionDocument).startViewTransition!(() => {
+          // The browser asks a frame or more later, also for a transition skipped by then. A newer step has won.
+          if (seq !== navSeq) return;
           commitSwap(next, targetUrl, mode);
         });
         activeTransition = vt;
@@ -349,8 +357,14 @@ export function installNavigation({
     const targetPage = routeForPath(url.pathname);
     // Whatever was still loading is no longer what the reader wants.
     navSeq++;
-    if (targetPage === current.page) remember();
-    if (!targetPage || targetPage === current.page) return;
+    endTransition();
+    if (targetPage === current.page) {
+      remember();
+      // Another entry of Home may name another walkthrough. The Workshop follows its addresses by itself.
+      if (targetPage === 'home') current.activate(url);
+      return;
+    }
+    if (!targetPage) return;
     void navigateTo(url, 'pop');
   };
 

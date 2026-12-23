@@ -254,13 +254,15 @@ const PICTURE = `(() => {
   const root = document.documentElement;
   const framed = q.get('in') === 'workshop' && parent !== window;
   if (framed) root.classList.add('in-workshop');
-  // \`shown\`: the picture was put up once; \`held\`: it is still what the stage shows, until the first press.
-  let shown = false, held = false;
+  // \`shown\`: the picture was put up once; \`held\`: it is still what the stage shows, until the first press;
+  // \`heldAt\`: its moment in the film.
+  let shown = false, held = false, heldAt = NaN;
   const hold = () => {
     const timing = window.__timing, player = window.__player;
     if (shown || q.has('t') || q.has('scene') || q.has('embed') || !timing || !player || !timing.scenes.length) return;
     held = true;
     player.seek(timing.scenes[timing.scenes.length - 1][1]);
+    heldAt = window.__film && window.__film.timeline ? window.__film.timeline.time() : NaN;
     shown = true;
     atStart();
   };
@@ -278,6 +280,8 @@ const PICTURE = `(() => {
   const atStart = () => {
     const tl = window.__film && window.__film.timeline, time = document.querySelector('.time');
     if (!held || !tl || !time) return;
+    // The scene bar and the arrow keys start the film or move it too: then it stands where they put it.
+    if (!tl.paused() || Math.abs(tl.time() - heldAt) > 0.001) { held = false; return; }
     const text = '0:00 / ' + clock(tl.duration());
     if (time.textContent !== text) time.textContent = text;
     document.querySelectorAll('.segs .seg').forEach((seg, k) => {
