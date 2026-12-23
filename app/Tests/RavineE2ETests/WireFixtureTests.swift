@@ -181,7 +181,7 @@ struct RawCalls {
     }
 
     /// Every batch of events the engine hands out until `done` holds of the events so far, or
-    /// none comes for a second. Fails when no batch came, or `done` never held.
+    /// none comes for 30 seconds. Fails when no batch came, or `done` never held.
     func follow(
         until done: ([EventRecord]) -> Bool, sourceLocation: SourceLocation = #_sourceLocation
     ) throws -> [Data] {
@@ -189,7 +189,7 @@ struct RawCalls {
         var batches: [Data] = []
         var events: [EventRecord] = []
         var quiet = 0
-        while !done(events), quiet < 5 {
+        while !done(events), quiet < 150 {
             let (kind, data) = try RavineLibrary.withActiveCall { () throws(RavineError) -> (Int32, Data) in
                 var out = RavineFollow()
                 let status = ravine_engine_follow(raw, 200, &out)

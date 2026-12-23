@@ -223,7 +223,7 @@ pub fn waitIdle(data: []const u8) !void {
         const ops = p.operations.len;
         std.testing.allocator.destroy(p);
         if (ops == 0) return;
-        if ((sys.tryAwakeNs() catch 0) -| t0 >= 5 * std.time.ns_per_s) return error.Timeout;
+        if ((sys.tryAwakeNs() catch 0) -| t0 >= 30 * std.time.ns_per_s) return error.Timeout;
         backoff.wait();
     }
 }

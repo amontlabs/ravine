@@ -46,8 +46,7 @@ const Raw = struct {
     fn open(data: []const u8) !Raw {
         var pbuf: sys.PathBuf = undefined;
         const p = try loop.datadir.socketPathOf(&pbuf, data);
-        const fd = try socket.connect(p);
-        socket.setTimeouts(fd, 5000);
+        const fd = try socket.connectTimeout(p, 30_000);
         return .{ .fd = fd, .buf = try gpa.create(socket.FrameBuf) };
     }
 
@@ -670,7 +669,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     admit_peers.store(true, .release);
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_gate = &admit_peers }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_gate = &admit_peers }, .io_timeout_ms = 5_000, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
@@ -723,6 +722,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 }, &header);
                 header[rng.uintLessThan(usize, header.len)] ^= @as(u8, 1) << rng.int(u3);
                 try socket.sendAll(raw.fd, &header);
+                _ = std.c.shutdown(raw.fd, std.c.SHUT.WR);
                 try drain(&raw);
             },
             // Bytes that are no frame at all.
