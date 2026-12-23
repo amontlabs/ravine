@@ -488,7 +488,8 @@ struct AlertChip: View {
     }
 }
 
-/// A host in a list of hosts, in mono, with a button to take it out when `onRemove` is set.
+/// A host in a list of hosts, in mono, with a button to take it out when `onRemove` is set. As wide
+/// as its host, and no wider than its place: a longer host is cut in its middle, before the button.
 struct MachinedHostChip: View {
     let host: String
     var onRemove: (() -> Void)?
@@ -522,7 +523,7 @@ struct MachinedHostChip: View {
         .background {
             MachinedBackground(fill: palette.e3, layers: palette.shadow(.lip), radius: 10)
         }
-        .fixedSize()
+        .help(host)
     }
 }
 

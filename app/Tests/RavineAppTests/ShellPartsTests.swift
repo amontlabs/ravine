@@ -47,6 +47,19 @@ import Testing
         #expect(!link.takesClicks(now: at(3_900 + 699)) && link.takesClicks(now: at(3_900 + 700)))
     }
 
+    /// The hosts of a secret, one of them as long as a bucket's: its chip stays inside the dock, with the
+    /// x that takes it out, and a short one is as wide as its host.
+    @Test func aLongHostKeepsItsRemoveButtonInTheDock() {
+        func width(_ host: String, in room: CGFloat) -> CGFloat {
+            NSHostingController(rootView: MachinedHostChip(host: host, onRemove: {}, removeTitle: "Remove"))
+                .sizeThatFits(in: CGSize(width: room, height: 40)).width
+        }
+        let long = "my-company-build-artifacts.s3.dualstack.eu-west-1.amazonaws.com"
+        #expect(width(long, in: 1_000) > 300)
+        #expect(width(long, in: 230) <= 230)
+        #expect(width("api.github.com", in: 230) == width("api.github.com", in: 1_000))
+    }
+
     /// Six servers of like names: each is read whole before one is picked.
     @Test func newComputerNamesEachServerWhole() {
         #expect(NewComputerPanel.fitsSegments([.local, .remote("devbox"), .remote("mini")]))
