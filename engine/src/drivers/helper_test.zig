@@ -1572,6 +1572,93 @@ test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting
     try testing.expect(b.driver.ssh_failures.load(.acquire) > 0);
 }
 
+/// The file `name` of the SSH entries of `b`, whose text the caller frees.
+fn entriesFile(b: *Bench, name: []const u8) ![]u8 {
+    var buf: sys.PathBuf = undefined;
+    return readAll(try sys.pathZ(&buf, "{s}/ssh/{s}", .{ b.tmp.path(), name }));
+}
+
+/// Has the driver write the SSH entries again, as any change of the computers does: computer 1, named
+/// `main`, is set up once more.
+fn writeEntriesAgain(b: *Bench) !void {
+    try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(1), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
+}
+
+/// Whether computer `id`, named `name`, has its entry in the file the user's settings include, or in
+/// the one set aside for `ssh -F`, and what is said of how to reach it agrees with that.
+fn expectEntry(b: *Bench, id: u64, name: []const u8, comptime where: enum { included, aside }) !void {
+    var line_buf: [64]u8 = undefined;
+    const line = try std.fmt.bufPrint(&line_buf, "\nHost {s}\n", .{name});
+    const included = try entriesFile(b, "config");
+    defer testing.allocator.free(included);
+    const is_included = switch (where) {
+        .included => true,
+        .aside => false,
+    };
+    try testing.expectEqual(is_included, holds(included, line));
+    const d = b.driver.driver();
+    // Another machine writes its own entry from these, whatever this one's user has a host named.
+    const info = d.ssh_info_fn.?(d.ctx, cid(id), name).?;
+    try testing.expectEqualStrings(name, info.ssh_alias.slice());
+    const alias = d.ssh_alias_fn.?(d.ctx, cid(id), name);
+    if (is_included) return testing.expectEqualStrings(name, alias.?.slice());
+    try testing.expect(alias == null and !info.config_installed);
+    var cmd_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&cmd_buf, "ssh -F \"{s}/ssh/aside.conf\" {s}", .{ b.tmp.path(), name }), info.ssh_command.slice());
+    const aside = try entriesFile(b, "aside.conf");
+    defer testing.allocator.free(aside);
+    try testing.expect(holds(aside, line));
+    // No settings that include Ravine's come to the entry set aside.
+    const ravine_conf = try entriesFile(b, "ravine.conf");
+    defer testing.allocator.free(ravine_conf);
+    try testing.expect(!holds(ravine_conf, "aside.conf"));
+}
+
+test "a computer named as a host of the user costs no other its entry, and is not said to answer ssh by its name" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_cfg_buf: sys.PathBuf = undefined;
+    b.driver.config.user_ssh_config = try b.tmp.sub(&user_cfg_buf, "user_ssh_config");
+    var text_buf: [sys.path_max + 128]u8 = undefined;
+    const included = try std.fmt.bufPrint(&text_buf, "Include \"{s}/ssh/ravine.conf\"\nHost prod\n  HostName prod.example.com\n", .{b.tmp.path()});
+    try writeTestFile(b.tmp.path(), "user_ssh_config", included, 0o600);
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "prod", .limited);
+    try b.setUp(3, "try-bun", .limited);
+    try expectEntry(&b, 1, "main", .included);
+    try expectEntry(&b, 2, "prod", .aside);
+    try expectEntry(&b, 3, "try-bun", .included);
+
+    // Once the user's host has another name, the next change gives the computer its own back.
+    try writeTestFile(b.tmp.path(), "user_ssh_config", "Host production\n", 0o600);
+    try writeEntriesAgain(&b);
+    for ([_][]const u8{ "main", "prod", "try-bun" }, 1..) |name, id| try expectEntry(&b, id, name, .included);
+    const aside = try entriesFile(&b, "aside.conf");
+    defer testing.allocator.free(aside);
+    try testing.expect(!holds(aside, "\nHost "));
+}
+
+test "SSH settings others can write take no name, and every computer has an entry to be reached by" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_cfg_buf: sys.PathBuf = undefined;
+    const user_cfg = try b.tmp.sub(&user_cfg_buf, "user_ssh_config");
+    b.driver.config.user_ssh_config = user_cfg;
+    try writeTestFile(b.tmp.path(), "user_ssh_config", "Host prod\n", 0o600);
+    // As an editor makes it where the group of a user is the user's own (umask 002).
+    try sys.chmod(user_cfg, 0o664);
+    try b.setUp(1, "main", .limited);
+    try b.setUp(2, "prod", .limited);
+    try expectEntry(&b, 1, "main", .aside);
+    try expectEntry(&b, 2, "prod", .aside);
+    try sys.chmod(user_cfg, 0o600);
+    try writeEntriesAgain(&b);
+    try expectEntry(&b, 1, "main", .included);
+    try expectEntry(&b, 2, "prod", .aside);
+}
+
 test "setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys" {
     const tf = base_image.test_fixtures;
     const ext4_bytes = try tf.makeExt4(testing.allocator);

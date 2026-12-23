@@ -632,6 +632,10 @@ pub const HelperDriver = struct {
     computer_locks: [computer_locks_max]ComputerLock = @splat(.{}),
     ssh_mutex: sys.Mutex = .{},
     ssh_written: u64 = 0,
+    /// The computers whose entry is set aside (`writeSsh`), as the entries were last written. Its
+    /// lock is held for no input or output: a list of computers asks for each of them.
+    ssh_aside_mutex: sys.Mutex = .{},
+    ssh_aside: api.List(u64, core.limits.computers) = .{},
 
     exec: signin.opener.Exec = .{},
 
@@ -639,7 +643,8 @@ pub const HelperDriver = struct {
     dropped: std.atomic.Value(u64) = .init(0),
     /// Things the helpers said unasked that the sink had no room for, or that did not read.
     events_dropped: std.atomic.Value(u64) = .init(0),
-    /// Writes of the SSH entries that failed: the next change of the computers writes them again.
+    /// Times the SSH entries were not written, or not each under its computer's name: the next change
+    /// of the computers writes them again.
     ssh_failures: std.atomic.Value(u64) = .init(0),
     /// Attached secrets a start could not hand its helper: the vault held no value of them.
     secrets_missing: std.atomic.Value(u64) = .init(0),
@@ -667,31 +672,41 @@ pub const HelperDriver = struct {
         return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .taken_fn = engineHas, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .preview_key_fn = previewKey, .supports_diff = true };
     }
 
-    /// The alias of the computer named `name`, its name when ssh takes it as a host: a
-    /// computer whose name ssh cannot take has no entry (`writeSsh`).
+    /// The alias `ssh` takes for the computer named `name`: its name. None when ssh cannot take that
+    /// as a host, and none when its entry is set aside: `ssh <name>` then reaches a host of the user's.
     fn sshAlias(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias {
-        _ = ctx;
-        _ = computer;
-        if (!ssh.names.validAlias(name)) return null;
+        if (!ssh.names.validAlias(name) or of(ctx).isSetAside(@backingInt(computer))) return null;
         return api.SshAlias.init(name) catch null;
     }
 
+    /// Whether the entry of `computer` is set aside.
+    fn isSetAside(self: *HelperDriver, computer: u64) bool {
+        self.ssh_aside_mutex.lock();
+        defer self.ssh_aside_mutex.unlock();
+        return std.mem.indexOfScalar(u64, self.ssh_aside.constSlice(), computer) != null;
+    }
+
     /// How a Mac reaches the computer named `name`: its alias, its user, and the command, which
-    /// names Ravine's entries file unless the user's settings include it first.
+    /// names Ravine's entries file unless the user's settings include it first. For one whose entry is
+    /// set aside it names the file that holds it, whatever those settings include. Another machine
+    /// writes its own entry of the computer from this, under a name that is no host of this one's.
     fn sshInfo(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo {
-        const self: *HelperDriver = @ptrCast(@alignCast(ctx));
-        const alias = sshAlias(ctx, computer, name) orelse return null;
+        const self = of(ctx);
+        if (!ssh.names.validAlias(name)) return null;
+        const aside = self.isSetAside(@backingInt(computer));
         const data_dir = std.mem.trimEnd(u8, self.config.data_dir, "/");
         var entries_buf: sys.PathBuf = undefined;
         const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ data_dir, self.config.ssh_config_name }) catch |err| switch (err) {
             error.NameTooLong => return null,
         };
-        const installed = self.includesEntries(entries);
+        const installed = !aside and self.includesEntries(entries);
         var ravine_buf: sys.PathBuf = undefined;
         const fallback: [:0]const u8 = blk: {
-            const ravine_conf = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data_dir, ssh.include.ravine_conf_name }) catch |err| switch (err) {
-                error.NameTooLong => break :blk entries,
+            const file = if (aside) ssh.include.aside_conf_name else ssh.include.ravine_conf_name;
+            const ravine_conf = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data_dir, file }) catch |err| switch (err) {
+                error.NameTooLong => if (aside) return null else break :blk entries,
             };
+            if (aside) break :blk ravine_conf;
             const info = sys.stat(ravine_conf) catch |err| switch (err) {
                 error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => break :blk entries,
             };
@@ -708,7 +723,7 @@ pub const HelperDriver = struct {
             error.NoSpaceLeft => return null,
         };
         return .{
-            .ssh_alias = alias,
+            .ssh_alias = api.SshAlias.init(name) catch return null,
             .user = api.SshUser.init(self.config.ssh_user) catch return null,
             .config_installed = installed,
             .ssh_command = api.SshCommand.init(cmd) catch return null,
@@ -1621,37 +1636,72 @@ pub const HelperDriver = struct {
         self.ssh_written = job.snap.names_seq;
     }
 
+    /// Writes the entries of the computers of `names`: those the user's settings include, and in a
+    /// file of its own that no settings include, for `ssh -F`, each whose name a `Host` line of the
+    /// user's takes. Its entry is set aside: `ssh <name>` goes on reaching the user's host, and the
+    /// other computers keep their entries. When the user's settings cannot be read as safe, no name is
+    /// known to be free: every entry is set aside, and the file they include stays as it is.
     fn writeSsh(self: *HelperDriver, names: []const NameCopy) !void {
+        std.debug.assert(names.len <= core.limits.computers);
+        var aliases: [core.limits.computers][]const u8 = undefined;
+        for (names, aliases[0..names.len]) |*name, *alias| alias.* = name.name.slice();
+        var taken: [core.limits.computers]bool = @splat(false);
+        const unread = if (self.config.user_ssh_config) |user_cfg| unread: {
+            var user_cfg_buf: sys.PathBuf = undefined;
+            const path = try sys.pathZ(&user_cfg_buf, "{s}", .{user_cfg});
+            ssh.include.aliasCollisions(self.gpa, path, aliases[0..names.len], taken[0..names.len]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :unread true,
+            };
+            break :unread false;
+        } else false;
+
         const paths = try self.gpa.alloc([2]sys.PathBuf, names.len);
         defer self.gpa.free(paths);
         const entries = try self.gpa.alloc(ssh.config.Entry, names.len);
         defer self.gpa.free(entries);
+        // The entries set aside are the last of `entries`, the others the first.
         var n: usize = 0;
-        for (names) |*name| {
-            const alias = name.name.slice();
+        var aside_from: usize = names.len;
+        var aside: api.List(u64, core.limits.computers) = .{};
+        for (names, aliases[0..names.len], taken[0..names.len], paths) |*name, alias, is_taken, *path| {
             // A computer whose name ssh cannot take as a host has no entry.
             if (!ssh.names.validAlias(alias)) continue;
             var dir_buf: sys.PathBuf = undefined;
             const dir = self.computerDir(&dir_buf, name.id) orelse return error.NameTooLong;
-            entries[n] = .{
+            const at = if (is_taken or unread) at: {
+                aside.appendAssumeCapacity(name.id);
+                aside_from -= 1;
+                break :at aside_from;
+            } else at: {
+                n += 1;
+                break :at n - 1;
+            };
+            entries[at] = .{
                 .alias = alias,
                 .user = self.config.ssh_user,
-                .identity_file = try sys.pathZ(&paths[n][0], "{s}/ssh/id_ed25519", .{dir}),
-                .known_hosts_file = try sys.pathZ(&paths[n][1], "{s}/ssh/known_hosts", .{dir}),
+                .identity_file = try sys.pathZ(&path[0], "{s}/ssh/id_ed25519", .{dir}),
+                .known_hosts_file = try sys.pathZ(&path[1], "{s}/ssh/known_hosts", .{dir}),
                 .computer = name.id,
             };
-            n += 1;
         }
         var ssh_buf: sys.PathBuf = undefined;
         const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{self.config.data_dir});
         const text = try self.gpa.alloc(u8, ssh.config.text_max);
         defer self.gpa.free(text);
-        var user_cfg_buf: sys.PathBuf = undefined;
-        const user_cfg: ?[:0]const u8 = if (self.config.user_ssh_config) |u|
-            sys.pathZ(&user_cfg_buf, "{s}", .{u}) catch return error.NameTooLong
-        else
-            null;
-        try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir }, entries[0..n], user_cfg);
+        const opts: ssh.config.Options = .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir };
+        // First, so that a computer whose entry leaves the other file has one at every moment.
+        var aside_buf: sys.PathBuf = undefined;
+        if (aside.len > 0 or exists(try sys.pathZ(&aside_buf, "{s}/{s}", .{ ssh_dir, ssh.include.aside_conf_name }))) {
+            try ssh.config.writeManaged(self.gpa, ssh_dir, ssh.include.aside_conf_name, text, opts, entries[aside_from..], null);
+        }
+        if (!unread) try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, opts, entries[0..n], null);
+        {
+            self.ssh_aside_mutex.lock();
+            defer self.ssh_aside_mutex.unlock();
+            self.ssh_aside = aside;
+        }
+        if (aside.len > 0) _ = self.ssh_failures.fetchAdd(1, .monotonic);
         if (std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
             try ssh.include.ensureRavineConf(self.gpa, self.config.data_dir);
         }

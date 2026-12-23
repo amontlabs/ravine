@@ -25,6 +25,9 @@ pub const line_max = names.path_max + 16;
 pub const ravine_conf_name = "ravine.conf";
 pub const local_conf_name = "config";
 pub const remote_conf_name = "remote.conf";
+/// The entries of this machine's computers whose name a `Host` line of the user's settings takes.
+/// `ravine.conf` does not include it: it is read only by an ssh told so (`ssh -F`).
+pub const aside_conf_name = "aside.conf";
 pub const ravine_conf_header = "# Managed by Ravine. Do not edit.\n";
 /// Header written into empty managed entry files (`ssh/config` and `ssh/remote.conf`).
 pub const managed_header =
@@ -466,6 +469,19 @@ pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []con
     const loaded = (try readConfig(gpa, config)) orelse return;
     defer gpa.free(loaded.text);
     if (findCollision(loaded.text, aliases) != null) return error.AliasCollision;
+}
+
+/// Which of `aliases` a line of the settings file `config` takes the place of, each at its own
+/// place in `collisions`, all from one read of the file.
+pub fn aliasCollisions(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []const []const u8, collisions: []bool) Error!void {
+    std.debug.assert(aliases.len == collisions.len);
+    @memset(collisions, false);
+    if (aliases.len == 0) return;
+    const loaded = (try readConfig(gpa, config)) orelse return;
+    defer gpa.free(loaded.text);
+    for (aliases, collisions) |alias, *collision| {
+        collision.* = findCollision(loaded.text, &.{alias}) != null;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
