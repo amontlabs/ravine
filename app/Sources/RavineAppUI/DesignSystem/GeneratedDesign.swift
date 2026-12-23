@@ -428,7 +428,6 @@ enum DesignCopy {
         static let listed = "on the list"
         static let signInWarning = "A subscription sign-in: reading it can get the account suspended."
         static let envVar = "Read as"
-        static let places = "Sent in"
         static let prefix = "Begins with"
         static let readAnyway = "Read anyway"
         static let keepUnread = "Keep unread"

@@ -28,7 +28,7 @@ struct SecretsDockContent: View {
     /// The add the form sent, until the form is edited, cancelled or closed.
     @State private var mine: Submission?
     /// The secret template that filled the form, if one did: its name and hosts were put in the
-    /// fields, which stay editable, and its variable, places and beginning are shown under them.
+    /// fields, which stay editable, and its variable and beginning are shown under them.
     /// It never holds a value.
     @State private var preset: SecretPresetOption?
     @FocusState private var addNameFocused: Bool
@@ -106,8 +106,8 @@ struct SecretsDockContent: View {
         // An edit of the form clears what it said of the add before.
         .onChange(of: newName) {
             if !sendingOwn { mine = nil }
-            // A name edited away from the template's is no longer the template's: its variable,
-            // places and beginning are not said under it.
+            // A name edited away from the template's is no longer the template's: its variable
+            // and beginning are not said under it.
             if !Self.keepsTemplate(preset, name: newName) { preset = nil }
         }
         .onChange(of: hosts) { if !sendingOwn { mine = nil } }
@@ -384,9 +384,10 @@ struct SecretsDockContent: View {
         return name.trimmingCharacters(in: .whitespacesAndNewlines) == preset.template.template
     }
 
-    /// `Read as ANTHROPIC_API_KEY · Sent in header:x-api-key, authorization:Bearer · Begins with sk-ant-`
+    /// `Read as ANTHROPIC_API_KEY · Begins with sk-ant-`. The template's places are left out: a secret
+    /// has none of its own, and is swapped in at the same places of a request whatever its template.
     static func templateHint(_ draft: PresetSecretDraft) -> String {
-        var text = "\(DesignCopy.Presets.envVar) \(draft.envVar) · \(DesignCopy.Presets.places) \(draft.places.joined(separator: ", "))"
+        var text = "\(DesignCopy.Presets.envVar) \(draft.envVar)"
         if let prefix = draft.knownPrefix { text += " · \(DesignCopy.Presets.prefix) \(prefix)" }
         return text
     }

@@ -616,9 +616,10 @@ struct ExtensionGrantsView: View {
         Text(DesignCopy.Extensions.none).foregroundStyle(palette.ink3)
     }
 
-    /// `anthropic-api-key → ANTHROPIC_API_KEY · header:x-api-key, authorization:Bearer · sk-ant-…`
+    /// `anthropic-api-key → ANTHROPIC_API_KEY · sk-ant-…`, without the places the template names
+    /// (`SecretsDockContent.templateHint`). The manifest's own text, shown under it, has them.
     nonisolated static func templateLine(_ t: ExtensionSecretTemplate) -> String {
-        var line = "\(t.template) → \(t.envVar) · \(t.places.joined(separator: ", "))"
+        var line = "\(t.template) → \(t.envVar)"
         if !t.knownPrefix.isEmpty { line += " · \(t.knownPrefix)…" }
         return line
     }

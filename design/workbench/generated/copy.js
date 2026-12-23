@@ -158,7 +158,6 @@ window.RAVINE_COPY = Object.freeze({
     "listed": "on the list",
     "signInWarning": "A subscription sign-in: reading it can get the account suspended.",
     "envVar": "Read as",
-    "places": "Sent in",
     "prefix": "Begins with",
     "readAnyway": "Read anyway",
     "keepUnread": "Keep unread",

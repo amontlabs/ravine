@@ -124,8 +124,8 @@ import Testing
         }
     }
 
-    /// A secret template fills the name and the hosts and says the variable, the places and the
-    /// beginning of its value; it never holds a value.
+    /// A secret template fills the name and the hosts and says the variable and the beginning of its
+    /// value; it never holds a value. The places it names are not said: Ravine does not keep to them.
     @Test func aSecretTemplatePrefillsTheFormWithNoValue() async throws {
         try await withSetup { s in
             let h = s.h
@@ -136,7 +136,7 @@ import Testing
             #expect(draft.name == "anthropic-api-key" && draft.hosts == ["api.anthropic.com"] && draft.envVar == "ANTHROPIC_API_KEY")
             #expect(draft.places == ["header:x-api-key", "authorization:Bearer"] && draft.knownPrefix == "sk-ant-")
             #expect(SecretsDockContent.templateHint(draft)
-                == "Read as ANTHROPIC_API_KEY · Sent in header:x-api-key, authorization:Bearer · Begins with sk-ant-")
+                == "Read as ANTHROPIC_API_KEY · Begins with sk-ant-")
             // GitHub's tokens begin in several ways: no beginning is said.
             let github = try #require(options.first { $0.template.template == "github-token" })
             #expect(github.draft.knownPrefix == nil)
@@ -223,7 +223,7 @@ import Testing
             ])
             #expect(ExtensionGrantsView.matchText(.versionedPrefix("web_fetch_")) == "web_fetch_…")
             #expect(ExtensionGrantsView.templateLine(inspect.grants.secretTemplates[0])
-                == "anthropic-api-key → ANTHROPIC_API_KEY · header:x-api-key, authorization:Bearer · sk-ant-…")
+                == "anthropic-api-key → ANTHROPIC_API_KEY · sk-ant-…")
         }
     }
 
