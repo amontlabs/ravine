@@ -1578,7 +1578,9 @@ fn parseBoundaryConnection(o: std.json.ObjectMap) ?types.Connection {
         .integer => |n| if (n > 0) @intCast(n) else return null,
         else => return null,
     };
-    const addr_v = o.get("address") orelse return null;
+    // The computer's own packet names the address it asked for: `address` is the one reached, which
+    // is another when Ravine answered the lookup with a placeholder.
+    const addr_v = o.get("asked") orelse o.get("address") orelse return null;
     const addr = switch (addr_v) {
         .string => |s| s,
         else => return null,
