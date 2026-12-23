@@ -21,7 +21,17 @@ const Moment = types.Moment;
 const limits = types.limits;
 const Error = types.Error;
 
-pub const Parent = struct { count: Count, below: Number, commit: Tid };
+/// Where a count opened by a restore or a fork starts from: the moment of a checkpoint.
+pub const Parent = struct {
+    count: Count,
+    below: Number,
+    /// The last transaction begun by the moment, and the last the checkpoint's disk holds: those between
+    /// the two commit in the count that starts from it.
+    commit: Tid,
+    held: Tid,
+};
+/// A checkpoint taken before any commit was seen says no transaction it knows of.
+const unknown = std.math.maxInt(Tid);
 
 pub const CountInfo = struct {
     /// The count it was restored or forked from, and the kernel number at the moment it
@@ -76,7 +86,7 @@ pub fn CountsSized(comptime size: types.Size) type {
             }
             const id: Count = self.len;
             self.infos[id] = .{
-                .parent = if (parent) |p| .{ .count = p, .below = below, .commit = commit } else null,
+                .parent = if (parent) |p| .{ .count = p, .below = below, .commit = commit, .held = commit } else null,
                 .start = below,
                 .drained = below,
                 .commit = commit,
@@ -84,6 +94,27 @@ pub fn CountsSized(comptime size: types.Size) type {
             };
             self.len += 1;
             return id;
+        }
+
+        /// Opens a count at the moment of a checkpoint.
+        pub fn openAt(self: *Self, to: Moment) Error!Count {
+            const c = try self.open(to.count, to.kernel, to.commit);
+            const i = &self.infos[c];
+            i.parent.?.held = to.held();
+            i.commit = to.held();
+            i.delivered = to.held();
+            return c;
+        }
+
+        /// Transaction `tid` was applied in count `c`.
+        pub fn applied(self: *Self, c: Count, tid: Tid) Error!void {
+            const i = try self.info(c);
+            i.commit = @max(i.commit, tid);
+            // Of a computer restored to before any commit was seen, the kernel had at most this one and the
+            // next under way.
+            if (i.parent) |*p| if (p.commit == unknown) {
+                p.commit = tid +| 1;
+            };
         }
 
         pub fn info(self: *Self, c: Count) Error!*CountInfo {

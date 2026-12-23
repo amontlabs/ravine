@@ -1233,9 +1233,10 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             };
             if (tid > s) return;
             if (class == .write) {
-                const opened = if (self.counts.infos[k.count].parent) |p| p.commit else 0;
-                if (tid <= opened) {
-                    // The checkpoint the count started from holds its data.
+                const held = if (self.counts.infos[k.count].parent) |p| p.held else 0;
+                if (tid <= held) {
+                    // The checkpoint the count started from holds that transaction: no commit of the count
+                    // is held against it.
                     k.closed_at = tid;
                 } else if (self.commitSeen(k.count, tid) == null) {
                     // How long ago it was is not known: its commit was let go.
@@ -1360,7 +1361,7 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
         /// Transaction `tid` was applied, with every fact given of it: the data written in place
         /// before it is on the disk by it.
         pub fn applied(self: *Self, c: Count, tid: Tid) Error!void {
-            const info = try self.counts.info(c);
+            try self.counts.applied(c, tid);
             for (self.pending_closed..self.pending) |i| {
                 const f = &self.facts[size.facts - 1 - i];
                 if (f.commit == 0) f.commit = tid;
@@ -1373,7 +1374,6 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
                 s.closed = true;
                 self.leftOut(c, tid);
             }
-            if (tid > info.commit) info.commit = tid;
             if (self.commit_len == size.commits) self.dropCommits();
             if (self.commit_len == size.commits) {
                 // Its names are never compared, and its facts are a gap.
@@ -1633,8 +1633,8 @@ pub fn MatcherSized(comptime planted: Planted, comptime size: Size) type {
             // forgot is kept for the open count alone: all that waits is decided first. It can be, with the
             // ring drained and the disk delivered.
             _ = try self.decide();
-            self.current = try self.counts.open(to.count, to.kernel, to.commit);
-            self.settled[self.current] = to.commit;
+            self.current = try self.counts.openAt(to);
+            self.settled[self.current] = to.held();
             if (!self.procs.restored(&self.counts, self.current)) {
                 self.forgotten[self.current].room = true;
                 try self.counts.lost(self.current, .lifecycle, to.kernel, 1);

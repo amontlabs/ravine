@@ -437,6 +437,45 @@ test "a restore opens a new count: a report of one side never matches a fact of 
     try testing.expectEqual(@as(types.Count, 1), w.m.count());
 }
 
+/// A checkpoint taken now, with transactions `applied + 1` to `commit` under way.
+fn checkpointNow(w: anytype, applied: types.Tid, commit_n: types.Tid) !types.Moment {
+    const moment: types.Moment = .{ .count = w.m.count(), .kernel = w.n, .kernel_at_line = w.n, .commit = commit_n, .applied = applied, .boundary = 0 };
+    try w.m.checkpoint(moment);
+    return moment;
+}
+
+/// The computer goes back to `moment`, everything of its paused guest delivered up to `disk_head`.
+fn restoreTo(w: anytype, moment: types.Moment, disk_head: types.Tid) !void {
+    _ = try w.m.restore(moment, w.n, disk_head);
+    w.n = moment.kernel;
+}
+
+test "after a restore, what a program does in a transaction under way at the checkpoint is its own" {
+    for ([_]bool{ false, true }) |taken| {
+        var w = try W.init();
+        defer w.deinit();
+        var tally: Tally = .{};
+        _ = try w.commit(20, &.{});
+        // Two transactions are under way, the kernel's most.
+        try restoreTo(&w, try checkpointNow(&w, 20, 22), 20);
+        const key: FileKey = .{ .dev = root_dev, .ino = 2900, .gen = 1 };
+        const name = try entry(500, "r");
+        try w.rep(100, .{ .name = .{ .op = .create, .file = key, .tid = 21, .entry = name } });
+        const created = w.m.nextReport() - 1;
+        try w.rep(100, write(notes, 22));
+        const written = w.m.nextReport() - 1;
+        const made = try w.commit(21, &.{.{ .op = .create, .file = key, .mode = 0o644, .entry = name }});
+        try w.expect(made, .{ .matched = run_a });
+        try testing.expectEqual(ReportOpinion.matched, w.m.ofReport(created).?);
+        if (taken) try w.take(&tally);
+        try w.expect(try w.commit(22, &.{inodeChange(notes, .{ .mtime = true }, 9000)}), .{ .matched = run_a });
+        if (taken) try w.take(&tally);
+        // Its data lands later, once.
+        try w.expect(try w.commit(24, &.{wfact(notes, 5000)}), .{ .matched = run_a });
+        if (!taken) try testing.expectEqual(ReportOpinion.matched, w.m.ofReport(written).?);
+    }
+}
+
 test "one count across a restore frames the innocent run (planted)" {
     var w = try World(.one_count_across_restore).init();
     defer w.deinit();

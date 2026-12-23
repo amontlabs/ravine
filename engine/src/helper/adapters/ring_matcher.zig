@@ -730,11 +730,13 @@ pub const Bridge = struct {
     /// were: a line says it when the connection ends.
     pub fn checkpoint(self: *Bridge, connections: u64) void {
         const begun: Tid = if (self.last_commit) |t| t +| 2 else std.math.maxInt(Tid);
+        const held = if (self.countInfo()) |info| info.commit else 0;
         self.m.checkpoint(.{
             .count = self.count,
             .kernel = self.next,
             .kernel_at_line = self.next,
             .commit = begun,
+            .applied = self.last_commit orelse held,
             .boundary = connections,
         }) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
@@ -861,8 +863,8 @@ pub const Bridge = struct {
         self.seqs = .{};
         self.last_commit = null;
         self.said_through = null;
-        self.flushed_through = to.commit;
-        self.read_through = to.commit;
+        self.flushed_through = to.held();
+        self.read_through = to.held();
         self.goal = null;
         self.told = @splat(0);
         self.last_ts = 0;

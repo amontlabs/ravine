@@ -890,6 +890,34 @@ test "a restore refused leaves the old guest's reserved slots pinned before the 
     try testing.expectEqual(gen, r.reader.generation);
 }
 
+test "after a restore, a transaction under way at the checkpoint is judged once it commits" {
+    // Taken after a commit, or before any was seen: which transactions were under way is not known then.
+    for ([_]bool{ true, false }) |seen| {
+        var r: Rig = undefined;
+        try r.init();
+        defer r.deinit();
+        const value = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+        try r.m.procs.launch(1, "A", value);
+        r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
+        r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+        if (seen) r.b.onDiskEvent(.{ .commit = 4 });
+        r.drain();
+        r.b.flushFacts();
+        r.b.checkpoint(0);
+        const moment = r.m.counts.moments[0];
+        _ = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4 * @as(types.Tid, @intFromBool(seen)));
+        // The restored guest goes on in the transaction it was in, and no other follows.
+        r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+        r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+        r.b.onDiskEvent(.{ .commit = 5 });
+        r.drain();
+        r.b.flushFacts();
+        _ = try r.m.decide();
+        const opinion = r.m.ofFact(0) orelse return error.NotJudged;
+        try testing.expect(opinion.eql(.{ .matched = 1 }));
+    }
+}
+
 test "a restore after any number of quiet commits is not refused for them" {
     var r: Rig = undefined;
     try r.init();

@@ -374,8 +374,17 @@ pub const Moment = struct {
     /// The last transaction the guest began before the moment. A fact of a later commit comes
     /// after the moment, though the disk source may deliver a fact of an earlier one after it.
     commit: Tid,
+    /// The last transaction the disk source had said applied by the moment. Those after it, up to
+    /// `commit`, were under way: they commit after the moment, also in a computer restored to it. Null
+    /// when none was.
+    applied: ?Tid = null,
     /// The boundary's last number at the moment: the boundary sees a packet as it passes.
     boundary: u64,
+
+    /// The last transaction the disk of the checkpoint holds.
+    pub fn held(self: *const Moment) Tid {
+        return self.applied orelse self.commit;
+    }
 };
 
 /// Why a fact is not attributed to a run.
