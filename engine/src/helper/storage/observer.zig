@@ -505,6 +505,8 @@ const Marks = struct {
 };
 /// Some of the entries of a directory's block, by their order in it.
 const EntrySet = std.StaticBitSet(block_size / 8);
+/// Names of directories, a bit each by its hash: two may share one.
+const NameSet = std.StaticBitSet(1 << 18);
 /// A place in the log: a position, and the transaction that starts there.
 const Place = struct {
     pos: u32,
@@ -736,6 +738,9 @@ pub const Observer = struct {
     txn_had: []EntrySet = &.{},
     /// Some inode of the transaction is of another file than before.
     any_replaced: bool = false,
+    /// The names the transaction leaves in the blocks of directories it gives, once asked.
+    taken: ?*NameSet = null,
+    taken_known: bool = false,
     /// The journal block read last in the write hook, and how many more a lookup of a transaction missed
     /// may read.
     log_block: Block = undefined,
@@ -838,6 +843,7 @@ pub const Observer = struct {
         self.rewritten = try gpa.alloc(?bool, limits.journal_blocks);
         self.txn_inodes = try gpa.alloc(Marks, limits.journal_blocks);
         self.txn_had = try gpa.alloc(EntrySet, limits.journal_blocks);
+        self.taken = try gpa.create(NameSet);
         self.old_exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.tree = try gpa.alloc(u64, tree_max);
@@ -889,6 +895,7 @@ pub const Observer = struct {
         gpa.free(self.rewritten);
         gpa.free(self.txn_inodes);
         gpa.free(self.txn_had);
+        if (self.taken) |t| gpa.destroy(t);
         gpa.free(self.old_exts);
         gpa.free(self.exts);
         gpa.free(self.tree);
@@ -2143,6 +2150,7 @@ pub const Observer = struct {
     /// they are kept up also once the call has said all it may.
     fn tell(self: *Observer, seq: u32, tags: []const jbd2.Tag, marks: []Marks) void {
         self.any_replaced = false;
+        self.taken_known = false;
         self.grown = .{};
         for (tags, marks) |tag, *m| {
             m.* = .{};
@@ -2168,7 +2176,8 @@ pub const Observer = struct {
             }
         }
         for (tags) |tag| self.listed(seq, tag.fs_block);
-        // Each name that goes before any that comes: a file saved over another has its name last.
+        // Each name that goes before any that comes: a file saved over another has its name last. A rename
+        // is said with those that come, as its old name is left for nobody.
         for ([_]Way{ .goes, .comes }) |way| {
             for (tags, 0..) |tag, i| {
                 if (!self.geo.within(tag.fs_block, 1) or self.firstInodeOf(tag.fs_block) != null) continue;
@@ -2618,13 +2627,17 @@ pub const Observer = struct {
             .goes => {
                 var it = went.iterator(.{});
                 while (it.next()) |i| {
-                    if (self.pairOf(olds, &went, i, news, &came) == null) self.nameGoes(seq, b, dir, olds[i]);
+                    if (self.pairOf(olds, &went, i, news, &came) == null or self.isTaken(dir, olds[i].name)) self.nameGoes(seq, b, dir, olds[i]);
                 }
                 if (unsure) self.gap(.{ .reason = .names_unknown, .block = b, .commit = seq, .ino = dir });
             },
             .comes => {
                 var it = came.iterator(.{});
-                while (it.next()) |i| self.nameComes(seq, b, dir, news[i], self.pairOf(news, &came, i, olds, &went));
+                while (it.next()) |i| {
+                    const from = self.pairOf(news, &came, i, olds, &went);
+                    const said = if (from) |o| self.isTaken(dir, o.name) else false;
+                    self.nameComes(seq, b, dir, news[i], if (said) null else from);
+                }
             },
         }
     }
@@ -2672,6 +2685,31 @@ pub const Observer = struct {
             n -= 1;
         }
         return null;
+    }
+
+    /// Whether another file may have name `name` of directory `dir` once the transaction is done, in this
+    /// block of it or in another: a rename that leaves the name is then said as one that goes and one that
+    /// comes, so that the name goes before the other file takes it. Two names of one hash are taken for one,
+    /// and what is said is true either way.
+    fn isTaken(self: *Observer, dir: u32, name: []const u8) bool {
+        const taken = self.taken orelse return true;
+        if (!self.taken_known) {
+            self.taken_known = true;
+            taken.* = .empty;
+            for (self.txn.tagSlice()) |tag| {
+                const of = self.directoryOf(tag.fs_block) orelse continue;
+                var data: Block = undefined;
+                var list: [block_size / 8]Name = undefined;
+                self.layered().get(tag.fs_block, &data) catch continue;
+                const n = entries(&data, &list) catch continue;
+                for (list[0..n]) |e| taken.set(bitOf(of, e.name));
+            }
+        }
+        return taken.isSet(bitOf(dir, name));
+    }
+
+    fn bitOf(dir: u32, name: []const u8) usize {
+        return @intCast(std.hash.Wyhash.hash(dir, name) % NameSet.bit_length);
     }
 
     /// Whether an entry that went from a block of a directory that grew, or came to one, only moved
@@ -4281,6 +4319,120 @@ test "a file saved over another is told after the one it replaced is gone" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try testing.expectEqualStrings("unlink /notes gen 1\nrename notes.tmp > /notes gen 1\n", try told(r, &obs, &out));
+}
+
+/// Adds an entry to directory block `dir` where ext4 does (`ext4_find_dest_de`): after the first one that
+/// has the room, as one whose neighbour went.
+fn giveEntry(img: []u8, dir: u64, ino: u32, name: []const u8) !void {
+    const b = img[@intCast(dir * block_size)..][0..block_size];
+    const need = std.mem.alignForward(usize, 8 + name.len, 4);
+    var at: usize = 0;
+    while (at < block_size) {
+        var rec: usize = ext4.le16(b, at + 4);
+        const used = if (ext4.le32(b, at) == 0) 0 else std.mem.alignForward(usize, @as(usize, 8) + b[at + 6], 4);
+        if (rec - used < need) {
+            at += rec;
+            continue;
+        }
+        if (used > 0) {
+            std.mem.writeInt(u16, b[at + 4 ..][0..2], @intCast(used), .little);
+            at += used;
+            rec -= used;
+        }
+        std.mem.writeInt(u32, b[at..][0..4], ino, .little);
+        std.mem.writeInt(u16, b[at + 4 ..][0..2], @intCast(rec), .little);
+        b[at + 6] = @intCast(name.len);
+        b[at + 7] = 1;
+        @memcpy(b[at + 8 ..][0..name.len], name);
+        return;
+    }
+    return error.DirectoryFull;
+}
+
+/// `rename(2)` in directory block `dir`, where nothing has the new name: ext4 adds that one, sets the time
+/// of the file's change, then takes the old one.
+fn moveEntry(r: *Rig, dir: u64, ino: u32, old: []const u8, new: []const u8) !void {
+    try giveEntry(r.logical, dir, ino, new);
+    image.inodeBytes(r.logical, ino)[12] ^= 1;
+    image.removeEntry(r.logical, dir, old);
+}
+
+test "a name taken again in the commit it was left in is said gone before it is said taken" {
+    const Did = union(enum) {
+        mv: struct { u32, []const u8, []const u8 },
+        new: struct { u32, []const u8 },
+        /// The root takes block 45, and what is made next lies there.
+        grow,
+    };
+    for ([_]struct { files: []const []const u8, did: []const Did, want: []const u8 }{
+        .{ .files = &.{ "a", "b" }, .did = &.{.{ .mv = .{ 11, "a", "c" } }}, .want = "rename a > /c gen 1\n" },
+        // `mv current old; mv next current`: the new `current` takes the room the old one left.
+        .{
+            .files = &.{ "a", "current", "next" },
+            .did = &.{ .{ .mv = .{ 12, "current", "old" } }, .{ .mv = .{ 13, "next", "current" } } },
+            .want = "unlink /current gen 1\nrename next > /current gen 1\nlink /old gen 1\n",
+        },
+        // `mv f f.bak`, then a new `f`.
+        .{
+            .files = &.{ "a", "f" },
+            .did = &.{ .{ .mv = .{ 12, "f", "f.bak" } }, .{ .new = .{ 20, "f" } } },
+            .want = "unlink /f gen 1\ncreate /f gen 20\nlink /f.bak gen 1\n",
+        },
+        // The same as the root grows: the new `f` lies in the block it takes.
+        .{
+            .files = &.{ "a", "f" },
+            .did = &.{ .{ .mv = .{ 12, "f", "f.bak" } }, .grow, .{ .new = .{ 20, "f" } } },
+            .want = "unlink /f gen 1\ncreate /f gen 20\nlink /f.bak gen 1\n",
+        },
+        // `sed -i.bak`: the new file is made under another name first.
+        .{
+            .files = &.{ "a", "f", "z" },
+            .did = &.{ .{ .new = .{ 20, "sedAb12Cd" } }, .{ .mv = .{ 12, "f", "f.bak" } }, .{ .mv = .{ 20, "sedAb12Cd", "f" } } },
+            .want = "unlink /f gen 1\ncreate /f gen 20\nlink /f.bak gen 1\n",
+        },
+        // A log rotated.
+        .{
+            .files = &.{ "log", "log.1" },
+            .did = &.{ .{ .mv = .{ 12, "log.1", "log.2" } }, .{ .mv = .{ 11, "log", "log.1" } }, .{ .new = .{ 20, "log" } } },
+            .want = "unlink /log gen 1\nunlink /log.1 gen 1\ncreate /log gen 20\nlink /log.1 gen 1\nlink /log.2 gen 1\n",
+        },
+        // Two files that trade their names.
+        .{
+            .files = &.{ "a", "b" },
+            .did = &.{ .{ .mv = .{ 11, "a", "t" } }, .{ .mv = .{ 12, "b", "a" } }, .{ .mv = .{ 11, "t", "b" } } },
+            .want = "unlink /a gen 1\nunlink /b gen 1\nlink /a gen 1\nlink /b gen 1\n",
+        },
+    }) |c| {
+        const r = try Rig.init(64, true);
+        defer r.deinit();
+        for (c.files, 11..) |name, ino| try image.makeFile(r.disk, @intCast(ino), 29 + ino, image.root_block, name, "one");
+        r.sync();
+        var obs = try r.observer(.{});
+        defer obs.deinit();
+        try r.readNames(&obs);
+        var at: u64 = image.root_block;
+        for (c.did) |did| switch (did) {
+            .mv => |m| try moveEntry(r, image.root_block, m[0], m[1], m[2]),
+            .new => |n| {
+                image.writeInode(r.logical, n[0], 0x81A4, 0, 1, 0, 0, n[0]);
+                image.setInodeUsed(r.logical, n[0], true);
+                try giveEntry(r.logical, at, n[0], n[1]);
+            },
+            .grow => {
+                at = 45;
+                r.logical[45 * block_size ..][0..block_size].* = names_test.block(&.{});
+                image.writeInodeExtents(r.logical, image.root_ino, 0x41ED, 2 * block_size, 2, &.{ .{ image.root_block, 1 }, .{ 45, 1 } }, 1);
+            },
+        };
+        var j: image.Journal = .{};
+        const given = [_]u64{ 45, image.inodeBlock(2), image.inodeBlock(20), image.root_block };
+        try j.commit(r.logical, r.disk, given[if (at == 45) 0 else 1..], &r.touched, testing.allocator);
+        r.feed(&obs, &.{});
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try testing.expectEqualStrings(c.want, try told(r, &obs, &out));
+        try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    }
 }
 
 test "a directory that outgrows its block tells only the file that was made" {
