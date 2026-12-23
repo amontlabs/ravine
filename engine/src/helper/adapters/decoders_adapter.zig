@@ -1363,3 +1363,12 @@ test "a message sent on a WebSocket that cannot be read is counted as sent and n
     try testing.expect(std.mem.find(u8, lines, "\"sent_not_read\":1") != null);
     try testing.expect(std.mem.find(u8, lines, "\"received_not_read\":0") != null);
 }
+
+test "opening a WebSocket for model calls is recorded as no call that could not be read" {
+    var s: ModelSocket = undefined;
+    try s.open();
+    defer s.h.destroy();
+    const lines = try s.end();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"request\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, lines, "\"not_read\""));
+}

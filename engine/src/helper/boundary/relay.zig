@@ -3317,7 +3317,8 @@ const Exchange = struct {
             } else |err| switch (err) {
                 error.Unreadable => {
                     call_read = false;
-                    self.note("\"model\",\"side\":\"request\",\"not_read\":true", .{});
+                    // A request with no content, as one that opens a WebSocket, had nothing to read.
+                    if (sent_body.content != 0) self.note("\"model\",\"side\":\"request\",\"not_read\":true", .{});
                 },
             }
         } else call_read = false;
