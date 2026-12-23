@@ -2376,8 +2376,10 @@ const Push = struct {
     /// How long the session of an install that is done is waited for.
     const end_ms = 2000;
 
-    /// The most steps that renew the wait for the end: `install_script` says fewer.
-    const steps_max = 40;
+    /// The most steps that renew the wait for the end. `install_script` says fewer: five for each of
+    /// the six starts of a service it can come to, when an install that was cut is settled twice and
+    /// this one then goes back, and some fifteen of its own.
+    const steps_max = 60;
 
     /// A step the script says it took renews the wait for the next.
     fn renew(self: *Push, line: []const u8) void {
