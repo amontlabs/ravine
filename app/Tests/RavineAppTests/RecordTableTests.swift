@@ -68,6 +68,24 @@ import Testing
         return Shown(h: h, computer: c, hosted: hosted, scroll: scroll)
     }
 
+    /// The selection of a run is the line that was its newest. Once another line joins the run, the
+    /// row selected is still the run's, and the list stays where it is scrolled to.
+    @Test func aRunSelectedDoesNotPullTheListBack() async throws {
+        for joined in ["/other", "/app.log"] {
+            let shown = try await open()
+            shown.table.selectRowIndexes([0], byExtendingSelection: false)
+            await shown.hosted.settle()
+            await shown.comes(1306, joined)
+            #expect(shown.table.selectedRow == (joined == "/app.log" ? 0 : 1))
+            shown.scroll(to: 4_000)
+            await shown.hosted.settle()
+            #expect(shown.place == 4_000)
+            await shown.comes(1307, "/another")
+            #expect(shown.place >= 4_000, "\(joined)")
+            await shown.close()
+        }
+    }
+
     /// The lines are the same after a connection dropped and came back: so are the place in the list
     /// and the runs unfolded.
     @Test func aConnectionThatDropsMovesNothing() async throws {
