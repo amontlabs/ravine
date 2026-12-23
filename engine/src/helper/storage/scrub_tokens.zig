@@ -345,11 +345,21 @@ test "a name of words that starts like a key holds none, and a key in a name is 
     const a36 = "0123456789abcdefghijABCDEFGHIJ012345";
     const a59 = a36 ++ "0123456789abcdefghijABC";
     const keys = [_][]const u8{
-        "token-ghp_" ++ a36 ++ ".txt",               "gho_" ++ a36,                                                  "ghu_" ++ a36,
-        "ghs_" ++ a36,                               "ghs_1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM0NTY3In0.sig", "ghr_" ++ a36 ++ a36,
-        "github_pat_11ABCDEFG0123456789abc_" ++ a59, "glpat-abcDEF0123456789-_xy",                                   "sk-ant-api03-" ++ a36 ++ "-_" ++ a59,
-        "sk-ant-oat01-" ++ a36 ++ "-_" ++ a59,       "sk-proj-0123456789abcdefghijT3BlbkFJ0123456789abcdefghij",     "sk-svcacct-" ++ a59 ++ "T3BlbkFJ" ++ a59,
-        "sk-admin-" ++ a59 ++ "T3BlbkFJ" ++ a59,     "xoxb-012345678901-0123456789012-abcdefghijABCDEFGHIJ0123",     "xoxp-0123456789-abcdefghijABCDEFGHIJ",
+        "token-ghp_" ++ a36 ++ ".txt",
+        "gho_" ++ a36,
+        "ghu_" ++ a36,
+        "ghs_" ++ a36,
+        "ghs_" ++ "1234567_eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM0NTY3In0.sig",
+        "ghr_" ++ a36 ++ a36,
+        "github_pat_" ++ "11ABCDEFG0123456789abc_" ++ a59,
+        "glpat-" ++ "abcDEF0123456789-_xy",
+        "sk-ant-api03-" ++ a36 ++ "-_" ++ a59,
+        "sk-ant-oat01-" ++ a36 ++ "-_" ++ a59,
+        "sk-proj-" ++ "0123456789abcdefghij" ++ "T3BlbkFJ" ++ "0123456789abcdefghij",
+        "sk-svcacct-" ++ a59 ++ "T3BlbkFJ" ++ a59,
+        "sk-admin-" ++ a59 ++ "T3BlbkFJ" ++ a59,
+        "xoxb-" ++ "012345678901-0123456789012-abcdefghijABCDEFGHIJ0123",
+        "xoxp-" ++ "0123456789-abcdefghijABCDEFGHIJ",
         "ya29.a0" ++ a59,
     };
     for (keys) |k| {
