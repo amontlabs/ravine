@@ -2537,3 +2537,26 @@ test "files imported: with ignored files asked for, no file of patterns refuses 
     defer below.deinit();
     try testing.expect(below.holds("SENT-BELOW"));
 }
+
+test "files imported: a repository whose objects are elsewhere is not one sent whole" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init" });
+    const clone = try tmp.path("clone");
+    try fixture.expectRun(&.{ "git", "clone", "-q", "--shared", repo, clone });
+    for ([_]struct { []const u8, u16 }{ .{ repo, 1 }, .{ clone, 0 }, .{ try tmp.path("clone/.git"), 0 } }) |case| {
+        var walked = try walkTo(case[0], &.{});
+        defer walked.deinit();
+        try testing.expectEqual(case[1], walked.summary.repositories);
+    }
+    // As `git-new-workdir` leaves one: the objects are behind a link.
+    _ = try tmp.mkdir("linked");
+    try makeGitDir(&tmp, "linked/.git");
+    _ = try fixture.run(testing.allocator, &.{ "rm", "-rf", try tmp.path("linked/.git/objects") }, "", null);
+    try fixture.symlink(try tmp.path("repo/.git/objects"), try tmp.path("linked/.git/objects"));
+    var walked = try walkTo(try tmp.path("linked"), &.{});
+    defer walked.deinit();
+    try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
+}

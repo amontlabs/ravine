@@ -1757,6 +1757,15 @@ fn isGitDir(fd: Fd) bool {
     return hasKind(fd, "commondir", .file, .followed) or hasObjects(fd);
 }
 
+/// Whether the Git directory open on `fd` keeps objects outside itself, where they are not sent
+/// with it: behind a link, where its `commondir` says, or in the folders that its `alternates`
+/// name, as a clone made with `--shared` has them.
+fn borrows(fd: Fd) bool {
+    if (hasKind(fd, "objects", .symlink, .not_followed) or hasKind(fd, "commondir", .file, .followed)) return true;
+    const m = statWith(fd, "objects/info/alternates", .followed) catch return false;
+    return m.size > 0;
+}
+
 /// `isGitDir` of the folder at `path`.
 fn isGitDirAt(path: []const u8) bool {
     var buf: sys.PathBuf = undefined;
@@ -2247,7 +2256,7 @@ const Walker = struct {
                 try w.count(0);
                 w.summary.dirs += 1;
                 try w.header(.{ .path = "item", .kind = .directory, .mode = root.meta.mode, .mtime = mtimeOf(root.meta) });
-                if (root.isDotGit()) w.summary.repositories +|= 1;
+                if (root.isDotGit() and !borrows(root.fd)) w.summary.repositories +|= 1;
                 try w.walkDir(root.fd, 0, root.place);
             },
             .file => try w.sendFile(root.fd, root.meta, null, "item", .{}),
@@ -2371,7 +2380,7 @@ const Walker = struct {
                 try w.fits(dir, name);
                 try w.count(0);
                 w.summary.dirs += 1;
-                if (!place.dot_git and sameName(name, ".git", fold)) w.summary.repositories +|= 1;
+                if (!place.dot_git and sameName(name, ".git", fold) and !borrows(sub)) w.summary.repositories +|= 1;
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
                 try w.walkDir(sub, depth + 1, place.child(name, fold));
             },
