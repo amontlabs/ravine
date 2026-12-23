@@ -509,7 +509,8 @@
   line-height: 1.4;
 }
 .ws-row-title b { font-weight: 500; color: var(--ink); }
-.ws-row-title code {
+.ws-row-title code,
+.ws-row-preview code {
   font: 0.88em var(--mono);
   padding: 0 3px;
   border-radius: 3px;

@@ -8,6 +8,7 @@ import { SiteChanged } from './chunks';
 import { readBuildData } from './data';
 import { PLAN_URL, PROPOSALS_URL, PROPOSE_URL } from './links';
 import { clientBuildData } from './plan';
+import { prerender } from './prerender';
 
 const REPOSITORY = resolve(process.cwd(), '..');
 const REAL_DATA = readBuildData(REPOSITORY);
@@ -325,6 +326,25 @@ describe('Workshop App', () => {
     strip().scrollLeft = 0;
     view.rerender(<App data={REAL_DATA} navTick={1} />);
     expect(strip().scrollLeft).toBe(600);
+  });
+
+  it('finds a feature by the words the page shows, and shows no backtick of the plan', async () => {
+    const user = userEvent.setup();
+    const named = REAL_DATA.entries.find((entry) => entry.kind === 'feature' && entry.name === 'The `ravine` command')!;
+    const data = { ...REAL_DATA, entries: [{ ...named, what: 'Run `ravine up` to start one.' }] };
+    render(<App data={data} />);
+    for (const query of ['the ravine command', 'run ravine up to', '`ravine` command']) {
+      await user.clear(screen.getByLabelText('Search features'));
+      await user.type(screen.getByLabelText('Search features'), query);
+      const row = document.getElementById(`entry-${named.id}`);
+      expect(row, query).not.toBeNull();
+      expect(row!.querySelector('b')).toHaveTextContent('The ravine command');
+      expect(row!.querySelector('.ws-row-preview')).toHaveTextContent('Run ravine up to start one.');
+    }
+    // The plain list a reader without JavaScript gets.
+    const { noscript } = prerender(data);
+    expect(noscript).toContain('ravine</code> command');
+    expect(noscript).not.toContain('`');
   });
 
   it('trims decisions, principles, properties and needs from the data the browser gets', () => {
