@@ -935,6 +935,35 @@ test "files imported: the excludes files a config names in every way Git reads a
     }
 }
 
+test "files imported: the excludes file that the config of the whole machine names is read" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    const home = try tmp.mkdir("home");
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    const rules = try tmp.writeFile("rules", "secret.txt\n");
+    const system = try tmp.writeFile("gitconfig", try std.fmt.allocPrint(a, "[core]\n\texcludesFile = {s}\n", .{rules}));
+    _ = try tmp.writeFile("home/mine", "other\n");
+    for ([_][]const u8{ "secret.txt", "keep.txt", "default.txt" }, [_][]const u8{ "ID-1.", "ID-2.", "ID-3." }) |name, id| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/{s}", .{name}), id);
+    for ([_][]const u8{ "home/.config", "home/.config/git" }) |dir| _ = try tmp.mkdir(dir);
+    const home_env = try std.fmt.allocPrint(a, "HOME={s}", .{home});
+    const system_env = try std.fmt.allocPrint(a, "GIT_CONFIG_SYSTEM={s}", .{system});
+    // The person's own config comes after it, and what it names takes its place.
+    for ([_][]const u8{ "", "[core]\n\texcludesFile = ~/mine\n" }, [_]bool{ true, false }) |own, ignored| {
+        _ = try tmp.writeFile("home/.gitconfig", own);
+        const said = try fixture.runEnv(a, "/usr/bin/git", &.{ "git", "-C", repo, "check-ignore", "-q", "secret.txt" }, "", &.{ "PATH=/usr/bin:/bin", home_env, system_env });
+        try testing.expectEqual(@as(u8, if (ignored) 0 else 1), said.code);
+        // Another Git of the machine may read another config, and then the default file.
+        _ = try tmp.writeFile("home/.config/git/ignore", if (ignored) "default.txt\n" else "");
+        var walked = try walkTo(repo, &.{ .home = home, .system_configs = &.{ try tmp.path("none"), system } });
+        defer walked.deinit();
+        try testing.expectEqual(!ignored, walked.holds("ID-1."));
+        try testing.expect(walked.holds("ID-2."));
+        try testing.expectEqual(!ignored, walked.holds("ID-3."));
+    }
+}
+
 test "files imported: a folder is a repository of its own where Git takes it for one, whatever its .git is made of" {
     if (c.geteuid() == 0) return;
     var tmp = try fixture.Tmp.make();

@@ -188,6 +188,9 @@ pub const Options = struct {
     /// `$XDG_CONFIG_HOME`, when it is set: where Git's global `config` and `ignore` are, in
     /// `git/`, in place of `~/.config/git/`.
     xdg_config_home: ?[]const u8 = null,
+    /// The configs of the whole machine that a Git installed on it may read: that of the system's
+    /// Git, on Linux and on a Mac, then those of Homebrew's and of one built there.
+    system_configs: []const []const u8 = &.{ "/etc/gitconfig", "/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig" },
     hooks: Hooks = .{},
     /// Where a walk that ends over one file says which, and why.
     why: ?*Why = null,
@@ -967,8 +970,9 @@ fn readExcludesFile(gpa: std.mem.Allocator, path: []const u8, opts: *const Optio
     return stopOver(opts, path, asked, too_complex);
 }
 
-/// What Git's configs say of a repository, or of a folder in none: the user's (`$XDG_CONFIG_HOME`
-/// or `~/.config`, `git/config`, then `~/.gitconfig`) and the repository's own.
+/// What Git's configs say of a repository, or of a folder in none: the machine's
+/// (`Options.system_configs`), the user's (`$XDG_CONFIG_HOME` or `~/.config`, `git/config`, then
+/// `~/.gitconfig`) and the repository's own.
 const Settings = struct {
     /// The excludes files in force. Git reads one; where Ravine cannot tell which, or where the
     /// repository's stands in place of the user's, each is read, and what any of them ignores
@@ -1032,6 +1036,11 @@ const Settings = struct {
         var buf: sys.PathBuf = undefined;
         var user: Config = .{ .gpa = gpa, .opts = opts, .where = &where, .to_default = true };
         defer user.deinit();
+        // Git reads its machine's config before the person's, whose settings take the place of its
+        // own. Which of these is that of the Git in use is not known.
+        user.doubted = true;
+        for (opts.system_configs) |path| try user.read(path, null);
+        user.doubted = false;
         if (xdg_git) |d| try user.read(sys.pathZ(&buf, "{s}/config", .{d}) catch return error.SourceUnreadable, null);
         if (opts.home) |home| try user.read(sys.pathZ(&buf, "{s}/.gitconfig", .{home}) catch return error.SourceUnreadable, null);
 
@@ -1267,8 +1276,8 @@ const Config = struct {
     /// The files being read, outermost first, by device and inode: one named again is a cycle.
     open: [include_depth_max + 1][2]u64 = undefined,
     depth: usize = 0,
-    /// Below an include whose condition Ravine cannot tell, or at a value that some Gits read
-    /// otherwise: what is read there may hold for Git.
+    /// In a config of the machine, below an include whose condition Ravine cannot tell, or at a value
+    /// that some Gits read otherwise: what is read there may hold for Git.
     doubted: bool = false,
     /// What `core.excludesFile` names. Git reads the last one set, and in the person's own configs
     /// each takes the place of those before it, but where `doubted`. A config that came with the
