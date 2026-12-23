@@ -504,10 +504,16 @@ const Channel = struct {
         self.registry().callOff(&self.entry);
         // Nothing tells where the next call starts when the rest of the body was not read.
         if (!passed.whole) return false;
-        // What the program sent past this call is the start of its next.
+        self.startNext();
+        return passed.keep and !request.fields.connection_close;
+    }
+
+    /// What the program sent past this call is the start of its next. One read brought it, with the
+    /// call's head or with the last of its body, so `cbuf` has room for it.
+    fn startNext(self: *Channel) void {
+        std.debug.assert(self.left.items.len <= self.cbuf.len);
         @memcpy(self.cbuf[0..self.left.items.len], self.left.items);
         self.clen = self.left.items.len;
-        return passed.keep and !request.fields.connection_close;
     }
 
     /// Records each edit made to the call's head. Returns whether they are all in the record.
@@ -938,14 +944,15 @@ const Channel = struct {
 
     /// Takes the last of the call's body, once its program ended its side: what came with the head
     /// and was not looked at yet, then what is left in the socket. Ends the call when that is not
-    /// the whole of it: it never can be.
+    /// the whole of it: it never can be. No read is made past the body's end: a socket may hold
+    /// more than the next call is read with (`startNext`).
     fn takeLast(self: *Channel, last: *std.ArrayList(u8)) OneError!void {
         const unfed = self.unfed;
         self.unfed = &.{};
         last.appendSlice(self.gpa(), try self.bodyOf(unfed)) catch return error.Closed;
         // Not `bbuf`, whose bytes are still on their way to the service.
         var buf: [16 * 1024]u8 = undefined;
-        while (true) switch (receive(&self.client, &buf)) {
+        while (!self.body.done()) switch (receive(&self.client, &buf)) {
             .bytes => |n| last.appendSlice(self.gpa(), try self.bodyOf(buf[0..n])) catch return error.Closed,
             .again, .end, .broken => break,
         };
@@ -2984,6 +2991,39 @@ test "a call whose body has not begun to come takes no room, so none is refused 
     try testing.expect(b.ch.reserve(0));
     try testing.expect(!b.ch.reserve(1));
     try testing.expectEqual(over, h.shared.service_bodies.load(.acquire));
+}
+
+test "what a program that left sent past its call stays in its socket, for the next call to be read from" {
+    const h = try relay.Harness.create("{\"computer\":\"c1\",\"mode\":\"open\",\"roots\":\"r\"}", null);
+    defer h.destroy();
+    var b = try BodyBench.open(h.shared);
+    defer b.close();
+    // As much as a Unix socket of Linux holds: one of a Mac holds 8 KiB unless it is told.
+    const size: c_int = 212_992;
+    for ([_]net.Fd{ b.program, b.ch.client.fd }) |fd| {
+        for ([_]c_int{ c.SO.SNDBUF, c.SO.RCVBUF }) |which| {
+            if (c.setsockopt(fd, c.SOL.SOCKET, @intCast(which), &size, @sizeOf(c_int)) != 0) return error.NoBuffer;
+        }
+    }
+    b.ch.cbuf = try testing.allocator.alloc(u8, http1.head_max + read_max);
+    const head = "POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n";
+    var request: http1.Request = undefined;
+    try request.parseAnyHost(head);
+    try testing.expect(!try b.ch.readBody(&request, 0, 0));
+    // The last of the body and far more than the start of a next call, then it leaves.
+    const sent = try testing.allocator.alloc(u8, 10 + 140_000);
+    defer testing.allocator.free(sent);
+    @memset(sent, 'x');
+    try (relay.Peer{ .fd = b.program }).write(sent);
+    b.endProgram();
+    var last: std.ArrayList(u8) = .empty;
+    defer last.deinit(testing.allocator);
+    try b.ch.takeLast(&last);
+    try testing.expectEqual(@as(usize, 10), last.items.len);
+    // What came past it is copied to where the next call's head is read.
+    try testing.expect(b.ch.left.items.len <= b.ch.cbuf.len);
+    b.ch.startNext();
+    try testing.expectEqual(b.ch.left.items.len, b.ch.clen);
 }
 
 test "a call whose body came with its head reaches a service slow to take it, though its program left meanwhile" {
