@@ -367,6 +367,34 @@ import Testing
         #expect(WorkbenchRecordFormatter.controlText(opDone) == "Operation #2 finished")
     }
 
+    /// The disk tap's mark of a checkpoint's moment is a word of Ravine's to itself: the record
+    /// shown leaves it out, and the raw log the app holds keeps it.
+    @MainActor
+    @Test func marksOfMomentsAreNotShown() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer()
+        func line(_ seq: UInt64, kind: String, _ fields: [String: Any], outside: String = "disk_tap") -> RecordLine {
+            Wire.recordLine(
+                seq: seq, history: Wire.historyHex(1), eventSeq: seq, computer: c, timeNs: Int64(seq) * 1_000_000_000,
+                kind: kind, fields: fields, outside: outside)
+        }
+        let mark: [String: Any] = ["control": "checkpoint_moment", "since": 3]
+        h.engine.locked {
+            h.engine.extraRecordLines[c] = [
+                line(10_000, kind: "file_change", ["op": "create", "path": "/a", "since": 2]),
+                line(10_001, kind: "control", mark),
+                // The same words from another source are that source's own.
+                line(10_002, kind: "control", mark, outside: "test"),
+            ]
+        }
+        await h.store.loadRecords(computer: c)
+        #expect(h.store.recordsByComputer[c]?.value?.lines.map(\.seq).filter { $0 >= 10_000 } == [10_000, 10_001, 10_002])
+        let span = WorkspaceScoping.span(store: h.store, computer: c, scope: .live)
+        #expect(span.receiptLines.map(\.seq).filter { $0 >= 10_000 } == [10_000, 10_002])
+        #expect(span.lines.map(\.seq).filter { $0 >= 10_000 } == [10_000, 10_002])
+    }
+
     /// The counts of the lenses not on screen follow the record: a read that finds no new line
     /// keeps them, a line that lands is counted, and a receipt counts its own lines only.
     @MainActor

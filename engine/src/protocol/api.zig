@@ -5,6 +5,8 @@
 //! Everything here is encoded by one codec (`encode`, `decodeInto`): little-endian integers,
 //! enums by their tag, optionals by a presence byte, bounded text and lists by a length and then
 //! only the used items. A reader refuses unknown tags, lengths over their bound and trailing bytes.
+//! What is added to an answer without a new version is therefore asked for by a call an older engine
+//! answers with nothing, as `diff_gaps` is.
 
 const std = @import("std");
 const ids = @import("../core/ids.zig");
@@ -933,7 +935,26 @@ pub const Detach = struct { secret: SecretId, computer: ComputerId };
 pub const CheckpointCreate = struct { computer: ComputerId, label: ?Label };
 pub const Restore = struct { computer: ComputerId, checkpoint: CheckpointId };
 pub const Fork = struct { computer: ComputerId, checkpoint: CheckpointId, name: ComputerName };
-pub const Diff = struct { computer: ComputerId, from: CheckpointId, to: CheckpointId, after: ?u32 };
+pub const Diff = struct {
+    computer: ComputerId,
+    from: CheckpointId,
+    to: CheckpointId,
+    /// The rows to pass over, from the previous page; or `diff_gaps`.
+    after: ?u32,
+};
+/// As `Diff.after`: not a page of rows but what the record is missing of the span. It is the one
+/// read answered by another action's reply: that of `receipts.get`, its facts all of the kind `gap`
+/// and `omitted_facts` how many more there are, its summary naming the two checkpoints and no time
+/// or title.
+///
+/// A diff's reply has no room for it: a reader refuses a byte it does not know, so a field added to
+/// `DiffList` would end every older client. A page no diff has is taken by an engine from before
+/// this for one past the last row, answered with a `DiffList` of none, which says that the engine
+/// cannot tell; an older client never asks for it.
+///
+/// Asked before the rows: with none missing then, every line of the span has come, and rows read
+/// later are whole.
+pub const diff_gaps: u32 = std.math.maxInt(u32);
 pub const CheckpointsQuery = struct { computer: ComputerId, after: ?CheckpointId };
 pub const SecretsQuery = struct { after: ?SecretId };
 pub const LinksQuery = struct { after: ?LinkId };
@@ -1785,7 +1806,8 @@ pub const Receipt = struct {
 pub const Chunk = struct { index: u16, count: u16, bytes: ChunkBytes };
 pub const ExportResult = union(enum(u8)) { text: Chunk = 1, written: Path = 2 };
 
-/// The answer to each read, named by its group and action.
+/// The answer to each read, named by its group and action; but for `diff_gaps`, asked as
+/// `checkpoints.diff` and answered as `receipts.get`.
 pub const ReadReply = union(enum(u8)) {
     engine_status: EngineStatus = 1,
     computers_list: ComputerList = 2,

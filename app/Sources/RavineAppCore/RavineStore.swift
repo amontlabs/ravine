@@ -536,6 +536,7 @@ public final class RavineStore {
         case .failed(let code, _): "\(code)"
         case .decodingFailed: "decodingFailed"
         case .unsupportedVersion: "unsupportedVersion"
+        case .stillStarting: "stillStarting"
         }
     }
 
@@ -591,6 +592,12 @@ public final class RavineStore {
     // -----------------------------------------------------------------------------------------
     // States from the engine
     // -----------------------------------------------------------------------------------------
+
+    /// Why nothing can be asked of the engine now.
+    private var notConnected: RavineError {
+        if case .disconnected(.stillStarting?) = phase { return .stillStarting }
+        return .failed(.engineUnreachable, message: "")
+    }
 
     private func markDisconnected(_ error: RavineError?) {
         epoch += 1
@@ -1007,7 +1014,7 @@ public final class RavineStore {
     /// What the open preview `port` asks for before it serves anyone, asked of the engine now. The
     /// answer goes to the caller alone: the store keeps none of it and traces none of it.
     public func previewKey(port: UInt64) async -> Result<PreviewKey, RavineError> {
-        guard case .live(let c) = phase, projection != nil else { return .failure(.failed(.engineUnreachable, message: "")) }
+        guard case .live(let c) = phase, projection != nil else { return .failure(notConnected) }
         let client = c.client
         // Before the reads that wait: a person asked for the window that needs it.
         let answer = await tracked {
@@ -1419,7 +1426,7 @@ public final class RavineStore {
     @discardableResult
     public func importExtension(manifest: Data) async -> ExtensionImportState {
         guard case .live(let c) = phase, projection != nil else {
-            extensionImport = .failed(.failed(.engineUnreachable, message: ""))
+            extensionImport = .failed(notConnected)
             toasts.push(.warning, UserText.notConnectedForAction)
             return extensionImport
         }
@@ -1438,7 +1445,7 @@ public final class RavineStore {
         switch await ManifestFile.read(url) {
         case .success(let data):
             guard case .live(let c) = phase, projection != nil else {
-                extensionImport = .failed(.failed(.engineUnreachable, message: ""))
+                extensionImport = .failed(notConnected)
                 toasts.push(.warning, UserText.notConnectedForAction)
                 return extensionImport
             }

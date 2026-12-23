@@ -956,6 +956,18 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(json.form_version);
+    if (comptime P.Row == api.DiffRow) switch (client_mod.diffGaps(reads, &first) catch |err| return fromError(err)) {
+        // Before the rows (`api.diff_gaps`), and left out when the engine cannot say.
+        .ok => |found| if (found) |gaps| {
+            try jw.objectField("gaps");
+            try jw.beginArray();
+            for (gaps.facts.constSlice()) |*f| try json.write(jw, api.Fact, f);
+            try jw.endArray();
+            try jw.objectField("omitted_gaps");
+            try jw.write(gaps.omitted_facts);
+        },
+        .refused => |code| return refused(code),
+    };
     try jw.objectField("rows");
     try jw.beginArray();
     var pages = P.init(reads, first);

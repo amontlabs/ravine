@@ -1625,7 +1625,14 @@ private struct WaitingForEngineView: View {
             switch store.connectionState {
             case .disconnected(let error):
                 VStack(spacing: 6) {
-                    if Self.engineNotRunning(error) {
+                    if error == .stillStarting {
+                        Text("Ravine's engine is starting.")
+                            .font(.ravine(.title, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                        Text("The first start after an update can take longer. The app connects once it answers.")
+                            .font(.ravine(.body))
+                            .foregroundStyle(palette.ink2)
+                    } else if Self.engineNotRunning(error) {
                         Text("Ravine is waiting for the engine.")
                             .font(.ravine(.title, weight: .semibold))
                             .foregroundStyle(palette.ink)

@@ -493,7 +493,9 @@ pub const Runner = struct {
     /// The link to the engine's recorder, which waits for the engine when it is not there, and
     /// the file of the matcher's opinions.
     fn startRecord(r: *Runner) !void {
-        const l = try record_mod.Link.create(r.gpa, r.opts.data, r.opts.computer, r.opts.record);
+        var opts = r.opts.record;
+        opts.disk_moments = true;
+        const l = try record_mod.Link.create(r.gpa, r.opts.data, r.opts.computer, opts);
         r.link = l;
         try l.start();
         r.net.lines = l.boundaryHook();
@@ -510,6 +512,7 @@ pub const Runner = struct {
         const started = try storage.startup(r.gpa, s, .{}, .{ .kept = chain.deltaIds() });
         r.store = started.store;
         const st = if (r.store) |*x| x else return error.NoStorage;
+        if (r.link) |l| l.diskAt(st.newest);
         var buf: sys.PathBuf = undefined;
         const disk_path = try r.pathIn(&buf, storage.chain.disk_name);
         const info = try sys.stat(disk_path);
@@ -530,7 +533,8 @@ pub const Runner = struct {
         }
         r.bridge_ready = true;
         // The observer reads ext4's journal. A disk it cannot start on, or no memory to, leaves the file
-        // facts out: one gap says it for the whole run.
+        // facts out: the matcher hears it once for the whole run, and the record says it of each
+        // checkpoint.
         const obs = try r.gpa.create(observer.Observer);
         // The key of the names' tables is drawn here: a guest that knew it could make them slow.
         var key: [8]u8 = undefined;
@@ -543,6 +547,7 @@ pub const Runner = struct {
             r.gpa.destroy(obs);
             r.sayLine("the changes of the disk are not read in this run: {t}", .{err});
             onDiskEvent(r, .{ .gap = .{ .reason = .journal } });
+            if (r.link) |l| l.diskUnread();
         }
         r.hook = .{ .store = st, .observer = r.obs, .after = .{ .ctx = r, .call = afterDiskCall } };
         r.hook_ready = true;
@@ -564,9 +569,13 @@ pub const Runner = struct {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         r.bridge_mutex.lock();
         defer r.letBridgeGo();
-        // The link numbers the disk tap's lines, the pause's own gap among them: the matcher's fact
-        // names the line the link gave it.
-        if (r.link) |l| r.bridge.next_line = l.diskEvent(ev, r.obs);
+        if (r.link) |l| {
+            // The hook holds the store's lock while it tells the observer of a change.
+            if (r.store) |*st| l.diskAt(st.newest);
+            // The link numbers the disk tap's lines, the pause's own gap among them: the matcher's
+            // fact names the line the link gave it.
+            r.bridge.next_line = l.diskEvent(ev, r.obs);
+        }
         r.bridge.onDiskEvent(ev);
         const in_call = if (r.obs) |o| o.in_call else false;
         switch (ev) {
@@ -1747,6 +1756,8 @@ pub const Runner = struct {
         };
         const made = r.hook.takeMomentIf(id, Waiting{ .r = r, .asker = asker }, Waiting.wanted) catch return failed;
         if (!made) return refused;
+        // Only of a moment made: a mark says that the lines from before its checkpoint have come.
+        if (r.link) |l| l.diskAt(id);
         var out: [storage.delta.moments_max]u64 = undefined;
         const taken = r.hook.flushDisk(&out) catch return failed;
         if (std.mem.indexOfScalar(u64, taken, id) == null) return failed;

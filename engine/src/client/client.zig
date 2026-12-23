@@ -1542,6 +1542,24 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
     };
 }
 
+/// What the record is missing of the diff `d` asks for (`api.diff_gaps`), borrowed as a page of
+/// `Pages` is: facts of the kind `gap`, and how many more there are. Null from an engine from
+/// before it was asked, which cannot say. Read before the diff's rows.
+pub fn diffGaps(reads: *ReadClient, d: *const api.Diff) Error!Result(?*const api.Receipt) {
+    var asked = d.*;
+    asked.after = api.diff_gaps;
+    const r = try reads.readActionReplyBorrowed(.checkpoints, .diff, &asked);
+    switch (replyAs(.receipts_get, r)) {
+        .answer => |gaps| return .{ .ok = gaps },
+        .refused => |code| return .{ .refused = code },
+        .other => {},
+    }
+    return switch (replyAs(.checkpoints_diff, r)) {
+        .answer => .{ .ok = null },
+        .refused, .other => error.ProtocolViolation,
+    };
+}
+
 const LinePageKind = enum { record_query, record_opinions };
 
 /// Line-paged reads (`record.query` and `record.opinions`), page after page, advancing the cursor

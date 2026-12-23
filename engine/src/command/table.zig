@@ -624,7 +624,7 @@ pub const specs = [_]Spec{
     .{
         .action = .checkpoints_diff,
         .kind = "read",
-        .about = "Lists the files that differ between two checkpoints of a computer.",
+        .about = "Lists the files that differ between two checkpoints of a computer, and the gaps, what its record is missing of them.",
         .params = &.{ computer, arg("from", .{ .id = .checkpoint }, "The checkpoint the comparison starts from."), arg("to", .{ .id = .checkpoint }, "The checkpoint the comparison ends at.") },
         .shape = .rows,
         .refusals = &.{ .unknown_computer, .unknown_checkpoint },
@@ -916,7 +916,7 @@ pub fn Line(comptime action: Action) type {
         .network_list_asks => api.AskList,
         .secrets_list => api.SecretSummary,
         .checkpoints_list => api.CheckpointRow,
-        .checkpoints_diff => api.DiffRow,
+        .checkpoints_diff => DiffLine,
         .links_list_pending => api.LinkRow,
         .ports_list => PortsLine,
         .record_query => RecordLine,
@@ -980,6 +980,14 @@ comptime {
         if (!std.mem.eql(u8, a, b)) @compileError("a line of computers list holds the engine's fields in their order: " ++ a);
     }
 }
+
+/// A line of `checkpoints diff`: a file that differs, as the engine's row, or something the record
+/// is missing of the files that do, as a receipt's gap. Each is written as itself, with no word of
+/// which it is: only a gap's `kind` is `gap`.
+pub const DiffLine = union(enum) {
+    row: api.DiffRow,
+    gap: api.Fact,
+};
 
 /// What `ports open` opens: a forward to a port of the computer, or its preview.
 pub const OpenKind = enum { forward, preview };

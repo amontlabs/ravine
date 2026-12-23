@@ -443,6 +443,10 @@ RavineStatus ravine_checkpoints_create(RavineClient client, uint64_t computer, R
 RavineStatus ravine_checkpoints_list(RavineClient client, uint64_t computer, RavineBuf *out_json);
 RavineStatus ravine_checkpoints_restore(RavineClient client, uint64_t computer, uint64_t checkpoint, RavineAccepted *out);
 RavineStatus ravine_checkpoints_fork(RavineClient client, uint64_t computer, uint64_t checkpoint, RavineStr name, RavineAccepted *out);
+/* {"v":9,"gaps":[{"kind":"gap","text":"..."}],"omitted_gaps":0,"rows":[...]}: the files that
+ * differ, and what the record is missing of them, each as a receipt's gap says it; a file may be
+ * missing from rows when gaps is not empty. An engine from before it could say leaves out gaps and
+ * omitted_gaps. */
 RavineStatus ravine_checkpoints_diff(RavineClient client, uint64_t computer, uint64_t from, uint64_t to, RavineBuf *out_json);
 
 /* links */

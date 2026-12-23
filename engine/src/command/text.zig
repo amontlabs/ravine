@@ -797,6 +797,15 @@ pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.Receip
     }
 }
 
+/// Writes what the record is missing of the files a diff lists, under them, as a receipt's gaps:
+/// a file that differs may be in none of its rows.
+pub fn writeDiffGaps(w: *Writer, r: *const api.Receipt, width: usize) Error!void {
+    if (r.facts.len == 0) return;
+    try w.writeAll("\nGaps, what the record is missing: files that differ may not be listed.\n");
+    try writeFactSection(w, r, true, width);
+    if (r.omitted_facts > 0) try w.print("  and {d} more\n", .{r.omitted_facts});
+}
+
 // ---------------------------------------------------------------------------------------------
 // Following
 // ---------------------------------------------------------------------------------------------

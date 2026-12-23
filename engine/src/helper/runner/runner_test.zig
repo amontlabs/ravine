@@ -11,6 +11,7 @@ const storage = @import("storage");
 const matcher = @import("matcher");
 const signin = @import("signin");
 const managed = @import("managed.zig");
+const managed_record = @import("managed_record.zig");
 const prep = @import("prep.zig");
 const serve = @import("serve.zig");
 const signin_mod = @import("managed_signin.zig");
@@ -1011,6 +1012,31 @@ fn casePauseAndResume(slot: usize) !void {
     try run.stop();
 }
 
+fn caseUnreadDiskIsSaid(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    {
+        // The filesystem's superblock, overwritten: no journal to read changes from.
+        var db: sys.PathBuf = undefined;
+        const fd = try sys.open(try sys.pathZ(&db, "{s}/disk.raw", .{w.dir()}), .write_existing);
+        defer sys.close(fd);
+        try sys.pwriteAll(fd, &@as([4096]u8, @splat(0)), 0);
+    }
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    try testing.expect(run.r.obs == null);
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    link.mutex.lock();
+    defer link.mutex.unlock();
+    const kept = link.streams[1].bytes[0..@intCast(link.streams[1].byte_hi)];
+    // In the span of the checkpoint, and in the one after it.
+    for ([_][]const u8{ "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":0}", "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":1}" }) |want| {
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, kept, want));
+    }
+}
+
 fn caseCheckpointAndFork(slot: usize) !void {
     const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
@@ -1033,6 +1059,20 @@ fn caseCheckpointAndFork(slot: usize) !void {
     try testing.expectEqualSlices(u8, &after, &now);
     // A checkpoint's id must be newer than the last.
     try expectErr(.failed, try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    // The disk tap's lines, which no recorder took yet: where the disk was at the start, then the
+    // moment, once. A change after it names it.
+    {
+        const link = run.r.link orelse return error.TestUnexpectedResult;
+        _ = link.diskEvent(.{ .gap = .{ .reason = .journal } }, null);
+        link.mutex.lock();
+        defer link.mutex.unlock();
+        const kept = link.streams[1].bytes[0..@intCast(link.streams[1].byte_hi)];
+        const start = std.mem.indexOf(u8, kept, "{\"control\":\"checkpoint_moment\",\"since\":0}") orelse return error.TestUnexpectedResult;
+        const moment = std.mem.indexOf(u8, kept, "{\"control\":\"checkpoint_moment\",\"since\":1}") orelse return error.TestUnexpectedResult;
+        try testing.expect(start < moment);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, kept, "checkpoint_moment"));
+        try testing.expect(std.mem.endsWith(u8, kept, "\"reason\":\"journal\",\"block\":0,\"commit\":0,\"ino\":0,\"since\":1}"));
+    }
 
     var dest_buf: sys.PathBuf = undefined;
     const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e01", .{w.data()});
@@ -2622,7 +2662,7 @@ fn caseOpinionsNameTheirLines(slot: usize) !void {
     run.r.region = rings.buf;
     const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
-    // The disk tap's line 1 and the boundary's line 1.
+    // The disk tap's line 2, after the mark of where the disk is, and the boundary's line 1.
     hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
     obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 1, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = 41, .gen = 1 } }, .checksum_unchecked = false } });
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
@@ -2642,7 +2682,7 @@ fn caseOpinionsNameTheirLines(slot: usize) !void {
     }
     try testing.expectEqual(@as(usize, 1), matched);
     try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"boundary\"") != null);
-    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":1,\"fact_source\":\"disk_tap\"") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "\"fact_line\":2,\"fact_source\":\"disk_tap\"") != null);
     try run.stop();
 }
 
@@ -2723,7 +2763,7 @@ fn caseLastWriteInPlace(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 0, .fact = .{ .op = .write, .file = .{ .dev = managed.root_devs[0], .ino = 50, .gen = 1 } }, .checksum_unchecked = false } });
     try run.stop();
     var text: [4096]u8 = undefined;
-    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":1,") != null);
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":2,") != null);
 }
 
 /// A transaction under way as a checkpoint is taken holds acts made before it: a report lost
@@ -2757,9 +2797,10 @@ fn caseLossBeforeCheckpoint(slot: usize) !void {
     obs.sink.emit(obs.sink.ctx, .{ .commit = 4 });
     var text: [4096]u8 = undefined;
     const said = try opinionsText(&w, &text);
+    // The marks of where the disk is, at the start and at the checkpoint, took the first two lines.
     for ([_][]const u8{ "gap", "gap", "no_report" }, 0..) |why, i| {
         var buf: [160]u8 = undefined;
-        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"disk_tap\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 1, why });
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"disk_tap\",\"opinion\":{{\"unattributed\":\"{s}\"}}", .{ i, i + 3, why });
         try testing.expect(std.mem.indexOf(u8, said, want) != null);
     }
     try run.stop();
@@ -3169,6 +3210,50 @@ fn caseFaultWhilePausedIsTold(slot: usize) !void {
     try run.stop();
 }
 
+/// The number of the disk tap's line kept that holds `needle`, counted from its first line.
+fn tapLine(link: *managed_record.Link, needle: []const u8) !u64 {
+    link.mutex.lock();
+    defer link.mutex.unlock();
+    const s = &link.streams[1];
+    for (0..s.len) |i| {
+        const e = s.entries[(s.head + i) % s.entries.len];
+        if (std.mem.indexOf(u8, s.bytes[@intCast(e.off % s.bytes.len)..][0..e.len], needle) != null) return e.n;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn caseFactLineAmongMarks(slot: usize) !void {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.startIn(slot, &w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    // The mark of the start before the first fact, that of a checkpoint between two, and a gap of
+    // the helper's own before the last.
+    obs.sink.emit(obs.sink.ctx, changed(24, 1));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+    obs.sink.emit(obs.sink.ctx, changed(25, 2));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 2 });
+    link.storageFault();
+    obs.sink.emit(obs.sink.ctx, changed(26, 3));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 3 });
+    try testing.expectEqual(@as(u64, 3), m.nextFact());
+    // The matcher let go of each once its opinion was written, which names its line.
+    var text: [4096]u8 = undefined;
+    const said = try opinionsText(&w, &text);
+    for ([_][]const u8{ "\"ino\":24", "\"ino\":25", "\"ino\":26" }, [_]u64{ 2, 4, 6 }, 0..) |needle, line, i| {
+        try testing.expectEqual(line, try tapLine(link, needle));
+        var buf: [80]u8 = undefined;
+        const want = try std.fmt.bufPrint(&buf, "\"fact_index\":{d},\"fact_line\":{d},\"fact_source\":\"disk_tap\"", .{ i, line });
+        try testing.expect(std.mem.indexOf(u8, said, want) != null);
+    }
+    try run.stop();
+}
+
 fn caseFaultPauseEndsHolds(slot: usize) !void {
     const hold = @import("boundary").hold;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
@@ -3323,27 +3408,28 @@ fn caseFactLineAfterFaultGap(slot: usize) !void {
     var run: Running = undefined;
     try run.startIn(slot, &w, 1);
     defer run.end();
-    // The pause's own gap is the disk tap's first line, which the observer never gave.
+    // The disk tap's first line is the mark of where the disk is, and its second the pause's own
+    // gap: the observer gave neither.
     run.r.hook.fault(false);
     run.r.pauseOnFault();
     const link = run.r.link orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 2), link.snapshot(.disk_tap).next_n);
+    try testing.expectEqual(@as(u64, 3), link.snapshot(.disk_tap).next_n);
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, changed(24, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
     const m = run.r.matcher orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 1), m.nextFact());
     var text: [4096]u8 = undefined;
-    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":2,") != null);
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_line\":3,") != null);
     try run.stop();
 }
 
-/// A run that reads none of its disk says so once, in the disk tap's first line.
+/// A run that reads none of its disk says so once before any checkpoint, after the mark of the start.
 fn expectDiskUnread(run: *Running) !void {
     try testing.expect(run.r.obs == null);
     const link = run.r.link orelse return error.TestUnexpectedResult;
     const tap = link.snapshot(.disk_tap);
-    try testing.expectEqual(@as(u64, 2), tap.next_n);
+    try testing.expectEqual(@as(u64, 3), tap.next_n);
     try testing.expect(std.mem.indexOf(u8, tap.bytes[0..@intCast(tap.byte_hi)], "\"reason\":\"journal\"") != null);
     try testing.expectEqual(@as(u64, 1), run.r.bridge.stats.disk_gaps);
     // The matcher takes no report of a file for one that the disk bore out or not.
@@ -3382,6 +3468,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseCallbackPortAndContract,
         caseCaSockHalfClose,
         caseCheckpointAndFork,
+        caseUnreadDiskIsSaid,
         caseLinkDelayedSender,
         caseCaDelayedReader,
         caseB10ForkUsesForkId,
@@ -3416,6 +3503,7 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseCheckpointPastMatcherMoments,
         caseConsoleLastLine,
         caseBoundaryLogLastCount,
+        caseFactLineAmongMarks,
         caseNewSecretValueRefused,
         casePauseAndResume,
         caseDiskCommitOpinionsRunning,
