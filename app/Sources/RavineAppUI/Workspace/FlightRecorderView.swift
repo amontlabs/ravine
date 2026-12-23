@@ -1848,12 +1848,18 @@ private struct RecordInspector: View {
     private struct OpinionsShown: Equatable {
         let computer: UInt64
         let version: UInt64
+        let line: RecordLineID?
+        let epoch: UInt64
+    }
+
+    private var lineShown: RecordLine? {
+        if case .line(let item, _, _, _)? = entry { item.line } else { nil }
     }
 
     private var opinionsShown: OpinionsShown {
-        var computer = computerId
-        if case .line(let item, _, _, _)? = entry, case .computer(let id) = item.line.computer { computer = id }
-        return OpinionsShown(computer: computer, version: store.recordVersion(of: computer))
+        let line = lineShown
+        let computer: UInt64 = if case .computer(let id)? = line?.computer { id } else { computerId }
+        return OpinionsShown(computer: computer, version: store.recordVersion(of: computer), line: line?.lineID, epoch: store.epoch)
     }
 
     var body: some View {
@@ -1878,7 +1884,7 @@ private struct RecordInspector: View {
             copiedHash = false
         }
         .task(id: opinionsShown) {
-            _ = await store.loadOpinions(computer: opinionsShown.computer)
+            await store.readOpinions(computer: opinionsShown.computer, about: lineShown)
         }
         .resetCopyFlash($copiedJSON)
         .resetCopyFlash($copiedHash)

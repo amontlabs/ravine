@@ -36,6 +36,19 @@ public struct OpinionLog: Equatable, Sendable {
         a.lines == b.lines && a.version == b.version
     }
 
+    /// Whether the matcher gives lines like `line` an opinion: changes on the disk, connections, and
+    /// what the kernel in the computer reports.
+    static func mayBeAbout(_ line: RecordLine) -> Bool {
+        guard line.fields["count"] != nil else { return false }
+        return switch (line.source, line.is) {
+        case (.outside("disk_tap"), .fact): line.kind == .fileChange
+        // One refused, and the end of one, are held against no report.
+        case (.outside("boundary"), .fact): line.kind == .hostReached && !["refused", "closed"].contains(line.fields["way"]?.stringValue)
+        case (.inside("kernel_ring"), .report): true
+        default: false
+        }
+    }
+
     /// The matcher's verdict on `line`, a line of the computer whose opinions these are.
     public func about(_ line: RecordLine) -> MatcherOpinion.Verdict? {
         let source: String

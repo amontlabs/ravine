@@ -2431,6 +2431,34 @@ final class Harness {
         await h.stop()
     }
 
+    /// The matcher decides on a line some time after the record holds it, and the record may not grow
+    /// again: the opinions are read again while the line looked at has none.
+    @Test func anOpinionThatComesAfterItsLineIsShown() async throws {
+        let h = Harness()
+        h.store.readAgain = .init(first: .milliseconds(1), most: .milliseconds(4))
+        try await h.start()
+        let c = try await h.setUpComputer()
+        func reads() -> Int { h.engine.locked { h.engine.opinionAsks.count } }
+        func line(_ kind: String, _ source: String, _ fields: [String: Any] = [:]) -> RecordLine {
+            Wire.recordLine(
+                seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: c, timeNs: 5, kind: kind,
+                fields: fields.merging(["count": ["id": 3, "n": 2]]) { $1 }, outside: source)
+        }
+        h.engine.locked { h.engine.opinionsByComputer[c] = [Self.opinionLine(1)] }
+        let shown = Task { await h.store.readOpinions(computer: c, about: line("file_change", "disk_tap")) }
+        try await h.eventually("read again") { reads() >= 4 }
+        h.engine.locked { h.engine.opinionsByComputer[c]?.append(Self.opinionLine(2)) }
+        await shown.value
+        #expect(Self.runs(h.store.opinionsByComputer[c]?.value, 1...2) == [1, 1])
+        // A line that never gets one is not waited for.
+        let before = reads()
+        await h.store.readOpinions(computer: c, about: line("request", "boundary"))
+        await h.store.readOpinions(computer: c, about: line("host_reached", "boundary", ["way": "refused"]))
+        await h.store.readOpinions(computer: c, about: nil)
+        #expect(reads() == before + 3)
+        await h.stop()
+    }
+
     /// One build leaves hundreds of thousands of opinions, and the app holds the newest lines of the
     /// record: it finds the end of the file, and reads what can be about those.
     @Test func aLongFileOfOpinionsIsReadFromNearItsEnd() async throws {

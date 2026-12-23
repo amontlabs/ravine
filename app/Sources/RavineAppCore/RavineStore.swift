@@ -1431,6 +1431,15 @@ public final class RavineStore {
         await readUntilWhole(.receipt(key), then: then) { self.receiptDetailCache.peek(key)?.value?.waits ?? false }
     }
 
+    /// Reads the opinions of `computer` on, and again for as long as `line`, the one looked at, has
+    /// none and may get one: the matcher decides on a line after the record holds it.
+    public func readOpinions(computer: UInt64, about line: RecordLine?) async {
+        await readUntilWhole(.opinions(computer)) {
+            guard let line, OpinionLog.mayBeAbout(line), let log = self.opinionsByComputer[computer]?.value else { return false }
+            return log.about(line) == nil
+        }
+    }
+
     private func readUntilWhole(
         _ key: ReadKey, then: @MainActor (_ again: Bool) async -> Void = { _ in }, waits: () -> Bool
     ) async {
