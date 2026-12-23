@@ -28,19 +28,19 @@ request {
   # a string, is read as a request, with its count of tools: a reader that took `response.steer`
   # from it might miss the tools the other reading turns on.
   doc slot message.type 40
-  # The tool being read, with where it runs: `environment` must be one object, holding one
-  # `type`, for a reader to agree on it.
+  # The plugin, or the tool inside a namespace, being read, and the name of any tool.
   body slot tool.kind 64
   body text tool.name 128
+  declared name tool.name reset tool.kind, tool.name
+  # The element of a `tools` being read, which may be a namespace that holds tools of its own, with
+  # where it runs: `environment` must be one object, holding one `type`, for a reader to agree on it.
+  doc slot holder.kind 64
   body slot tool.env 32
   body slot tool.envc 0
-  declared name tool.name reset tool.kind, tool.name, tool.env, tool.envc
-  # The item of the input being read. Whether it lists a tool with no type while its own type may
-  # still say that this is history, and the type of the element of its `tools` being read,
-  # which may be a namespace that holds tools of its own.
+  # The item of the input being read, and whether it lists a tool with no type while its own type may
+  # still say that this is history.
   doc slot item.kind 40
   doc flag untyped
-  doc slot holder.kind 64
 
   # Who runs a `shell`: the program, when it names no environment or the `local` one; OpenAI, in
   # the container it hosts. Anything else, or anything written unclearly, is unknown.
@@ -48,12 +48,6 @@ request {
     absent if tool.envc absent -> program
     == "local" if tool.envc one -> program
     starts "container_" if tool.envc one -> provider
-    else -> unknown
-  }
-  classify tool_kind of tool.kind {
-    == "shell" -> shell
-    == "function" "custom" "local_shell" "apply_patch" "computer_use_preview" -> program
-    starts "web_search" "file_search" "mcp" "code_interpreter" "image_generation" -> provider
     else -> unknown
   }
   classify holder_kind of holder.kind {
@@ -72,26 +66,32 @@ request {
     else -> unknown
   }
 
-  on begin tools if object and at(1) { reset tool.kind, tool.name, tool.env, tool.envc }
+  # A namespace is a list of tools and no tool itself, here and inside the conversation.
+  on begin tools if object and at(1) { reset holder.kind, tool.env, tool.envc, tool.kind, tool.name }
   on begin tools if at(1) or object { declare unknown "" }
-  on end tools if object and at(1) { declare tool_kind tool.kind }
-  on string tools if last { declare unknown "" }
-  on number bool tools { declare unknown "" }
+  on end tools if object and at(1) and not holder.kind == "namespace" { declare holder_kind holder.kind }
+  on string tools, tools.tools if last { declare unknown "" }
+  on number bool tools, tools.tools { declare unknown "" }
   on null tools if at(1) { declare unknown "" }
-  on string begin number bool null tools.type { take tool.kind }
+  on string begin number bool null tools.type { take holder.kind }
+  on begin tools.tools if object and at(2) { reset tool.kind, tool.name }
+  on begin tools.tools if at(2) or object { declare unknown "" }
+  on end tools.tools if object and at(2) { declare held_kind tool.kind }
+  on null tools.tools if at(2) { declare unknown "" }
+  on string begin number bool null tools.tools.type { take tool.kind }
   on begin tools.environment if object { mark tool.envc }
   on begin string number bool null tools.environment { other tool.envc }
   on string begin number bool null tools.environment.type { take tool.env }
-  on string tools.name, tools.server_label { add tool.name piece }
+  on string tools.name, tools.server_label, tools.tools.name { add tool.name piece }
 
   on string input.type { take item.kind  add kind piece }
   on begin number bool null input.type { take item.kind }
 
   # Tools given inside the conversation: an item of the input, `additional_tools` or
   # `tool_search_output`, has a `tools` of its own, and OpenAI turns on what it lists as it does
-  # the request's. A namespace there is a list of tools and no tool itself. `mcp_list_tools` says
-  # what a server listed before: its tools have no type, and it turns none on.
-  on begin input.tools if object and at(2) { reset holder.kind, tool.kind, tool.name, tool.env, tool.envc }
+  # the request's. `mcp_list_tools` says what a server listed before: its tools have no type, and it
+  # turns none on.
+  on begin input.tools if object and at(2) { reset holder.kind, tool.env, tool.envc, tool.kind, tool.name }
   on begin input.tools if at(2) or object { declare unknown "" }
   on end input.tools if object and at(2) {
     if not holder.kind absent {
@@ -103,7 +103,7 @@ request {
   on number bool input.tools, input.tools.tools { declare unknown "" }
   on null input.tools if at(2) { declare unknown "" }
   on string begin number bool null input.tools.type { take holder.kind }
-  on begin input.tools.tools if object and at(3) { reset tool.kind, tool.name, tool.env, tool.envc }
+  on begin input.tools.tools if object and at(3) { reset tool.kind, tool.name }
   on begin input.tools.tools if at(3) or object { declare unknown "" }
   on end input.tools.tools if object and at(3) { declare held_kind tool.kind }
   on null input.tools.tools if at(3) { declare unknown "" }
@@ -113,7 +113,7 @@ request {
   on string begin number bool null input.tools.environment.type { take tool.env }
   on string input.tools.name, input.tools.server_label, input.tools.tools.name { add tool.name piece }
 
-  on begin plugins if object and at(1) { reset tool.kind, tool.name, tool.env, tool.envc }
+  on begin plugins if object and at(1) { reset tool.kind, tool.name }
   on begin plugins if at(1) or object { declare unknown "plugin" }
   on end plugins if object and at(1) { declare plugin "plugin" }
   on string plugins if last { declare unknown "plugin" }

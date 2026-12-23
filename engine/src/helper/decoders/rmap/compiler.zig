@@ -242,7 +242,10 @@ const Parser = struct {
     raw_line: u32 = 0,
     doc_end_line: u32 = 0,
     body_end_line: u32 = 0,
+    /// The blocks of the side being read that it has so far, an empty one too.
+    blocks: std.EnumSet(Block) = .empty,
 
+    const Block = enum { raw, doc_end, body_end };
     const Place = enum { value, raw, doc_end, body_end, table };
 
     /// Refuses the map for what stands at `tok`.
@@ -1229,6 +1232,7 @@ const Parser = struct {
     fn declareReg(ps: *Parser, at: Tok, kind: program.RegKind, life: program.Lifetime, name: []const u8, cap: u16) Error!Reg {
         const p = ps.p;
         if (ps.reg(name) != null or ps.table(name) != null) return ps.fail(at, error.Duplicate, "");
+        for (ps.whens[0..ps.n_whens]) |m| if (std.mem.eql(u8, m.name, name)) return ps.fail(at, error.Duplicate, "");
         if (p.n_regs >= program.regs_max) return ps.fail(at, error.ProgramTooLarge, std.fmt.comptimePrint("{d} registers", .{program.regs_max}));
         var decl: program.RegDecl = .{ .kind = kind, .life = life, .name = try ps.addStr(name, false) };
         if (kind.holdsText()) {
@@ -1339,6 +1343,8 @@ const Parser = struct {
         for (list[0..n.*]) |m| {
             if (std.mem.eql(u8, m.name, name)) return ps.fail(at, error.Duplicate, "");
         }
+        // Where a condition is read, its name would hide the register's.
+        if (!is_block and ps.reg(name) != null) return ps.fail(at, error.Duplicate, "");
         if (n.* >= list.len) return ps.fail(at, error.ProgramTooLarge, if (is_block)
             std.fmt.comptimePrint("{d} \"proc\" blocks on one side", .{macros_max})
         else
@@ -1385,12 +1391,14 @@ const Parser = struct {
             try ps.advance();
             if (!raw) try ps.expectWord("end");
             const slot = if (raw) &ps.side.raw else if (doc) &ps.side.doc_end else &ps.side.body_end;
-            if (slot.n != 0) return ps.fail(at, error.Duplicate, if (raw)
+            const block_kind: Block = if (raw) .raw else if (doc) .doc_end else .body_end;
+            if (ps.blocks.contains(block_kind)) return ps.fail(at, error.Duplicate, if (raw)
                 "this side already has an \"on raw\" block"
             else if (doc)
                 "this side already has an \"on document end\" block"
             else
                 "this side already has an \"on body end\" block");
+            ps.blocks.insert(block_kind);
             (if (raw) &ps.raw_line else if (doc) &ps.doc_end_line else &ps.body_end_line).* = at.line;
             ps.place = if (raw) .raw else if (doc) .doc_end else .body_end;
             ps.events = 0;
@@ -1570,6 +1578,7 @@ const Parser = struct {
         ps.side_tables_from = p.n_tables;
         ps.n_procs = 0;
         ps.n_whens = 0;
+        ps.blocks = .empty;
         try ps.expectPunct('{');
         var scratch_declared = false;
         var rules_started = false;

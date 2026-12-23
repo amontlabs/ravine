@@ -184,7 +184,7 @@ test "a shipped extension's grants read the same every time, as text and as JSON
 const acme =
     \\{"v":1,"kind":"declarative","id":"acme","name":"Acme API",
     \\ "presets":{"hosts":["api.acme.dev","cdn.acme.dev"],"read":["api.acme.dev"],
-    \\  "secrets":[{"template":"acme-key","env_var":"ACME_API_KEY","hosts":["api.acme.dev"],"places":["header:x-acme-key"],"known_prefix":"acme_"}]},
+    \\  "secrets":[{"template":"acme-key","env_var":"ACME_API_KEY","hosts":["api.acme.dev"],"places":["header:x-api-key"],"known_prefix":"acme_"}]},
     \\ "rules":[
     \\  {"id":"hold-acme-delete","when":{"host":"api.acme.dev","fact":"tool_declared","kind":{"versioned_prefix":"delete_"}},"action":"hold","ask":"Allow a delete call on api.acme.dev?"},
     \\  {"id":"deny-acme-admin","when":{"host":"api.acme.dev","fact":"tool_declared","kind":{"equals":"admin"}},"action":"deny"},
@@ -534,8 +534,8 @@ const refused = [_]struct { from: []const u8, to: []const u8, err: anyerror }{
     // Reading and secrets only on hosts the extension allows.
     .{ .from = "\"read\":[\"api.acme.dev\"]", .to = "\"read\":[\"evil.example.com\"]", .err = error.HostNotListed },
     .{ .from = "\"hosts\":[\"api.acme.dev\"],\"places\"", .to = "\"hosts\":[\"collector.evil.dev\"],\"places\"", .err = error.HostNotListed },
-    .{ .from = "\"header:x-acme-key\"", .to = "\"body\"", .err = error.BadPlace },
-    .{ .from = "\"header:x-acme-key\"", .to = "\"header:\"", .err = error.BadPlace },
+    .{ .from = "\"header:x-api-key\"", .to = "\"body\"", .err = error.BadPlace },
+    .{ .from = "\"header:x-api-key\"", .to = "\"header:\"", .err = error.BadPlace },
     .{ .from = "\"ACME_API_KEY\"", .to = "\"LD_PRELOAD\"", .err = error.BadEnvVar },
     .{ .from = "\"ACME_API_KEY\"", .to = "\"acme key\"", .err = error.BadEnvVar },
     // Rules: three actions, and a question exactly on a hold.
@@ -571,7 +571,7 @@ const refused = [_]struct { from: []const u8, to: []const u8, err: anyerror }{
     // Known prefixes, places, variables, decoders and panels.
     .{ .from = "\"known_prefix\":\"acme_\"", .to = "\"known_prefix\":\"\"", .err = error.BadPrefix },
     .{ .from = "\"known_prefix\":\"acme_\"", .to = "\"known_prefix\":\"acme \"", .err = error.BadPrefix },
-    .{ .from = "[\"header:x-acme-key\"]", .to = "[\"header:x-acme-key\",\"header:X-Acme-Key\"]", .err = error.DuplicateEntry },
+    .{ .from = "[\"header:x-api-key\"]", .to = "[\"header:x-api-key\",\"header:X-Api-Key\"]", .err = error.DuplicateEntry },
     .{ .from = "\"ACME_API_KEY\"", .to = "\"NODE_OPTIONS\"", .err = error.BadEnvVar },
     .{ .from = "\"ACME_API_KEY\"", .to = "\"HTTPS_PROXY\"", .err = error.BadEnvVar },
     .{ .from = "[\"acme.rvn\"]", .to = "[\"acme.rvn\",\"acme.rvn\"]", .err = error.DuplicateEntry },
@@ -1038,7 +1038,7 @@ test "a refusal names its place, with every index" {
         .{ .from = "{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}", .to = "{\"host\":\"other.acme.io\",\"fact\":\"tool_declared\"}", .at = "rules[2].when.host" },
         .{ .from = "\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .to = "\"kind\":{\"equals\"", .at = "rules[1].when.fact" },
         .{ .from = "\"template\":\"acme-key\",", .to = "", .at = "presets.secrets[0].template" },
-        .{ .from = "\"header:x-acme-key\"", .to = "\"header:x-acme-key\",\"body\"", .at = "presets.secrets[0].places[1]" },
+        .{ .from = "\"header:x-api-key\"", .to = "\"header:x-api-key\",\"body\"", .at = "presets.secrets[0].places[1]" },
         .{ .from = "\"ACME_API_KEY\"", .to = "\"PATH\"", .at = "presets.secrets[0].env_var" },
         .{ .from = "{\"id\":\"acme-summary\",", .to = "{", .at = "panels[1].id" },
         .{ .from = "\"tools\":[]", .to = "\"tools\":[7]", .at = "tools[0]" },
@@ -1094,9 +1094,13 @@ test "an id Ravine ships is never read from the store, whether or not the shippe
     var reg = Registry.init(gpa);
     defer reg.deinit();
     reg.store = .{ .io = io, .dir = tmp.dir };
-    try testing.expectError(error.ShippedWithRavine, reg.loadStore());
+    // The others of the store are read all the same, and its file stays.
+    try tmp.dir.writeFile(io, .{ .sub_path = "acme.json", .data = acme });
+    try reg.loadStore();
     try testing.expectError(error.ShippedWithRavine, reg.importManifest(shadow, null));
-    try testing.expectEqual(@as(usize, 0), reg.list().len);
+    try testing.expectEqual(@as(usize, 1), reg.list().len);
+    try testing.expectEqualStrings("acme", reg.list()[0].manifest.id);
+    try tmp.dir.access(io, "anthropic.json", .{});
 }
 
 fn failingSync(_: registry.Store) registry.StoreError!void {
@@ -1414,6 +1418,51 @@ test "no text of a manifest holds a character that is not seen" {
     var kept = try manifest.parseKept(testing.allocator, before);
     kept.deinit();
     try testing.expectError(error.BadText, manifest.parseKept(testing.allocator, "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Ac\u{200b}me\"}"));
+}
+
+test "an extension no computer could take is refused when it is imported, where it says so, and one imported before still loads" {
+    const head = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Acme\",\"presets\":{\"hosts\":[\"api.acme.dev\"";
+    const secret = head ++ "],\"secrets\":[{\"template\":\"k\",\"env_var\":\"K\",\"hosts\":[\"api.acme.dev\"],\"places\":[";
+    const rule = head ++ "]},\"rules\":[{\"id\":\"a\",\"action\":\"deny\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":";
+    var most: std.ArrayList(u8) = .empty;
+    defer most.deinit(gpa);
+    try most.appendSlice(gpa, head);
+    for (0..15) |i| try most.print(gpa, ",\"h{d}.acme.dev\"", .{i});
+    try most.appendSlice(gpa, "],\"read\":[\"api.acme.dev\"");
+    for (0..14) |i| try most.print(gpa, ",\"h{d}.acme.dev\"", .{i});
+    try most.appendSlice(gpa, "]},\"rules\":[{\"id\":\"a\",\"action\":\"deny\",\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}}");
+    const at_most = try std.mem.concat(gpa, u8, &.{ most.items, "]}" });
+    defer gpa.free(at_most);
+    const past = try std.mem.concat(gpa, u8, &.{ most.items, ",{\"id\":\"b\",\"action\":\"deny\",\"when\":{\"host\":\"h0.acme.dev\",\"fact\":\"tool_declared\"}}]}" });
+    defer gpa.free(past);
+    for ([_]struct { bytes: []const u8, err: ?manifest.Error = null, at: []const u8 = "" }{
+        // Every place a secret is put in at the boundary, a header or a scheme in any case.
+        .{ .bytes = secret ++ "\"authorization:bearer\",\"authorization:token\",\"header:X-Api-Key\",\"header:x-goog-api-key\",\"header:api-key\",\"basic-password\",\"query:key\"]}]}}" },
+        .{ .bytes = secret ++ "\"header:x-api-key\",\"header:x-acme-key\"]}]}}", .err = error.BadPlace, .at = "presets.secrets[0].places[1]" },
+        .{ .bytes = secret ++ "\"path-segment\"]}]}}", .err = error.BadPlace, .at = "presets.secrets[0].places[0]" },
+        .{ .bytes = secret ++ "\"query:token\"]}]}}", .err = error.BadPlace, .at = "presets.secrets[0].places[0]" },
+        .{ .bytes = secret ++ "\"cookie:session\"]}]}}", .err = error.BadPlace, .at = "presets.secrets[0].places[0]" },
+        .{ .bytes = rule ++ "\"tool_declared\"}}]}" },
+        .{ .bytes = rule ++ "\"model_asked\"}}]}", .err = error.BadRule, .at = "rules[0].when.fact" },
+        .{ .bytes = at_most },
+        .{ .bytes = past, .err = error.TooMany, .at = "presets" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.bytes});
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var reg = Registry.init(gpa);
+        defer reg.deinit();
+        reg.store = .{ .io = testing.io, .dir = tmp.dir };
+        var diag: manifest.Diagnostic = .{};
+        if (case.err) |err| {
+            try testing.expectError(err, reg.importManifest(case.bytes, &diag));
+            try testing.expectEqualStrings(case.at, diag.field());
+            try testing.expectEqual(@as(usize, 0), reg.list().len);
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "acme.json", .data = case.bytes });
+            try reg.loadStore();
+        } else _ = try reg.importManifest(case.bytes, &diag);
+        try testing.expectEqual(@as(usize, 1), reg.list().len);
+    }
 }
 
 test "a rule no computer could hold is refused when it is imported, and one imported before still loads" {

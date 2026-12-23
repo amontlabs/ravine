@@ -190,6 +190,22 @@ pub fn checkFiles(gpa: Allocator, path: []const u8, bytes: []const u8) Oom!?Refu
     return checkWritten(gpa, &m);
 }
 
+/// Whether the manifest of `bytes`, which the engine took, names a reading map or a panel in a file
+/// of its own. One this build does not read is of a newer engine, and names none it knows of.
+pub fn namesFiles(gpa: Allocator, bytes: []const u8) Oom!bool {
+    var m = manifest.parseAndValidate(gpa, bytes, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer m.deinit();
+    if (m.decoders.len > 0) return true;
+    for (m.panels) |p| switch (p) {
+        .file => return true,
+        .spec => {},
+    };
+    return false;
+}
+
 fn checkBeside(gpa: Allocator, folder: Folder, m: *const manifest.Manifest) Oom!?Refused {
     for (m.decoders) |name| switch (try folder.read(gpa, name, rmap.compiler.bytes_max)) {
         .missing => {},
@@ -359,8 +375,55 @@ pub fn manifestRefused(gpa: Allocator, bytes: []const u8, reason: []const u8, fi
         },
     }
     sayManifest(&r, err);
+    if (err == error.BadPlace) try namePlace(&r, gpa, bytes);
     return r;
 }
+
+/// Names the place of a secret that is well written and that Ravine puts no secret in.
+fn namePlace(r: *Refused, gpa: Allocator, bytes: []const u8) Oom!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    // The place at the field, `presets.secrets[<i>].places[<j>]`.
+    const rest = std.mem.cutPrefix(u8, r.field(), "presets.secrets[") orelse return;
+    const i, const last = std.mem.cut(u8, rest, "].places[") orelse return;
+    const secret = itemAt(memberOf(memberOf(root, "presets"), "secrets"), i);
+    const place = switch (itemAt(memberOf(secret, "places"), std.mem.trimEnd(u8, last, "]"))) {
+        .string => |s| s,
+        else => return,
+    };
+    if (manifest.validPlace(place)) r.say("Ravine puts no secret in {s}: it has to be " ++ places_text, .{place});
+}
+
+fn memberOf(v: std.json.Value, name: []const u8) std.json.Value {
+    return switch (v) {
+        .object => |o| o.get(name) orelse .null,
+        else => .null,
+    };
+}
+
+fn itemAt(v: std.json.Value, index: []const u8) std.json.Value {
+    const at = std.fmt.parseInt(usize, index, 10) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => return .null,
+    };
+    return switch (v) {
+        .array => |a| if (at < a.items.len) a.items[at] else .null,
+        else => .null,
+    };
+}
+
+/// The places of `manifest.secret_places`, as a sentence lists them.
+const places_text = blk: {
+    var list: []const u8 = "";
+    for (manifest.secret_places, 0..) |place, i| {
+        const last = i + 1 == manifest.secret_places.len;
+        list = list ++ (if (i == 0) "" else if (last) " or " else ", ") ++ place;
+    }
+    break :blk list;
+};
 
 fn sayManifest(r: *Refused, err: manifest.Error) void {
     const l = manifest.limits;
@@ -387,7 +450,7 @@ fn sayManifest(r: *Refused, err: manifest.Error) void {
         error.ServiceNotListed => r.say("the rule is on a port that no service of presets.services has", .{}),
         error.HostNotListed => r.say("this host is not in presets.hosts, which has to list it", .{}),
         error.BadEnvVar => r.say("a variable is up to {d} capital letters, digits and underscores, and not one the system itself reads, such as PATH", .{l.env_var_bytes}),
-        error.BadPlace => r.say("a place is basic-password, path-segment, or header:, authorization:, query: or cookie: followed by a name, such as header:x-api-key", .{}),
+        error.BadPlace => r.say("this is no place Ravine puts a secret in: it has to be " ++ places_text, .{}),
         error.BadPrefix => r.say("the start of a key is 1 to {d} visible ASCII characters with no space", .{l.prefix_bytes}),
         error.BadAction => r.say("an action is \"allow\", \"hold\" or \"deny\"", .{}),
         error.BadAsk => r.say("a rule that holds has to ask a question here, and a rule that allows or denies has none", .{}),
@@ -399,6 +462,8 @@ fn sayManifest(r: *Refused, err: manifest.Error) void {
         error.UnknownTool => r.say("this Ravine gives an extension no tools: leave the list empty", .{}),
         error.TooMany => if (r.field_len == 0)
             r.say("the manifest holds too many values, or nests them too deep: at most {d}, {d} deep", .{ l.values, l.depth })
+        else if (std.mem.eql(u8, r.field(), "presets"))
+            r.say("this extension could never be installed: its hosts to allow, its hosts to read and its rules are more than the {d} a computer takes from one", .{l.installed})
         else if (std.mem.startsWith(u8, r.field(), "panels["))
             r.say("this panel nests its objects and lists too deep: at most {d}", .{l.panel_depth})
         else
@@ -466,7 +531,7 @@ fn ruleWords(field: []const u8) []const u8 {
     if (std.mem.find(u8, field, ".when.field.") != null) {
         return print("a rule compares one name of a body with 1 to {d} values, by one of \"equals\", \"prefix\" and \"suffix\", each up to {d} visible ASCII characters with no space, quote or backslash", .{ l.field_values, l.field_bytes });
     }
-    if (std.mem.endsWith(u8, field, ".fact")) return "a fact is a name in small letters, digits and underscores, such as tool_declared";
+    if (std.mem.endsWith(u8, field, ".fact")) return "a rule on a host looks at one fact, tool_declared: Ravine holds no computer to a rule on another";
     if (std.mem.endsWith(u8, field, ".method")) return print("a method is up to {d} capital letters, such as POST, and is only for a rule on a service", .{l.method_bytes});
     if (std.mem.endsWith(u8, field, ".path")) return print("a path starts with /, is up to {d} visible ASCII characters with no \"..\", \";\", \"?\" or \"#\", no escaped slash and no \"%\" but one that begins an escape, and is only for a rule on a service", .{l.path_bytes});
     if (std.mem.endsWith(u8, field, ".host")) return "a rule is on a host or on a service, never on both";

@@ -535,6 +535,66 @@ test "every shipped rule applies to the kind its reading map gives the provider'
     }
 }
 
+/// Who runs each tool that OpenAI's map reads in `request`, in order: `p` the program, `o` OpenAI, `?` not known.
+fn runnersIn(p: *const rmap.Program, request: []const u8, out: []u8) ![]const u8 {
+    const Runners = struct {
+        out: []u8,
+        n: usize = 0,
+
+        pub fn fact(r: *@This(), f: facts.Fact) void {
+            switch (f) {
+                .tool_declared => |t| if (r.n < r.out.len) {
+                    r.out[r.n] = switch (t.runs) {
+                        .program => 'p',
+                        .provider => 'o',
+                        .unknown => '?',
+                    };
+                    r.n += 1;
+                },
+                else => {},
+            }
+        }
+
+        pub fn account(_: *@This(), _: facts.Account) void {}
+    };
+    var r: Runners = .{ .out = out };
+    const b = try gpa.create(rmap.Body(Runners));
+    defer gpa.destroy(b);
+    try b.init(p, .request, .json, &r);
+    b.plain(request);
+    b.finish();
+    return out[0..r.n];
+}
+
+test "OpenAI's map reads each tool of a namespace, in the request's tools as inside the conversation" {
+    const maps = try Maps.load();
+    defer gpa.destroy(maps);
+    const p = maps.of("openai-responses") orelse return error.TestUnexpectedResult;
+    const mcp = "{\"type\":\"mcp\",\"server_url\":\"https://s\"}";
+    const function = "{\"type\":\"function\",\"name\":\"a\"}";
+    for ([_]struct { tools: []const u8, runs: []const u8 }{
+        .{ .tools = "[{\"type\":\"namespace\",\"name\":\"n\",\"tools\":[" ++ function ++ ",{\"type\":\"custom\",\"name\":\"b\"}]}]", .runs = "pp" },
+        .{ .tools = "[{\"tools\":[" ++ function ++ "],\"type\":\"namespace\"}," ++ mcp ++ "," ++ function ++ "]", .runs = "pop" },
+        .{ .tools = "[{\"type\":\"namespace\",\"tools\":[]}]", .runs = "" },
+        // A namespace holds functions and custom tools alone: nothing else in one is known.
+        .{ .tools = "[{\"type\":\"namespace\",\"tools\":[" ++ mcp ++ ",{\"name\":\"a\"},\"mcp\",null,7]}]", .runs = "?????" },
+        .{ .tools = "[{\"type\":\"namespace\",\"tools\":[{\"type\":\"namespace\",\"tools\":[" ++ mcp ++ "]}]}]", .runs = "?" },
+        .{ .tools = "[{\"type\":\"namespace\",\"tools\":" ++ function ++ "}]", .runs = "?" },
+        .{ .tools = "[{\"type\":\"namespace\",\"tools\":\"mcp\"}]", .runs = "?" },
+        // Its type said twice, or another tool that lists some.
+        .{ .tools = "[{\"type\":\"namespace\",\"type\":\"mcp\",\"tools\":[]}]", .runs = "?" },
+        .{ .tools = "[{\"type\":\"shell\",\"environment\":{\"type\":\"container_auto\"},\"tools\":[" ++ function ++ "]}]", .runs = "po" },
+    }, 0..) |c, i| {
+        for ([_][]const u8{ "{\"model\":\"m\",\"input\":\"hi\",\"tools\":", "{\"model\":\"m\",\"input\":[{\"type\":\"additional_tools\",\"tools\":" }, [_][]const u8{ "}", "}]}" }) |head, tail| {
+            errdefer std.debug.print("case {d}: {s}\n", .{ i, head });
+            const request = try std.mem.concat(gpa, u8, &.{ head, c.tools, tail });
+            defer gpa.free(request);
+            var out: [16]u8 = undefined;
+            try testing.expectEqualStrings(c.runs, try runnersIn(p, request, &out));
+        }
+    }
+}
+
 /// A WebSocket of a computer as the boundary reads it (`relayUpgraded`): one reader of each
 /// direction for the whole socket, each message a document. Every fact is under request 1, as in a
 /// record written before each call of a socket had a number of its own (`RecordSink.turns`).

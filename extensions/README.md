@@ -105,7 +105,7 @@ applies an extension's rules to what it reads; a rule on a tool the provider run
 limited computer only. `ravine panels` and the app's Traffic screen show the panels. The Add Host
 and Add Secret forms are filled from the extensions the engine holds. Not built yet: using the
 reading maps of an extension you import, and its panels kept in files beside the manifest. Both are
-checked at import and not kept. A panel written in the manifest itself is shown.
+checked at import and not kept, which `ravine extensions import` says. A panel written in the manifest itself is shown.
 
 ## The manifest
 
@@ -220,8 +220,12 @@ Ravine refuses a manifest that:
   code, to know the user, or to choose their proxy or certificates, such as `PATH`,
   `NODE_OPTIONS`, `HTTPS_PROXY` or one beginning with `LD_` or `DYLD_`;
 - lists one place, decoder or panel twice (`header:X-Key` and `header:x-key` are one place);
-- puts a secret anywhere but the boundary's places: `header:<name>`, `authorization:<scheme>`,
+- names a secret's place in no form of the boundary's: `header:<name>`, `authorization:<scheme>`,
   `query:<name>`, `cookie:<name>`, `basic-password` or `path-segment`;
+- puts a secret where the boundary puts none today. It puts one at `authorization:Bearer`,
+  `authorization:token`, `header:x-api-key`, `header:x-goog-api-key`, `header:api-key`,
+  `basic-password` and `query:key`;
+- makes a rule on a host of another fact than `tool_declared`, the one a computer takes a rule on;
 - gives a rule an action other than `allow`, `hold` or `deny`, or an `ask` where it does not hold;
 - gives a rule an id that begins with `ask-`, which Ravine keeps for the rules your answers add;
 - asks a question that holds a double quote or a backslash, or names a tool's kind longer than 64
@@ -229,7 +233,13 @@ Ravine refuses a manifest that:
 - points a decoder or panel at anything but a plain file name beside it, so neither `..` nor `/`;
 - goes over a limit: 32 hosts, 8 secret templates, 8 services, 64 rules, 16 decoders, 16 panels,
   8 values of a field, a panel nesting 8 levels deep, the manifest 12 levels deep, or 4096 values;
-- takes the id of an extension Ravine ships.
+- brings more than a computer takes of one extension: its hosts, its read hosts and its rules are
+  at most 32 together;
+- takes the id of an extension Ravine ships. When a later Ravine ships the id of one you imported
+  before, yours is passed over, and the others are read as before.
+
+The places a secret is put in today, the fact of a rule and the 32 together are checked at the
+import: an extension imported before they were still loads.
 
 An import sends the engine the manifest alone. Before that, `ravine extensions import` and the app
 check the reading maps and the panels the manifest names, in the folder it is in, and the panels

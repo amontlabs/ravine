@@ -28,6 +28,9 @@ pub const limits = struct {
     pub const secret_hosts = 8;
     pub const places = 8;
     pub const place_bytes = 72;
+    /// The hosts to allow, hosts to read and rules a computer takes from one extension, all together
+    /// (`core.limits.extension_items`).
+    pub const installed = 32;
     /// The longest variable the engine attaches a secret under (`api.EnvVar`).
     pub const env_var_bytes = 63;
     pub const prefix_bytes = 32;
@@ -603,6 +606,28 @@ fn writeJoined(w: *std.Io.Writer, items: []const []const u8) std.Io.Writer.Error
 /// hashed and kept is one copy, whatever the caller does with its buffer.
 pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagnostic) Error!Manifest {
     return readAs(gpa, bytes, .{ .diag = diag });
+}
+
+/// The places the boundary puts a secret in: `secret_places` of `helper/runner/managed_net.zig`.
+pub const secret_places = [_][]const u8{ "authorization:Bearer", "authorization:token", "header:x-api-key", "header:x-goog-api-key", "header:api-key", "basic-password", "query:key" };
+
+/// The one fact the engine makes a rule on a host of: a computer holds no rule on another.
+const ruled_fact = "tool_declared";
+
+/// Whether some computer could take what the manifest brings. One that none could is refused at its
+/// import, rather than at each install, or as a secret that never reaches its host; one the store
+/// holds already still loads.
+pub fn checkInstallable(m: *const Manifest, diag: ?*Diagnostic) Error!void {
+    const r: Reader = .{ .diag = diag };
+    for (m.secrets, 0..) |*s, i| for (s.places, 0..) |given, j| {
+        for (secret_places) |place| {
+            if (samePlace(place, given)) break;
+        } else return r.fail(error.BadPlace, "presets.secrets[{d}].places[{d}]", .{ i, j });
+    };
+    for (m.rules, 0..) |*rule, i| {
+        if (rule.service == 0 and !std.mem.eql(u8, rule.fact, ruled_fact)) return r.fail(error.BadRule, "rules[{d}].when.fact", .{i});
+    }
+    if (m.hosts.len + m.read.len + m.rules.len > limits.installed) return r.fail(error.TooMany, "presets", .{});
 }
 
 /// `parseAndValidate` for a manifest of the store, imported before.

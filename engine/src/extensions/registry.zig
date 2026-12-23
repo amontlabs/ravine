@@ -185,6 +185,7 @@ pub const Registry = struct {
         errdefer if (!held) m.deinit();
         if (isShippedId(m.id)) return error.ShippedWithRavine;
         if (self.find(m.id) != null) return error.AlreadyImported;
+        try manifest.checkInstallable(&m, diag);
         if (self.store) |s| save(s, &m) catch |err| switch (err) {
             // The file stayed in the store, so the registry holds the manifest too.
             error.ImportedWithoutSync => {
@@ -200,7 +201,8 @@ pub const Registry = struct {
     }
 
     /// Reads every `<id>.json` of the store into the registry, as imported. One refused file
-    /// refuses them all and leaves the registry as it was.
+    /// refuses them all and leaves the registry as it was. A file whose id Ravine ships, imported
+    /// before it did, is passed over: the one Ravine ships is there in its place.
     pub fn loadStore(self: *Registry) (Error || StoreError)!void {
         const s = self.store orelse return;
         const start = self.len;
@@ -221,8 +223,10 @@ pub const Registry = struct {
             errdefer m.deinit();
             // A file holds the manifest its name says, so a file renamed by hand is refused.
             if (!std.mem.eql(u8, item.name[0 .. item.name.len - ".json".len], m.id)) return error.BadId;
-            // A file of the store never stands in for an extension Ravine ships.
-            if (isShippedId(m.id)) return error.ShippedWithRavine;
+            if (isShippedId(m.id)) {
+                m.deinit();
+                continue;
+            }
             if (self.find(m.id) != null) return error.AlreadyImported;
             if (self.len == max_extensions) return error.RegistryFull;
             try self.add(m, .imported);

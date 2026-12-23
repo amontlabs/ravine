@@ -15,11 +15,12 @@ const gpa = testing.allocator;
 /// writes it.
 fn refusedText(buf: *[refusal.text_max]u8, bytes: []const u8) ![]const u8 {
     var diag: manifest.Diagnostic = .{};
-    if (manifest.parseAndValidate(gpa, bytes, &diag)) |read| {
-        var m = read;
-        m.deinit();
+    var reg = registry.Registry.init(gpa);
+    defer reg.deinit();
+    if (reg.importManifest(bytes, &diag)) |_| {
         return error.TestNotRefused;
-    } else |err| {
+    } else |failed| {
+        const err: manifest.Error = @errorCast(failed);
         const r = (try refusal.manifestRefused(gpa, bytes, manifest.reasonName(err), diag.field())).?;
         return r.text(buf, "acme.json");
     }
@@ -31,6 +32,13 @@ fn with(comptime rest: []const u8) []const u8 {
 }
 
 const hosts = ",\n  \"presets\": {\n    \"hosts\": [\"api.acme.dev\"]\n  }";
+
+/// 17 hosts, as many to read as to allow: more in all than a computer takes from one extension.
+const many_hosts = blk: {
+    var list: []const u8 = "\"h.acme.dev\"";
+    for (0..16) |i| list = list ++ std.fmt.comptimePrint(", \"h{d}.acme.dev\"", .{i});
+    break :blk list;
+};
 
 test "a refused manifest says its line and what is wrong there, for every reason" {
     const cases = [_]struct { []const u8, manifest.Error, []const u8 }{
@@ -54,11 +62,14 @@ test "a refused manifest says its line and what is wrong there, for every reason
         .{ with(",\n  \"rules\": [ { \"id\": \"a\", \"action\": \"deny\",\n    \"when\": { \"service\": 8545 } } ]"), error.ServiceNotListed, "acme.json, line 7 (serviceNotListed at rules[0].when.service): the rule is on a port that no service of presets.services has." },
         .{ with(",\n  \"presets\": {\n    \"hosts\": [],\n    \"read\": [\"api.acme.dev\"] }"), error.HostNotListed, "acme.json, line 8 (hostNotListed at presets.read[0]): this host is not in presets.hosts, which has to list it." },
         .{ with(",\n  \"presets\": { \"hosts\": [\"a.dev\"], \"secrets\": [ {\n    \"template\": \"k\",\n    \"env_var\": \"PATH\" } ] }"), error.BadEnvVar, "acme.json, line 8 (badEnvVar at presets.secrets[0].env_var): a variable is up to 63 capital letters, digits and underscores, and not one the system itself reads, such as PATH." },
-        .{ with(",\n  \"presets\": { \"hosts\": [\"a.dev\"], \"secrets\": [ {\n    \"template\": \"k\", \"env_var\": \"K\", \"hosts\": [\"a.dev\"],\n    \"places\": [\"body\"] } ] }"), error.BadPlace, "acme.json, line 8 (badPlace at presets.secrets[0].places[0]): a place is basic-password, path-segment, or header:, authorization:, query: or cookie: followed by a name, such as header:x-api-key." },
-        .{ with(",\n  \"presets\": { \"hosts\": [\"a.dev\"], \"secrets\": [ {\n    \"template\": \"k\", \"env_var\": \"K\", \"hosts\": [\"a.dev\"],\n    \"places\": [\"path-segment\"],\n    \"known_prefix\": \"\" } ] }"), error.BadPrefix, "acme.json, line 9 (badPrefix at presets.secrets[0].known_prefix): the start of a key is 1 to 32 visible ASCII characters with no space." },
+        .{ with(",\n  \"presets\": { \"hosts\": [\"a.dev\"], \"secrets\": [ {\n    \"template\": \"k\", \"env_var\": \"K\", \"hosts\": [\"a.dev\"],\n    \"places\": [\"body\"] } ] }"), error.BadPlace, "acme.json, line 8 (badPlace at presets.secrets[0].places[0]): this is no place Ravine puts a secret in: it has to be authorization:Bearer, authorization:token, header:x-api-key, header:x-goog-api-key, header:api-key, basic-password or query:key." },
+        .{ with(",\n  \"presets\": { \"hosts\": [\"a.dev\"], \"secrets\": [ {\n    \"template\": \"k\", \"env_var\": \"K\", \"hosts\": [\"a.dev\"],\n    \"places\": [\"header:x-acme-key\"] } ] }"), error.BadPlace, "acme.json, line 8 (badPlace at presets.secrets[0].places[0]): Ravine puts no secret in header:x-acme-key: it has to be authorization:Bearer, authorization:token, header:x-api-key, header:x-goog-api-key, header:api-key, basic-password or query:key." },
+        .{ with(",\n  \"presets\": { \"hosts\": [\"a.dev\"], \"secrets\": [ {\n    \"template\": \"k\", \"env_var\": \"K\", \"hosts\": [\"a.dev\"],\n    \"places\": [\"query:key\"],\n    \"known_prefix\": \"\" } ] }"), error.BadPrefix, "acme.json, line 9 (badPrefix at presets.secrets[0].known_prefix): the start of a key is 1 to 32 visible ASCII characters with no space." },
         .{ with(",\n  \"rules\": [ { \"id\": \"a\",\n    \"action\": \"block\" } ]"), error.BadAction, "acme.json, line 7 (badAction at rules[0].action): an action is \"allow\", \"hold\" or \"deny\"." },
         .{ with(",\n  \"rules\": [ { \"id\": \"a\",\n    \"action\": \"hold\" } ]"), error.BadAsk, "acme.json, line 6 (badAsk at rules[0].ask): a rule that holds has to ask a question here, and a rule that allows or denies has none." },
-        .{ with(hosts ++ ",\n  \"rules\": [ { \"id\": \"a\", \"action\": \"deny\", \"when\": {\n    \"host\": \"api.acme.dev\",\n    \"fact\": \"Tool\" } } ]"), error.BadRule, "acme.json, line 11 (badRule at rules[0].when.fact): a fact is a name in small letters, digits and underscores, such as tool_declared." },
+        .{ with(hosts ++ ",\n  \"rules\": [ { \"id\": \"a\", \"action\": \"deny\", \"when\": {\n    \"host\": \"api.acme.dev\",\n    \"fact\": \"Tool\" } } ]"), error.BadRule, "acme.json, line 11 (badRule at rules[0].when.fact): a rule on a host looks at one fact, tool_declared: Ravine holds no computer to a rule on another." },
+        .{ with(hosts ++ ",\n  \"rules\": [ { \"id\": \"a\", \"action\": \"deny\", \"when\": {\n    \"host\": \"api.acme.dev\",\n    \"fact\": \"model_asked\" } } ]"), error.BadRule, "acme.json, line 11 (badRule at rules[0].when.fact): a rule on a host looks at one fact, tool_declared: Ravine holds no computer to a rule on another." },
+        .{ with(",\n  \"presets\": { \"hosts\": [" ++ many_hosts ++ "],\n    \"read\": [" ++ many_hosts ++ "] }"), error.TooMany, "acme.json, line 6 (tooMany at presets): this extension could never be installed: its hosts to allow, its hosts to read and its rules are more than the 32 a computer takes from one." },
         .{ with(",\n  \"decoders\": [\n    \"../x.rvn\" ]"), error.BadPath, "acme.json, line 7 (badPath at decoders[0]): this has to be the name of a file beside the manifest, in small letters, digits, dashes and underscores, ending in .rvn." },
         .{ with(",\n  \"panels\": [\n    1 ]"), error.BadPanel, "acme.json, line 7 (badPanel at panels[0]): a panel is the name of a .json file beside the manifest, or an object." },
         .{ with(",\n  \"tools\": [\n    \"bash\" ]"), error.UnknownTool, "acme.json, line 7 (unknownTool at tools[0]): this Ravine gives an extension no tools: leave the list empty." },

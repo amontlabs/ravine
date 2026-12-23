@@ -962,6 +962,18 @@ test "wave 1 regressions: second slot piece unclear at once, scratch reset by de
     try testing.expectError(error.Alias, compileText(head ++ "request { doc text t 8 on string a { set t = t } }"));
     try testing.expectError(error.Unused, compileText(head ++ "request { when w1 = wrapped when w2 = w1 on string a { } }"));
     try testing.expectError(error.Duplicate, compileText(head ++ "request { envelope a envelope b on string x { } }"));
+    // A block taken twice, though the first holds nothing.
+    for ([_][]const u8{
+        head ++ "request { doc counter n on raw { } on raw { add n len } on body end { if n { fact max_output n } } }",
+        head ++ "request { doc counter n on raw { add n len } on raw { } on body end { if n { fact max_output n } } }",
+        head ++ "request { on document end { } on document end { fact max_output 1 } }",
+        head ++ "request { on body end { } on body end { fact max_output 1 } }",
+    }) |text| try testing.expectError(error.Duplicate, compileText(text));
+    // One on each side is one block of each.
+    try compileText(head ++ "request { on raw { } on string a { } } reply { on raw { } on string a { } }");
+    // A condition with the name of a register would hide it, whichever comes first.
+    try testing.expectError(error.Duplicate, compileText(head ++ "request { doc flag f when f = wrapped on string a if f { set f } }"));
+    try testing.expectError(error.Duplicate, compileText(head ++ "request { when f = wrapped doc flag f on string a if f { set f } }"));
     try testing.expectError(error.Syntax, compileText("reading t route ends \"/t\" framing json, request { on string a { } }"));
     try testing.expectError(error.Syntax, compileText("reading t route ends \"/t\" framing json,"));
     // Bug 4: a table chaining to a `classify ... of text` table compiles inside `whole` and is refused outside it.
@@ -1040,6 +1052,8 @@ test "a refused map says its line and what is wrong there, for every error of th
         .{ head ++ "request {\n  envelope a\n  envelope b\n  on string a { }\n}\n", error.Duplicate, 6, "this side already has an \"envelope\" line" },
         .{ head ++ "request {\n  doc text x 8\n  doc flag x\n}\n", error.Duplicate, 6, "\"x\" is declared twice on this side" },
         .{ head ++ "request { on string a { } }\nrequest { on string a { } }\n", error.Duplicate, 5, "the map already has a \"request\" block" },
+        .{ head ++ "request {\n  doc flag f\n  when f = wrapped\n  on string a if f { set f }\n}\n", error.Duplicate, 6, "\"f\" is declared twice on this side" },
+        .{ head ++ "request {\n  on raw { }\n  on raw { }\n}\n", error.Duplicate, 6, "this side already has an \"on raw\" block" },
         .{ head ++ "request {\n  doc flag f\n  on string a {\n    add f piece\n  }\n}\n", error.WrongKind, 7, "\"f\" is of another kind: this needs a \"text\" or a \"counter\"" },
         .{ comptime many("request {\n  twice k\n", "  twice k{d}\n", program.keys_max, "}\n"), error.TooManyKeys, 5 + program.keys_max, "\"k126\" is one key too many: a map names at most 127 different keys" },
         .{ head ++ "request {\n  doc text a 2000\n  doc text b 49\n}\n", error.PoolFull, 6, "\"b\" does not fit: the texts and slots of one side hold 2048 bytes together at most" },
