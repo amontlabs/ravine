@@ -16,8 +16,9 @@ concurrency:
 
 jobs:
   update:
-    uses: amontlabs/.github/.github/workflows/sponsors-readme.yml@main
+    uses: amontlabs/.github/.github/workflows/sponsors-readme.yml@423653dcb6c138b6911f1735c00ea91a36e42dcb # main
     with:
       file: README.md
       open_pr: true
-    secrets: inherit
+    secrets:
+      SPONSORS_TOKEN: ${{ secrets.SPONSORS_TOKEN }}
