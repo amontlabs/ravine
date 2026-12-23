@@ -2078,6 +2078,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     };
     defer ready.deinit(gpa);
     const plan = ready.plan();
+    if (stopAsked(world)) return .{ .recipe = .recipe_cancelled };
     if (!s.json) {
         try world.out.print("Recipe {s} is ready: its disk {s}.\n", .{ recipe_name, if (ready.built()) "was built" else "is kept" });
         try world.out.flush();
@@ -2102,6 +2103,9 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
     var left = false;
     defer if (!left) claim.release(gpa);
 
+    // A signal that came since the build ended, while the disk was checked or copied, only set
+    // the flag. The last look before the engine is asked: nothing is made for a stopped command.
+    if (stopAsked(world)) return .{ .recipe = .recipe_cancelled };
     const reply = cl.call(&setup) catch |err| {
         // The engine may have taken the setup: the computer of this name, if it holds one now,
         // is the one the stamp is for.
@@ -2210,6 +2214,12 @@ fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.Compu
         if (row.name.eql(name)) return row.*;
     }
     return null;
+}
+
+/// Whether a signal asked this command to stop.
+fn stopAsked(world: *const World) bool {
+    const stop = world.stop orelse return false;
+    return stop.load(.acquire);
 }
 
 /// How an operation waited for ended.

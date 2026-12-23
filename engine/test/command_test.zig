@@ -7104,6 +7104,30 @@ test "a wrong ravine recipe line is said as JSON wherever --json stands in it" {
         try testing.expect(!std.mem.startsWith(u8, ran.err, "{"));
     }
 }
+
+test "a setup from a recipe stopped before the engine is asked makes no computer" {
+    var data = try RecipeData.make("cmd-recipe-stopped");
+    defer data.tmp.remove();
+    _ = try data.keep("tools", recipe_source);
+    var engine_at: StampingEngine = undefined;
+    try engine_at.start(&data);
+    defer engine_at.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    // As a signal leaves it when it comes while the disk just built is checked and flushed.
+    const stop: std.atomic.Value(bool) = .init(true);
+    const ran = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{ .stop = &stop });
+    defer ran.deinit();
+    try expectHolds(ran.err, "cancelled");
+    try testing.expect(ran.code != 0);
+    try support.waitIdle(data.path());
+    try testing.expectEqualStrings("", try computerNames(arena_state.allocator(), data.path()));
+    // The name is free, and the disk is kept for the next one.
+    const again = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{});
+    defer again.deinit();
+    try again.expectCode(0);
+    try expectHolds(again.out, "its disk is kept");
+}
 fn writeFiles20000(scope: *recorder.Scope, t: i64) anyerror!void {
     for (0..20_000) |i| {
         var buf: [400]u8 = undefined;
