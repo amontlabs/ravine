@@ -367,4 +367,70 @@ if ZIG="$fakes/zig" "$stage" --bins-only --out "$tmp/mine" >"$tmp/mine.log" 2>&1
   exit 1
 fi
 
+# The whole of a staging with nothing compiled: sources that hold one or two files each, a `zig cc`
+# that notes what it was given, a `zig ar` that lists its objects in the library, and a `zig build`
+# that installs the valid programs of above. `zig cc` fails once on the file $tmp/fail-once names.
+whole="$tmp/whole"
+mkdir -p "$whole"
+cp "$fakes/curl" "$fakes/sha256sum" "$whole/"
+cat >"$whole/tar" <<'SH'
+#!/bin/sh
+into="$2"; name="${4##*/}"; name="${name%.tar.gz}"; mkdir -p "$into/$name"; cd "$into/$name" || exit 1
+case "$name" in
+  zlib-*) printf '#!/bin/sh\n' >configure; echo h >zlib.h; echo h >zconf.h ;;
+  brotli-*) mkdir -p c/common c/dec c/enc c/include/brotli
+    for f in common/a dec/b enc/c; do echo "$f" >"c/$f.c"; done; echo h >c/include/brotli/decode.h ;;
+  zstd-*) mkdir -p lib/common lib/decompress lib/compress
+    for f in common/one decompress/two compress/three; do echo "$f" >"lib/$f.c"; done
+    for f in zstd zstd_errors zdict; do echo h >"lib/$f.h"; done ;;
+  *) printf '#!/bin/sh\nfor a; do case "$a" in --prefix=*) echo "${a#--prefix=}" >prefix ;; esac; done\n' >Configure ;;
+esac
+for f in configure Configure; do [ ! -f "$f" ] || chmod +x "$f"; done
+SH
+cat >"$whole/make" <<'SH'
+#!/bin/sh
+case "$*" in
+  *libz.a) echo z >libz.a ;;
+  install_dev) prefix="$(cat prefix)"; mkdir -p "$prefix/include/openssl"
+    for f in include/openssl/ssl.h lib/libssl.a lib/libcrypto.a; do echo o >"$prefix/$f"; done ;;
+esac
+SH
+cat >"$whole/zig" <<SH
+#!/bin/sh
+case "\$1" in
+  version) echo 0.0.0 ;;
+  cc) while [ \$# -gt 0 ]; do case "\$1" in -c) src="\$2" ;; -o) out="\$2" ;; esac; shift; done
+    if [ -s "$tmp/fail-once" ] && [ "\${src##*/}" = "\$(cat "$tmp/fail-once")" ]; then
+      rm "$tmp/fail-once"; echo "error: No space left on device" >&2; exit 1
+    fi
+    echo "\$src" >"\$out" ;;
+  ar) shift 2; lib="\$1"; shift; for o; do echo "\${o##*/}"; done >"\$lib" ;;
+  build) for prefix; do :; done; mkdir -p "\$prefix/bin"
+    for b in ravine ravine-engine ravine-helper; do cp "$valid/\$b" "\$prefix/bin/"; done ;;
+esac
+SH
+chmod +x "$whole/"*
+staging() {
+  PATH="$whole:$PATH" ZIG="$whole/zig" RAVINE_LINUX_DEPS_CACHE="$tmp/whole-deps" \
+    "$tree/app/Scripts/stage-linux-server.sh" "$@" >"$tmp/staging.log" 2>&1
+}
+
+# 11. One compile that fails ends the build of the libraries, and nothing of it is kept: the next
+# staging builds them whole.
+echo two.c >"$tmp/fail-once"
+if staging --bins-only --out "$tmp/first"; then
+  echo "test-linux-bundle.sh: staging went on after a compile that failed" >&2
+  exit 1
+fi
+if [[ -e "$tmp/fail-once" ]] || [[ -n "$(find "$tmp/whole-deps" -name 'prefix-*')" ]]; then
+  echo "test-linux-bundle.sh: the libraries of a compile that failed were kept, or none failed" >&2
+  tail -n 5 "$tmp/staging.log" >&2
+  exit 1
+fi
+staging --bins-only --out "$tmp/first" || { tail -n 5 "$tmp/staging.log" >&2; exit 1; }
+if [[ "$(cat "$tmp/whole-deps"/prefix-*/lib/libzstd.a)" != $'1_one.o\n2_two.o\n3_three.o' ]]; then
+  echo "test-linux-bundle.sh: libzstd.a was built without one of its files" >&2
+  exit 1
+fi
+
 echo "test-linux-bundle.sh: all checks passed"

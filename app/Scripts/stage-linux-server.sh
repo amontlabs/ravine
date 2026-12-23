@@ -196,8 +196,10 @@ ensure_linux_boundary_deps() {
   local zig_bin="$1"
   local zig_ver cache_root key prefix tar_cache work tmp_prefix wrap_dir jobs
 
-  # Runs in a command substitution, a subshell the script's own trap does not reach: what it
-  # makes is removed by a trap of its own.
+  # Runs in a command substitution, a subshell in which bash turns `set -e` off, and which the
+  # script's own trap does not reach: the first step that fails ends it, so that a library with a
+  # file missing is never kept, and what it makes is removed by a trap of its own.
+  set -e
   cleanup_paths=()
   trap cleanup_all EXIT
 
