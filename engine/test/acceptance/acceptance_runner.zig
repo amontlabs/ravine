@@ -824,54 +824,6 @@ const FakeService = struct {
     }
 };
 
-/// The part of `vm/image/guest-setup.sh` that writes the guest's forwarder of the Mac's services
-/// and its unit, and the forwarder's own text, as the script holds them.
-const ForwarderSetup = struct {
-    block: []const u8,
-    script: []const u8,
-
-    fn of(setup: []const u8) !ForwarderSetup {
-        const opener = "cat > /usr/local/sbin/ravine-mac-services <<'S'\n";
-        const start = std.mem.indexOf(u8, setup, opener) orelse return error.ForwarderNotInSetup;
-        const script_end = std.mem.indexOfPos(u8, setup, start, "\nS\n") orelse return error.ForwarderNotInSetup;
-        const unit = std.mem.indexOfPos(u8, setup, script_end, "cat > /etc/systemd/system/ravine-mac-services.service <<'U'\n") orelse return error.ForwarderNotInSetup;
-        const end = std.mem.indexOfPos(u8, setup, unit, "\nU\n") orelse return error.ForwarderNotInSetup;
-        return .{ .block = setup[start .. end + 3], .script = setup[start + opener.len .. script_end + 1] };
-    }
-};
-
-/// Makes sure the guest runs `ravine-mac-services` as `vm/image/guest-setup.sh` holds it now. A
-/// base disk prepared before the forwarder was added to the script lacks it: it is then written
-/// and started from the script's own text, as the prep boot would have.
-fn ensureForwarder(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8) !void {
-    const fwd = try ForwarderSetup.of(@embedFile("guest_setup_sh"));
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(fwd.script, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    {
-        const probe = try std.fmt.allocPrint(gpa, "echo '{s}  /usr/local/sbin/ravine-mac-services' | sha256sum -c --status 2>/dev/null && systemctl is-active --quiet ravine-mac-services.service && echo FORWARDER_CURRENT", .{&hex});
-        defer gpa.free(probe);
-        var r = try runSsh(gpa, tio, ssh_config, alias, probe);
-        defer r.deinit(gpa);
-        if (std.mem.indexOf(u8, r.stdout, "FORWARDER_CURRENT") != null) {
-            std.debug.print("acceptance: the guest runs ravine-mac-services as vm/image/guest-setup.sh holds it\n", .{});
-            return;
-        }
-    }
-    std.debug.print("acceptance: the base disk was prepared without the current ravine-mac-services: writing it from vm/image/guest-setup.sh and starting it\n", .{});
-    const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(fwd.block.len));
-    defer gpa.free(b64);
-    _ = std.base64.standard.Encoder.encode(b64, fwd.block);
-    const cmd = try std.fmt.allocPrint(gpa, "echo {s} | base64 -d | sudo bash && sudo systemctl daemon-reload && sudo systemctl enable ravine-mac-services.service && sudo systemctl restart ravine-mac-services.service && sync && echo FORWARDER_INSTALLED", .{b64});
-    defer gpa.free(cmd);
-    var r = try runSsh(gpa, tio, ssh_config, alias, cmd);
-    defer r.deinit(gpa);
-    if (r.code != 0 or std.mem.indexOf(u8, r.stdout, "FORWARDER_INSTALLED") == null) {
-        std.debug.print("acceptance: writing ravine-mac-services failed (exit {d})\nstdout: {s}\nstderr: {s}\n", .{ r.code, r.stdout, r.stderr });
-        return error.ForwarderInstallFailed;
-    }
-}
-
 /// Waits until SSH reaches the computer behind `alias`.
 fn waitForSsh(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8, timeout_ms: u32) !void {
     var elapsed: u32 = 0;
@@ -920,7 +872,6 @@ fn runServiceScenarios(
     var fake: FakeService = .{ .record_path = record_path };
     try fake.start();
     defer fake.stop();
-    try ensureForwarder(gpa, tio, ssh_config, ssh_alias);
 
     // The Local Model extension's rules, confirmed by the digest it shows, then the grant.
     std.debug.print("acceptance: installing the Local Model extension and granting port {d} of this Mac\n", .{service_port});
@@ -1219,6 +1170,30 @@ fn runServiceScenarios(
     std.debug.print("acceptance: PASS {s}\n", .{scenario_service_refused_name});
 }
 
+/// Fails unless the computer holds the programs this tree's `vm/image/guest-setup.sh` installs: a
+/// scenario that passes on the programs of an earlier one proves nothing of this tree.
+fn expectGuestSetup(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8, base_disk: []const u8) !void {
+    const setup: harness.GuestSetup = .{ .script = guest_setup_sh };
+    const command = try setup.command(gpa);
+    defer gpa.free(command);
+    var r = try runSsh(gpa, tio, ssh_config, alias, command);
+    defer r.deinit(gpa);
+    const path = try setup.stale(r.stdout) orelse {
+        std.debug.print("acceptance: [ok] the base disk holds what vm/image/guest-setup.sh installs\n", .{});
+        return;
+    };
+    std.debug.print(
+        \\acceptance: {s} was not prepared by this tree's vm/image/guest-setup.sh: {s} is another or missing.
+        \\Have this tree prepare one, with its keys beside it, in a new folder DIR: start zig-out/bin/ravine-engine
+        \\with --data on a new folder, --driver helper, --helper, --kernel, --libkrun, --gvproxy, and
+        \\--base-disk DIR/disk.raw, which is not there yet; `ravine computers setup` then makes it. Give it as
+        \\RAVINE_BASE_DISK, or put DIR in the place of ~/.cache/ravine/acceptance-base.
+        \\{s}
+        \\
+    , .{ base_disk, path, r.stderr });
+    return error.BaseDiskOfAnotherTree;
+}
+
 fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     const base_disk = sys.getenv("RAVINE_BASE_DISK").?;
     const kernel = sys.getenv("RAVINE_KERNEL").?;
@@ -1402,6 +1377,7 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     try run1.recordClause("vm-boots-and-reaches-ssh", ssh_ok and placeholder_ok);
     if (!(ssh_ok and placeholder_ok)) return error.SshOrPlaceholderFailed;
     std.debug.print("acceptance: [ok] vm-boots-and-reaches-ssh (alias={s})\n", .{ssh_alias});
+    try expectGuestSetup(gpa, tio, ssh_config, ssh_alias, base_disk);
 
     // Baseline checkpoint cp1 before guest work.
     var cp1_buf: [24]u8 = undefined;
@@ -1713,32 +1689,6 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
 
 const guest_setup_sh = @embedFile("guest_setup_sh");
 
-/// The guest's port agent as `guest-setup.sh` installs it.
-fn portAgentText() ![]const u8 {
-    const start_marker = "cat > /usr/local/sbin/ravine-ports <<'S'\n";
-    const start = (std.mem.indexOf(u8, guest_setup_sh, start_marker) orelse return error.NoPortAgent) + start_marker.len;
-    const end = std.mem.indexOfPos(u8, guest_setup_sh, start, "\nS\n") orelse return error.NoPortAgent;
-    return guest_setup_sh[start .. end + 1];
-}
-
-/// Starts the guest's port agent when the base disk was prepared before it was in
-/// `guest-setup.sh`, from the same text, as the user `nobody` it runs as.
-fn ensurePortAgent(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8) !void {
-    var active = try runSsh(gpa, tio, ssh_config, alias, "systemctl is-active ravine-ports || true");
-    defer active.deinit(gpa);
-    if (std.mem.startsWith(u8, active.stdout, "active")) return;
-    std.debug.print("acceptance: the base disk predates the port agent; starting it from guest-setup.sh\n", .{});
-    var r = try runCmd(gpa, tio, &.{
-        "/usr/bin/ssh",                                                                                                                                                                                         "-F", ssh_config, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", alias,
-        "sudo tee /usr/local/sbin/ravine-ports >/dev/null && sudo chmod 755 /usr/local/sbin/ravine-ports && sudo systemd-run --unit=ravine-ports -p User=nobody -p Group=nogroup /usr/local/sbin/ravine-ports",
-    }, try portAgentText());
-    defer r.deinit(gpa);
-    if (r.code != 0) {
-        std.debug.print("acceptance: starting the port agent failed: {s}\n", .{r.stderr});
-        return error.PortAgentFailed;
-    }
-}
-
 fn intField(v: std.json.Value, key: []const u8) ?i64 {
     const o = switch (v) {
         .object => |o| o,
@@ -1895,7 +1845,6 @@ fn runPortsScenarios(
     var st: [16]u8 = undefined;
     var by: [16]u8 = undefined;
 
-    try ensurePortAgent(gpa, tio, ssh_config, ssh_alias);
     // A dev server that listens on the computer's loopback only, as Vite does by default, and
     // one on every address, and one no pre-grant covers.
     {
