@@ -548,7 +548,7 @@ pub fn about(f: Failure) []const u8 {
         .usage => "The command line is wrong.",
         .secret_value_empty => "The secret's value is empty.",
         .secret_value_too_long => "The secret's value is longer than 4096 bytes.",
-        .secret_value_lines => "A value is one line: one of more lines is read with --value-stdin or --value-fd, not typed or pasted at the prompt.",
+        .secret_value_lines => "A secret's value is one line, and what you typed or pasted has more: nothing was kept.",
         .not_a_terminal => "Standard input is not a terminal to type the value at: give --value-stdin to read it from standard input, or --value-fd.",
         .read_failed => "The secret's value could not be read.",
         .output_failed => "The command's output could not be written.",
