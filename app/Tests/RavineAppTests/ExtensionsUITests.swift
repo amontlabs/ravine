@@ -1,5 +1,6 @@
-import Foundation
+import AppKit
 import RavineClient
+import SwiftUI
 import Testing
 
 @testable import RavineAppCore
@@ -202,6 +203,20 @@ import Testing
             #expect(shipped.code == .shippedWithRavine)
             #expect(h.engine.currentState.seq == before.seq, "no refusal changed anything")
         }
+    }
+
+    /// A rule of an extension is shown whole: eight values, the last of which lets a model that runs in
+    /// the cloud be called, are not cut at the end of a line.
+    @Test func aRuleAnExtensionBringsIsShownWhole() {
+        func height(_ values: [String]) -> CGFloat {
+            let rule = Wire.decode(ExtensionRuleGrant.self, [
+                "id": "allow-chat", "action": "allow", "service": 11_434, "method": "POST", "path": "/api/chat",
+                "field": ["key": "model", "op": "equals", "values": values],
+            ] as [String: Any])
+            return NSHostingView(rootView: ExtensionRuleLine(rule: rule).frame(width: 440)).fittingSize.height
+        }
+        let names = (1...7).map { "a-model-of-this-mac-number-\($0)" }
+        #expect(height(names + ["any-model-cloud"]) > 3 * height(["llama3"]))
     }
 
     /// A template of an imported extension is told from one Ravine ships: an extension chooses its own
