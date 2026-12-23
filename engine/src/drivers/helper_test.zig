@@ -1781,6 +1781,24 @@ test "computers made and dropped at one time leave an entry for each one that is
     }
 }
 
+test "a computer is made of a base disk that was moved to another drive, with a link left in its place" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var moved_buf: sys.PathBuf = undefined;
+    const moved = try b.tmp.sub(&moved_buf, "moved.raw");
+    var base_buf: sys.PathBuf = undefined;
+    const base = try b.tmp.sub(&base_buf, "base.raw");
+    try sys.rename(base, moved);
+    try testing.expectEqual(@as(c_int, 0), c.symlink(moved.ptr, base.ptr));
+    try b.setUp(1, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try sys.stat(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{try computerDir(&dir_buf, b.tmp.path(), 1)}));
+    try testing.expectEqual(.file, disk.kind);
+    try testing.expectEqual(@as(u64, base_disk_template.len), disk.size);
+}
+
 test "setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys" {
     const tf = base_image.test_fixtures;
     const ext4_bytes = try tf.makeExt4(testing.allocator);

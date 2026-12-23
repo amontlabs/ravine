@@ -1881,7 +1881,12 @@ pub const HelperDriver = struct {
             }
             var tmp_buf: sys.PathBuf = undefined;
             const tmp = sys.pathZ(&tmp_buf, "{s}/disk.raw.tmp", .{dir}) catch return failed;
-            cloneFile(base, tmp) catch |err| return switch (err) {
+            // The base disk may be a link to one on another drive, which a copy does not follow.
+            var real_buf: [sys.path_max]u8 = undefined;
+            const real = sys.realpath(base, &real_buf) catch return failed;
+            var from_buf: sys.PathBuf = undefined;
+            const from = sys.pathZ(&from_buf, "{s}", .{real}) catch return failed;
+            cloneFile(from, tmp) catch |err| return switch (err) {
                 error.NoSpace => .{ .failed = .disk_too_small },
                 error.Failed => failed,
             };

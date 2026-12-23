@@ -598,10 +598,16 @@ pub const ShareError = error{
     Failed,
 };
 
-/// Block-sharing clone of `from` at `to` (which must not exist): `clonefile(..., CLONE_NOFOLLOW)`
+/// Block-sharing clone of the file `from`, and no link to one, at `to` (which must not exist): `clonefile(..., CLONE_NOFOLLOW)`
 /// on Darwin, `FICLONE` ioctl on Linux. Returns `Unsupported` across volumes or non-CoW filesystems.
 pub fn sharePath(from: [:0]const u8, to: [:0]const u8) ShareError!void {
     if (comptime is_darwin) {
+        // `clonefile` makes of a link another link, and of a directory a whole tree.
+        const info = stat(from) catch |err| return switch (err) {
+            error.NotFound => error.NotFound,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => error.Failed,
+        };
+        if (info.kind != .file) return error.Failed;
         for (0..64) |_| {
             // CLONE_NOFOLLOW = 1
             const rc = clonefile(from.ptr, to.ptr, 1);
@@ -1976,6 +1982,21 @@ test "a locked file is copied to one that is not locked, with the mode asked for
         if (mode) |m| try std.testing.expectEqual(@as(u32, m), (try stat(to)).mode);
         try unlink(to);
     }
+}
+
+test "a copy of a file reached through a link is a file of its own, or none" {
+    var td = try testdir.make();
+    defer td.remove();
+    try testdir.writeFile(td.path(), "elsewhere", "the base disk");
+    var target_buf: PathBuf = undefined;
+    const target = try pathZ(&target_buf, "{s}/elsewhere", .{td.path()});
+    var from_buf: PathBuf = undefined;
+    const from = try pathZ(&from_buf, "{s}/disk.raw", .{td.path()});
+    var to_buf: PathBuf = undefined;
+    const to = try pathZ(&to_buf, "{s}/copy.raw", .{td.path()});
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(target.ptr, from.ptr));
+    try std.testing.expectError(error.IoFailed, cloneOrCopy(&real, from, to, 0o600));
+    try std.testing.expectError(error.NotFound, stat(to));
 }
 
 test "removing a tree that is a link removes the link, and nothing of what it leads to" {
