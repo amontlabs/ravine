@@ -290,9 +290,10 @@ pub const Applied = struct {
     }
 
     /// Once `next` is in force and every connection it cut has left: wipes each value of this
-    /// policy that `next` no longer gives to any host, and the searches that hold it. A
+    /// older policy that `next` no longer gives to any host, and the searches that hold it. A
     /// connection still holding this policy holds only values `next` gives unchanged to its host
-    /// (`policy.stillAllows`), so none of them reads what is wiped.
+    /// (`policy.stillAllows`), so none of them reads what is wiped. Called again for each newer
+    /// policy for as long as a connection holds this one.
     fn wipeDetached(self: *Applied, next: *const config.Config) void {
         const gpa = self.gpa;
         for (self.cfg.secrets) |s| {
@@ -334,6 +335,10 @@ pub const Policies = struct {
     /// when an apply gave up, and the one being replaced while an apply waits. The record
     /// searches with their values until the last connection holding each has left.
     lingering: std.ArrayList(*Applied) = .empty,
+    /// Older policies held only by connections every newer one allowed. The policy in force
+    /// gives each value those connections hold, so the record searches with its values. Each
+    /// value a newer policy detaches is wiped from these too, however long a connection lives.
+    kept_on: std.ArrayList(*Applied) = .empty,
     /// The sets of values of `lingering`, as the record was last handed them.
     older: []*const match.Set = &.{},
     older_len: usize = 0,
@@ -351,6 +356,8 @@ pub const Policies = struct {
         self.gpa.free(self.older);
         for (self.lingering.items) |l| l.release();
         self.lingering.deinit(self.gpa);
+        for (self.kept_on.items) |k| k.release();
+        self.kept_on.deinit(self.gpa);
         self.current.release();
         self.registry.deinit();
         _ = c.pthread_mutex_destroy(&self.applying);
@@ -395,7 +402,7 @@ pub const Policies = struct {
             next.release();
             return error.OutOfMemory;
         };
-        self.lingering.ensureUnusedCapacity(self.gpa, 1) catch {
+        self.makeRoom() catch {
             self.gpa.free(first_list);
             self.gpa.free(second_list);
             next.release();
@@ -414,10 +421,6 @@ pub const Policies = struct {
             return err;
         };
         const before = self.current;
-        // The apply holds `before` until it has wiped what `next` detached: a publish lets go
-        // of an older policy no connection holds, and with no connection open that is `before`.
-        before.acquire();
-        defer before.release();
         self.current = next;
         self.gpa.free(self.older);
         self.older = first_list;
@@ -432,16 +435,21 @@ pub const Policies = struct {
             self.gpa.free(second_list);
             return err;
         };
-        // Every connection `next` cut has left: those still holding `before` hold only values
-        // `next` gives them unchanged, which the record searches with `next`'s.
-        for (self.lingering.items, 0..) |l, i| {
-            if (l != before) continue;
-            _ = self.lingering.swapRemove(i);
-            break;
-        }
+        // Every connection cut has left, by `next` or by an apply that gave up before: those that
+        // still hold an older policy hold only values `next` gives them unchanged, which the
+        // record searches with `next`'s.
+        self.kept_on.appendSliceAssumeCapacity(self.lingering.items);
+        self.lingering.clearRetainingCapacity();
         self.publish(second_list);
-        before.wipeDetached(&next.cfg);
-        before.release();
+        for (self.kept_on.items) |k| k.wipeDetached(&next.cfg);
+        self.dropUnheld();
+    }
+
+    /// Takes the room an apply needs in `lingering` and `kept_on`, so that it cannot fail for it
+    /// once it began.
+    fn makeRoom(self: *Policies) error{OutOfMemory}!void {
+        try self.lingering.ensureUnusedCapacity(self.gpa, 1);
+        try self.kept_on.ensureUnusedCapacity(self.gpa, self.lingering.items.len + 1);
     }
 
     /// Lets go of every older policy no connection holds any more.
@@ -449,6 +457,20 @@ pub const Policies = struct {
         _ = c.pthread_mutex_lock(&self.applying);
         defer _ = c.pthread_mutex_unlock(&self.applying);
         self.publish(try self.gpa.alloc(*const match.Set, self.lingering.items.len));
+        self.dropUnheld();
+    }
+
+    /// Lets go of each of `kept_on` only this holds: a policy no longer in force gains no
+    /// connection.
+    fn dropUnheld(self: *Policies) void {
+        var i: usize = 0;
+        while (i < self.kept_on.items.len) {
+            if (self.kept_on.items[i].refs.load(.acquire) != 1) {
+                i += 1;
+                continue;
+            }
+            self.kept_on.swapRemove(i).release();
+        }
     }
 
     /// Lets go of the older policies only this holds, and hands the record the values of the
@@ -5244,6 +5266,46 @@ test "a connection opened before a secret was attached to its host is not sent t
     if ((try before.host.message(&hb)).len == 0) return;
     try before.host.write(shows);
     try testing.expect(std.mem.find(u8, try before.program.message(&pb), "VAL-k") == null);
+}
+
+/// Two read hosts, of which `api.example.com` gets a secret when one is attached.
+const two_hosts = "\"mode\":\"limited\",\"allow\":[\"api.example.com\",\"other.example.com\"],\"read\":[\"api.example.com\",\"other.example.com\"],\"roots\":\"r\"";
+
+test "a value detached is wiped from every older policy a connection holds" {
+    const h = try Harness.create("{\"computer\":\"c1\",\"epoch\":1," ++ two_hosts ++ ",\"secrets\":[" ++ secret_k ++ "]}", null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "other.example.com");
+    defer t.close();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    _ = try t.once("GET /a HTTP/1.1\r\nHost: other.example.com\r\n\r\n", &hb, &pb);
+    const first = h.shared.policies.current;
+    // A change that has nothing to do with the secret, then the secret detached.
+    try h.apply("{\"computer\":\"c1\",\"epoch\":2," ++ two_hosts ++ ",\"rules\":[{\"id\":\"r\",\"action\":\"deny\",\"host\":\"third.example.com\"}],\"secrets\":[" ++ secret_k ++ "]}", 2000);
+    try h.apply("{\"computer\":\"c1\",\"epoch\":3," ++ two_hosts ++ ",\"secrets\":[]}", 2000);
+    // The connection is still there, so what it holds is.
+    try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().live);
+    try testing.expect(t.conn.applied.? == first);
+    try testing.expect(std.mem.allEqual(u8, first.cfg.secrets[0].value, 0));
+}
+
+test "a value a late detach could not wipe is wiped by the detach tried again" {
+    const h = try Harness.create("{\"computer\":\"c1\",\"epoch\":1," ++ two_hosts ++ ",\"secrets\":[" ++ secret_k ++ "]}", null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "other.example.com");
+    defer t.close();
+    const first = h.shared.policies.current;
+    // A connection the detach cuts, whose sockets it cannot end: it stays past the limit.
+    const s = try TestConn.open(h, "api.example.com");
+    h.shared.policies.registry.detach(&s.conn.entry, client_slot);
+    h.shared.policies.registry.detach(&s.conn.entry, upstream_slot);
+    const timed_out = h.apply("{\"computer\":\"c1\",\"epoch\":2," ++ two_hosts ++ ",\"secrets\":[]}", 50);
+    s.close();
+    try testing.expectError(error.TimedOut, timed_out);
+    try h.apply("{\"computer\":\"c1\",\"epoch\":3," ++ two_hosts ++ ",\"secrets\":[]}", 2000);
+    try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().live);
+    try testing.expect(t.conn.applied.? == first);
+    try testing.expect(std.mem.allEqual(u8, first.cfg.secrets[0].value, 0));
 }
 
 test "a policy applied while no connection holds the one before frees it once, after wiping what it detached" {
