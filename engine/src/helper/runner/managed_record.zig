@@ -599,6 +599,8 @@ pub const Link = struct {
     /// them out.
     rings: ?ring_drain.Region = null,
     rings_laid_out: bool = false,
+    /// How far they were read last.
+    rings_read: ?RingsRead = null,
     /// The moments whose reports are not all read, or whose mark is not in, oldest first; and the
     /// checkpoint a report from before all of them came after, while that is known.
     moments: [moments_max]Moment = undefined,
@@ -853,8 +855,10 @@ pub const Link = struct {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
+            if (region == null) l.sayUnread();
             l.rings = region;
             l.rings_laid_out = false;
+            l.rings_read = null;
             if (region == null) {
                 // What was not read of them never will be.
                 for (0..l.moments_len) |i| {
@@ -865,6 +869,24 @@ pub const Link = struct {
             }
         }
         l.notify();
+    }
+
+    /// Nothing reads the rings again: a gap for what lies in them unread, for what was passed over
+    /// since the last record handed on, and for what the kernel dropped since its last report, which
+    /// only a next one would have said. A place unread may be a piece of a report: the gap may be wider
+    /// than what was lost, never narrower. Under the lock.
+    fn sayUnread(l: *Link) void {
+        const region = l.rings orelse return;
+        const read = l.rings_read orelse return;
+        for ([_]ring_drain.Ring{ .proc, .file }) |ring| {
+            const i = @backingInt(ring);
+            const head = ring_drain.headWord(region, ring);
+            const ahead: u32 = @as(u32, @truncate(head)) -% @as(u32, @truncate(read.cursor[i]));
+            // Further on than the ring holds, it is the guest's own making.
+            const theirs = if (ahead <= read.nslots[i]) ahead + ((head >> 32) & ring_drain.drops_max) else 0;
+            l.streams[indexOf(.kernel_ring)].skip((read.unsaid[i] + theirs) -| l.kernel_told[i]);
+            l.kernel_told[i] = 0;
+        }
     }
 
     /// The moment of checkpoint `since`, for the kernel's stream: under the lock.
@@ -939,6 +961,7 @@ pub const Link = struct {
         {
             l.mutex.lock();
             defer l.mutex.unlock();
+            if (read) |r| l.rings_read = r;
             if (l.moments_len == 0) return;
             const now_ns = l.momentNow();
             for (l.moments[0..l.moments_len]) |*m| {
@@ -2726,6 +2749,26 @@ test "a report names the checkpoint before its place in its ring, whenever it is
     link.diskAt(2);
     t.read(&reader, link);
     try testing.expectEqualStrings("m0, 10@0, 11@1, m1 late, m2, ", try kernelSays(link, &out));
+}
+
+test "what the kernel dropped after its last report, or reserved and never wrote, is a gap once nothing reads the rings any more" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .moments = true });
+    defer link.destroy();
+    var t = try TestRings.make();
+    defer testing.allocator.free(t.region);
+    link.diskAt(0);
+    link.readsRings(t.region);
+    var reader = try ring_drain.Reader.init(t.region);
+    t.write(0, t.reserve(0), 10);
+    // Three of one ring for want of room, and one of the other never written.
+    t.head(0, t.next[0] | @as(u64, 3) << 32);
+    _ = t.reserve(1);
+    t.read(&reader, link);
+    try testing.expectEqualStrings("m0, 10@0, ", try kernelSays(link, &out));
+    link.readsRings(null);
+    try testing.expectEqualStrings("m0, 10@0, gap 4, ", try kernelSays(link, &out));
 }
 
 test "a guest that never writes a report it reserved, says its ring is further on than it can be, or whose rings do not read holds up no mark past its time" {
