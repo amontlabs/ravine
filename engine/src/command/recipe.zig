@@ -165,10 +165,12 @@ fn readPreflightFor(bounds: preflight.HostBounds, report: *preflight.Report, sou
 /// The CPUs and the memory of this machine, which one of its computers can have. What the machine
 /// does not say bounds nothing.
 fn machineBounds() preflight.HostBounds {
-    var bounds: preflight.HostBounds = .none;
-    if (std.Thread.getCpuCount()) |n| bounds.cpus = std.math.lossyCast(u32, n) else |_| {}
-    if (std.process.totalSystemMemory()) |bytes| bounds.memory_mib = bytes / (1024 * 1024) else |_| {}
-    return bounds;
+    const none: preflight.HostBounds = .none;
+    return .{
+        .cpus = std.math.lossyCast(u32, std.Thread.getCpuCount() catch none.cpus),
+        .memory_mib = (std.process.totalSystemMemory() catch std.math.maxInt(u64)) / (1024 * 1024),
+        .disk_mib = none.disk_mib,
+    };
 }
 
 fn sayPreflight(world: *const World, report: *const preflight.Report, json: bool) Writer.Error!void {
@@ -556,7 +558,7 @@ fn listOne(world: *const World, registry: *const Registry, name: []const u8) (st
     var loaded = try registry.load(world.gpa, name);
     defer loaded.deinit(world.gpa);
     const key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
-    const built = try cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskBytes(loaded.recipe)) != null;
+    const built = try cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskAsked(loaded.recipe)) != null;
     try world.out.print("{s}  {s}  {d}  {s}  {s}  {s}\n", .{
         name,
         loaded.recipe.system.name(),
@@ -1063,7 +1065,7 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
     // A disk that is kept was built already, and takes no network. A lock an earlier Ravine
     // registered may be from anywhere: its commits are asked about before it is built.
     const key: store.CacheKey = .{ .arch = planned.arch, .content_hash = content_hash };
-    const kept_already = store.published(&sys.real, world.gpa, data, &key, vm.base_id, preflight.diskBytes(planned.recipe)) catch |err| switch (err) {
+    const kept_already = store.published(&sys.real, world.gpa, data, &key, vm.base_id, preflight.diskAsked(planned.recipe)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.IoFailed => return .{ .recipe = .recipe_io_failed },
     };
@@ -1206,7 +1208,7 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
     var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
     defer loaded.deinit(world.gpa);
     var key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
-    const meta = (cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskBytes(loaded.recipe)) catch |err| return try registryFailure(err)) orelse
+    const meta = (cacheMeta(world.gpa, registry.data_dir, &key, preflight.diskAsked(loaded.recipe)) catch |err| return try registryFailure(err)) orelse
         return .{ .recipe = .recipe_not_built };
     var dir_buf: sys.PathBuf = undefined;
     const dest = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return .{ .recipe = .recipe_io_failed };

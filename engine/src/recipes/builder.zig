@@ -567,13 +567,14 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     const disk_bytes = std.math.mul(u64, plan.disk_mib, 1024 * 1024) catch return error.IoFailed;
 
     // A kept disk is found with no write at all.
-    if (try isPublished(cfg, gpa, &key, disk_bytes)) return .{ .key = key, .built = false };
+    const disk_min = if (plan.recipe.computer.disk_mib == null) 0 else disk_bytes;
+    if (try isPublished(cfg, gpa, &key, disk_min)) return .{ .key = key, .built = false };
     try ensureEntryDir(cfg, &key);
 
     var held = try takeLock(cfg, &key);
     defer held.release();
     // Another caller built it while this one waited.
-    if (try isPublished(cfg, gpa, &key, disk_bytes)) return .{ .key = key, .built = false };
+    if (try isPublished(cfg, gpa, &key, disk_min)) return .{ .key = key, .built = false };
     if (stopped(cfg)) return error.Cancelled;
 
     var dir_buf: sys.PathBuf = undefined;

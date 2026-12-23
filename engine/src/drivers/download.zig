@@ -492,9 +492,10 @@ const Line = struct {
         const l = of(userdata);
         const result = try l.inner.operate(userdata, operation);
         switch (result) {
-            .net_read => |read| if (read) |got| {
+            .net_read => |read| {
+                const got = read catch return result;
                 if (got.data_len > 0) l.heard();
-            } else |_| {},
+            },
             else => {},
         }
         return result;
@@ -1506,7 +1507,7 @@ fn quietRequest(host: []const u8, port: u16, stall_ms: u32, cancel_ms: ?u32) !u6
     var req = try client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .keep_alive = false });
     defer req.deinit();
     try req.sendBodiless();
-    if (req.receiveHead(&.{})) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expect(std.meta.isError(req.receiveHead(&.{})));
     return (try sys.tryAwakeNs() - begun) / std.time.ns_per_ms;
 }
 

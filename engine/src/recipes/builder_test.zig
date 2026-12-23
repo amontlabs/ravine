@@ -294,7 +294,7 @@ const FakeBuild = struct {
         defer log.deinit(gpa);
         defer fixtures.writeFile(launch.log_path, log.items) catch |err| std.debug.print("the build's log was not written: {t}\n", .{err});
         // What the computer says as it powers off, after its script's last word.
-        defer for (0..200) |_| log.appendSlice(gpa, "[  OK  ] Stopped a unit of the base system.\r\n") catch {};
+        defer for (0..200) |_| log.appendSlice(gpa, "[  OK  ] Stopped a unit of the base system.\r\n") catch |err| std.debug.print("the build's log is cut: {t}\n", .{err});
 
         // The script on the disk is the one the launch holds.
         const on_disk = try fixtures.readFile(launch.script_path);
@@ -1241,7 +1241,7 @@ test "a build has the disk its recipe asks for, and grows the file system to it 
     try testing.expect(grown < std.mem.indexOf(u8, fake.seen.script, "stage='nix-install'").?);
 }
 
-test "a disk kept smaller than its recipe asks for is built again, once" {
+test "a disk kept smaller than its recipe asks for is built again, once, and one of a recipe that names no size is kept" {
     var h = try Harness.init();
     defer h.deinit();
     var fake: FakeBuild = .{};
@@ -1251,6 +1251,18 @@ test "a disk kept smaller than its recipe asks for is built again, once" {
     defer gpa.destroy(report);
     var plan = (try smallPlan(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64)).*;
     var build: builder.Report = .{};
+    // The recipe names no size: it takes the base system's own, whatever that is.
+    const unnamed = try builder.ensureBuilt(gpa, &cfg, &plan, &fixtures.packages_only_resolved, &build);
+    plan.disk_mib = 2;
+    try testing.expect(unnamed.built);
+    try testing.expect(!(try builder.ensureBuilt(gpa, &cfg, &plan, &fixtures.packages_only_resolved, &build)).built);
+
+    const sized = try gpa.create(toml.Recipe);
+    defer gpa.destroy(sized);
+    sized.* = plan.recipe.*;
+    sized.computer.disk_mib = 30 * 1024;
+    plan.recipe = sized;
+    plan.disk_mib = 1;
     const first = try builder.ensureBuilt(gpa, &cfg, &plan, &fixtures.packages_only_resolved, &build);
     plan.disk_mib = 2;
     const second = try builder.ensureBuilt(gpa, &cfg, &plan, &fixtures.packages_only_resolved, &build);
