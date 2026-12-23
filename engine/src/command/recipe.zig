@@ -719,6 +719,11 @@ fn runRemoteSsh(
         .nothing => false,
         .gone => return .server_stopped,
     };
+    if (said) switch (form) {
+        .text => {},
+        // A shell that greets every command puts a line of its own before the first JSON line.
+        .json => _ = remote.passGreeting(child.fd, "{\"", @intCast(deadline.remainingMs() catch 0)),
+    };
     const output_failed = !(calls.passOn(out, child.fd, form, deadline) catch |err| switch (err) {
         error.ReadFailed => return .{ .recipe = read_fail },
         error.TimedOut => return .server_stopped,
@@ -1387,6 +1392,15 @@ test "what a host prints of a recipe reaches the terminal as text, and its JSON 
         try std.testing.expect(failed == null);
         try std.testing.expectEqualStrings(case[1], out.written());
     }
+    // What the server's shell greets every command with is no JSON.
+    const greets = try remote.writeFakeSsh(root, "ssh-greets", "printf 'Welcome to devbox\\n\\033]0;devbox\\007'\nprintf '{\"a\":1}\\n'", &ssh_buf);
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: Writer.Discarding = .init(&.{});
+    var world: World = .{ .gpa = gpa, .out = &out.writer, .err = &err.writer, .env = io.default_data.Env.process };
+    world.client.ssh_path = greets;
+    try std.testing.expect(try runRemoteSsh(&world, &out.writer, .json, "me@devbox", &.{ "ravine", "computers", "setup" }, null, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed) == null);
+    try std.testing.expectEqualStrings("{\"a\":1}\n", out.written());
 }
 
 test "a server that stops answering while a recipe is sent to it or built there is left once its time passed" {
