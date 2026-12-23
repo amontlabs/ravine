@@ -534,9 +534,11 @@ struct OverviewTimeRange: Equatable, Sendable {
     private enum Step {
         case minutes(Int), days(Int), months(Int), years(Int)
 
-        static let all: [Step] = [1, 5, 10, 15, 30, 60, 120, 240, 360, 720].map(Step.minutes)
-            + [1, 2, 7, 14].map(Step.days) + [1, 2, 3, 6].map(Step.months)
-            + [1, 2, 5, 10, 20, 50, 100, 200, 500].map(Step.years)
+        /// Every step, the shortest first: these many minutes, then days, months and years.
+        static func all(minutes: [Int]) -> [Step] {
+            minutes.map(Step.minutes) + [1, 2, 7, 14].map(Step.days) + [1, 2, 3, 6].map(Step.months)
+                + [1, 2, 5, 10, 20, 50, 100, 200, 500].map(Step.years)
+        }
 
         /// The least time between two marks of this step, in minutes.
         var leastMinutes: Double {
@@ -555,8 +557,17 @@ struct OverviewTimeRange: Equatable, Sendable {
     /// as `HH:MM`.
     func ticks(width: CGFloat, calendar: Calendar = WorkbenchFormat.calendar()) -> [Tick] {
         let usable = Double(max(1, width - Self.leftMargin - Self.rightMargin))
-        let pointsPerMinute = usable / max(1, spanNs / Double(Self.minuteNs))
-        let step = Step.all.first { $0.leastMinutes * pointsPerMinute >= 70 } ?? .years(500)
+        return ticks(
+            pointsPerMinute: usable / max(1, spanNs / Double(Self.minuteNs)), least: 70,
+            minutes: [1, 5, 10, 15, 30, 60, 120, 240, 360, 720], calendar: calendar)
+    }
+
+    /// The same for an axis of its own scale: marks at least `least` points apart, on `minutes` of the
+    /// clock while they fit, each a divisor of a day.
+    func ticks(
+        pointsPerMinute: Double, least: Double, minutes: [Int], calendar: Calendar = WorkbenchFormat.calendar()
+    ) -> [Tick] {
+        let step = Step.all(minutes: minutes).first { $0.leastMinutes * pointsPerMinute >= least } ?? .years(500)
         let start = Date(timeIntervalSince1970: Double(t0Ns) / 1_000_000_000)
         let end = Date(timeIntervalSince1970: Double(t1Ns) / 1_000_000_000)
 
