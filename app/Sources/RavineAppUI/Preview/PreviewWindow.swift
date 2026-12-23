@@ -2,6 +2,7 @@ import AppKit
 import Network
 import RavineAppCore
 import RavineClient
+import SwiftUI
 import WebKit
 
 /// The browser Ravine starts to preview a computer's ports: one window per computer, whose web
@@ -119,9 +120,20 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
     let computer: UInt64
     let proxyPort: UInt16
     private let rulesID: String
-    private let window: NSWindow
+    let window: NSWindow
     private let webView: WKWebView
     private var pending: URL?
+    /// The address the main frame was last sent to: what "Try again" loads.
+    private var asked: URL
+    /// The main frame shows a page.
+    private(set) var showsPage = false
+    /// Why the last page did not load, shown over the web view until a page does.
+    private(set) var failure: String?
+    /// The page that did not load is asked for again.
+    private(set) var isRetrying = false
+    /// The policy that last ended a navigation showed why.
+    private var policyGaveReason = false
+    private var failureView: NSHostingView<PreviewFailureView>?
     /// The content rules of `addresses` are in place: a load waits for them until then.
     private var ready = false
     private var onClose: (() -> Void)?
@@ -139,6 +151,7 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
         addresses = target.addresses
         rulesID = "ravine.preview.\(PortPreview.dataStoreID(history: target.history, computer: target.computer).uuidString)"
         pending = target.url
+        asked = target.url
         self.onClose = onClose
         let config = PreviewWebConfiguration.make(history: target.history, computer: target.computer, proxyPort: target.proxyPort)
         unguarded = !PreviewWebConfiguration.isGuarded(config.preferences)
@@ -150,9 +163,13 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.identifier = NSUserInterfaceItemIdentifier(RavineAccessibilityID.previewWindow)
-        window.contentView = webView
-        window.center()
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 1100, height: 760))
+        webView.frame = content.bounds
+        webView.autoresizingMask = [.width, .height]
+        content.addSubview(webView)
+        window.contentView = content
         super.init()
+        if !RavineMainWindow.place(window) { window.center() }
         webView.navigationDelegate = self
         webView.uiDelegate = self
         window.delegate = self
@@ -184,8 +201,8 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
             MainActor.assumeIsolated {
                 guard let self, asked == self.rulesAsked, !self.closed else { return }
                 guard let list else {
-                    self.window.subtitle = "Not loaded: content rules failed"
                     self.webView.stopLoading()
+                    self.show(failure: DesignCopy.Ports.previewRulesFailed)
                     return
                 }
                 // The old rules give way to the new ones in one step: no load sees neither.
@@ -203,12 +220,81 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
 
     func load(_ url: URL, title: String) {
         setTitle(title, url: url)
+        load(url)
+    }
+
+    private func load(_ url: URL) {
+        asked = url
+        if let failure { show(failure: failure, retrying: true) }
         guard ready else {
             pending = url
             return
         }
         webView.load(URLRequest(url: url))
     }
+
+    // MARK: A page that does not load
+
+    /// Loads the page that did not load again, and the content rules first when they failed.
+    func retry() {
+        load(asked)
+        if !ready { compileRules() }
+    }
+
+    /// The failure covers the web view.
+    var showsFailure: Bool { failureView?.superview != nil }
+
+    /// Covers the web view with why its page did not load: WebKit leaves it blank.
+    private func show(failure reason: String, retrying: Bool = false) {
+        guard !closed else { return }
+        failure = reason
+        isRetrying = retrying
+        let view = PreviewFailureView(reason: reason, isRetrying: retrying) { [weak self] in self?.retry() }
+        if let failureView {
+            failureView.rootView = view
+        } else if let content = window.contentView {
+            let hosting = NSHostingView(rootView: view)
+            // The window keeps the size its owner gave it.
+            hosting.sizingOptions = []
+            hosting.frame = content.bounds
+            hosting.autoresizingMask = [.width, .height]
+            content.addSubview(hosting)
+            failureView = hosting
+        }
+    }
+
+    private func clearFailure() {
+        failure = nil
+        isRetrying = false
+        failureView?.removeFromSuperview()
+        failureView = nil
+    }
+
+    private func navigationFailed(_ error: any Error) {
+        let error = error as NSError
+        // Another load took its place, and says how it ends itself.
+        if error.domain == NSURLErrorDomain, error.code == NSURLErrorCancelled { return }
+        // The navigation or response policy said no. A page already there stays; when there is
+        // none and the policy gave no reason, the answer was nothing the view can show.
+        if error.domain == "WebKitErrorDomain", error.code == Self.interruptedByPolicy {
+            if !policyGaveReason, failure != nil || !showsPage {
+                show(failure: DesignCopy.Ports.previewNotAPage)
+            }
+            return
+        }
+        // The proxy ends the connection when nothing listens on the port, so WebKit says only that
+        // it was lost.
+        let unanswered = [NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost, NSURLErrorTimedOut]
+        if error.domain == NSURLErrorDomain, unanswered.contains(error.code) {
+            show(failure: DesignCopy.Ports.previewNoAnswer
+                .replacingOccurrences(of: "{host}", with: asked.host(percentEncoded: false) ?? asked.absoluteString))
+        } else {
+            show(failure: error.localizedDescription)
+        }
+    }
+
+    /// WebKit's `WebKitErrorFrameLoadInterruptedByPolicyChange`, which Swift does not name.
+    private static let interruptedByPolicy = 102
 
     func bringForward() {
         window.makeKeyAndOrderFront(nil)
@@ -236,6 +322,7 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
         webView.uiDelegate = nil
         webView.configuration.userContentController.removeAllContentRuleLists()
         webView.removeFromSuperview()
+        clearFailure()
         let done = onClose
         onClose = nil
         done?()
@@ -247,7 +334,18 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
         _ webView: WKWebView, decidePolicyFor action: WKNavigationAction, preferences: WKWebpagePreferences,
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
-        decisionHandler(Self.allows(action, computer: computer, addresses: addresses) ? .allow : .cancel, preferences)
+        let allowed = Self.allows(action, computer: computer, addresses: addresses)
+        if action.targetFrame?.isMainFrame == true, let url = action.request.url {
+            if allowed {
+                asked = url
+                policyGaveReason = false
+            } else if !showsPage {
+                policyGaveReason = true
+                show(failure: DesignCopy.Ports.previewOutside
+                    .replacingOccurrences(of: "{host}", with: url.host(percentEncoded: false) ?? url.absoluteString))
+            }
+        }
+        decisionHandler(allowed ? .allow : .cancel, preferences)
     }
 
     /// The navigation policy: no download, no new window, a main frame only on this computer's
@@ -263,8 +361,35 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
         _ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
         decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
     ) {
+        // An error with nothing in it, as the preview proxy answers one, would show as a blank page.
+        if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
+           http.statusCode >= 400, http.expectedContentLength == 0 {
+            policyGaveReason = true
+            show(failure: DesignCopy.Ports.previewEmptyAnswer
+                .replacingOccurrences(of: "{status}", with: "\(http.statusCode)"))
+            decisionHandler(.cancel)
+            return
+        }
         // What the view cannot show would be downloaded.
         decisionHandler(response.canShowMIMEType ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        showsPage = true
+        clearFailure()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        navigationFailed(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        navigationFailed(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        showsPage = false
+        show(failure: DesignCopy.Ports.previewStopped)
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
@@ -329,6 +454,38 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
         type: WKMediaCaptureType, decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
     ) {
         decisionHandler(.deny)
+    }
+}
+
+/// What the preview window shows in place of a page that did not load.
+struct PreviewFailureView: View {
+    let reason: String
+    let isRetrying: Bool
+    let retry: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(spacing: 12) {
+            VStack(spacing: 4) {
+                Text(DesignCopy.Ports.previewFailedTitle)
+                    .font(.ravine(.body))
+                    .foregroundStyle(palette.ink)
+                Text(reason)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+            }
+            ActionButton(title: DesignCopy.Ports.previewRetry, size: .compact, isBusy: isRetrying, action: retry)
+                .accessibilityIdentifier(RavineAccessibilityID.previewRetry)
+        }
+        .frame(maxWidth: 360)
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.e1)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(RavineAccessibilityID.previewFailure)
     }
 }
 

@@ -19,6 +19,24 @@ enum RavineMainWindow {
         }
         NSApp.activate()
     }
+
+    /// Puts `window` over the main window, on its screen. macOS would choose the screen that has
+    /// the keyboard, or the one the window was last on, whichever screen Ravine is on now. With
+    /// no main window on screen, `window` stays where it is and this returns false.
+    @MainActor @discardableResult
+    static func place(_ window: NSWindow) -> Bool {
+        guard let main = current, main !== window, main.isVisible, let screen = main.screen else { return false }
+        window.setFrame(frame(of: window.frame.size, over: main.frame, in: screen.visibleFrame), display: false)
+        return true
+    }
+
+    /// The frame of a window of `size` centered over `main` and kept inside `screen`; one larger
+    /// than the screen keeps its title bar and left edge in it.
+    nonisolated static func frame(of size: NSSize, over main: NSRect, in screen: NSRect) -> NSRect {
+        let x = max(min((main.midX - size.width / 2).rounded(), screen.maxX - size.width), screen.minX)
+        let y = min(max((main.midY - size.height / 2).rounded(), screen.minY), screen.maxY - size.height)
+        return NSRect(origin: NSPoint(x: x, y: y), size: size)
+    }
 }
 
 /// Sets up the window this view lands in and reports whether it is full screen and where its
@@ -149,6 +167,48 @@ struct WindowChrome: NSViewRepresentable {
             // The toolbar came back, and the traffic lights with it.
             reportedInset = nil
             reportLeadingInset()
+        }
+    }
+}
+
+/// Keeps the window it is in on the main window's screen each time that window opens. SwiftUI
+/// centers a `Settings` window on the screen that has the keyboard the first time, then opens it
+/// where it last was, even once the main window is on another screen.
+struct OpensOnMainWindowsScreen: NSViewRepresentable {
+    func makeNSView(context: Context) -> AnchorView { AnchorView() }
+    func updateNSView(_ view: AnchorView, context: Context) {}
+
+    final class AnchorView: NSView {
+        /// The window is open and was put in place: from then on its owner moves it.
+        private var opened = false
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if let window { NotificationCenter.default.removeObserver(self, name: nil, object: window) }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            opened = false
+            guard let window else { return }
+            let center = NotificationCenter.default
+            // SwiftUI sets the window's frame after this view lands in it, and before it shows. A
+            // window shown while another app is active is not key: its occlusion tells instead.
+            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didChangeOcclusionStateNotification] {
+                center.addObserver(self, selector: #selector(didShow(_:)), name: name, object: window)
+            }
+            center.addObserver(
+                self, selector: #selector(willClose(_:)), name: NSWindow.willCloseNotification, object: window)
+        }
+
+        @objc private func didShow(_ notification: Notification) {
+            guard !opened, let window, window.isVisible else { return }
+            opened = true
+            if window.screen != RavineMainWindow.current?.screen { RavineMainWindow.place(window) }
+        }
+
+        @objc private func willClose(_ notification: Notification) {
+            opened = false
         }
     }
 }

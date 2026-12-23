@@ -386,6 +386,7 @@ public struct RavineAppScenes: Scene {
                 appearance: appearanceBinding,
                 quitBehavior: $quitBehavior
             )
+            .background(OpensOnMainWindowsScreen())
         }
 
         MenuBarExtra {
