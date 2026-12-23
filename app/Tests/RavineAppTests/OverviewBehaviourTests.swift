@@ -299,4 +299,35 @@ import Testing
         #expect(model.causalSpan(between: a, and: b) == span)
         #expect(model.causalSpan(between: b, and: a) == span)
     }
+
+    /// `last` was forked at #3 of `mid`, forked at #2 of `main` and dropped since: whether #1 is on the way
+    /// to #4 is not the app's to deny. Between checkpoints of computers that are all there, it is.
+    @Test func theWayThroughADroppedComputerIsTheEnginesToSay() {
+        func checkpoint(_ id: UInt64, parent: UInt64?) -> CheckpointRow {
+            Wire.decode(CheckpointRow.self, [
+                "id": id, "created_at_ns": Int64(id) * 1_000, "trigger": "asked", "label": NSNull(), "parent": Wire.null(parent),
+            ])
+        }
+        func lane(_ id: UInt64, from parent: (UInt64, UInt64)?, _ checkpoints: [CheckpointRow]) -> OverviewWorkbenchModel.Lane {
+            OverviewWorkbenchModel.Lane(
+                id: "c-\(id)", computerId: id, name: "c\(id)", state: .running, isGhost: false, ghostSubtitle: nil,
+                startNs: 0, endNs: 10_000, parentComputerId: parent?.0, parentCheckpointId: parent?.1, waitingLinkCount: 0,
+                checkpoints: checkpoints, restoreArcs: [], grainVersion: 0)
+        }
+        let model = OverviewWorkbenchModel(
+            lanes: [lane(1, from: nil, [checkpoint(1, parent: nil), checkpoint(2, parent: 1)]), lane(3, from: (2, 3), [checkpoint(4, parent: 3)]),
+                    lane(5, from: nil, [checkpoint(6, parent: nil)])],
+            range: OverviewTimeRange(t0Ns: 0, t1Ns: 10_000))
+        func span(_ a: (UInt64, UInt64), _ b: (UInt64, UInt64)) -> TimelineSpan? {
+            model.causalSpan(between: TimelineNodeKey(lane: a.0, checkpoint: a.1), and: TimelineNodeKey(lane: b.0, checkpoint: b.1))
+        }
+        let asked = TimelineSpan(computer: 3, span: ReceiptSpan(from: 1, to: 4))
+        #expect(span((1, 1), (3, 4)) == asked && span((3, 4), (1, 1)) == asked)
+        #expect(span((1, 2), (5, 6)) == nil, "both were set up from nothing")
+
+        let way = ReceiptWay(.init(id: 3, forkedAt: 3, checkpoints: [checkpoint(4, parent: 3)]), ancestors: [])
+        #expect(way.isOnTheWay(1, to: 4) == nil && way.isOnTheWay(3, to: 4) == true)
+        let known = ReceiptWay(.init(id: 5, forkedAt: nil, checkpoints: [checkpoint(6, parent: nil)]), ancestors: [])
+        #expect(known.isOnTheWay(1, to: 6) == false)
+    }
 }

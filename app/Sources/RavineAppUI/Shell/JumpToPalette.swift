@@ -320,7 +320,8 @@ struct JumpToPalette: View {
         let computers = store.fleetSummary.computers
         guard let owner = computers.first(where: { $0.id == store.activeComputerId && holds($0) }) ?? computers.first(where: holds)
         else { return .unmade(span, why: noOwner(of: to, in: store)) }
-        guard ReceiptWay(store: store, computer: owner.id).way(to: to).contains(from) else {
+        // What the app cannot tell is for the engine, which says so when there is no such receipt.
+        guard ReceiptWay(store: store, computer: owner.id).isOnTheWay(from, to: to) != false else {
             return .unmade(span, why: "#\(from) is not on the way to #\(to)")
         }
         return .receipt(owner, span)
