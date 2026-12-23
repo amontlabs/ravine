@@ -80,22 +80,23 @@ const wordy = [_][]const u8{ "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-", 
 
 /// Whether prefix `t` at `i` is a part of a word or a name, and starts no token. A letter or a digit
 /// before it makes it one, and small letters alone after `sk-admin-` and its like. Neither does when
-/// what follows is a key, or when the run ends at a line end, escape, NUL or non-text byte where a
-/// key may have been cut.
+/// what follows is a key, or when a short lowercase run ends at a line end, escape, NUL or non-text
+/// byte where a key may have been cut (while keeping path/ref segments and dotted filenames intact).
 fn isWord(bytes: []const u8, i: usize, t: []const u8) bool {
     if (!isAny(t, &wordy)) return false;
     const end = runEnd(bytes, i + t.len, token_span_max);
     const run = bytes[i + t.len .. end];
-    const cut = end == bytes.len or switch (bytes[end]) {
+    const is_path_or_ext = (i > 0 and bytes[i - 1] == '/') or std.mem.indexOfScalar(u8, run, '.') != null;
+    const cut = !is_path_or_ext and (end == bytes.len or switch (bytes[end]) {
         '\n', '\r', '\\', 0 => true,
         else => bytes[end] < 0x20 or bytes[end] >= 0x7f,
-    };
+    });
     if (std.mem.eql(u8, t, "sk-ant-") and startsKind(run, cut)) return false;
     if (i > 0 and std.ascii.isAlphanumeric(bytes[i - 1]) and !escapeEndsAt(bytes, i)) {
         return !hasForm(bytes, i, t) and !isRandom(denseStart(run));
     }
     if (!std.mem.startsWith(u8, t, "sk-")) return false;
-    if (cut) return false;
+    if (cut and run.len <= 8 and std.mem.indexOfAny(u8, run, "-_") == null) return false;
     return plain(run) >= 4 and std.mem.indexOfNone(u8, run, letters ++ "-_.") == null;
 }
 
@@ -373,7 +374,11 @@ test "an OpenAI or Anthropic key cut right after a few lowercase letters is stil
     for (cut_cases) |cs| {
         try testing.expect(tokenEnd(cs[0], 0, cs[1]) != null);
     }
-    // Identifier words followed by a newline or quote stay untouched.
+    // Identifier words, git refs and tracked filenames stay untouched.
     try testing.expect(tokenEnd("import \"./task-admin-list\n", 12, "sk-admin-") == null);
     try testing.expect(tokenEnd("\"sk-admin-list\"", 1, "sk-admin-") == null);
+    try testing.expect(tokenEnd("ref: refs/heads/sk-admin-list\n", 16, "sk-admin-") == null);
+    try testing.expect(tokenEnd("merge = refs/heads/sk-proj-setup\n", 19, "sk-proj-") == null);
+    try testing.expect(tokenEnd("src/sk-admin-list.ts\x00", 4, "sk-admin-") == null);
+    try testing.expect(tokenEnd("sk-proj-notes.md\x00", 0, "sk-proj-") == null);
 }
