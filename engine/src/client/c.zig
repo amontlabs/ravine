@@ -1182,7 +1182,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
             if (ok_inc) {
                 for (f.applied.items) |*rec| {
                     shown.receive(h_cur, rec) catch |err| switch (err) {
-                        error.HistoryMismatch, error.Gap, error.UnknownRow, error.TableFull => {
+                        error.HistoryMismatch, error.Gap, error.UnknownRow, error.IdNotNew, error.TableFull => {
                             ok_inc = false;
                             break;
                         },

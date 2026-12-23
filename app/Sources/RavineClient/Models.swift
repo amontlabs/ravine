@@ -866,10 +866,11 @@ public struct CheckpointDiff: Hashable, Sendable, Decodable {
     private enum Keys: String, CodingKey { case rows, gaps, omittedGaps }
 
     /// The rows of an answer come in pages, which two readings of the record can have made: of two
-    /// with one path, the first is kept.
+    /// with one path, the first is kept. A path is its bytes, as the computer's files have it: two
+    /// that differ only in how an accent is written are one `String` and two files.
     public init(rows: [DiffRow], gaps: [ReceiptFact]? = nil, omittedGaps: UInt32 = 0) {
-        var paths = Set<String>()
-        self.rows = rows.filter { paths.insert($0.path).inserted }
+        var paths = Set<[UInt8]>()
+        self.rows = rows.filter { paths.insert(Array($0.path.utf8)).inserted }
         self.gaps = gaps
         self.omittedGaps = omittedGaps
     }

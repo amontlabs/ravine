@@ -311,7 +311,8 @@ reply {
   on string id if whole_response {
     whole {
       if not said_id == text {
-        # Another response begins, which says its model and its outcome anew.
+        # Another reply: on a WebSocket each says its own model and how it ended, also when both
+        # are those of the reply before.
         set said_id = text
         reset said_model, said_stop
         fact reply_id text
