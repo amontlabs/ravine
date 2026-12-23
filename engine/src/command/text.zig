@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const extensions = @import("extensions");
 const io = @import("io");
 const table = @import("table.zig");
 
@@ -1086,6 +1087,13 @@ fn countOf(v: ?std.json.Value) ?i64 {
     };
 }
 
+fn isTrue(v: ?std.json.Value) bool {
+    return switch (v orelse return false) {
+        .bool => |b| b,
+        .null, .integer, .float, .number_string, .string, .array, .object => false,
+    };
+}
+
 /// A value the engine folded, as a person reads it: a number as the engine wrote it, text
 /// escaped, `""` for empty text, `-` for nothing, `yes` and `no`.
 fn writePanelValue(w: *Writer, v: std.json.Value) Error!void {
@@ -1146,6 +1154,8 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
         const rows = arrayOf(wo.get("rows")) orelse return error.NotAPanel;
         const seen = countOf(wo.get(if (table_kind) "groups" else "seen")) orelse return error.NotAPanel;
         try w.print(" ({d} {s}", .{ seen, if (table_kind) "groups" else "rows seen" });
+        // A table that keeps as many groups as it can counts the rows of every other in none.
+        if (table_kind and seen >= extensions.panel_groups_max and isTrue(wo.get("truncated"))) try w.writeAll(" or more");
         if (seen > rows.len) try w.print(", {d} shown", .{rows.len});
         try w.writeAll(")\n");
         if (rows.len == 0) {
@@ -1169,6 +1179,16 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "a panel that reaches its group limit says the count can be higher" {
+    const panel =
+        \\{"id":"p","title":"Files","where":"traffic","rows":"lines","read":257,"skipped":0,"counted":257,"calls_split":0,"widgets":[{"kind":"table","id":"paths","columns":[{"label":"Path"}],"rows":[["/a"]],"groups":256,"truncated":true}]}
+    ;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writePanel(testing.allocator, &out.writer, panel);
+    try testing.expect(std.mem.find(u8, out.written(), "paths (256 groups or more, 1 shown)") != null);
+}
 
 test "a panel is written as the engine folded it: its summaries, tables and lists, escaped" {
     const gpa = testing.allocator;
