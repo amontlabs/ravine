@@ -168,6 +168,10 @@ test "the build script installs Nix, builds pure, puts ~/.local/bin before the p
     defer gpa.free(script);
 
     try expectHolds(script, "stage='network'");
+    // A server that goes silent does not hold the build to its end: before anything is downloaded,
+    // each curl is told to give one up, and one that is only slow is not.
+    const limits = std.mem.indexOf(u8, script, "printf 'connect-timeout = 20\\nspeed-limit = 1\\nspeed-time = 60\\n' > \"$dir/.curlrc\"\nexport CURL_HOME=\"$dir\"\n") orelse return error.TestUnexpectedResult;
+    try testing.expect(limits < std.mem.indexOf(u8, script, "  curl --proto").?);
     try expectHolds(script, "--pure-eval");
     try expectHolds(script, "--no-write-lock-file");
     try expectHolds(script, "export PATH=\"$HOME/.local/bin:/nix/var/nix/profiles/ravine/bin:$PATH\"");

@@ -449,7 +449,7 @@ pub const specs = [_]Spec{
             .{ .name = "host", .value = .{ .text = api.Host.capacity }, .flag = false, .required = false, .rule = .host, .about = "A host name, such as pypi.org." },
             flag("service", .{ .number = .{ .min = 1, .max = std.math.maxInt(u16) } }, "A port of your Mac's loopback the computer is granted, from 1024, in place of the host."),
             flag("method", .{ .text = api.RuleMethod.capacity }, "Only requests of this method, in capital letters, such as POST."),
-            flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: no ;, escaped slash, or . or .. segment."),
+            flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: the part before the ?, with no space, ;, escaped slash, or . or .. segment."),
             flag("field", .{ .text = api.FieldKey.capacity }, "For a service: the top-level key of the JSON body to match, such as model. It needs one of --equals, --prefix and --suffix."),
             list("equals", .{ .text = api.FieldValue.capacity }, false, api.field_values_max, "The field's whole value is this one, or another of those given."),
             list("prefix", .{ .text = api.FieldValue.capacity }, false, api.field_values_max, "The field's value starts with this one, or another of those given, such as llama3:."),

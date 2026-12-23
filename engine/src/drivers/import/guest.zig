@@ -323,8 +323,8 @@ fn zList(arena: std.mem.Allocator, items: []const []const u8) StartError![*:null
 /// take, and the end of its input, move the clock on; what the child prints never does, so a
 /// computer cannot hold a session open by printing.
 pub const Deadlines = struct {
-    /// Until the child first takes input after the engine waited on it: ssh's connection and
-    /// sign-in.
+    /// With nothing taken, until the child first takes input after the engine waited on it: ssh's
+    /// connection and sign-in. A child that keeps up with a slow disk is never waited on.
     first_ms: u32 = 30_000,
     /// With nothing taken once it has, and from the end of its input to its end.
     stall_ms: u32 = 60_000,
@@ -400,7 +400,7 @@ pub const Session = struct {
         const now = sys.tryAwakeNs() catch return true;
         const ms = std.time.ns_per_ms;
         if (now -| s.started_ns > @as(u64, s.deadlines.total_ms) * ms) return true;
-        if (!s.alive) return now -| s.started_ns > @as(u64, s.deadlines.first_ms) * ms;
+        if (!s.alive) return now -| s.last_ns > @as(u64, s.deadlines.first_ms) * ms;
         return now -| s.last_ns > @as(u64, s.deadlines.stall_ms) * ms;
     }
 
@@ -1279,4 +1279,20 @@ test "guest stage, commit, deadline and safety checks run concurrently" {
         Cases.diskFullLocale,
         Cases.refuseWithoutFlockOrGnuMv,
     });
+}
+
+test "a computer that keeps up with a slow disk is not cut at the first wait" {
+    var stop: std.atomic.Value(bool) = .init(false);
+    const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "cat >/dev/null; printf staged" }, &.{"PATH=/usr/bin:/bin"});
+    var s = Session.begin(proc, &stop, .{ .first_ms = 1000, .stall_ms = 1000, .total_ms = 60_000 });
+    const piece: [1024]u8 = @splat(0);
+    for (0..80) |_| {
+        sys.sleepMs(20);
+        s.writeAll(&piece) catch |err| {
+            s.abort();
+            return err;
+        };
+    }
+    const ended = try s.finish();
+    try testing.expectEqualStrings("staged", ended.answer);
 }

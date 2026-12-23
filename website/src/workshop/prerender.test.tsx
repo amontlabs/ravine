@@ -6,6 +6,7 @@ import { readBuildData } from './data';
 import { PROPOSALS_URL, PROPOSE_URL } from './links';
 import { clientBuildData } from './plan';
 import { inject, prerender } from './prerender';
+import { takeOver } from './takeover';
 
 const REPOSITORY = resolve(process.cwd(), '..');
 const realData = readBuildData(REPOSITORY);
@@ -38,6 +39,42 @@ describe('prerender.tsx', () => {
     const texts = (root: Element) => [...root.querySelectorAll('.ws-head, .ws-pillar-cell, .ws-prop-band, .ws-bottom')].map((node) => node.textContent);
     expect(texts(container)).toEqual(texts(built));
     expect(fetched).not.toHaveBeenCalled();
+  });
+
+  /** The page as the build wrote it, used before the script takes over in `use`. */
+  const takenOver = (use: (root: HTMLElement) => void, check: (root: HTMLElement) => void) => {
+    const root = document.body.appendChild(document.createElement('div'));
+    root.innerHTML = prerender(realData).root;
+    use(root);
+    let react: ReturnType<typeof takeOver>;
+    act(() => { react = takeOver(root, <App data={clientBuildData(realData)} />); });
+    try {
+      check(root);
+    } finally {
+      act(() => react.unmount());
+      root.remove();
+    }
+  };
+  const field = (root: HTMLElement) => root.querySelector<HTMLInputElement>('[data-slash-focus]')!;
+
+  it('keeps what was typed in the search before the script arrived, and searches for it', () => {
+    takenOver((root) => {
+      field(root).focus();
+      field(root).value = 'checkpoint';
+      field(root).setSelectionRange(5, 5);
+    }, (root) => {
+      expect(field(root).value).toBe('checkpoint');
+      expect(document.activeElement).toBe(field(root));
+      expect(field(root).selectionStart).toBe(5);
+      expect(root.querySelector('.ws-cap-band .ws-band-title')?.textContent).toBe('Search “checkpoint”');
+    });
+  });
+
+  it('keeps the keyboard where it was when the script takes over', () => {
+    const card = (root: HTMLElement) => root.querySelector<HTMLElement>('.ws-pillar-cell[data-area="rules"]')!;
+    takenOver((root) => card(root).focus(), (root) => expect(document.activeElement).toBe(card(root)));
+    // Nothing held the focus: nothing takes it.
+    takenOver(() => {}, () => expect(document.activeElement).toBe(document.body));
   });
 
   it('injects markup into the template and rejects templates missing required containers', () => {

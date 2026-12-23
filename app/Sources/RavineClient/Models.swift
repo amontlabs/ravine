@@ -653,8 +653,23 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     /// A line of a service has no host, and is answered only Allow once or Deny.
     public let service: UInt16
 
+    /// Whether the line is answered for this request alone, by Allow once or Deny: no rule comes of it.
+    public var isAnsweredOnce: Bool { isServiceCall || !hostTakesARule }
+
     /// Whether the line holds a call to a service on your Mac.
     public var isServiceCall: Bool { service != 0 }
+
+    /// Whether a rule can name its host. One such as `my_app.example.com` can be in none, so its
+    /// line is answered only Allow once or Deny, as the engine holds it (`input.validHost`).
+    public var hostTakesARule: Bool {
+        let labels = host.utf8.split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+        guard labels.count >= 2, let first = labels.last?.first, (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(first) else { return false }
+        let hyphen = UInt8(ascii: "-")
+        return labels.allSatisfy { label in
+            !label.isEmpty && label.first != hyphen && label.last != hyphen
+                && label.allSatisfy { $0 == hyphen || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+        }
+    }
 
     /// Whether the line holds a whole connection, whose requests Ravine does not read. The method says
     /// so, and not the port, which a request Ravine read can have too.

@@ -23,16 +23,18 @@ pub const Taken = struct {
     has_cutoffs: bool = false,
 };
 
-/// The most hosts kept seen, and denied: those past them are not kept.
-pub const hosts_max = 64;
+/// The most hosts kept seen, and denied: of those past them it is only known that there are more.
+pub const hosts_max = 4096;
 
 /// Hosts, each once, in the order the record first names them, each the key of its name
 /// (`recorder.named`).
 pub const Hosts = struct {
-    items: std.ArrayList(Host) = .empty,
+    /// The hosts by their keys, which it owns.
+    items: std.StringArrayHashMapUnmanaged(Host) = .empty,
+    /// The first line that names a host not kept, null when every host is.
+    past_at: ?u64 = null,
 
     pub const Host = struct {
-        key: []u8,
         /// The first line that names it.
         at: u64,
         /// The first line that holds its name as text, null when every one holds only the list of
@@ -41,40 +43,39 @@ pub const Hosts = struct {
     };
 
     pub fn deinit(self: *Hosts, gpa: std.mem.Allocator) void {
-        for (self.items.items) |h| gpa.free(h.key);
+        for (self.items.keys()) |key| gpa.free(key);
         self.items.deinit(gpa);
     }
 
     pub fn has(self: *const Hosts, host: []const u8) bool {
-        return self.find(host) != null;
-    }
-
-    fn find(self: *const Hosts, host: []const u8) ?*Host {
-        for (self.items.items) |*h| if (std.mem.eql(u8, h.key, host)) return h;
-        return null;
+        return self.items.contains(host);
     }
 
     /// Keeps `host`, which line `at` names, when it is new and there is room.
     fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8, at: u64, as_text: bool) error{OutOfMemory}!void {
         const text_at = if (as_text) at else null;
-        if (self.find(host)) |h| {
+        if (self.items.getPtr(host)) |h| {
             h.text_at = h.text_at orelse text_at;
             return;
         }
-        if (self.items.items.len >= hosts_max) return;
+        if (self.items.count() >= hosts_max) {
+            self.past_at = self.past_at orelse at;
+            return;
+        }
         try self.items.ensureUnusedCapacity(gpa, 1);
-        self.items.appendAssumeCapacity(.{ .key = try gpa.dupe(u8, host), .at = at, .text_at = text_at });
+        self.items.putAssumeCapacityNoClobber(try gpa.dupe(u8, host), .{ .at = at, .text_at = text_at });
     }
 
     /// Forgets what the lines after `last` say.
     fn keepTo(self: *Hosts, gpa: std.mem.Allocator, last: u64) void {
-        while (self.items.items.len > 0) {
-            const h = self.items.items[self.items.items.len - 1];
-            if (h.at <= last) break;
-            gpa.free(h.key);
-            self.items.items.len -= 1;
+        if (self.past_at) |at| if (at > last) {
+            self.past_at = null;
+        };
+        while (self.items.count() > 0) {
+            if (self.items.values()[self.items.count() - 1].at <= last) break;
+            gpa.free(self.items.pop().?.key);
         }
-        for (self.items.items) |*h| if (h.text_at) |at| if (at > last) {
+        for (self.items.values()) |*h| if (h.text_at) |at| if (at > last) {
             h.text_at = null;
         };
     }
@@ -258,10 +259,11 @@ const Reader = struct {
         } else null;
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
             var name_buf: std.ArrayList(u8) = .empty;
-            if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| {
-                const list = if (deniedLine(l)) &index.denied else &index.seen;
+            // A connection that ended before it named a host has an address alone: it is of no host.
+            if (try recorder.named.keyOf(r.arena.allocator(), &name_buf, l.object, "host")) |host| if (host.len > 0) {
+                const list = if (receipts.refusedConnection(l)) &index.denied else &index.seen;
                 try list.note(r.gpa, host, line.at.seq, receipts.strField(l.object, "host") != null);
-            }
+            };
         }
         // The taps take a line whole or not at all, last of what may fail: a line the index does not
         // count as read is not in them, and the next read takes it once.
@@ -277,16 +279,6 @@ const Reader = struct {
         return line.at.seq < r.last;
     }
 };
-
-/// Whether a `host_reached` line says the boundary refused the connection.
-fn deniedLine(l: *const receipts.Line) bool {
-    if (l.object.get("denied")) |v| switch (v) {
-        .bool => |b| if (b) return true,
-        .null, .integer, .float, .number_string, .string, .array, .object => {},
-    };
-    const way = receipts.strField(l.object, "way") orelse return false;
-    return std.mem.eql(u8, way, "refused");
-}
 
 /// Whether a checkpoint's line says it was taken, not restored.
 pub fn takenMark(l: *const receipts.Line) bool {
@@ -413,17 +405,16 @@ test "an index of a scope that goes back holds what one made afresh does" {
         .{ .kind = "control", .text = "count={\"id\":9,\"n\":1};control=\"checkpoint_moment\";since=1", .engine = false, .by = .{ .outside_fact = .disk_tap } },
         .{ .kind = "file_change", .text = "count={\"id\":9,\"n\":2};op=\"create\";path=\"/f\";since=1", .engine = false, .by = .{ .outside_fact = .disk_tap } },
         .{ .kind = "gap", .text = "count={\"id\":9};first=3;missing=2", .engine = false, .by = .{ .outside_fact = .recorder } },
+        .{ .kind = "gap", .text = "missing=4;first_line=2;cause=\"changed\";named={\"seq\":5,\"hash\":\"00\"};kept=null", .engine = false, .by = .{ .outside_fact = .recorder } },
         // A number no checkpoint has: the record does not read past it.
         .{ .kind = "computer_checkpoint", .text = "checkpoint=4;taken=true;parent=0" },
     };
     const same = struct {
         fn hosts(want: *const Hosts, got: *const Hosts) !void {
-            try std.testing.expectEqual(want.items.items.len, got.items.items.len);
-            for (want.items.items, got.items.items) |w, g| {
-                try std.testing.expectEqualStrings(w.key, g.key);
-                try std.testing.expectEqual(w.at, g.at);
-                try std.testing.expectEqual(w.text_at, g.text_at);
-            }
+            try std.testing.expectEqual(want.past_at, got.past_at);
+            try std.testing.expectEqual(want.items.count(), got.items.count());
+            for (want.items.keys(), got.items.keys()) |w, g| try std.testing.expectEqualStrings(w, g);
+            for (want.items.values(), got.items.values()) |w, g| try std.testing.expectEqual(w, g);
         }
     };
     var went_back: u64 = 0;
@@ -468,6 +459,7 @@ test "an index of a scope that goes back holds what one made afresh does" {
             for (fresh.taken.items, index.taken.items) |want, got| try std.testing.expectEqual(want, got);
             try same.hosts(&fresh.seen, &index.seen);
             try same.hosts(&fresh.denied, &index.denied);
+            try std.testing.expectEqualSlices(receipts.tap.Taps.Loss, fresh.taps.losses.items, index.taps.losses.items);
             for (std.enums.values(receipts.tap.Which)) |w| {
                 const want = fresh.taps.of.getPtrConst(w);
                 const got = index.taps.of.getPtrConst(w);
@@ -481,4 +473,29 @@ test "an index of a scope that goes back holds what one made afresh does" {
         }
     }
     try std.testing.expect(went_back > 300 and unreadable > 25);
+}
+
+test "of the hosts past the most kept it is known that there are more, until the record goes back before them" {
+    const gpa = std.testing.allocator;
+    var hosts: Hosts = .{};
+    defer hosts.deinit(gpa);
+    var buf: [32]u8 = undefined;
+    for (1..hosts_max + 3) |at| {
+        try std.testing.expectEqual(at > hosts_max + 1, hosts.past_at != null);
+        try hosts.note(gpa, try std.fmt.bufPrint(&buf, "h{d}.example", .{at}), at, true);
+    }
+    try std.testing.expectEqual(hosts_max, hosts.items.count());
+    try std.testing.expect(!hosts.has("h4097.example"));
+    try std.testing.expectEqual(hosts_max + 1, hosts.past_at.?);
+    // Named again, one that is kept is not one more.
+    try hosts.note(gpa, "h1.example", hosts_max + 3, true);
+    hosts.keepTo(gpa, hosts_max + 1);
+    try std.testing.expectEqual(hosts_max + 1, hosts.past_at.?);
+    hosts.keepTo(gpa, hosts_max);
+    try std.testing.expectEqual(null, hosts.past_at);
+    try std.testing.expectEqual(hosts_max, hosts.items.count());
+    hosts.keepTo(gpa, 2);
+    try std.testing.expectEqual(2, hosts.items.count());
+    try hosts.note(gpa, "h5000.example", 3, true);
+    try std.testing.expect(hosts.has("h5000.example"));
 }

@@ -712,7 +712,7 @@ fn readOne(s: *Session, comptime action: Action, payload: *const PayloadOf(actio
         .refused => |code| return .{ .refused = code },
     };
     try showOne(s, action, v);
-    if (table.Line(action) == api.HostLists) try sayFullLists(s, payload.computer, v);
+    if (table.Line(action) == api.HostLists) try sayHostsLeftOut(s, payload.computer, v, (try s.reads()).negotiatedVersion());
     if (comptime table.specOf(action).passes) |field| {
         if (!@field(v.*, field)) return .check_failed;
     }
@@ -725,12 +725,23 @@ fn showOne(s: *Session, comptime action: Action, v: *const table.Line(action)) R
     try text.writeFields(s.world.gpa, s.world.out, T, v);
 }
 
-/// Says on standard error that a list of hosts reached or denied is full, and the command that
-/// prints every one: the engine lists the first of each, and drops those after without a count.
-fn sayFullLists(s: *Session, computer: api.ComputerId, v: *const api.HostLists) RunError!void {
-    if (!v.seen.isFull() and !v.denied.isFull()) return;
+/// Says on standard error that hosts reached or denied are left out of the lists, and the command
+/// that prints every one. An engine of protocol 10 lists the last of each and counts the others; one
+/// from before it lists the first and drops those after without a word.
+fn sayHostsLeftOut(s: *Session, computer: api.ComputerId, v: *const api.HostLists, version: u16) RunError!void {
+    const counts = version >= 10;
+    if (counts and v.seen_left_out == 0 and v.denied_left_out == 0) return;
+    if (!counts and !v.seen.isFull() and !v.denied.isFull()) return;
+    var said_buf: [256]u8 = undefined;
+    const said = (if (counts)
+        std.fmt.bufPrint(&said_buf, "The last {d} hosts reached and {d} denied are listed: {d} and {d} from before them are left out.", .{ v.seen.items.len, v.denied.items.len, v.seen_left_out, v.denied_left_out })
+    else
+        std.fmt.bufPrint(&said_buf, "At most {d} hosts reached and {d} denied are listed, the first of each: one after them is left out.", .{ v.seen.items.len, v.denied.items.len })) catch |err| switch (err) {
+        // Four numbers are far shorter than what is left of the buffer.
+        error.NoSpaceLeft => return,
+    };
     var buf: [512]u8 = undefined;
-    const note = std.fmt.bufPrint(&buf, "At most {d} hosts reached and {d} denied are listed, the first of each: one after them is left out. The record holds every one: ravine record query {d} --kind host-reached{f}", .{ v.seen.items.len, v.denied.items.len, @backingInt(computer), s.machine().flag() }) catch |err| switch (err) {
+    const note = std.fmt.bufPrint(&buf, "{s} The record holds every one: ravine record query {d} --kind host-reached{f}", .{ said, @backingInt(computer), s.machine().flag() }) catch |err| switch (err) {
         // A server's name is far shorter than what is left of the buffer.
         error.NoSpaceLeft => return,
     };

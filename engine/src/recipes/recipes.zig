@@ -15,6 +15,7 @@
 //! - `store`: the registry of recipes with their v2 locks, and what names a kept disk;
 //! - `builder`: the disk of a recipe built once in a computer of its own, checked, kept, and
 //!   copied with a new identity for every computer made from it;
+//! - `machine`: the CPUs and the memory a computer made from a recipe keeps in its folder;
 //! - `helper_build`: the build computer as `ravine-helper` runs one, and the script sent to it;
 //! - `claim`: the copy laid for a computer the engine is about to set up, which its setup takes.
 
@@ -26,6 +27,7 @@ pub const resolve = @import("resolve.zig");
 pub const checked = @import("checked.zig");
 pub const store = @import("store.zig");
 pub const builder = @import("builder.zig");
+pub const machine = @import("machine.zig");
 pub const helper_build = @import("helper_build.zig");
 pub const claim = @import("claim.zig");
 
@@ -45,6 +47,7 @@ test {
     _ = checked;
     _ = store;
     _ = builder;
+    _ = machine;
     _ = helper_build;
     _ = claim;
     _ = @import("toml_test.zig");

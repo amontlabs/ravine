@@ -106,6 +106,9 @@ pub const Facts = struct {
     deniedFn: *const fn (ptr: *anyopaque, name: []const u8, qtype: u16, rule: []const u8, reason: []const u8, version: u64) void,
     /// The first lookup of a name: the earliest sign of a host seen for the first time.
     firstSeenFn: *const fn (ptr: *anyopaque, name: []const u8) void,
+    /// A lookup that failed because the resolver could not be dialed, and why.
+    /// Null uses the ordinary failed-lookup callback.
+    notAskedFn: ?*const fn (ptr: *anyopaque, name: []const u8, qtype: u16, why: net.NotDialed) void = null,
 };
 
 /// The policy the resolver answers by: the one in force when each lookup is answered.
@@ -316,16 +319,16 @@ fn sameQuestion(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a[0..n], b[0..n]) and std.mem.eql(u8, a[n..], b[n..]);
 }
 
-/// Reads a query. Null when it is not even one to answer: shorter than a header, or an answer.
+/// Reads a query. Null when it is not even one to answer: shorter than a header, an answer, or
+/// anything but one question alone. The network stack makes each of its queries of one question,
+/// whatever a program sent it: any other message on the resolver's port is another program's of this
+/// machine, or a web page's request, and neither is a lookup of the computer's.
 pub fn parseQuery(msg: []const u8) ?Query {
     if (msg.len < 12) return null;
     const flags = readU16(msg, 2);
     if (flags & flag_qr != 0) return null;
+    if (readU16(msg, 4) != 1 or readU16(msg, 6) != 0 or readU16(msg, 8) != 0) return null;
     var q: Query = .{ .id = readU16(msg, 0), .rd = flags & flag_rd != 0, .opcode = @intCast((flags >> 11) & 0xf) };
-    if (readU16(msg, 4) != 1 or readU16(msg, 6) != 0 or readU16(msg, 8) != 0) {
-        q.malformed = true;
-        return q;
-    }
     const end = readQueryName(msg, 12, &q.name) orelse {
         q.malformed = true;
         return q;
@@ -774,7 +777,31 @@ pub const ResolvedCache = struct {
 
 // ---- Asking upstream -------------------------------------------------------------------------
 
-pub const ExchangeError = error{ Unreachable, Malformed };
+pub const ExchangeError = error{
+    Unreachable,
+    Malformed,
+    /// Nothing was sent: the default route leaves by a tunnel, or there is none.
+    TunnelDefault,
+    NoRoute,
+};
+
+/// Why the resolver could not be dialed.
+fn undialed(err: net.DialError) ExchangeError {
+    return switch (err) {
+        error.TunnelDefault => error.TunnelDefault,
+        error.NoRoute => error.NoRoute,
+        error.Denied, error.Closed, error.TimedOut => error.Unreachable,
+    };
+}
+
+/// The route error that prevented an attempt to reach the resolver.
+fn notDialed(err: ExchangeError) ?net.NotDialed {
+    return switch (err) {
+        error.TunnelDefault => .tunnel_default,
+        error.NoRoute => .no_route,
+        error.Unreachable, error.Malformed => null,
+    };
+}
 
 /// Asks `up` the question of `q`, and rewrites its answer into `out`. Over UDP first, `tries`
 /// times; over TCP when the answer was cut, or when `tcp` says the computer asked over TCP.
@@ -804,7 +831,7 @@ pub fn exchangeBy(up: Upstream, q: *const Query, tcp: bool, out: []u8, deadline:
 }
 
 fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, deadline: i64) ExchangeError![]const u8 {
-    const fd = net.udpSocket(up.address, up.dial) catch return error.Unreachable;
+    const fd = net.udpSocket(up.address, up.dial) catch |err| return undialed(err);
     defer net.close(fd);
     var tries: u8 = 0;
     while (tries < up.tries) : (tries += 1) {
@@ -836,7 +863,7 @@ fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeErr
     var dial = up.dial;
     dial.cancel = up.cancel;
     dial.also = up.cut;
-    const fd = net.connectTcpWith(up.address, net.leftMs(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
+    const fd = net.connectTcpWith(up.address, net.leftMs(deadline) catch return error.Unreachable, dial) catch |err| return undialed(err);
     var s: net.Stream = .{ .fd = fd, .cancel = up.cancel, .also = up.cut };
     defer s.end(false);
     var len_buf: [2]u8 = undefined;
@@ -893,6 +920,12 @@ pub const Resolver = struct {
     fn fact(r: *Resolver, name: []const u8, qtype: u16, outcome: Outcome) void {
         const f = r.facts orelse return;
         f.lookupFn(f.ptr, name, qtype, outcome);
+    }
+
+    fn notAsked(r: *Resolver, name: []const u8, qtype: u16, why: net.NotDialed) void {
+        const f = r.facts orelse return;
+        const tell = f.notAskedFn orelse return r.fact(name, qtype, .failed);
+        tell(f.ptr, name, qtype, why);
     }
 
     fn firstSeen(r: *Resolver, name: []const u8) void {
@@ -1005,8 +1038,8 @@ pub const Resolver = struct {
         r.firstSeen(name);
         var up = r.upstream;
         up.cancel = cancel;
-        const got = exchangeBy(up, &q, tcp, out, deadline) catch {
-            r.fact(name, q.qtype, .failed);
+        const got = exchangeBy(up, &q, tcp, out, deadline) catch |err| {
+            if (notDialed(err)) |why| r.notAsked(name, q.qtype, why) else r.fact(name, q.qtype, .failed);
             return local(&q, rcode_servfail, out);
         };
         r.fact(name, q.qtype, .forwarded);
@@ -1042,6 +1075,7 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
     if (!isHostNameText(host) or looksLikeAddress(host) or policy.namesInside(host) or isPrivateReverse(host)) return .not_found;
     var refused = false;
     var failed = false;
+    var not_dialed: ?net.NotDialed = null;
     var wire: [255]u8 = undefined;
     const w = wireOf(host, &wire) orelse return .not_found;
     for ([_]u16{ type_a, type_aaaa }) |qtype| {
@@ -1055,8 +1089,9 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
         q.name.len = @intCast(trimmed.len);
         _ = std.ascii.lowerString(q.name.buf[0..trimmed.len], trimmed);
         var buf: [message_max]u8 = undefined;
-        const got = exchange(up, &q, false, &buf) catch {
+        const got = exchange(up, &q, false, &buf) catch |err| {
             failed = true;
+            if (notDialed(err)) |why| not_dialed = why;
             continue;
         };
         if (got.found_len > 0) {
@@ -1069,6 +1104,7 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
         if (got.rcode != rcode_noerror and got.rcode != rcode_nxdomain) failed = true;
     }
     if (refused) return .refused;
+    if (not_dialed) |why| return .{ .not_dialed = why };
     if (failed) return .no_answer;
     return .not_found;
 }
@@ -1405,7 +1441,9 @@ pub const Server = struct {
             readFull(&stream, &len_buf, deadline) catch return;
             const len = std.mem.readInt(u16, &len_buf, .big);
             readFull(&stream, in[0..len], deadline) catch return;
-            // One deadline from the first byte of the query to the last of the answer.
+            // One deadline from the first byte of the query to the last of the answer. A message
+            // that is no query ends the connection: a web page's request, whose first bytes read as
+            // a length, would otherwise carry a query of the page's own after it.
             const reply = s.resolver.answerBy(in[0..len], true, out, deadline, s.cancel_pipe[0]) orelse return;
             std.mem.writeInt(u16, &len_buf, @intCast(reply.len), .big);
             stream.writeAll(&len_buf, net.leftMs(deadline) catch return) catch return;
@@ -1875,7 +1913,7 @@ test "a limited computer that asks on unlisted hosts gets a placeholder for them
     var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = &cache, .placeholders = &table };
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;
-    // A host on no list: a placeholder in 198.18.0.0/15, the same one asked again, and its
+    // A host on no list: a placeholder address, the same one asked again, and its
     // other record types answered empty, all without a word upstream (`NoUnlistedUpstreamDns`).
     const first = try Read.of(r.answer(testQuery(20, "new.example", type_a, true, &qbuf), false, &out).?);
     try testing.expectEqual(rcode_noerror, first.rcode);
@@ -2022,6 +2060,72 @@ test "the resolver answers over UDP and TCP on loopback, and asks again over TCP
     try testing.expectEqual(@as(u16, 1), (try Read.of(out[0..len])).an);
     // Over UDP, cut, then over TCP; then once over TCP, as the computer asked.
     try testing.expectEqual(@as(usize, 3), mock.count());
+}
+
+test "a message that is not one question, as a web page's request to the resolver's port is, ends its connection and writes no lookup" {
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"closed","roots":"r"}
+    );
+    defer p.deinit();
+    var cache: ResolvedCache = .{};
+    var facts: TestFacts = .{};
+    var r: Resolver = .{ .policy = p.of(), .cache = &cache, .facts = facts.of() };
+    var server: Server = .{ .resolver = &r };
+    try server.start();
+    var stopped = false;
+    defer if (!stopped) server.stop();
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+
+    // `PO` reads as the length of a message, 0x504f bytes: a page chooses what comes after it.
+    const head = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 24576\r\n\r\n";
+    var request: [head.len + 24576]u8 = @splat('a');
+    @memcpy(request[0..head.len], head);
+    const hidden = testQuery(9, "customer-dump.evil.example", type_a, false, &qbuf);
+    const at = 2 + 0x504f;
+    writeU16(&request, at, @intCast(hidden.len));
+    @memcpy(request[at + 2 ..][0..hidden.len], hidden);
+    {
+        const fd = try net.connectTcpWith(server.address(), 1000, .{ .test_unchecked = true });
+        var s: net.Stream = .{ .fd = fd };
+        defer s.end(false);
+        // The connection may end before all of it went.
+        s.writeAll(&request, 1000) catch |err| switch (err) {
+            error.Closed, error.TimedOut => {},
+        };
+        const got = s.read(&out, 3000) catch |err| switch (err) {
+            error.Closed => 0,
+            error.TimedOut => return err,
+        };
+        try testing.expectEqual(@as(usize, 0), got);
+    }
+    // Over UDP, what a page's call sends to a STUN server it names.
+    const fd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
+    defer net.close(fd);
+    try net.sendTo(fd, "\x00\x01\x00\x00\x21\x12\xa4\x42abcdefghijkl", server.address());
+    // A program's lookup of a name no host has is one question: refused, and recorded.
+    const odd = testQuery(10, "a b.example", type_a, false, &qbuf);
+    try net.sendTo(fd, odd, server.address());
+    const got = try net.recvFrom(fd, &out, 3000);
+    try testing.expectEqual(@as(u16, 10), readU16(out[0..got.n], 0));
+    try testing.expectEqual(@as(u16, rcode_formerr), readU16(out[0..got.n], 2) & 0xf);
+    const tfd = try net.connectTcpWith(server.address(), 1000, .{ .test_unchecked = true });
+    {
+        var s: net.Stream = .{ .fd = tfd };
+        defer s.end(false);
+        // Its connection goes on.
+        for (0..2) |_| {
+            var len_buf: [2]u8 = undefined;
+            writeU16(&len_buf, 0, @intCast(odd.len));
+            try s.writeAll(&len_buf, 1000);
+            try s.writeAll(odd, 1000);
+            try readFull(&s, &len_buf, net.monotonicMs() + 3000);
+            try readFull(&s, out[0..readU16(&len_buf, 0)], net.monotonicMs() + 3000);
+        }
+    }
+    server.stop();
+    stopped = true;
+    try testing.expectEqual(@as(usize, 3), facts.lookups);
 }
 
 test "the boundary's own lookups: addresses in other notations are never asked, private answers refused" {

@@ -7,7 +7,7 @@ import { featureBadge, featurePip, pillarForPart } from './plan';
 import type { PillarGroup, Plan, Row } from './plan';
 import type { FeatureLens } from './routes';
 import { SculptureMap } from './SculptureMap';
-import { CodeName, RichText } from './RichText';
+import { CodeName, plainName, RichText } from './RichText';
 import type { NotesLoader } from './useNotes';
 
 function sortFeatures(rows: Row[]): Row[] {
@@ -20,8 +20,11 @@ function sortFeatures(rows: Row[]): Row[] {
 }
 
 function matchesSearch(row: Row, needle: string, partTitle: string, pillarTitle: string): boolean {
-  return row.name.toLowerCase().includes(needle)
-    || (row.what?.toLowerCase().includes(needle) ?? false)
+  // The page shows the plan's `code` without its backticks: a feature is found by what is read, or as the plan has it.
+  const holds = (text: string | null) => text !== null
+    && (text.toLowerCase().includes(needle) || plainName(text).toLowerCase().includes(needle));
+  return holds(row.name)
+    || holds(row.what)
     || row.id.toLowerCase().includes(needle)
     || partTitle.toLowerCase().includes(needle)
     || pillarTitle.toLowerCase().includes(needle);
@@ -59,6 +62,7 @@ export function ProductView({
   const areaStripRef = useRef<HTMLElement | null>(null);
   const activeChipRef = useRef<HTMLButtonElement | null>(null);
   const focusTitleRef = useRef<HTMLHeadingElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
   const handleHoverArea = useCallback((next: string | null, immediate = false) => {
     if (leaveTimerRef.current !== null) {
@@ -293,6 +297,7 @@ export function ProductView({
             </div>
             <label className="ws-search">
               <input
+                ref={searchRef}
                 type="search"
                 className="ws-search-in"
                 placeholder="Search features"
@@ -319,7 +324,16 @@ export function ProductView({
           ) : (
             <div className="ws-empty-bar">
               <span>No features match “{trimmed}”.</span>
-              <button type="button" className="ws-btn-soft" onClick={() => onSearch('')}>
+              <button
+                type="button"
+                className="ws-btn-soft"
+                onClick={(event) => {
+                  onSearch('');
+                  // The button leaves with the search. A press with no pointer (detail 0) came from the keyboard or a
+                  // screen reader, which goes on from the field; a finger's would open a phone's keyboard.
+                  if (event.detail === 0) searchRef.current?.focus({ preventScroll: true });
+                }}
+              >
                 Clear search
               </button>
             </div>
@@ -522,7 +536,7 @@ const FeatureRowList = memo(function FeatureRowList({
                     ) : null}
                   </span>
                   {!isOpen && row.what ? (
-                    <span className="ws-row-preview">{row.what}</span>
+                    <span className="ws-row-preview"><CodeName text={row.what} /></span>
                   ) : null}
                 </span>
                 <span className="ws-row-end">

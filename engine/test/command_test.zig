@@ -7255,7 +7255,7 @@ fn writeHosts65(scope: *recorder.Scope, t: i64) anyerror!void {
     }
 }
 
-test "list-hosts says when a list is full, and the command it gives names the host that is not in it" {
+test "list-hosts says how many hosts it leaves out, and the command it gives names those that are not in it" {
     var e: OneRunning = undefined;
     try e.start("cmd-hosts-full");
     defer e.stop();
@@ -7270,7 +7270,10 @@ test "list-hosts says when a list is full, and the command it gives names the ho
     const text = try runIn(data, &.{ "network", "list-hosts", "api" }, .{});
     defer text.deinit();
     try text.expectCode(0);
-    try expectLacks(text.out, "drop.example");
+    // The host named last is there, and the one named first is not.
+    try expectHolds(text.out, "drop.example");
+    try expectLacks(text.out, "h0.example");
+    try expectHolds(text.err, "The last 64 hosts reached and 64 denied are listed: 1 and 0 from before them are left out.");
     try expectHolds(text.err, "ravine record query 1 --kind host-reached");
     const json = try runIn(data, &.{ "network", "list-hosts", "api", "--json" }, .{});
     defer json.deinit();
@@ -7279,7 +7282,7 @@ test "list-hosts says when a list is full, and the command it gives names the ho
     const record = try runIn(data, &.{ "record", "query", "1", "--kind", "host-reached" }, .{});
     defer record.deinit();
     try record.expectCode(0);
-    try expectHolds(record.out, "drop.example");
+    try expectHolds(record.out, "h0.example");
 }
 
 test "a wrong ravine recipe line is said as JSON wherever --json stands in it" {

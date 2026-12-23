@@ -615,6 +615,8 @@ public final class EngineLauncher: Sendable {
     static func childEnvironment(from parent: [String: String]) -> [String] {
         let allowed = [
             "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ",
+            // Where Git's own ignore file and settings are, which an import reads as Git does.
+            "XDG_CONFIG_HOME",
             "RAVINE_LIBKRUN", "RAVINE_GVPROXY", "RAVINE_KERNEL", "RAVINE_BASE_DISK",
             "RAVINE_HELPER_BIN", "RAVINE_ENGINE_LAUNCHD",
             "RAVINE_BASE_IMAGE_URL", "RAVINE_BASE_IMAGE_MIRROR_URL",

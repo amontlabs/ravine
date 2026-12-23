@@ -1625,8 +1625,8 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
         .answered => return refuse(.operation_under_way),
     }
     // A held call to a service is answered once: no rule is added from it
-    // (`operation-of-a-request`).
-    if (state.ask_lines.items[at].service != 0) switch (a.action) {
+    // (`operation-of-a-request`), and none from a host whose name no rule can hold.
+    if (state.ask_lines.items[at].service != 0 or !input.validHost(state.ask_lines.items[at].host.slice())) switch (a.action) {
         .allow_and_add, .always_deny => return refuse(.once_only),
         .allow_once, .deny => {},
     };

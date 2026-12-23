@@ -218,9 +218,14 @@ pub const Engine = struct {
     next_clock_ns: u64,
     /// The machine's awake time as the loop last read it: when a connection last moved bytes.
     now_ns: u64 = 0,
+    /// The awake time up to which the loop listened to its peers, or left what it did instead out of
+    /// their time (`leaveOutTurn`).
+    listened_ns: u64 = 0,
     /// While set, the listening socket is not waited on, until this awake time: a connection
     /// that could not be taken stays waiting, and would wake the loop again at once.
     accept_paused_until: ?u64 = null,
+    /// The last remove of an extension each session made that let its manifest go (`noteLetGo`).
+    let_go: [core.limits.sessions]CallName = @splat(.{}),
     // Buffers, made once at start.
     out_buf: *socket.FrameBuf,
     read_request: *api.Read,
@@ -236,8 +241,12 @@ pub const Engine = struct {
     opinion_places: std.AutoHashMapUnmanaged(u64, OpinionPlaces) = .empty,
     /// 1-block verified cache reused across sequential `record.query` pages.
     block_cache: recorder.BlockCache = .{},
-    /// The rows of the diff asked for last, while pages of it are left to ask for.
-    kept_diff: ?KeptDiff = null,
+    /// The rows of the diff each client asked for last, while pages of it are left to ask for.
+    kept_diffs: [kept_diffs_max]?KeptDiff = @splat(null),
+    /// The connection whose read is being answered.
+    asking: ?*const Conn = null,
+    /// The pages of diffs handed out, which orders those kept.
+    diff_turns: u64 = 0,
     /// The extensions the engine holds: those Ravine ships, and those imported into its store,
     /// `<data>/extensions/`.
     registry: extensions.registry.Registry,
@@ -278,7 +287,9 @@ pub const Engine = struct {
         self.indexes = .empty;
         self.opinion_places = .empty;
         self.block_cache = .{};
-        self.kept_diff = null;
+        self.kept_diffs = @splat(null);
+        self.asking = null;
+        self.diff_turns = 0;
         self.preview_ports = .{};
         self.preview_ports.sync(self.rt.store.state);
         try self.loadExtensions();
@@ -456,7 +467,7 @@ pub const Engine = struct {
         while (places.next()) |p| p.list.deinit(self.gpa);
         self.opinion_places.deinit(self.gpa);
         self.opinion_places = .empty;
-        self.dropKeptDiff();
+        self.dropKeptDiffs();
         self.block_cache.deinit(self.gpa);
     }
 
@@ -480,6 +491,26 @@ pub const Engine = struct {
         return self.now_ns;
     }
 
+    /// A turn of the loop shorter than this is no time a peer could have used.
+    const long_turn_ns = 100 * std.time.ns_per_ms;
+
+    /// Takes the time the loop spent at something else since it last listened out of what its peers
+    /// and the sources are given: what they sent meanwhile waits in their sockets, where nobody
+    /// looked, and one whose socket was full could send no more. One that is slow, or silent, is so
+    /// while the loop listens. Keeps what it read of the clock as `awake` does.
+    fn leaveOutTurn(self: *Engine) sys.ClockError!void {
+        const now = try self.awake();
+        const spent = now -| self.listened_ns;
+        self.listened_ns = now;
+        if (spent < long_turn_ns) return;
+        for (&self.conns) |*c| {
+            if (c.frame_started_ns) |*t| t.* +|= spent;
+            c.last_active_ns +|= spent;
+        }
+        self.records.leaveOut(spent);
+        for (self.rt.recording.counts.values()) |c| c.counts.leaveOut(spent);
+    }
+
     /// Runs until `requestStop`, or until a write or the wait fails. Every socket is
     /// non-blocking: the loop waits only in `poll`, so no peer can hold up the others, the clock
     /// or the drivers.
@@ -488,14 +519,17 @@ pub const Engine = struct {
         // knows which computers the engine holds.
         self.tellSinkLive();
         for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
-        self.next_clock_ns = (try self.awake()) + ms(self.opts.clock_interval_ms);
+        self.listened_ns = try self.awake();
+        self.next_clock_ns = self.listened_ns + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2 + record_server.conns_max + 1]socket.PollFd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
             self.stats.add(.turns, 1);
-            while (self.sink.take()) |pending| try self.fromDriver(pending);
+            const more = try self.fromDrivers();
+            try self.leaveOutTurn();
             try self.tickClock();
-            const now = try self.awake();
+            try self.leaveOutTurn();
+            const now = self.now_ns;
             self.expireConns(now);
             self.records.expire(now);
             if (self.accept_paused_until) |until| {
@@ -524,7 +558,8 @@ pub const Engine = struct {
             const callers_end = n;
             n += self.records.fillPoll(fds[n..]);
             if (self.records.deadline()) |d| wait_ns = @min(wait_ns, d -| now);
-            const timeout: i32 = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
+            // What a turn left of the drivers' has had its wake already.
+            const timeout: i32 = if (more) 0 else @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
             // A wait that fails would fail again at once, for ever: the loop stops with its name
             // instead of turning without waiting. One a signal cut short finds nothing ready.
             _ = socket.pollMany(fds[0..n], timeout) catch |err| switch (err) {
@@ -532,7 +567,7 @@ pub const Engine = struct {
             };
             // The wait may have lasted up to a minute. Bytes sent from here on, and those for
             // what the drivers hand in at the next turn's start, are stamped with the time after it.
-            _ = try self.awake();
+            self.listened_ns = try self.awake();
             if (fds[0].revents != 0) self.wake.drain();
             if (fds[1].revents & socket.poll_in != 0) try self.acceptAll();
             self.records.onPoll(fds[callers_end..n], self.now_ns);
@@ -572,8 +607,9 @@ pub const Engine = struct {
         }
     }
 
-    /// The most connections taken, and frames read from one connection, in one turn of the
-    /// loop: no peer, however busy, keeps the others, the clock or the drivers waiting.
+    /// The most connections taken, frames read from one connection, and results and observations
+    /// of the drivers taken, in one turn of the loop: no peer, and no program in a computer,
+    /// however busy, keeps the others, the clock or a stop waiting.
     const per_tick_max = 16;
 
     /// How long taking connections waits after one could not be taken.
@@ -682,7 +718,7 @@ pub const Engine = struct {
     }
 
     fn closeConn(self: *Engine, c: *Conn) void {
-        if (self.kept_diff) |*k| if (k.reader == c) self.dropKeptDiff();
+        self.dropKeptDiff(c);
         if (c.fd >= 0) {
             socket.close(c.fd);
             // A descriptor is free again: a connection waiting to be taken may be.
@@ -1093,20 +1129,45 @@ pub const Engine = struct {
 
     fn extensionRemove(self: *Engine, c: *Conn, msg: *const socket.Message, history: api.HistoryId, id: *const api.ExtensionId) RunError!void {
         if (self.isFresh(msg, history)) {
-            if (self.registry.find(id.slice())) |entry| {
-                switch (entry.origin) {
-                    .shipped => return self.callRefused(c, msg, .shipped_with_ravine),
-                    .imported => {},
-                }
-                if (self.store_refused != null) return self.callRefused(c, msg, .write_failed);
-            } else if (!installedAnywhere(self.rt.store.state, id)) {
+            const found = self.registry.find(id.slice());
+            if (found) |entry| switch (entry.origin) {
+                .shipped => return self.callRefused(c, msg, .shipped_with_ravine),
+                .imported => {},
+            };
+            // While the imports cannot be read, which of them are there is not known, and none is
+            // let go.
+            if (self.store_refused != null) return self.callRefused(c, msg, .write_failed);
+            if (found == null and !installedAnywhere(self.rt.store.state, id)) {
                 // An extension the engine holds no manifest of, whose rows the state still
                 // holds, left the store by hand: the core takes its rows out, or refuses
                 // while one is enabled, and there is no manifest to let go.
                 return self.callRefused(c, msg, .unknown_extension);
             }
         }
-        try self.handToCore(c, msg, 0, RemoveSink{ .call = .{ .engine = self, .c = c, .msg = msg }, .id = id.* });
+        const sink: CallSink = .{ .engine = self, .c = c, .msg = msg };
+        // A repeat of a remove that was carried out whole lets nothing go: what the store holds under
+        // that name now was imported since.
+        if (self.hasLetGo(msg)) return self.handToCore(c, msg, 0, sink);
+        try self.handToCore(c, msg, 0, RemoveSink{ .call = sink, .id = id.* });
+    }
+
+    /// A call by its session and its number in it. No session is numbered 0.
+    const CallName = struct { session: u64 = 0, number: u64 = 0 };
+
+    fn hasLetGo(self: *const Engine, msg: *const socket.Message) bool {
+        for (self.let_go) |n| if (n.session == msg.header.session and n.number == msg.header.number) return true;
+        return false;
+    }
+
+    /// Notes that the remove `msg` let its manifest go. A session's last call alone is ever
+    /// repeated, so each session has one place, and one that is over gives its place back.
+    fn noteLetGo(self: *Engine, msg: *const socket.Message) void {
+        const place = for (&self.let_go) |*n| {
+            if (n.session == msg.header.session) break n;
+        } else for (&self.let_go) |*n| {
+            if (indexOf(&self.rt.store.state.sessions, @as(api.SessionId, @fromBackingInt(n.session))) == null) break n;
+        } else return;
+        place.* = .{ .session = msg.header.session, .number = msg.header.number };
     }
 
     /// A remove's answer: once the core accepted it, the manifest leaves the store, and so the
@@ -1123,7 +1184,10 @@ pub const Engine = struct {
             switch (a) {
                 .reply => |reply| switch (reply) {
                     .accepted => |acc| switch (acc) {
-                        .extension_removed => s.call.engine.letGo(s.id.slice()) catch return s.call.answer(.{ .reply = .{ .refused = .write_failed } }),
+                        .extension_removed => {
+                            s.call.engine.letGo(s.id.slice()) catch return s.call.answer(.{ .reply = .{ .refused = .write_failed } });
+                            s.call.engine.noteLetGo(s.call.msg);
+                        },
                         .unchanged, .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .ports_granted, .ports_revoked => {},
                     },
                     .refused => {},
@@ -1431,6 +1495,16 @@ pub const Engine = struct {
         self.opts.driver.issue(row, &self.sink);
     }
 
+    /// Takes what the drivers handed in, oldest first and at most `per_tick_max`: a program in a
+    /// computer decides how much there is of it. Whether some may be left for the next turn.
+    fn fromDrivers(self: *Engine) RunError!bool {
+        for (0..per_tick_max) |_| {
+            if (self.stop_requested.load(.acquire)) return false;
+            try self.fromDriver(self.sink.take() orelse return false);
+        }
+        return true;
+    }
+
     fn fromDriver(self: *Engine, pending: drivers.Sink.Pending) RunError!void {
         const raw: input.Raw = switch (pending) {
             .driver => |d| .{ .driver = d },
@@ -1615,20 +1689,11 @@ pub const Engine = struct {
         };
         // A read of another history would page through rows that are not this history's.
         if (self.read_request.history != self.rt.store.state.history) return self.readRefused(c, msg, .session_evicted);
-        const call_value = &self.read_request.call;
-        const how = self.answerFor(call_value, c.negotiated_version) catch |err| switch (err) {
+        self.asking = c;
+        defer self.asking = null;
+        const how = self.answerFor(&self.read_request.call, c.negotiated_version) catch |err| switch (err) {
             error.OutOfMemory => return self.closeOutOfMemory(c),
         };
-        switch (call_value.*) {
-            .checkpoints => |q| switch (q) {
-                // The gaps of a diff are asked while another reading of it may be under way.
-                .diff => |d| if (d.after != api.diff_gaps) if (self.kept_diff) |*k| {
-                    k.reader = c;
-                },
-                .list => {},
-            },
-            else => {},
-        }
         switch (how) {
             .reply => self.sendReply(c, msg),
             .snapshot => {
@@ -1796,7 +1861,7 @@ pub const Engine = struct {
                                 error.Full => break,
                             };
                         }
-                        out.rows.append(.{ .id = row.id, .name = row.name, .allowed_hosts = row.hosts, .attached_computers = attached }) catch |err| switch (err) {
+                        out.rows.append(.{ .id = row.id, .name = row.name, .allowed_hosts = row.hosts, .attached_computers = attached, .value_missing = !self.rt.vault.has(row.id) }) catch |err| switch (err) {
                             error.Full => break,
                         };
                     }
@@ -1958,7 +2023,7 @@ pub const Engine = struct {
                 .calls => .{ .sections = calls_sections, .keep_long_lines = true },
                 .lines => .{},
             };
-            var fold: PanelFold = .{ .ev = ev, .guard = self.guard(), .arena = .init(self.gpa) };
+            var fold: PanelFold = .{ .engine = self, .ev = ev, .guard = self.guard(), .arena = .init(self.gpa) };
             defer fold.arena.deinit();
             try scope.walk(self.gpa, 1, filter, &fold, PanelFold.line);
             switch (panel.rows) {
@@ -1978,6 +2043,7 @@ pub const Engine = struct {
 
     /// Folds each line of a record into a panel, as it is handed out (`recorder.own_fields`).
     const PanelFold = struct {
+        engine: *const Engine,
         ev: *panels.Evaluator,
         guard: ?recorder.search.Guard,
         arena: std.heap.ArenaAllocator,
@@ -1985,10 +2051,67 @@ pub const Engine = struct {
         fn line(f: *PanelFold, l: *const recorder.Line) recorder.QueryError!bool {
             _ = f.arena.reset(.retain_capacity);
             const text = if (f.guard) |*g| try recorder.own_fields.handedOut(f.arena.allocator(), l.bytes, g) orelse l.bytes else l.bytes;
-            f.ev.lineWithKind(text, l.kind_name);
+            f.ev.lineWithKind(if (f.ev.wantsKind(l.kind_name) and !f.engine.clearOfSecrets(text)) try f.marked(text) else text, l.kind_name);
             return true;
         }
+
+        /// `text` with `value_mark` in place of each secret's value in it. A panel keeps the first
+        /// bytes of a text, and could hold a part of a value, which nothing that looks for the value
+        /// in its output would find.
+        fn marked(f: *PanelFold, text: []const u8) error{OutOfMemory}![]const u8 {
+            const arena = f.arena.allocator();
+            var v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The panel takes nothing from a line that does not read.
+                else => return "{}",
+            };
+            if (!try f.markIn(&v)) return text;
+            return std.json.Stringify.valueAlloc(arena, v, .{});
+        }
+
+        /// Marks what `v` holds; whether it held anything.
+        fn markIn(f: *PanelFold, v: *std.json.Value) error{OutOfMemory}!bool {
+            switch (v.*) {
+                .string => |s| {
+                    if (!vaultHolds(&f.engine.rt.vault, s)) return false;
+                    v.* = .{ .string = try f.markText(s) };
+                    return true;
+                },
+                .array => |a| {
+                    var any = false;
+                    for (a.items) |*item| any = try f.markIn(item) or any;
+                    return any;
+                },
+                .object => |*o| {
+                    var any = false;
+                    for (o.values()) |*item| any = try f.markIn(item) or any;
+                    return any;
+                },
+                .null, .bool, .integer, .float, .number_string => return false,
+            }
+        }
+
+        fn markText(f: *PanelFold, s: []const u8) error{OutOfMemory}![]const u8 {
+            const vault = &f.engine.rt.vault;
+            var out: std.ArrayList(u8) = .empty;
+            var at: usize = 0;
+            while (vault.firstIn(s, at)) |found| : (at = found.end) {
+                try out.appendSlice(f.arena.allocator(), s[at..found.start]);
+                try out.appendSlice(f.arena.allocator(), value_mark);
+            }
+            try out.appendSlice(f.arena.allocator(), s[at..]);
+            // One written in another form, as the escapes of a name: nothing of the text is kept.
+            return if (at == 0 or vaultHolds(vault, out.items)) value_mark else out.items;
+        }
     };
+
+    /// Stands for a secret's value in a line a panel is given: one character, which no cut parts, of
+    /// those no text is written in.
+    const value_mark = "\u{E0FF}";
+
+    fn holdsMark(_: void, text: []const u8) bool {
+        return std.mem.indexOf(u8, text, value_mark) != null;
+    }
 
     /// What takes the secrets' values out of a text in each form it is written in, or null while
     /// there is none to look for.
@@ -2006,6 +2129,7 @@ pub const Engine = struct {
             // The evaluator writes JSON: output that does not read is not handed out.
             else => return true,
         };
+        if (!self.rt.vault.isEmpty() and panels_read.eachRecordValue(v, {}, holdsMark)) return true;
         return panels_read.eachRecordValue(v, &self.rt.vault, vaultHolds);
     }
 
@@ -2371,11 +2495,12 @@ pub const Engine = struct {
         }
         if (host_acc) |acc| {
             const plain = if (said.host) |h| !said.host_marked and !std.mem.startsWith(u8, h, "\x00") else false;
-            if (plain) {
+            if (plain and !receipts.maySayRefused(raw)) {
                 // The text is the name's key.
                 try acc.add(host_arena, said.host.?, said.bytes_out, said.bytes_in);
             } else {
-                // A name its line says more of, or does not hold as text, or none.
+                // A name its line says more of, or does not hold as text, or none; or a connection
+                // that may have been refused.
                 const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Damaged => return .damaged,
@@ -2722,12 +2847,33 @@ pub const Engine = struct {
             return p.index.taken.items;
         }
 
+        /// The checkpoint `mark` was taken after, when the record shows it taken (`beforeOf` says
+        /// why it may not).
         fn parentOfTaken(p: *const Indexed, mark: receipt_index.Taken) ?receipt_index.Taken {
             const parent = mark.parent orelse return null;
             const at = p.index.takenOf(parent) orelse return null;
             return p.taken()[at];
         }
     };
+
+    /// What comes before a checkpoint on its computer.
+    const Before = union(enum) {
+        /// Nothing: the computer began there, or was forked there from another.
+        start,
+        taken: receipt_index.Taken,
+        /// The checkpoint of this number, whose line the record lost.
+        lost: u64,
+    };
+
+    /// What comes before `mark`, a checkpoint `p`, the record of `computer`, shows taken. A fork
+    /// holds the checkpoints of the computer it was made from up to the one it was made at, and
+    /// checkpoints are numbered in the order they are taken: one after that is its own.
+    fn beforeOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, p: *const Indexed, mark: receipt_index.Taken) RecordError!Before {
+        if (p.parentOfTaken(mark)) |parent| return .{ .taken = parent };
+        const parent = mark.parent orelse return .start;
+        if (try self.originOf(arena, loaded, computer, p)) |fork| if (parent <= fork.checkpoint) return .start;
+        return .{ .lost = parent };
+    }
 
     const no_record: receipt_index.Index = .{};
 
@@ -2932,7 +3078,7 @@ pub const Engine = struct {
     };
 
     /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
-    /// reached and was refused.
+    /// reached and was refused, or the last of them and how many are left out.
     fn listHosts(self: *Engine, computer: api.ComputerId) RecordError!Answered {
         const st = self.rt.store.state;
         const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
@@ -2946,26 +3092,36 @@ pub const Engine = struct {
         const out = &self.reply.read.network_list_hosts;
         const held = self.guard();
         const guarded = if (held) |*g| g else null;
-        for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
-            var names: Names = .{ .arena = arena.allocator(), .guard = guarded, .max = api.Host.capacity };
+        const lists = [_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64), *u32 }{
+            .{ &p.index.seen, &out.seen, &out.seen_left_out },
+            .{ &p.index.denied, &out.denied, &out.denied_left_out },
+        };
+        for (lists) |pair| {
+            const hosts, const into, const left_out = pair;
+            // The hosts named last, for a program can name any number before the one that matters.
+            var shown_buf: [@TypeOf(into.*).capacity]recorder.named.Shown = undefined;
+            var shown: std.ArrayList(recorder.named.Shown) = .initBuffer(&shown_buf);
             // Hosts that are one with the values taken out are listed once.
             var listed: std.StringHashMapUnmanaged(void) = .empty;
-            for (pair[0].items.items) |*host| {
-                var name = try recorder.named.shown(arena.allocator(), host.key);
+            var left = hosts.items.count();
+            while (left > 0 and shown.items.len < shown_buf.len) : (left -= 1) {
+                var name = try recorder.named.shown(arena.allocator(), hosts.items.keys()[left - 1]);
                 // A host recorded before a secret whose value it holds was added: refused, as a
                 // page of the record that holds it is. One that no line holds as plain text is
                 // shown with the value taken out, as that page shows it.
-                if (host.text_at != null and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
+                if (hosts.items.values()[left - 1].text_at != null and !name.escaped) if (guarded) |g| if (g.finds(name.text)) return self.refuse(.not_allowed);
                 name.text = try recorder.search.cleaned(arena.allocator(), guarded, name.text, .{ .escaped = name.escaped });
                 const one = try std.fmt.allocPrint(arena.allocator(), "{}{}{s}\x00{s}", .{ name.escaped, name.cut, name.digest, name.text });
                 if ((try listed.getOrPut(arena.allocator(), one)).found_existing) continue;
-                pair[1].append(api.Host.init(try names.give(&name, name.escaped)) catch |err| switch (err) {
-                    // `Names` gives at most the bound.
-                    error.TooLong => unreachable,
-                }) catch |err| switch (err) {
-                    error.Full => break,
-                };
+                shown.appendAssumeCapacity(name);
             }
+            left_out.* = @intCast(left + @intFromBool(hosts.past_at != null));
+            // In the order the record first names them.
+            var names: Names = .{ .arena = arena.allocator(), .guard = guarded, .max = api.Host.capacity };
+            while (shown.pop()) |name| into.appendAssumeCapacity(api.Host.init(try names.give(&name, name.escaped)) catch |err| switch (err) {
+                // `Names` gives at most the bound.
+                error.TooLong => unreachable,
+            });
         }
         return .reply;
     }
@@ -2974,6 +3130,8 @@ pub const Engine = struct {
         computer_id: u64,
         p: Indexed,
         mark: receipt_index.Taken,
+        /// The checkpoint before this one is lost from the record: the way to it is not known.
+        after_lost: bool = false,
     };
 
     const ForkParent = struct { computer: api.ComputerId, indexed: Indexed, held: u64 };
@@ -3037,9 +3195,11 @@ pub const Engine = struct {
                         }
                         steps += 1;
                         if (steps > step.indexed.taken().len) return error.Damaged;
-                        const prev = step.indexed.parentOfTaken(m);
-                        if (prev) |pv| if (pv.at.seq >= m.at.seq) return error.Damaged;
-                        cur = prev;
+                        cur = switch (try self.beforeOf(arena, loaded, step.computer, &step.indexed, m)) {
+                            .start => null,
+                            .taken => |pv| if (pv.at.seq >= m.at.seq) return error.Damaged else pv,
+                            .lost => return error.Damaged,
+                        };
                     }
                     if (found) |m| {
                         holder_id = step.computer;
@@ -3074,9 +3234,14 @@ pub const Engine = struct {
                     try rev.append(arena, .{ .computer_id = @backingInt(cur_id), .p = cur_p, .mark = node });
                     steps += 1;
                     if (steps > cur_p.taken().len) return error.Damaged;
-                    const prev = cur_p.parentOfTaken(node);
-                    if (prev) |pv| if (pv.at.seq >= node.at.seq) return error.Damaged;
-                    m = prev;
+                    m = switch (try self.beforeOf(arena, loaded, cur_id, &cur_p, node)) {
+                        .start => null,
+                        .taken => |pv| if (pv.at.seq >= node.at.seq) return error.Damaged else pv,
+                        .lost => blk: {
+                            rev.items[rev.items.len - 1].after_lost = true;
+                            break :blk null;
+                        },
+                    };
                 }
             }
             const step = try self.stepForkParent(arena, loaded, &origin_walked, cur_id, &cur_p, through, error.Damaged) orelse break;
@@ -3125,6 +3290,11 @@ pub const Engine = struct {
         {
             lca_len += 1;
         }
+        // Where the two ways part may be among the checkpoints lost: compared from another place,
+        // files made before it would be told as removed.
+        for ([_][]const LineageNode{ from_chain[lca_len..], to_chain[lca_len..] }) |way| for (way) |*node| {
+            if (node.after_lost) return error.Damaged;
+        };
         return .{
             .base = try piecesForRange(arena, from_chain, 0, lca_len),
             .from = try piecesForRange(arena, from_chain, lca_len, from_chain.len),
@@ -3189,8 +3359,10 @@ pub const Engine = struct {
         /// Holds `rows` and their paths.
         arena: std.heap.ArenaAllocator,
         rows: []const DiffFold,
-        /// The connection handed the last page: when it closes, nothing asks for the next one.
-        reader: ?*const Conn = null,
+        /// The connection its pages are handed to: when it closes, nothing asks for the next one.
+        reader: ?*const Conn,
+        /// The turn a page of it was handed out in last.
+        turn: u64,
 
         /// Whether `d` asks for the rows after some of these: from a row there is, past the
         /// first. A first page is always read again, and so is one at a place no page ends.
@@ -3201,9 +3373,39 @@ pub const Engine = struct {
         }
     };
 
-    fn dropKeptDiff(self: *Engine) void {
-        if (self.kept_diff) |*k| k.arena.deinit();
-        self.kept_diff = null;
+    /// The most diffs kept at once. A client past them takes the place of the one that has asked for
+    /// no page for longest, whose next page reads the record again.
+    const kept_diffs_max = 8;
+
+    fn keptDiffOf(self: *Engine, reader: ?*const Conn) ?*KeptDiff {
+        for (&self.kept_diffs) |*slot| if (slot.*) |*k| if (k.reader == reader) return k;
+        return null;
+    }
+
+    fn dropKeptDiff(self: *Engine, reader: ?*const Conn) void {
+        for (&self.kept_diffs) |*slot| if (slot.*) |*k| if (k.reader == reader) {
+            k.arena.deinit();
+            slot.* = null;
+        };
+    }
+
+    fn dropKeptDiffs(self: *Engine) void {
+        for (&self.kept_diffs) |*slot| if (slot.*) |*k| {
+            k.arena.deinit();
+            slot.* = null;
+        };
+    }
+
+    /// A place for the rows of one more diff.
+    fn placeForDiff(self: *Engine) *?KeptDiff {
+        var oldest: *?KeptDiff = &self.kept_diffs[0];
+        for (&self.kept_diffs) |*slot| {
+            const k = if (slot.*) |*k| k else return slot;
+            if (k.turn < oldest.*.?.turn) oldest = slot;
+        }
+        oldest.*.?.arena.deinit();
+        oldest.* = null;
+        return oldest;
     }
 
     /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
@@ -3215,18 +3417,22 @@ pub const Engine = struct {
     /// the rows kept for that one alone.
     fn checkpointDiff(self: *Engine, d: *const api.Diff) RecordError!Answered {
         if (d.after == api.diff_gaps) return self.diffGaps(d);
-        const known = if (self.kept_diff) |*k| k.answers(d, &self.rt.vault) else false;
+        const reader = self.asking;
+        const known = if (self.keptDiffOf(reader)) |k| k.answers(d, &self.rt.vault) else false;
         if (!known) {
-            self.dropKeptDiff();
+            self.dropKeptDiff(reader);
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
             errdefer arena.deinit();
             const rows = try self.diffRows(arena.allocator(), d) orelse {
                 arena.deinit();
                 return self.refuse(.not_allowed);
             };
-            self.kept_diff = .{ .computer = d.computer, .from = d.from, .to = d.to, .values_kept = self.rt.vault.values_kept, .arena = arena, .rows = rows };
+            self.placeForDiff().* = .{ .computer = d.computer, .from = d.from, .to = d.to, .values_kept = self.rt.vault.values_kept, .arena = arena, .rows = rows, .reader = reader, .turn = 0 };
         }
-        const rows = self.kept_diff.?.rows;
+        const kept = self.keptDiffOf(reader).?;
+        self.diff_turns += 1;
+        kept.turn = self.diff_turns;
+        const rows = kept.rows;
 
         self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
         const out = &self.reply.read.checkpoints_diff;
@@ -3250,7 +3456,7 @@ pub const Engine = struct {
             };
         }
         // The last page was handed out: nothing asks for the rows again.
-        if (out.next == null) self.dropKeptDiff();
+        if (out.next == null) self.dropKeptDiff(reader);
         return .reply;
     }
 
@@ -3375,10 +3581,7 @@ pub const Engine = struct {
             // if a crafted record repeated an earlier checkpoint id.
             const at = if (strictly_new) idx else p.index.takenOf(m.checkpoint).?;
             const to = taken[at];
-            const from: ?receipt_index.Taken = if (to.parent) |parent|
-                (if (at > 0 and taken[at - 1].checkpoint == parent) taken[at - 1] else p.parentOfTaken(to))
-            else
-                null;
+            const before: Before = if (at > 0 and to.parent == taken[at - 1].checkpoint) .{ .taken = taken[at - 1] } else try self.beforeOf(arena.allocator(), &loaded, l.computer, &p, to);
             if (l.since_ns) |since| if (to.time_ns < since) continue;
             if (l.until_ns) |until| if (to.time_ns >= until) continue;
             if (out.rows.isFull()) {
@@ -3392,9 +3595,18 @@ pub const Engine = struct {
             out.rows.append(try self.titled(summaryOfSpan(.{
                 .id = to.checkpoint,
                 .computer = l.computer,
-                .from = if (from) |f| f.checkpoint else null,
+                .from = switch (before) {
+                    .start => null,
+                    .taken => |f| f.checkpoint,
+                    .lost => |f| f,
+                },
                 .to = to.checkpoint,
-                .started_ns = if (from) |f| f.time_ns else p.index.first_time_ns.?,
+                .started_ns = switch (before) {
+                    .start => p.index.first_time_ns.?,
+                    .taken => |f| f.time_ns,
+                    // When it began is lost with the line.
+                    .lost => to.time_ns,
+                },
                 .ended_ns = to.time_ns,
                 .label = labelOf(line),
             }))) catch |err| switch (err) {
@@ -3440,9 +3652,37 @@ pub const Engine = struct {
             const p = try self.indexed(arena, @fromBackingInt(computer));
             const at = p.index.takenOf(@backingInt(id)) orelse continue;
             const taken = p.taken();
-            return self.receiptOfSpan(arena, loaded, &p, p.parentOfTaken(taken[at]), taken[at], @fromBackingInt(computer), wanted);
+            const from: ?receipt_index.Taken = switch (try self.beforeOf(arena, loaded, @fromBackingInt(computer), &p, taken[at])) {
+                .start => null,
+                .taken => |parent| parent,
+                .lost => |parent| return self.receiptAfterLoss(arena, loaded, &p, parent, taken[at], @fromBackingInt(computer), wanted),
+            };
+            return self.receiptOfSpan(arena, loaded, &p, from, taken[at], @fromBackingInt(computer), wanted);
         }
         return error.UnknownReceipt;
+    }
+
+    /// The receipt that ends at `to`, taken after the checkpoint `lost`, whose line the record lost:
+    /// what the record holds from the line on that says so.
+    fn receiptAfterLoss(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, lost: u64, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) RecordError!Resolved {
+        const taps = &p.index.taps;
+        const after = (taps.lossBefore(to.at.seq) orelse 1) - 1;
+        const pieces = try arena.dupe(Piece, try causalPieces(arena, p, null, to));
+        for (pieces) |*pc| {
+            pc.after = @max(pc.after, after);
+            if (pc.cut) |*c| c.look_after = @max(c.look_after, after);
+            if (pc.named) |*d| {
+                // The lines that name a checkpoint from before `lost` are of others.
+                d.stretch.before = @max(d.stretch.before, lost);
+                const w = taps.window(&d.stretch, null) orelse .{ pc.after, pc.after };
+                d.after = w[0];
+                d.upto = w[1];
+            }
+        }
+        var r = try self.receiptOf(arena, loaded, p, null, p, to, computer, pieces, wanted);
+        r.receipt.from_checkpoint = lost;
+        r.receipt.from_lost = true;
+        return r;
     }
 
     fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) RecordError!Resolved {
@@ -4449,8 +4689,9 @@ fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.Re
         .computer = computer,
         .from = r.from_checkpoint,
         .to = r.to_checkpoint,
-        // A receipt with no checkpoint before it starts at its first line.
-        .started_ns = if (r.from_time_ns) |t| t else if (r.lines.len > 0) r.lines[0].time_ns else ended,
+        // A receipt with no checkpoint before it starts at its first line. When one began whose
+        // checkpoint before it is lost is not known.
+        .started_ns = if (r.from_time_ns) |t| t else if (r.lines.len > 0 and !r.from_lost) r.lines[0].time_ns else ended,
         .ended_ns = ended,
         .label = if (r.lines.len > 0) labelOf(&r.lines[r.lines.len - 1]) else null,
     });
@@ -5004,7 +5245,9 @@ fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Alloc
     e.indexes = .empty;
     e.opinion_places = .empty;
     e.block_cache = .{};
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
     e.preview_ports = .{};
     e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
@@ -5317,7 +5560,9 @@ test "a follower that takes its events is active, and one that stopped reading i
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
     e.now_ns = 0;
     var peers: [followers_max + 1]sys.Fd = @splat(-1);
     defer for (peers) |fd| if (fd >= 0) sys.close(fd);
@@ -5364,7 +5609,9 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
     e.now_ns = 0;
     e.out_buf = try gpa.create(socket.FrameBuf);
     defer gpa.destroy(e.out_buf);
@@ -6601,7 +6848,9 @@ test "a half-close during a frame drains replies owed for earlier requests" {
     e.stats = .{};
     e.now_ns = 0;
     e.accept_paused_until = null;
-    e.kept_diff = null;
+    e.kept_diffs = @splat(null);
+    e.asking = null;
+    e.diff_turns = 0;
 
     var fds: [2]sys.Fd = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
@@ -6821,8 +7070,14 @@ test "with a secret whose value the vault does not hold, the hosts seen and the 
         }
     }
     const secret = e.rt.state().secrets.items[0].id;
+    const secrets: api.ReadCall = .{ .secrets = .{ .list = .{ .after = null } } };
+    try expectReply(try e.answerFor(&secrets, api.version));
+    try std.testing.expect(!e.reply.read.secrets_list.rows.items[0].value_missing);
     e.rt.vault.remove(secret);
     try std.testing.expect(!e.rt.vaultComplete());
+    // The list of secrets says which one it is: deleting it is the way out.
+    try expectReply(try e.answerFor(&secrets, api.version));
+    try std.testing.expect(e.reply.read.secrets_list.rows.items[0].value_missing);
     for (&reads) |*call| {
         try expectReply(try e.answerFor(call, api.version));
         switch (e.reply.read) {
@@ -7308,6 +7563,8 @@ test "the rows of a diff go with the client that reads it, whichever page it lea
     const peer_buf = try gpa.create(socket.FrameBuf);
     defer gpa.destroy(peer_buf);
     const Client = struct {
+        from: u64 = 1,
+        to: u64 = 2,
         conn: Conn,
         fd: sys.Fd,
         nonce: @FieldType(api.Welcome, "nonce"),
@@ -7329,7 +7586,7 @@ test "the rows of a diff go with the client that reads it, whichever page it lea
         }
 
         fn ask(c: *@This(), eng: *Engine, buf: *socket.FrameBuf, after: ?u32) !void {
-            const call: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } };
+            const call: api.ReadCall = .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(1), .from = @fromBackingInt(c.from), .to = @fromBackingInt(c.to), .after = after } } };
             const body = try api.encodeRead(eng.rt.store.state.history, &call, buf[api.header_size..]);
             try socket.sendRawVersioned(c.fd, buf, api.version, .read, 0, 0, &c.nonce, body.len);
             try eng.onReadable(&c.conn);
@@ -7350,15 +7607,35 @@ test "the rows of a diff go with the client that reads it, whichever page it lea
     defer e.closeConn(&other.conn);
     // Another client leaves: the pages go on. The one that reads them does: nothing is kept.
     try one.ask(e, peer_buf, null);
-    try std.testing.expect(e.kept_diff != null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) != null);
     // Nor does one that asks what the same diff is missing take them with it.
     try other.ask(e, peer_buf, api.diff_gaps);
     try other.leave(e);
-    try std.testing.expect(e.kept_diff != null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) != null);
     try one.ask(e, peer_buf, 48);
-    try std.testing.expect(e.kept_diff != null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) != null);
     try one.leave(e);
-    try std.testing.expect(e.kept_diff == null);
+    try std.testing.expect(e.keptDiffOf(&one.conn) == null);
+
+    // Two that read a large diff each, a page in turn: each record is read once for each.
+    var first: Client = undefined;
+    try first.open(e, peer_buf);
+    defer e.closeConn(&first.conn);
+    defer sys.close(first.fd);
+    var second: Client = undefined;
+    try second.open(e, peer_buf);
+    defer e.closeConn(&second.conn);
+    defer sys.close(second.fd);
+    second.from = 2;
+    second.to = 1;
+    try first.ask(e, peer_buf, null);
+    try second.ask(e, peer_buf, null);
+    const read = sim.op_calls.get(.pread);
+    for ([_]u32{ 48, 96 }) |after| {
+        try first.ask(e, peer_buf, after);
+        try second.ask(e, peer_buf, after);
+    }
+    try std.testing.expectEqual(read, sim.op_calls.get(.pread));
 }
 
 test "what a diff is missing is said while another reading of it is under way" {
@@ -7370,7 +7647,7 @@ test "what a diff is missing is said while another reading of it is under way" {
     defer gpa.destroy(e);
     var h = try openForReads(e, gpa, &ops);
     defer {
-        e.dropKeptDiff();
+        e.dropKeptDiffs();
         e.dropIndexes();
         e.rt.close(.crash);
         gpa.destroy(e.reply);
@@ -7397,14 +7674,14 @@ test "what a diff is missing is said while another reading of it is under way" {
         }
     };
     const next = (try Asked.page(e, null)).checkpoints_diff.next.?;
-    const kept = e.kept_diff.?.rows;
+    const kept = e.keptDiffOf(null).?.rows;
     // The answer to what is missing is no page of rows, and takes none from the reading under way.
     const missing = (try Asked.page(e, api.diff_gaps)).receipts_get.facts.constSlice();
     try std.testing.expect(missing.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, missing[missing.len - 1].text.slice(), "\"cause\":\"source_died\"") != null);
-    try std.testing.expectEqual(kept.ptr, e.kept_diff.?.rows.ptr);
+    try std.testing.expectEqual(kept.ptr, e.keptDiffOf(null).?.rows.ptr);
     const second = &(try Asked.page(e, next)).checkpoints_diff;
-    try std.testing.expectEqual(kept.ptr, e.kept_diff.?.rows.ptr);
+    try std.testing.expectEqual(kept.ptr, e.keptDiffOf(null).?.rows.ptr);
     try std.testing.expectEqualStrings(kept[next].path, second.rows.constSlice()[0].path.slice());
 }
 
@@ -8550,6 +8827,43 @@ test "a panel folds a computer's record a line at a time, as the evaluator folds
     try std.testing.expectEqualStrings("{\"panels\":[]}", none);
 }
 
+test "a panel that would hand out a part of a secret's value, where a text is cut, is refused" {
+    const gpa = std.testing.allocator;
+    // The value begins before the byte a panel cuts a text at, and ends after it.
+    const before = comptime &@as([56]u8, @splat('m'));
+    for ([_]bool{ true, false }) |held| {
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var h = try openForReads(e, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
+        }
+        try shippedExtensionsOnly(e, gpa);
+        defer e.registry.deinit();
+        try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        var hosts: api.SecretHosts = .{};
+        try hosts.append(try api.Host.init("api.github.com"));
+        const value = if (held) "panel-cut-value-47" else "another-value-47";
+        try h.run(.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
+        try writeModelCalls(e, 1, before ++ "panel-cut-value-47");
+        const show = try panelShow(1, "anthropic", "anthropic-traffic");
+        if (held) {
+            try expectPanelRefused(e, show, .not_allowed);
+        } else {
+            const text = (try panelAnswer(e, &show)).?;
+            defer gpa.free(text);
+            // It is there that it is cut.
+            try std.testing.expect(std.mem.indexOf(u8, text, before ++ "panel-c") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "panel-cut-value-47") == null);
+        }
+    }
+}
+
 test "a panel that would hand out a secret's value is refused, and none is read while the vault lacks a value" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
@@ -9184,6 +9498,31 @@ test "opinions whose last line was cut short read up to it, page by page, and th
     }
 }
 
+test "an export tells a connection refused as refused, and counts none among the hosts reached" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=1;host=\"evil.example\";address=\"203.0.113.9:443\";way=\"refused\";why=\"denied-by-rule\";denied=true");
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=2;host=\"\";address=\"192.168.1.10:22\";way=\"refused\";why=\"destination-is-a-private-address\";denied=true");
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=3;host=\"pypi.org\";address=\"198.51.100.4:443\";way=\"ended\";bytes_out=7;bytes_in=8");
+    try a.checkpoint();
+    for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
+        const text = switch (try a.e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(1) }, .format = format, .include_record = false, .include_diffs = false, .dest_path = null } } }, api.version)) {
+            .chunks => |ch| ch.bytes,
+            .reply, .snapshot => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(text);
+        for ([_][]const u8{ "evil.example", "denied-by-rule", "192.168.1.10:22", "destination-is-a-private-address" }) |said| {
+            try std.testing.expectEqual(1, std.mem.count(u8, text, said));
+        }
+        const hosts = if (format == .jsonl)
+            "\"hosts\":[{\"host\":\"pypi.org\",\"bytes_out\":7,\"bytes_in\":8}]"
+        else
+            "| --- | --- | --- |\n| `pypi.org` | 7 | 8 |\n\n";
+        try std.testing.expect(std.mem.indexOf(u8, text, hosts) != null);
+    }
+}
+
 test "the check of a stored line finds what reading it whole finds, on lines of every shape, with a secret's value anywhere" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
@@ -9272,4 +9611,322 @@ test "the check of a stored line finds what reading it whole finds, on lines of 
         }
     }
     for (std.enums.values(Engine.LineVerdict)) |v| try std.testing.expect(found.get(v) > 1000);
+}
+
+/// An engine on a simulated machine with one computer, whose record a test writes lines into.
+const RecordOfOne = struct {
+    sim: io.sim_sys.SimSys,
+    ops: sys.Sys,
+    e: *Engine,
+    h: HostCalls,
+    scope: *recorder.Scope,
+
+    const id: api.ComputerId = @fromBackingInt(1);
+
+    fn open(a: *RecordOfOne) !void {
+        const gpa = std.testing.allocator;
+        a.sim = .init(gpa, .{});
+        errdefer a.sim.deinit();
+        a.ops = a.sim.ops();
+        a.e = try gpa.create(Engine);
+        errdefer gpa.destroy(a.e);
+        a.h = try openForReads(a.e, gpa, &a.ops);
+        a.e.opts.driver.supports_diff = true;
+        try a.h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        a.scope = try a.e.rt.recording.scopeFor(1);
+    }
+
+    fn close(a: *RecordOfOne) void {
+        a.e.dropIndexes();
+        a.e.rt.close(.crash);
+        std.testing.allocator.destroy(a.e.reply);
+        std.testing.allocator.destroy(a.e);
+        a.sim.deinit();
+    }
+
+    fn line(a: *RecordOfOne, kind: []const u8, source: recorder.Source, text: []const u8) !void {
+        try a.scope.append(1_800_000_000_000_000_000, kind, source, RawFields{ .text = text });
+    }
+
+    fn checkpoint(a: *RecordOfOne) !void {
+        try a.h.run(.{ .checkpoints = .{ .create = .{ .computer = id, .label = null } } });
+    }
+
+    fn hosts(a: *RecordOfOne) !*const api.HostLists {
+        try expectReply(try a.e.answerFor(&.{ .network = .{ .list_hosts = .{ .computer = id } } }, api.version));
+        return &a.e.reply.read.network_list_hosts;
+    }
+
+    /// Past the check of the numbers the engine gave: a test's own lines name others.
+    fn diff(a: *RecordOfOne, from: u64, to: u64, after: ?u32) !*const api.ReadReply {
+        try expectReply(try a.e.checkpointDiff(&.{ .computer = id, .from = @fromBackingInt(from), .to = @fromBackingInt(to), .after = after }));
+        return &a.e.reply.read;
+    }
+
+    /// The line a start writes in place of lines a record lost (`recorder.Scope.mend`).
+    const mended = "missing=412;first_line=9;cause=\"not_on_disk\";named={\"seq\":420,\"hash\":\"00\"};kept=\"000001.lost-9\"";
+};
+
+fn holdsHost(list: []const api.Host, name: []const u8) bool {
+    for (list) |*host| if (std.mem.eql(u8, host.slice(), name)) return true;
+    return false;
+}
+
+test "the list of hosts holds the host reached last and the one refused last, whatever came before them" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    for ([_][]const u8{ "passed", "refused" }) |way| {
+        for (0..200) |i| {
+            var buf: [96]u8 = undefined;
+            try a.line("host_reached", .{ .outside_fact = .boundary }, try std.fmt.bufPrint(&buf, "host=\"junk{d}.example\";way=\"{s}\"", .{ i, way }));
+        }
+        var buf: [96]u8 = undefined;
+        try a.line("host_reached", .{ .outside_fact = .boundary }, try std.fmt.bufPrint(&buf, "host=\"{s}.paste.example\";way=\"{s}\"", .{ way, way }));
+    }
+    const lists = try a.hosts();
+    try std.testing.expect(holdsHost(lists.seen.constSlice(), "passed.paste.example"));
+    try std.testing.expect(holdsHost(lists.denied.constSlice(), "refused.paste.example"));
+    // It says how many it leaves out: those named first.
+    for ([_]*const api.List(api.Host, 64){ &lists.seen, &lists.denied }, [_]u32{ lists.seen_left_out, lists.denied_left_out }) |list, left_out| {
+        try std.testing.expectEqual(@as(u32, 201 - 64), left_out);
+        try std.testing.expectEqual(@as(usize, 64), list.len);
+        try std.testing.expectEqualStrings("junk137.example", list.items[0].slice());
+        try std.testing.expectEqualStrings("junk199.example", list.items[62].slice());
+    }
+}
+
+test "a connection refused before it named a host is no host of the list" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=1;host=\"\";address=\"203.0.113.7:123\";way=\"refused\";why=\"udp-refused\";denied=true");
+    try a.line("host_reached", .{ .outside_fact = .boundary }, "id=2;host=\"\";address=\"203.0.113.7:443\";way=\"passed\"");
+    const lists = try a.hosts();
+    try std.testing.expectEqual(@as(usize, 0), lists.denied.len);
+    try std.testing.expectEqual(@as(usize, 0), lists.seen.len);
+}
+
+test "a diff over lines a mended record lost says that changes may be missing" {
+    for ([_][]const u8{ "1", "2" }) |version| for ([_]bool{ false, true }) |stops| {
+        var a: RecordOfOne = undefined;
+        try a.open();
+        defer a.close();
+        try a.h.run(.{ .computers = .{ .start = .{ .computer = RecordOfOne.id } } });
+        var buf: [160]u8 = undefined;
+        try a.line("mark", .{ .outside_fact = .recorder }, try std.fmt.bufPrint(&buf, "mark=\"count_open\";count={{\"id\":9,\"source\":{{\"outside\":\"disk_tap\"}}}};process=7;source_version={s}", .{version}));
+        try a.checkpoint();
+        try a.line("gap", .{ .outside_fact = .recorder }, RecordOfOne.mended);
+        try a.checkpoint();
+        if (stops) try a.h.run(.{ .computers = .{ .stop = .{ .computer = RecordOfOne.id } } });
+        const facts = (try a.diff(1, 2, api.diff_gaps)).receipts_get.facts.constSlice();
+        for (facts) |*f| {
+            if (std.mem.indexOf(u8, f.text.slice(), "\"missing\":412") != null) break;
+        } else {
+            std.debug.print("a helper of version {s}, stopped after: {}: {d} gaps told, none of the lines lost\n", .{ version, stops, facts.len });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+test "each checkpoint written again after lines were lost, and the next one, says that changes may be missing" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("mark", .{ .outside_fact = .recorder }, "mark=\"count_open\";count={\"id\":9,\"source\":{\"outside\":\"disk_tap\"}};process=7;source_version=1");
+    try a.checkpoint();
+    try a.line("gap", .{ .outside_fact = .recorder }, RecordOfOne.mended);
+    for (2..6) |id| {
+        var buf: [96]u8 = undefined;
+        const again = if (id < 4) ";written_again=true" else "";
+        try a.line("computer_checkpoint", engineSource(a.e), try std.fmt.bufPrint(&buf, "checkpoint={d};parent={d};taken=true;label=null{s}", .{ id, id - 1, again }));
+    }
+    // The files changed until the engine stopped, after checkpoint 3 too.
+    for ([_][3]u64{ .{ 1, 2, 1 }, .{ 2, 3, 1 }, .{ 3, 4, 1 }, .{ 4, 5, 0 }, .{ 1, 5, 1 } }) |c| {
+        var told: u64 = 0;
+        for ((try a.diff(c[0], c[1], api.diff_gaps)).receipts_get.facts.constSlice()) |*f| {
+            told += @intFromBool(std.mem.indexOf(u8, f.text.slice(), "\"missing\":412") != null);
+        }
+        std.testing.expectEqual(c[2], told) catch |err| {
+            std.debug.print("from {d} to {d}\n", .{ c[0], c[1] });
+            return err;
+        };
+    }
+}
+
+test "a diff across a checkpoint whose line is lost says of no file that it was removed, and its receipt says what is missing" {
+    var a: RecordOfOne = undefined;
+    try a.open();
+    defer a.close();
+    try a.line("mark", .{ .outside_fact = .recorder }, "mark=\"count_open\";count={\"id\":9,\"source\":{\"outside\":\"disk_tap\"}};process=7;source_version=2");
+    try a.checkpoint();
+    try a.line("file_change", .{ .outside_fact = .disk_tap }, "count={\"id\":9,\"n\":1};op=\"create\";path=\"/project/a.js\";size=3;since=1");
+    try a.checkpoint();
+    // Checkpoints 3 to 29 are among the lines lost; 30 and 31 were written again.
+    try a.line("gap", .{ .outside_fact = .recorder }, RecordOfOne.mended);
+    try a.line("computer_checkpoint", engineSource(a.e), "checkpoint=30;parent=29;taken=true;label=null");
+    try a.line("computer_checkpoint", engineSource(a.e), "checkpoint=31;parent=30;taken=true;label=null");
+    // The way from 2 to 31 is not in the record: it is refused, as the receipt of it is.
+    try std.testing.expectError(error.Damaged, a.e.checkpointDiff(&.{ .computer = RecordOfOne.id, .from = @fromBackingInt(2), .to = @fromBackingInt(31), .after = null }));
+    // Its receipt says which checkpoint it comes after, and begins where the record says that lines
+    // are missing.
+    {
+        const how = try a.e.answerFor(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(30) } } }, api.version);
+        try expectReply(how);
+        const r = &a.e.reply.read.receipts_get;
+        try std.testing.expectEqual(29, @backingInt(r.summary.from.?));
+        try std.testing.expect(r.summary.started_ns <= r.summary.ended_ns);
+        try std.testing.expectEqual(1, r.facts.len);
+        try std.testing.expect(std.mem.indexOf(u8, r.facts.items[0].text.slice(), "\"missing\":412") != null);
+        try expectReply(try a.e.answerFor(&.{ .receipts = .{ .list = .{ .computer = RecordOfOne.id, .since_ns = null, .until_ns = null, .after = null } } }, api.version));
+        const rows = a.e.reply.read.receipts_list.rows.constSlice();
+        try std.testing.expectEqual(4, rows.len);
+        try std.testing.expectEqual(null, rows[0].from);
+        try std.testing.expectEqual(29, @backingInt(rows[2].from.?));
+        try std.testing.expectEqual(30, @backingInt(rows[3].from.?));
+        const text = switch (try a.e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(30) }, .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } }, api.version)) {
+            .chunks => |ch| ch.bytes,
+            .reply, .snapshot => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "- From checkpoint 29, whose line the record lost\n") != null);
+    }
+    // One that does not cross what is missing is as it was.
+    _ = try a.diff(30, 31, null);
+    _ = try a.diff(1, 2, null);
+}
+
+test "a removal of an extension sent again leaves the one imported since" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    const h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.sink = .{};
+    e.conns = @splat(.{});
+    e.let_go = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    e.registry = .init(gpa);
+    defer e.registry.deinit();
+    e.store_refused = null;
+    e.registry.store = .{ .io = std.testing.io, .dir = tmp.dir };
+    const q = try gpa.create(api.ExtensionImport);
+    defer gpa.destroy(q);
+    q.* = .{ .manifest = try api.ManifestBytes.init(store_test_manifest) };
+    _ = try e.extensionImport(q);
+    try std.testing.expect(e.registry.find("acme") != null);
+
+    const acme = try api.ExtensionId.init("acme");
+    const body = try gpa.create([api.body_size_max]u8);
+    defer gpa.destroy(body);
+    const request: api.Request = .{ .history = e.rt.state().history, .call = .{ .extensions = .{ .remove = .{ .id = acme } } } };
+    const bytes = try api.encodeToBuffer(api.Request, &request, body);
+    const msg: socket.Message = .{ .header = HostCalls.header(.request, h.session, h.number, bytes), .body = bytes };
+    // Its caller is gone before the answer.
+    var gone: Conn = .{};
+    try e.extensionRemove(&gone, &msg, request.history, &acme);
+    try std.testing.expect(e.reply.call == .accepted);
+    try std.testing.expect(e.registry.find("acme") == null);
+    // Someone imports it again, and then the first caller sends its removal again.
+    _ = try e.extensionImport(q);
+    try e.extensionRemove(&gone, &msg, request.history, &acme);
+    try std.testing.expect(e.reply.call == .accepted);
+    try std.testing.expect(e.registry.find("acme") != null);
+    // A removal of its own takes that one out too.
+    const later: socket.Message = .{ .header = HostCalls.header(.request, h.session, h.number + 1, bytes), .body = bytes };
+    try e.extensionRemove(&gone, &later, request.history, &acme);
+    try std.testing.expect(e.reply.call == .accepted);
+    try std.testing.expect(e.registry.find("acme") == null);
+}
+
+test "a removal of an extension is refused, and not said to be of none, while the imports cannot be read" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    const h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.sink = .{};
+    e.let_go = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    e.registry = .init(gpa);
+    defer e.registry.deinit();
+    const acme = try api.ExtensionId.init("acme");
+    var gone: Conn = .{};
+    for ([_]?[]const u8{ "AccessDenied", null }, [_]api.ErrorCode{ .write_failed, .unknown_extension }) |refused, code| {
+        e.store_refused = refused;
+        const msg: socket.Message = .{ .header = HostCalls.header(.request, h.session, h.number, ""), .body = "" };
+        try e.extensionRemove(&gone, &msg, e.rt.state().history, &acme);
+        try std.testing.expectEqual(code, e.reply.call.refused);
+    }
+}
+
+test "a report too long for a page of the record is said missing, and hides nothing that comes after it" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var records: record_server.Server = .{ .gpa = gpa, .target = e.recordTarget(), .listen_fd = -1, .io_timeout_ns = 0, .idle_timeout_ns = 0 };
+    e.records = &records;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    // As short as the helper takes them, and six times as long as the record writes them.
+    var fields: std.Io.Writer.Allocating = .init(gpa);
+    defer fields.deinit();
+    try fields.writer.writeAll("{\"op\":\"exec\",\"pid\":7,\"pser\":7,\"thread\":false,\"argv\":[\"");
+    for (0..12_000) |_| try fields.writer.writeByte(0x7f);
+    try fields.writer.writeAll("\"]}");
+    const cs = Engine.recordCounts(e, 1).?;
+    const boundary: recorder.counts.Origin = .{ .outside_fact = .boundary };
+    const kernel: recorder.counts.Origin = .{ .inside_report = .kernel_ring };
+    try cs.hello(boundary, 9, 1, null, 0);
+    try cs.hello(kernel, 9, 1, null, 0);
+    try cs.line(boundary, 1, 1, "host_reached", "{\"host\":\"before.org\"}", 0);
+    try cs.line(kernel, 2, 1, "process", fields.written(), 0);
+    try cs.line(kernel, 2, 2, "process", "{\"op\":\"exit\",\"pid\":7}", 0);
+    try cs.line(boundary, 1, 2, "host_reached", "{\"host\":\"after.org\",\"denied\":true}", 0);
+    e.records.flushCounts(1, 0);
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var after: ?u64 = null;
+    while (true) {
+        try expectReply(try e.answerFor(&.{ .record = .{ .query = .{ .computer = @fromBackingInt(1), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = after } } }, api.version));
+        const page = switch (e.reply.read) {
+            .record_query => |*page| page,
+            else => return error.TestUnexpectedResult,
+        };
+        try text.appendSlice(gpa, page.lines.slice());
+        after = page.next_seq orelse break;
+    }
+    for ([_][]const u8{ "before.org", "after.org", "\"op\":\"exit\"", "\"kind\":\"gap\"" }) |said| {
+        try std.testing.expect(std.mem.indexOf(u8, text.items, said) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, text.items, "\"op\":\"exec\"") == null);
 }

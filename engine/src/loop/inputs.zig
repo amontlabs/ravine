@@ -75,10 +75,10 @@ fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
 }
 
 /// Whether `value` satisfies the boundary's secret constraints (`swap.validate` + `forms.build`
-/// `window_min = 8`), so a secret accepted by `secrets.add` never fails later at attach with
-/// `BadSecrets` (`B20d`).
+/// `window_min = 8`) and those of the helper's control socket, whose frames hold UTF-8 only: a secret
+/// accepted by `secrets.add` never fails later at attach (`B20d`).
 pub fn validSecretValue(value: []const u8) bool {
-    if (value.len < 8) return false;
+    if (value.len < 8 or !std.unicode.utf8ValidateSlice(value)) return false;
     for (value) |c| {
         switch (c) {
             '\t', ' '...0x7e, 0x80...0xff => {},
@@ -611,6 +611,8 @@ test "B20d: guardSecrets rejects values boundary swap and match refuse" {
         "null\x00byte_secret", // NUL byte (swap.validate -> ValueNotSendable -> BadSecrets)
         "ravine-secret-0000000000000001", // overlaps placeholder (PlaceholderHoldsValue -> BadSecrets)
         "ravine-s", // substring of placeholder (PlaceholderHoldsValue -> BadSecrets)
+        "caf\xe9-pass", // not UTF-8, as Latin-1 writes it (control_json.writeStr -> BadText)
+        "cut-short-\xe2\x82", // a character cut in two (the same)
     };
     for (bad_values) |v| {
         const req: api.Request = .{

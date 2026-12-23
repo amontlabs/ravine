@@ -1320,6 +1320,8 @@ const KeptDisk = struct {
 
     const text = "a recipe's kept disk";
     const base_id = "the base";
+    /// The CPUs and the memory its recipe asks for.
+    const machine: recipes.machine.Machine = .{ .cpus = 8, .memory_mib = 16 * 1024 };
 
     fn publish(k: *const KeptDisk, b: *Bench) !void {
         var buf: sys.PathBuf = undefined;
@@ -1344,7 +1346,7 @@ const KeptDisk = struct {
             .base_id = base_id,
             .runner = .{ .ctx = @constCast(k), .spawn_fn = refuse },
         };
-        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, 1, 0);
+        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, .{ .disk_mib = 1, .machine = machine }, 0);
     }
 };
 
@@ -1364,6 +1366,50 @@ fn launchdStarted(b: *Bench, f: *Fake) !void {
     errdefer f.stop();
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
     try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+}
+
+test "a computer starts with the CPUs and the memory its recipe asks for, and a fork has those of its source" {
+    if (!spawns_helpers) return;
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var text_buf: [512]u8 = undefined;
+    try writeTestFile(b.tmp.path(), "ravine-helper", try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()}), 0o700);
+    var script_buf: sys.PathBuf = undefined;
+    b.driver.config.helper_bin = try b.tmp.sub(&script_buf, "ravine-helper");
+    var args_buf: sys.PathBuf = undefined;
+    const args_path = try b.tmp.sub(&args_buf, "args");
+    const kept: KeptDisk = .{};
+    try kept.publish(&b);
+    var claim = try kept.claim(&b, "web");
+    defer claim.release(testing.allocator);
+    try b.setUp(1, "web", .limited);
+    try b.setUp(2, "plain", .limited);
+    for ([_]u64{ 1, 2 }, [_]bool{ true, false }) |id, asks| {
+        b.computerRow(id - 1).state = .starting;
+        var f: Fake = .{ .data = b.tmp.path(), .id = id, .relaunch = true, .needs = args_path, .needs_generation = true };
+        try f.loop();
+        defer f.stop();
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(id), .helper_gen = 1, .policy_epoch = 1 } }));
+        const args = try readAll(args_path);
+        defer testing.allocator.free(args);
+        try testing.expectEqual(asks, holds(args, " --cpus 8 --mem 16384"));
+        try testing.expectEqual(asks, holds(args, "--cpus") or holds(args, "--mem"));
+        try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(id) } }));
+        sys.unlink(args_path) catch return error.TestUnexpectedResult;
+    }
+
+    // Forks of a stopped computer that says them, and of the same one when it says none.
+    var dir_buf: sys.PathBuf = undefined;
+    const source = try computerDir(&dir_buf, b.tmp.path(), 2);
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(2), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+    for ([_]u64{ 3, 4 }, [_]?recipes.machine.Machine{ null, KeptDisk.machine }) |id, want| {
+        if (want) |m| try recipes.machine.write(&sys.real, source, m);
+        try b.world.computer(id, "fork", .setting_up, .open, 0);
+        try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(2), .checkpoint = @fromBackingInt(7), .fork = cid(id), .name = try api.ComputerName.init("fork") } }));
+        var fork_buf: sys.PathBuf = undefined;
+        try testing.expectEqual(want, try recipes.machine.read(&sys.real, try computerDir(&fork_buf, b.tmp.path(), id)));
+    }
 }
 
 /// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
@@ -2040,9 +2086,14 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                 defer testing.allocator.free(text);
                 try testing.expect(holds(text, "\nHost fork\n"));
             }
-            // Dropped: its folder gone, and its SSH entry.
+            // Dropped: its folder gone, its sockets, left by a helper that ended, and its SSH entry.
+            const sockets: control.Sockets = .{ .data_dir = b.tmp.path(), .computer = 2 };
+            var left_buf: [socket.path_len_max + 1]u8 = undefined;
+            const left = try sockets.path(&left_buf, .ssh);
+            sys.close(try socket.listen(left));
             try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(2) } }));
             try testing.expect(!exists(fork_dir));
+            try testing.expect(!exists(left));
             const text = try readAll(ssh_path);
             defer testing.allocator.free(text);
             try testing.expect(!holds(text, "\nHost fork\n"));
@@ -2555,6 +2606,13 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try b.world.state.secrets.append(.{ .id = @fromBackingInt(10), .name = try api.SecretName.init("gone"), .hosts = .{} });
             try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(10), .computer = cid(1), .env_var = try api.EnvVar.init("GONE") }, .epoch = 3 } }));
             try testing.expect(!(try b.leaseOf(1)).attaches(10));
+            // One whose value no frame can hold, kept by an engine that took it, was not sent: it is
+            // refused, and leased to nothing.
+            try b.world.secret(11, "latin", "caf\xe9-pass", "api.anthropic.com");
+            const sent = f1.asked(.attach_secret);
+            try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(11), .computer = cid(1), .env_var = try api.EnvVar.init("LATIN") }, .epoch = 3 } }));
+            try testing.expectEqual(sent, f1.asked(.attach_secret));
+            try testing.expect(!(try b.leaseOf(1)).attaches(11));
             // Detached: out of the lease, and the helper told with its epoch.
             try testing.expectEqual(ok, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 4 } }));
             try testing.expect(!(try b.leaseOf(1)).attaches(9));
@@ -4105,6 +4163,70 @@ const Stubborn = struct {
     }
 };
 
+test "a helper started as the engine's child says in helper.log why it did not start" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 2_000 });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "ravine-helper");
+    try writeTestFile(b.tmp.path(), "ravine-helper", "#!/bin/sh\necho 'ravine-helper: no disk' >&2\necho out\nexit 1\n", 0o700);
+    b.driver.config.helper_bin = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // What it said before is kept.
+    try writeTestFile(dir, "helper.log", "earlier\n", 0o600);
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const text = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("earlier\nravine-helper: no disk\nout\n", text);
+}
+
+extern "c" fn waitid(idtype: c_uint, id: c_uint, info: *anyopaque, options: c_int) c_int;
+
+/// Whether child `pid` of this process ended and was waited for, up to ten seconds from now. It
+/// only looks: a child that nobody waited for is left as it was.
+pub fn collected(pid: c.pid_t) bool {
+    const by_pid = 1;
+    const wnohang = 1;
+    const wexited = 4;
+    const wnowait = if (sys.is_darwin) 0x20 else 0x0100_0000;
+    for (0..10_000) |_| {
+        var info: [256]u8 align(16) = @splat(0);
+        if (waitid(by_pid, @intCast(pid), &info, wnohang | wexited | wnowait) != 0) return true;
+        sleepUs(1_000);
+    }
+    return false;
+}
+
+test "a helper killed for a start that took too long leaves no dead process behind" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 1_000 });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    try writeTestFile(b.tmp.path(), "ravine-helper", "#!/bin/sh\necho $$ >&2\nexec sleep 600\n", 0o700);
+    b.driver.config.helper_bin = try b.tmp.sub(&script_buf, "ravine-helper");
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // The computer's lock is held all along, as by a helper that hangs once it took it.
+    var lock_buf: sys.PathBuf = undefined;
+    var held = (try lock_mod.tryTake(try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_mod.file_name }))) orelse return error.TestUnexpectedResult;
+    defer held.release();
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const said = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(said);
+    try testing.expect(collected(try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10)));
+}
+
 test "a helper that outlived the engine which started it and ignores stop is killed, and its computer is stopped, then dropped" {
     if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
@@ -4221,6 +4343,25 @@ test "a secret its helper refused is not left in the lease, for the next engine 
     f.attach_reply = .{ .err = .{ .code = .refused } };
     try testing.expectEqual(failed, try b.run(attach));
     try testing.expect((try b.leaseOf(1)).attaches(9));
+}
+
+test "a start that fails for a secret its helper cannot be given says which one in helper.log" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    try b.world.secret(9, "latin", "caf\xe9-pass", "api.anthropic.com");
+    try b.world.attach(9, 1);
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 2, .policy_epoch = 1 } }));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    var log_buf: sys.PathBuf = undefined;
+    const text = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("ravine-engine: the secret latin could not be handed to the computer, which is not started: detach it, or add it again\n", text);
 }
 
 test "a setup and a fork that fail leave no folder, and one of another computer's is not theirs to remove" {
@@ -5463,4 +5604,32 @@ test "no status is asked while a resume is out, and one is asked once it is answ
     try f.sendHeld();
     try waitSeen(b.sink, &b.seen, isPaused);
     try testing.expectEqual(api.PauseCause.disk_full, (b.seen.pausedOf(1) orelse return error.TestUnexpectedResult).cause);
+}
+
+test "a start given up once its helper holds the computer says when that helper is gone" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 4_000 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // A helper that takes its computer's lock and is still at its disk when its time is over.
+    var text_buf: [2 * sys.path_max + 256]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\nexec /usr/bin/python3 -I -c 'import fcntl,time; h=open(\"{s}/{s}\",\"a\"); fcntl.flock(h, fcntl.LOCK_EX); time.sleep(60)'\n", .{ dir, lock_mod.file_name });
+    try writeTestFile(b.tmp.path(), "slow-helper", text, 0o700);
+    var bin_buf: sys.PathBuf = undefined;
+    b.driver.config.helper_bin = try b.tmp.sub(&bin_buf, "slow-helper");
+    b.computerRow(0).state = .starting;
+    b.computerRow(0).helper_gen = 1;
+    b.sink.setLive(&.{cid(1)});
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    // The core shows it so until it hears of the exit: nothing else would let it be started again.
+    b.computerRow(0).state = .not_observed;
+    try waitSeen(b.sink, &b.seen, struct {
+        fn gone(s: *const Seen) bool {
+            return s.exitOf(1) != null;
+        }
+    }.gone);
+    try testing.expectEqual(1, b.seen.exitOf(1).?);
 }

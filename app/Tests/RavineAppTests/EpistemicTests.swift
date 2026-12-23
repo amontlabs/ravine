@@ -110,7 +110,7 @@ import Testing
         "request_refused", "foreign_credential", "secret_swapped", "placeholder_seen", "request", "reply_refused",
         "request_body_not_read", "reply_cut", "secret_removed", "reply", "reply_rewritten", "websocket",
         "held", "hold_ended", "yes_spent", "yes_not_kept", "host_reconnected", "host_not_reached", "network",
-        "service", "service_call", "header_set", "header_removed",
+        "request_cut", "service", "service_call", "header_set", "header_removed", "service_reconnected",
     ]
 
     /// What the boundary writes of a request or a reply is a fact, never demoted to a report, and

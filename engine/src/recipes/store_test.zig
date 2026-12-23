@@ -486,14 +486,14 @@ test "a kept disk is published only with the file that says what it was built fr
     const disk = try store.cachePath(&disk_buf, data_dir, &key, store.disk_file);
     try testing.expectEqualStrings(data_dir ++ "/recipes/cache/arm64-" ++ fixtures.sha_a ++ "/disk.raw", disk);
 
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
     sim.mkdirDurable(data_dir ++ "/recipes");
     sim.mkdirDurable(data_dir ++ "/recipes/cache");
     sim.mkdirDurable(dir);
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
     try testing.expectError(error.NotFound, store.readMeta(&s, gpa, dir));
     sim.writeDurable(disk, "a disk of sixteen");
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
 
     const pin = nix.Pin.init(fixtures.rev_a, nix.default_nix_version).?;
     const meta = try store.Meta.init(key, pin, "base-1", 17);
@@ -504,34 +504,34 @@ test "a kept disk is published only with the file that says what it was built fr
     try testing.expectEqualStrings("base-1", back.baseId());
     try testing.expectEqualStrings("2.31.3", back.pin.nixVersion());
     try testing.expectEqual(@as(u64, 17), back.disk_bytes);
-    try testing.expect(try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(try store.published(&s, gpa, data_dir, &key, "base-1", 1));
 
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-2"));
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, ""));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-2", 1));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "", 1));
     const other_arch: store.CacheKey = .{ .arch = .x86_64, .content_hash = key.content_hash };
-    try testing.expect(!try store.published(&s, gpa, data_dir, &other_arch, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &other_arch, "base-1", 1));
     const other_hash: store.CacheKey = .{ .arch = .arm64, .content_hash = fixtures.sha_b.* };
-    try testing.expect(!try store.published(&s, gpa, data_dir, &other_hash, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &other_hash, "base-1", 1));
 
     sim.writeDurable(disk, "a shorter disk");
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
     sim.writeDurable(disk, "");
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
     sim.writeDurable(disk, "a disk of sixteen");
-    try testing.expect(try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(try store.published(&s, gpa, data_dir, &key, "base-1", 1));
 
     const wrong_hash = try store.Meta.init(other_hash, pin, "base-1", 17);
     try store.writeMeta(&s, dir, &wrong_hash);
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
     const wrong_arch = try store.Meta.init(other_arch, pin, "base-1", 17);
     try store.writeMeta(&s, dir, &wrong_arch);
-    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+    try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
     var meta_buf: sys.PathBuf = undefined;
     const meta_path = try store.cachePath(&meta_buf, data_dir, &key, store.meta_file);
     for ([_][]const u8{ "", "{}", "not json", "{\"meta_version\":2}", "[1]" }) |text| {
         sim.writeDurable(meta_path, text);
         try testing.expectError(error.Corrupt, store.readMeta(&s, gpa, dir));
-        try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1"));
+        try testing.expect(!try store.published(&s, gpa, data_dir, &key, "base-1", 1));
     }
     try testing.expectError(error.NameTooLong, store.Meta.init(key, pin, fixtures.repeat("b", store.base_id_max + 1), 1));
     try sim.expectNoLeaks();

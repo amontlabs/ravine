@@ -65,10 +65,27 @@ const helper_hangs =
     \\
 ;
 
+/// Helpers that write the computer's console where `ravine-helper` does, and say a word of their
+/// own: one whose script fails and powers the computer off, and one that never powers off.
+const helper_console =
+    \\#!/bin/sh
+    \\dir="$5/computers/c-$3"
+    \\echo "the helper's own word"
+    \\printf 'booting\nravine-recipe: failed at stage nix-build (exit 1)\n' > "$dir/console.log"
+    \\
+;
+const helper_console_hangs = helper_console ++
+    \\: > "$5/written"
+    \\exec sleep 600
+    \\
+;
+
 const Delivered = struct {
     count: u32 = 0,
     computer: u64 = 0,
     fails: bool = false,
+    /// Whether the helper is given the time to write what it writes before the script is handed.
+    waits: bool = false,
     /// Whether the folder held the lease and the disk when the script was to be delivered.
     folder_ready: bool = false,
     data_dir: []const u8 = "",
@@ -87,7 +104,16 @@ const Delivered = struct {
         const has_lease = if (sys.pathZ(&buf, "{s}/computers/{s}/lease", .{ d.data_dir, folder })) |p| fixtures.exists(p) else |_| false;
         const has_disk = if (sys.pathZ(&buf, "{s}/computers/{s}/disk.raw", .{ d.data_dir, folder })) |p| fixtures.exists(p) else |_| false;
         d.folder_ready = has_lease and has_disk and launch.script.len != 0;
-        if (d.fails) return error.DeliverFailed;
+        if (d.waits) for (0..2000) |_| {
+            if (fixtures.exists(sys.pathZ(&buf, "{s}/written", .{d.data_dir}) catch break)) break;
+            sys.sleepMs(5);
+        };
+        if (d.fails) {
+            const fd = sys.open(launch.log_path, .append_create) catch return error.DeliverFailed;
+            defer sys.close(fd);
+            sys.writeAll(fd, builder.failed_at ++ "deliver (no answer)\n") catch return error.DeliverFailed;
+            return error.DeliverFailed;
+        }
     }
 };
 
@@ -364,8 +390,17 @@ test "a helper that fails, cannot be handed the script, or is ended leaves no fo
         try testing.expectEqual(builder.ChildStatus.running, child.poll());
         // A second build is not started while the first runs.
         try testing.expectError(error.RunnerFailed, runner.runner().spawn(&launch));
+        // What a helper that is killed leaves of its sockets.
+        const folder = runner.folder_buf[0..runner.folder_len];
+        const sockets: helper_daemon.control.Sockets = .{ .data_dir = setup.dataDir(), .computer = try std.fmt.parseInt(u64, folder[folder.len - 16 ..], 16) };
+        var h_buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&h_buf, "{s}/h", .{setup.dataDir()}));
+        var left_buf: [io.socket.path_len_max + 1]u8 = undefined;
+        const left = try sockets.path(&left_buf, .ssh);
+        sys.close(try io.socket.listen(left));
         child.killAndWait();
         try testing.expectEqual(builder.ChildStatus.exited_failed, child.poll());
+        try testing.expect(!fixtures.exists(left));
         try testing.expectEqual(@as(usize, 0), try setup.folders());
         try testing.expect(!fixtures.exists(setup.disk()));
     }
@@ -380,6 +415,53 @@ test "a helper that fails, cannot be handed the script, or is ended leaves no fo
         try testing.expectEqual(@as(u32, 0), delivered.count);
         try testing.expectEqual(@as(usize, 0), try setup.folders());
         try testing.expect(fixtures.exists(setup.disk()));
+    }
+}
+
+test "what a build computer printed is in the build's log however the build ended, and why it did not start is last" {
+    if (!spawns_helpers) return;
+    const printed = "booting\nravine-recipe: failed at stage nix-build (exit 1)\n";
+    const said = "the helper's own word\n";
+    // Its script failed: the computer powers off, and the helper ends well.
+    {
+        var setup = try Setup.init(helper_console);
+        defer setup.deinit();
+        var delivered: Delivered = .{ .data_dir = setup.dataDir() };
+        var runner: helper_build.HelperBuildRunner = .{ .cfg = .{ .build_data_dir = setup.dataDir(), .helper_bin = setup.helper(), .deliver = delivered.deliver() } };
+        const launch = setup.launch(&build_hosts);
+        const child = try runner.runner().spawn(&launch);
+        try testing.expectEqual(builder.ChildStatus.exited_ok, try waitFor(child));
+        const log = try fixtures.readFile(setup.log());
+        defer gpa.free(log);
+        try testing.expectEqualStrings(printed ++ said, log);
+        try testing.expectEqual(@as(usize, 0), try setup.folders());
+    }
+    // The build is ended at its time's end, and says at which stage the computer was.
+    {
+        var setup = try Setup.init(helper_console_hangs);
+        defer setup.deinit();
+        var delivered: Delivered = .{ .data_dir = setup.dataDir(), .waits = true };
+        var runner: helper_build.HelperBuildRunner = .{ .cfg = .{ .build_data_dir = setup.dataDir(), .helper_bin = setup.helper(), .deliver = delivered.deliver() } };
+        const launch = setup.launch(&build_hosts);
+        const cfg: builder.Config = .{ .data_dir = setup.dataDir(), .base_disk_path = "", .runner = runner.runner(), .build_timeout_ms = 20, .poll_ms = 1 };
+        var report: builder.Report = .{};
+        try testing.expectError(error.BuildTimedOut, builder.runBuild(&cfg, &launch, &report));
+        try testing.expectEqualStrings(printed, report.logTail());
+        try testing.expectEqualStrings("nix-build", report.stage());
+    }
+    // The script never reached it: the reason comes after what the computer printed.
+    {
+        var setup = try Setup.init(helper_console_hangs);
+        defer setup.deinit();
+        var delivered: Delivered = .{ .data_dir = setup.dataDir(), .waits = true, .fails = true };
+        var runner: helper_build.HelperBuildRunner = .{ .cfg = .{ .build_data_dir = setup.dataDir(), .helper_bin = setup.helper(), .deliver = delivered.deliver() } };
+        const launch = setup.launch(&build_hosts);
+        const cfg: builder.Config = .{ .data_dir = setup.dataDir(), .base_disk_path = "", .runner = runner.runner() };
+        var report: builder.Report = .{};
+        try testing.expectError(error.BuildFailed, builder.runBuild(&cfg, &launch, &report));
+        try testing.expectEqual(builder.Report.Failure.runner, report.failure);
+        try testing.expectEqualStrings(printed ++ said ++ builder.failed_at ++ "deliver (no answer)\n", report.logTail());
+        try testing.expectEqualStrings("deliver", report.stage());
     }
 }
 

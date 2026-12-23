@@ -132,6 +132,9 @@ pub const Receipt = struct {
     id: u64,
     computer: []const u8,
     from_checkpoint: ?u64,
+    /// The record lost the line of `from_checkpoint`, and with it its time. The receipt begins where
+    /// the record says so.
+    from_lost: bool = false,
     to_checkpoint: u64,
     from_time: ?[]const u8,
     to_time: []const u8,
@@ -509,10 +512,25 @@ pub fn sectionOf(l: *const Line) Section {
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
-            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
-            .service, .service_call, .header_set, .header_removed => .boundary,
+            .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .boundary,
+            .service, .service_call, .header_set, .header_removed, .service_reconnected => .boundary,
         },
     };
+}
+
+/// Whether a `host_reached` line says that the connection was refused: its host was not reached.
+pub fn refusedConnection(l: *const Line) bool {
+    if (l.object.get("denied")) |v| switch (v) {
+        .bool => |b| if (b) return true,
+        .null, .integer, .float, .number_string, .string, .array, .object => {},
+    };
+    const way = strField(l.object, "way") orelse return false;
+    return std.mem.eql(u8, way, "refused");
+}
+
+/// Whether the stored line `raw` may say so: most say neither word, and need not be read for it.
+pub fn maySayRefused(raw: []const u8) bool {
+    return std.mem.indexOf(u8, raw, "refused") != null or std.mem.indexOf(u8, raw, "denied") != null;
 }
 
 pub const HostTotal = struct {
@@ -535,7 +553,8 @@ pub const Summary = struct {
 };
 
 /// Accumulates per-host byte totals in first-seen order using one `StringArrayHashMapUnmanaged`,
-/// a host known by its name's key (`recorder.named`).
+/// a host known by its name's key (`recorder.named`). A connection refused reached none: it is told
+/// whole, with what the boundary did (`nextRefused`).
 pub const HostAcc = struct {
     const Totals = struct { out: u64, in: u64 };
     map: std.StringArrayHashMapUnmanaged(Totals) = .empty,
@@ -556,6 +575,7 @@ pub const HostAcc = struct {
     }
 
     pub fn addLine(self: *HostAcc, arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
+        if (refusedConnection(l)) return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(arena);
         // Bytes sent to a host whose name does not read are counted under no name.
@@ -775,7 +795,21 @@ fn writeSection(jw: *json.Stringify, src: anytype, section: Section) !void {
         src.rewind(section);
         while (try src.nextRaw()) |raw| try writeRawLine(jw, raw);
     }
+    if (section == .boundary and src.summary().has(.hosts)) {
+        src.rewind(.hosts);
+        while (try nextRefused(src)) |raw| try writeRawLine(jw, raw);
+    }
     try jw.endArray();
+}
+
+/// The next line of a pass over the hosts that says a connection was refused. The boundary refused
+/// it: its line comes after the boundary's own, with the address it was for and why.
+fn nextRefused(src: anytype) !?[]const u8 {
+    while (try src.nextRaw()) |raw| {
+        if (!maySayRefused(raw)) continue;
+        if (refusedConnection(try src.parseRaw(raw))) return raw;
+    }
+    return null;
 }
 
 /// The receipt as one JSON object.
@@ -1246,6 +1280,13 @@ fn writeMdFacts(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src: 
             any = true;
         }
     }
+    if (section == .boundary and src.summary().has(.hosts)) {
+        src.rewind(.hosts);
+        while (try nextRefused(src)) |raw| {
+            if (!try writeFactMdRaw(w, scratch_buf, raw)) try writeFactMd(w, scratch_buf, try src.parseRaw(raw));
+            any = true;
+        }
+    }
     if (!any) try w.writeAll("None.\n");
 }
 
@@ -1269,7 +1310,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
     try w.writeAll("\n");
     if (r.from_checkpoint) |f| {
         try w.print("- From checkpoint {d}, ", .{f});
-        try writeProse(w, r.from_time orelse "");
+        if (r.from_lost) try w.writeAll("whose line the record lost") else try writeProse(w, r.from_time orelse "");
         try w.writeAll("\n");
     } else {
         try w.writeAll("- From the start of the record\n");
@@ -2099,7 +2140,7 @@ const TapRow = union(enum) {
     /// A line of the source, named by a letter, after a checkpoint; null: it names none. The disk
     /// tap's is a file made.
     file: struct { count: u64 = 1, name: u8, since: ?u64 },
-    moment: struct { count: u64 = 1, since: u64, late: bool = false },
+    moment: struct { count: u64 = 1, since: u64, late: bool = false, unread: bool = false },
     gap: struct { count: u64 = 1, missing: ?u64 },
     taken: struct { id: u64, parent: ?u64 },
     back: u64,
@@ -2118,7 +2159,7 @@ const TapRow = union(enum) {
             .open => |o| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_open\",\"count\":{{\"id\":{d},\"source\":{s}}},\"process\":{s},\"source_version\":{d}", .{ o.count, by_tap, o.process, o.version }) },
             .end => |count| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_end\",\"count\":{{\"id\":{d},\"n\":9}}", .{count}) },
             .file => |f| .{ by_tap, kindOfRow(which), try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"op\":\"create\",\"path\":\"{c}\"{s}", .{ f.count, f.name, if (f.since) |c| try std.fmt.allocPrint(arena, ",\"since\":{d}", .{c}) else "" }) },
-            .moment => |m| .{ by_tap, "control", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"control\":\"checkpoint_moment\",\"since\":{d}{s}", .{ m.count, m.since, if (m.late) ",\"late\":true" else "" }) },
+            .moment => |m| .{ by_tap, "control", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"control\":\"checkpoint_moment\",\"since\":{d}{s}{s}", .{ m.count, m.since, if (m.late) ",\"late\":true" else "", if (m.unread) ",\"unread\":true" else "" }) },
             .gap => |g| .{ by_recorder, "gap", if (g.missing) |n|
                 try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d}}},\"first\":2,\"missing\":{d}", .{ g.count, n })
             else
@@ -2319,6 +2360,26 @@ const tap_cases = [_]TapCase{
         .{ .open = .{ .count = 2 } },               .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1 } }, .{ .ask = create },
         .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
     }, .want = &.{ "a", "-" } },
+    .{ .what = "a line from before a mark that said some may still come, in the next count: it is of the checkpoint it names", .rows = &.{
+        .{ .state = "running" },                 .{ .open = .{ .count = 1 } },                                 .{ .moment = .{ .since = 0 } },             .{ .gap = .{ .missing = 1 } },
+        .{ .ask = create },                      .{ .moment = .{ .since = 1, .late = true, .unread = true } }, .{ .taken = .{ .id = 1, .parent = null } }, .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2 } },            .{ .file = .{ .count = 2, .name = 'a', .since = 0 } },        .{ .ask = create },                         .{ .moment = .{ .count = 2, .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "a-", "-" } },
+    .{ .what = "the same, the lines before that mark and the mark come again: those are of no checkpoint", .rows = &.{
+        .{ .state = "running" },                                      .{ .open = .{ .count = 1 } },                          .{ .moment = .{ .since = 0 } },
+        .{ .file = .{ .name = 'a', .since = 0 } },                    .{ .gap = .{ .missing = 1 } },                         .{ .ask = create },
+        .{ .moment = .{ .since = 1, .late = true, .unread = true } }, .{ .taken = .{ .id = 1, .parent = null } },            .{ .gap = .{ .missing = null } },
+        .{ .open = .{ .count = 2 } },                                 .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .moment = .{ .count = 2, .since = 1, .late = true, .unread = true } },
+        .{ .file = .{ .count = 2, .name = 'b', .since = 0 } },        .{ .ask = create },                                    .{ .moment = .{ .count = 2, .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } },
+    }, .want = &.{ "ab-", "-" } },
+    .{ .what = "a line that came after such a mark and before the next one, again in a new count: it is of no other checkpoint", .rows = &.{
+        .{ .state = "running" },                                      .{ .open = .{ .count = 1 } },               .{ .moment = .{ .since = 0 } },            .{ .gap = .{ .missing = 1 } },                         .{ .ask = create },
+        .{ .moment = .{ .since = 1, .late = true, .unread = true } }, .{ .taken = .{ .id = 1, .parent = null } }, .{ .file = .{ .name = 'a', .since = 0 } }, .{ .ask = create },                                    .{ .moment = .{ .since = 2 } },
+        .{ .taken = .{ .id = 2, .parent = 1 } },                      .{ .gap = .{ .missing = null } },           .{ .open = .{ .count = 2 } },              .{ .file = .{ .count = 2, .name = 'a', .since = 0 } }, .{ .ask = create },
+        .{ .moment = .{ .count = 2, .since = 3 } },                   .{ .taken = .{ .id = 3, .parent = 2 } },
+    }, .want = &.{ "a-", "", "-" } },
     .{ .what = "a count lost and taken up again before the next checkpoint is asked for: what it lost is of that one alone", .rows = &.{
         .{ .state = "running" },                               .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } },                        .{ .ask = create },                      .{ .moment = .{ .since = 1 } },             .{ .taken = .{ .id = 1, .parent = null } },
         .{ .gap = .{ .missing = null } },                      .{ .open = .{ .count = 2 } }, .{ .file = .{ .count = 2, .name = 'a', .since = 1 } }, .{ .ask = create },                      .{ .moment = .{ .count = 2, .since = 2 } }, .{ .taken = .{ .id = 2, .parent = 1 } },
@@ -2679,7 +2740,7 @@ const SectionModel = struct {
             "placeholder_seen", "request",          "reply_refused",    "request_body_not_read", "reply_cut",          "secret_removed",
             "reply",            "reply_rewritten",  "websocket",        "network",               "held",               "hold_ended",
             "yes_spent",        "host_reconnected", "service",          "service_call",          "header_set",         "header_removed",
-            "yes_not_kept",     "host_not_reached",
+            "yes_not_kept",     "host_not_reached", "request_cut",      "service_reconnected",
         };
         for (names) |n| if (std.mem.eql(u8, @tagName(k), n)) return true;
         return false;
@@ -2757,8 +2818,8 @@ test "planted: a receipt that sorts a line by its kind alone is caught" {
                 .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
                 .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
                 .reply, .reply_rewritten, .websocket, .network => .boundary,
-                .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached => .boundary,
-                .service, .service_call, .header_set, .header_removed => .boundary,
+                .held, .hold_ended, .yes_spent, .yes_not_kept, .host_reconnected, .host_not_reached, .request_cut => .boundary,
+                .service, .service_call, .header_set, .header_removed, .service_reconnected => .boundary,
                 .control, .event, .mark, .caller, .keychain_store, .log_written_back, .report, .other => .engine,
             };
         }
@@ -2956,4 +3017,23 @@ test "the bytes a host was sent are counted whatever its name: by its bytes when
         try line.appendSlice(arena, "256]}");
         try std.testing.expect(!anyString(try parseLines(arena, line.items), @as([]const u8, secret), Holds.find));
     }
+}
+
+test "a connection Ravine refused is told as refused, with its address and why, and is no host reached" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"v\":1,\"seq\":1,\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",";
+    const lines = try parseLines(arena, head ++ "\"id\":1,\"host\":\"evil.example\",\"address\":\"203.0.113.9:443\",\"way\":\"refused\",\"why\":\"denied-by-rule\",\"ech\":false,\"rule\":\"no-evil\",\"rule_version\":3,\"denied\":true}\n" ++
+        head ++ "\"id\":2,\"host\":\"\",\"address\":\"192.168.1.10:22\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\",\"ech\":false,\"denied\":true}\n" ++
+        head ++ "\"id\":3,\"host\":\"\",\"address\":\"203.0.113.7:123\",\"way\":\"refused\",\"why\":\"udp-refused\",\"ech\":false,\"denied\":true}\n" ++
+        head ++ "\"id\":4,\"host\":\"api.example.com\",\"address\":\"198.51.100.4:443\",\"way\":\"ended\",\"ech\":false,\"inside\":\"TLSv1.3\",\"outside\":\"TLSv1.3\"}\n");
+    const r: Receipt = .{ .id = 2, .computer = "main", .from_checkpoint = 1, .to_checkpoint = 2, .from_time = null, .to_time = "2026-11-28T10:00:00.000000000Z", .from_time_ns = null, .to_time_ns = 0, .lines = lines };
+    const md = try render(arena, &r, .markdown, false, false);
+    const jsonl = try render(arena, &r, .jsonl, false, false);
+    for ([_][]const u8{ md, jsonl }) |out| for ([_][]const u8{ "evil.example", "203.0.113.9:443", "denied-by-rule", "192.168.1.10:22", "destination-is-a-private-address", "203.0.113.7:123", "udp-refused", "api.example.com" }) |said| {
+        try std.testing.expect(std.mem.indexOf(u8, out, said) != null);
+    };
+    // The hosts reached are those that were.
+    try std.testing.expect(std.mem.indexOf(u8, jsonl, "\"hosts\":[{\"host\":\"api.example.com\",\"bytes_out\":0,\"bytes_in\":0}]") != null);
 }
