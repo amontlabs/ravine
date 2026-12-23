@@ -2052,7 +2052,8 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 const text = if (cut) wholeChars(r.text) else r.text;
                 try jw.objectField("argv");
                 try jw.beginArray();
-                var parts = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\x00"), 0);
+                // A NUL ends each argument, the last too.
+                var parts = std.mem.splitScalar(u8, if (std.mem.endsWith(u8, text, "\x00")) text[0 .. text.len - 1] else text, 0);
                 var room: usize = 2 * name_json_max;
                 var wrote: Wrote = .{};
                 if (!cut or text.len > 0) while (parts.next()) |a| {
@@ -3050,6 +3051,23 @@ test "what the rings still hold as nothing reads them any more is one gap up to 
     // The four places, and the mark that waited.
     try testing.expectEqualStrings("m0, gap 5, m2 late, ", try kernelSays(link, &out));
     try testing.expectEqual(@as(usize, 0), link.moments_len);
+}
+
+test "a command keeps the empty arguments it ends with" {
+    const out = try testing.allocator.alloc(u8, 4 * 1024);
+    defer testing.allocator.free(out);
+    var r: ring_drain.Record = .{ .ring = .proc, .seq = 0, .kind = .exec, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 0, .gen = 0, .tid = 3, .dev = 0, .aux32 = 0, .aux = 0, .text = "", .text_whole = true, .passed_over_before = 0 };
+    for ([_][2][]const u8{
+        .{ "grep\x00\x00", "\"argv\":[\"grep\",\"\"]}" },
+        .{ "git\x00commit\x00-m\x00\x00", "\"argv\":[\"git\",\"commit\",\"-m\",\"\"]}" },
+        .{ "\x00", "\"argv\":[\"\"]}" },
+        .{ "ls\x00", "\"argv\":[\"ls\"]}" },
+    }) |case| {
+        r.text = case[0];
+        const fields = (kernelLine(out, &r) orelse return error.TestUnexpectedResult).fields;
+        errdefer std.debug.print("{s}\n", .{fields});
+        try testing.expect(std.mem.endsWith(u8, fields, case[1]));
+    }
 }
 
 test "a command the kernel cut says so, and how long it was" {
