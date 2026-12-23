@@ -291,7 +291,7 @@ pub fn FilesSized(comptime size: types.Size) type {
                 break :blk oldest;
             };
             const gone = &self.cleared[count];
-            row[at] = .{ .key = key, .count = count, .used = self.clock, .unknown_to = self.forgotten[count].to, .doubt_at = self.forgotten[count].doubt_at, .waiting = gone.waiting, .short = gone.short, .unsynced_below = gone.unsynced_below };
+            row[at] = .{ .key = key, .count = count, .used = self.clock, .unknown_to = self.forgotten[count].to, .doubt_at = self.forgotten[count].doubt_at, .waiting = gone.waiting, .short = self.forgotten[count].short, .unsynced_below = gone.unsynced_below };
             return &row[at];
         }
     };

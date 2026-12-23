@@ -3461,3 +3461,41 @@ fn edge(r: std.Random, comptime I: type) I {
         else => r.uintLessThan(I, 12),
     };
 }
+
+test "no write is called a lie once one of its file was let go for room, also when the file lost its place" {
+    const M = match.MatcherSized(.none, .{ .reports = 16, .facts = 12, .commits = 8, .raws = 2, .skips = 4, .files = 1 });
+    const m = try testing.allocator.create(M);
+    defer testing.allocator.destroy(m);
+    try m.init(root_dev, vda_offset, 7);
+    const other: FileKey = .{ .dev = root_dev, .ino = 50, .gen = 1 };
+    const Go = struct {
+        fn on(x: *M) !void {
+            _ = try x.decide();
+            var at = x.untaken();
+            while (x.next(&at)) |_| {}
+            x.took(at);
+            try x.letGo();
+        }
+    };
+    // A write of one file is let go for the sockets that fill the table.
+    try m.report(.{ .count = 0, .n = 0, .pser = 100, .body = write(notes, 20) });
+    for (1..14) |n| try m.report(.{ .count = 0, .n = n, .pser = 100, .body = .{ .tcp_syn = .{ .flow = .{ .dst = 9, .dport = 443 }, .isn = @intCast(n) } } });
+    try m.commit(0, 20, 14, 1, &.{});
+    try m.drained(0, 14);
+    try m.delivered(0, 20);
+    for (0..2) |_| try Go.on(m);
+    // Another file takes its place, and it takes one again. Then it is written and synced with nothing to show.
+    for ([_]FileKey{ other, notes }, 21..) |file, tid| {
+        try m.commit(0, @intCast(tid), 14, tid - 20, &.{inodeChange(file, .{ .mode = true }, 1)});
+        try m.delivered(0, @intCast(tid));
+        for (0..2) |_| try Go.on(m);
+    }
+    const again = m.nextReport();
+    try m.report(.{ .count = 0, .n = 14, .pser = 100, .body = write(notes, 30) });
+    try m.report(.{ .count = 0, .n = 15, .pser = 100, .body = .{ .sync = .{ .file = notes, .next_tid = 30, .head = 15 } } });
+    try m.commit(0, 30, 16, 3, &.{inodeChange(notes, .{ .mode = true }, 1)});
+    try m.drained(0, 16);
+    try m.delivered(0, 30);
+    _ = try m.decide();
+    try testing.expectEqual(ReportOpinion{ .none = .kernel_gap }, m.ofReport(again).?);
+}
