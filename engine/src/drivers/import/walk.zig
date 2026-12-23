@@ -2384,10 +2384,7 @@ const Walker = struct {
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
                 try w.walkDir(sub, depth + 1, place.child(name, fold));
             },
-            .file => {
-                try w.fits(dir, name);
-                try w.sendFile(dir, meta, z, name, place);
-            },
+            .file => try w.sendFile(dir, meta, z, name, place),
             .symlink => {
                 var lb: [4096]u8 = undefined;
                 const cap = @min(lb.len, @as(usize, w.opts.limits.path) + 1);
@@ -2441,7 +2438,9 @@ const Walker = struct {
     fn sendFile(w: *Walker, dir: Fd, meta: Meta, z: ?[:0]const u8, name: []const u8, place: Place) Error!void {
         const git_config = if (z == null) w.root.git_config else place.gitConfig(name, w.root.fold);
         switch (w.mode) {
-            .plan => if (!git_config or !w.opts.https_remotes) {
+            // A name too long ends the import only when its file is one that is sent, which takes
+            // opening it to know.
+            .plan => if (name.len <= guest_name_max and (!git_config or !w.opts.https_remotes)) {
                 try w.count(meta.size);
                 w.summary.files += 1;
                 return;
@@ -2475,6 +2474,7 @@ const Walker = struct {
                 return;
             }
         }
+        try w.fits(dir, name);
         if (git_config) {
             const bytes = readWhole(w.gpa, fd, before, w.opts.limits.ignore_file) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2530,8 +2530,8 @@ const Walker = struct {
 };
 
 /// Counts what the stream would send, under the bounds, from what each entry is: nothing is read
-/// but the files of patterns and, when their remotes are rewritten, the Git configs, whose size
-/// changes.
+/// but the files of patterns, the Git configs when their remotes are rewritten, for their size
+/// changes, and the start of a hidden `._` file whose name is too long for a computer.
 pub fn plan(gpa: std.mem.Allocator, root: *const Root, opts: *const Options) Error!Plan {
     var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .plan, .out = null, .set = ignore.Set.init(gpa) };
     defer w.deinit();

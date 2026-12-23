@@ -2478,6 +2478,45 @@ test "files imported: a name no computer takes ends the walk before anything is 
     try testing.expectEqual(@as(u32, 1), walked.summary.files);
 }
 
+test "files imported: a hidden file that no import sends does not end the walk by its long name" {
+    // Linux makes no such file.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const a = tmp.arena.allocator();
+    // 85 characters of three bytes each: the name alone is what Linux takes, and "._" before it is over.
+    var name: [255]u8 = undefined;
+    for (0..85) |i| @memcpy(name[3 * i ..][0..3], "\u{65E5}");
+    _ = try tmp.mkdir("root");
+    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "root/{s}", .{&name}), "page");
+    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "root/._{s}", .{&name}), "\x00\x05\x16\x07\x00\x02\x00\x00");
+    var walked = try walkTo(try tmp.path("root"), &.{});
+    defer walked.deinit();
+    try testing.expectEqual(@as(u32, 1), walked.summary.files);
+    try testing.expectEqual(@as(u32, 1), walked.summary.skipped_special);
+    // One that holds anything else is sent, so its name counts.
+    _ = try tmp.mkdir("sent");
+    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "sent/._{s}", .{&name}), "page");
+    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("sent"), &.{}));
+}
+
+test "files imported: a file the Mac does not let Ravine open does not end the walk by its long name" {
+    // Linux makes no such file.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    var name: [270]u8 = undefined;
+    for (0..90) |i| @memcpy(name[3 * i ..][0..3], "\u{65E5}");
+    _ = try tmp.mkdir("root");
+    _ = try tmp.writeFile("root/kept.txt", "kept");
+    const closed = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "root/{s}", .{&name}), "page");
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(closed, 0));
+    var walked = try walkTo(try tmp.path("root"), &.{});
+    defer walked.deinit();
+    try testing.expectEqual(@as(u32, 1), walked.summary.files);
+    try testing.expectEqual(@as(u32, 1), walked.summary.skipped_unreadable);
+}
+
 test "files imported: the folder ~/.config/git chosen itself goes without its credentials" {
     var tmp = try fixture.Tmp.make();
     defer tmp.remove();
