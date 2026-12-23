@@ -583,6 +583,9 @@ public struct Rule: Hashable, Sendable, Decodable {
     /// Whether it decides calls to a service on your Mac, and no request on the network.
     public var isServiceRule: Bool { service != 0 }
 
+    /// Whether it decides every request to its host: it names no service, tool, method or path.
+    public var namesWholeHost: Bool { !isServiceRule && !isToolRule && method.isEmpty && path.isEmpty && !host.isEmpty }
+
     /// Whether it lets every call to its service through: an allow rule that names the port and
     /// nothing else. The one rule that needs a warning.
     public var isAllCalls: Bool {

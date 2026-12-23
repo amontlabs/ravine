@@ -926,10 +926,16 @@ public final class RavineStore {
         }
         lastActionId += 1
         let id = ActionID(value: lastActionId)
+        // What the engine's rows may not tell any more once it took the call.
         let intent: GhostIntent?
-        if case .closePort(let port) = action {
+        switch action {
+        case .closePort(let port):
             intent = action.ghostIntent(closingGuestPort: projection?.ports.first { $0.id == port }?.guestPort)
-        } else {
+        case .removeServiceRule(let computer, let id):
+            let rule = projection?.rules.first { $0.computer == computer && $0.rule.id == id }?.rule
+            let letsHostThrough = rule.map { $0.action == .allow && $0.namesWholeHost } ?? false
+            intent = action.ghostIntent(closingGuestPort: nil, revokedHost: letsHostThrough ? rule?.host : nil)
+        default:
             intent = action.ghostIntent
         }
         actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending, intent: intent))

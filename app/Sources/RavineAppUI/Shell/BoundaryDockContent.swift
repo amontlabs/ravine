@@ -128,6 +128,8 @@ struct BoundaryGhosts: Equatable {
     var modeIsUnknown = false
     var allowing: [String] = []
     var revoking: [String] = []
+    /// The hosts being revoked by taking back the rule that let them through.
+    var revokedByRule: [String] = []
     var reading: [String] = []
     var unreading: [String] = []
     var opening: [OpenPort] = []
@@ -162,7 +164,7 @@ struct BoundaryGhosts: Equatable {
         allowing.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.allow, host: $0) }
             + reading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.read, host: $0) }
             + unreading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.unread, host: $0) }
-            + revoking.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+            + Set(revoking + revokedByRule).subtracting(listed).sorted().map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
             + (elsewhere.contains(.unreadHost) ? [PendingHost(progress: DesignCopy.Progress.unread, host: nil)] : [])
             + (elsewhere.contains(.revokeHost) ? [PendingHost(progress: DesignCopy.Progress.revoke, host: nil)] : [])
     }
@@ -197,7 +199,8 @@ struct BoundaryGhosts: Equatable {
             case .detachSecret(let secret): detaching.append(secret)
             case .grantService(let port, let name): granting.append(Granting(port: port, name: name))
             case .revokeService(let port): revokingServices.append(port)
-            case .addServiceRule, .removeServiceRule: continue
+            case .removeServiceRule(_, let host): if let host { revokedByRule.append(host) }
+            case .addServiceRule: continue
             // A pre-grant being removed shows on its own row, which is still listed.
             case .revokePorts, .addSecret, .deleteSecret, .setUpComputer, .forkComputer, .createCheckpoint, .restoreCheckpoint,
                  .lifecycle:
@@ -297,11 +300,6 @@ extension AttachNeeds {
             allowed: BoundaryHostRow.rows(of: computer, rules: rules).filter(\.isAllowed).map(\.host),
             readHosts: computer.readHosts)
     }
-}
-
-extension Rule {
-    /// Whether it decides every request to its host: it names no service, tool, method or path.
-    var namesWholeHost: Bool { !isServiceRule && !isToolRule && method.isEmpty && path.isEmpty && !host.isEmpty }
 }
 
 extension RavineStore {
@@ -649,7 +647,14 @@ private struct BoundaryHostsSection: View {
                                 }
                                 .disabled(!live || underWay != nil || closed)
                             }
-                            if revoke.isEmpty {
+                            if ghosts.revoking.contains(host) || ghosts.revokedByRule.contains(host) {
+                                // The row stays for what else lists it.
+                                BusySpinner(size: 11, color: palette.ink3)
+                                    .frame(width: 22, height: 22)
+                                    .help(DesignCopy.Progress.revoke)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(DesignCopy.Progress.revoke)
+                            } else if revoke.isEmpty {
                                 Color.clear.frame(width: 22, height: 22)
                             } else if store.isUnderWay(anyOf: revoke) {
                                 BusySpinner(size: 11, color: palette.ink3)

@@ -624,6 +624,44 @@ import Testing
         await h.stop()
     }
 
+    /// A host let in by Allow & add is revoked by taking its rule back, and the engine drops the rule at the
+    /// call: the host shows as being revoked until the helper confirms. So does one whose row stays because
+    /// it is read.
+    @Test func aHostRevokedByItsRuleOrStillReadShowsItsRevoke() async throws {
+        let h = Harness()
+        try await h.start()
+        let c = try await h.setUpComputer("dev-box", mode: .limited)
+        h.engine.autoFinish = true
+        let rule = Rule(
+            id: "ask-1", action: .allow, host: "api.stripe.com", method: "", path: "", reason: "", tool: .none, extension: "", service: 0, field: nil)
+        await h.store.submitAnswered(.addServiceRule(computer: c, rule: rule))
+        try await h.converge("let in")
+        let (dock, spine) = try views(h, c)
+        defer { dock.close(); spine.close() }
+        for read in [false, true] {
+            if read {
+                h.engine.autoFinish = true
+                for ask in [UserAction.allowHost(computer: c, host: "b.example"), .readHost(computer: c, host: "b.example")] {
+                    await h.store.submitAnswered(ask)
+                    try await h.converge("listed")
+                }
+            }
+            let host = read ? "b.example" : "api.stripe.com"
+            #expect(await dock.settle { dock.reads(host) })
+            #expect(!dock.reads(DesignCopy.Progress.revoke))
+            h.engine.autoFinish = false
+            #expect(dock.press("Revoke \(host)"))
+            try await h.eventually("revoke called") { !h.engine.runningOps.isEmpty }
+            try await h.converge("revoke called")
+            #expect(await dock.settle { dock.reads(DesignCopy.Progress.revoke) }, "\(host)")
+            #expect(dock.reads(host) && !dock.reads(DesignCopy.Hosts.emptyLimited))
+            h.engine.finishAll()
+            try await h.converge("revoked")
+            #expect(await dock.settle { !dock.reads(DesignCopy.Progress.revoke) })
+        }
+        await h.stop()
+    }
+
     /// The same narrowings made by another client, such as the command: they show as under way until they end.
     /// The engine does not say of an operation which host or secret it is about.
     @Test func aNarrowingAskedElsewhereShowsUntilItEnds() async throws {
