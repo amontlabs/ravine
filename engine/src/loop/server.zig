@@ -3145,6 +3145,7 @@ pub const Engine = struct {
 
         var out: std.ArrayList(DiffFold) = .empty;
         for (paths.keys()) |path| {
+            if (!from_side.hasOwnRow(path) and !to_side.hasOwnRow(path)) continue;
             const base_size = base.sizes.get(path);
             const present_base = base_size != null;
 
@@ -4251,13 +4252,29 @@ const PathFold = struct {
     made: bool = false,
     gone: bool = false,
     size: ?u64 = null,
+    /// The inode the row is about when the disk tap had no name for it.
+    nameless: ?InodeKey = null,
 };
+
+const InodeKey = struct { ino: u64, gen: u64 };
+
+/// The inode a line names, when its path says only that the disk tap had no name for it.
+fn namelessInode(path: []const u8, key: ?InodeKey) ?InodeKey {
+    const k = key orelse return null;
+    var buf: [40]u8 = undefined;
+    const mark = std.fmt.bufPrint(&buf, "<orphan {d}>", .{k.ino}) catch return null;
+    return if (std.mem.eql(u8, path, mark)) k else null;
+}
 
 /// Folds `file_change` facts into one row a path, sorted by path: `added` for a path made in
 /// the span (created, linked, or a rename's new name), `removed` for one gone at its end,
 /// `changed` for any other; a path made and gone in the span has none. The size before is the
 /// last the facts before the span gave the path; a rename is its old path gone and its new one
 /// made. Each path is copied in: the line it came from is let go once folded.
+///
+/// A change of an inode the disk tap had no name for is the change of the file another line of the
+/// span names it: one still open after its removal, or one whose name came after its data. It is
+/// that file's row then, and it has one of its own, `<orphan INO>`, only when no line names it.
 const DiffFolder = struct {
     /// What the rows are made in: the request's arena.
     gpa: std.mem.Allocator,
@@ -4266,6 +4283,8 @@ const DiffFolder = struct {
     sizes_gpa: std.mem.Allocator,
     sizes: std.StringHashMapUnmanaged(u64) = .empty,
     folds: std.StringArrayHashMapUnmanaged(PathFold) = .empty,
+    /// The path the span last gave each inode, held by `folds`.
+    named: std.AutoHashMapUnmanaged(InodeKey, []const u8) = .empty,
 
     fn deinit(f: *DiffFolder) void {
         var it = f.sizes.keyIterator();
@@ -4302,6 +4321,19 @@ const DiffFolder = struct {
         const path = receipts.strField(l.object, "path") orelse return;
         const op = receipts.strField(l.object, "op") orelse return;
         if (std.mem.eql(u8, op, "unowned")) return;
+        const key: ?InodeKey = if (receipts.intField(l.object, "ino")) |ino| if (receipts.intField(l.object, "gen")) |gen| .{ .ino = ino, .gen = gen } else null else null;
+        if (namelessInode(path, key)) |inode| {
+            const known = if (f.named.get(inode)) |name| f.folds.getPtr(name) else null;
+            const g = known orelse own: {
+                const g = try f.entry(path, false);
+                g.nameless = inode;
+                break :own g;
+            };
+            if (!g.gone) if (receipts.intField(l.object, "size")) |size| {
+                g.size = size;
+            };
+            return;
+        }
         if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| {
             const g = try f.entry(old, false);
             g.gone = true;
@@ -4309,6 +4341,11 @@ const DiffFolder = struct {
         };
         const made = std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "link") or std.mem.eql(u8, op, "rename");
         const g = try f.entry(path, made);
+        if (key) |inode| if (f.folds.getKey(path)) |kept| {
+            const name = try f.named.getOrPut(f.gpa, inode);
+            // A removal names an inode only when nothing named it before: another name may stay.
+            if (!name.found_existing or !std.mem.eql(u8, op, "unlink")) name.value_ptr.* = kept;
+        };
         if (std.mem.eql(u8, op, "unlink")) {
             g.gone = true;
             g.size = null;
@@ -4331,6 +4368,13 @@ const DiffFolder = struct {
         return g.value_ptr;
     }
 
+    /// Whether the span changed `path` and the change is not already in another row: that of the
+    /// file it names the inode of `path`.
+    fn hasOwnRow(f: *const DiffFolder, path: []const u8) bool {
+        const fold = f.folds.get(path) orelse return false;
+        return !f.named.contains(fold.nameless orelse return true);
+    }
+
     fn rows(f: *DiffFolder) error{OutOfMemory}![]const DiffFold {
         var out: std.ArrayList(DiffFold) = .empty;
         var it = f.folds.iterator();
@@ -4338,7 +4382,7 @@ const DiffFolder = struct {
             const fold = kv.value_ptr.*;
             const path = kv.key_ptr.*;
             const was = f.sizes.get(path);
-            if (fold.made and fold.gone) continue;
+            if ((fold.made and fold.gone) or !f.hasOwnRow(path)) continue;
             const kind: api.DiffKind = if (fold.made and was == null) .added else if (fold.gone) .removed else .changed;
             try out.append(f.gpa, .{
                 .path = path,
@@ -6984,6 +7028,48 @@ test "the sizes a diff keeps before its span hold only the paths there: a path m
     }
     try std.testing.expectEqual(@as(u32, 0), fold.sizes.count());
     try std.testing.expectEqual(after_one, counting.allocated_bytes - counting.freed_bytes);
+}
+
+test "a change said of an inode with no name is the change of the file the span names, and one no line names has a row of its own" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var fold: DiffFolder = .{ .gpa = arena.allocator(), .sizes_gpa = gpa };
+    defer fold.deinit();
+    const lines = try receipts.parseLines(arena.allocator(),
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 13>","ino":13,"gen":5,"size":10}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"create","path":"/work/kept.txt","ino":13,"gen":5,"size":10}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 13>","ino":13,"gen":5,"size":12}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"create","path":"/tmp/gone.tmp","ino":14,"gen":5,"size":1}
+        \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"unlink","path":"/tmp/gone.tmp","ino":14,"gen":5,"size":1}
+        \\{"v":1,"seq":6,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 14>","ino":14,"gen":5,"size":0}
+        \\{"v":1,"seq":7,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 15>","ino":15,"gen":5,"size":7}
+        \\{"v":1,"seq":8,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"change","path":"<orphan 16>","ino":16,"gen":5,"size":3}
+        \\{"v":1,"seq":9,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"unlink","path":"/etc/old.conf","ino":16,"gen":5,"size":3}
+        \\
+    );
+    for (lines) |*l| try fold.inSpan(l);
+    const Want = struct { path: []const u8, kind: api.DiffKind, after: ?u64 };
+    const want = [_]Want{
+        .{ .path = "/etc/old.conf", .kind = .removed, .after = null },
+        .{ .path = "/work/kept.txt", .kind = .added, .after = 12 },
+        .{ .path = "<orphan 15>", .kind = .changed, .after = 7 },
+    };
+    var base: DiffFolder = .{ .gpa = arena.allocator(), .sizes_gpa = gpa };
+    defer base.deinit();
+    var none: DiffFolder = .{ .gpa = arena.allocator(), .sizes_gpa = gpa };
+    defer none.deinit();
+    const rows = try fold.rows();
+    try std.testing.expectEqual(want.len, rows.len);
+    for (want, rows) |w, row| {
+        try std.testing.expectEqualStrings(w.path, row.path);
+        try std.testing.expectEqual(w.kind, row.kind);
+        try std.testing.expectEqual(w.after, row.size_after);
+    }
+    // Two branches compared leave out the same one.
+    for (try Engine.branchDiffRows(arena.allocator(), &base, &none, &fold)) |row| {
+        try std.testing.expect(!std.mem.eql(u8, row.path, "<orphan 13>") and !std.mem.eql(u8, row.path, "<orphan 14>") and !std.mem.eql(u8, row.path, "<orphan 16>"));
+    }
 }
 
 /// The lines the boundary writes of model calls on `computer`, as `managed_record.zig` maps
