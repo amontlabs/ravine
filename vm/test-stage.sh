@@ -119,7 +119,7 @@ refuse_local() {
 refuse_pin() {
   local target="$1" dir="$2" what="$3"
   cat > "$copy/vm/libkrun/PIN"
-  refuse_fetch 1 "$target" "file://$tmp" "$dir" "$what"
+  refuse_fetch 1 "$target" "$(file_url "$tmp")" "$dir" "$what"
 }
 
 # The checks of one target: its libkrun, its kernel, the name of its archive and the name of its
@@ -278,7 +278,7 @@ check_target() {
   grep -v '  config$' "$out/SHA256SUMS" > "$t/local-tampered/SHA256SUMS"
   refuse_local "$target" "$t/local-lib" "$t/local-tampered" "$lib" "$out/$lib" "a file SHA256SUMS does not list"
   # The default mode does not take a local libkrun for the pinned one: it stages that one again.
-  RAVINE_VM_RUNTIME_BASE_URL="file://$t/release" \
+  RAVINE_VM_RUNTIME_BASE_URL="$(file_url "$t/release")" \
   RAVINE_VM_RUNTIME_CACHE="$cache" \
     "$stage" --target "$target" --out "$t/local"
   "$stage" --target "$target" --check --out "$t/local"
@@ -299,24 +299,24 @@ check_target() {
   sum="$(sha256_of "$release/$asset")"
   # The other target's SHA-256 is wrong: only this target's counts.
   if [[ "$target" == darwin-arm64 ]]; then write_pin "$sum" "$zeros"; else write_pin "$zeros" "$sum"; fi
-  RAVINE_LIBKRUN_BASE_URL="file://$release" \
+  RAVINE_LIBKRUN_BASE_URL="$(file_url "$release")" \
     "$copy_stage" --target "$target" --fetch-libkrun "$t/fetched/$lib"
   cmp "$release/$asset" "$t/fetched/$lib"
   [[ -x "$t/fetched/$lib" ]] || { echo "fetched $lib not executable" >&2; exit 1; }
   refuse_fetch 1 "$target" "http://127.0.0.1:1" "$t/refused" "plain http:// URL"
-  refuse_fetch 1 "$target" "file://$t/does-not-exist" "$t/refused" "missing library"
+  refuse_fetch 1 "$target" "$(file_url "$t/does-not-exist")" "$t/refused" "missing library"
   write_pin "$zeros" "$zeros"
-  refuse_fetch 1 "$target" "file://$release" "$t/refused" "wrong SHA-256"
+  refuse_fetch 1 "$target" "$(file_url "$release")" "$t/refused" "wrong SHA-256"
   write_pin not-a-sha256 not-a-sha256
-  refuse_fetch 1 "$target" "file://$release" "$t/refused" "malformed SHA-256"
+  refuse_fetch 1 "$target" "$(file_url "$release")" "$t/refused" "malformed SHA-256"
   write_pin "" ""
-  refuse_fetch 2 "$target" "file://$release" "$t/refused" "no SHA-256 in PIN"
+  refuse_fetch 2 "$target" "$(file_url "$release")" "$t/refused" "no SHA-256 in PIN"
   # A last line with no newline still counts.
   local good="$t/good-pin" key
   write_pin "$sum" "$sum"
   printf '%s' "$(cat "$copy/vm/libkrun/PIN")" > "$t/pin-no-newline"
   cp "$t/pin-no-newline" "$copy/vm/libkrun/PIN"
-  RAVINE_LIBKRUN_BASE_URL="file://$release" \
+  RAVINE_LIBKRUN_BASE_URL="$(file_url "$release")" \
     "$copy_stage" --target "$target" --fetch-libkrun "$t/fetched-no-newline/$lib"
   # A malformed PIN is never taken for one whose SHA-256 is empty.
   write_pin "" ""
@@ -517,8 +517,8 @@ printf '%s  libkrun-darwin-arm64.dylib\n%s  libkrun-linux-x86_64.so\n' "$bump_da
   > "$tmp/bump-release/SHA256SUMS"
 
 run_bump() {
-  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$tmp/github/.insteadOf" \
-  GIT_CONFIG_VALUE_0=https://github.com/ RAVINE_LIBKRUN_BASE_URL="${bump_url:-file://$tmp/bump-release}" \
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$(file_url "$tmp/github/").insteadOf" \
+  GIT_CONFIG_VALUE_0=https://github.com/ RAVINE_LIBKRUN_BASE_URL="${bump_url:-$(file_url "$tmp/bump-release")}" \
     "$bump" "$@"
 }
 # Runs bump.sh with the arguments after WANT, then expects PIN and the notices to name WANT upstream.
