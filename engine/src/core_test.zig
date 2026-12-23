@@ -4893,6 +4893,55 @@ test "what a helper says until it is told is taken now, later or never, as the c
     try testing.expectEqual(core.Fate.settled, core.fateOf(h.state, &in.body.observation));
 }
 
+/// What a helper that says a link until it is taken comes to: taken in, or to be said again.
+fn linkSaid(h: *Harness, computer: ids.ComputerId, n: usize) !core.Fate {
+    var url_buf: [64]u8 = undefined;
+    const raw = try asked(computer, try std.fmt.bufPrint(&url_buf, "https://example.com/?n={d}", .{n}));
+    const in = try input.validate(&raw);
+    const fate = core.fateOf(h.state, &in.body.observation);
+    if (fate == .now) try h.run(raw);
+    return fate;
+}
+
+test "the one sign-in link of a computer is never pushed out by a computer that has others waiting" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    // Computers whose shares fill the table, and one more. The tiny limits hold a share less.
+    const crowd = (limits.links + limits.links_per_computer - 1) / limits.links_per_computer;
+    var computers: [crowd + 1]ids.ComputerId = undefined;
+    for (&computers, 0..) |*computer, i| {
+        var name_buf: [8]u8 = undefined;
+        computer.* = (try acceptedOf(try h.call(s, 2 * i + 1, try setupCall(try std.fmt.bufPrint(&name_buf, "c{d}", .{i}))))).computer.computer;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, 2 * i + 2, .{ .computers = .{ .start = .{ .computer = computer.* } } }));
+        try h.driverOk();
+    }
+    var n: usize = 0;
+    while (h.state.links.len < limits.links) : (n += 1) _ = try linkSaid(&h, computers[n % crowd], n);
+    // The one more has no link yet: it is given a place, whoever was there.
+    try testing.expectEqual(core.Fate.now, try linkSaid(&h, computers[crowd], n));
+    n += 1;
+    const link = h.state.links.items[h.state.links.len - 1].id;
+    var later: usize = 0;
+    for (0..20 * limits.links) |_| {
+        later += @intFromBool(try linkSaid(&h, computers[n % crowd], n) == .later);
+        n += 1;
+        try testing.expect(linkIndex(&h, link) != null);
+    }
+    try testing.expect(later > 0);
+    // The table stays full: only what would have taken that one waits.
+    try testing.expectEqual(@as(usize, limits.links), h.state.links.len);
+    _ = try acceptedOf(try h.call(s, 2 * computers.len + 1, .{ .links = .{ .approve = .{ .link = link } } }));
+    // Its place is free, and what waited takes it when it is said again.
+    try testing.expectEqual(core.Fate.now, try linkSaid(&h, computers[0], n));
+}
+
+fn linkIndex(h: *const Harness, link: ids.LinkId) ?usize {
+    for (h.state.links.constSlice(), 0..) |*row, i| if (row.id == link) return i;
+    return null;
+}
+
 test "a running computer its helper holds paused is shown paused, once, and a resume takes it on" {
     var h = try Harness.init();
     defer h.deinit();

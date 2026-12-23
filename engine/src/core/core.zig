@@ -3664,7 +3664,7 @@ pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
             for (state.links.constSlice()) |*row| {
                 if (row.computer == l.computer and std.mem.eql(u8, row.url.slice(), l.url.slice())) return .settled;
             }
-            return .now;
+            return if (takesOnlyLink(state, l.computer)) .later else .now;
         },
         .hold_ended => |*e| {
             const c = &state.computers.items[state_mod.indexOf(&state.computers, e.computer) orelse return .settled];
@@ -3673,6 +3673,19 @@ pub fn fateOf(state: *const State, o: *const input.Observation) Fate {
         },
         .port_finished, .computer_exited, .held, .yes_spent, .helper_listening, .listeners_seen, .computer_paused => return .now,
     }
+}
+
+/// Whether a new link of `computer`, which has one waiting already, would push out the only link of
+/// another computer: a full table makes room with the oldest link of all (`observation`). Such a link
+/// waits until a place is free, so that programs that ask for many never take the one you are to
+/// answer. What makes room is left as it is: the engine's log is played again by it.
+fn takesOnlyLink(state: *const State, computer: ids.ComputerId) bool {
+    if (!state.links.isFull()) return false;
+    const oldest = state.links.items[0].computer;
+    if (oldest == computer or countOf(&state.links, oldest) > 1) return false;
+    const own = countOf(&state.links, computer);
+    // At its share, its own oldest makes room.
+    return own > 0 and own < limits.links_per_computer;
 }
 
 fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
