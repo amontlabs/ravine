@@ -1427,6 +1427,10 @@ test "a rule no computer could hold is refused when it is imported, and one impo
         .{ service ++ "\"/v1/delete\"}}]}", null },
         .{ service ++ "\"/v1/delete?force=true\"}}]}", error.BadRule },
         .{ service ++ "\"/v1/a#b\"}}]}", error.BadRule },
+        // Nor one with a `%` that begins no escape, which a deny would take for every path.
+        .{ service ++ "\"/v1/50%25off\"}}]}", null },
+        .{ service ++ "\"/v1/50%off\"}}]}", error.BadRule },
+        .{ service ++ "\"/v1/50%\"}}]}", error.BadRule },
     };
     for (cases) |case| {
         if (case[1]) |err| {

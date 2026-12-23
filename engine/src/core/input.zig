@@ -673,10 +673,20 @@ pub fn validShownText(t: []const u8) bool {
     return true;
 }
 
-/// Whether a request's path can hold every byte of `path`: visible ASCII, and neither `?` nor `#`,
-/// which end it. A rule for any other path matches no request.
+/// Whether a request's path can hold `path`: visible ASCII, neither `?` nor `#`, which end it, and
+/// each `%` the start of an escape. A rule for any other path does not do what it says: an allow
+/// matches no request, and a deny may match every one of its host.
 pub fn inARequestPath(path: []const u8) bool {
     for (path) |c| if (c <= 0x20 or c >= 0x7f or c == '?' or c == '#') return false;
+    return escapesWhole(path);
+}
+
+/// Whether each `%` of `path` is followed by two hexadecimal digits.
+fn escapesWhole(path: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, path, i, '%')) |at| : (i = at + 3) {
+        if (path.len - at < 3 or !std.ascii.isHex(path[at + 1]) or !std.ascii.isHex(path[at + 2])) return false;
+    }
     return true;
 }
 
@@ -1126,6 +1136,11 @@ test "a rule is added only with a path a request can have, and one an older buil
         .{ .path = "/a#b", .taken = false },
         .{ .path = "/a b", .taken = false },
         .{ .path = "/caf\xc3\xa9", .taken = false },
+        // An escape is a `%` and two digits: no path with another reads the same to every host.
+        .{ .path = "/50%25off", .taken = true },
+        .{ .path = "/50%off", .taken = false },
+        .{ .path = "/50%", .taken = false },
+        .{ .path = "/50%2", .taken = false },
     }) |k| {
         var rule = base;
         rule.path = try api.RulePath.init(k.path);

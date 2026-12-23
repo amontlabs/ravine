@@ -1163,8 +1163,9 @@ const Reader = struct {
                 if (when.get("path")) |pv| {
                     const given = try self.string(pv, "path");
                     if (!validPrefixPath(given)) return self.fail(error.BadRule, "path", .{});
-                    // A `?` or a `#` ends a request's path: the rule would match none.
-                    if (!self.kept and std.mem.findAny(u8, given, "?#") != null) return self.fail(error.BadRule, "path", .{});
+                    // A `?` or a `#` ends a request's path, and a `%` begins an escape there: an allow
+                    // on any other path would match none, and a deny could match them all.
+                    if (!self.kept and (std.mem.findAny(u8, given, "?#") != null or !escapesWhole(given))) return self.fail(error.BadRule, "path", .{});
                     path = try self.a.dupe(u8, given);
                 }
                 if (when.get("field")) |fv| field_match = try self.field(fv);
@@ -1487,6 +1488,15 @@ pub fn validFieldText(s: []const u8) bool {
     if (s.len == 0 or s.len > limits.field_bytes) return false;
     for (s) |c| {
         if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    }
+    return true;
+}
+
+/// Whether each `%` of `path` is followed by two hexadecimal digits.
+fn escapesWhole(path: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, path, i, '%')) |at| : (i = at + 3) {
+        if (path.len - at < 3 or !std.ascii.isHex(path[at + 1]) or !std.ascii.isHex(path[at + 2])) return false;
     }
     return true;
 }
