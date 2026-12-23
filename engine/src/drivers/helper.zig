@@ -643,9 +643,9 @@ pub const HelperDriver = struct {
     /// Computers whose helper let something asked of it time out, and has answered nothing since; 0
     /// is a free place. Unlike `Watched.silent`, it stays while a stop has the helper unwatched.
     doubted: [core.limits.computers]u64 = @splat(0),
-    /// The connections on which a helper is asked something now, by the workers and the stoppers. A stop
-    /// ends them: an answer may take a helper minutes.
-    asking: [workers_max + core.limits.computers]?sys.Fd = @splat(null),
+    /// Connections waiting for a checkpoint or a fork, which can take minutes. Stopping interrupts
+    /// these waits. A narrowing still needs its reply or timeout so it can cut the network on failure.
+    asking: [workers_max]?sys.Fd = @splat(null),
     /// The last checkpoint this driver took of each computer. A restore of a computer that runs is
     /// gone on with only from a save it took itself (`tookSave`).
     saves: [core.limits.computers]Save = @splat(.{}),
@@ -3284,10 +3284,13 @@ pub const HelperDriver = struct {
         client.in.len = 0;
         client.used = .{};
         defer client.close();
-        const place = self.beginAsking(conn) orelse return error.Stopping;
-        defer self.endAsking(place);
+        const place: ?*?sys.Fd = switch (cmd) {
+            .checkpoint, .fork => self.beginAsking(conn) orelse return error.Stopping,
+            else => null,
+        };
+        defer if (place) |p| self.endAsking(p);
         client.send(cmd) catch |err| {
-            if (self.stopped()) return error.Stopping;
+            if (place != null and self.stopped()) return error.Stopping;
             switch (err) {
                 error.SendFailed => self.markSilent(id),
                 // No frame holds it: nothing was sent.
@@ -3297,10 +3300,10 @@ pub const HelperDriver = struct {
             return .lost;
         };
         while (true) {
-            if (self.stopped()) return error.Stopping;
+            if (place != null and self.stopped()) return error.Stopping;
             if (passed(deadline)) return .lost;
             const r = client.next() catch |err| {
-                if (self.stopped()) return error.Stopping;
+                if (place != null and self.stopped()) return error.Stopping;
                 switch (err) {
                     // It left what was asked unanswered for all of its time.
                     error.RecvFailed => self.markSilent(id),
@@ -3325,8 +3328,8 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Notes that a helper is asked something on `fd`; null once the driver stops. There is a place for
-    /// every thread that asks.
+    /// Notes that a helper is asked for a checkpoint or a fork on `fd`; null once the driver stops. Only
+    /// the workers ask for these, each for one at a time.
     fn beginAsking(self: *HelperDriver, fd: sys.Fd) ?*?sys.Fd {
         self.mutex.lock();
         defer self.mutex.unlock();

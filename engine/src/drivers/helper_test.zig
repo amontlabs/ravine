@@ -5045,6 +5045,31 @@ test "an engine that stops waits for no helper that is at a checkpoint or a fork
     };
 }
 
+test "an engine that stops waits for a narrowing under way, and cuts the network of a computer that did not take it" {
+    var b: Bench = undefined;
+    try b.make(.{ .cmd_timeout_ms = 300, .workers = engine_workers });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try runFake(&b, &f, 1, "main");
+    defer f.stop();
+    b.sink.setLive(&.{cid(1)});
+    const lineHeld = struct {
+        fn of(d: *HelperDriver) bool {
+            d.watch_mutex.lock();
+            defer d.watch_mutex.unlock();
+            for (&d.watched) |*w| if (w.used and w.computer == 1) return w.lifeline != null;
+            return false;
+        }
+    }.of;
+    try testing.expect(lineHeld(b.driver));
+    f.keep(.apply_policy);
+    issue(&b, narrowingOf(1, 2));
+    try f.waitSent(.apply_policy, 1);
+    b.driver.driver().setView(null);
+    b.driver.driver().attach(null);
+    try testing.expect(!lineHeld(b.driver));
+}
+
 test "a deletion reaches each holder as soon as it is free, and answers once all are done, with the worst outcome" {
     const Case = enum {
         /// A change of the first holder is under way, or of the last.
