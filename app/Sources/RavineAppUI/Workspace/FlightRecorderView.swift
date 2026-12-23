@@ -2098,7 +2098,8 @@ private struct RecordInspector: View {
         let line = item.line
         // The other lenses list what Ravine saw, never a report.
         let seen = line.is == .fact
-        let diffPath = seen && line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
+        // A path cut to fit names no file of the diff.
+        let diffPath = seen && line.kind == .fileChange && line.fields["path_cut"]?.boolValue != true ? line.fields["path"]?.stringValue : nil
         let netHost = seen && line.kind == .hostReached ? line.reachedHost : nil
         let isCall = seen && (line.kind == .modelCall || line.kind == .toolCall)
         let hasAny = diffPath != nil || netHost != nil || isCall || (foldKey != nil && foldCount != nil)

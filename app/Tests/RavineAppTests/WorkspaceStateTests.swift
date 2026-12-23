@@ -128,6 +128,24 @@ import Testing
         Wire.decode(DiffRow.self, ["path": path, "kind": "added", "size_after": 1])
     }
 
+    /// Show in Diff of a file that is not in the diff shows no other in its place.
+    @Test func aFileThatIsNotInTheDiffSelectsNothing() {
+        let rows = [Self.row("/a"), Self.row("/b")]
+        let gap = DiffGapItem(id: "g", text: "1 line missing from the record", time: nil, line: nil)
+        func resolved(_ asked: String, shown: [DiffRow]? = nil, gaps: [DiffGapItem] = []) -> DiffPaneView.Selection? {
+            DiffPaneView.resolve(.path(FilePath(asked)), shown: shown ?? rows, all: rows, gaps: gaps)
+        }
+        #expect(resolved("/new") == nil && resolved("/new", gaps: [gap]) == nil)
+        #expect(resolved("/b", gaps: [gap]) == .path(FilePath("/b")))
+        // One the filter hides is in the diff: the first row shown is selected, as before.
+        #expect(resolved("/b", shown: [rows[0]]) == .path(FilePath("/a")))
+        #expect(DiffPaneView.resolve(nil, shown: rows, all: rows, gaps: [gap]) == .gap("g"))
+        #expect(DiffPaneView.resolve(.gap("gone"), shown: rows, all: rows, gaps: []) == .path(FilePath("/a")))
+        let alike = [Self.row("/caf\u{E9}"), Self.row("/cafe\u{301}")]
+        #expect(DiffPaneView.resolve(.path(alike[1].file), shown: alike, all: alike, gaps: []) == .path(alike[1].file))
+        #expect(DiffRowText.notListed(from: 3, to: 4) == "Not among the changes from #3 to #4.")
+    }
+
     // MARK: Lines on their way
 
     /// Lines can come to the record between its read and the receipt's: the receipt then waits for
