@@ -4140,6 +4140,47 @@ test "a helper started as the engine's child says in helper.log why it did not s
     try testing.expectEqualStrings("earlier\nravine-helper: no disk\nout\n", text);
 }
 
+extern "c" fn waitid(idtype: c_uint, id: c_uint, info: *anyopaque, options: c_int) c_int;
+
+/// Whether child `pid` of this process ended and was waited for, up to ten seconds from now. It
+/// only looks: a child that nobody waited for is left as it was.
+pub fn collected(pid: c.pid_t) bool {
+    const by_pid = 1;
+    const wnohang = 1;
+    const wexited = 4;
+    const wnowait = if (sys.is_darwin) 0x20 else 0x0100_0000;
+    for (0..10_000) |_| {
+        var info: [256]u8 align(16) = @splat(0);
+        if (waitid(by_pid, @intCast(pid), &info, wnohang | wexited | wnowait) != 0) return true;
+        sleepUs(1_000);
+    }
+    return false;
+}
+
+test "a helper killed for a start that took too long leaves no dead process behind" {
+    if (!spawns_helpers) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .start_timeout_ms = 1_000 });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    try writeTestFile(b.tmp.path(), "ravine-helper", "#!/bin/sh\necho $$ >&2\nexec sleep 600\n", 0o700);
+    b.driver.config.helper_bin = try b.tmp.sub(&script_buf, "ravine-helper");
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    // The computer's lock is held all along, as by a helper that hangs once it took it.
+    var lock_buf: sys.PathBuf = undefined;
+    var held = (try lock_mod.tryTake(try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_mod.file_name }))) orelse return error.TestUnexpectedResult;
+    defer held.release();
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var log_buf: sys.PathBuf = undefined;
+    const said = try readAll(try sys.pathZ(&log_buf, "{s}/helper.log", .{dir}));
+    defer testing.allocator.free(said);
+    try testing.expect(collected(try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10)));
+}
+
 test "a helper that outlived the engine which started it and ignores stop is killed, and its computer is stopped, then dropped" {
     if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
