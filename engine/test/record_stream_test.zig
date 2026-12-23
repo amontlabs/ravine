@@ -600,7 +600,7 @@ test "a checkpoint's diff and receipt hold the files it holds though their lines
         const told = try Told.of(&b, arena, main, 1, 2);
         try testing.expectEqual(@as(usize, 0), told.added.len);
         try testing.expectEqual(@as(usize, 1), told.gaps.len);
-        try testing.expectEqualStrings("{\"missing\":null,\"cause\":\"not_yet_recorded\"}", told.gaps[0]);
+        try testing.expectEqualStrings("{\"missing\":null,\"cause\":\"not_yet_recorded\",\"source\":{\"outside\":\"disk_tap\"}}", told.gaps[0]);
     }
     holdDisk(link, false);
     try waitHeld(link, &.{.disk_tap});
@@ -770,7 +770,7 @@ const Run = struct {
         const told = try Told.of(&r.b, arena, r.main, from, to);
         var out: std.ArrayList(u8) = .empty;
         for (told.added) |ino| try out.print(arena, "{d} ", .{ino});
-        for (told.gaps) |g| try out.append(arena, if (std.mem.eql(u8, g, receipts.waits_text)) '?' else if (std.mem.eql(u8, g, receipts.lost_text)) '!' else '-');
+        for (told.gaps) |g| try out.append(arena, if (std.mem.eql(u8, g, receipts.waitsText(.disk_tap))) '?' else if (std.mem.eql(u8, g, receipts.lostText(.disk_tap))) '!' else '-');
         return out.items;
     }
 
@@ -867,7 +867,7 @@ test "a helper gone that the engine never heard is a gap in each checkpoint of i
     r.powerOff();
     try r.call("stop");
     try testing.expectEqualStrings("!", try r.says(1, 2));
-    try testing.expect(try r.receiptSays(2, "stopped before every line about its files was in the record"));
+    try testing.expect(try r.receiptSays(2, "stopped before every line was in the record"));
     try r.call("start");
     try r.helper(2, true);
     try r.checkpoint();

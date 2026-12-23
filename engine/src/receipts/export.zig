@@ -20,7 +20,7 @@ const named = recorder.named;
 const search = recorder.search;
 
 test {
-    _ = @import("disk_tap.zig");
+    _ = tap;
 }
 
 const json = io.json;
@@ -141,27 +141,55 @@ pub const Receipt = struct {
     /// The lines after `from_checkpoint`, up to and with `to_checkpoint`; none when they are
     /// handed to a writer by a source of their own, a line at a time.
     lines: []const Line,
-    /// File changes may be missing, and no line of the record says so.
-    unsaid: DiskTap.Said = .{},
+    /// Lines may be missing, and no line of the record says so.
+    unsaid: tap.Unsaid = .{},
 };
 
-/// What a receipt says among its gaps for each of `DiskTap.Said`: a gap of unknown size, in the
-/// fields and the words the record's own gaps have.
-pub const waits_text = "{\"missing\":null,\"cause\":\"not_yet_recorded\"}";
-pub const lost_text = "{\"missing\":null,\"cause\":\"source_died\"}";
+/// What a receipt says among its gaps for each of `tap.Said` of the source `w`: a gap of unknown
+/// size, in the fields and the words the record's own gaps have, and the source as its lines name it.
+pub fn waitsText(comptime w: tap.Which) []const u8 {
+    return "{\"missing\":null,\"cause\":\"not_yet_recorded\",\"source\":" ++ comptime w.json() ++ "}";
+}
+pub fn lostText(comptime w: tap.Which) []const u8 {
+    return "{\"missing\":null,\"cause\":\"source_died\",\"source\":" ++ comptime w.json() ++ "}";
+}
 
-/// Those texts for `said`, in `buf`.
-pub fn unsaidTexts(said: DiskTap.Said, buf: *[2][]const u8) []const []const u8 {
+/// The most texts `unsaidTexts` gives.
+pub const unsaid_max = 2 * std.enums.values(tap.Which).len;
+
+/// Those texts for `unsaid`, in `buf`.
+pub fn unsaidTexts(unsaid: *const tap.Unsaid, buf: *[unsaid_max][]const u8) []const []const u8 {
     var n: usize = 0;
-    if (said.waits) {
-        buf[n] = waits_text;
-        n += 1;
-    }
-    if (said.lost) {
-        buf[n] = lost_text;
-        n += 1;
+    inline for (comptime std.enums.values(tap.Which)) |w| {
+        const said = unsaid.of.get(w);
+        if (said.waits) {
+            buf[n] = comptime waitsText(w);
+            n += 1;
+        }
+        if (said.lost) {
+            buf[n] = comptime lostText(w);
+            n += 1;
+        }
     }
     return buf[0..n];
+}
+
+/// Writes `before`, what the receipt lacks of each source whose `field` holds, and that it may be
+/// missing; nothing when none does.
+fn writeUnsaid(w: *std.Io.Writer, unsaid: *const tap.Unsaid, comptime field: []const u8, before: []const u8) std.Io.Writer.Error!void {
+    var lacks: [std.enums.values(tap.Which).len][]const u8 = undefined;
+    var n: usize = 0;
+    for (std.enums.values(tap.Which)) |which| if (@field(unsaid.of.get(which), field)) {
+        lacks[n] = which.lacks();
+        n += 1;
+    };
+    if (n == 0) return;
+    try w.writeAll(before);
+    for (lacks[0..n], 0..) |what, i| {
+        if (i > 0) try w.writeAll(if (i + 1 == n) " and " else ", ");
+        try w.writeAll(what);
+    }
+    try w.writeAll(" may be missing.\n");
 }
 
 pub const BoundsError = error{ UnknownCheckpoint, UnknownReceipt };
@@ -279,8 +307,8 @@ pub fn inStretch(l: *const Line, after_seq: u64, from_cuts: *const Cutoffs, end_
     return l.seq > after_seq;
 }
 
-/// What a record says of where its file changes belong.
-pub const DiskTap = @import("disk_tap.zig").DiskTap;
+/// What a record says of where the lines of its helper's sources belong.
+pub const tap = @import("tap.zig");
 
 /// Whether `l` is a fact seen by `who` from outside the computer.
 pub fn fromOutside(l: *const Line, who: []const u8) bool {
@@ -354,17 +382,17 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
     return receiptAlongOf(arena, computer, lines, all, from, to, false);
 }
 
-/// `receiptAlong`, `disk_tap` saying whether the computer's helpers have a disk tap
-/// (`DiskTap.expected`).
-pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []const Line, all: []const Causal, from: ?u64, to: u64, disk_tap: bool) AlongError!Receipt {
+/// `receiptAlong`, `helped` saying whether the computer runs with helpers, which have the sources of
+/// `tap.Which` (`tap.Tap.expected`).
+pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []const Line, all: []const Causal, from: ?u64, to: u64, helped: bool) AlongError!Receipt {
     const end = causalOf(all, to) orelse return if (from == null) error.UnknownReceipt else error.UnknownCheckpoint;
     const start: ?Causal = if (from) |f|
         causalOf(all, f) orelse return error.UnknownCheckpoint
     else if (end.parent) |p| causalOf(all, p) else null;
     const start_at: ?usize = if (start) |s| s.mark.index else null;
-    var tap: DiskTap = .{ .expected = disk_tap };
-    for (lines) |*l| try tap.take(arena, l);
-    var unsaid: DiskTap.Said = .{};
+    var taps: tap.Taps = .init(helped);
+    for (lines) |*l| try taps.take(arena, l);
+    var unsaid: tap.Unsaid = .{};
     var stretches: std.ArrayList([]const Line) = .empty;
     var count: usize = 0;
     var at = end;
@@ -377,19 +405,19 @@ pub fn receiptAlongOf(arena: std.mem.Allocator, computer: []const u8, lines: []c
         const first = @max(after_previous, at.restored_at orelse 0);
         const end_cuts: Cutoffs = .of(&lines[at.mark.index]);
         const from_cuts: Cutoffs = if (previous) |p| .of(&lines[p.mark.index]) else .{};
-        const known = tap.stretchOf(at.mark.checkpoint);
-        if (known) |*s| unsaid.add(tap.said(s));
-        const stretch = known orelse DiskTap.Stretch{ .id = 0, .seq = 0, .before = 0, .restored = false };
+        const known = taps.stretchOf(at.mark.checkpoint);
+        if (known) |*s| unsaid.add(taps.said(s));
+        const stretch = known orelse tap.Stretch{ .id = 0, .seq = 0, .before = 0, .restored = false };
         // The stretch before, when the receipt goes over it too.
-        const told: ?DiskTap.Stretch = if (previous) |p| (if (start_at == null or p.mark.index > start_at.?) tap.stretchOf(p.mark.checkpoint) else null) else null;
-        if (known != null and tap.names()) {
+        const told: ?tap.Stretch = if (previous) |p| (if (start_at == null or p.mark.index > start_at.?) taps.stretchOf(p.mark.checkpoint) else null) else null;
+        if (known != null and taps.names()) {
             const older = if (previous) |p| (if (p.parent) |pp| (if (causalOf(all, pp)) |q| q.mark.index + 1 else 0) else 0) else 0;
             const by_number = @max(if (cutByNumbers(&from_cuts, &end_cuts)) older else first, at.restored_at orelse 0);
             const after_seq: u64 = if (first == 0) 0 else lines[first - 1].seq;
             var kept: std.ArrayList(Line) = .empty;
             for (lines, 0..) |*l, i| {
                 if (i == at.mark.index) continue;
-                const belongs = tap.holds(l, &stretch, if (told) |*s| s else null) orelse
+                const belongs = taps.holds(l, &stretch, if (told) |*s| s else null) orelse
                     (i >= by_number and i < at.mark.index and inStretch(l, after_seq, &from_cuts, &end_cuts));
                 if (belongs) try kept.append(arena, l.*);
             }
@@ -802,8 +830,8 @@ pub fn writeReceiptJsonFrom(jw: *json.Stringify, r: *const Receipt, src: anytype
     try jw.objectField("reports");
     try writeSection(jw, src, .reports);
     // Only while it is so: the gaps above are lines of the record, and no line says this one.
-    var buf: [2][]const u8 = undefined;
-    const unsaid = unsaidTexts(r.unsaid, &buf);
+    var buf: [unsaid_max][]const u8 = undefined;
+    const unsaid = unsaidTexts(&r.unsaid, &buf);
     if (unsaid.len > 0) {
         try jw.objectField("unsaid_gaps");
         try jw.beginArray();
@@ -1268,8 +1296,8 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         }
     }
     try writeMdSection(w, &scratch_buf, src, "Gaps in the record", .gaps);
-    if (r.unsaid.waits) try w.writeAll("\nLines about files from before this checkpoint are still on their way to the record: file changes may be missing.\n");
-    if (r.unsaid.lost) try w.writeAll("\nThe computer stopped before every line about its files was in the record: file changes may be missing.\n");
+    try writeUnsaid(w, &r.unsaid, "waits", "\nLines from before this checkpoint are still on their way to the record: ");
+    try writeUnsaid(w, &r.unsaid, "lost", "\nThe computer stopped before every line was in the record: ");
     try writeMdSection(w, &scratch_buf, src, "Boundary", .boundary);
     try writeMdSection(w, &scratch_buf, src, "Changes made by Ravine", .engine);
 
@@ -2059,8 +2087,8 @@ test "a receipt cuts a source's lines at the numbers its checkpoints name, not a
     try std.testing.expectEqual(@as(usize, 6), both.lines.len);
 }
 
-/// The lines the engine, the recorder and a disk tap write, by what they say: for a test of
-/// `DiskTap`.
+/// The lines the engine, the recorder and a source of the helper's write, by what they say: for a
+/// test of `tap`.
 const TapRow = union(enum) {
     /// The computer's state, and that a checkpoint was asked for, by itself or with a restore.
     state: []const u8,
@@ -2068,7 +2096,8 @@ const TapRow = union(enum) {
     /// A count opened by a process, whose lines name checkpoints or not.
     open: struct { count: u64, process: []const u8 = "7", version: u8 = 2 },
     end: u64,
-    /// A file made, named by a letter, after a checkpoint; null: its line names none.
+    /// A line of the source, named by a letter, after a checkpoint; null: it names none. The disk
+    /// tap's is a file made.
     file: struct { count: u64 = 1, name: u8, since: ?u64 },
     moment: struct { count: u64 = 1, since: u64, late: bool = false },
     gap: struct { count: u64 = 1, missing: ?u64 },
@@ -2076,15 +2105,19 @@ const TapRow = union(enum) {
     back: u64,
 
     fn write(row: TapRow, arena: std.mem.Allocator, seq: usize) ![]const u8 {
+        return row.writeOf(arena, seq, .disk_tap);
+    }
+
+    fn writeOf(row: TapRow, arena: std.mem.Allocator, seq: usize, which: tap.Which) ![]const u8 {
         const by_recorder = "{\"outside\":\"recorder\"}";
-        const by_tap = "{\"outside\":\"disk_tap\"}";
+        const by_tap = which.json();
         const by_engine = "{\"engine_event\":1}";
         const source: []const u8, const kind: []const u8, const fields: []const u8 = switch (row) {
             .state => |s| .{ by_engine, "computer_state", try std.fmt.allocPrint(arena, "\"computer_id\":1,\"state\":\"{s}\"", .{s}) },
             .ask => |k| .{ by_engine, "operation_started", try std.fmt.allocPrint(arena, "\"op\":1,\"computer_id\":1,\"operation_kind\":\"{s}\"", .{k}) },
             .open => |o| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_open\",\"count\":{{\"id\":{d},\"source\":{s}}},\"process\":{s},\"source_version\":{d}", .{ o.count, by_tap, o.process, o.version }) },
             .end => |count| .{ by_recorder, "mark", try std.fmt.allocPrint(arena, "\"mark\":\"count_end\",\"count\":{{\"id\":{d},\"n\":9}}", .{count}) },
-            .file => |f| .{ by_tap, "file_change", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"op\":\"create\",\"path\":\"{c}\"{s}", .{ f.count, f.name, if (f.since) |c| try std.fmt.allocPrint(arena, ",\"since\":{d}", .{c}) else "" }) },
+            .file => |f| .{ by_tap, kindOfRow(which), try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"op\":\"create\",\"path\":\"{c}\"{s}", .{ f.count, f.name, if (f.since) |c| try std.fmt.allocPrint(arena, ",\"since\":{d}", .{c}) else "" }) },
             .moment => |m| .{ by_tap, "control", try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d},\"n\":9}},\"control\":\"checkpoint_moment\",\"since\":{d}{s}", .{ m.count, m.since, if (m.late) ",\"late\":true" else "" }) },
             .gap => |g| .{ by_recorder, "gap", if (g.missing) |n|
                 try std.fmt.allocPrint(arena, "\"count\":{{\"id\":{d}}},\"first\":2,\"missing\":{d}", .{ g.count, n })
@@ -2093,7 +2126,18 @@ const TapRow = union(enum) {
             .taken => |t| .{ by_engine, "computer_checkpoint", try std.fmt.allocPrint(arena, "\"checkpoint\":{d},\"parent\":{?d},\"taken\":true", .{ t.id, t.parent }) },
             .back => |id| .{ by_engine, "computer_checkpoint", try std.fmt.allocPrint(arena, "\"checkpoint\":{d},\"taken\":false", .{id}) },
         };
-        return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"fact\",\"kind\":\"{s}\",{s}}}\n", .{ seq, source, kind, fields });
+        const inside = std.mem.startsWith(u8, source, "{\"inside\"");
+        const v: u8, const is: []const u8 = if (inside) .{ 2, "report" } else .{ 1, "fact" };
+        return std.fmt.allocPrint(arena, "{{\"v\":{d},\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\",{s}}}\n", .{ v, seq, source, is, kind, fields });
+    }
+
+    fn kindOfRow(which: tap.Which) []const u8 {
+        return switch (which) {
+            .boundary => "host_reached",
+            .disk_tap => "file_change",
+            .kernel_ring => "process",
+            .program_account => "program_account",
+        };
     }
 };
 
@@ -2303,37 +2347,52 @@ const tap_cases = [_]TapCase{
     }, .want = &.{ "", "ab" } },
 };
 
-/// What the receipt from `from`, or from its parent, to `id` says of `rows`, as `TapCase.want`.
-fn tapSays(arena: std.mem.Allocator, rows: []const TapRow, from: ?u64, id: u64) ![]const u8 {
+/// What the receipt from `from`, or from its parent, to `id` says of `rows`, as `TapCase.want`, when
+/// they are of the source `which`.
+fn tapSays(arena: std.mem.Allocator, which: tap.Which, rows: []const TapRow, from: ?u64, id: u64) ![]const u8 {
     var text: std.ArrayList(u8) = .empty;
-    for (rows, 1..) |row, seq| try text.appendSlice(arena, try row.write(arena, seq));
+    for (rows, 1..) |row, seq| try text.appendSlice(arena, try row.writeOf(arena, seq, which));
     const lines = try parseLines(arena, text.items);
     const r = try receiptAlongOf(arena, "c1", lines, try causalMarks(arena, lines), from, id, true);
     var said: std.ArrayList(u8) = .empty;
     for (r.lines) |*l| if (strField(l.object, "path")) |path| try said.appendSlice(arena, path);
-    if (r.unsaid.lost) try said.append(arena, '!');
-    if (r.unsaid.waits) try said.append(arena, '?');
+    const own = r.unsaid.of.get(which);
+    if (own.lost) try said.append(arena, '!');
+    if (own.waits) try said.append(arena, '?');
     for (r.lines) |*l| if (std.mem.eql(u8, l.kind, "gap")) try said.append(arena, '-');
     // Its own line is the last.
     try std.testing.expectEqual(id, intField(r.lines[r.lines.len - 1].object, "checkpoint").?);
     // The exports say what no line does, and only then.
     const md = try render(arena, &r, .markdown, false, false);
-    try std.testing.expectEqual(r.unsaid.waits, std.mem.indexOf(u8, md, "still on their way to the record") != null);
-    try std.testing.expectEqual(r.unsaid.lost, std.mem.indexOf(u8, md, "stopped before every line about its files was in the record") != null);
+    try std.testing.expectEqual(own.waits, saysOf(md, "still on their way to the record", which));
+    try std.testing.expectEqual(own.lost, saysOf(md, "stopped before every line was in the record", which));
     const jsonl = try render(arena, &r, .jsonl, false, false);
-    try std.testing.expectEqual(r.unsaid.waits or r.unsaid.lost, std.mem.indexOf(u8, jsonl, ",\"unsaid_gaps\":[{\"missing\":null,\"cause\":\"") != null);
+    switch (which) {
+        inline else => |w| {
+            try std.testing.expectEqual(own.waits, std.mem.indexOf(u8, jsonl, comptime waitsText(w)) != null);
+            try std.testing.expectEqual(own.lost, std.mem.indexOf(u8, jsonl, comptime lostText(w)) != null);
+        },
+    }
+    try std.testing.expect(std.mem.indexOf(u8, jsonl, "checkpoint_moment") == null);
     return said.items;
 }
 
-test "a checkpoint's receipt holds the files made in its span wherever their lines are, and says a gap wherever one may be" {
+/// Whether the paragraph of `md` that holds `words` names what `which` lacks.
+fn saysOf(md: []const u8, words: []const u8, which: tap.Which) bool {
+    const at = std.mem.indexOf(u8, md, words) orelse return false;
+    const end = std.mem.indexOfScalarPos(u8, md, at, '\n') orelse md.len;
+    return std.mem.indexOf(u8, md[at..end], which.lacks()) != null;
+}
+
+test "a checkpoint's receipt holds what each source said of its span wherever its lines are, and says a gap wherever one may be" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     var failed: usize = 0;
-    for (tap_cases) |case| for (case.want, 1..) |want, id| {
+    for (std.enums.values(tap.Which)) |which| for (tap_cases) |case| for (case.want, 1..) |want, id| {
         _ = arena_state.reset(.retain_capacity);
-        const got = try tapSays(arena_state.allocator(), case.rows, null, id);
+        const got = try tapSays(arena_state.allocator(), which, case.rows, null, id);
         if (std.mem.eql(u8, want, got)) continue;
-        std.debug.print("{s}\n  checkpoint {d} says \"{s}\", wanted \"{s}\"\n", .{ case.what, id, got, want });
+        std.debug.print("{t}: {s}\n  checkpoint {d} says \"{s}\", wanted \"{s}\"\n", .{ which, case.what, id, got, want });
         failed += 1;
     };
     try std.testing.expectEqual(@as(usize, 0), failed);
@@ -2344,10 +2403,10 @@ test "a receipt over several checkpoints has each line once, and a gap that may 
     defer arena_state.deinit();
     for (tap_cases) |case| {
         if (!std.mem.startsWith(u8, case.what, "a gap up to a mark put in at the moment")) continue;
-        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), case.rows, null, 2));
-        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), case.rows, null, 3));
+        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), .disk_tap, case.rows, null, 2));
+        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), .disk_tap, case.rows, null, 3));
         // From 1 to 3: checkpoints 2 and 3, and the one gap both may miss.
-        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), case.rows, 1, 3));
+        try std.testing.expectEqualStrings("-", try tapSays(arena_state.allocator(), .disk_tap, case.rows, 1, 3));
         return;
     }
     return error.TestUnexpectedResult;
@@ -2370,7 +2429,7 @@ test "a file named after a checkpoint is in the receipt of the next one and in n
             try rows.insert(arena, random.intRangeAtMost(usize, 2, rows.items.len), .{ .file = .{ .name = @intCast('a' + since), .since = since } });
         }
         for (1..5) |id| {
-            const said = try tapSays(arena, rows.items, null, id);
+            const said = try tapSays(arena, .boundary, rows.items, null, id);
             errdefer std.debug.print("round {d}, checkpoint {d}\n", .{ round, id });
             try std.testing.expectEqual(@as(u8, @intCast('a' + id - 1)), if (said.len > 0) said[0] else 0);
             for (said[1..]) |c| try std.testing.expect(!std.ascii.isLower(c));
@@ -2384,25 +2443,26 @@ test "gaps past number keep a bounded room: an old checkpoint still says that fi
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const T = struct {
-        fn take(t: *DiskTap, a: std.mem.Allocator, seq: usize, row: TapRow) !Line {
+        fn take(t: *tap.Taps, a: std.mem.Allocator, seq: usize, row: TapRow) !Line {
             const lines = try parseLines(a, try row.write(a, seq));
             try t.take(std.testing.allocator, &lines[0]);
             return lines[0];
         }
     };
-    var tap: DiskTap = .{ .expected = true };
-    defer tap.deinit(gpa);
+    var taps: tap.Taps = .init(true);
+    defer taps.deinit(gpa);
+    const disk = taps.of.getPtr(.disk_tap);
     var seq: usize = 0;
     for ([_]TapRow{ .{ .state = "running" }, .{ .open = .{ .count = 1 } }, .{ .moment = .{ .since = 0 } } }) |row| {
         seq += 1;
-        _ = try T.take(&tap, arena, seq, row);
+        _ = try T.take(&taps, arena, seq, row);
     }
     // One flood: as many gaps as the guest likes, in one span.
     for (0..5000) |_| {
         seq += 1;
-        _ = try T.take(&tap, arena, seq, .{ .gap = .{ .missing = 1 } });
+        _ = try T.take(&taps, arena, seq, .{ .gap = .{ .missing = 1 } });
     }
-    try std.testing.expectEqual(@as(usize, 1), tap.gaps.items.len);
+    try std.testing.expectEqual(@as(usize, 1), disk.gaps.items.len);
     // Then a checkpoint and a gap, more times than gaps are kept.
     const rounds = 3000;
     var gap_lines: std.ArrayList(Line) = .empty;
@@ -2410,28 +2470,28 @@ test "gaps past number keep a bounded room: an old checkpoint still says that fi
         const rows = [_]TapRow{ .{ .ask = create }, .{ .moment = .{ .since = id } }, .{ .taken = .{ .id = id, .parent = if (id == 1) null else id - 1 } }, .{ .gap = .{ .missing = 1 } } };
         for (rows) |row| {
             seq += 1;
-            const l = try T.take(&tap, arena, seq, row);
+            const l = try T.take(&taps, arena, seq, row);
             if (std.mem.eql(u8, l.kind, "gap")) try gap_lines.append(arena, l);
         }
-        try std.testing.expect(tap.gaps.items.len <= DiskTap.gaps_max);
+        try std.testing.expect(disk.gaps.items.len <= tap.Tap.gaps_max);
     }
     for (2..rounds + 1) |id| {
-        const s = tap.stretchOf(id).?;
+        const s = taps.stretchOf(id).?;
         // A gap kept is told by its line; those let go say that files may be missing, by no line,
         // and no line of theirs is read, in their own checkpoint or in another.
-        const kept = id - 1 > rounds - DiskTap.gaps_max;
-        try std.testing.expectEqual(kept, tap.holds(&gap_lines.items[id - 2], &s, null).?);
-        try std.testing.expectEqual(!kept, tap.said(&s).lost);
-        const read = tap.window(&s, null) orelse .{ 0, 0 };
+        const kept = id - 1 > rounds - tap.Tap.gaps_max;
+        try std.testing.expectEqual(kept, taps.holds(&gap_lines.items[id - 2], &s, null).?);
+        try std.testing.expectEqual(!kept, taps.said(&s).of.get(.disk_tap).lost);
+        const read = taps.window(&s, null) orelse .{ 0, 0 };
         try std.testing.expectEqual(@as(u64, if (kept) 1 else 0), read[1] - read[0]);
     }
     // A gap of another source between two of the tap's is not the tap's; one of a helper whose lines
     // name no checkpoint is, and is cut by its place.
-    _ = try T.take(&tap, arena, seq + 1, .{ .open = .{ .count = 2, .process = "8", .version = 1 } });
+    _ = try T.take(&taps, arena, seq + 1, .{ .open = .{ .count = 2, .process = "8", .version = 1 } });
     for ([_]u64{ 9, 2 }, [_]bool{ false, true }) |count, is_tap| {
         const other = try parseLines(arena, try (TapRow{ .gap = .{ .count = count, .missing = 1 } }).write(arena, 100));
-        try std.testing.expectEqual(is_tap, tap.saysMissing(&other[0]));
-        try std.testing.expectEqual(null, tap.holds(&other[0], &tap.stretchOf(1).?, null));
+        try std.testing.expectEqual(is_tap, taps.saysFilesMissing(&other[0]));
+        try std.testing.expectEqual(null, taps.holds(&other[0], &taps.stretchOf(1).?, null));
     }
 }
 
@@ -2461,6 +2521,63 @@ test "a receipt of an ordinary span has the lines it had before the disk tap's l
             for (r.lines) |*l| try list.print(arena, "{s} {s}\n", .{ l.kind, strField(l.object, "path") orelse "" });
         }
         try std.testing.expectEqualStrings(lists[0].items, lists[1].items);
+    }
+}
+
+test "a source whose lines name no checkpoint is cut by its number beside one whose lines do, and nothing is waited for of a source an older helper lacks" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Row = struct { source: []const u8, kind: []const u8, fields: []const u8 };
+    const by_recorder = "{\"outside\":\"recorder\"}";
+    const by_engine = "{\"engine_event\":1}";
+    const boundary = tap.Which.boundary.json();
+    const disk = tap.Which.disk_tap.json();
+    // Of two hosts between checkpoints, the second was said after the first's moment, before its
+    // line; so was the second file, whose line comes before both.
+    const opens = [_]Row{
+        .{ .source = by_engine, .kind = "computer_state", .fields = "\"computer_id\":1,\"state\":\"running\"" },
+        .{ .source = by_recorder, .kind = "mark", .fields = "\"mark\":\"count_open\",\"count\":{\"id\":1,\"source\":{\"outside\":\"boundary\"}},\"process\":7,\"source_version\":1" },
+        .{ .source = by_recorder, .kind = "mark", .fields = "\"mark\":\"count_open\",\"count\":{\"id\":2,\"source\":{\"outside\":\"disk_tap\"}},\"process\":7,\"source_version\":2" },
+        .{ .source = disk, .kind = "control", .fields = "\"count\":{\"id\":2,\"n\":1},\"control\":\"checkpoint_moment\",\"since\":0" },
+    };
+    const rest = [_]Row{
+        .{ .source = boundary, .kind = "host_reached", .fields = "\"count\":{\"id\":1,\"n\":1},\"host\":\"a.example\"" },
+        .{ .source = disk, .kind = "file_change", .fields = "\"count\":{\"id\":2,\"n\":3},\"op\":\"create\",\"path\":\"y\",\"since\":1" },
+        .{ .source = boundary, .kind = "host_reached", .fields = "\"count\":{\"id\":1,\"n\":2},\"host\":\"b.example\"" },
+        .{ .source = by_engine, .kind = "computer_checkpoint", .fields = "\"checkpoint\":1,\"parent\":null,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":1},{\"count\":2,\"last\":3}]" },
+        .{ .source = disk, .kind = "file_change", .fields = "\"count\":{\"id\":2,\"n\":4},\"op\":\"create\",\"path\":\"x\",\"since\":0" },
+        .{ .source = disk, .kind = "control", .fields = "\"count\":{\"id\":2,\"n\":5},\"control\":\"checkpoint_moment\",\"since\":2" },
+        .{ .source = by_engine, .kind = "computer_checkpoint", .fields = "\"checkpoint\":2,\"parent\":1,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":2},{\"count\":2,\"last\":5}]" },
+    };
+    for ([_][]const u8{ "ax", "yb" }, 1..) |want, id| {
+        var text: std.ArrayList(u8) = .empty;
+        for (opens ++ rest, 1..) |row, seq| try text.print(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"fact\",\"kind\":\"{s}\",{s}}}\n", .{ seq, row.source, row.kind, row.fields });
+        const lines = try parseLines(arena, text.items);
+        const r = try receiptAlongOf(arena, "c1", lines, try causalMarks(arena, lines), null, id, true);
+        var got: std.ArrayList(u8) = .empty;
+        for (r.lines) |*l| if (strField(l.object, "host") orelse strField(l.object, "path")) |name| try got.append(arena, name[0]);
+        try std.testing.expectEqualStrings(want, got.items);
+        var buf: [unsaid_max][]const u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), unsaidTexts(&r.unsaid, &buf).len);
+    }
+}
+
+test "a helper whose disk tap alone names checkpoints is waited for until its disk tap is heard, whichever of its sources is first" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The first source heard names none, and the checkpoint comes before the next one's hello.
+    const rows = [_]TapRow{ .{ .state = "running" }, .{ .open = .{ .count = 1, .version = 1 } }, .{ .ask = create }, .{ .taken = .{ .id = 1, .parent = null } } };
+    for (std.enums.values(tap.Which)) |first| {
+        var text: std.ArrayList(u8) = .empty;
+        for (rows, 1..) |row, seq| try text.appendSlice(arena, try row.writeOf(arena, seq, first));
+        const lines = try parseLines(arena, text.items);
+        const r = try receiptAlongOf(arena, "c1", lines, try causalMarks(arena, lines), null, 1, true);
+        for (std.enums.values(tap.Which)) |w| {
+            errdefer std.debug.print("{t} heard first, {t}\n", .{ first, w });
+            try std.testing.expectEqual(w == .disk_tap and first != .disk_tap, r.unsaid.of.get(w).waits);
+        }
     }
 }
 

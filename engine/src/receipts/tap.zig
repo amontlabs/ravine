@@ -1,12 +1,15 @@
-//! What the lines of a computer's record say of where its file changes belong, read a line at a time
-//! in the order of the record.
+//! What the lines of a computer's record say of where the lines of its helper's sources belong, read
+//! a line at a time in the order of the record.
 //!
-//! A file change comes to the record by another road than the line of the checkpoint that holds it,
-//! so where its line is says nothing. A disk tap of version `tagged_version` names, in each line,
-//! the checkpoint its change came after (`since`), the newest the disk then held; the stretch of a
-//! checkpoint holds the changes from the checkpoint taken just before it, on the same computer, up
-//! to it. The mark of a moment, a `control` line, goes in before the first line after that moment:
-//! once a mark names a checkpoint or a newer one, its helper's lines from before it have all come.
+//! The helper has four sources (`Which`): the boundary, the disk tap, Ravine's kernel and the
+//! program's account of its calls. What they say comes to the record by another road than the line
+//! of the checkpoint that holds it, so where a line is says nothing. A source of version
+//! `tagged_version` names, in each line, the checkpoint that what it says came after (`since`), the
+//! newest the disk then held; the stretch of a checkpoint holds the lines from the checkpoint taken
+//! just before it, on the same computer, up to it. The mark of a moment, a `control` line, goes in
+//! before the first line after that moment: once a mark names a checkpoint or a newer one, its
+//! helper's lines of that source from before it have all come. `Tap` reads one source, and `Taps`
+//! all four, each by the same rules.
 //!
 //! Each start of a computer has a helper of its own, one process, whose first line is a mark: where
 //! the disk was as it started. The engine's lines say when a helper may run and when it is known
@@ -24,16 +27,268 @@
 //! next checkpoint asked for once its helper is gone. It is told in each stretch it may reach into.
 //!
 //! A restore has its save taken by the helper that runs, stops it afterwards, and starts another
-//! from the save: the files the first wrote in between name the same checkpoint as the second's, and
-//! were put away with the disk. They are of no stretch.
+//! from the save: what the first did in between names the same checkpoint as what the second does,
+//! and its files were put away with the disk. It is of no stretch.
 
 const std = @import("std");
 const receipts = @import("export.zig");
 
 const Line = receipts.Line;
 
-pub const DiskTap = struct {
-    /// Whether the computer's helpers have a disk tap: only then does one never heard of leave
+/// A source of the helper's.
+pub const Which = enum {
+    boundary,
+    disk_tap,
+    kernel_ring,
+    program_account,
+
+    /// The source as the record's lines name it, one object of JSON.
+    pub fn json(w: Which) []const u8 {
+        return switch (w) {
+            .boundary => "{\"outside\":\"boundary\"}",
+            .disk_tap => "{\"outside\":\"disk_tap\"}",
+            .kernel_ring => "{\"inside\":\"kernel_ring\"}",
+            .program_account => "{\"inside\":\"cli_report\"}",
+        };
+    }
+
+    /// What a receipt lacks when lines of the source are missing, in its own words.
+    pub fn lacks(w: Which) []const u8 {
+        return switch (w) {
+            .boundary => "hosts and calls",
+            .disk_tap => "file changes",
+            .kernel_ring => "reports of Ravine's kernel",
+            .program_account => "reports of programs",
+        };
+    }
+
+    /// The source a value of `source` names; null for any other.
+    fn named(v: std.json.Value) ?Which {
+        const o = switch (v) {
+            .object => |o| o,
+            else => return null,
+        };
+        if (receipts.strField(o, "outside")) |who| {
+            if (std.mem.eql(u8, who, "boundary")) return .boundary;
+            if (std.mem.eql(u8, who, "disk_tap")) return .disk_tap;
+        } else if (receipts.strField(o, "inside")) |who| {
+            if (std.mem.eql(u8, who, "kernel_ring")) return .kernel_ring;
+            if (std.mem.eql(u8, who, "cli_report")) return .program_account;
+        }
+        return null;
+    }
+
+    /// The source that wrote `l`: null for any other.
+    pub fn of(l: *const Line) ?Which {
+        return named(l.object.get("source") orelse return null);
+    }
+
+    /// `of`, from the bytes of a stored line alone: the recorder writes the source before anything
+    /// a source or a program chose.
+    fn ofRaw(raw: []const u8) ?Which {
+        const field = ",\"source\":";
+        const at = std.mem.indexOf(u8, raw, field) orelse return null;
+        const rest = raw[at + field.len ..];
+        for (std.enums.values(Which)) |w| if (std.mem.startsWith(u8, rest, w.json())) return w;
+        return null;
+    }
+};
+
+/// What a line of a source says of where it belongs, read from its bytes alone.
+pub const Tag = struct {
+    which: Which,
+    since: u64,
+
+    /// `since` is the last field a helper writes.
+    pub fn of(raw: []const u8) ?Tag {
+        if (raw.len < 2 or raw[raw.len - 1] != '}') return null;
+        var at = raw.len - 1;
+        while (at > 0 and std.ascii.isDigit(raw[at - 1])) at -= 1;
+        if (!std.mem.endsWith(u8, raw[0..at], ",\"since\":")) return null;
+        const since = std.fmt.parseInt(u64, raw[at .. raw.len - 1], 10) catch return null;
+        return .{ .which = Which.ofRaw(raw) orelse return null, .since = since };
+    }
+};
+
+/// What a stretch says of each source when no line of the record does.
+pub const Unsaid = struct {
+    of: std.EnumArray(Which, Said) = .initFill(.{}),
+
+    pub fn add(u: *Unsaid, other: Unsaid) void {
+        for (std.enums.values(Which)) |w| u.of.getPtr(w).add(other.of.get(w));
+    }
+
+    /// The same of `w` alone.
+    pub fn only(u: *const Unsaid, w: Which) Unsaid {
+        var out: Unsaid = .{};
+        out.of.set(w, u.of.get(w));
+        return out;
+    }
+};
+
+/// What a stretch says of one source when no line of the record does.
+pub const Said = struct {
+    waits: bool = false,
+    lost: bool = false,
+
+    pub fn add(s: *Said, other: Said) void {
+        s.waits = s.waits or other.waits;
+        s.lost = s.lost or other.lost;
+    }
+};
+
+/// A checkpoint taken: what comes after `before`, the one taken just before it on the same
+/// computer or 0, up to it. `restored`: the computer went back to its parent in between.
+pub const Stretch = struct { id: u64, seq: u64, before: u64, restored: bool };
+
+/// What a record says of where the lines of each source of its helpers belong.
+pub const Taps = struct {
+    of: std.EnumArray(Which, Tap),
+
+    /// `expected`: `Tap.expected`, the same for each source of a helper.
+    pub fn init(expected: bool) Taps {
+        return .{ .of = .initFill(.{ .expected = expected }) };
+    }
+
+    pub fn deinit(ts: *Taps, gpa: std.mem.Allocator) void {
+        for (&ts.of.values) |*t| t.deinit(gpa);
+    }
+
+    /// Whether a line of this kind says something here beyond what `Tag.of` reads of it: no other
+    /// need be read whole.
+    pub fn reads(kind: []const u8, is_report: bool) bool {
+        // The mark of a moment is a line of its source, and so a report of one inside.
+        if (std.mem.eql(u8, "control", kind)) return true;
+        if (is_report) return false;
+        for ([_][]const u8{ "mark", "gap", "computer_state", "operation_started", "computer_checkpoint" }) |k| {
+            if (std.mem.eql(u8, k, kind)) return true;
+        }
+        return false;
+    }
+
+    /// Takes in the next line of the record: whole, or not at all when there is no memory.
+    pub fn take(ts: *Taps, gpa: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
+        for (&ts.of.values) |*t| try t.room(gpa);
+        if (receipts.fromEngine(l)) {
+            for (&ts.of.values) |*t| t.engineLine(l);
+        } else if (receipts.fromOutside(l, "recorder")) {
+            ts.countLine(l);
+        } else if (Which.of(l)) |w| try ts.of.getPtr(w).ownLine(gpa, l);
+    }
+
+    /// Takes in a line that names a checkpoint, and is no mark: as `take`.
+    pub fn fact(ts: *Taps, gpa: std.mem.Allocator, seq: u64, tag: Tag) error{OutOfMemory}!void {
+        return ts.of.getPtr(tag.which).fact(gpa, seq, tag.since);
+    }
+
+    /// What the recorder says of a count.
+    fn countLine(ts: *Taps, l: *const Line) void {
+        const count_o = switch (l.object.get("count") orelse return) {
+            .object => |o| o,
+            else => return,
+        };
+        const id = receipts.intField(count_o, "id") orelse return;
+        if (std.mem.eql(u8, l.kind, "gap")) {
+            // A gap of unknown size is its count's end.
+            const whole = if (l.object.get("missing")) |v| v == .null else false;
+            for (&ts.of.values) |*t| if (t.countOf(id)) |c| {
+                const h = c.helper orelse return;
+                return if (whole) t.lost(l.seq, id, h) else t.gap(l.seq, id, h);
+            };
+            return;
+        }
+        if (!std.mem.eql(u8, l.kind, "mark")) return;
+        const what = receipts.strField(l.object, "mark") orelse return;
+        if (std.mem.eql(u8, what, "count_end")) {
+            for (&ts.of.values) |*t| if (t.countOf(id) != null) return t.ended(id);
+            return;
+        }
+        if (!std.mem.eql(u8, what, "count_open")) return;
+        const w = Which.named(count_o.get("source") orelse return) orelse return;
+        const tagged = (receipts.intField(l.object, "source_version") orelse 0) >= Tap.tagged_version;
+        ts.of.getPtr(w).opened(l.seq, id, processOf(l), tagged);
+        // Every source of a helper is of one version, and an older helper may lack one: nothing is
+        // waited for of a source that would name no checkpoint. But the disk tap named them before
+        // the others did, so one of those says nothing of it.
+        if (!tagged) for (std.enums.values(Which)) |other| {
+            if (other == .disk_tap and w != .disk_tap) continue;
+            const t = ts.of.getPtr(other);
+            if (t.time.stands == .unheard) t.time.stands = .ended;
+        };
+    }
+
+    /// Whether some line of the record names a checkpoint, or may: else each stretch is cut by the
+    /// places of its lines.
+    pub fn names(ts: *const Taps) bool {
+        for (&ts.of.values) |*t| if (t.helpers.items.len > 0) return true;
+        return false;
+    }
+
+    /// The stretch that ends at checkpoint `id`: the engine's lines alone say it, so it is the same
+    /// for each source.
+    pub fn stretchOf(ts: *const Taps, id: u64) ?Stretch {
+        return ts.of.getPtrConst(.disk_tap).stretchOf(id);
+    }
+
+    /// Whether `l` belongs to the stretch `s`; null for a line that is cut by its place or its
+    /// number, as all others are. `told` is the stretch before `s` in the same answer, if any: a gap
+    /// that reaches both is told there, once. The stretches a gap reaches follow one another, so
+    /// no earlier one need be asked.
+    pub fn holds(ts: *const Taps, l: *const Line, s: *const Stretch, told: ?*const Stretch) ?bool {
+        if (Which.of(l)) |w| return ts.of.getPtrConst(w).holds(l, s);
+        const t, const count = ts.gapCount(l) orelse return null;
+        if (count.helper == null) return null;
+        // One let go is told by no line (`said`).
+        const g = t.gapAt(l.seq) orelse return false;
+        return g.toldBy(s, told);
+    }
+
+    /// The count whose lines a line of the recorder says are missing, and its source.
+    fn gapCount(ts: *const Taps, l: *const Line) ?struct { *const Tap, *const Tap.Count } {
+        if (!std.mem.eql(u8, l.kind, "gap") or !receipts.fromOutside(l, "recorder")) return null;
+        const id = switch (l.object.get("count") orelse return null) {
+            .object => |o| receipts.intField(o, "id") orelse return null,
+            else => return null,
+        };
+        for (&ts.of.values) |*t| if (t.countOf(id)) |count| return .{ t, count };
+        return null;
+    }
+
+    /// Whether `l` says that changes of the disk are missing: a gap of the disk tap's count, or one
+    /// it says itself.
+    pub fn saysFilesMissing(ts: *const Taps, l: *const Line) bool {
+        if (std.mem.eql(u8, l.kind, "disk_gap")) return receipts.fromOutside(l, "disk_tap");
+        const t, _ = ts.gapCount(l) orelse return false;
+        return t == ts.of.getPtrConst(.disk_tap);
+    }
+
+    /// The lines that hold all `holds` may keep for `s`: after the first number, up to the second.
+    pub fn window(ts: *const Taps, s: *const Stretch, told: ?*const Stretch) ?[2]u64 {
+        var out: ?[2]u64 = null;
+        for (&ts.of.values) |*t| if (t.window(s, told)) |w| {
+            out = if (out) |o| .{ @min(o[0], w[0]), @max(o[1], w[1]) } else w;
+        };
+        return out;
+    }
+
+    /// What the stretch `s` says that no line of the record does.
+    pub fn said(ts: *const Taps, s: *const Stretch) Unsaid {
+        var out: Unsaid = .{};
+        for (std.enums.values(Which)) |w| out.of.set(w, ts.of.getPtrConst(w).said(s));
+        return out;
+    }
+};
+
+/// Whether `l` is the mark of a moment: a word of Ravine's to itself, never shown as something that
+/// happened.
+pub fn isMark(l: *const Line) bool {
+    if (!std.mem.eql(u8, l.kind, "control") or Which.of(l) == null) return false;
+    return std.mem.eql(u8, receipts.strField(l.object, "control") orelse return false, Tap.moment_control);
+}
+
+/// What a record says of one source.
+pub const Tap = struct {
+    /// Whether the computer's helpers have the source: only then does one never heard of leave
     /// anything unsaid.
     expected: bool = false,
     /// Whether a helper may run, as the last `computer_state` says, and whether one did as the
@@ -56,32 +311,17 @@ pub const DiskTap = struct {
     /// Where the gaps let go may reach, as `Gap.lo` and `Gap.hi`: nowhere, with none.
     let_go: struct { lo: u64 = no_end, hi: u64 = 0 } = .{},
 
-    /// The version from which a disk tap's lines name checkpoints
-    /// (`helper/runner/managed_record.zig`, `disk_moments_version`).
+    /// The version from which a source's lines name checkpoints
+    /// (`helper/runner/managed_record.zig`, `moments_version`).
     pub const tagged_version = 2;
     /// What a mark's `control` says.
     pub const moment_control = "checkpoint_moment";
 
     /// The most gaps kept of each list: past it the oldest is let go. The checkpoints it may reach
-    /// still say that files may be missing, by no line of the record.
+    /// still say that lines may be missing, by no line of the record.
     pub const gaps_max = 1024;
 
     const no_end = std.math.maxInt(u64);
-
-    /// A checkpoint taken: what comes after `before`, the one taken just before it on the same
-    /// computer or 0, up to it. `restored`: the computer went back to its parent in between.
-    pub const Stretch = struct { id: u64, seq: u64, before: u64, restored: bool };
-
-    /// What a stretch says when no line of the record does.
-    pub const Said = struct {
-        waits: bool = false,
-        lost: bool = false,
-
-        pub fn add(s: *Said, other: Said) void {
-            s.waits = s.waits or other.waits;
-            s.lost = s.lost or other.lost;
-        }
-    };
 
     /// The time of one helper: whether it may still run, the line it began at, the newest
     /// checkpoint before it, and, once heard, the helper, its last count and how that stands.
@@ -102,7 +342,7 @@ pub const DiskTap = struct {
     /// A helper heard: its process, the checkpoint its first mark named, the line its first count
     /// opened at, that its time began at, and the newest mark read of it.
     const Helper = struct { process: u64, born: ?u64 = null, at: u64, from: u64, newest: u64 };
-    /// A count of a disk tap; its helper, null when its lines name no checkpoint; and the newest
+    /// A count of the source; its helper, null when its lines name no checkpoint; and the newest
     /// mark read of the helper before the count opened: an older line in it is one sent again.
     const Count = struct { id: u64, helper: ?u32, held: ?u64 = null };
     /// The first and the last line that name a checkpoint.
@@ -156,7 +396,7 @@ pub const DiskTap = struct {
         }
     };
 
-    pub fn deinit(t: *DiskTap, gpa: std.mem.Allocator) void {
+    fn deinit(t: *Tap, gpa: std.mem.Allocator) void {
         t.taken.deinit(gpa);
         t.helpers.deinit(gpa);
         t.counts.deinit(gpa);
@@ -168,31 +408,17 @@ pub const DiskTap = struct {
 
     // --- The record's lines.
 
-    /// Whether a line of this kind, but a file change or a gap of the disk tap's own (`fact`), says
-    /// something here: no other need be read for it.
-    pub fn reads(kind: []const u8) bool {
-        for ([_][]const u8{ "mark", "gap", "control", "computer_state", "operation_started", "computer_checkpoint" }) |k| {
-            if (std.mem.eql(u8, k, kind)) return true;
-        }
-        return false;
+    /// Takes in a line of the source, once there is room for what it adds.
+    fn ownLine(t: *Tap, gpa: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
+        const count = (receipts.countedOf(l) orelse return).count;
+        const since = receipts.intField(l.object, "since") orelse return;
+        if (!isMark(l)) return t.fact(gpa, l.seq, since);
+        const late = if (l.object.get("late")) |v| v == .bool and v.bool else false;
+        t.mark(count, since, late);
     }
 
-    /// Takes in the next line of the record: whole, or not at all when there is no memory.
-    pub fn take(t: *DiskTap, gpa: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
-        try t.room(gpa);
-        if (receipts.fromEngine(l)) return t.engineLine(l);
-        if (receipts.fromOutside(l, "disk_tap")) {
-            const count = (receipts.countedOf(l) orelse return).count;
-            const since = receipts.intField(l.object, "since") orelse return;
-            if (!isMark(l)) return t.fact(gpa, l.seq, since);
-            const late = if (l.object.get("late")) |v| v == .bool and v.bool else false;
-            return t.mark(count, since, late);
-        }
-        if (receipts.fromOutside(l, "recorder")) t.countLine(l);
-    }
-
-    /// Takes in a line of the disk tap that names the checkpoint `since`, and is no mark.
-    pub fn fact(t: *DiskTap, gpa: std.mem.Allocator, seq: u64, since: u64) error{OutOfMemory}!void {
+    /// Takes in a line of the source that names the checkpoint `since`, and is no mark.
+    fn fact(t: *Tap, gpa: std.mem.Allocator, seq: u64, since: u64) error{OutOfMemory}!void {
         try t.room(gpa);
         var i = t.spans.items.len;
         while (i > 0 and t.spans.items[i - 1].since > since) i -= 1;
@@ -201,24 +427,8 @@ pub const DiskTap = struct {
         } else t.spans.insertAssumeCapacity(i, .{ .since = since, .first = seq, .last = seq });
     }
 
-    /// The checkpoint a line of the disk tap names, read from its bytes alone: `since` is the last
-    /// field a helper writes.
-    pub fn sinceOf(raw: []const u8) ?u64 {
-        if (raw.len < 2 or raw[raw.len - 1] != '}') return null;
-        var at = raw.len - 1;
-        while (at > 0 and std.ascii.isDigit(raw[at - 1])) at -= 1;
-        if (!std.mem.endsWith(u8, raw[0..at], ",\"since\":")) return null;
-        return std.fmt.parseInt(u64, raw[at .. raw.len - 1], 10) catch null;
-    }
-
-    /// Whether `l` is a mark: a word of Ravine's to itself, never shown as something that happened.
-    pub fn isMark(l: *const Line) bool {
-        if (!std.mem.eql(u8, l.kind, "control") or !receipts.fromOutside(l, "disk_tap")) return false;
-        return std.mem.eql(u8, receipts.strField(l.object, "control") orelse return false, moment_control);
-    }
-
     /// Room for what one line adds.
-    fn room(t: *DiskTap, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+    fn room(t: *Tap, gpa: std.mem.Allocator) error{OutOfMemory}!void {
         try t.taken.ensureUnusedCapacity(gpa, 1);
         try t.helpers.ensureUnusedCapacity(gpa, 1);
         try t.counts.ensureUnusedCapacity(gpa, 1);
@@ -227,7 +437,7 @@ pub const DiskTap = struct {
         try t.unsaid.ensureUnusedCapacity(gpa, 4);
     }
 
-    fn engineLine(t: *DiskTap, l: *const Line) void {
+    fn engineLine(t: *Tap, l: *const Line) void {
         if (std.mem.eql(u8, l.kind, "computer_state")) {
             const state = receipts.strField(l.object, "state") orelse return;
             // A computer being made, restored or dropped keeps the helper it has until another
@@ -252,38 +462,13 @@ pub const DiskTap = struct {
         }
     }
 
-    fn countLine(t: *DiskTap, l: *const Line) void {
-        const count_o = switch (l.object.get("count") orelse return) {
-            .object => |o| o,
-            else => return,
-        };
-        const id = receipts.intField(count_o, "id") orelse return;
-        if (std.mem.eql(u8, l.kind, "gap")) {
-            const c = t.countOf(id) orelse return;
-            const h = c.helper orelse return;
-            // A gap of unknown size is its count's end.
-            const whole = if (l.object.get("missing")) |v| v == .null else false;
-            return if (whole) t.lost(l.seq, id, h) else t.gap(l.seq, id, h);
-        }
-        if (!std.mem.eql(u8, l.kind, "mark")) return;
-        const what = receipts.strField(l.object, "mark") orelse return;
-        if (std.mem.eql(u8, what, "count_end")) return t.ended(id);
-        if (!std.mem.eql(u8, what, "count_open")) return;
-        const who = switch (count_o.get("source") orelse return) {
-            .object => |o| receipts.strField(o, "outside") orelse return,
-            else => return,
-        };
-        if (!std.mem.eql(u8, who, "disk_tap")) return;
-        t.opened(l.seq, id, processOf(l), (receipts.intField(l.object, "source_version") orelse 0) >= tagged_version);
-    }
-
     // --- What the engine says.
 
-    fn lastTaken(t: *const DiskTap) u64 {
+    fn lastTaken(t: *const Tap) u64 {
         return if (t.taken.getLastOrNull()) |s| s.id else 0;
     }
 
-    fn asked(t: *DiskTap) void {
+    fn asked(t: *Tap) void {
         if (!t.runs) t.closeTime();
         t.ran_when_asked = t.runs;
         for ([_][]Gap{ t.gaps.items, t.unsaid.items }) |list| for (list) |*g| {
@@ -291,7 +476,7 @@ pub const DiskTap = struct {
         };
     }
 
-    fn checkpoint(t: *DiskTap, seq: u64, id: u64) void {
+    fn checkpoint(t: *Tap, seq: u64, id: u64) void {
         // A record that shows a checkpoint twice, or one older than the last, is cut by the first.
         if (id <= t.lastTaken()) return;
         for ([_][]Gap{ t.gaps.items, t.unsaid.items }) |list| for (list) |*g| {
@@ -305,7 +490,7 @@ pub const DiskTap = struct {
 
     /// The computer went back to a checkpoint, from the last one taken. What ran before that is
     /// gone, and what it wrote after it was put away. If it ran, another helper runs now, or ran.
-    fn back(t: *DiskTap) void {
+    fn back(t: *Tap) void {
         const last = t.taken.getLastOrNull() orelse return;
         const sv: Save = .{ .save = last.id, .seq = last.seq };
         // A time that begins at the save's own line is that other helper's, heard before this.
@@ -321,7 +506,7 @@ pub const DiskTap = struct {
     }
 
     /// The helper that ran is gone, and one started from the save runs, or ran.
-    fn restarted(t: *DiskTap, sv: Save) void {
+    fn restarted(t: *Tap, sv: Save) void {
         t.closeTime();
         t.time = .{ .on = true, .from = sv.seq, .floor = sv.save };
         if (!t.runs) t.closeTime();
@@ -329,7 +514,7 @@ pub const DiskTap = struct {
 
     /// No gap of a helper from before the save reaches past it: every helper is, but the one whose
     /// time it is now.
-    fn putAway(t: *DiskTap, sv: Save) void {
+    fn putAway(t: *Tap, sv: Save) void {
         for ([_][]Gap{ t.gaps.items, t.unsaid.items }) |list| for (list) |*g| {
             if (g.from >= sv.seq) continue;
             const from_before = if (g.helper) |h| blk: {
@@ -341,7 +526,7 @@ pub const DiskTap = struct {
     }
 
     /// The time's helper is known gone: what it may have had left is a gap.
-    fn closeTime(t: *DiskTap) void {
+    fn closeTime(t: *Tap) void {
         if (!t.time.on) return;
         t.time.on = false;
         t.gone(t.time.helper);
@@ -358,13 +543,13 @@ pub const DiskTap = struct {
         if (t.time.swap) |sv| t.neverHeard(sv.seq, sv.save);
     }
 
-    fn neverHeard(t: *DiskTap, from: u64, floor: u64) void {
+    fn neverHeard(t: *Tap, from: u64, floor: u64) void {
         if (!t.expected) return;
         t.keep(&t.unsaid, .{ .kind = .tail, .from = from, .lo = floor, .sure = true });
     }
 
     /// `helper` numbers no more lines.
-    fn gone(t: *DiskTap, helper: ?u32) void {
+    fn gone(t: *Tap, helper: ?u32) void {
         const h = helper orelse return;
         for (t.gaps.items) |*g| if (g.kind == .lost and g.helper == h and g.open) {
             g.sure = true;
@@ -373,9 +558,9 @@ pub const DiskTap = struct {
         };
     }
 
-    // --- What the recorder says of a disk tap's counts.
+    // --- What the recorder says of the source's counts.
 
-    fn countOf(t: *const DiskTap, id: u64) ?*const Count {
+    fn countOf(t: *const Tap, id: u64) ?*const Count {
         var i = t.counts.items.len;
         while (i > 0) {
             i -= 1;
@@ -384,7 +569,7 @@ pub const DiskTap = struct {
         return null;
     }
 
-    fn opened(t: *DiskTap, seq: u64, id: u64, process: ?u64, tagged: bool) void {
+    fn opened(t: *Tap, seq: u64, id: u64, process: ?u64, tagged: bool) void {
         if (!tagged) {
             t.gone(t.time.helper);
             t.counts.appendAssumeCapacity(.{ .id = id, .helper = null });
@@ -428,7 +613,7 @@ pub const DiskTap = struct {
 
     /// The count said its last number: nothing of it was left. A wide gap stands for an earlier
     /// helper too, which said none.
-    fn ended(t: *DiskTap, id: u64) void {
+    fn ended(t: *Tap, id: u64) void {
         var i: usize = 0;
         while (i < t.unsaid.items.len) {
             const g = &t.unsaid.items[i];
@@ -443,17 +628,17 @@ pub const DiskTap = struct {
         if (t.time.count == id) t.time.stands = .ended;
     }
 
-    fn tailOf(t: *const DiskTap, id: u64) ?usize {
+    fn tailOf(t: *const Tap, id: u64) ?usize {
         for (t.unsaid.items, 0..) |*g, i| if (g.count == id and id != 0) return i;
         return null;
     }
 
-    fn gapOf(t: *const DiskTap, seq: u64, count: u64, h: u32, kind: @FieldType(Gap, "kind")) Gap {
+    fn gapOf(t: *const Tap, seq: u64, count: u64, h: u32, kind: @FieldType(Gap, "kind")) Gap {
         const helper = &t.helpers.items[h];
         return .{ .seq = seq, .last = seq, .kind = kind, .count = count, .helper = h, .from = helper.from, .lo = helper.newest, .sure = kind != .lost };
     }
 
-    fn lost(t: *DiskTap, seq: u64, count: u64, h: u32) void {
+    fn lost(t: *Tap, seq: u64, count: u64, h: u32) void {
         if (t.tailOf(count)) |i| {
             // What was left unsaid has its line.
             var g = t.unsaid.orderedRemove(i);
@@ -466,7 +651,7 @@ pub const DiskTap = struct {
         if (t.time.count == count) t.time.stands = .lost;
     }
 
-    fn gap(t: *DiskTap, seq: u64, count: u64, h: u32) void {
+    fn gap(t: *Tap, seq: u64, count: u64, h: u32) void {
         var g = t.gapOf(seq, count, h, .exact);
         if (t.tailOf(count)) |i| {
             g.hi = t.unsaid.items[i].hi;
@@ -478,7 +663,7 @@ pub const DiskTap = struct {
     /// Adds `g` to a list with room for it. A flood says one after the other in one span: those that
     /// differ by their lines alone are kept as one. A list at its most lets its oldest go: a guest
     /// cannot make it longer, and nothing goes unsaid.
-    fn keep(t: *DiskTap, list: *std.ArrayList(Gap), g: Gap) void {
+    fn keep(t: *Tap, list: *std.ArrayList(Gap), g: Gap) void {
         if (g.kind == .exact and list.items.len > 0) {
             const last = &list.items[list.items.len - 1];
             var same = last.*;
@@ -497,9 +682,9 @@ pub const DiskTap = struct {
         list.appendAssumeCapacity(g);
     }
 
-    // --- What the disk tap says.
+    // --- What the source says.
 
-    fn mark(t: *DiskTap, count: u64, since: u64, late: bool) void {
+    fn mark(t: *Tap, count: u64, since: u64, late: bool) void {
         const c = t.countOf(count) orelse return;
         const h = c.helper orelse return;
         if (t.helpers.items[h].born == null) t.firstMark(h, since);
@@ -523,7 +708,7 @@ pub const DiskTap = struct {
     /// A helper's first mark says where its disk was as it started. Checkpoints taken in its time
     /// and before that are an earlier helper's, never heard. One older than a save the computer
     /// went back from is of the helper from before.
-    fn firstMark(t: *DiskTap, h: u32, since: u64) void {
+    fn firstMark(t: *Tap, h: u32, since: u64) void {
         t.helpers.items[h].born = since;
         if (t.time.helper != h) return;
         const swap = t.time.swap;
@@ -560,13 +745,7 @@ pub const DiskTap = struct {
 
     // --- The answers.
 
-    /// Whether some line of the record names a checkpoint, or may: else each stretch is cut by the
-    /// places of its lines.
-    pub fn names(t: *const DiskTap) bool {
-        return t.helpers.items.len > 0;
-    }
-
-    pub fn stretchOf(t: *const DiskTap, id: u64) ?Stretch {
+    fn stretchOf(t: *const Tap, id: u64) ?Stretch {
         const i = std.sort.binarySearch(Stretch, t.taken.items, id, struct {
             fn order(want: u64, s: Stretch) std.math.Order {
                 return std.math.order(want, s.id);
@@ -575,44 +754,26 @@ pub const DiskTap = struct {
         return t.taken.items[i];
     }
 
-    /// Whether `l` belongs to the stretch `s`; null for a line that is cut by its place or its
-    /// number, as all others are. `told` is the stretch before `s` in the same answer, if any: a gap
-    /// that reaches both is told there, once. The stretches a gap reaches follow one another, so
-    /// no earlier one need be asked.
-    pub fn holds(t: *const DiskTap, l: *const Line, s: *const Stretch, told: ?*const Stretch) ?bool {
-        if (receipts.fromOutside(l, "disk_tap")) {
-            if (isMark(l)) return false;
-            const since = receipts.intField(l.object, "since") orelse return null;
-            if (since < s.before or since >= s.id) return false;
-            const counted = receipts.countedOf(l) orelse return true;
-            const c = t.countOf(counted.count) orelse return true;
-            // One sent again in a new count names an older checkpoint than a mark the record held
-            // of an earlier one, and so held the line before it. Within a count no line is sent
-            // twice, and each is taken at its word whatever its place.
-            if (c.held) |held| if (since < held) return false;
-            // What a helper from before the save wrote after it was put away.
-            const h = c.helper orelse return true;
-            if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return false;
-            return true;
-        }
-        const count = t.gapCount(l) orelse return null;
-        if (count.helper == null) return null;
-        // One let go is told by no line (`said`).
-        const g = t.gapAt(l.seq) orelse return false;
-        return g.toldBy(s, told);
-    }
-
-    /// The disk tap's count whose lines a line of the recorder says are missing.
-    fn gapCount(t: *const DiskTap, l: *const Line) ?*const Count {
-        if (!std.mem.eql(u8, l.kind, "gap") or !receipts.fromOutside(l, "recorder")) return null;
-        return t.countOf(switch (l.object.get("count") orelse return null) {
-            .object => |o| receipts.intField(o, "id") orelse return null,
-            else => return null,
-        });
+    /// Whether `l`, a line of the source, belongs to the stretch `s`; null when it names no
+    /// checkpoint.
+    fn holds(t: *const Tap, l: *const Line, s: *const Stretch) ?bool {
+        if (isMark(l)) return false;
+        const since = receipts.intField(l.object, "since") orelse return null;
+        if (since < s.before or since >= s.id) return false;
+        const counted = receipts.countedOf(l) orelse return true;
+        const c = t.countOf(counted.count) orelse return true;
+        // One sent again in a new count names an older checkpoint than a mark the record held of an
+        // earlier one, and so held the line before it. Within a count no line is sent twice, and
+        // each is taken at its word whatever its place.
+        if (c.held) |held| if (since < held) return false;
+        // What a helper from before the save did after it was put away.
+        const h = c.helper orelse return true;
+        if (s.restored) if (t.helpers.items[h].born) |born| if (born < s.before) return false;
+        return true;
     }
 
     /// The gap kept that the line numbered `seq` says, one of a count whose lines name checkpoints.
-    fn gapAt(t: *const DiskTap, seq: u64) ?*const Gap {
+    fn gapAt(t: *const Tap, seq: u64) ?*const Gap {
         const i = std.sort.partitionPoint(Gap, t.gaps.items, seq, struct {
             fn before(want: u64, g: Gap) bool {
                 return g.last < want;
@@ -623,15 +784,8 @@ pub const DiskTap = struct {
         return if (g.seq <= seq) g else null;
     }
 
-    /// Whether `l` says that changes of the disk are missing: a gap of the disk tap's count, or one
-    /// it says itself.
-    pub fn saysMissing(t: *const DiskTap, l: *const Line) bool {
-        if (std.mem.eql(u8, l.kind, "disk_gap")) return receipts.fromOutside(l, "disk_tap");
-        return t.gapCount(l) != null;
-    }
-
     /// The lines that hold all `holds` may keep for `s`: after the first number, up to the second.
-    pub fn window(t: *const DiskTap, s: *const Stretch, told: ?*const Stretch) ?[2]u64 {
+    fn window(t: *const Tap, s: *const Stretch, told: ?*const Stretch) ?[2]u64 {
         var first: u64 = no_end;
         var last: u64 = 0;
         for (t.spans.items) |*sp| {
@@ -648,7 +802,7 @@ pub const DiskTap = struct {
     }
 
     /// What the stretch `s` says that no line of the record does.
-    pub fn said(t: *const DiskTap, s: *const Stretch) Said {
+    fn said(t: *const Tap, s: *const Stretch) Said {
         var out: Said = .{ .lost = t.let_go.lo < s.id and t.let_go.hi > s.before };
         for (t.unsaid.items) |*g| if (g.reaches(s)) {
             out.lost = true;
