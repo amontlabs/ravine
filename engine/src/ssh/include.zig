@@ -109,8 +109,8 @@ pub fn stateAmong(text: []const u8, line: []const u8, leading: []const []const u
     return if (at_top) .first else .misplaced;
 }
 
-/// The most include lines installed at once.
-pub const includes_max = 4;
+/// The most include lines put in or taken out at once.
+pub const includes_max = 6;
 
 /// Whether `lines`, in their order, are the first settings of `text`: nothing but blank lines
 /// and comments stands before them or between them.
@@ -699,14 +699,34 @@ pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data
 }
 
 /// Removes `Include "<data_dir>/ssh/ravine.conf"` and any legacy `config` / `remote.conf` include
-/// lines for `data_dir` from `user_ssh_config`. Refuses symlinks with `error.NotRegular`.
+/// lines for `data_dir` from `user_ssh_config`: those that name `data_dir` as it is given, and, when it
+/// is a link, those that name the directory it leads to. Refuses symlinks with `error.NotRegular`.
 pub fn uninstallRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_dir: []const u8) Error!bool {
     var dir_buf: sys.PathBuf = undefined;
     const split = try splitConfigPath(&dir_buf, user_ssh_config);
 
-    var managed: Managed = .{};
-    try managed.of(data_dir);
-    return uninstallAll(gpa, split.dir, split.name, &.{ managed.ravine.path, managed.local.path, managed.remote.path });
+    var given_buf: sys.PathBuf = undefined;
+    const given = try sys.pathZ(&given_buf, "{s}", .{std.mem.trimEnd(u8, data_dir, "/")});
+    var real_buf: [sys.path_max]u8 = undefined;
+    // One that does not resolve has the one name.
+    const real = sys.realpath(given, &real_buf) catch given;
+    var managed: [2]Managed = @splat(.{});
+    var paths: [includes_max][]const u8 = undefined;
+    var n: usize = 0;
+    for (&managed, [_][]const u8{ given, real }, 0..) |*m, name, i| {
+        if (i == 1 and std.mem.eql(u8, given, real)) break;
+        m.of(name) catch |err| switch (err) {
+            // No line was ever written of a name ssh does not take between quotes.
+            error.BadPath => continue,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        for ([_][]const u8{ m.ravine.path, m.local.path, m.remote.path }) |path| {
+            paths[n] = path;
+            n += 1;
+        }
+    }
+    if (n == 0) return error.BadPath;
+    return uninstallAll(gpa, split.dir, split.name, paths[0..n]);
 }
 
 const testing = std.testing;
@@ -1381,6 +1401,38 @@ test "installRavine installs one ravine.conf line, migrates legacy two-line conf
         const got = try readAll(cfg);
         defer testing.allocator.free(got);
         try testing.expectEqualStrings("Host prod\n  User deploy\n", got);
+    }
+}
+
+test "the line is taken out under either name of a data directory that is a link, whichever was given" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(dir);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{dir});
+    var there_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&there_buf, "{s}/other-drive", .{td.path()}));
+    var real_buf: [sys.path_max]u8 = undefined;
+    const there = try sys.realpath(try sys.pathZ(&there_buf, "{s}/other-drive", .{td.path()}), &real_buf);
+    var link_buf: sys.PathBuf = undefined;
+    const link = try sys.pathZ(&link_buf, "{s}/Ravine", .{td.path()});
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink((try sys.pathZ(&there_buf, "{s}", .{there})).ptr, link.ptr));
+    // The app writes the line with the resolved path, `ravine ssh-install` with the one it is given.
+    for ([_][]const u8{ there, link }) |installed| {
+        for ([_][]const u8{ there, link }) |removed| {
+            errdefer std.debug.print("added for {s}, taken out for {s}\n", .{ installed, removed });
+            try writeFile(cfg, "Host prod\n", 0o600);
+            try testing.expect(try installRavine(testing.allocator, cfg, installed));
+            // The resolved path is not known to be another name of the link: the app gives both.
+            if (std.mem.eql(u8, removed, there) and std.mem.eql(u8, installed, link)) continue;
+            try testing.expect(try uninstallRavine(testing.allocator, cfg, removed));
+            const got = try readAll(cfg);
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings("Host prod\n", got);
+            try testing.expect(!try uninstallRavine(testing.allocator, cfg, removed));
+        }
     }
 }
 
