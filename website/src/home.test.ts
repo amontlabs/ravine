@@ -746,6 +746,71 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
+  /** Animation frames that run one at a time, when the test asks. */
+  const steppedFrames = () => {
+    const asked = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    let now = performance.now();
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => { asked.set(++id, run); return id; });
+    vi.stubGlobal('cancelAnimationFrame', (which: number) => { asked.delete(which); });
+    return () => {
+      const due = [...asked.values()];
+      asked.clear();
+      now += 16;
+      for (const run of due) run(now);
+    };
+  };
+
+  it('keeps the sign of waiting while the sound has run dry, until data is back', () => {
+    // Before the stage, whose first frame is asked for as it mounts.
+    const nextFrame = steppedFrames();
+    const { controller, audio } = setup();
+    const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
+    let ready = 4;
+    const frames = (count: number) => Array.from({ length: count }, () => {
+      nextFrame();
+      return stage.classList.contains('is-buffering');
+    });
+    Object.defineProperty(audio, 'readyState', { configurable: true, get: () => ready });
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => false });
+    controller.play();
+    expect(frames(5)).not.toContain(true);
+
+    // Only the moment shown is there: the sound stands still, and the element says so once.
+    ready = 2;
+    audio.dispatchEvent(new Event('waiting'));
+    expect(frames(60)).not.toContain(false);
+    // A seek that lands where nothing further has loaded waits too.
+    audio.dispatchEvent(new Event('seeked'));
+    expect(frames(5)).not.toContain(false);
+
+    ready = 3;
+    audio.dispatchEvent(new Event('canplay'));
+    expect(frames(5)).not.toContain(true);
+    controller.destroy();
+  });
+
+  it('shows that it waits from Play until the sound can go on, not only until its first moment is there', () => {
+    // Before the stage, whose first frame is asked for as it mounts.
+    const nextFrame = steppedFrames();
+    const { controller, audio } = setup();
+    const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
+    let ready = 0;
+    Object.defineProperty(audio, 'readyState', { configurable: true, get: () => ready });
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => false });
+    controller.play();
+    nextFrame();
+    expect(stage.classList.contains('is-buffering')).toBe(true);
+    ready = 2;
+    nextFrame();
+    nextFrame();
+    expect(stage.classList.contains('is-buffering')).toBe(true);
+    ready = 3;
+    audio.dispatchEvent(new Event('playing'));
+    expect(stage.classList.contains('is-buffering')).toBe(false);
+    controller.destroy();
+  });
+
   it('preserves a seek position across play() while audio metadata has not loaded yet', () => {
     const { controller, audio } = setup();
     const sub = document.querySelector<HTMLElement>('[data-stage-subtitle]')!;

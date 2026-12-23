@@ -768,12 +768,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       lastAmbientPerf = Number.NaN;
       if (startingFromIdle) {
         startingFromIdle = false;
-        setBuffering(false);
         if (audioT !== null) syncAnchor(audioT);
       }
 
       const audioAdvancing = !audio.paused && audio.readyState >= 2;
-      if (audioAdvancing) setBuffering(false);
+      // With only the moment shown at hand (readyState 2) the sound stands still, though it is not paused.
+      if (audioAdvancing && audio.readyState >= 3) setBuffering(false);
       visualTime = clock.step(now, rate, audioAdvancing ? audioT : null, audioAdvancing);
 
       const total = duration();
@@ -1322,7 +1322,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       flushDeferredAudioSeek();
       return;
     }
-    setBuffering(false);
+    // The place is there, but maybe nothing after it: `canplay` or `playing` tells when the sound can go on.
+    if (state !== 'playing' || audio.readyState >= 3) setBuffering(false);
     const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
     syncAnchor(t);
     if (state !== 'idle') {
